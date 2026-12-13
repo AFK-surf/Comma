@@ -62,14 +62,6 @@ pub fn Core::session_id(self : Core) -> String {
   }
 }
 
-pub fn Core::is_team_workspace(self : Core, ws : String) -> Bool {
-  if ws == "" {
-    return false
-  }
-  let kind = self.workspace_kind(ws)
-  kind != "" && kind != "standard" && kind != "guest"
-}
-
 ///|
 /// Whether workspace `ws` may use this computer's Drive (`localDrive`, workspace-capabilities.ts), as Electron gives a
 /// connection `SYNCH_DATA_DIR` and its `synch` (electron-main.module.ts:1371-1378, connector-runtime/index.ts:1098,1164):

@@ -1,0 +1,1162 @@
+// Unit tests for Wave 3A macOS Proactivity core (100% cross-platform sans-IO coverage).
+
+import "json"
+
+fn test_rect(x : Double, y : Double, w : Double, h : Double) -> SensorRect {
+  SensorRect::{ x, y, width: w, height: h }
+}
+
+fn test_focus(
+  bundle_id : String,
+  title~ : Option[String] = Some("General - Slack"),
+  role~ : Option[String] = Some("AXTextArea"),
+  subrole~ : Option[String] = None,
+  editable~ : Bool = true,
+  value~ : Option[String] = Some("hello"),
+  win_id~ : Option[Int] = Some(42),
+  win_frame~ : Option[SensorRect] = Some(test_rect(0.0, 0.0, 1200.0, 800.0)),
+  elem_frame~ : Option[SensorRect] = Some(test_rect(20.0, 600.0, 400.0, 60.0)),
+  fullscreen~ : Bool = false,
+  marked~ : Option[Int] = Some(0),
+  anchor_url~ : Option[String] = None,
+  veto~ : Option[SensorVeto] = None,
+  elem_hash~ : Option[Int64] = Some(999L),
+  epoch~ : Int = 1,
+) -> SensorFocus {
+  SensorFocus::{
+    request_id: None,
+    seq: 1,
+    app: Some(SensorApp::{ bundle_id, name: "App", pid: 1001, app_version: Some("1.0.0") }),
+    window: Some(SensorWindow::{
+      window_id: win_id,
+      title,
+      frame: win_frame,
+      document_path: None,
+      page_origin: None,
+      fullscreen,
+      anchor_url,
+    }),
+    element: Some(SensorElement::{
+      role,
+      subrole,
+      editable,
+      value,
+      frame: elem_frame,
+      marked_text_length: marked,
+      text_bounds: None,
+    }),
+    cjk_input_source: false,
+    focus_change_epoch: epoch,
+    element_hash: elem_hash,
+    veto,
+  }
+}
+
+fn active_env() -> DeviceEnvironment {
+  DeviceEnvironment::{ locked: false, session_active: true, screen_sharing: false }
+}
+
+test "proactivity helpers: ProactiveFileCardHost and ComputerUseDaemon are macOS-only" {
+  let mac = DesktopOs::MacOS
+  let fc_cands = helper_candidates(Helper::ProactiveFileCardHost, mac, "", "/App.app/Contents/Resources", "arm64", "/usr/bin")
+  debug_assert(fc_cands[0] == "/App.app/Contents/Resources/native/darwin/arm64/ProactiveFileCardHost", "bundled ProactiveFileCardHost first")
+  let cu_cands = helper_candidates(Helper::ComputerUseDaemon, mac, "", "/App.app/Contents/Resources", "arm64", "/usr/bin")
+  debug_assert(cu_cands.contains("/App.app/Contents/Resources/native/darwin/arm64/CommaComputerUseDaemon"), "bundled daemon binary")
+  debug_assert(cu_cands.contains("/App.app/Contents/Resources/native/darwin/arm64/CommaComputerUseHelper.app/Contents/MacOS/CommaComputerUseDaemon"), "bundled helper app binary")
+  debug_assert(probe_helper(Helper::ProactiveFileCardHost, DesktopOs::Linux, ["/x"], fn(_) { true }) == HelperState::Missing(HelperIssue::NotForThisSystem), "Linux reports not-for-this-system")
+  debug_assert(probe_helper(Helper::ComputerUseDaemon, DesktopOs::Windows, ["C:\\x"], fn(_) { true }) == HelperState::Missing(HelperIssue::NotForThisSystem), "Windows reports not-for-this-system")
+  debug_assert(helper_named("proactive-file-card-host") == Some(Helper::ProactiveFileCardHost), "lookup by name")
+  debug_assert(helper_named("computer-use-daemon") == Some(Helper::ComputerUseDaemon), "lookup daemon by name")
+}
+
+test "proactivity sensor v2 protocol: strict parsing, veto invariant, and constant-time hello auth" {
+  // 1. Valid hello + constant-time token check
+  let tok = "0123456789abcdef0123456789abcdef"
+  debug_assert(constant_time_token_eq(tok, tok), "equal tokens match")
+  debug_assert(!constant_time_token_eq(tok, "0123456789abcdef0123456789abcde0"), "differing last byte rejected")
+  debug_assert(!constant_time_token_eq(tok, "short"), "differing length rejected")
+
+  let hello_line = "{\"type\":\"hello\",\"token\":\"" + tok + "\",\"protocol\":2,\"pid\":77,\"accessibilityGranted\":true}"
+  debug_assert(parse_sensor_line(hello_line) == Some(SensorToMain::Hello(tok, 2, 77, true)), "valid v2 hello parses")
+  // Wrong protocol version or extra unknown key rejected
+  let bad_proto = "{\"type\":\"hello\",\"token\":\"" + tok + "\",\"protocol\":1,\"pid\":77,\"accessibilityGranted\":true}"
+  debug_assert(parse_sensor_line(bad_proto) == None, "v1 protocol rejected")
+  let extra_key = "{\"type\":\"hello\",\"token\":\"" + tok + "\",\"protocol\":2,\"pid\":77,\"accessibilityGranted\":true,\"extra\":1}"
+  debug_assert(parse_sensor_line(extra_key) == None, "unknown key rejected")
+
+  // 2. Veto invariant: vetoed focus carrying value or pageOrigin is rejected; anchorUrl allowed only under anchor-carrying vetoes
+  let bad_veto_val = "{\"type\":\"focus\",\"seq\":1,\"app\":null,\"window\":null,\"element\":{\"role\":\"AXTextArea\",\"subrole\":null,\"editable\":true,\"value\":\"secret\",\"frame\":null,\"markedTextLength\":0},\"cjkInputSource\":false,\"focusChangeEpoch\":1,\"elementHash\":null,\"veto\":\"secure_field\"}"
+  debug_assert(parse_sensor_line(bad_veto_val) == None, "vetoed focus with value rejected")
+  debug_assert(is_focus_line(bad_veto_val), "detected as focus line for unreadable_focus fallback")
+
+  let bad_veto_anchor = "{\"type\":\"focus\",\"seq\":1,\"app\":null,\"window\":{\"windowId\":1,\"title\":null,\"frame\":null,\"documentPath\":null,\"pageOrigin\":null,\"fullscreen\":false,\"anchorUrl\":\"https://github.com/a/b/pull/1\"},\"element\":null,\"cjkInputSource\":false,\"focusChangeEpoch\":1,\"elementHash\":null,\"veto\":\"blocked_app\"}"
+  debug_assert(parse_sensor_line(bad_veto_anchor) == None, "blocked_app veto must not carry anchorUrl")
+
+  let ok_veto_anchor = "{\"type\":\"focus\",\"seq\":1,\"app\":null,\"window\":{\"windowId\":1,\"title\":null,\"frame\":null,\"documentPath\":null,\"pageOrigin\":null,\"fullscreen\":false,\"anchorUrl\":\"https://github.com/a/b/pull/1\"},\"element\":null,\"cjkInputSource\":false,\"focusChangeEpoch\":1,\"elementHash\":null,\"veto\":\"not_allowlisted\"}"
+  debug_assert(parse_sensor_line(ok_veto_anchor).is_some(), "not_allowlisted veto may carry anchorUrl")
+
+  // 3. SensorSessionState: pre-auth non-hello disconnects immediately
+  let bad_sess = SensorSessionState::new(tok, 1000L)
+  let bad_fx = bad_sess.on_line("{\"type\":\"focus_moved\",\"focusChangeEpoch\":1}")
+  debug_assert(bad_fx == [SensorSessionEffect::Disconnect] && bad_sess.is_closed(), "pre-auth non-hello disconnects")
+
+  let wrong_tok_sess = SensorSessionState::new(tok, 1000L)
+  let wrong_fx = wrong_tok_sess.on_line("{\"type\":\"hello\",\"token\":\"ffffffffffffffffffffffffffffffff\",\"protocol\":2,\"pid\":77,\"accessibilityGranted\":true}")
+  debug_assert(wrong_fx == [SensorSessionEffect::Disconnect] && !wrong_tok_sess.is_admitted(), "wrong token disconnects")
+
+  // 4. Hello timeout (10s)
+  let timeout_sess = SensorSessionState::new(tok, 1000L)
+  debug_assert(timeout_sess.tick(10_999L).length() == 0, "before 10s no timeout")
+  let to_fx = timeout_sess.tick(11_000L)
+  debug_assert(to_fx.contains(SensorSessionEffect::Failed("hello_timeout")), "10s hello timeout fires")
+
+  // 5. Admitted session: unreadable focus emits unreadable_focus(), request timeout fires at 1s
+  let ok_sess = SensorSessionState::new(tok, 1000L)
+  debug_assert(ok_sess.on_line(hello_line) == [SensorSessionEffect::Admitted(77, true)], "valid hello admits")
+  let un_fx = ok_sess.on_line(bad_veto_val)
+  debug_assert(un_fx == [SensorSessionEffect::EmitFocus(unreadable_focus())], "unparseable focus line emits unreadable_focus")
+  let req = ok_sess.enqueue_request(2000L, fn(id) { MainToSensor::Sample(id) })
+  let req_id = match req {
+    Some((id, _)) => id
+    None => {
+      debug_assert(false, "sample request enqueued")
+      ""
+    }
+  }
+  debug_assert(ok_sess.tick(3000L) == [SensorSessionEffect::RequestTimedOut(req_id)], "1s request timeout fires")
+}
+
+test "proactivity FileCardHost wire contract: golden showProposals parity and generation isolation" {
+  // Golden case 3 (en: an R and a T row, with a discard's undo)
+  let en = proposal_labels("en")
+  let cmd_en = MainToFileCardHost::ShowProposals(ProactiveProposalsShow::{
+    items: [
+      ProactiveProposalFloatItem::{
+        id: "r-1#2",
+        mail_key: "r-1",
+        lane: ProposalLane::LaneR,
+        title: "Analytics chart CSV export",
+        subtitle: en.subtitle("slack", ProposalLane::LaneR, None),
+        primary_action_label: en.preview,
+        dismiss_label: en.dismiss,
+        draft_id: Some("draft-1"),
+        draft_rev: Some(2),
+        intent_epoch: "ie-1",
+        source_kind: "slack",
+        state: None,
+        status_text: None,
+        auto_dismiss_ms: Some(30000),
+      },
+      ProactiveProposalFloatItem::{
+        id: "t-1#0",
+        mail_key: "t-1",
+        lane: ProposalLane::LaneT,
+        title: "Invoice bulk export",
+        subtitle: en.subtitle("github", ProposalLane::LaneT, None),
+        primary_action_label: en.create_task,
+        dismiss_label: en.dismiss,
+        draft_id: None,
+        draft_rev: None,
+        intent_epoch: "ie-1",
+        source_kind: "github",
+        state: None,
+        status_text: None,
+        auto_dismiss_ms: Some(30000),
+      },
+    ],
+    undo_banner: Some(ProactiveProposalUndoBanner::{
+      draft_id: "draft-9",
+      draft_rev: 1,
+      row_generation: 3,
+      label: en.discarded,
+      undo_label: en.undo,
+      remaining_ms: 10000,
+    }),
+    anchor_rect: test_rect(1800.0, 40.0, 1200.0, 800.0),
+    target_window_number: 1,
+    appearance: "system",
+  })
+  let encoded_en = encode_main_to_file_card_host(cmd_en)
+  debug_assert(encoded_en.contains("\"subtitle\":\"PRD draft from Slack thread\""), "en R subtitle matches golden")
+  debug_assert(encoded_en.contains("\"subtitle\":\"Task from GitHub\""), "en T subtitle matches golden")
+  debug_assert(encoded_en.contains("\"label\":\"Draft discarded\",\"undoLabel\":\"Undo\""), "en undoBanner matches golden")
+  debug_assert(!encoded_en.contains("\"state\""), "optional None state omitted")
+  debug_assert(!encoded_en.contains("\"statusText\""), "optional None statusText omitted")
+  // Verify zh-CN spacing parity (`show-proposals.golden.jsonl` lines 8-13)
+  let zh = proposal_labels("zh-CN")
+  debug_assert(zh.subtitle("github", ProposalLane::LaneT, None) == "来自 GitHub 的任务", "zh GitHub T subtitle")
+  debug_assert(zh.subtitle("slack", ProposalLane::LaneR, None) == "根据 Slack 讨论起草的 PRD", "zh Slack R subtitle")
+  debug_assert(zh.subtitle("linear", ProposalLane::LaneT, None) == "来自 Linear 工单的任务", "zh Linear T subtitle")
+  debug_assert(zh.subtitle("github", ProposalLane::LaneT, Some(ProposalItemState::Applying)) == "正在创建任务…", "zh applying")
+  debug_assert(zh.subtitle("github", ProposalLane::LaneT, Some(ProposalItemState::Created)) == "任务已创建", "zh created")
+  debug_assert(zh.apply_failed("source_revoked") == "访问权限已撤销", "zh source_revoked")
+
+  // Host -> Main strict parsing
+  debug_assert(parse_file_card_host_line("{\"type\":\"ready\"}") == Some(FileCardHostMessage::Ready), "ready parses")
+  debug_assert(parse_file_card_host_line("{\"type\":\"ready\",\"bogus\":1}") == None, "extra key rejected")
+  let pa_line = "{\"type\":\"proposalAction\",\"action\":\"undo_discard\",\"draftId\":\"draft-9\",\"draftRev\":1,\"rowGeneration\":3}"
+  debug_assert(parse_file_card_host_line(pa_line).is_some(), "proposalAction undo_discard parses")
+
+  // Generation isolation & pre-ready queueing
+  let bridge = FileCardHostState::new()
+  let fx1 = bridge.send(cmd_en)
+  debug_assert(fx1 == [FileCardBridgeEffect::SpawnHost(1)], "spawns gen 1 and queues showProposals")
+  // Stale gen 0 ready ignored
+  debug_assert(bridge.on_stdout_line(0, "{\"type\":\"ready\"}").length() == 0, "stale gen ignored")
+  // Gen 1 ready flushes queued showProposals
+  let fx2 = bridge.on_stdout_line(1, "{\"type\":\"ready\"}")
+  debug_assert(fx2.length() == 1, "gen 1 ready flushes queued proposals")
+  // Quit bumps generation; late gen 1 event is dropped
+  let _ = bridge.send(MainToFileCardHost::Quit)
+  debug_assert(bridge.on_stdout_line(1, pa_line).length() == 0, "post-quit gen 1 event dropped")
+}
+
+test "proactivity 11 strong anchors: canonical keys and strict rejection boundaries" {
+  // 1. Slack (public channel + thread_ts)
+  debug_assert(
+    parse_strong_anchor("https://acme.slack.com/archives/C0123456/p1700000000123456") ==
+    AnchorParse::Accepted(StrongAnchor::{ anchor_type: AnchorType::Slack, key: "slack:acme/C0123456/1700000000.123456", document_edge: false }),
+    "slack permalink",
+  )
+  debug_assert(
+    parse_strong_anchor("https://acme.slack.com/archives/C0123456/p1700000000123456?thread_ts=1700000000.000100") ==
+    AnchorParse::Accepted(StrongAnchor::{ anchor_type: AnchorType::Slack, key: "slack:acme/C0123456/1700000000.000100", document_edge: false }),
+    "slack thread_ts query",
+  )
+  // Private Slack DM/group rejected
+  debug_assert(
+    parse_strong_anchor("https://acme.slack.com/archives/D0123456/p1700000000123456") ==
+    AnchorParse::Rejected(AnchorRejection::DmOrPrivateGroupOutOfScope),
+    "slack DM rejected",
+  )
+  debug_assert(
+    parse_strong_anchor("https://acme.slack.com/archives/G0123456/p1700000000123456") ==
+    AnchorParse::Rejected(AnchorRejection::DmOrPrivateGroupOutOfScope),
+    "slack private group rejected",
+  )
+  // 2 & 3. Feishu & Lark (including applink)
+  debug_assert(
+    parse_strong_anchor("https://team.feishu.cn/messenger/chat/oc_abc123/") ==
+    AnchorParse::Accepted(StrongAnchor::{ anchor_type: AnchorType::Feishu, key: "feishu:oc_abc123", document_edge: false }),
+    "feishu chat",
+  )
+  debug_assert(
+    parse_strong_anchor("https://applink.larksuite.com/client/message/open?id=om_xyz987") ==
+    AnchorParse::Accepted(StrongAnchor::{ anchor_type: AnchorType::Lark, key: "lark:om_xyz987", document_edge: false }),
+    "lark applink message",
+  )
+  // 4 & 5. GitHub & GitHub Actions run
+  debug_assert(
+    parse_strong_anchor("https://github.com/AFK-surf/Cue/pull/7519") ==
+    AnchorParse::Accepted(StrongAnchor::{ anchor_type: AnchorType::Github, key: "github:afk-surf/cue/pull/7519", document_edge: false }),
+    "github pull",
+  )
+  debug_assert(
+    parse_strong_anchor("https://github.com/AFK-surf/Cue/actions/runs/987654321") ==
+    AnchorParse::Accepted(StrongAnchor::{ anchor_type: AnchorType::GithubRun, key: "github_run:afk-surf/cue/987654321", document_edge: false }),
+    "github run",
+  )
+  // 6. Linear
+  debug_assert(
+    parse_strong_anchor("https://linear.app/Comma-Team/issue/eng-42/fix-bug") ==
+    AnchorParse::Accepted(StrongAnchor::{ anchor_type: AnchorType::Linear, key: "linear:comma-team/ENG-42", document_edge: false }),
+    "linear issue",
+  )
+  // 7. Notion (documentEdge = true)
+  debug_assert(
+    parse_strong_anchor("https://www.notion.so/workspace/Design-Doc-0123456789abcdef0123456789ABCDEF") ==
+    AnchorParse::Accepted(StrongAnchor::{ anchor_type: AnchorType::Notion, key: "notion:0123456789abcdef0123456789abcdef", document_edge: true }),
+    "notion page",
+  )
+  // 8. Google Drive / Docs (documentEdge = true)
+  debug_assert(
+    parse_strong_anchor("https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit") ==
+    AnchorParse::Accepted(StrongAnchor::{ anchor_type: AnchorType::Drive, key: "drive:1AbCdEfGhIjKlMnOpQrStUvWxYz", document_edge: true }),
+    "google docs",
+  )
+  debug_assert(
+    parse_strong_anchor("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view") ==
+    AnchorParse::Accepted(StrongAnchor::{ anchor_type: AnchorType::Drive, key: "drive:1AbCdEfGhIjKlMnOpQrStUvWxYz", document_edge: true }),
+    "google drive file",
+  )
+  // 9. Gmail
+  debug_assert(
+    parse_strong_anchor("https://mail.google.com/mail/u/0/#inbox/FMfcgzQXJwAbCdEf1234") ==
+    AnchorParse::Accepted(StrongAnchor::{ anchor_type: AnchorType::Gmail, key: "gmail:FMfcgzQXJwAbCdEf1234", document_edge: false }),
+    "gmail inbox thread",
+  )
+  // 10. Outlook
+  debug_assert(
+    parse_strong_anchor("https://outlook.office.com/mail/inbox/id/AAQkAGI2TG93AAA=") ==
+    AnchorParse::Accepted(StrongAnchor::{ anchor_type: AnchorType::Outlook, key: "outlook:AAQkAGI2TG93AAA=", document_edge: false }),
+    "outlook message",
+  )
+  // 11. Desktop Note
+  let note = make_desktop_note_anchor("com.apple.Notes", "Q4 PRD")
+  debug_assert(note.anchor_type == AnchorType::DesktopNote && note.key.starts_with("desktop_note:") && !note.document_edge, "desktop_note anchor")
+
+  // Rejection boundaries
+  debug_assert(parse_strong_anchor("not a url") == AnchorParse::Rejected(AnchorRejection::NotUrl), "not_url")
+  debug_assert(parse_strong_anchor("http://github.com/a/b/pull/1") == AnchorParse::Rejected(AnchorRejection::NotHttps), "not_https")
+  debug_assert(parse_strong_anchor("https://user:pass@github.com/a/b/pull/1") == AnchorParse::Rejected(AnchorRejection::Userinfo), "userinfo")
+  debug_assert(parse_strong_anchor("https://github.com:8443/a/b/pull/1") == AnchorParse::Rejected(AnchorRejection::Port), "non-default port")
+  debug_assert(parse_strong_anchor("https://example.com/a/b") == AnchorParse::Rejected(AnchorRejection::UnknownHost), "unknown_host")
+  debug_assert(parse_strong_anchor("https://mail.google.com/mail/u/0/#label/..%2Fsecret/FMfcgzQXJwAbCdEf1234") == AnchorParse::Rejected(AnchorRejection::BadPath), "traversal rejected")
+  debug_assert(parse_strong_anchor("https://team.feishu.cn/messenger\\chat/oc_abc123") == AnchorParse::Rejected(AnchorRejection::BadPath), "backslash rejected")
+}
+
+test "proactivity scope/veto chain and sensitive text redaction" {
+  let env = active_env()
+  let cfg = VetoSettings::{ blocked_app_bundle_ids: ["com.example.blocked"], blocked_window_patterns: ["Confidential"] }
+  // Eligible composer
+  debug_assert(evaluate_scope(test_focus("com.tinyspeck.slackmacgap"), env, cfg) == None, "eligible Slack composer")
+  // Built-in blocked + own bundle prefix + user blocked
+  debug_assert(evaluate_scope(test_focus("com.1password.1password"), env, cfg) == Some(VetoReason::FromSensor(SensorVeto::BlockedApp)), "1Password blocked")
+  debug_assert(evaluate_scope(test_focus("surf.comma.desktop"), env, cfg) == Some(VetoReason::FromSensor(SensorVeto::BlockedApp)), "own surf.comma.* blocked")
+  debug_assert(evaluate_scope(test_focus("com.example.blocked"), env, cfg) == Some(VetoReason::UserBlockedApp), "user blocked app")
+  // Fullscreen veto: non-composer apps stay vetoed; allowlisted chat composers are allowed
+  debug_assert(
+    evaluate_scope(test_focus("com.apple.QuickTimePlayerX", fullscreen=true), env, cfg) == Some(VetoReason::FromSensor(SensorVeto::Fullscreen)),
+    "fullscreen QuickTimePlayerX vetoed",
+  )
+  debug_assert(
+    anchor_vetoed(test_focus("com.apple.QuickTimePlayerX", fullscreen=true), env, cfg),
+    "fullscreen QuickTimePlayerX anchor vetoed",
+  )
+  debug_assert(
+    evaluate_scope(test_focus("com.google.Chrome", role=Some("AXTextArea"), fullscreen=true), env, cfg) == Some(VetoReason::FromSensor(SensorVeto::Fullscreen)),
+    "fullscreen Chrome vetoed",
+  )
+  debug_assert(
+    anchor_vetoed(test_focus("com.google.Chrome", role=Some("AXTextArea"), fullscreen=true), env, cfg),
+    "fullscreen Chrome anchor vetoed",
+  )
+  debug_assert(
+    evaluate_scope(test_focus("com.tinyspeck.slackmacgap", fullscreen=true), env, cfg) == None,
+    "fullscreen Slack allowed",
+  )
+  debug_assert(
+    !anchor_vetoed(test_focus("com.tinyspeck.slackmacgap", fullscreen=true), env, cfg),
+    "fullscreen Slack anchor allowed",
+  )
+  debug_assert(
+    evaluate_scope(test_focus("com.tencent.xinWeChat", fullscreen=true), env, cfg) == None,
+    "fullscreen WeChat allowed",
+  )
+  debug_assert(
+    !anchor_vetoed(test_focus("com.tencent.xinWeChat", fullscreen=true), env, cfg),
+    "fullscreen WeChat anchor allowed",
+  )
+  // Private window markers & user window pattern
+  debug_assert(evaluate_scope(test_focus("com.google.Chrome", title=Some("Docs - Incognito")), env, cfg) == Some(VetoReason::PrivateWindow), "incognito vetoed")
+  debug_assert(evaluate_scope(test_focus("com.google.Chrome", title=Some("隐私浏览")), env, cfg) == Some(VetoReason::PrivateWindow), "zh private vetoed")
+  debug_assert(evaluate_scope(test_focus("com.tinyspeck.slackmacgap", title=Some("Q4 Confidential Budget")), env, cfg) == Some(VetoReason::UserBlockedWindow), "user blocked window")
+  // Browser single-line TextField vetoed; Mail WebArea allowed
+  debug_assert(evaluate_scope(test_focus("com.google.Chrome", role=Some("AXTextField")), env, cfg) == Some(VetoReason::NonChatField), "browser single-line vetoed")
+  debug_assert(evaluate_scope(test_focus("com.apple.mail", role=Some("AXWebArea")), env, cfg) == None, "Mail AXWebArea allowed")
+  // Tiny field (< 140x22) and top chrome strip (< 72pt)
+  debug_assert(evaluate_scope(test_focus("com.tinyspeck.slackmacgap", elem_frame=Some(test_rect(20.0, 600.0, 139.0, 30.0))), env, cfg) == Some(VetoReason::ChromeOrTinyField), "width < 140 vetoed")
+  debug_assert(evaluate_scope(test_focus("com.tinyspeck.slackmacgap", elem_frame=Some(test_rect(20.0, 600.0, 300.0, 21.0))), env, cfg) == Some(VetoReason::ChromeOrTinyField), "height < 22 vetoed")
+  debug_assert(evaluate_scope(test_focus("com.tinyspeck.slackmacgap", elem_frame=Some(test_rect(20.0, 50.0, 300.0, 30.0))), env, cfg) == Some(VetoReason::ChromeOrTinyField), "top 72pt chrome vetoed")
+  // #7538: a tall multiline AXTextArea near the window's top (Notes: window y 38, body y 86, 680 high) is no chrome;
+  // a short one there still is.
+  let notes_body = test_focus(
+    "com.apple.Notes",
+    title=Some("App Idea"),
+    value=Some("我想开发一个 app"),
+    win_frame=Some(test_rect(0.0, 38.0, 1000.0, 800.0)),
+    elem_frame=Some(test_rect(260.0, 86.0, 700.0, 680.0)),
+  )
+  debug_assert(evaluate_scope(notes_body, env, cfg) == None, "tall Notes body near the top allowed")
+  debug_assert(
+    evaluate_scope(test_focus("com.apple.Notes", value=Some("search"), win_frame=Some(test_rect(0.0, 38.0, 1000.0, 800.0)), elem_frame=Some(test_rect(260.0, 86.0, 320.0, 32.0))), env, cfg) ==
+    Some(VetoReason::ChromeOrTinyField),
+    "short top AXTextArea still chrome",
+  )
+  debug_assert(
+    evaluate_scope(test_focus("com.apple.Notes", role=Some("AXTextField"), win_frame=Some(test_rect(0.0, 38.0, 1000.0, 800.0)), elem_frame=Some(test_rect(260.0, 86.0, 700.0, 680.0))), env, cfg) ==
+    Some(VetoReason::ChromeOrTinyField),
+    "a tall AXTextField at the top is not exempt",
+  )
+  // #7538 `cardPlacementFor`: inside a tall editor outside the chat apps, around its text; a tall chat composer keeps
+  // the card beside it; a thread a non-allowlisted app shows and a web-area composer take it inside.
+  let text_bounds = test_rect(280.0, 120.0, 400.0, 180.0)
+  let with_bounds = fn(f : SensorFocus) -> SensorFocus {
+    match f.element {
+      Some(el) => SensorFocus::{ ..f, element: Some(SensorElement::{ ..el, text_bounds: Some(text_bounds) }) }
+      None => f
+    }
+  }
+  debug_assert(
+    card_placement_for(with_bounds(notes_body)) == Some(FileCardPlacement::{ kind: "inside", avoid_rect: Some(text_bounds) }),
+    "tall Notes body: inside, around its text",
+  )
+  debug_assert(
+    card_placement_for(with_bounds(test_focus("com.apple.Notes", elem_frame=Some(test_rect(260.0, 300.0, 700.0, 239.0))))) == None,
+    "an AXTextArea under 240 high: beside",
+  )
+  debug_assert(
+    card_placement_for(with_bounds(test_focus("com.tinyspeck.slackmacgap", elem_frame=Some(test_rect(260.0, 200.0, 700.0, 280.0))))) == None,
+    "tall Slack composer: beside",
+  )
+  debug_assert(
+    card_placement_for(test_focus("com.apple.Notes", veto=Some(SensorVeto::NotAllowlisted))) == Some(FileCardPlacement::{ kind: "inside", avoid_rect: None }),
+    "not allowlisted: inside",
+  )
+  debug_assert(
+    card_placement_for(with_bounds(test_focus("com.apple.mail", role=Some("AXWebArea")))) == Some(FileCardPlacement::{ kind: "inside", avoid_rect: Some(text_bounds) }),
+    "Mail web-area composer: inside, around its text",
+  )
+  // Sensitive text redaction
+  let dirty = "Email lin@example.com with Bearer abcdef123456 and key sk_live_1234567890abcdef1234 and call +1 415-555-0199"
+  let clean = redact_sensitive_text(dirty)
+  debug_assert(!clean.contains("lin@example.com") && clean.contains("[email]"), "email redacted")
+  debug_assert(!clean.contains("abcdef123456") && clean.contains("[token]"), "bearer redacted")
+  debug_assert(!clean.contains("sk_live_") && clean.contains("[secret]"), "api key redacted")
+  debug_assert(!clean.contains("415-555-0199") && clean.contains("[phone]"), "phone redacted")
+}
+
+test "proactivity safe paste: 5 TOCTOU checks downgrade and U+FFFC draft confirmation" {
+  let focus0 = test_focus("com.tinyspeck.slackmacgap", value=Some("see attached "))
+  let sk = scope_key(focus0, 1, 1)
+  let stat0 = HotFileStat::{ inode_key: "dev1:ino99", mtime_ms: 10000L, size_bytes: 2048L }
+  let card = ShownCardBinding::{
+    card_id: "card-1",
+    path: "/Users/lin/Downloads/report.pdf",
+    file_name: "report.pdf",
+    stat: stat0,
+    scope_key: sk,
+    window_id: 42,
+    pid: 1001,
+    app_bundle_id: "com.tinyspeck.slackmacgap",
+    element_hash: Some(999L),
+    clipboard_change_count: Some(7),
+    focus_at_show: focus0,
+    auth_epoch_at_show: 1,
+  }
+  // All 5 pass -> PostPaste
+  match evaluate_attach_toctou("r1", card, Some(focus0), Some(sk), Some(stat0), Some(7)) {
+    AttachDecision::PostPaste(MainToSensor::PasteFile("r1", "/Users/lin/Downloads/report.pdf", 1001, 42, eh, 1, 7)) if eh == 999L => ()
+    _ => debug_assert(false, "expected PostPaste when all 5 checks pass")
+  }
+  // Check 1: window changed -> downgrade
+  let diff_win = test_focus("com.tinyspeck.slackmacgap", win_id=Some(99))
+  match evaluate_attach_toctou("r1", card, Some(diff_win), Some(sk), Some(stat0), Some(7)) {
+    AttachDecision::DowngradeToCopy(fs) => debug_assert(fs.contains(LivenessFailure::WindowChanged), "window_changed")
+    _ => debug_assert(false, "expected downgrade on window change")
+  }
+  // Check 2: scope changed -> downgrade
+  match evaluate_attach_toctou("r1", card, Some(focus0), Some("other-scope"), Some(stat0), Some(7)) {
+    AttachDecision::DowngradeToCopy(fs) => debug_assert(fs.contains(LivenessFailure::ScopeChanged), "scope_changed")
+    _ => debug_assert(false, "expected downgrade on scope change")
+  }
+  // Check 3: not editable -> downgrade
+  let ro = test_focus("com.tinyspeck.slackmacgap", editable=false)
+  match evaluate_attach_toctou("r1", card, Some(ro), Some(sk), Some(stat0), Some(7)) {
+    AttachDecision::DowngradeToCopy(fs) => debug_assert(fs.contains(LivenessFailure::NotEditable), "not_editable")
+    _ => debug_assert(false, "expected downgrade on not editable")
+  }
+  // Check 4: file mtime changed -> downgrade
+  let stat1 = HotFileStat::{ inode_key: "dev1:ino99", mtime_ms: 10001L, size_bytes: 2048L }
+  match evaluate_attach_toctou("r1", card, Some(focus0), Some(sk), Some(stat1), Some(7)) {
+    AttachDecision::DowngradeToCopy(fs) => debug_assert(fs.contains(LivenessFailure::FileChanged), "file_changed")
+    _ => debug_assert(false, "expected downgrade on file change")
+  }
+  // Check 5: clipboard changed -> downgrade
+  match evaluate_attach_toctou("r1", card, Some(focus0), Some(sk), Some(stat0), Some(8)) {
+    AttachDecision::DowngradeToCopy(fs) => debug_assert(fs.contains(LivenessFailure::ClipboardChanged), "clipboard_changed")
+    _ => debug_assert(false, "expected downgrade on clipboard change")
+  }
+  // Draft confirmation via U+FFFC
+  let confirm = SafePasteConfirm::new(focus0, "report.pdf", "snap-1", 8, 5000L)
+  debug_assert(confirm.step(5250L, Some(8), Some(focus0)) == PasteConfirmStep::KeepPolling, "keep polling before U+FFFC")
+  let after_fffc = test_focus("com.tinyspeck.slackmacgap", value=Some("see attached \u{FFFC}"))
+  debug_assert(confirm.step(5500L, Some(8), Some(after_fffc)) == PasteConfirmStep::RestoreNow("snap-1"), "U+FFFC confirms draft and restores clipboard")
+  debug_assert(confirm.step(5500L, Some(9), Some(after_fffc)) == PasteConfirmStep::DiscardNow("snap-1"), "external clipboard write discards snapshot instead of restoring")
+  debug_assert(confirm.step(6500L, Some(8), Some(focus0)) == PasteConfirmStep::DiscardNow("snap-1"), "timeout discards snapshot")
+}
+
+test "proactivity governance, arbiter, and Slack 403 TTL cache" {
+  let gov = ProactivityGovernance::new(1_700_000_000_000L)
+  let dk = DismissKey::{ auth_epoch: 0, app_bundle_id: "com.tinyspeck.slackmacgap", peer_hash: "p1", canonical_path: "/tmp/a.pdf", window_id: Some(1) }
+  // 3 rejections -> 7 day mute
+  debug_assert(!gov.record_rejected(dk, "Slack", true, 1_700_000_000_000L), "1st reject")
+  debug_assert(gov.show_blocked("com.tinyspeck.slackmacgap", 1_700_000_001_000L) == Some(ShowBlockReason::Cooldown), "30m cooldown")
+  debug_assert(!gov.record_rejected(dk, "Slack", true, 1_700_002_000_000L), "2nd reject")
+  debug_assert(gov.record_rejected(dk, "Slack", true, 1_700_004_000_000L), "3rd reject triggers 7d mute")
+  debug_assert(gov.show_blocked("com.tinyspeck.slackmacgap", 1_700_004_001_000L) == Some(ShowBlockReason::Muted), "muted for 7d")
+  // Persistence roundtrip
+  let raw = encode_persisted_governance(gov.persisted(1_700_004_001_000L))
+  let parsed_mutes = match parse_persisted_governance(raw) {
+    Some(p) => p.mutes.length()
+    None => -1
+  }
+  debug_assert(parsed_mutes == 1, "persisted mute roundtrips")
+  // Auth epoch bump clears dismissals but keeps mutes
+  let _ = gov.bump_auth_epoch()
+  debug_assert(!gov.is_dismissed(dk, 1_700_004_001_000L), "dismissals cleared on auth epoch bump")
+  debug_assert(gov.show_blocked("com.tinyspeck.slackmacgap", 1_700_004_001_000L) == Some(ShowBlockReason::Muted), "mutes survive auth epoch bump")
+  debug_assert(gov.unmute("com.tinyspeck.slackmacgap"), "unmute succeeds")
+
+  // Arbiter hierarchy: explicit > file card > proposal float
+  let arb = ActiveProposalArbiter::new()
+  arb.set_proposal_float_visible(true)
+  let (v1, preempt1) = arb.request_file_card()
+  debug_assert(v1 == ArbiterVerdict::Show && preempt1, "file card preempts proposal float")
+  debug_assert(arb.request_proposal_float() == ArbiterVerdict::Suppressed, "proposal float suppressed while file card visible")
+  let (hide_fc, _) = arb.set_explicit("quick_chat", true)
+  debug_assert(hide_fc, "explicit surface preempts file card")
+
+  // Slack 403 TTL = 60s vs transient error = 30s
+  let sc = SlackResolveCache::new()
+  sc.record_denied_403("T1/C1", 1000L)
+  debug_assert(sc.lookup("T1/C1", 60_999L) == Some(SlackCacheEntry::BackoffUntil(61_000L)), "403 held for 60s")
+  debug_assert(sc.lookup("T1/C1", 61_000L) == None, "403 expires at 60s")
+  sc.record_transient_failure("T1/C2", 1000L)
+  debug_assert(sc.lookup("T1/C2", 30_999L) == Some(SlackCacheEntry::BackoffUntil(31_000L)), "transient held for 30s")
+  debug_assert(sc.lookup("T1/C2", 31_000L) == None, "transient expires at 30s")
+}
+
+test "proactivity service: Lane R claim backoff, 409 open existing task, discard/undo, #7519 diag, and non-macOS no-op" {
+  // 1. Non-macOS (supported=false) is a clean zero-effect no-op
+  let win_svc = ProactivityService::new(false, 1000L)
+  let mut cfg = default_proactivity_config()
+  cfg = ProactivityConfig::{
+    ..cfg,
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    workspace_id: "ws-1",
+    session_id: "sess-1",
+    device_id: "dev-1",
+    sole_member_personal: true,
+    automatic_messages: true,
+  }
+  debug_assert(win_svc.sync_config(cfg).length() == 0, "non-macOS emits zero effects")
+  debug_assert(!win_svc.want_sensor() && !win_svc.proposals_enabled(), "non-macOS stays disabled")
+
+  // 2. macOS orchestration
+  let svc = ProactivityService::new(true, 1000L)
+  let start_fx = svc.sync_config(cfg)
+  debug_assert(start_fx.contains(ProactivityEffect::StartSensor), "enabling proactivity starts sensor")
+  let adm_fx = svc.on_sensor_admitted(1_000L)
+  debug_assert(adm_fx.length() == 1, "admitted sensor receives configure")
+  let _ = svc.on_sensor_event(SensorToMain::Environment(false, true, false, true, false), 1100L)
+
+  // Focus on GitHub PR + deduplicated #7519 focus diag
+  let gh_focus = test_focus("com.google.Chrome", role=Some("AXTextArea"), anchor_url=Some("https://github.com/AFK-surf/Cue/pull/7519"))
+  let f1 = svc.on_sensor_event(SensorToMain::Focus(gh_focus), 2000L)
+  let mut diag_count = 0
+  for e in f1 {
+    match e {
+      ProactivityEffect::LogDiag(d) if d.event == "focus" => diag_count = diag_count + 1
+      _ => ()
+    }
+  }
+  debug_assert(diag_count == 1, "#7519 focus diag emitted once")
+  let f2 = svc.on_sensor_event(SensorToMain::Focus(gh_focus), 2500L)
+  let mut diag_count2 = 0
+  for e in f2 {
+    match e {
+      ProactivityEffect::LogDiag(d) if d.event == "focus" => diag_count2 = diag_count2 + 1
+      _ => ()
+    }
+  }
+  debug_assert(diag_count2 == 0, "#7519 duplicate focus diag suppressed")
+
+  // Idle pause at +45s triggers anchor-trigger + claim
+  let idle_fx = svc.tick(47_000L)
+  let mut has_trigger = false
+  for e in idle_fx {
+    match e {
+      ProactivityEffect::CallAnchorTrigger("ws-1", AnchorType::Github, "github:afk-surf/cue/pull/7519", BreakpointKind::IdlePause, _) => has_trigger = true
+      _ => ()
+    }
+  }
+  debug_assert(has_trigger, "45s idle pause triggers anchor-trigger")
+
+  // Async Lane R draft lease: trigger returns ok=true, lane=R, proposal=None -> schedules same-visit claim at +4s
+  let gh_anchor = StrongAnchor::{ anchor_type: AnchorType::Github, key: "github:afk-surf/cue/pull/7519", document_edge: false }
+  let _ = svc.on_trigger_answer(
+    gh_anchor,
+    BreakpointKind::IdlePause,
+    svc.governance.auth_epoch,
+    TriggerAnswer::{ ok: true, skipped_reason: None, lane: Some(ProposalLane::LaneR), root_key: Some("rk-1"), proposal: None },
+    47_100L,
+  )
+  debug_assert(svc.tick(51_000L).length() == 0, "no claim before 4s backoff")
+  let claim_fx = svc.tick(51_100L)
+  let mut has_claim = false
+  for e in claim_fx {
+    match e {
+      ProactivityEffect::CallClaimProposal("ws-1", AnchorType::Github, "github:afk-surf/cue/pull/7519", _) => has_claim = true
+      _ => ()
+    }
+  }
+  debug_assert(has_claim, "Lane R same-visit claim fires at +4s")
+
+  // Claim delivers a Lane T proposal; user clicks Apply -> server returns 409 already_accepted -> opens existing task
+  let prop = ProposalWire::{
+    key: "t-1",
+    lane: ProposalLane::LaneT,
+    root_key: "rk-1",
+    intent_epoch: "ie-1",
+    draft_id: None,
+    draft_rev: None,
+    title: "Fix AX lifecycle",
+    source_kind: Some(AnchorType::Github),
+    expires_at_ms: 120_000L,
+    require_at_anchor: false,
+  }
+  let show_fx = svc.on_trigger_answer(
+    gh_anchor,
+    BreakpointKind::IdlePause,
+    svc.governance.auth_epoch,
+    TriggerAnswer::{ ok: true, skipped_reason: None, lane: Some(ProposalLane::LaneT), root_key: Some("rk-1"), proposal: Some(prop) },
+    51_200L,
+  )
+  debug_assert(show_fx.length() == 1 && svc.shown_proposal_items().length() == 1, "proposal shown")
+  let apply_fx = svc.on_file_card_host_event(
+    FileCardHostMessage::ProposalAction(ProposalActionEvent::{
+      action: ProposalActionKind::Apply,
+      item_id: Some("t-1#0"),
+      mail_key: Some("t-1"),
+      draft_id: None,
+      draft_rev: None,
+      row_generation: None,
+    }),
+    51_300L,
+  )
+  debug_assert(apply_fx.length() >= 2, "apply transitions row to applying and calls API")
+  // 409 already_accepted from window opens existing task immediately
+  let res_409_win = svc.on_apply_task_result(
+    "t-1",
+    None,
+    svc.governance.auth_epoch,
+    false,
+    ApplyTaskResult::AlreadyAccepted409("task-99", "grp-7", "conv-88"),
+    51_400L,
+  )
+  debug_assert(
+    res_409_win.contains(ProactivityEffect::OpenTask(MadeTask::{ workspace_id: "ws-1", group_id: Some("grp-7"), conversation_id: "conv-88" })),
+    "409 already_accepted recovers and opens existing task",
+  )
+
+  // Discard -> undo banner -> undo_discard -> re-opens draft preview
+  let disc_fx = svc.on_draft_discarded("draft-9", 1, 3, 10_000L, 52_000L)
+  debug_assert(svc.has_undo_banner() && disc_fx.length() == 1, "undo banner shown")
+  let undo_act = svc.on_file_card_host_event(
+    FileCardHostMessage::ProposalAction(ProposalActionEvent::{
+      action: ProposalActionKind::UndoDiscard,
+      item_id: None,
+      mail_key: None,
+      draft_id: Some("draft-9"),
+      draft_rev: Some(1),
+      row_generation: Some(3),
+    }),
+    53_000L,
+  )
+  debug_assert(undo_act == [ProactivityEffect::CallUndoDiscard("ws-1", "draft-9", 3)], "undo_discard calls API")
+  let undo_done = svc.on_undo_discard_result("draft-9", Some(1), true, 53_100L)
+  debug_assert(!svc.has_undo_banner() && undo_done.contains(ProactivityEffect::OpenDraftPreview("draft-9", Some(1))), "undo clears banner and re-opens preview")
+}
+
+test "proactivity P0 #1/#3/P1: CSPRNG token fail-closed, 0700 socket path, app bundle resolution, cold-start helper race, and prefs" {
+  // P0 #1: real OS CSPRNG produces a 64-char hex token
+  let tok = os_random_hex(32)
+  debug_assert(tok.length() == 64, "os_random_hex(32) returns 64 hex chars")
+
+  // Fail-closed when CSPRNG returns empty string
+  let (fc_w, _fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let (s_w, s_ctx) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
+  let host_bad_rng = ProactivityHost::new(Some(fc_w), Some(s_w), supported=true, now_ms=fn() { 1000L }, random_hex=fn(_) { "" })
+  host_bad_rng.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  let cfg_on = ProactivityConfig::{
+    ..default_proactivity_config(),
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    workspace_id: "ws-1",
+    session_id: "sess-1",
+    device_id: "dev-1",
+    sole_member_personal: true,
+    automatic_messages: true,
+  }
+  host_bad_rng.apply_service_effects(host_bad_rng.service.sync_config(cfg_on))
+  debug_assert(host_bad_rng.active_sensor.is_none(), "empty CSPRNG fails closed without starting sensor")
+  host_bad_rng.dispose()
+  debug_assert(s_ctx.recv().is_none(), "no Start command sent when CSPRNG failed")
+
+  // P0 #3: app bundle fallback never passes bare binary to /usr/bin/open
+  debug_assert(resolve_sensor_app_bundle_fallback("/Applications/Comma.app/Contents/Resources/CommaComputerUseHelper.app") == Some("/Applications/Comma.app/Contents/Resources/CommaComputerUseHelper.app"), ".app kept")
+  debug_assert(resolve_sensor_app_bundle_fallback("/Applications/Comma.app/Contents/Resources/CommaComputerUseHelper.app/Contents/MacOS/CommaComputerUseDaemon") == Some("/Applications/Comma.app/Contents/Resources/CommaComputerUseHelper.app"), "executable inside .app stripped to .app")
+  debug_assert(resolve_sensor_app_bundle_fallback("/usr/local/bin/CommaComputerUseDaemon") == None, "bare binary rejected without --prepare-app")
+
+  // P0 #3: cold-start race — config enabled BEFORE helpers finish probing, then set_helper_paths auto-starts sensor
+  let (fc_w2, _fc_ctx2) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let (s_w2, s_ctx2) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
+  let host_race = ProactivityHost::new(Some(fc_w2), Some(s_w2), supported=true, now_ms=fn() { 1000L })
+  host_race.apply_service_effects(host_race.service.sync_config(cfg_on))
+  debug_assert(host_race.active_sensor.is_none(), "waiting for helper probe")
+  host_race.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  debug_assert(host_race.active_sensor.is_some(), "set_helper_paths auto-starts waiting sensor")
+  match s_ctx2.recv() {
+    Some(SensorWorkerCmd::Start(1, "/App/CommaComputerUseHelper.app", token, _)) => {
+      debug_assert(token.length() == 64, "sensor started with CSPRNG token")
+    }
+    _ => debug_assert(false, "expected SensorWorkerCmd::Start")
+  }
+  host_race.dispose()
+
+  // P1: appearance and list pref parsing
+  debug_assert(proactivity_appearance_of(comma_app_state::ThemeChoice::Dark) == "dark", "dark theme")
+  debug_assert(proactivity_appearance_of(comma_app_state::ThemeChoice::SignalLight) == "light", "light theme")
+  debug_assert(proactivity_appearance_of(comma_app_state::ThemeChoice::Default) == "system", "default -> system")
+  debug_assert(parse_proactivity_list_pref("[\"com.a\",\"com.b\",\"com.a\"]") == ["com.a", "com.b"], "JSON array deduped")
+  debug_assert(parse_proactivity_list_pref("secret, bank\nsecret") == ["secret", "bank"], "comma/newline list deduped")
+}
+
+test "proactivity P0 #2 E2E: Focus -> Anchor -> HTTP Trigger -> showProposals -> Apply -> 409 AlreadyAccepted -> OpenTask" {
+  let (fc_w, fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let (s_w, s_ctx) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
+  let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let mut clock_ms = 1_000L
+  let host = ProactivityHost::new(Some(fc_w), Some(s_w), api_worker=Some(api_w), supported=true, now_ms=fn() { clock_ms })
+  let opened : Array[MadeTask] = []
+  host.set_on_open_task(fn(t : MadeTask) { opened.push(t) })
+  host.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  let cfg = ProactivityConfig::{
+    ..default_proactivity_config(),
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    workspace_id: "ws-e2e",
+    session_id: "sess-1",
+    device_id: "dev-mac-1",
+    sole_member_personal: true,
+    automatic_messages: true,
+  }
+  host.apply_service_effects(host.service.sync_config(cfg))
+
+  // 1. Sensor starts & authenticates via hello
+  let sensor_tok = match s_ctx.recv() {
+    Some(SensorWorkerCmd::Start(1, _, tok, _)) => tok
+    _ => {
+      debug_assert(false, "sensor start expected")
+      ""
+    }
+  }
+  s_ctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"hello\",\"token\":\"" + sensor_tok + "\",\"protocol\":2,\"pid\":88,\"accessibilityGranted\":true}"))
+  s_ctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"environment\",\"locked\":false,\"sessionActive\":true,\"screenSharing\":false,\"accessibilityGranted\":true,\"computerUseActive\":false}"))
+  // 2. Focus on GitHub PR
+  clock_ms = 2_000L
+  s_ctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"focus\",\"seq\":1,\"app\":{\"bundleId\":\"com.google.Chrome\",\"name\":\"Chrome\",\"pid\":200},\"window\":{\"windowId\":55,\"title\":\"PR #7519\",\"frame\":{\"x\":0,\"y\":0,\"width\":1200,\"height\":800},\"documentPath\":null,\"pageOrigin\":null,\"fullscreen\":false,\"anchorUrl\":\"https://github.com/AFK-surf/Cue/pull/7519\"},\"element\":{\"role\":\"AXTextArea\",\"subrole\":null,\"editable\":true,\"value\":\"review\",\"frame\":{\"x\":20,\"y\":600,\"width\":400,\"height\":60},\"markedTextLength\":0},\"cjkInputSource\":false,\"focusChangeEpoch\":1,\"elementHash\":123,\"veto\":null}"))
+  host.drain()
+
+  // 3. Advance 45s -> idle_pause -> api_worker receives ClaimProposal + AnchorTrigger
+  clock_ms = 47_500L
+  host.drain()
+  let mut got_trigger = false
+  for _ in 0..<2 {
+    match api_ctx.recv() {
+      Some(cmd) => {
+        let (method, path, _body) = encode_proactivity_api_request(cmd)
+        debug_assert(method == "POST", "POST method")
+        if path == "/v1/comma/proactive/anchor-trigger" {
+          got_trigger = true
+          let resp_json = "{\"ok\":true,\"proposal\":{\"key\":\"t-7519\",\"lane\":\"T\",\"root_key\":\"rk-7519\",\"intent_epoch\":\"ie-1\",\"title\":\"Fix AX lifecycle\",\"source_kind\":\"github\",\"expires_at_ms\":180000}}"
+          match interpret_proactivity_api_response(cmd, 200, resp_json) {
+            Some(ev) => api_ctx.emit(ev)
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  debug_assert(got_trigger, "AnchorTrigger HTTP command dispatched to api_worker")
+
+  // 4. Drain API result -> FileCardHost spawned & receives showProposals upon ready
+  clock_ms = 47_600L
+  host.drain()
+  let fc_link = match fc_ctx.recv() {
+    Some(FileCardWorkerCmd::Run(1, "/App/ProactiveFileCardHost", link)) => link
+    _ => {
+      debug_assert(false, "FileCardHost should spawn")
+      ProactivityChildLink::new([])
+    }
+  }
+  fc_ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"ready\"}"))
+  host.drain()
+  let sent_lines = fc_link.take()
+  debug_assert(sent_lines.length() == 1 && sent_lines[0].contains("\"type\":\"showProposals\"") && sent_lines[0].contains("\"mailKey\":\"t-7519\""), "showProposals written to FileCardHost")
+
+  // 5. User clicks Apply -> api_worker receives ApplyTask -> server returns 409 already_accepted
+  fc_ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"proposalAction\",\"action\":\"apply\",\"itemId\":\"t-7519#0\",\"mailKey\":\"t-7519\"}"))
+  clock_ms = 48_000L
+  host.drain()
+  match api_ctx.recv() {
+    Some(cmd) => {
+      let (_, path, _) = encode_proactivity_api_request(cmd)
+      debug_assert(path == "/v1/comma/proactive/proposals/t-7519/apply", "ApplyTask path exact")
+      let body_409 = "{\"error\":\"already_accepted\",\"task_id\":\"task-409\",\"group_id\":\"grp-409\",\"conversation_id\":\"conv-409\"}"
+      match interpret_proactivity_api_response(cmd, 409, body_409) {
+        Some(ev) => api_ctx.emit(ev)
+        None => debug_assert(false, "409 must emit ApplyTaskDone")
+      }
+    }
+    None => debug_assert(false, "ApplyTask command expected")
+  }
+  clock_ms = 48_100L
+  host.drain()
+
+  // 6. User clicks created row -> OpenTask fires with recovered 409 coordinates!
+  fc_ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"proposalAction\",\"action\":\"open_task\",\"itemId\":\"t-7519#0\",\"mailKey\":\"t-7519\"}"))
+  clock_ms = 48_200L
+  host.drain()
+  debug_assert(
+    opened == [MadeTask::{ workspace_id: "ws-e2e", group_id: Some("grp-409"), conversation_id: "conv-409" }],
+    "409 already_accepted opens existing task end-to-end",
+  )
+  host.dispose()
+}
+
+fn scheduled_restart(fx : Array[ProactivityEffect]) -> Option[(Int, Int64)] {
+  for e in fx {
+    match e {
+      ProactivityEffect::ScheduleSensorRestart(token, delay) => return Some((token, delay))
+      _ => ()
+    }
+  }
+  None
+}
+
+fn restart_cfg() -> ProactivityConfig {
+  ProactivityConfig::{
+    ..default_proactivity_config(),
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    workspace_id: "ws-1",
+    session_id: "sess-1",
+    device_id: "dev-1",
+    sole_member_personal: true,
+    automatic_messages: true,
+  }
+}
+
+test "proactivity P1-5: a closed sensor restarts after 5s, at most 3 times; only a sensor up 30s clears the count" {
+  let svc = ProactivityService::new(true, 0L)
+  debug_assert(svc.sync_config(restart_cfg()).contains(ProactivityEffect::StartSensor), "sensor wanted: started")
+  let mut now = 1_000L
+  // 1. Three quick deaths (hello timeout or crash) each schedule one restart, 5s later
+  for i in 0..<MAX_SENSOR_RESTARTS {
+    let _ = svc.on_sensor_admitted(now)
+    let fx = svc.on_sensor_closed(now + 100L)
+    match scheduled_restart(fx) {
+      Some((token, delay)) => {
+        debug_assert(delay == SENSOR_RESTART_DELAY_MS, "restart waits SENSOR_RESTART_DELAY_MS (5s)")
+        debug_assert(svc.on_sensor_restart_due(token - 1) == [], "a stale delay starts nothing")
+        debug_assert(svc.on_sensor_restart_due(token) == [ProactivityEffect::StartSensor], "restart " + i.to_string() + " starts the sensor")
+        debug_assert(svc.on_sensor_restart_due(token) == [], "a delay fires once")
+      }
+      None => debug_assert(false, "death " + i.to_string() + " schedules a restart")
+    }
+    now = now + SENSOR_RESTART_DELAY_MS + 1_000L
+  }
+  // 2. The fourth death in a row: the restarts are used up
+  let _ = svc.on_sensor_admitted(now)
+  debug_assert(scheduled_restart(svc.on_sensor_closed(now + 100L)) is None, "4th death: MAX_SENSOR_RESTARTS (3) used up")
+
+  // 3. Turning suggestions off and on clears the count (Electron's #stop)
+  let off = svc.sync_config(ProactivityConfig::{ ..restart_cfg(), sensor_enabled: false })
+  debug_assert(off.contains(ProactivityEffect::StopSensor), "off stops")
+  debug_assert(svc.sync_config(restart_cfg()).contains(ProactivityEffect::StartSensor), "on starts again")
+  now = now + 1_000L
+  for _ in 0..<MAX_SENSOR_RESTARTS {
+    let _ = svc.on_sensor_admitted(now)
+    match scheduled_restart(svc.on_sensor_closed(now + 100L)) {
+      Some((token, _)) => { let _ = svc.on_sensor_restart_due(token) }
+      None => debug_assert(false, "count cleared by off/on")
+    }
+    now = now + SENSOR_RESTART_DELAY_MS + 1_000L
+  }
+  // 4. A sensor that stayed up SENSOR_STABLE_MS clears the count, so the next death restarts again
+  let _ = svc.on_sensor_admitted(now)
+  debug_assert(scheduled_restart(svc.on_sensor_closed(now + SENSOR_STABLE_MS)) is Some(_), "stable sensor's death restarts")
+  // 5. Paused while the delay runs: the restart is dropped
+  let paused = svc.sync_config(ProactivityConfig::{ ..restart_cfg(), paused: true })
+  debug_assert(paused.contains(ProactivityEffect::StopSensor) || scheduled_restart(paused) is None, "paused")
+  let _ = svc.sync_config(restart_cfg())
+  let _ = svc.on_sensor_admitted(now)
+  match scheduled_restart(svc.on_sensor_closed(now + 200L)) {
+    Some((token, _)) => {
+      let _ = svc.sync_config(ProactivityConfig::{ ..restart_cfg(), paused: true })
+      debug_assert(svc.on_sensor_restart_due(token) == [], "paused during the delay: no restart")
+    }
+    None => debug_assert(false, "after resume a death restarts")
+  }
+  // 6. Not supported: nothing
+  let win = ProactivityService::new(false, 0L)
+  let _ = win.sync_config(restart_cfg())
+  debug_assert(win.on_sensor_closed(1_000L) == [], "non-macOS: no restart")
+}
+
+test "proactivity P1-5 E2E: hello_timeout and a crash restart the sensor through the worker, 3 times at most" {
+  let (fc_w, _fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let (s_w, s_ctx) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
+  let mut clock_ms = 1_000L
+  let host = ProactivityHost::new(Some(fc_w), Some(s_w), supported=true, now_ms=fn() { clock_ms })
+  host.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  host.apply_service_effects(host.service.sync_config(restart_cfg()))
+  for round in 1..<5 {
+    let (gen, tok) = match s_ctx.recv() {
+      Some(SensorWorkerCmd::Start(g, "/App/CommaComputerUseHelper.app", t, _)) => (g, t)
+      _ => {
+        debug_assert(false, "round " + round.to_string() + ": sensor start expected")
+        (0, "")
+      }
+    }
+    debug_assert(gen == round && host.active_sensor.is_some(), "round " + round.to_string() + " starts generation " + round.to_string())
+    if round == 1 {
+      // The daemon said hello, then crashed.
+      s_ctx.emit(SensorWorkerEv::Line(gen, "{\"type\":\"hello\",\"token\":\"" + tok + "\",\"protocol\":2,\"pid\":88,\"accessibilityGranted\":true}"))
+      host.drain()
+      debug_assert(host.service.sensor_running, "admitted")
+      clock_ms = clock_ms + 2_000L
+      s_ctx.emit(SensorWorkerEv::Closed(gen))
+    } else {
+      // No hello within 10s: the worker says so, then closes (as `sensor_run_session` does).
+      clock_ms = clock_ms + 10_000L
+      s_ctx.emit(SensorWorkerEv::Failed(gen, "hello_timeout"))
+      s_ctx.emit(SensorWorkerEv::Closed(gen))
+    }
+    host.drain()
+    debug_assert(host.active_sensor.is_none() && !host.service.sensor_running, "sensor gone")
+    if round <= MAX_SENSOR_RESTARTS {
+      match s_ctx.recv() {
+        Some(SensorWorkerCmd::Wake(token, delay, cancel)) => {
+          debug_assert(delay == SENSOR_RESTART_DELAY_MS && cancel.stop.load() == 0, "the worker waits 5s, not cancelled")
+          clock_ms = clock_ms + delay
+          s_ctx.emit(SensorWorkerEv::WakeDue(token))
+          host.drain()
+        }
+        _ => debug_assert(false, "round " + round.to_string() + ": restart delay expected")
+      }
+    }
+  }
+  // After the third restart died too, nothing more is asked of the worker.
+  host.dispose()
+  debug_assert(s_ctx.recv().is_none(), "restarts used up: no 5th start")
+}
+
+test "proactivity #7536: privacy-safe diagnostics snapshot, host_skipped reason, cleared on context reset" {
+  let mut now = 1_000L
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now }, home_directory="/Users/lin")
+  let empty = host.diagnostics()
+  debug_assert(empty == ProactivityDiagnostics::{
+    last_focus_bundle_id: None,
+    last_focus_role: None,
+    last_focus_veto: None,
+    last_focus_eligible: false,
+    pool_t0_count: 0,
+    pool_total_count: 0,
+    last_eval_decision: None,
+    last_eval_reason: None,
+    last_eval_at_ms: None,
+  }, "nothing yet")
+  host.apply_service_effects(host.service.sync_config(restart_cfg()))
+  host.handle_sensor_admitted(77)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  host.handle_sensor_event(SensorToMain::Clipboard(3, ["/Users/lin/Downloads/report.pdf"]), now)
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("com.tinyspeck.slackmacgap", value=Some("send lin@example.com the report"))), now)
+  now = 2_000L
+  host.lane_f.decide(LaneFInput::{
+    anchor: None,
+    text: "send the report",
+    app_bundle_id: "com.tinyspeck.slackmacgap",
+    place_labels: [],
+    scope_key: "s",
+    settled_at_ms: now,
+    settled_at_mono_ms: Some(now),
+    decision_guard: DecisionGuard::{ auth_epoch: 1, context_epoch: 1, window_id: Some(42L), input_text_hash: "h" },
+    is_guard_current: fn(_g) { true },
+    is_dismissed: fn(_p) { false },
+    local_only: false,
+    local_match_enabled: false,
+    cloud_rank_enabled: false,
+    may_call_cloud: None,
+    aborted: None,
+  }, fn(_d : LaneFDecision) { () })
+  let d = host.diagnostics()
+  debug_assert(d.last_focus_bundle_id == Some("com.tinyspeck.slackmacgap") && d.last_focus_role == Some("AXTextArea"), "focus app and role")
+  debug_assert(d.last_focus_veto == None && d.last_focus_eligible, "eligible, no veto")
+  debug_assert(d.pool_t0_count == 1 && d.pool_total_count == 1, "the copied file in the pool")
+  debug_assert(d.last_eval_decision == Some("abstain") && d.last_eval_reason == Some("local_match_off") && d.last_eval_at_ms == Some(2_000L), "Lane F's last decision")
+  let shown = d.last_focus_bundle_id.unwrap_or("") + d.last_focus_role.unwrap_or("") + d.last_eval_reason.unwrap_or("")
+  debug_assert(!shown.contains("lin@example.com") && !shown.contains("report") && !shown.contains("Slack"), "no user text, path or title")
+
+  // The card host skipped a card: its reason is logged as host_skipped.
+  let skipped = host.service.on_file_card_host_event(FileCardHostMessage::Skipped("card-2", "occluded"), now)
+  debug_assert(skipped == [ProactivityEffect::LogDiag(ProactivityDiag::{
+    event: "host_skipped",
+    bundle_id: None,
+    role: None,
+    veto: None,
+    eligible: false,
+    reason: Some("occluded"),
+  })], "host_skipped with its reason")
+
+  // A new session resets the context: the snapshot is empty again.
+  host.apply_service_effects(host.service.sync_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-2" }))
+  debug_assert(host.diagnostics() == empty, "cleared on context reset")
+}
+
+test "proactivity P1-5: the restart delay waits in 100 ms slices and stops at once when cancelled (off, pause, quit)" {
+  // Not cancelled: waits the whole delay, the last slice cut to what is left.
+  let mut clock = 0L
+  let slices : Array[Int] = []
+  let fake_sleep = fn(ms : Int) {
+    slices.push(ms)
+    clock = clock + ms.to_int64()
+  }
+  debug_assert(sensor_wake_wait(250L, ProactivityChildLink::new([]), sleep=fake_sleep, now_ms=fn() { clock }), "the delay passed")
+  debug_assert(slices == [100, 100, 50], "100 ms slices")
+  // Cancelled during the wait: returns false at the next slice, long before the delay.
+  clock = 0L
+  slices.clear()
+  let cancel = ProactivityChildLink::new([])
+  let cancelling_sleep = fn(ms : Int) {
+    slices.push(ms)
+    clock = clock + ms.to_int64()
+    if slices.length() == 3 {
+      cancel.end()
+    }
+  }
+  debug_assert(!sensor_wake_wait(SENSOR_RESTART_DELAY_MS, cancel, sleep=cancelling_sleep, now_ms=fn() { clock }), "cancelled: no WakeDue")
+  debug_assert(slices.length() == 3 && clock == 300L, "stopped after the slice it was cancelled in")
+
+  // The host cancels a pending delay when suggestions are turned off, and when it is disposed.
+  let (fc_w, _fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let (s_w, s_ctx) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
+  let host = ProactivityHost::new(Some(fc_w), Some(s_w), supported=true, now_ms=fn() { 1_000L })
+  host.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  host.apply_service_effects(host.service.sync_config(restart_cfg()))
+  let next_wake = fn(gen_expected : Int) -> Option[ProactivityChildLink] {
+    match s_ctx.recv() {
+      Some(SensorWorkerCmd::Start(gen, _, _, _)) => {
+        debug_assert(gen == gen_expected, "start " + gen.to_string())
+        s_ctx.emit(SensorWorkerEv::Failed(gen, "hello_timeout"))
+        host.drain()
+      }
+      _ => debug_assert(false, "start expected")
+    }
+    match s_ctx.recv() {
+      Some(SensorWorkerCmd::Wake(_, _, c)) => Some(c)
+      _ => None
+    }
+  }
+  match next_wake(1) {
+    Some(c) => {
+      host.apply_service_effects(host.service.sync_config(ProactivityConfig::{ ..restart_cfg(), sensor_enabled: false }))
+      debug_assert(c.stop.load() == 1, "turned off: the pending delay is cancelled")
+      let mut slept = 0
+      debug_assert(!sensor_wake_wait(SENSOR_RESTART_DELAY_MS, c, sleep=fn(_ms : Int) { slept = slept + 1 }, now_ms=fn() { 0L }), "a cancelled wait sends no WakeDue")
+      debug_assert(slept == 0, "and returns at once, without sleeping")
+    }
+    None => debug_assert(false, "restart delay expected")
+  }
+  host.apply_service_effects(host.service.sync_config(restart_cfg()))
+  match next_wake(2) {
+    Some(c) => {
+      host.dispose()
+      debug_assert(c.stop.load() == 1, "quit: the pending delay is cancelled")
+    }
+    None => debug_assert(false, "restart delay expected after on again")
+  }
+}
+
+// P2-1: the sensor's socket directory on the real file system: made exclusively (two calls never share one), a
+// directory of this user's with mode 0700, its socket path inside macOS's 104-byte `sun_path`, and gone after cleanup.
+test "proactivity P2-1: the sensor socket directory is a fresh owner-only mkdtemp directory" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    debug_assert(make_sensor_socket_dir() is None, "Windows: no sensor socket directory")
+    return
+  }
+  let (dir_a, sock_a) = match make_sensor_socket_dir() {
+    Some(p) => p
+    None => {
+      debug_assert(false, "socket directory made")
+      return
+    }
+  }
+  let (dir_b, sock_b) = match make_sensor_socket_dir() {
+    Some(p) => p
+    None => {
+      debug_assert(false, "second socket directory made")
+      return
+    }
+  }
+  debug_assert(dir_a != dir_b, "each call makes its own directory: " + dir_a + " " + dir_b)
+  debug_assert(dir_a.starts_with("/") && dir_a.contains("/comma-ps-"), "under a temporary directory: " + dir_a)
+  debug_assert(sock_a == dir_a + "/s.sock" && sock_b == dir_b + "/s.sock", "socket inside the directory")
+  debug_assert(sock_a.to_bytes().length() < 104 && sock_b.to_bytes().length() < 104, "socket path fits sun_path")
+  match proc_exec_capture(w, ["/bin/ls", "-ldn", dir_a]) {
+    Ok(out) => {
+      let fields : Array[String] = []
+      for f in out.trim().split(" ") {
+        if f != "" {
+          fields.push(f.to_string())
+        }
+      }
+      debug_assert(fields.length() >= 4, "ls line: " + out)
+      if fields.length() >= 4 {
+        debug_assert(fields[0].starts_with("drwx------"), "a directory with mode 0700: " + out)
+        debug_assert(fields[2] == comma_proc_uid().to_string(), "owned by this user: " + out)
+      }
+    }
+    Err(e) => debug_assert(false, "ls: " + e)
+  }
+  debug_assert(native_rmdir_ok(dir_a) && native_rmdir_ok(dir_b), "removed")
+  debug_assert(!ls_fs_exists(dir_a) && !ls_fs_exists(dir_b), "nothing left behind")
+}
+
+// P2-10: the session identity is the signed-in account's, so signing in as another account in the same workspace (no
+// trip through Login) still revokes: auth_epoch moves, the old account's card is hidden, its late answers are dropped.
+test "proactivity P2-10: another account in the same workspace bumps auth_epoch and hides the old account's cards" {
+  debug_assert(proactivity_session_id(false, "u-lin", "lin@example.com") == "", "signed out: no session")
+  let lin = proactivity_session_id(true, "u-lin", "lin@example.com")
+  let kai = proactivity_session_id(true, "u-kai", "kai@example.com")
+  debug_assert(lin != "" && kai != "" && lin != kai, "each account its own session: " + lin + " " + kai)
+  debug_assert(proactivity_session_id(true, "", "lin@example.com") != proactivity_session_id(true, "", "kai@example.com"), "the email when there is no user id")
+  debug_assert(proactivity_session_id(true, "", "") == "active", "signed in, identity not known yet")
+
+  let cfg = ProactivityConfig::{ ..restart_cfg(), session_id: lin }
+  let svc = ProactivityService::new(true, 1000L)
+  debug_assert(svc.sync_config(cfg).contains(ProactivityEffect::StartSensor), "sensor started for Lin")
+  let _ = svc.on_sensor_admitted(1_000L)
+  let _ = svc.on_sensor_event(SensorToMain::Environment(false, true, false, true, false), 1100L)
+  let gh_focus = test_focus("com.google.Chrome", role=Some("AXTextArea"), anchor_url=Some("https://github.com/AFK-surf/Cue/pull/7519"))
+  let _ = svc.on_sensor_event(SensorToMain::Focus(gh_focus), 2000L)
+  let gh_anchor = StrongAnchor::{ anchor_type: AnchorType::Github, key: "github:afk-surf/cue/pull/7519", document_edge: false }
+  let prop = ProposalWire::{
+    key: "t-lin",
+    lane: ProposalLane::LaneT,
+    root_key: "rk-lin",
+    intent_epoch: "ie-1",
+    draft_id: None,
+    draft_rev: None,
+    title: "Lin's card",
+    source_kind: Some(AnchorType::Github),
+    expires_at_ms: 120_000L,
+    require_at_anchor: false,
+  }
+  let answer = TriggerAnswer::{ ok: true, skipped_reason: None, lane: Some(ProposalLane::LaneT), root_key: Some("rk-lin"), proposal: Some(prop) }
+  let lin_epoch = svc.governance.auth_epoch
+  let _ = svc.on_trigger_answer(gh_anchor, BreakpointKind::IdlePause, lin_epoch, answer, 2_100L)
+  debug_assert(svc.shown_proposal_items().length() == 1, "Lin's card shown")
+
+  // Kai signs in on the same workspace: same workspace_id, another session identity.
+  let switch_fx = svc.sync_config(ProactivityConfig::{ ..cfg, session_id: kai })
+  debug_assert(svc.governance.auth_epoch == lin_epoch + 1, "auth_epoch moved: \{svc.governance.auth_epoch}")
+  debug_assert(svc.shown_proposal_items().length() == 0, "Lin's card gone")
+  debug_assert(switch_fx.contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::HideProposals(true))), "the card hidden at once")
+  let _ = svc.on_trigger_answer(gh_anchor, BreakpointKind::IdlePause, lin_epoch, answer, 2_200L)
+  debug_assert(svc.shown_proposal_items().length() == 0, "a late answer for Lin is never shown to Kai")
+}

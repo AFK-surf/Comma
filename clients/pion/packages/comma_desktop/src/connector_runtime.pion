@@ -339,6 +339,7 @@ pub struct WorkspaceConnectorRuntime {
   pub slots : Map[String, WorkspaceSlot]
   pub mut active_workspace : String
   pub mut session_id : String
+  pub mut confirmed_active : Option[(String, Array[String])]
 }
 
 pub fn WorkspaceConnectorRuntime::new(
@@ -369,6 +370,7 @@ pub fn WorkspaceConnectorRuntime::new(
     slots: Map::new(),
     active_workspace: "",
     session_id: "",
+    confirmed_active: None,
   }
 }
 
@@ -468,16 +470,20 @@ pub fn WorkspaceConnectorRuntime::drive_granted(self : WorkspaceConnectorRuntime
 }
 
 ///|
-/// Ensures `workspace_id` has a slot (refusing Team Workspaces) and evicts the least-recently-used non-active slot
-/// when exceeding `max_concurrent` (default 3). Returns `(evicted_workspace_id, evicted_token)` if a slot was evicted.
+/// Ensures `workspace_id` has a slot (refusing workspaces excluded from the server-confirmed active list) and evicts
+/// the least-recently-used non-active slot when exceeding `max_concurrent` (default 3). Returns
+/// `(evicted_workspace_id, evicted_token)` pairs if a slot was evicted.
 pub fn WorkspaceConnectorRuntime::admit_workspace(
   self : WorkspaceConnectorRuntime,
   workspace_id : String,
-  is_team : Bool,
   now_ms : Int64,
 ) -> Result[Array[(String, String)], String] {
-  if workspace_id == "" || is_team {
-    return Err("team_workspace_refused")
+  if workspace_id == "" {
+    return Err("invalid_workspace")
+  }
+  match self.confirmed_active {
+    Some((_, active_ids)) if !active_ids.contains(workspace_id) => return Err("workspace_not_active")
+    _ => ()
   }
   self.active_workspace = workspace_id
   match self.slots.get(workspace_id) {
@@ -555,6 +561,34 @@ pub fn WorkspaceConnectorRuntime::remove_slot(self : WorkspaceConnectorRuntime, 
     let _ = ls_fs_remove(st)
   }
   revoke
+}
+
+///|
+/// Stops and removes connector slots for workspaces no longer in the server-confirmed active list
+/// (`connector-runtime/index.ts` `pruneWorkspaces`), returning all `(ws, token)` pairs (current and retiring)
+/// for best-effort revocation.
+pub fn WorkspaceConnectorRuntime::prune_workspaces(
+  self : WorkspaceConnectorRuntime,
+  user_id : String,
+  active_ids : Array[String],
+) -> Array[(String, String)] {
+  self.confirmed_active = Some((user_id, active_ids.copy()))
+  let to_remove : Array[String] = []
+  for ws in self.slots.keys() {
+    if !active_ids.contains(ws) {
+      to_remove.push(ws)
+    }
+  }
+  let revoked : Array[(String, String)] = []
+  for ws in to_remove {
+    for pair in self.remove_slot(ws) {
+      revoked.push(pair)
+    }
+    if self.active_workspace == ws {
+      self.active_workspace = ""
+    }
+  }
+  revoked
 }
 
 ///|
@@ -694,6 +728,10 @@ pub fn WorkspaceConnectorRuntime::set_scope(
 ) -> Result[Unit, String] {
   if workspace_id == "" {
     return Err("workspace_missing")
+  }
+  match self.confirmed_active {
+    Some((_, active_ids)) if !active_ids.contains(workspace_id) => return Err("workspace_not_active")
+    _ => ()
   }
   let norm = if access_scope == comma_protocol::LOCAL_FILE_READ_SCOPE { comma_protocol::LOCAL_FILE_READ_SCOPE } else { "" }
   if !write_workspace_scope(self.data_dir, workspace_id, norm) {
@@ -900,5 +938,6 @@ pub fn WorkspaceConnectorRuntime::shutdown_all(self : WorkspaceConnectorRuntime)
     }
   }
   self.active_workspace = ""
+  self.confirmed_active = None
   to_revoke
 }

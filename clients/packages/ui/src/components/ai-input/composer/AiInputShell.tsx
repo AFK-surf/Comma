@@ -38,6 +38,7 @@ export interface AiInputShellProps extends ForwardedAiInputProps<
   attachmentsRef: RefObject<HTMLDivElement | null>;
   disabled: boolean;
   drop: FileDrop;
+  hasLeadingControl: boolean;
   hasValue: boolean;
   isSmall: boolean;
   preview: AttachmentPreview;
@@ -62,6 +63,7 @@ export const AiInputShell = ({
   disabled,
   drop: { dropActive, dropEnabled, shellDropProps },
   dropPlaceholder,
+  hasLeadingControl,
   hasValue,
   isSmall,
   onAttachmentRemove,
@@ -186,7 +188,9 @@ export const AiInputShell = ({
             usesCompactLayout &&
               (showAccessButton
                 ? aiInputSmallCompactContentWithAccess
-                : aiInputSmallCompactContentDefaultLeading),
+                : hasLeadingControl
+                  ? aiInputSmallCompactContentDefaultLeading
+                  : "pl-1"),
             isSmall && !usesCompactLayout && "min-h-0 overflow-hidden px-xs",
             "transition-[opacity] duration-[var(--motion-duration-state-change)] ease-[var(--motion-easing-smooth-out)]",
             collapsePromptForVoice && "hidden",

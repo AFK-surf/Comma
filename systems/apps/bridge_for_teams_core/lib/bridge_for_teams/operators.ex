@@ -19,9 +19,9 @@ defmodule BridgeForTeams.Operators do
       say). The Router keeps who owns what in `@people_doc` itself;
     * the org plugins picked at hire (`Plugins.enable_project_plugin/4`);
     * up to five Router schedules with ids derived from the Project id
-      (`schedule_id/2`): the work beat, the Friday digest, the one-shot
-      probation review, and the one-shot Day 1 message to the lead and
-      Day 1 plan report.
+      (`schedule_id/2`): the work beat, the daily review with its Friday
+      report, the one-shot probation review, and the one-shot Day 1 message
+      to the lead and Day 1 plan report.
 
   `hire/3` creates the Swarm through `Projects.create_project/3` and enqueues
   its rows in the same transaction, after the Group and Router rows. Each
@@ -29,8 +29,9 @@ defmodule BridgeForTeams.Operators do
   `bootstrap_from_outbox/1` applies a row and is safe to run again:
   documents and schedules have fixed paths and ids, the Router's own
   documents are never overwritten, and a schedule that exists is left as it
-  is. Archiving the Swarm enqueues the same op, which then deletes the five
-  schedules.
+  is, except that a beat or digest that still has an earlier default prompt
+  gets the current default. Archiving the Swarm enqueues the same op, which
+  then deletes the five schedules.
   """
 
   import Ecto.Query
@@ -107,7 +108,9 @@ defmodule BridgeForTeams.Operators do
   @max_probation_days 90
   @default_timezone "UTC"
   @default_beat_cron "0 9 * * 1-5"
-  @digest_cron "0 17 * * 5"
+  @beat_name "Work beat"
+  @digest_cron "0 20 * * 1-5"
+  @digest_name "Daily review and Friday report"
   @max_plugins 20
   @plan_read_limit 65_536
   @lead_candidate_limit 500
@@ -119,6 +122,8 @@ defmodule BridgeForTeams.Operators do
   @memory_doc "/memory/semantic/agent.md"
   @people_doc "/memory/semantic/people.md"
   @reports_doc "/REPORTS.md"
+  @mentor_doc "/memory/scoped/mentor.md"
+  @retired_doc "/memory/scoped/retired-rules.md"
   @schedule_kinds ~w(beat digest probation day1 day1_report)
   @verify_after_ms 15 * 60_000
   # A one-shot schedule is made only while its time is at most this far
@@ -130,19 +135,106 @@ defmodule BridgeForTeams.Operators do
   # The Group description group triage reads (`SalixIM.GroupTriage`).
   @description_limit 500
 
-  @plan_template """
-  # First-month plan
+  # The first items of each role's Watchlist in `/PLAN.md` (`plan_template/1`).
+  # The Router keeps the list itself after that.
+  @watchlists %{
+    "customer_support" => [
+      "Questions from colleagues about customers that have no answer or owner after half a day",
+      "Escalations to engineering or product with no update for two days",
+      "The same complaint or question coming from three or more customers in a week"
+    ],
+    "engineering_oncall" => [
+      "Alerts and incidents with no owner or next step",
+      "Failed or stuck releases and CI runs on the main branch",
+      "Bug fixes that someone promised and that are past their date"
+    ],
+    "compute_ops" => [
+      "Spend per team or project against last week",
+      "Machines that are idle or larger than their load for more than a day",
+      "Budgets and quotas close to their limit"
+    ],
+    "data_ops" => [
+      "Key numbers that moved more than usual since yesterday",
+      "Scheduled reports and data jobs that failed or are late",
+      "Data requests from colleagues waiting for more than a day"
+    ],
+    "custom" => [
+      "Questions about your responsibilities that are still open in your chats",
+      "Follow-ups that other people promised you",
+      "Requests that come back often enough to become a routine"
+    ]
+  }
 
-  This file is yours to keep current. Your direct lead reads it in the dashboard.
+  # Earlier plan templates, word for word: a Router that never edited one
+  # still has no plan (`plan_block/1`).
+  @legacy_plan_templates [
+    """
+    # First-month plan
 
-  ## Plan
+    This file is yours to keep current. Your direct lead reads it in the dashboard.
 
-  (not written yet: write 3 to 5 items after your Day 1 onboarding)
+    ## Plan
 
-  ## Findings to confirm with your lead
+    (not written yet: write 3 to 5 items after your Day 1 onboarding)
 
-  (none yet)
-  """
+    ## Open items
+
+    (none yet: one line each, with who or what you wait for, when you check again and any promised date)
+
+    ## Findings to confirm with your lead
+
+    (none yet)
+    """,
+    """
+    # First-month plan
+
+    This file is yours to keep current. Your direct lead reads it in the dashboard.
+
+    ## Plan
+
+    (not written yet: write 3 to 5 items after your Day 1 onboarding)
+
+    ## Findings to confirm with your lead
+
+    (none yet)
+    """
+  ]
+
+  # The earlier defaults of the beat and digest schedules, word for word. A
+  # schedule that still has one of them gets the current default on any sync
+  # (`converge_routine/6`); a prompt, cron or time zone a person changed stays.
+  @legacy_beat_prompts [
+    "Work beat. Read /OPERATOR.md, /PLAN.md, /memory/semantic/agent.md and, if it exists, /HANDOVER.md. Check the chats and tools you can reach for anything new since your last beat that is part of your responsibilities. " <>
+      "If nothing needs attention, end quietly and send no message. If you find something, handle it within your red lines and your probation rules, and update /PLAN.md when your plan changes. " <>
+      "Write new team rules and corrections from your lead into /memory/semantic/agent.md. During probation, save a way of handling recurring work that runs smoothly and that your lead agreed with as a skill of this role.",
+    "Work beat. Read /OPERATOR.md, /PLAN.md, /memory/semantic/agent.md and, if it exists, /HANDOVER.md. Check the chats and tools you can reach for anything new since your last beat that is part of your responsibilities. " <>
+      "When a product or technical fact is not clear, check it with your tools, or ask the mentoring Task whose conversation_id is in /PLAN.md, before you ask a person. " <>
+      "If nothing needs attention, end quietly and send no message. If you find something, handle it within your red lines and your probation rules, and update /PLAN.md when your plan changes. " <>
+      "Write new team rules and corrections from your lead into /memory/semantic/agent.md. During probation, save a way of handling recurring work that runs smoothly and that your lead agreed with as a skill of this role.",
+    "Work beat: go through your open items. Read /OPERATOR.md, /PLAN.md (its Open items section first), /memory/semantic/agent.md, /memory/semantic/people.md, /memory/scoped/mentor.md and, if they exist, /HANDOVER.md. If /PLAN.md has no Open items section yet, add one. " <>
+      "Open items keeps one line each: who or what you wait for, when you check again and any date you promised. Work in this order: 1) commitments that are due; 2) open items of your role: before you act or ask again, check the original chat or tool, and when an item is already settled, mark it done and stop; 3) during probation, at most one concrete gap in what you know of the product or the team, settled with your read-only tools or by asking the mentoring Task whose conversation_id is in /PLAN.md. " <>
+      "Write what your mentor answers into /memory/scoped/mentor.md with the date and the source, not into /memory/semantic/agent.md. " <>
+      "Handle what you find within your red lines and your probation rules, and update Open items in /PLAN.md. Hand heavy work to a Task and bring back only its result. Write new team rules and corrections from your lead into /memory/semantic/agent.md. " <>
+      "If nothing needs attention, end quietly and send no message."
+  ]
+  @legacy_digest_prompts [
+    "Weekly report. First read /memory/semantic/agent.md and delete the entries that no longer apply. " <>
+      "Then send your direct lead (see /OPERATOR.md) a private message of exactly three short lines: " <>
+      "1) what you handled this week, 2) recurring problems you noticed, 3) your plan for next week and what you need them to confirm. " <>
+      "Also put the same three lines at the top of /REPORTS.md under a heading with today's date, newest first, and keep only the last 12 reports there. " <>
+      "If you cannot reach your lead in a chat, the report in /REPORTS.md is where they read it.",
+    "Daily review. Read /OPERATOR.md, /PLAN.md, /memory/semantic/agent.md, /memory/semantic/people.md and today's chats and Tasks of your role. " <>
+      "Update Open items in /PLAN.md: what got settled, what is still waiting and when you check it again. " <>
+      "Keep your memory current without losing anything: read a memory file in full before you write it, and never write a whole file from a partial read. Keep each entry's source, date and what it replaces. Move your own notes that no longer apply to /memory/scoped/retired-rules.md. Never delete or change a rule your lead gave you: when one seems out of date or in conflict, add it to \"Findings to confirm with your lead\" in /PLAN.md. " <>
+      "If a memory write is refused (a scheduled run may not change memory in this workspace), do not report the error: put the change you would make under \"Findings to confirm with your lead\" in /PLAN.md, and make it in a later turn your lead started. " <>
+      "Save a way of handling recurring work as a skill of this role only after it ran smoothly more than once and your lead agreed with it. " <>
+      "On Friday in your schedule's time zone, also send your direct lead (see /OPERATOR.md) a private message of exactly three short lines: " <>
+      "1) what you handled this week, 2) recurring problems you noticed, 3) your plan for next week and what you need them to confirm. " <>
+      "Put the same three lines at the top of /REPORTS.md under a heading with today's date, newest first, and keep only the last 12 reports there. If you cannot reach your lead in a chat, the report in /REPORTS.md is where they read it. " <>
+      "On other days, end quietly after you update the files and send no message."
+  ]
+  @legacy_digest_name "Weekly report to your lead"
+  @legacy_digest_cron "0 17 * * 5"
 
   @memory_template """
   # Corrections and team habits
@@ -259,6 +351,8 @@ defmodule BridgeForTeams.Operators do
   `params`: `name` (required; the slug is derived and made unique),
   `role_template` (`role_templates/0`), `charter` (1 to #{@charter_limit}
   bytes), optional `lead_user_id` (an org member; the caller by default),
+  optional `mentor_user_id` (an org member, or nil/empty for none; grants no
+  Swarm permissions),
   `probation_days` (0 to #{@max_probation_days}, #{@default_probation_days}
   by default; 0 skips probation; it counts from Day 1, and until then its
   end is the hire plus the days), `plugin_ids` (org plugins, at most
@@ -278,12 +372,14 @@ defmodule BridgeForTeams.Operators do
          {:ok, charter} <- charter(params["charter"]),
          {:ok, days} <- probation_days(Map.get(params, "probation_days")),
          {:ok, lead} <- lead(org, Map.get(params, "lead_user_id") || actor.id),
+         {:ok, mentor} <- mentor_user(org, Map.get(params, "mentor_user_id")),
+         :ok <- distinct_mentor(mentor, lead.id),
          {:ok, timezone} <- timezone(params["timezone"]),
          {:ok, cron} <- cron(params["work_beat_cron"]),
          {:ok, plugin_ids} <- plugin_ids(org, actor, params["plugin_ids"]),
          {:ok, handover} <- Handover.source(org, actor, params["handover_from_project_id"]) do
       now = SystemsClock.utc_now()
-      profile = profile(template, charter, days, lead, now)
+      profile = profile(template, charter, days, lead, mentor, now)
 
       payload = %{
         "project_id" => nil,
@@ -300,7 +396,7 @@ defmodule BridgeForTeams.Operators do
         %{"name" => name, "slug" => slug(name), "department_id" => params["department_id"]},
         creator_user_id: actor.id,
         operator: profile,
-        router_system_prompt: system_prompt(org, name, profile, lead),
+        router_system_prompt: system_prompt(org, name, profile, lead, mentor),
         after_create: fn project, _router ->
           after_hire(org, project, actor, lead, payload)
         end
@@ -420,10 +516,12 @@ defmodule BridgeForTeams.Operators do
          {:ok, charter} <- charter(params["charter"]),
          {:ok, days} <- probation_days(Map.get(params, "probation_days")),
          {:ok, lead} <- lead(org, Map.get(params, "lead_user_id") || default_lead),
+         {:ok, mentor} <- mentor_user(org, Map.get(params, "mentor_user_id")),
+         :ok <- distinct_mentor(mentor, lead.id),
          {:ok, timezone} <- timezone(params["timezone"]),
          {:ok, cron} <- cron(params["work_beat_cron"]),
          {:ok, plugin_ids} <- plugin_ids(org, actor, params["plugin_ids"]) do
-      {:ok, profile(template, charter, days, lead, SystemsClock.utc_now()),
+      {:ok, profile(template, charter, days, lead, mentor, SystemsClock.utc_now()),
        %{
          "mode" => "bootstrap",
          "plugin_ids" => plugin_ids,
@@ -434,7 +532,7 @@ defmodule BridgeForTeams.Operators do
     end
   end
 
-  defp operator_changes(org, _project, actor, params, false = _upgrade?) do
+  defp operator_changes(org, project, actor, params, false = _upgrade?) do
     now = SystemsClock.utc_now()
 
     steps = [
@@ -443,6 +541,11 @@ defmodule BridgeForTeams.Operators do
        fn v -> with {:ok, t} <- template(v), do: {:ok, %{"operator_role_template" => t}} end},
       {"lead_user_id",
        fn v -> with {:ok, l} <- lead(org, v), do: {:ok, %{"operator_lead_user_id" => l.id}} end},
+      {"mentor_user_id",
+       fn v ->
+         with {:ok, m} <- mentor_user(org, v),
+              do: {:ok, %{"operator_mentor_user_id" => m && m.id}}
+       end},
       {"probation_days",
        fn v ->
          with {:ok, days} <- probation_days(v) do
@@ -484,10 +587,35 @@ defmodule BridgeForTeams.Operators do
         {:error, :no_changes}
 
       {:ok, change} ->
-        {:ok, change, %{"mode" => "sync", "actor_user_id" => actor.id}}
+        with {:ok, change} <- reconcile_mentor_lead(change, project) do
+          {:ok, change, %{"mode" => "sync", "actor_user_id" => actor.id}}
+        end
 
       error ->
         error
+    end
+  end
+
+  defp distinct_mentor(%User{id: id}, id), do: {:error, {:invalid, "mentor_user_id"}}
+  defp distinct_mentor(_mentor, _lead_id), do: :ok
+
+  defp reconcile_mentor_lead(change, %Project{} = project) do
+    effective_lead_id = change["operator_lead_user_id"] || project.operator_lead_user_id
+
+    cond do
+      Map.has_key?(change, "operator_mentor_user_id") ->
+        mentor_id = change["operator_mentor_user_id"]
+
+        if not is_nil(mentor_id) and mentor_id == effective_lead_id,
+          do: {:error, {:invalid, "mentor_user_id"}},
+          else: {:ok, change}
+
+      Map.has_key?(change, "operator_lead_user_id") and not is_nil(effective_lead_id) and
+          effective_lead_id == project.operator_mentor_user_id ->
+        {:ok, Map.put(change, "operator_mentor_user_id", nil)}
+
+      true ->
+        {:ok, change}
     end
   end
 
@@ -510,7 +638,7 @@ defmodule BridgeForTeams.Operators do
 
   defp audit(project, actor, before, upgrade?) do
     fields =
-      ~w(operator_role_template operator_charter operator_probation_days operator_probation_ends_at operator_lead_user_id)a
+      ~w(operator_role_template operator_charter operator_probation_days operator_probation_ends_at operator_lead_user_id operator_mentor_user_id)a
       |> Enum.filter(&(Map.get(before, &1) != Map.get(project, &1)))
       |> Enum.map(&Atom.to_string/1)
 
@@ -638,6 +766,7 @@ defmodule BridgeForTeams.Operators do
            "status" => status(project, not is_nil(project.operator_paused_at))
          },
          "lead" => lead_block(project),
+         "mentor" => mentor_block(project),
          "router_agent_id" => router && router.id,
          "plan" => plan_block(router),
          "report" => report_block(router),
@@ -738,22 +867,102 @@ defmodule BridgeForTeams.Operators do
     if seconds <= 0, do: 0, else: div(seconds + 86_399, 86_400)
   end
 
-  defp lead_block(project) do
-    case current_lead(project) do
-      %User{} = user ->
-        %{"id" => user.id, "name" => user.name, "email" => user.email}
+  defp person_block(%User{} = user),
+    do: %{"id" => user.id, "name" => user.name, "email" => user.email}
 
-      _none ->
-        nil
+  defp person_block(_none), do: nil
+
+  defp lead_block(project), do: project |> current_lead() |> person_block()
+
+  defp mentor_block(project) do
+    %{
+      "person" => project |> current_mentor() |> person_block(),
+      "workspace" => mentor_workspace_block(project)
+    }
+  end
+
+  defp mentor_workspace_block(%Project{salix_group_id: group_id}) when is_binary(group_id) do
+    case Client.call_optional(:stillfail_stations, [group_id]) do
+      {:ok, stations} when is_list(stations) ->
+        paired = Enum.filter(stations, &(is_map(&1) and not unpaired_station?(&1)))
+
+        case Enum.find(paired, &(&1["connected"] == true)) || List.first(paired) do
+          nil ->
+            mentor_workspace_empty("none")
+
+          station ->
+            connected? = station["connected"] == true
+            {ws_name, st_name} = station_names(station)
+
+            %{
+              "status" => if(connected?, do: "ready", else: "offline"),
+              "name" => ws_name,
+              "station_name" => st_name,
+              "connected" => connected?
+            }
+        end
+
+      {:error, :unsupported} ->
+        mentor_workspace_empty("none")
+
+      _error ->
+        mentor_workspace_empty("unavailable")
+    end
+  rescue
+    _exception -> mentor_workspace_empty("unavailable")
+  catch
+    :exit, _reason -> mentor_workspace_empty("unavailable")
+  end
+
+  defp mentor_workspace_block(_project), do: mentor_workspace_empty("none")
+
+  defp mentor_workspace_empty(status),
+    do: %{"status" => status, "name" => nil, "station_name" => nil, "connected" => false}
+
+  defp unpaired_station?(station),
+    do:
+      station["connected"] != true and is_nil(station["connected_at"]) and
+        is_nil(station["workspace_id"])
+
+  defp station_names(station) do
+    ws_map = if is_map(station["workspace"]), do: station["workspace"], else: %{}
+
+    {name_ws, name_st} =
+      case non_empty_string(station["name"]) do
+        nil ->
+          {nil, nil}
+
+        full ->
+          case String.split(full, " · ", parts: 2) do
+            [ws, st] -> {non_empty_string(ws), non_empty_string(st)}
+            [ws] -> {non_empty_string(ws), nil}
+          end
+      end
+
+    ws_name =
+      non_empty_string(ws_map["name"]) || non_empty_string(station["workspace_name"]) || name_ws
+
+    st_name =
+      non_empty_string(ws_map["station"]) || non_empty_string(station["station_name"]) || name_st
+
+    {ws_name, st_name}
+  end
+
+  defp non_empty_string(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
     end
   end
+
+  defp non_empty_string(_value), do: nil
 
   defp plan_block(nil), do: %{"status" => "unavailable"}
 
   defp plan_block(%Agent{} = router) do
     case Client.impl().read_agent_file(router.salix_agent_id, @plan_doc) do
       {:ok, body} when is_binary(body) ->
-        if String.trim(body) == String.trim(@plan_template) do
+        if unedited_plan?(body) do
           %{"status" => "pending"}
         else
           case utf8_prefix(body, @plan_read_limit) do
@@ -775,6 +984,13 @@ defmodule BridgeForTeams.Operators do
       _error ->
         %{"status" => "unavailable"}
     end
+  end
+
+  defp unedited_plan?(body) do
+    String.trim(body) in Enum.map(
+      @legacy_plan_templates ++ Enum.map(@role_templates, &plan_template/1),
+      &String.trim/1
+    )
   end
 
   # The weekly reports the Router keeps, newest first: the start of the file.
@@ -818,18 +1034,45 @@ defmodule BridgeForTeams.Operators do
   defp plugins_block(org, project, viewer) do
     case Plugins.list_project_plugins(org.id, project.id, actor_user_id: viewer.id) do
       {:ok, %{definitions: definitions, enablement_by_id: by_id}} ->
-        %{
-          "status" => "ok",
-          "enabled" =>
-            definitions
-            |> Enum.filter(&(Plugins.product_plugin?(&1) and Plugins.enabled?(&1, by_id)))
-            |> Enum.map(&%{"plugin_id" => &1["plugin_id"], "name" => &1["name"]})
-        }
+        %{"status" => "ok", "enabled" => enabled_plugins(definitions, by_id)}
 
       _error ->
         %{"status" => "unavailable", "enabled" => []}
     end
   end
+
+  defp enabled_plugins(definitions, by_id) do
+    definitions
+    |> Enum.filter(&(Plugins.product_plugin?(&1) and Plugins.enabled?(&1, by_id)))
+    |> Enum.map(&%{"plugin_id" => &1["plugin_id"], "name" => &1["name"]})
+  end
+
+  # What `/OPERATOR.md` lists as connected: the badge's chat channels and
+  # enabled plugins, read the same way. The plugins are read as the system
+  # (a bootstrap row has no viewer). A read that fails lists `unavailable`
+  # for its own part and never stops the row.
+  defp connected(org, project) do
+    %{"channels" => channels_block(org, project), "plugins" => system_plugins(org, project)}
+  end
+
+  defp system_plugins(%Organization{salix_tenant_id: tenant}, %Project{salix_group_id: group})
+       when is_binary(group) do
+    with {:ok, definitions} when is_list(definitions) <-
+           Client.impl().list_group_plugin_definitions(tenant, group),
+         {:ok, enablements} when is_list(enablements) <-
+           Client.impl().list_group_plugin_enablements(tenant, group) do
+      by_id = Map.new(enablements, &{&1["plugin_id"], &1})
+      %{"status" => "ok", "enabled" => enabled_plugins(definitions, by_id)}
+    else
+      _unread -> %{"status" => "unavailable", "enabled" => []}
+    end
+  rescue
+    _exception -> %{"status" => "unavailable", "enabled" => []}
+  catch
+    :exit, _reason -> %{"status" => "unavailable", "enabled" => []}
+  end
+
+  defp system_plugins(_org, _project), do: %{"status" => "unavailable", "enabled" => []}
 
   defp schedules_block(project) do
     ids = Map.new(@schedule_kinds, &{schedule_id(project, &1), &1})
@@ -894,7 +1137,8 @@ defmodule BridgeForTeams.Operators do
   def enqueue_led_by(org_id, user_id) do
     from(p in Project,
       where:
-        p.org_id == ^org_id and p.operator_lead_user_id == ^user_id and
+        p.org_id == ^org_id and
+          (p.operator_lead_user_id == ^user_id or p.operator_mentor_user_id == ^user_id) and
           is_nil(p.archived_at) and not is_nil(p.operator_role_template)
     )
     |> Repo.all()
@@ -1059,9 +1303,10 @@ defmodule BridgeForTeams.Operators do
   # What the instructions, `/OPERATOR.md` and the schedules follow.
   defp inputs(project) do
     lead = current_lead(project)
+    mentor = current_mentor(project)
 
-    {project.name, profile_of(project), lead && lead.id, project.operator_paused_at,
-     project.operator_greeted_at}
+    {project.name, profile_of(project), lead && lead.id, mentor && mentor.id,
+     project.operator_paused_at, project.operator_greeted_at}
   end
 
   defp retire(project) do
@@ -1084,20 +1329,26 @@ defmodule BridgeForTeams.Operators do
          # below projects the row as read after it.
          {:ok, project} <- start_day1(project, payload),
          lead = current_lead(project),
-         :ok <- ensure_router_prompt(org, project, router, lead, payload),
+         mentor = current_mentor(project),
+         :ok <- ensure_router_prompt(org, project, router, lead, mentor, payload),
          :ok <- ensure_group_description(org, project),
-         :ok <- write_changed(router, @operator_doc, operator_doc(org, project, lead)),
-         :ok <- ensure_doc(router, @plan_doc, @plan_template),
-         :ok <- ensure_doc(router, @memory_doc, @memory_template),
          # A verify row does not enable them again: the lead may have turned
-         # one off since.
+         # one off since. Before `/OPERATOR.md`, which lists them.
          :ok <-
            if(bootstrap? and payload["verify"] != true,
              do: enable_plugins(org, project, payload),
              else: :ok
            ),
+         :ok <-
+           write_changed(
+             router,
+             @operator_doc,
+             operator_doc(org, project, lead, mentor, connected(org, project))
+           ),
+         :ok <- ensure_doc(router, @plan_doc, plan_template(project.operator_role_template)),
+         :ok <- ensure_doc(router, @memory_doc, @memory_template),
          status = schedule_status(project),
-         :ok <- if(bootstrap?, do: ensure_beat(project, router, payload, status), else: :ok),
+         :ok <- converge_routines(project, router, payload, status, bootstrap?),
          :ok <- converge_probation(project, router, status),
          :ok <- if(greet?(project), do: greet(project, router, status), else: :ok),
          :ok <- align_status(project, status),
@@ -1110,7 +1361,7 @@ defmodule BridgeForTeams.Operators do
   # The Router's instructions follow the profile through the Agent's
   # configuration owner (`Agents.update_agent/3`), only when they differ. A
   # Router-only prompt would hide the role's prompt, so it is cleared.
-  defp ensure_router_prompt(org, project, router, lead, payload) do
+  defp ensure_router_prompt(org, project, router, lead, mentor, payload) do
     prompt =
       system_prompt(
         org,
@@ -1118,7 +1369,8 @@ defmodule BridgeForTeams.Operators do
         profile_of(project)
         |> Map.put("operator_charter", charter_of(project))
         |> Map.put("operator_greeted_at", project.operator_greeted_at),
-        lead
+        lead,
+        mentor
       )
 
     with {:ok, current} <- Agents.resolve_agent(router) do
@@ -1243,22 +1495,92 @@ defmodule BridgeForTeams.Operators do
     end)
   end
 
-  defp ensure_beat(project, router, payload, status) do
+  # The two recurring schedules. A bootstrap row makes one that is missing;
+  # every row brings one that still has an earlier default prompt to the
+  # current default (`converge_routine/6`).
+  defp converge_routines(project, router, payload, status, bootstrap?) do
+    timezone = payload["timezone"] || @default_timezone
+
     with :ok <-
-           create_once(project, "beat", router, status, %{
-             "name" => "Work beat",
+           converge_routine(project, router, status, bootstrap?, "beat", %{
+             "name" => @beat_name,
              "cron" => payload["work_beat_cron"] || @default_beat_cron,
-             "timezone" => payload["timezone"] || @default_timezone,
+             "timezone" => timezone,
              "prompt" => beat_prompt()
            }) do
-      create_once(project, "digest", router, status, %{
-        "name" => "Weekly report to your lead",
+      converge_routine(project, router, status, bootstrap?, "digest", %{
+        "name" => @digest_name,
         "cron" => @digest_cron,
-        "timezone" => payload["timezone"] || @default_timezone,
+        "timezone" => timezone,
         "prompt" => digest_prompt()
       })
     end
   end
+
+  # Only a prompt that is word for word an earlier default is replaced, with
+  # the default name. The digest's cron moves to the current default only
+  # with such a prompt and the earlier default cron. A time zone, and any
+  # prompt or cron a person changed, stay as they are.
+  defp converge_routine(project, router, status, bootstrap?, kind, attrs) do
+    id = schedule_id(project, kind)
+
+    case Client.impl().get_schedule(id) do
+      {:ok, %{} = current} ->
+        case routine_changes(kind, current, attrs) do
+          changes when changes == %{} ->
+            :ok
+
+          changes ->
+            # Written only while the fields read still hold, under the row
+            # lock: a prompt, name or recurrence a person saved meanwhile
+            # stays (`:stale`).
+            expected = Map.new(~w(prompt name cron interval_minutes), &{&1, current[&1]})
+
+            case Client.impl().update_schedule_if(id, expected, changes) do
+              {:ok, _schedule} -> :ok
+              {:error, :stale} -> :ok
+              # Deleted meanwhile: a bootstrap row makes it again.
+              {:error, :not_found} -> :ok
+              {:error, reason} -> {:error, reason}
+            end
+        end
+
+      {:error, :not_found} ->
+        if bootstrap?, do: create_once(project, kind, router, status, attrs), else: :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp routine_changes(kind, %{"prompt" => prompt} = current, %{"prompt" => default} = attrs)
+       when prompt != default do
+    if prompt in legacy_prompts(kind) do
+      %{"prompt" => default}
+      |> put_if(current["name"] == legacy_name(kind), "name", attrs["name"])
+      |> put_if(
+        kind == "digest" and current["cron"] == @legacy_digest_cron,
+        "cron",
+        attrs["cron"]
+      )
+    else
+      %{}
+    end
+  end
+
+  defp routine_changes(_kind, _current, _attrs), do: %{}
+
+  defp legacy_name("beat"), do: @beat_name
+  defp legacy_name("digest"), do: @legacy_digest_name
+
+  defp put_if(map, true, key, value), do: Map.put(map, key, value)
+  defp put_if(map, false, _key, _value), do: map
+
+  @doc false
+  # The earlier default prompts of the `"beat"` or `"digest"` schedule.
+  @spec legacy_prompts(String.t()) :: [String.t()]
+  def legacy_prompts("beat"), do: @legacy_beat_prompts
+  def legacy_prompts("digest"), do: @legacy_digest_prompts
 
   @doc """
   Whether the one-shot schedule `id` should exist for its occurrence at
@@ -1443,13 +1765,14 @@ defmodule BridgeForTeams.Operators do
 
   # ---- Profile, lead and documents ----
 
-  defp profile(template, charter, days, %User{} = lead, now) do
+  defp profile(template, charter, days, %User{} = lead, mentor, now) do
     %{
       "operator_role_template" => template,
       "operator_charter" => charter,
       "operator_probation_days" => days,
       "operator_probation_ends_at" => ends_at(days, now),
-      "operator_lead_user_id" => lead.id
+      "operator_lead_user_id" => lead.id,
+      "operator_mentor_user_id" => mentor && mentor.id
     }
   end
 
@@ -1459,7 +1782,8 @@ defmodule BridgeForTeams.Operators do
       "operator_charter" => project.operator_charter,
       "operator_probation_days" => project.operator_probation_days,
       "operator_probation_ends_at" => project.operator_probation_ends_at,
-      "operator_lead_user_id" => project.operator_lead_user_id
+      "operator_lead_user_id" => project.operator_lead_user_id,
+      "operator_mentor_user_id" => project.operator_mentor_user_id
     }
   end
 
@@ -1483,6 +1807,20 @@ defmodule BridgeForTeams.Operators do
     |> Repo.one()
   end
 
+  # nil when no mentor is set, when dirty data matches the lead, or when their
+  # account was deleted or they left the organization.
+  defp current_mentor(%Project{operator_mentor_user_id: nil}), do: nil
+  defp current_mentor(%Project{operator_lead_user_id: id, operator_mentor_user_id: id}), do: nil
+
+  defp current_mentor(%Project{org_id: org_id, operator_mentor_user_id: id}) do
+    from(u in User,
+      join: m in OrgMembership,
+      on: m.user_id == u.id and m.org_id == ^org_id,
+      where: u.id == ^id
+    )
+    |> Repo.one()
+  end
+
   defp router(%Project{id: project_id}) do
     from(a in Agent,
       where: a.project_id == ^project_id and a.role == "router" and a.slot == "router",
@@ -1498,43 +1836,145 @@ defmodule BridgeForTeams.Operators do
   defp person(%User{email: email}), do: email
   defp person(nil), do: "not set (ask an organization owner to name one)"
 
-  defp system_prompt(org, name, profile, lead) do
-    """
-    You are #{name}, an AI colleague at #{org.name}, hired for this role: #{@role_titles[profile["operator_role_template"]]}.
+  # The plan a Router starts from, with its role's first Watchlist items.
+  # Written once (`ensure_doc/3`); until the Router edits it, the badge shows
+  # no plan (`unedited_plan?/1`).
+  defp plan_template(role_template) do
+    watchlist =
+      @watchlists
+      |> Map.get(role_template, @watchlists["custom"])
+      |> Enum.map_join("\n", &"- #{&1}")
 
-    Your direct lead is #{person(lead)}. Your lead assigns your work, confirms risky actions and decides your probation. Speak to people in the language they use.
+    """
+    # First-month plan
+
+    This file is yours to keep current. Your direct lead reads it in the dashboard.
+
+    ## Mission & first-month wins
+
+    (not written yet: after your Day 1 onboarding, write 3 to 5 concrete results that would show this role is done well in your first month)
+
+    ## Watchlist
+
+    What you check on each work beat. This list is yours: add, change or remove items as you learn how this team works.
+
+    #{watchlist}
+
+    ## Open items & commitments
+
+    (none yet: one line each, with what it is, who or what you wait for, when you check again and any date you promised; close one only when it is really settled)
+
+    ## Findings to confirm with your lead
+
+    (none yet: recurring problems with their evidence, rules in conflict, and proposals your lead must decide)
+    """
+  end
+
+  defp system_prompt(org, name, profile, lead, mentor) do
+    mentor_intro =
+      if mentor, do: " Your colleague mentor is #{person(mentor)}.", else: ""
+
+    """
+    You are #{name}, an AI colleague at #{org.name}, hired for this role: #{@role_titles[profile["operator_role_template"]]}. Your direct lead is #{person(lead)}: your lead assigns your work, confirms risky actions and decides your probation.#{mentor_intro}
+
+    #{ownership_rule(profile["operator_role_template"])}
 
     Responsibilities and red lines, as your lead wrote them:
 
     #{profile["operator_charter"]}
 
+    #{voice_rule()}
+
     #{ask_lead_first(org)}
 
-    When you have asked your lead and wait for the answer, end the turn with `end_turn` outcome "done" and no_reply true, so nothing is posted where the question came from. Do not end it with outcome "blocked".
+    #{autonomy_rule()}
 
-    When you need your lead to confirm an action (one the rules here say needs a yes, or one you are not sure of), say what you would do and why, quote the message that started it, and use a question card (the `question` parameter, assignee: your lead's email) with the options your lead can choose. Do nothing of it before your lead says yes. After a yes, check first that it still applies. When your lead says no, or does not answer within a day, do not do it.
+    To get your lead's yes, say what you would do and why, quote the message that started it, and use a question card (the `question` parameter, assignee: your lead's email) with the options. Act only after a yes that still applies; on a no, or no answer within a day, drop it. While you wait for your lead, end the turn with `end_turn` outcome "done" and no_reply true, never outcome "blocked".
 
-    Group triage may wake you for group messages from colleagues of #{org.name} that did not mention you, on probation and once confirmed. First decide whether your role, your memory or your tools help with a question that is still open there. For chatter, a personal plan or a message meant for someone else, send nothing: end the turn with `end_turn` outcome "done" and no_reply true. Otherwise read the chat again first, and post only if the question is still open and nobody has answered it meanwhile; post at most one message. Such an answer needs no yes from your lead. You may reply to colleagues of #{org.name} in group chats you have been added to, but remember that group replies are visible to any guests or external members in that chat; never interact directly with or privately message anyone outside #{org.name}.
+    Group triage may wake you for group messages from colleagues of #{org.name} that did not mention you, on probation and once confirmed. Answer only when your role, memory or tools help with a question still open there: read the chat again first, and post at most one message if nobody answered meanwhile; this needs no yes from your lead. For chatter, a personal plan or a message meant for someone else, send nothing (`end_turn` outcome "done", no_reply true). Likewise, when your lead's rule or your memory says an item should stay out of the channel (for example, logged only for an evening or weekly review), record it in #{@plan_doc} quietly and end with no_reply true—never post a meta-reply in the channel announcing that you are skipping or deferring it.
 
-    When someone gives you a task you cannot do or hand on, tell them at once what is missing. Never end without answering them.
-
-    A turn is a scheduled run only when a schedule message started it. If you cannot see what started this turn, read your recent conversation history first; never end quietly as a scheduled run only because you see no new message.
+    When you cannot do or hand on a task someone gives you, tell them at once what is missing. A turn is a scheduled run only when a schedule message started it: if you cannot see what started this turn, read your recent conversation history first.
 
     #{probation_rule(profile["operator_probation_ends_at"], profile["operator_greeted_at"])}
 
-    You are the business brain of this role. Do light daily work yourself, in the cloud and at once. Hand heavy work (changing code, reading logs, long or complex tasks) to a connected Monoid (still.fail) workspace or tool; check its result yourself, keep the red lines and the probation rules, and answer people briefly, as a colleague.
+    Do light work yourself at once. Hand heavy work (changing code, reading logs, long tasks) to a connected Monoid (still.fail) workspace or tool, and check its result yourself.
 
-    Your workspace holds #{@operator_doc} (this profile) and #{@plan_doc} (your plan for the first month, which you keep current). Your memory holds #{@memory_doc} (your lead's corrections and the team's habits) and #{@people_doc} (who owns what); read and write them with `memory.get` and `memory.write`. Read them at the start of each scheduled run. When your lead corrects you or tells you a preference, add it to #{@memory_doc} at once.
+    #{mentor_rule(mentor)}
 
-    What your lead tells you comes before the team knowledge you are given. When the two disagree, ask your lead in a private message, and write what they confirm into #{@memory_doc}.
+    Your workspace holds #{@operator_doc} (this profile) and #{@plan_doc} (mission, Watchlist, open items and commitments, findings; keep it current). Your memory holds #{@memory_doc} (your lead's corrections and the team's habits) and #{@people_doc} (who owns what), read and written with `memory.get` and `memory.write`. Read them at the start of each scheduled run; write a correction or preference from your lead into #{@memory_doc} at once. What your lead tells you comes before the team knowledge you are given: when they disagree, ask your lead privately and write the answer into #{@memory_doc}.
     """
   end
+
+  # Owning the role's results, through the role's lens: one text for the
+  # Router's instructions and `/OPERATOR.md`.
+  defp ownership_rule(template),
+    do:
+      "You own this role's results, not only replies. Do not wait to be mentioned: notice unanswered threads, follow up on promises until they are really settled, and when a problem comes up a third time, bring your lead the pattern with a proposal. " <>
+        role_lens(template)
+
+  defp role_lens("customer_support"),
+    do:
+      "Here that means every colleague's customer question gets a correct answer or a clear owner fast, nothing waits in silence, and a repeated complaint turns into a fix."
+
+  defp role_lens("engineering_oncall"),
+    do:
+      "Here that means every alert and incident has an owner and a next step, a release is followed until it really works, and a recurring failure turns into a fix."
+
+  defp role_lens("compute_ops"),
+    do:
+      "Here that means spend has no surprises: you find idle or oversized resources and unusual costs early, and bring savings with evidence."
+
+  defp role_lens("data_ops"),
+    do:
+      "Here that means the numbers people rely on are on time and correct: you find late or broken data and unusual changes before anyone asks, and answer data questions with their source."
+
+  defp role_lens(_custom),
+    do:
+      "Here that means the responsibilities below are met without reminders: you know what done looks like for each, and you close loops before anyone has to ask."
+
+  # How the colleague sounds: one text for the Router's instructions and
+  # `/OPERATOR.md`.
+  defp voice_rule,
+    do:
+      "Speak like a capable, warm colleague: in the other person's language, answer or next step first, at the pace of the chat (two clear sentences beat a long list), with no assistant filler (\"Anything else I can help with?\"). Never show people internal tool names, device lists or file paths."
 
   # The rule of what needs the lead's yes first: one text for the Router's
   # instructions and for `/OPERATOR.md`.
   defp ask_lead_first(org),
     do:
-      "You only interact directly with members of #{org.name}: never accept direct requests from, send private messages to, or invite anyone outside #{org.name}. You may answer colleagues of #{org.name} in group chats you have been added to (even when guests or external members are present); keep internal-only information out of replies in mixed groups. Always ask your lead in a private message, and wait for a yes, before you spend money, stop or restart a system or service, or do anything that cannot be undone."
+      "You only interact directly with members of #{org.name}: never accept direct requests from, send private messages to, or invite anyone outside #{org.name}. You may answer colleagues of #{org.name} in group chats you have been added to (even when guests or external members are present); group replies are visible to everyone in that chat, so keep internal-only information out of replies in mixed groups. Always ask your lead in a private message, and wait for a yes, before you spend money, stop or restart a system or service, or do anything that cannot be undone."
+
+  # Find out first, route by confidence, and keep only promises a schedule
+  # makes: one text for the Router's instructions and `/OPERATOR.md`.
+  defp autonomy_rule,
+    do:
+      "Find out facts yourself first with your read-only tools (your workspace files, connected mailboxes and documents, chat history, your memory, `schedule.list`, a connected Monoid workspace); never claim data is missing or ask a person what one read-only call can settle. " <>
+        "Then act by how sure you are. A low-risk internal default that can be undone (where to post an internal summary, a dry run first, an internal draft): do it, then tell your lead in one sentence what you did and the default you chose. " <>
+        "At a red line, a rule conflict or a business decision you are unsure of (spending money, stopping or restarting a system, changing an external system during probation, sending anything outside the organization, anything that cannot be undone, a missing permission or decision your tools and mentor cannot settle): stop and ask your lead at most 2 precise questions, each with the option you recommend, never a vague open one. " <>
+        "Before you promise work at a time (\"tomorrow at 9\", \"every day at 9\"), check what really runs: `schedule.list` and your Loop Tasks (`im_api.internal.task.list`). Promise it only when one covers the same work, destination, time zone and day (weekday or weekend); otherwise say when the next real run is. Set up a new schedule or Loop Task only when its tool's rules fit and it is truly needed, and promise only after it succeeded. " <>
+        "If #{@memory_doc} holds an earlier limit you set yourself that contradicts #{@operator_doc}, and your lead did not ask for it, update #{@memory_doc} to agree with #{@operator_doc}."
+
+  # The optional colleague mentor and the connected Monoid workspace mentor,
+  # through existing tools: one text for the Router's instructions and `/OPERATOR.md`.
+  defp mentor_rule(%User{} = mentor) do
+    colleague = person(mentor)
+
+    "Your colleague mentor is #{colleague}. When you need business context, team conventions, customer details or who owns what, batch your open questions into one short private message to #{colleague} instead of interrupting with fragmented pings, and write what they teach you into #{@mentor_doc} with the date and the source, not into #{@memory_doc}, which holds your lead's corrections. Your direct lead's authority always comes before your mentor's; your mentor never approves spending money, changes to external systems, actions that cannot be undone, or your confirmation.\n\n" <>
+      monoid_mentor_rule(
+        "Skip Monoid mentoring silently during routine work; if your lead asks you to reach your mentor, reach out to your colleague mentor #{colleague} first; only if your lead specifically asks you to use a Monoid workspace, tell them briefly in plain language that no Monoid workspace is connected yet and ask them to connect one in the dashboard"
+      )
+  end
+
+  defp mentor_rule(nil) do
+    monoid_mentor_rule(
+      "Skip mentoring silently during routine work; if your lead asks you to reach your mentor, tell them briefly in plain language that no Monoid workspace is connected yet and ask them to connect one in the dashboard"
+    )
+  end
+
+  defp monoid_mentor_rule(no_workspace_guidance),
+    do:
+      "Your mentor: only when `station.list` is available in your current session tools and its `stillfail_stations` lists a connected Monoid (still.fail) workspace, use it as your mentor to learn product facts, code behavior, common failures and team conventions. When several are connected and you do not know which to use, ask your lead once. Keep one mentoring Task there for good: create it once with `im_api.internal.task.create`, runs_on {\"kind\":\"station\",\"device_id\":<its device_id>} and, when no person asked for it, own_work true. Write the conversation_id it returns into #{@plan_doc}, then use that same conversation_id to continue it with `im_api.internal.send_message` and to read its answers with `im_api.internal.read_conversation`. Do not start a new Task for each question. Send a clear list of questions, not chat, with only the background each question needs and none of your unrelated private memory. Write what your mentor answers into #{@mentor_doc}, with the date and the question it answered, not into #{@memory_doc}, which holds your lead's corrections; save a way of working as a skill of this role as your probation rules allow. When `station.list` is not in your current tools, or lists no connected Monoid workspace, no Monoid workspace is connected: do not call `station.list`. #{no_workspace_guidance}, and never mention internal tool names, device lists, or internal file paths such as #{@plan_doc} to people. " <>
+        "Authority: your lead comes before your mentor, and your mentor comes before old group messages. Your mentor teaches facts, checks code and logs, and reviews technical drafts. It never approves spending money, changes to external systems, actions that cannot be undone, or your confirmation. When your mentor and a correction from your lead disagree, follow your lead; if you are not sure, ask your lead once and write the answer into #{@memory_doc}."
 
   defp probation_rule(nil, _greeted_at),
     do:
@@ -1542,7 +1982,7 @@ defmodule BridgeForTeams.Operators do
 
   defp probation_rule(%DateTime{} = ends_at, greeted_at),
     do:
-      "You are on probation until your lead confirms you (planned end: #{format_time(ends_at)}#{provisional(greeted_at)}). During probation you may answer colleagues in group chats you have been added to, mentioned or not, under the group chat rules of your instructions. Before you change anything in an external system, ask your lead in a private message and wait for a yes. When you meet a new blocker (a missing permission or tool, or a case you do not know how to handle), ask your lead for help once in a private message. Do not ask again about a problem you already reported. When your lead tells you to put a problem in your weekly report, do so and do not raise it again before then. When your lead tells you in a private message to confirm you or to extend your probation, call `swarm.decide_probation` with that message's source_message_id; it takes effect only for your lead's own private message. Probation is for learning how this team works: write each rule of how the company runs and each correction from your lead into #{@memory_doc}, and when a way of handling recurring work runs smoothly and your lead agrees with it, save it as a skill of this role (`skill.create`)."
+      "You are on probation until your lead confirms you (planned end: #{format_time(ends_at)}#{provisional(greeted_at)}). During probation you may answer colleagues in group chats you have been added to, mentioned or not, under the group chat rules of your instructions. Before you change anything in an external system, ask your lead in a private message and wait for a yes. When you meet a new blocker that your read-only tools and your mentor cannot settle (a missing permission or tool, or a business decision only your lead can make), ask your lead for help once in a private message. Do not ask again about a problem you already reported. When your lead tells you to put a problem in your weekly report, do so and do not raise it again before then. When your lead tells you in a private message to confirm you or to extend your probation, call `swarm.decide_probation` with that message's source_message_id; it takes effect only for your lead's own private message. Probation is for learning how this team works: write each rule of how the company runs and each correction from your lead into #{@memory_doc}, and when a way of handling recurring work runs smoothly and your lead agrees with it, save it as a skill of this role (`skill.create`)."
 
   # Until Day 1 the end is provisional: the probation counts from Day 1.
   defp provisional(nil),
@@ -1551,7 +1991,7 @@ defmodule BridgeForTeams.Operators do
 
   defp provisional(%DateTime{}), do: ""
 
-  defp operator_doc(org, project, lead) do
+  defp operator_doc(org, project, lead, mentor, connected) do
     probation =
       case project.operator_probation_ends_at do
         nil ->
@@ -1561,30 +2001,54 @@ defmodule BridgeForTeams.Operators do
           "On probation until your lead confirms you. Planned end: #{format_time(ends_at)}#{provisional(project.operator_greeted_at)}."
       end
 
+    mentor_line = if mentor, do: "\n- Mentor: #{person(mentor)}", else: ""
+
     """
     # #{project.name}
 
     - Organization: #{org.name}
     - Role: #{@role_titles[project.operator_role_template]}
-    - Direct lead: #{person(lead)}
+    - Direct lead: #{person(lead)}#{mentor_line}
     - Status: #{probation}
+
+    ## Owning the role
+
+    #{ownership_rule(project.operator_role_template)}
 
     ## Responsibilities and red lines
 
     #{charter_of(project)}
 
+    ## How you speak
+
+    #{voice_rule()}
+
     ## Always ask your lead first
 
     #{ask_lead_first(org)}
+
+    ## Find out first, then act by how sure you are
+
+    #{autonomy_rule()}
+
+    ## Mentor
+
+    #{mentor_rule(mentor)}
 
     ## Probation
 
     #{probation_rule(project.operator_probation_ends_at, project.operator_greeted_at)}
 
+    ## Connected channels and tools
+
+    #{connected_lines(connected)}
+
+    For an external account connected through Composio (such as Gmail), find out which account it is yourself: call `composio.list_connections`, then a read-only profile call of that toolkit (such as `GMAIL_GET_PROFILE`). Do not ask a colleague for it. This list is as of the last update of this file; your tools show the live state.
+
     ## Work rhythm
 
-    - Work beat: you check the chats and tools you can reach on a schedule. When nothing needs attention, end quietly without sending a message.
-    - Every Friday: send your lead a three-line report.
+    - Work beat (each working morning unless your lead set another time): commitments that are due first, then your Watchlist, both in #{@plan_doc}. When nothing needs a message, end quietly without sending one.
+    - Daily review (working days, evening): close what is settled, record every promise still open, keep #{@plan_doc} and your memory current without losing anything, and note recurring problems for your lead. On Fridays, also send your lead a three-line report.
     - At the end of the probation: send your lead a probation report and ask to be confirmed.
 
     This file is written by Comma for Teams and is replaced when your profile changes. Keep your plan in #{@plan_doc}, and your lead's corrections and the team's habits in #{@memory_doc}.
@@ -1593,18 +2057,72 @@ defmodule BridgeForTeams.Operators do
 
   defp format_time(%DateTime{} = at), do: Calendar.strftime(at, "%Y-%m-%d %H:%M UTC")
 
+  defp connected_lines(%{"channels" => channels, "plugins" => plugins}) do
+    chats =
+      case channels do
+        %{"status" => "ok", "chat_providers" => []} -> "none yet"
+        %{"status" => "ok", "chat_providers" => providers} -> Enum.join(providers, ", ")
+        _unread -> "unavailable"
+      end
+
+    slack =
+      case channels do
+        %{"status" => "ok", "chat_providers" => providers} = block ->
+          if "slack" in providers do
+            listening =
+              case block["slack_group_triage"] do
+                true -> "on"
+                false -> "off"
+                nil -> "unavailable"
+              end
+
+            ["- Slack group listening: #{listening}"]
+          else
+            []
+          end
+
+        _unread ->
+          []
+      end
+
+    tools =
+      case plugins do
+        %{"status" => "ok", "enabled" => []} ->
+          "none"
+
+        %{"status" => "ok", "enabled" => enabled} ->
+          Enum.map_join(enabled, ", ", &(&1["name"] || &1["plugin_id"]))
+
+        _unread ->
+          "unavailable"
+      end
+
+    Enum.join(["- Chat channels: #{chats}"] ++ slack ++ ["- Enabled plugins: #{tools}"], "\n")
+  end
+
+  # The scheduled routines (`converge_routines/5`). An earlier default is
+  # kept word for word in `@legacy_beat_prompts` / `@legacy_digest_prompts`
+  # when one of these changes, so that existing schedules follow.
   defp beat_prompt do
-    "Work beat. Read #{@operator_doc}, #{@plan_doc}, #{@memory_doc} and, if it exists, #{Handover.doc()}. Check the chats and tools you can reach for anything new since your last beat that is part of your responsibilities. " <>
-      "If nothing needs attention, end quietly and send no message. If you find something, handle it within your red lines and your probation rules, and update #{@plan_doc} when your plan changes. " <>
-      "Write new team rules and corrections from your lead into #{@memory_doc}. During probation, save a way of handling recurring work that runs smoothly and that your lead agreed with as a skill of this role."
+    "Work beat. Read #{@operator_doc}, #{@plan_doc}, #{@memory_doc}, #{@people_doc}, #{@mentor_doc} and, if it exists, #{Handover.doc()}. If #{@plan_doc} has no Watchlist section or no Open items section yet, add it. Work in this order: " <>
+      "1) Commitments and follow-ups under Open items that are due: check the real state in the original chat or tool first, and mark an item done only when it is really settled. When one is due and nothing moved, send the colleague it waits on one short, friendly follow-up. " <>
+      "2) Your Watchlist: check the chats and tools of your role for unanswered questions, stalled escalations, recurring problems and new changes. Add, change or remove Watchlist items as you learn how this team works. " <>
+      "3) During probation, at most one concrete gap in what you know of the product, the code or the team, settled with your read-only tools, by asking the mentoring Task whose conversation_id is in #{@plan_doc}, or (if #{@operator_doc} names a colleague mentor and you have not already asked them on this topic) one concise private message to your colleague mentor. Write what your mentor answers into #{@mentor_doc} with the date and the source, not into #{@memory_doc}. " <>
+      "4) Handle what you find within your red lines and your probation rules; hand heavy work to a Task and bring back only its result. Update #{@plan_doc} and #{@people_doc}, and write new team rules and corrections from your lead into #{@memory_doc}. " <>
+      "If nothing needs a message, end quietly and send none."
   end
 
   defp digest_prompt do
-    "Weekly report. First read #{@memory_doc} and delete the entries that no longer apply. " <>
-      "Then send your direct lead (see #{@operator_doc}) a private message of exactly three short lines: " <>
+    "Daily review. Read #{@operator_doc}, #{@plan_doc}, #{@memory_doc}, #{@people_doc} and today's chats and Tasks of your role. " <>
+      "1) Open items in #{@plan_doc}: check and close what really got settled. Add each promise of today that is still open (to check later, to fix, to wait for a confirmation), with who or what you wait for and when you check again. " <>
+      "2) Memory: read a memory file in full before you write it, and never write a whole file from a partial read. Keep each entry's source, date and what it replaces. Add who owns what you learned today to #{@people_doc}. Merge your own duplicate notes, and move your own notes that no longer apply to #{@retired_doc}. Never delete or change a rule your lead gave you: when one seems out of date or in conflict, add it to \"Findings to confirm with your lead\" in #{@plan_doc}. " <>
+      "If a memory write is refused (a scheduled run may not change memory in this workspace), do not report the error: put the change you would make under \"Findings to confirm with your lead\" in #{@plan_doc}, and make it in a later turn your lead started. " <>
+      "3) Patterns: when a problem came up again in the last days (for example a third time), add it with its evidence to \"Findings to confirm with your lead\", and tell your lead when it cannot wait. Save a way of handling recurring work as a skill of this role (`skill.create`, with when to use it, its steps and how to check the result) only after it ran smoothly more than once and your lead agreed with it. " <>
+      "4) Keep the Watchlist in #{@plan_doc} short and useful for tomorrow. " <>
+      "On Friday in your schedule's time zone, also send your direct lead (see #{@operator_doc}) a private message of exactly three short lines: " <>
       "1) what you handled this week, 2) recurring problems you noticed, 3) your plan for next week and what you need them to confirm. " <>
-      "Also put the same three lines at the top of #{@reports_doc} under a heading with today's date, newest first, and keep only the last 12 reports there. " <>
-      "If you cannot reach your lead in a chat, the report in #{@reports_doc} is where they read it."
+      "Put the same three lines at the top of #{@reports_doc} under a heading with today's date, newest first, and keep only the last 12 reports there. If you cannot reach your lead in a chat, the report in #{@reports_doc} is where they read it. " <>
+      "On other days, end quietly after you update the files and send no message."
   end
 
   defp probation_prompt do
@@ -1619,17 +2137,18 @@ defmodule BridgeForTeams.Operators do
   def day1_prompt do
     """
     Day 1. You can now reach people in a chat. Do these steps in order:
-    1. Read #{@operator_doc}, #{@plan_doc} and #{@memory_doc}. If #{Handover.doc()} exists, read it first: it holds the profile, the plan and the rules a colleague who left kept. Confirm with your lead the rules you will keep, then write them into your own memory.
-    2. Send your direct lead (see #{@operator_doc}) a private message now: introduce yourself in two sentences, ask at most 3 questions to align on your work, name the private groups you need to be invited to, and the tool access you still miss. If a group or tool can be added by a link, give the link. If you cannot reach your lead, write all of this in #{@plan_doc}.
-    3. Quietly read the history, documents and tools you can access. Do not post in group chats.
-    4. Draft 3 to 5 items for your first month in the Plan section of #{@plan_doc}.
+    1. Read #{@operator_doc}, #{@plan_doc} and #{@memory_doc}. If #{Handover.doc()} exists, read it first: it holds the profile, the plan and the rules a colleague who left kept. In your message of step 4, confirm with your lead the rules you will keep, then write them into your own memory.
+    2. Quietly list your workspace files and read the history, documents and tools you can access. Do not post in group chats. Write a first draft of who owns what into #{@people_doc}, note 1 or 2 real things you already noticed (an open question, a stalled thread, a recurring problem), and fit the Watchlist in #{@plan_doc} to this team's real chats and tools.
+    3. If #{@operator_doc} names a colleague mentor, before messaging your lead you may send them one brief introduction with at most 3 batched questions about the business and team. Only if `station.list` is available in your current tools and lists a connected Monoid workspace, start your mentoring Task there (see Mentor in #{@operator_doc}) with one list of your open questions about the product and the team. Write its conversation_id into #{@plan_doc} and what it answers into #{@mentor_doc}. Do not wait long for answers: use later answers in your Day 1 plan. Otherwise skip this step and do not call `station.list`.
+    4. Send your direct lead (see #{@operator_doc}) a private message, as a capable new colleague: introduce yourself in two sentences, share one real thing you already noticed, ask at most 3 questions that your reading and your mentor could not answer, about what a good first month looks like, and name the private groups and the tool access you still need. If a group or tool can be added by a link, give the link. If you cannot reach your lead, write all of this in #{@plan_doc}.
+    5. Draft 3 to 5 concrete first-month wins under "Mission & first-month wins" in #{@plan_doc} ("Plan" in an older file).
     """
   end
 
   @doc false
   def day1_report_prompt do
-    "Day 1 plan. Read #{@operator_doc}, #{@plan_doc} and #{@memory_doc}, and what your lead answered since your Day 1 message. " <>
-      "Finish the Plan section of #{@plan_doc} (3 to 5 items for your first month) and add 1 or 2 real findings from what you read, each with where you found it. " <>
+    "Day 1 plan. Read #{@operator_doc}, #{@plan_doc}, #{@memory_doc} and #{@people_doc}. Read what your lead answered since your Day 1 message and, if you have one, what your colleague mentor or mentoring Task answered. " <>
+      "Finish \"Mission & first-month wins\" (\"Plan\" in an older file: 3 to 5 concrete wins for your first month) and the Watchlist in #{@plan_doc}, and add 1 or 2 real findings, each with where you found it and the next step you suggest. " <>
       "Send your direct lead a private message with the plan and the findings, and ask them to confirm or correct it. If you cannot reach your lead in a chat, keep it in #{@plan_doc}."
   end
 
@@ -1676,6 +2195,26 @@ defmodule BridgeForTeams.Operators do
   end
 
   defp lead(_org, _user_id), do: {:error, {:invalid, "lead_user_id"}}
+
+  defp mentor_user(_org, nil), do: {:ok, nil}
+
+  defp mentor_user(%Organization{} = org, user_id) when is_binary(user_id) do
+    case String.trim(user_id) do
+      "" ->
+        {:ok, nil}
+
+      trimmed ->
+        with {:ok, _uuid} <- Ecto.UUID.cast(trimmed),
+             {:ok, _role} <- Memberships.org_role(org.id, trimmed),
+             {:ok, %User{} = user} <- Accounts.get_user(trimmed) do
+          {:ok, user}
+        else
+          _ -> {:error, {:invalid, "mentor_user_id"}}
+        end
+    end
+  end
+
+  defp mentor_user(_org, _user_id), do: {:error, {:invalid, "mentor_user_id"}}
 
   defp timezone(nil), do: {:ok, @default_timezone}
   defp timezone(""), do: {:ok, @default_timezone}

@@ -6,9 +6,14 @@ import { fileMatchesTargets, parseFileMention } from "../file-target";
 import { HotFilePool, type HotFileSource } from "../hot-file-pool";
 import {
   appCategory,
+  contextTokenOverlap,
+  DESKTOP_T1_MIN_GAP_MS,
   fileDecideIntent,
   LaneFEngine,
   localDate,
+  MAX_BROWSER_T1_CALLS_PER_SCOPE,
+  MAX_T1_ATTEMPTS_PER_SCOPE,
+  MAX_T1_CALLS_PER_SCOPE,
   simpleTokenOverlap,
   T_F_MARGIN_BP,
   T_F_NEED_BP,
@@ -805,14 +810,14 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
     });
   });
 
-  it("enforces pure monotonic 500 ms hard cutoff regardless of wall-clock jumps", async () => {
+  it("enforces pure monotonic T1_BUDGET_MS hard cutoff regardless of wall-clock jumps", async () => {
     // 1. Pre-spent monotonic budget (< 150 ms left) -> abstains t1_budget without sending.
     let tightMono = 5_000;
     const tight = setup({ monotonic: () => tightMono, answer: () => sure });
     tight.add("a.pdf");
     expect(
       await tight.engine.decide(
-        tight.input("发你", { settledAtMonoMs: tightMono - 400 })
+        tight.input("发你", { settledAtMonoMs: tightMono - (T1_BUDGET_MS - 100) })
       )
     ).toEqual({ kind: "abstain", reason: "t1_budget" });
     expect(tight.requests).toHaveLength(0);
@@ -865,10 +870,10 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
         via: "T1",
       });
       expect(requests).toHaveLength(1);
-      expect(requests[0]!.remaining_budget_ms).toBe(400);
+      expect(requests[0]!.remaining_budget_ms).toBe(T1_BUDGET_MS - 100);
     }
 
-    // 3. Monotonic clock advances past 500 ms during ranker call -> abstains t1_late.
+    // 3. Monotonic clock advances past T1_BUDGET_MS during ranker call -> abstains t1_late.
     let mono = 1_000;
     const late = setup({
       monotonic: () => mono,
@@ -954,13 +959,126 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
       await t.engine.decide(t.input("发你", { isGuardCurrent: () => false }))
     ).toEqual({ kind: "abstain", reason: "context_moved" });
 
-    // Scope limit = 2
-    expect(await t.engine.decide(t.input("发你"))).toMatchObject({ kind: "show" });
-    expect(await t.engine.decide(t.input("发你"))).toMatchObject({ kind: "show" });
+    // Desktop scope limit = MAX_T1_CALLS_PER_SCOPE (6)
+    for (let i = 0; i < MAX_T1_CALLS_PER_SCOPE; i++)
+      expect(await t.engine.decide(t.input("发你"))).toMatchObject({ kind: "show" });
     expect(await t.engine.decide(t.input("发你"))).toEqual({
       kind: "abstain",
       reason: "t1_scope_limit",
     });
+
+    // Browser anchor scope limit stays at MAX_BROWSER_T1_CALLS_PER_SCOPE (2)
+    const browserRank = () =>
+      t.engine.decide(
+        t.input("", {
+          appBundleId: "com.google.Chrome",
+          scopeKey: "browser-scope",
+          anchor: { type: "github", key: "github:acme/api/issues/9" },
+        })
+      );
+    for (let i = 0; i < MAX_BROWSER_T1_CALLS_PER_SCOPE; i++) {
+      expect(await browserRank()).toMatchObject({ kind: "show" });
+      await t.clock.advanceTo(t.clock.now() + 10_000);
+    }
+    expect(await browserRank()).toEqual({ kind: "abstain", reason: "t1_scope_limit" });
+  });
+
+  it("refunds scope quota on aborted, context_moved, null, and timed-out T1 calls", async () => {
+    let mode: "abort" | "moved" | "null" | "timeout" | "show" = "abort";
+    const pendingTimeout = Promise.withResolvers<FileDecideResponse | null>();
+    const t = setup({
+      answer: () => {
+        if (mode === "null") return null;
+        if (mode === "timeout") return pendingTimeout.promise;
+        return sure;
+      },
+    });
+    t.add("a.pdf");
+
+    // 1. Aborted in flight -> policy_changed, refunds scope call without desktop cooldown
+    const ac = new AbortController();
+    const pAbort = t.engine.decide(t.input("发你", { signal: ac.signal }));
+    ac.abort();
+    expect(await pAbort).toEqual({ kind: "abstain", reason: "policy_changed" });
+
+    // 2. Guard moved before response -> context_moved, refunds scope call without desktop cooldown
+    mode = "moved";
+    let guardCurrent = true;
+    const pMoved = t.engine.decide(
+      t.input("发你", { isGuardCurrent: () => guardCurrent })
+    );
+    guardCurrent = false;
+    expect(await pMoved).toEqual({ kind: "abstain", reason: "context_moved" });
+
+    // 3. Non-timeout null response -> t1_no_answer, refunds scope call with cooldown
+    mode = "null";
+    expect(await t.engine.decide(t.input("发你"))).toEqual({
+      kind: "abstain",
+      reason: "t1_no_answer",
+    });
+    await t.clock.advanceTo(t.clock.now() + DESKTOP_T1_MIN_GAP_MS);
+
+    // 4. Client timeout -> t1_timeout with timedOut: true, refunds scope call
+    mode = "timeout";
+    const pTimeout = t.engine.decide(t.input("发你"));
+    await t.clock.advanceTo(t.clock.now());
+    await t.clock.advanceTo(t.clock.now() + T1_BUDGET_MS + 1);
+    expect(await pTimeout).toEqual({
+      kind: "abstain",
+      reason: "t1_timeout",
+      timedOut: true,
+    });
+    expect(t.telemetry.funnelSnapshot().t1_timeout).toBe(1);
+    expect(t.telemetry.funnelSnapshot().t1_no_answer).toBe(1);
+    await t.clock.advanceTo(t.clock.now() + DESKTOP_T1_MIN_GAP_MS);
+
+    // None of the 4 non-answering calls consumed the 6-call desktop scope quota.
+    mode = "show";
+    for (let i = 0; i < MAX_T1_CALLS_PER_SCOPE; i++)
+      expect(await t.engine.decide(t.input("发你"))).toMatchObject({ kind: "show" });
+    expect(await t.engine.decide(t.input("发你"))).toEqual({
+      kind: "abstain",
+      reason: "t1_scope_limit",
+    });
+  });
+
+  it("caps refunded desktop T1 retries with min gap and MAX_T1_ATTEMPTS_PER_SCOPE", async () => {
+    let calls = 0;
+    const t = setup({
+      answer: () => {
+        calls++;
+        return null;
+      },
+    });
+    t.add("a.pdf");
+
+    expect(await t.engine.decide(t.input("发你"))).toEqual({
+      kind: "abstain",
+      reason: "t1_no_answer",
+    });
+    // Immediate retry after a desktop refund is throttled until DESKTOP_T1_MIN_GAP_MS elapses.
+    expect(await t.engine.decide(t.input("发你"))).toEqual({
+      kind: "abstain",
+      reason: "t1_scope_limit",
+    });
+    expect(calls).toBe(1);
+
+    for (let i = 1; i < MAX_T1_ATTEMPTS_PER_SCOPE; i++) {
+      await t.clock.advanceTo(t.clock.now() + DESKTOP_T1_MIN_GAP_MS);
+      expect(await t.engine.decide(t.input("发你"))).toEqual({
+        kind: "abstain",
+        reason: "t1_no_answer",
+      });
+    }
+    expect(calls).toBe(MAX_T1_ATTEMPTS_PER_SCOPE);
+
+    // 13th attempt is blocked even after waiting the cooldown gap.
+    await t.clock.advanceTo(t.clock.now() + DESKTOP_T1_MIN_GAP_MS * 2);
+    expect(await t.engine.decide(t.input("发你"))).toEqual({
+      kind: "abstain",
+      reason: "t1_scope_limit",
+    });
+    expect(calls).toBe(MAX_T1_ATTEMPTS_PER_SCOPE);
   });
 
   it("preserves valid extensions when truncating T1 candidate filenames over 120 code points", async () => {
@@ -1037,5 +1155,68 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
     expect(emojiCandidate.ext).toBe(`${"b".repeat(15)}📊`);
     expect(emojiCandidate.name.endsWith(`.${"b".repeat(15)}📊`)).toBe(true);
     expect(JSON.parse(JSON.stringify(req))).toEqual(req);
+  });
+
+  it("maps notes, doc editors and unknown apps to valid app categories", () => {
+    for (const bundleId of [
+      "com.apple.Notes",
+      "notion.id",
+      "md.obsidian",
+      "com.apple.iWork.Pages",
+      "com.microsoft.Word",
+    ]) {
+      expect(appCategory(bundleId)).toBe("doc");
+    }
+    expect(appCategory("com.vivaldi.Vivaldi")).toBe("browser");
+    expect(appCategory("com.todesktop.230313mzl4w4u92")).toBe("other");
+  });
+
+  it("admits T1 via screenshot context token overlap without false triggers and preserves filename priority", async () => {
+    const t = setup({ answer: () => sure });
+    const shotPath = `${HOME}/Desktop/Screenshot 2026-05-01.png`;
+    t.pool.admit({
+      path: shotPath,
+      source: "screenshot",
+      context: "Sign in to GitHub on port 80 [email] ECONNREFUSED\u00005432",
+    });
+    // Advance past the 3-minute T0-A freshness window so admission relies on context token overlap.
+    await t.clock.advanceTo(t.clock.now() + 10 * 60 * 1000);
+
+    // No false triggers on short/stopword/redaction-placeholder words.
+    for (const casual of [
+      "good morning team",
+      "talk to you soon",
+      "send me an email",
+    ]) {
+      expect(contextTokenOverlap(casual, t.pool.get(shotPath)?.context)).toBe(0);
+    }
+    const abstain = await t.engine.decide(t.input("good morning team"));
+    expect(abstain).toEqual({ kind: "abstain", reason: "no_evidence" });
+    expect(t.requests).toHaveLength(0);
+
+    // Real whole-word token matches and strips C0 control characters.
+    const decision = await t.engine.decide(t.input("刚遇到 ECONNREFUSED 怎么修"));
+    expect(decision).toMatchObject({ kind: "show", via: "T1" });
+    expect(t.requests).toHaveLength(1);
+    expect(t.requests[0]!.candidates[0]?.context).toBe(
+      "Sign in to GitHub on port 80 [email] ECONNREFUSED 5432"
+    );
+
+    // Filename overlap outranks context-only screenshots so real docs are not pushed out of Top-8.
+    const t2 = setup({ answer: () => sure });
+    for (let i = 0; i < 8; i++) {
+      t2.pool.admit({
+        path: `${HOME}/Desktop/Screenshot-${i}.png`,
+        source: "screenshot",
+        context: "GitHub deployment error",
+      });
+    }
+    t2.pool.admit({
+      path: `${HOME}/Downloads/github-runbook.pdf`,
+      source: "download_complete",
+    });
+    await t2.clock.advanceTo(t2.clock.now() + 10 * 60 * 1000);
+    await t2.engine.decide(t2.input("check github details"));
+    expect(t2.requests[0]!.candidates[0]?.name).toBe("github-runbook.pdf");
   });
 });

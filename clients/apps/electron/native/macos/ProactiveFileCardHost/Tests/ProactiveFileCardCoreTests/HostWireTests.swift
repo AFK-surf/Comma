@@ -109,5 +109,21 @@ struct HostWireTests {
         #expect(CardEvent.closed(cardId: "c1", reason: .timeout).line == #"{"cardId":"c1","reason":"timeout","type":"closed"}"#)
         #expect(CardEvent.closed(cardId: "c1", reason: .noRoom).line == #"{"cardId":"c1","reason":"no_room","type":"closed"}"#)
         #expect(CardEvent.action(cardId: "c1", action: .dragStarted).line == #"{"action":"drag_started","cardId":"c1","type":"action"}"#)
+        #expect(CardEvent.ocrResult(requestId: "o1", text: "ECONNREFUSED").line == #"{"requestId":"o1","text":"ECONNREFUSED","type":"ocrResult"}"#)
+        #expect(CardEvent.ocrResult(requestId: "o2", text: nil).line == #"{"requestId":"o2","text":null,"type":"ocrResult"}"#)
+    }
+
+    @Test func ocrCommandAndTextNormalizationWork() throws {
+        let cmd = try JSONDecoder().decode(
+            HostCommand.self,
+            from: Data(#"{"type":"ocrImage","requestId":"ocr-1","path":"/Users/lin/Desktop/shot.png"}"#.utf8)
+        )
+        #expect(cmd == .ocrImage(requestId: "ocr-1", path: "/Users/lin/Desktop/shot.png"))
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(HostCommand.self, from: Data(#"{"type":"ocrImage","requestId":"ocr-1","path":""}"#.utf8))
+        }
+        let normalized = ProactivityOcrText.normalize(["  OK\t\u{0007} ", "OK", "TypeError:   cannot read\nproperty", "   ", "OK"])
+        #expect(normalized == "OK TypeError: cannot read property")
+        #expect(ProactivityOcrText.normalize([String(repeating: "a", count: 300)]).count == 240)
     }
 }

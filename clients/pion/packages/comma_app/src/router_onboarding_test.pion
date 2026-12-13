@@ -1,0 +1,137 @@
+// The empty Router chat's task-first onboarding on Home (#7511, RouterOnboardingThread.test.tsx): the empty thread
+// until tasks come; the starter greeting and its tasks with their actions; a task needing an app signs in (Cancel and
+// the note in its row), one needing none sends its prompt; the computer's opening; the week's scan shimmer with the
+// connected platforms, then the recommended tasks with Create task; the footer to the apps.
+
+import "comma_app_state"
+import "signals"
+import "ui"
+import "view"
+
+fn rot_plugin(id : String, name : String, installed : Bool) -> comma_app_state::Plugin {
+  comma_app_state::Plugin::{
+    id,
+    name,
+    summary: "",
+    description: "",
+    icon: "",
+    kind: comma_app_state::PluginKind::Account,
+    category: "plugins_category_integrations",
+    status: if installed { comma_app_state::PluginStatus::Connected } else { comma_app_state::PluginStatus::Available },
+    installed,
+    tools: [],
+    mcp_ids: [],
+    skills: [],
+    stations: false,
+    tool_groups: false,
+    locked: false,
+    credential: "",
+  }
+}
+
+fn rot_tasks(source : String) -> comma_app_state::OnboardingTasks {
+  comma_app_state::OnboardingTasks::{
+    workspace: "ws_1",
+    source,
+    device_name: if source == "computer" { "Lin-Mac" } else { "" },
+    observed_at: 0L,
+    tasks: [
+      comma_app_state::OnboardingTask::{ id: "inbox", title: "Catch up on unread Gmail", reason: "", prompt: "Summarize my unread Gmail", brand: "gmail", required: [comma_app_state::OnboardingTaskPlugin::{ id: "gmail", name: "Gmail", brand: "gmail", installed: false }] },
+      comma_app_state::OnboardingTask::{ id: "cal", title: "Prep for tomorrow's meetings", reason: "From Google Calendar", prompt: "Prep my meetings", brand: "google_calendar", required: [comma_app_state::OnboardingTaskPlugin::{ id: "google_calendar", name: "Google Calendar", brand: "google_calendar", installed: true }] },
+      comma_app_state::OnboardingTask::{ id: "plan", title: "Plan my week", reason: "", prompt: "Plan my week", brand: "comma", required: [] },
+    ],
+  }
+}
+
+fn rot_model() -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, plugins=[rot_plugin("gmail", "Gmail", false), rot_plugin("google_calendar", "Google Calendar", true)])
+  m.ui.workspace_id.set("ws_1")
+  m
+}
+
+test "router onboarding: the empty thread until tasks come; the starter greeting, its tasks and their actions; the footer" {
+  let m = rot_model()
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("chat_empty_title")), "the empty thread without tasks")
+  debug_assert(signals::untracked(fn() { m.router_onboarding.get().shown }), "the thread tells it shows")
+  m.act(comma_app_state::AppAction::OnboardingTasksLoaded(Some(rot_tasks("starter"))))
+  t.run_shown(1200.0)
+  debug_assert(!shows(t, msg("chat_empty_title")), "the empty thread gives way")
+  debug_assert(shows(t, msg("router_onboarding_greeting", args=[("assistant", "Comma")])) && shows(t, msg("router_onboarding_value")) && shows(t, msg("router_onboarding_pick")), "the starter's three lines")
+  debug_assert(shows(t, "Catch up on unread Gmail") && shows(t, "Prep for tomorrow's meetings") && shows(t, "Plan my week"), "the tasks")
+  debug_assert(shows(t, msg("router_onboarding_requires", args=[("service", "Gmail")])), "Connect Gmail for the missing app")
+  debug_assert(shows(t, msg("router_onboarding_no_app")), "Try now with no app")
+  debug_assert(shows(t, "From Google Calendar"), "the reason under its title")
+  debug_assert(shows(t, msg("router_onboarding_manage_apps")), "an app connected: Manage apps")
+  t.dispose()
+}
+
+test "router onboarding: a task needing an app signs in in its row (Cancel, the note); one needing none sends its prompt" {
+  let m = rot_model()
+  let fx = effects_of(m)
+  let t = page(m)
+  m.act(comma_app_state::AppAction::OnboardingTasksLoaded(Some(rot_tasks("starter"))))
+  t.run_shown(1200.0)
+  t.click(view::Role::Button, label="Catch up on unread Gmail")
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::InstallPlugin("gmail", "onboarding", "ws_1")), "Gmail's sign-in from onboarding")
+  debug_assert(shows(t, msg("router_onboarding_authorizing", args=[("service", "Gmail")])), "the note to finish in the browser")
+  debug_assert(t.query(view::Role::Button, label=msg("router_onboarding_cancel")) is Some(_), "Cancel")
+  t.click(view::Role::Button, label=msg("router_onboarding_cancel"))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("router_onboarding_authorizing", args=[("service", "Gmail")])), "cancelled: the row again")
+  t.click(view::Role::Button, label="Plan my week")
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "Plan my week")), "its prompt sent")
+  t.dispose()
+}
+
+test "router onboarding: the computer's opening; the week's scan shimmer, then recommended tasks with Create task" {
+  let m = rot_model()
+  let t = page(m)
+  m.act(comma_app_state::AppAction::OnboardingTasksLoaded(Some(rot_tasks("computer"))))
+  t.run_shown(1200.0)
+  debug_assert(shows(t, msg("router_onboarding_computer", args=[("device", "Lin-Mac")])) && shows(t, msg("router_onboarding_computer_pick")), "the computer's two lines")
+  // (a platform connected: the week's scan started; while it refreshes, the shimmer with the platforms' marks. The
+  // shimmer's row comes and goes at once and the rows change in place, as RouterOnboardingThread.tsx's do: the centred
+  // column moves by them in one frame)
+  ui::sizes_steady_known([("", 4)])
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "ws_1", state: "refreshing" }))
+  t.run_shown(600.0)
+  debug_assert(t.query(view::Role::Status, label=msg("router_onboarding_weekly_scanning")) is Some(_), "the scan's shimmer")
+  let card = comma_app_state::RoutineCard::{
+    id: "c1",
+    title: "Today",
+    template: "text-list@1",
+    fallback_text: "",
+    items: [
+      comma_app_state::RoutineItem::{
+        id: "i1",
+        title: "Reply to Ana about the launch",
+        text: "Reply to Ana about the launch",
+        action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "Draft", prompt: "Draft a reply to Ana", href: "" }),
+        source_id: "s1",
+        source_url: "https://example.com/m/1",
+        image_url: "",
+        detail: comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: "slack", source_name: "Slack", link_href: "https://example.com/m/1", link_label: "Ana" },
+      },
+    ],
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "ws_1", state: "fresh", has_snapshot: true, cards: [card] }))
+  t.run_shown(1200.0)
+  debug_assert(t.query(view::Role::Status, label=msg("router_onboarding_weekly_scanning")) is None, "the shimmer gone")
+  debug_assert(shows(t, msg("router_onboarding_weekly_found")) && shows(t, "Reply to Ana about the launch") && shows(t, "Slack"), "the week's rows")
+  debug_assert(shows(t, msg("router_onboarding_create_task")), "Create task")
+  t.dispose()
+}
+
+test "router onboarding: motion reduced: everything at rest at once" {
+  let m = rot_model()
+  let t = page(m)
+  t.set_reduce_motion(true)
+  m.act(comma_app_state::AppAction::OnboardingTasksLoaded(Some(rot_tasks("starter"))))
+  t.run_shown(50.0)
+  debug_assert(shows(t, msg("router_onboarding_pick")) && shows(t, "Plan my week"), "no entrance: shown at once")
+  t.dispose()
+}

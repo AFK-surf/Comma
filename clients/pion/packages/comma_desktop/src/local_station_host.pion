@@ -21,13 +21,16 @@ import "ui"
 pub enum StationCmd {
   Start
   Tick
-  AdmitWorkspace(String, Bool)
+  AdmitWorkspace(String)
+  PruneWorkspaces(String, ImmArray[String])
   TokenCreated(String, Result[comma_protocol::ConnectorToken, (Int, String)])
   // Whether the connections' files say `mesh` (the core's `own_computers()`), sent before each credential
   DeviceMesh(Bool)
   SetScope(String, String)
   // (req_id, ws, conv, text, owner_user_id, [(source_path, display_name, media_type)])
   SnapshotLocalFiles(Int, String, String, String, String, ImmArray[(String, String, String)])
+  // (req_id, ws, owner_user_id, display_name, media_type, bytes) — Point-to-Ask region PNG snapshot & register
+  SnapshotBytes(Int, String, String, String, String, ImmBytes)
   // (req_id, ref_id, status, err_code)
   LocalFileRefResult(Int, String, Int, String)
   // (the local file refs a sent message carried, committed: the core's `LocalFilesCommitted`, each bound once)
@@ -346,12 +349,12 @@ pub fn station_step_at(
       state.sync_local_files_readiness(emit)
       state.resume_reconfiguring_batches(now, emit)
     }
-    StationCmd::AdmitWorkspace(ws, is_team) => {
+    StationCmd::AdmitWorkspace(ws) => {
       if state.connector.root_dir == "" {
         emit(StationEv::ConnectorBlocked(ws, "home_unavailable"))
         return
       }
-      match state.connector.admit_workspace(ws, is_team, now) {
+      match state.connector.admit_workspace(ws, now) {
         Ok(evicted) => {
           for pair in evicted {
             emit(StationEv::NeedRevokeToken(pair.0, pair.1, CONNECTOR_REVOKE_TIMEOUT_MS))
@@ -367,6 +370,24 @@ pub fn station_step_at(
         }
         Err(_) => ()
       }
+    }
+    StationCmd::PruneWorkspaces(user_id, active_ids) => {
+      let active = active_ids.to_array()
+      for pair in state.connector.prune_workspaces(user_id, active) {
+        emit(StationEv::NeedRevokeToken(pair.0, pair.1, CONNECTOR_REVOKE_TIMEOUT_MS))
+      }
+      let batch_ids : Array[Int] = []
+      for id in state.batches.keys() {
+        batch_ids.push(id)
+      }
+      for id in batch_ids {
+        match state.batches.get(id) {
+          Some(batch) if !active.contains(batch.ws) =>
+            state.fail_batch(id, batch.next_idx + 1, "workspace_not_active", emit)
+          _ => ()
+        }
+      }
+      state.sync_local_files_readiness(emit)
     }
     StationCmd::DeviceMesh(on) => state.connector.mesh = on
     StationCmd::TokenCreated(ws, res) =>
@@ -430,6 +451,27 @@ pub fn station_step_at(
         reconfigure_deadline_ms: 0L,
       })
       state.dispatch_next_register(req_id, now, emit)
+    }
+    StationCmd::SnapshotBytes(req_id, ws, owner_user_id, display_name, media_type, bytes) => {
+      match state.snapshots.snapshot_bytes(bytes.to_bytes(), display_name, media_type, owner_user_id, now) {
+        Ok(entry) => {
+          state.batches.set(req_id, PendingSnapshotBatch::{
+            ws,
+            conv: "__point_ask__",
+            text: "",
+            entries: [entry],
+            next_idx: 0,
+            attempts: 0,
+            recycled_once: false,
+            last_run_id: "",
+            stale_run_id: "",
+            waiting_reconfigure: false,
+            reconfigure_deadline_ms: 0L,
+          })
+          state.dispatch_next_register(req_id, now, emit)
+        }
+        Err(err) => emit(StationEv::LocalFilesFailed(req_id, "__point_ask__", err))
+      }
     }
     StationCmd::LocalFileRefResult(req_id, ref_id, status, code) => {
       let batch = match state.batches.get(req_id) {
@@ -555,9 +597,11 @@ pub struct LocalStationHost {
   mut next_rpc_id : Int
   mint_reqs : Map[Int, String]
   reg_reqs : Map[Int, (Int, String)]
+  point_reqs : Map[Int, (Result[comma_protocol::LocalFileBlock, String]) -> Unit]
   ready_workspaces : Map[String, Bool]
   mut last_session : String
   mut last_ws : String
+  mut pruned_told : Option[(String, Array[String])]
   // The workspaces that may use this computer's Drive, published for the station worker's writes
   // (`publish_drive_grants`), and as last published (None: not yet)
   drive_grants : Mutex[Array[String]]
@@ -583,9 +627,11 @@ pub fn LocalStationHost::new(
     next_rpc_id: 1,
     mint_reqs: Map::new(),
     reg_reqs: Map::new(),
+    point_reqs: Map::new(),
     ready_workspaces: Map::new(),
     last_session: "",
     last_ws: "",
+    pruned_told: None,
     drive_grants,
     drive_told: None,
     held,
@@ -656,31 +702,61 @@ pub fn LocalStationHost::sync_session(self : LocalStationHost) -> Unit {
     if self.last_session != "" {
       self.last_session = ""
       self.last_ws = ""
+      self.pruned_told = None
       self.ready_workspaces.clear()
       let _ = self.to_worker(StationCmd::SignOut)
     }
     return
   }
   if sid != self.last_session {
+    if self.last_session != "" {
+      let _ = self.to_worker(StationCmd::SignOut)
+    }
     self.last_session = sid
     self.last_ws = ""
+    self.pruned_told = None
+    self.ready_workspaces.clear()
   }
-  if ws != "" && ws != self.last_ws {
+  if ws != "" && ws != self.last_ws && self.bridge.workspace_local_computers(ws) {
     self.last_ws = ws
-    let is_team = self.bridge.is_team_workspace(ws)
-    let _ = self.to_worker(StationCmd::AdmitWorkspace(ws, is_team))
+    let _ = self.to_worker(StationCmd::AdmitWorkspace(ws))
   }
 }
 
 ///|
 /// After each step of the core (`NetApp::on_step`): the workspaces that may use this computer's Drive published for the
 /// station worker's writes when the core's list changed them, then the bridge synced, which hands over what the step
-/// made (a credential: `on_rpc_result`). Each write of the worker takes the published set once as it begins, so a write
-/// begun after this step follows its list, as Electron reads the grant at each write (connector-runtime/index.ts:1098,
-/// 1164); nothing is rewritten when the list changes. One reader call a listed workspace, each step.
+/// made (a credential: `on_rpc_result`), and any removed/suspended workspaces pruned from the connector runtime.
 pub fn LocalStationHost::core_stepped(self : LocalStationHost) -> Unit {
   self.tell_drive()
   self.bridge.sync()
+  self.prune_workspaces()
+}
+
+fn LocalStationHost::prune_workspaces(self : LocalStationHost) -> Unit {
+  if self.held != "" {
+    return
+  }
+  match self.bridge.confirmed_local_computer_workspaces() {
+    Some((uid, ids)) =>
+      if self.pruned_told != Some((uid, ids)) {
+        self.pruned_told = Some((uid, ids.copy()))
+        let drop_ready : Array[String] = []
+        for ws in self.ready_workspaces.keys() {
+          if !ids.contains(ws) {
+            drop_ready.push(ws)
+          }
+        }
+        for ws in drop_ready {
+          self.ready_workspaces.remove(ws)
+        }
+        if self.last_ws != "" && !ids.contains(self.last_ws) {
+          self.last_ws = ""
+        }
+        let _ = self.to_worker(StationCmd::PruneWorkspaces(uid, ids.to_imm()))
+      }
+    None => self.pruned_told = None
+  }
 }
 
 // (the workspaces the core's list grants this computer's Drive published for the station worker when they changed)
@@ -718,6 +794,32 @@ pub fn LocalStationHost::snapshot_and_send(
     return
   }
   let _ = self.to_worker(StationCmd::SnapshotLocalFiles(req_id, ws, conv, text, uid, files.to_imm()))
+}
+
+///|
+/// Snapshots an in-memory Point-to-Ask region PNG (`Selection.png`, `0600`) on the station worker,
+/// registers its `lfi1_` ref via `POST /v1/comma/workspaces/<ws>/local-file-refs`, and invokes `done`.
+pub fn LocalStationHost::register_screenshot_png(
+  self : LocalStationHost,
+  ws : String,
+  png : Bytes,
+  done : (Result[comma_protocol::LocalFileBlock, String]) -> Unit,
+) -> Unit {
+  if self.held != "" {
+    done(Err(self.held))
+    return
+  }
+  let uid = self.bridge.session_user_id()
+  if uid == "" || ws == "" || png.length() == 0 {
+    done(Err("not_ready"))
+    return
+  }
+  let req_id = self.fresh_id()
+  self.point_reqs.set(req_id, done)
+  if !self.to_worker(StationCmd::SnapshotBytes(req_id, ws, uid, "Selection.png", "image/png", png.to_imm())) {
+    self.point_reqs.remove(req_id)
+    done(Err("worker_closed"))
+  }
 }
 
 ///|
@@ -786,10 +888,17 @@ fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
       let id = self.fresh_id()
       self.bridge.dispatch_host_rpc(comma_core::HostRpcCmd::RevokeConnectorToken(id, ws, token, timeout_ms))
     }
-    StationEv::LocalDeviceUpdated(_ws, device_id) => self.bridge.set_local_device(device_id)
+    StationEv::LocalDeviceUpdated(ws, device_id) =>
+      if ws == signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() }) {
+        self.bridge.set_local_device(device_id)
+      }
     StationEv::LocalFilesReadinessChanged(ws, ready) =>
       if ws != "" {
-        self.ready_workspaces.set(ws, ready)
+        if ready {
+          self.ready_workspaces.set(ws, true)
+        } else {
+          self.ready_workspaces.remove(ws)
+        }
       }
     StationEv::ScopeDone(ws, sc, res) => self.bridge.local_connector_scope_done(ws, sc, res)
     StationEv::LocalModelsLoaded(feed, close_dialog) => {
@@ -803,11 +912,31 @@ fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
       self.reg_reqs.set(id, (batch_id, ref_id))
       self.bridge.dispatch_host_rpc(comma_core::HostRpcCmd::RegisterLocalFileRef(id, ws, run_id, ref_id, device_id))
     }
-    StationEv::LocalFilesReadyToSend(req_id, conv, text, blocks) => self.bridge.send_local_files(req_id, conv, text, blocks.to_array())
+    StationEv::LocalFilesReadyToSend(req_id, conv, text, blocks) =>
+      match self.point_reqs.get(req_id) {
+        Some(done) => {
+          self.point_reqs.remove(req_id)
+          let arr = blocks.to_array()
+          if arr.length() == 1 {
+            let b = arr[0]
+            done(Ok(comma_protocol::LocalFileBlock::{ local_file_ref: b.0, display_name: b.1, media_type: b.2, size: b.3 }))
+          } else {
+            done(Err("empty_blocks"))
+          }
+        }
+        None => self.bridge.send_local_files(req_id, conv, text, blocks.to_array())
+      }
     StationEv::ConnectorBlocked(ws, why) => hostapi::log("local_station: the connection of " + ws + " not made: " + why)
-    StationEv::LocalFilesFailed(req_id, conv, reason) => {
-      hostapi::log("local_files: snapshot/register failed: " + reason)
-      self.bridge.local_files_failed(req_id, conv, reason)
-    }
+    StationEv::LocalFilesFailed(req_id, conv, reason) =>
+      match self.point_reqs.get(req_id) {
+        Some(done) => {
+          self.point_reqs.remove(req_id)
+          done(Err(reason))
+        }
+        None => {
+          hostapi::log("local_files: snapshot/register failed: " + reason)
+          self.bridge.local_files_failed(req_id, conv, reason)
+        }
+      }
   }
 }

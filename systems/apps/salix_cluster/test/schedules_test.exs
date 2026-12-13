@@ -24,8 +24,11 @@ defmodule SalixCluster.SchedulesTest do
     prev = SystemsRuntime.get_env(:salix_store, :s3_backend)
     prev_schedule_sink = SystemsRuntime.get_env(:salix_cluster, :schedule_diagnostic_sink)
     prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
+    prev_group_context = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     SystemsRuntime.delete_env(:salix_cluster, :schedule_diagnostic_sink)
+    # The pause gate reads each Agent's Group through the bound Group port.
+    SalixAgent.TestSupport.configure_control_fixtures!()
     start_supervised!(SalixStore.S3.Fake)
     start_supervised!(SalixAgent.LLM.Mock)
     SalixAgent.LLM.Mock.script([])
@@ -40,6 +43,7 @@ defmodule SalixCluster.SchedulesTest do
       SystemsRuntime.put_env(:salix_store, :s3_backend, prev)
       restore_env(:salix_cluster, :schedule_diagnostic_sink, prev_schedule_sink)
       restore_env(:salix_agent, :llm, prev_llm)
+      restore_env(:salix_agent, :group_context_mod, prev_group_context)
     end)
 
     # Delivery now goes through the SalixAgent.deliver ingress, which reads
@@ -100,6 +104,25 @@ defmodule SalixCluster.SchedulesTest do
       # idempotent delete
       assert :ok = Schedules.delete(id)
       assert {:error, :not_found} = Schedules.update(id, %{prompt: "x"})
+    end
+  end
+
+  describe "a conditional owner write" do
+    # A product refresh read the old default, then a person saved their own
+    # prompt and interval: the refresh's conditional write must not land.
+    test "update_if writes only while the fields read still hold", %{id: id, agent: a} do
+      {:ok, read} = Schedules.create(id, params(a), now: @t0)
+      expected = Map.take(read, ["prompt", "interval_minutes"])
+
+      {:ok, _} = Schedules.update(id, %{prompt: "my own", interval_minutes: 15})
+
+      assert {:error, :stale} = Schedules.update_if(id, expected, %{prompt: "product default"})
+      assert {:ok, %{"prompt" => "my own", "interval_minutes" => 15}} = Schedules.get(id)
+
+      {:ok, current} = Schedules.get(id)
+      expected = Map.take(current, ["prompt", "interval_minutes"])
+      assert {:ok, %{"prompt" => "next"}} = Schedules.update_if(id, expected, %{prompt: "next"})
+      assert {:error, :not_found} = Schedules.update_if(Ids.new_schedule_id(), %{}, %{})
     end
   end
 
@@ -377,6 +400,312 @@ defmodule SalixCluster.SchedulesTest do
     end
   end
 
+  # An AI colleague's pause (`projects.operator_paused_at`) is read, not
+  # written onto the schedules: each recurring window a sweep reads as paused
+  # is skipped on its own (the anchor moves to that window), a one-shot is
+  # held, and no skipped window fires after the resume.
+  describe "a paused AI colleague" do
+    alias SalixAgent.TestSupport.OperatorPause
+
+    @session "ses1_1200000000000000001"
+    @minute 60_000
+
+    setup %{agent: a} do
+      OperatorPause.install!()
+
+      SalixAgent.TestSupport.create_control_group!(Ids.group_id_from_agent!(a), %{
+        "operator" => true
+      })
+
+      capture_schedule_diagnostics()
+      :ok
+    end
+
+    defp delivered?(agent, id, at),
+      do:
+        match?(
+          {:ok, true},
+          SalixAgent.InternalSessionStore.input_committed?(
+            agent,
+            @session,
+            "schedule:#{id}:#{at}"
+          )
+        )
+
+    defp deliveries(agent) do
+      case SalixAgent.TestSupport.SessionData.read(agent, @session) do
+        {:ok, state} ->
+          Enum.count(state.input_queue, &(&1["payload"]["content"] == "do the thing")) +
+            Enum.count(state.messages, &(&1.content == "do the thing"))
+
+        {:error, :not_found} ->
+          0
+      end
+    end
+
+    defp last_run(id) do
+      {:ok, schedule} = Schedules.get(id)
+      schedule["last_run"]
+    end
+
+    test "a recurring window is skipped and a one-shot held; the one-shot fires once on resume",
+         %{id: id, agent: a} do
+      {:ok, sched} = Schedules.create(id, params(a), now: @t0)
+      one_shot = Ids.new_schedule_id()
+      run_at = @t0 + 90_000
+
+      {:ok, _} =
+        Schedules.create(
+          one_shot,
+          %{agent_id: a, session_id: @session, run_at: run_at, prompt: "meeting"},
+          now: @t0
+        )
+
+      due = Schedules.next_fire_ms(sched)
+      OperatorPause.set(:paused)
+
+      assert {:ok, %{skipped: [^id], blocked: [^one_shot], fired: [], failed: []}} =
+               Schedules.run_once(now: due)
+
+      settle_receive(
+        {:schedule_diagnostic, %{status: "skipped", reason_class: "operator_paused"}}
+      )
+
+      refute_received {:schedule_diagnostic, %{status: "blocked"}}
+      assert last_run(id) == due
+      assert {:ok, %{disposition: :skipped_paused}} = ScheduleRuns.claim_state(id, due)
+      assert {:error, :claim_not_dispatch} = Schedules.recover_claim(id, due, now: due)
+
+      # Lists and run history show the window as skipped, not as run.
+      assert {:ok, listed} = Schedules.list_for_owners([a], nil)
+      assert %{"last_outcome" => "skipped"} = Enum.find(listed, &(&1["id"] == id))
+      {:ok, agent_rec} = SalixAgent.AgentControl.get_record(a)
+
+      assert {:ok, [%{"status" => "skipped"}]} =
+               SalixAgent.Schedules.list_runs(a, id, agent_rec["tenant_id"])
+
+      assert {:ok, _kept} = Schedules.get(one_shot)
+      assert {:ok, []} = run_objects(one_shot)
+
+      # A pause that cannot be read holds the one-shot, as a failure.
+      OperatorPause.set(:unreadable)
+      assert {:ok, %{failed: [{^one_shot, _reason}]}} = Schedules.run_once(now: due + 1)
+      assert {:ok, []} = run_objects(one_shot)
+
+      OperatorPause.set(:working)
+      assert {:ok, %{fired: [^one_shot], skipped: []}} = Schedules.run_once(now: due + 1)
+      assert {:error, :not_found} = Schedules.get(one_shot)
+      assert delivered?(a, one_shot, run_at)
+      refute delivered?(a, id, due)
+
+      next = due + @five_min
+      assert {:ok, %{fired: [], already_fired: []}} = Schedules.run_once(now: next - 1)
+      assert {:ok, %{fired: [^id]}} = Schedules.run_once(now: next)
+      assert delivered?(a, id, next)
+
+      :ok = Schedules.delete(id)
+    end
+
+    test "an interval paused for an hour skips each window and fires only the next after the resume",
+         %{id: id, agent: a} do
+      {:ok, sched} = Schedules.create(id, params(a), now: @t0)
+      first = Schedules.next_fire_ms(sched)
+      OperatorPause.set(:paused)
+
+      # One sweep per window: each is skipped on its own, nothing runs.
+      for k <- 0..11 do
+        window = first + k * @five_min
+        assert {:ok, %{skipped: [^id], fired: []}} = Schedules.run_once(now: window + 1_000)
+        assert last_run(id) == window
+      end
+
+      last = first + 11 * @five_min
+      OperatorPause.set(:working)
+      assert {:ok, %{fired: [], skipped: []}} = Schedules.run_once(now: last + 1_000)
+
+      next = last + @five_min
+      assert {:ok, %{fired: [^id]}} = Schedules.run_once(now: next)
+      assert {:ok, %{fired: [], already_fired: []}} = Schedules.run_once(now: next)
+      assert delivered?(a, id, next)
+      assert deliveries(a) == 1
+
+      :ok = Schedules.delete(id)
+    end
+
+    # The skip claim was written, then the node died before the anchor moved,
+    # and the colleague was resumed. The retry, past the next window, moves
+    # the anchor to the skipped window only: the next window fires, once.
+    for {kind, recurrence} <- [
+          interval: %{interval_minutes: 5},
+          cron: %{cron: "*/5 * * * *", timezone: "UTC"}
+        ] do
+      test "an interrupted #{kind} skip does not swallow the window due after the resume", %{
+        id: id,
+        agent: a
+      } do
+        attrs =
+          a
+          |> params()
+          |> Map.delete(:interval_minutes)
+          |> Map.merge(unquote(Macro.escape(recurrence)))
+
+        {:ok, sched} = Schedules.create(id, attrs, now: @t0)
+        due = Schedules.next_fire_ms(sched)
+
+        assert :claimed =
+                 Schedules.claim_window(id, due, %{
+                   "disposition" => "skipped_paused",
+                   "fired_at" => due + 30_000
+                 })
+
+        retry = due + 6 * @minute
+        assert {:ok, %{skipped: [^id], fired: [], failed: []}} = Schedules.run_once(now: retry)
+        assert last_run(id) == due
+        refute delivered?(a, id, due)
+
+        next = due + @five_min
+        assert {:ok, %{fired: [^id]}} = Schedules.run_once(now: retry)
+        assert {:ok, %{fired: [], already_fired: []}} = Schedules.run_once(now: retry)
+        assert delivered?(a, id, next)
+        assert deliveries(a) == 1
+
+        :ok = Schedules.delete(id)
+      end
+    end
+
+    # New York falls back on 2026-11-01: 01:55 comes twice. A paused skip
+    # moves the anchor only to the window it read, so it never sticks there.
+    test "a paused daily cron skips the fall-back day and fires the next day", %{id: id, agent: a} do
+      attrs =
+        a
+        |> params()
+        |> Map.delete(:interval_minutes)
+        |> Map.merge(%{cron: "55 1 * * *", timezone: "America/New_York"})
+
+      created = DateTime.to_unix(~U[2026-10-31 12:00:00Z], :millisecond)
+      {:ok, sched} = Schedules.create(id, attrs, now: created)
+      due = Schedules.next_fire_ms(sched)
+      assert due == DateTime.to_unix(~U[2026-11-01 05:55:00Z], :millisecond)
+      OperatorPause.set(:paused)
+
+      # 06:02 UTC is 01:02 local after the fall-back, inside the grace.
+      scan = DateTime.to_unix(~U[2026-11-01 06:02:00Z], :millisecond)
+      assert {:ok, %{skipped: [^id]}} = Schedules.run_once(now: scan)
+      assert last_run(id) == due
+      {:ok, skipped} = Schedules.get(id)
+      after_skip = Schedules.next_fire_ms(skipped)
+      assert after_skip == DateTime.to_unix(~U[2026-11-02 06:55:00Z], :millisecond)
+      assert {:ok, %{fired: [], skipped: [], failed: []}} = Schedules.run_once(now: scan + 60_000)
+
+      OperatorPause.set(:working)
+      assert {:ok, %{fired: [^id]}} = Schedules.run_once(now: after_skip)
+      assert {:ok, %{fired: [], already_fired: []}} = Schedules.run_once(now: after_skip)
+      assert deliveries(a) == 1
+
+      :ok = Schedules.delete(id)
+    end
+
+    test "a pause after the claim holds the claimed window, on resume and on repair", %{
+      id: id,
+      agent: a
+    } do
+      {:ok, sched} = Schedules.create(id, params(a), now: @t0)
+      due = Schedules.next_fire_ms(sched)
+      assert :claimed = Schedules.claim_window(id, due, %{"fired_at" => due})
+      OperatorPause.set(:paused)
+
+      assert {:ok, %{blocked: [^id], already_fired: []}} = Schedules.run_once(now: due)
+
+      settle_receive(
+        {:schedule_diagnostic, %{status: "blocked", reason_class: "operator_paused"}}
+      )
+
+      assert {:ok, :blocked} = Schedules.recover_claim(id, due, now: due)
+      assert last_run(id) == nil
+      refute delivered?(a, id, due)
+
+      OperatorPause.set(:working)
+      assert {:ok, %{already_fired: [^id], blocked: []}} = Schedules.run_once(now: due)
+      assert delivered?(a, id, due)
+      assert last_run(id) == due
+      assert {:ok, [_one_claim]} = run_objects(id)
+
+      :ok = Schedules.delete(id)
+    end
+
+    test "a schedule a person paused stays exactly as it was through pause and resume", %{
+      id: id,
+      agent: a
+    } do
+      {:ok, _} = Schedules.create(id, params(a), now: @t0)
+      {:ok, _} = SalixStore.Schedules.set_status(id, "paused")
+      {:ok, before} = Schedules.get(id)
+
+      OperatorPause.set(:paused)
+
+      assert {:ok, %{blocked: [], skipped: [], fired: []}} =
+               Schedules.run_once(now: @t0 + @five_min)
+
+      OperatorPause.set(:working)
+      assert {:ok, %{blocked: [], fired: []}} = Schedules.run_once(now: @t0 + 2 * @five_min)
+
+      assert {:ok, ^before} = Schedules.get(id)
+      :ok = Schedules.delete(id)
+    end
+  end
+
+  describe "a Group that is not an AI colleague's" do
+    alias SalixAgent.TestSupport.OperatorPause
+
+    setup do
+      OperatorPause.install!()
+      OperatorPause.set(:paused)
+      :ok
+    end
+
+    test "fires without reading the pause", %{id: id, agent: a} do
+      {:ok, sched} = Schedules.create(id, params(a), now: @t0)
+      due = Schedules.next_fire_ms(sched)
+
+      assert {:ok, %{fired: [^id]}} = Schedules.run_once(now: due)
+      assert OperatorPause.calls() == 0
+
+      :ok = Schedules.delete(id)
+    end
+
+    test "holds a window while its Group record cannot be read", %{id: id, agent: a} do
+      {:ok, sched} = Schedules.create(id, params(a), now: @t0)
+      due = Schedules.next_fire_ms(sched)
+      OperatorPause.set(:group_unreadable)
+
+      assert {:ok, %{failed: [{^id, {:operator_pause_unavailable, :unavailable}}]}} =
+               Schedules.run_once(now: due)
+
+      assert {:ok, []} = run_objects(id)
+      assert OperatorPause.calls() == 0
+
+      OperatorPause.set(:working)
+      assert {:ok, %{fired: [^id]}} = Schedules.run_once(now: due)
+      :ok = Schedules.delete(id)
+    end
+
+    test "holds a window until the Group port is bound", %{id: id, agent: a} do
+      {:ok, sched} = Schedules.create(id, params(a), now: @t0)
+      due = Schedules.next_fire_ms(sched)
+      SystemsRuntime.delete_env(:salix_agent, :group_context_mod)
+
+      assert {:ok, %{failed: [{^id, {:operator_pause_unavailable, :operator_pause_unbound}}]}} =
+               Schedules.run_once(now: due)
+
+      assert {:ok, []} = run_objects(id)
+
+      SystemsRuntime.put_env(:salix_agent, :group_context_mod, OperatorPause)
+      OperatorPause.set(:working)
+      assert {:ok, %{fired: [^id]}} = Schedules.run_once(now: due)
+      :ok = Schedules.delete(id)
+    end
+  end
+
   describe "cron schedules" do
     defp at(date, time), do: DateTime.to_unix(DateTime.new!(date, time, "UTC"), :millisecond)
 
@@ -404,6 +733,37 @@ defmodule SalixCluster.SchedulesTest do
       assert {:ok, []} = Schedules.due(nine - 1)
       assert {:ok, [due]} = Schedules.due(nine)
       assert due["id"] == id
+    end
+
+    # New York falls back on 2026-11-01: 01:55 comes twice. The stale skip
+    # (unchanged by the pause gate) moves past it and fires the next day.
+    test "skip-stale: a daily cron missed on the fall-back day does not stick", %{
+      id: id,
+      agent: a
+    } do
+      {:ok, _} =
+        Schedules.create(
+          id,
+          cron_params(a, %{cron: "55 1 * * *", timezone: "America/New_York"}),
+          now: DateTime.to_unix(~U[2026-10-31 12:00:00Z], :millisecond)
+        )
+
+      # The first sweep after an outage runs at 06:10 UTC, inside the
+      # repeated hour (01:10 local, after the fall-back).
+      first = DateTime.to_unix(~U[2026-11-01 06:10:00Z], :millisecond)
+      assert {:ok, %{skipped: [^id], fired: []}} = Schedules.run_once(now: first)
+
+      now = DateTime.to_unix(~U[2026-11-01 07:20:00Z], :millisecond)
+      assert {:ok, %{fired: []}} = Schedules.run_once(now: now)
+      {:ok, skipped} = Schedules.get(id)
+      assert skipped["last_run"] == DateTime.to_unix(~U[2026-11-01 05:55:00Z], :millisecond)
+      next = Schedules.next_fire_ms(skipped)
+      assert next == DateTime.to_unix(~U[2026-11-02 06:55:00Z], :millisecond)
+
+      assert {:ok, %{fired: [^id]}} = Schedules.run_once(now: next)
+      assert {:ok, %{fired: [], skipped: [], already_fired: []}} = Schedules.run_once(now: next)
+
+      :ok = Schedules.delete(id)
     end
 
     test "skip-stale: a missed daily cron advances past the gap WITHOUT delivering",

@@ -13,6 +13,15 @@ defmodule Comma.DesktopFeatureFlags do
   @keys @lists ++ @switches
   @names Map.new(@keys, &{Atom.to_string(&1), &1})
   @ttl 5_000
+  @max_entries 4_096
+  @table "comma_user_desktop_flags"
+  @fetch_errors [
+    RuntimeError,
+    Postgrex.Error,
+    DBConnection.ConnectionError,
+    DBConnection.OwnershipError,
+    DBConnection.TransactionError
+  ]
 
   schema "comma_desktop_feature_flags" do
     for key <- @lists, do: field(key, {:array, :string})
@@ -31,18 +40,21 @@ defmodule Comma.DesktopFeatureFlags do
 
   # Cache only overrides. Config values belong to the calling runtime context.
   def overrides do
-    cached() || Server.call(__MODULE__, :load, 1_500)
+    cached(:policy) || Server.call(__MODULE__, :load, 1_500)
   rescue
     ArgumentError -> %{}
   catch
     :exit, _ -> %{}
   end
 
-  defp cached do
-    now = SystemsClock.monotonic_time(:millisecond)
+  defp now, do: SystemsClock.monotonic_time(:millisecond)
 
-    case :ets.lookup(__MODULE__, :policy) do
-      [{:policy, at, _, values}] when now >= at and now - at < @ttl -> values
+  defp cached(key) do
+    t = now()
+
+    case :ets.lookup(__MODULE__, key) do
+      [{:policy, at, _, values}] when t >= at and t - at < @ttl -> values
+      [{{:personal, _}, at, pair}] when t >= at and t - at < @ttl -> pair
       _ -> nil
     end
   end
@@ -50,14 +62,12 @@ defmodule Comma.DesktopFeatureFlags do
   def invalidate, do: Server.call(__MODULE__, :invalidate)
 
   @impl true
-  def handle_call(:invalidate, _, state) do
-    :ets.delete(__MODULE__, :policy)
-    {:reply, :ok, state}
-  end
+  def handle_call(:invalidate, _, s), do: {:reply, :ets.delete_all_objects(__MODULE__) && :ok, s}
+  def handle_call({:drop, id}, _, s), do: {:reply, :ets.delete(__MODULE__, {:personal, id}), s}
+  def handle_call(:load, _, s), do: {:reply, cached(:policy) || load(), s}
 
-  def handle_call(:load, _, state) do
-    {:reply, cached() || load(), state}
-  end
+  def handle_call({:personal, id}, _, s),
+    do: {:reply, cached({:personal, id}) || load_user(id), s}
 
   def handle_call({:publish, policy}, _, state) do
     case :ets.lookup(__MODULE__, :policy) do
@@ -73,14 +83,56 @@ defmodule Comma.DesktopFeatureFlags do
       {:ok, row} -> cache(row.revision, Map.take(row, @keys))
       _ -> cache(-1, %{})
     end
+  rescue
+    _ -> cache(-1, %{})
+  catch
+    _, _ -> cache(-1, %{})
+  end
+
+  defp query_personal(id) do
+    q =
+      from(f in @table,
+        where: f.user_id == ^id,
+        select: {f.proactivity_enabled, f.point_to_ask_enabled}
+      )
+
+    with {p, a} <- read(&Repo.one(q, &1)), do: {p == true, a == true}, else: (_ -> {false, false})
+  rescue
+    _ -> {false, false}
+  catch
+    _, _ -> {false, false}
+  end
+
+  defp load_user(id) do
+    pair = query_personal(id)
+    t = now()
+
+    if :ets.info(__MODULE__, :size) >= @max_entries do
+      :ets.select_delete(__MODULE__, [
+        {{{:personal, :_}, :"$1", :_}, [{:orelse, {:"=<", :"$1", t - @ttl}, {:>, :"$1", t}}],
+         [true]}
+      ])
+
+      if :ets.info(__MODULE__, :size) >= @max_entries and
+           not :ets.member(__MODULE__, {:personal, id}) do
+        with {[v], _} <- :ets.select(__MODULE__, [{{{:personal, :"$1"}, :_, :_}, [], [:"$1"]}], 1),
+             do: :ets.delete(__MODULE__, {:personal, v})
+      end
+    end
+
+    :ets.insert(__MODULE__, {{:personal, id}, t, pair})
+    pair
+  end
+
+  defp invalidate_personal(id) do
+    unless Repo.in_transaction?(), do: Server.call(__MODULE__, {:drop, id}, 1_500)
+    :ok
+  catch
+    :exit, _ -> :ok
   end
 
   defp cache(revision, values) do
-    :ets.insert(
-      __MODULE__,
-      {:policy, SystemsClock.monotonic_time(:millisecond), revision, values}
-    )
-
+    :ets.insert(__MODULE__, {:policy, now(), revision, values})
     values
   end
 
@@ -98,7 +150,6 @@ defmodule Comma.DesktopFeatureFlags do
   end
 
   @personal ~w(proactivity_enabled point_to_ask_enabled)
-  @table "comma_user_desktop_flags"
 
   def update_personal(%{"kind" => "guest"}, _attrs), do: {:error, :forbidden}
 
@@ -124,7 +175,7 @@ defmodule Comma.DesktopFeatureFlags do
              conflict_target: :user_id,
              on_conflict: {:replace, [:updated_at | fields]}
            ) do
-        {1, _} -> :ok
+        {1, _} -> invalidate_personal(id)
         {0, _} -> {:error, :forbidden}
       end
     else
@@ -144,10 +195,29 @@ defmodule Comma.DesktopFeatureFlags do
   end
 
   defp personal?(id, switch) do
-    query = from(f in @table, where: f.user_id == ^id, select: field(f, ^switch))
-    Repo.one(query, mode: :savepoint, timeout: 1_000) == true
+    {p, a} =
+      if Repo.in_transaction?(),
+        do: query_personal(id),
+        else: cached({:personal, id}) || Server.call(__MODULE__, {:personal, id}, 1_500)
+
+    case switch do
+      :proactivity_enabled -> p
+      :point_to_ask_enabled -> a
+      _ -> false
+    end
   rescue
-    _ in [Postgrex.Error, DBConnection.ConnectionError, DBConnection.OwnershipError] -> false
+    ArgumentError -> false
+  catch
+    :exit, _ -> false
+  end
+
+  # Use a savepoint only in a transaction or Sandbox; run plainly in prod non-tx paths.
+  defp read(fun) do
+    if Repo.in_transaction?() or Repo.config()[:pool] == Ecto.Adapters.SQL.Sandbox,
+      do: fun.(mode: :savepoint, timeout: 1_000),
+      else: fun.(timeout: 1_000)
+  rescue
+    _ in DBConnection.TransactionError -> fun.(timeout: 1_000)
   end
 
   defp config(key) when key in @lists,
@@ -157,13 +227,12 @@ defmodule Comma.DesktopFeatureFlags do
   defp config(key), do: SystemsRuntime.get_env(:comma_core, key)
 
   defp fetch do
-    case Repo.get(__MODULE__, 1, timeout: 1_000, mode: :savepoint) do
+    case read(&Repo.get(__MODULE__, 1, &1)) do
       nil -> {:error, :desktop_flags_unavailable}
       row -> {:ok, row}
     end
   rescue
-    _ in [Postgrex.Error, DBConnection.ConnectionError, DBConnection.OwnershipError, RuntimeError] ->
-      {:error, :desktop_flags_unavailable}
+    _ in @fetch_errors -> {:error, :desktop_flags_unavailable}
   catch
     :exit, _ -> {:error, :desktop_flags_unavailable}
   end

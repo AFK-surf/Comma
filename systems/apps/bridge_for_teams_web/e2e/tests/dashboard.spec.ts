@@ -553,7 +553,8 @@ test("project detail: Devices page shows the Cloud VM and devices", async ({
 test("create a project Slack provider-connect", async ({ page }) => {
   // IM connects are project-scoped: each project maps 1:1 to a Salix group, and
   // the connect (plus its credentials) lives in Salix's provider-connect store.
-  const id = await createAndOpenProject(page, `slack-${uniq()}`);
+  const projectName = `slack-${uniq()}`;
+  const id = await createAndOpenProject(page, projectName);
   await page.goto(
     `/orgs/${ORG_SLUG}/projects/${id}/connections?provider=slack`,
   );
@@ -590,10 +591,13 @@ test("create a project Slack provider-connect", async ({ page }) => {
   await dialog.getByRole("button", { name: "Connect" }).click();
   await expect(dialog).toHaveCount(0);
 
-  // The new connect row shows its Salix connect id and the OAuth install
-  // link; secrets are never echoed back.
+  // The new connect row shows the app name, its Salix connect id (on the
+  // checks action), and the OAuth install link; secrets are never echoed back.
   const connects = slack.getByRole("list", { name: "Slack connects" });
-  await expect(connects.getByText(/imc1_/).first()).toBeVisible();
+  await expect(connects.getByText(projectName).first()).toBeVisible();
+  await expect(
+    connects.getByRole("button", { name: /^Run checks for imc1_/ }).first(),
+  ).toBeVisible();
   const installLink = connects
     .getByRole("link", { name: "Open install URL" })
     .first();

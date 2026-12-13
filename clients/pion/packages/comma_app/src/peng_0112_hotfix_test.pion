@@ -273,7 +273,7 @@ fn hf_long_brief() -> comma_app_state::RoutineItem {
   }
 }
 
-test "to decide: a long source is cut short with its arrow inside the card; Original follows the summary's last line" {
+test "to decide: a long source is cut short with its arrow inside the card; brief original shows directly in full" {
   for w in [1440.0, 960.0] {
     hf_reset()
     let m = comma_app_state::AppModel::new(tasks=[])
@@ -287,8 +287,9 @@ test "to decide: a long source is cut short with its arrow inside the card; Orig
       cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items: [hf_long_brief()] }],
     }))
     t.run_for(500.0)
+    t.click(view::Role::Button, label=greeting_subtitle(m))
+    t.run_for(400.0)
     let open = t.get(view::Role::Button, has="Open in Gmail").rect
-    // (the card: the card-grounded box round its title)
     let title = hf_drawn_rect(t, "Investigate the production L4ES control plane /readyz multi-region probe failure")
     let mut card = (0.0, 0.0, 0.0, 0.0)
     for d in t.drawn() {
@@ -300,13 +301,8 @@ test "to decide: a long source is cut short with its arrow inside the card; Orig
     debug_assert(hf_right(open) <= hf_right(card) - card_pad_x + 0.5, "the source and its arrow end inside the card's padding at \{w}: \{hf_r(open)} in \{hf_r(card)}")
     debug_assert(open.2 <= card.2 * 0.48 + 0.5, "the source takes at most 48% of the head at \{w}: \{hf_r(open)}")
     debug_assert(hf_apart(title, open), "the title and the source do not overlap at \{w}: \{hf_r(title)} \{hf_r(open)}")
-    // (Original right after the summary's words, not pushed to the card's edge, on the summary's last line)
-    let summary = "A P1 production alert says L4ES /readyz is failing in at least two probe regions; it's unclear whether it's still firing or recovered."
-    let s = hf_drawn_rect(t, summary)
-    let orig = t.get(view::Role::Button, label=msg("home_review_brief_original_toggle")).rect
-    debug_assert(orig.1 >= s.1 + s.3 / 2.0 - 1.0 && orig.1 + orig.3 <= s.1 + s.3 + 1.0, "Original on the summary's last line at \{w}: \{hf_r(orig)} in \{hf_r(s)}")
-    debug_assert(hf_right(orig) < hf_right(card) - card_pad_x - 16.0, "Original follows the words, not the card's edge, at \{w}: \{hf_r(orig)} \{hf_r(card)}")
-    debug_assert(orig.0 > s.0 + 40.0, "Original after the last line's words, not over them, at \{w}: \{hf_r(orig)} \{hf_r(s)}")
+    // Brief shows original message directly without an "Original" toggle (#7112).
+    debug_assert(t.query(view::Role::Button, label=msg("home_review_brief_original_toggle")) is None, "no Original toggle at \{w}")
     t.dispose()
   }
 }

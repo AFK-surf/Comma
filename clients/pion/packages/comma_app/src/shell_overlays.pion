@@ -243,10 +243,10 @@ pub let meeting_open_mic_settings_port : signals::Ref[Option[() -> Unit]] = sign
 pub let meeting_window_port : signals::Signal[Bool] = signals::signal(false)
 
 ///|
-/// How much bigger than its card the recorder's own window is on each side, the card's shadow drawn in it: 0 while the
-/// whole window takes the pointer (the host has no part of a window let through to what is under it yet), the card then
-/// drawn without its shadow; 24 with it (useNativeRecorderWindow.ts `padding`: shadow-lg reaches 20 below the card).
-pub let recorder_window_margin : Double = 0.0
+/// How much bigger than its card the recorder's own window is on each side, the card's shadow drawn in it: 24 DIP
+/// (useNativeRecorderWindow.ts `padding`: shadow-lg reaches 20 below the card), with `window_set_hit_rects` keeping
+/// the transparent shadow margin click-through to windows underneath.
+pub let recorder_window_margin : Double = 24.0
 
 ///|
 /// Where the meeting recorder's card is drawn.
@@ -265,6 +265,8 @@ pub struct RecorderWindowSide {
   // the card's size for the window, whether a menu of it is open and that menu's size once laid, told as any changes
   // while it shows
   pub card : (Double, Double, Bool, Option[(Double, Double)]) -> Unit
+  // the card's actual laid size in the window (tracks compact/expand inside a fixed live-recording window)
+  pub hit_card : (Double, Double) -> Unit
   // where the card lies in the window: at its top while a menu opens below it, at its foot while one opens above
   pub lies : () -> view::Lies
 }
@@ -273,11 +275,15 @@ pub struct RecorderWindowSide {
 /// The recorder's own window: its layer (the card's menus float in it) and the card alone, laid where `side` says.
 pub fn meeting_recorder_window(root : view::View, m : comma_app_state::AppModel, side : RecorderWindowSide) -> Unit {
   let layer = own_layer(root, None)
-  let _ = root
-  .fill()
-  .lines_up(view::Live::Is(Some(view::Along::Middle)))
-  .lies_along(view::Live::By(fn() { (side.lies)() }))
-  meeting_bar(root, Frame::{ layer, model: m }, at=RecorderAt::OwnWindow(side))
+  let _ = root.fill()
+  let _ = root.box(fn(body : view::View) -> Unit {
+    let _ = body
+    .fill()
+    .padding(view::Live::Is((recorder_window_margin, recorder_window_margin, recorder_window_margin, recorder_window_margin)))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::By(fn() { (side.lies)() }))
+    meeting_bar(body, Frame::{ layer, model: m }, at=RecorderAt::OwnWindow(side))
+  })
 }
 
 ///|
@@ -795,9 +801,16 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
       // while it records with nothing said under it, its expanded size whether the pointer is over it or not, so a
       // collapse never moves the window under the pointer; and whether a menu of it is open, for the menu's room)
       match own {
-        Some(side) =>
+        Some(side) => {
           card.reacts(fn() {
-            let laid = card.laid_size_told()
+            if local_shown() { card.laid_size_told() } else { None }
+          }, fn(laid : Option[(Double, Double)]) {
+            match laid {
+              Some((lw, lh)) => (side.hit_card)(lw, lh)
+              None => ()
+            }
+          })
+          card.reacts(fn() {
             let full = live() && shown_notice() == ""
             let wave_room = if meeting_level_port.get() is Some(_) { comma_tokens::space_lg + comma_tokens::space_3xl } else { 0.0 }
             let size = if !local_shown() {
@@ -805,7 +818,7 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
             } else if full {
               Some((comma_tokens::meeting_recorder_width, comma_tokens::space_lg * 2.0 + comma_tokens::space_4xl + wave_room))
             } else {
-              laid
+              card.laid_size_told()
             }
             (size, menu_open(), if menu_open() { menu_laid.get() } else { None })
           }, fn(k : (Option[(Double, Double)], Bool, Option[(Double, Double)])) {
@@ -814,6 +827,7 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
               None => ()
             }
           })
+        }
         None => ()
       }
       // (`.comma-recorder-motion`: the shared `--meeting-recorder-width`, compact `--meeting-recorder-compact-width`; a

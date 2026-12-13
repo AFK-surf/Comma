@@ -31,7 +31,7 @@ import type { CoverageConnection } from "./groupCoverageApi";
 import { messages } from "./messages";
 import { orgHref, projectHref } from "./navSpec";
 import { useApi, useLastReady, type Resource } from "./resource";
-import { navigate, spaLinkClick } from "./router";
+import { navigate, spaLinkClick, useSearch } from "./router";
 import {
   FieldError,
   FormDialog,
@@ -43,7 +43,7 @@ import {
   useWrite,
 } from "./settingsForm";
 import { StaleNotice } from "./states";
-import { RowMenu } from "./SwarmDevicesPage";
+import { RowMenu, type RowAction } from "./SwarmDevicesPage";
 import { oauthFailed } from "./SwarmPluginsPage";
 
 const t = messages.swarmConnections;
@@ -65,6 +65,7 @@ export const messagingProviders = [
   "qq",
   "telegram",
   "wecom",
+  "signal",
 ] as const;
 
 /** The section a `?provider=` deep link names, if it is one of this page's. */
@@ -170,7 +171,7 @@ const inSection = (writes: Writes, section: string): Writes => ({
  * WeCom and Signal), the third-party accounts its agents act with (managed OAuth
  * and Composio), and the organization's Tailscale network its agents reach.
  * Swarm admins connect and change them; everyone else reads.
- * `?provider=feishu|lark|slack|qq|telegram|wecom` opens the page at that messaging section.
+ * `?provider=feishu|lark|slack|qq|telegram|wecom|signal` opens the page at that messaging section.
  */
 export function SwarmConnectionsPage({
   org,
@@ -215,18 +216,28 @@ export function SwarmConnectionsPage({
     navigate(path, { replace: true });
   }, [path]);
 
-  // A deep link to a messaging section scrolls there once the page is read.
-  const scrolled = useRef(false);
+  // A deep link to a messaging section scrolls there once the page is read,
+  // once per address, as soon as the section is on the page.
+  const search = useSearch();
+  const scrolledFor = useRef<string>(undefined);
   useEffect(() => {
-    if (!data || scrolled.current) return;
-    scrolled.current = true;
-    const section = providerSection(window.location.search);
-    if (section) document.getElementById(section)?.scrollIntoView({ block: "start" });
-  }, [data]);
+    if (!data || scrolledFor.current === search) return;
+    const section = providerSection(search);
+    const target = section ? document.getElementById(section) : null;
+    if (!target) return;
+    scrolledFor.current = search;
+    target.scrollIntoView({ block: "start" });
+  }, [data, search]);
 
   return (
     <SettingsPage
-      description={data ? t.description(data.project.name) : undefined}
+      description={
+        data
+          ? data.project.operator
+            ? t.operatorDescription(data.project.name)
+            : t.description(data.project.name)
+          : undefined
+      }
       onRetry={onRetry}
       resource={resource}
       title={t.title}
@@ -245,81 +256,693 @@ export function SwarmConnectionsPage({
         return (
           <>
             {stale ? <StaleNotice onRetry={onRetry} /> : null}
-            <div className="bft-settings-grid">
-              <Group note={t.messagingNote} title={t.messagingTitle}>
-                {page.messaging.status === "ok" ? (
-                  <>
-                    {page.messaging.feishu ? (
-                      <FeishuSection
-                        feishu={page.messaging.feishu}
-                        swarm={page.project.name}
-                        writes={inSection(writes, "feishu")}
-                      />
-                    ) : null}
-                    {page.messaging.lark ? (
-                      <LarkSection
-                        lark={page.messaging.lark}
-                        writes={inSection(writes, "lark")}
-                      />
-                    ) : null}
-                    {page.messaging.slack ? (
-                      <SlackSection
-                        slack={page.messaging.slack}
-                        writes={inSection(writes, "slack")}
-                      />
-                    ) : null}
-                    {page.messaging.qq ? (
-                      <QqSection
-                        qq={page.messaging.qq}
-                        writes={inSection(writes, "qq")}
-                      />
-                    ) : null}
-                    {page.messaging.telegram ? (
-                      <TelegramSection
-                        telegram={page.messaging.telegram}
-                        writes={inSection(writes, "telegram")}
-                      />
-                    ) : null}
-                    {page.messaging.wecom ? (
-                      <WecomSection
-                        wecom={page.messaging.wecom}
-                        writes={inSection(writes, "wecom")}
-                      />
-                    ) : null}
-                  </>
-                ) : (
-                  <SectionState onRetry={onRetry} status={page.messaging.status} />
-                )}
-                <SignalSection
-                  signal={page.signal}
-                  writes={inSection(writes, "signal")}
-                />
-              </Group>
-              <Group note={t.accountsNote} title={t.accountsTitle}>
-                <AccountsSection
-                  accounts={page.accounts}
-                  onRetry={onRetry}
-                  writes={inSection(writes, "accounts")}
-                />
-                <ComposioSection
-                  composio={page.composio}
-                  writes={inSection(writes, "composio")}
-                />
-              </Group>
-              <Group note={t.networkNote} title={t.networkTitle}>
-                <TailnetSection
-                  onReread={onReread}
-                  onRetry={onRetry}
-                  tailnet={page.tailnet}
-                  writes={inSection(writes, "tailnet")}
-                />
-              </Group>
-            </div>
+            {page.project.operator ? (
+              <OperatorConnections
+                onReread={onReread}
+                onRetry={onRetry}
+                page={page}
+                writes={writes}
+              />
+            ) : (
+              <SwarmConnections
+                onReread={onReread}
+                onRetry={onRetry}
+                page={page}
+                writes={writes}
+              />
+            )}
           </>
         );
       }}
     </SettingsPage>
   );
+}
+
+interface PageProps {
+  page: Data;
+  writes: Writes;
+  onRetry: () => void;
+  onReread: () => Promise<void>;
+}
+
+/** An ordinary Swarm's connections: every channel, its accounts and its network. */
+function SwarmConnections({ page, writes, onRetry, onReread }: PageProps) {
+  return (
+    <div className="bft-settings-grid">
+      <Group note={t.messagingNote} title={t.messagingTitle}>
+        {page.messaging.status === "ok" ? (
+          <>
+            {page.messaging.feishu ? (
+              <FeishuSection
+                feishu={page.messaging.feishu}
+                swarm={page.project.name}
+                writes={inSection(writes, "feishu")}
+              />
+            ) : null}
+            {page.messaging.lark ? (
+              <LarkSection
+                lark={page.messaging.lark}
+                writes={inSection(writes, "lark")}
+              />
+            ) : null}
+            {page.messaging.slack ? (
+              <SlackSection
+                slack={page.messaging.slack}
+                writes={inSection(writes, "slack")}
+              />
+            ) : null}
+          </>
+        ) : (
+          <SectionState onRetry={onRetry} status={page.messaging.status} />
+        )}
+        <OtherChannels page={page} writes={writes} />
+      </Group>
+      <Group note={t.accountsNote} title={t.accountsTitle}>
+        <AccountTools onRetry={onRetry} page={page} writes={writes} />
+      </Group>
+      <Group note={t.networkNote} title={t.networkTitle}>
+        <TailnetSection
+          onReread={onReread}
+          onRetry={onRetry}
+          tailnet={page.tailnet}
+          writes={inSection(writes, "tailnet")}
+        />
+      </Group>
+    </div>
+  );
+}
+
+/** The channels that are not an AI coworker's own: QQ, Telegram, WeCom and Signal. */
+function OtherChannels({
+  page,
+  writes,
+  aside = false,
+}: Pick<PageProps, "page" | "writes"> & {
+  /** On an AI coworker's page: they are not its chats, and take no new connect. */
+  aside?: boolean;
+}) {
+  const messaging = page.messaging.status === "ok" ? page.messaging : null;
+  return (
+    <>
+      {messaging?.qq ? (
+        <QqSection aside={aside} qq={messaging.qq} writes={inSection(writes, "qq")} />
+      ) : null}
+      {messaging?.telegram ? (
+        <TelegramSection
+          aside={aside}
+          telegram={messaging.telegram}
+          writes={inSection(writes, "telegram")}
+        />
+      ) : null}
+      {messaging?.wecom ? (
+        <WecomSection
+          aside={aside}
+          wecom={messaging.wecom}
+          writes={inSection(writes, "wecom")}
+        />
+      ) : null}
+      <SignalSection
+        aside={aside}
+        signal={page.signal}
+        writes={inSection(writes, "signal")}
+      />
+    </>
+  );
+}
+
+/** The accounts the agents act with: managed OAuth and Composio. */
+function AccountTools({
+  page,
+  writes,
+  onRetry,
+  coworker,
+}: Omit<PageProps, "onReread"> & { coworker?: string }) {
+  return (
+    <>
+      <AccountsSection
+        accounts={page.accounts}
+        coworker={coworker}
+        onRetry={onRetry}
+        writes={inSection(writes, "accounts")}
+      />
+      <ComposioSection
+        composio={page.composio}
+        coworker={coworker}
+        writes={inSection(writes, "composio")}
+      />
+    </>
+  );
+}
+
+/** The connects that are not disabled. */
+const enabledConnects = <T extends { disabled: boolean }>(connects: T[] | undefined) =>
+  (connects ?? []).filter((connect) => !connect.disabled);
+
+/** A Feishu or Lark connect that is on and whose messages reach the Swarm. */
+const routed = (provider: Feishu | Lark | null | undefined) =>
+  enabledConnects(provider?.connects).length > 0 && provider?.route.status === "ready";
+
+/** An AI coworker's own chat platforms, in the order the page offers them. */
+const operatorProviders = ["slack", "feishu", "lark"] as const;
+type OperatorProvider = (typeof operatorProviders)[number];
+
+/**
+ * Sets a mark when the admin opens an install in another tab; the page is
+ * read once when the admin comes back to this tab (focus or visibility),
+ * with no timer.
+ */
+function useReadOnReturn(onReread: () => Promise<void>) {
+  const away = useRef(false);
+  useEffect(() => {
+    const back = () => {
+      if (document.visibilityState === "hidden" || !away.current) return;
+      away.current = false;
+      void onReread();
+    };
+    window.addEventListener("focus", back);
+    document.addEventListener("visibilitychange", back);
+    return () => {
+      window.removeEventListener("focus", back);
+      document.removeEventListener("visibilitychange", back);
+    };
+  }, [onReread]);
+  return useCallback(() => {
+    away.current = true;
+  }, []);
+}
+
+/**
+ * An AI coworker's connections. The steps to start working with it come
+ * first: connect one chat (Slack, Feishu or Lark), Day 1, then add it to
+ * groups. Under them, its chats: the ones in use in full, the others as one
+ * row each to connect. Its accounts and network sit beside; the channels that
+ * are not its own fold away and open when one is in use or linked to.
+ */
+function OperatorConnections({ page, writes, onRetry, onReread }: PageProps) {
+  const messaging = page.messaging.status === "ok" ? page.messaging : null;
+  const armReturn = useReadOnReturn(onReread);
+  const linked = providerSection(useSearch());
+  const [opened, setOpened] = useState<OperatorProvider[]>([]);
+  const inUse = (provider: OperatorProvider) =>
+    (messaging?.[provider]?.connects.length ?? 0) > 0 ||
+    linked === provider ||
+    opened.includes(provider);
+  const shown = operatorProviders.filter((provider) => messaging?.[provider]);
+  const full = shown.filter(inUse);
+  const chatReady =
+    enabledConnects(messaging?.slack?.connects).some((connect) => connect.installed) ||
+    routed(messaging?.feishu) ||
+    routed(messaging?.lark);
+  const choices = shown.filter((provider) => !inUse(provider));
+  const name = page.project.name;
+
+  const otherInUse =
+    ["qq", "telegram", "wecom", "signal"].includes(linked ?? "") ||
+    [messaging?.qq, messaging?.telegram, messaging?.wecom].some(
+      (provider) => (provider?.connects.length ?? 0) > 0
+    ) ||
+    page.signal.bindings.length > 0;
+  // The person's own toggle stands across reads; a channel coming into use opens it.
+  const [otherOpen, setOtherOpen] = useState(otherInUse);
+  useEffect(() => {
+    if (otherInUse) setOtherOpen(true);
+  }, [otherInUse]);
+
+  return (
+    <>
+      <OperatorSteps name={name} onInstall={armReturn} page={page} writes={writes} />
+      <div className="bft-settings-grid">
+        <Group
+          note={
+            page.project.operator_paused
+              ? t.operatorChatsPausedNote(name)
+              : chatReady
+                ? t.operatorChatsNote(name)
+                : t.operatorChatsPendingNote(name)
+          }
+          title={t.operatorChatsTitle}
+        >
+          {messaging ? (
+            <>
+              {full.map((provider) =>
+                provider === "feishu" && messaging.feishu ? (
+                  <FeishuSection
+                    feishu={messaging.feishu}
+                    key={provider}
+                    paused={page.project.operator_paused}
+                    plain
+                    swarm={name}
+                    writes={inSection(writes, "feishu")}
+                  />
+                ) : provider === "lark" && messaging.lark ? (
+                  <LarkSection
+                    key={provider}
+                    lark={messaging.lark}
+                    paused={page.project.operator_paused}
+                    plain
+                    writes={inSection(writes, "lark")}
+                  />
+                ) : provider === "slack" && messaging.slack ? (
+                  <SlackSection
+                    key={provider}
+                    onInstall={armReturn}
+                    paused={page.project.operator_paused}
+                    plain
+                    slack={messaging.slack}
+                    writes={inSection(writes, "slack")}
+                  />
+                ) : null
+              )}
+              {choices.length > 0 ? (
+                <ChannelChoices
+                  first={full.length === 0}
+                  paused={page.project.operator_paused}
+                  messaging={messaging}
+                  onOpen={(provider) => setOpened((list) => [...list, provider])}
+                  providers={choices}
+                  writes={writes}
+                />
+              ) : null}
+            </>
+          ) : (
+            <SectionState onRetry={onRetry} status={page.messaging.status} />
+          )}
+          <details
+            className="bft-disclosure bft-more-channels"
+            onToggle={(event) => setOtherOpen(event.currentTarget.open)}
+            open={otherOpen}
+          >
+            <summary>{t.moreChannels}</summary>
+            <p className="bft-form-section-note bft-other-channels-note">
+              {t.otherChannelsNote(name)}
+            </p>
+            <OtherChannels aside page={page} writes={writes} />
+          </details>
+        </Group>
+        <div className="bft-connections-column">
+          <Group note={t.operatorAccountsNote(name)} title={t.operatorAccountsTitle}>
+            <AccountTools
+              coworker={name}
+              onRetry={onRetry}
+              page={page}
+              writes={writes}
+            />
+          </Group>
+          <Group note={t.operatorNetworkNote(name)} title={t.networkTitle}>
+            <TailnetSection
+              coworker={name}
+              onReread={onReread}
+              onRetry={onRetry}
+              tailnet={page.tailnet}
+              writes={inSection(writes, "tailnet")}
+            />
+          </Group>
+        </div>
+      </div>
+    </>
+  );
+}
+
+type StepState = "done" | "now" | "later" | "paused";
+
+/** One step of starting work with an AI coworker. */
+function Step({
+  index,
+  title,
+  state,
+  status,
+  children,
+}: {
+  index: number;
+  title: string;
+  state: StepState;
+  status: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <li className="bft-operator-step" data-state={state}>
+      <p className="bft-operator-step-title">
+        <span className="bft-operator-step-index">{index}</span>
+        {title}
+      </p>
+      {status}
+      <div className="bft-operator-step-body">{children}</div>
+    </li>
+  );
+}
+
+/**
+ * The three steps to start working with an AI coworker, each with what is
+ * done and what is next: connect one chat, Day 1 (it starts by itself once a
+ * chat is ready, and stays started), and adding it to groups. Paused, the
+ * last two say only that it is paused. A member reads them with no actions.
+ */
+function OperatorSteps({
+  page,
+  name,
+  writes,
+  onInstall,
+}: {
+  page: Data;
+  name: string;
+  writes: Writes;
+  onInstall: () => void;
+}) {
+  const messaging = page.messaging.status === "ok" ? page.messaging : null;
+  const { manage, org, project } = writes;
+  const all = messaging?.slack?.connects ?? [];
+  const namesakes = slackNamesakes(all);
+  const label = (connect: Slack["connects"][number]) =>
+    slackName(all, connect.connect_id, namesakes);
+  const slack = enabledConnects(all);
+  const installed = slack.filter((connect) => connect.installed);
+  const awaiting = slack.filter((connect) => !connect.installed && connect.install_url);
+  const larkLike = [
+    ...(routed(messaging?.feishu) ? [t.feishuTitle] : []),
+    ...(routed(messaging?.lark) ? [t.larkTitle] : []),
+  ];
+  const ready = [
+    ...installed.map((connect) => `${t.slackTitle} · ${label(connect)}`),
+    ...larkLike,
+  ];
+  // A Feishu or Lark app that is on, but whose messages are not known to arrive.
+  const notRouted = (["feishu", "lark"] as const).find(
+    (provider) =>
+      enabledConnects(messaging?.[provider]?.connects).length > 0 &&
+      !routed(messaging?.[provider])
+  );
+  const notRoutedTitle = notRouted === "lark" ? t.larkTitle : t.feishuTitle;
+  const unsure = notRouted ? messaging?.[notRouted]?.route.status === "unknown" : false;
+  const chatReady = ready.length > 0;
+  const greeted = page.project.operator_greeted;
+  const paused = page.project.operator_paused;
+  const autoJoin = installed.filter((connect) => connect.auto_join_public_channels);
+  const badge = (
+    <a className="bft-link" href={projectHref(org, project)} onClick={spaLinkClick}>
+      {t.operatorBadgeLink}
+    </a>
+  );
+
+  const chatStatus: [Tone, string] = !messaging
+    ? [
+        "neutral",
+        page.messaging.status === "preparing" ? t.stepChatPreparing : t.stepChatUnread,
+      ]
+    : chatReady
+      ? ["ok", t.stepChatDone]
+      : awaiting.length > 0
+        ? ["warn", t.stepChatAwaiting]
+        : notRouted
+          ? ["warn", unsure ? t.stepChatUnsure : t.stepChatStuck]
+          : ["neutral", t.stepChatNone];
+
+  return (
+    <section aria-labelledby="bft-operator-steps" className="bft-operator-start">
+      <h2 id="bft-operator-steps">{t.operatorStepsTitle(name)}</h2>
+      <ol className="bft-operator-steps">
+        <Step
+          index={1}
+          state={chatReady ? "done" : "now"}
+          status={<Status tone={chatStatus[0]}>{chatStatus[1]}</Status>}
+          title={t.stepChat}
+        >
+          {!messaging ? (
+            <p>
+              {page.messaging.status === "preparing"
+                ? t.stepChatPreparingBody
+                : t.stepChatUnreadBody}
+            </p>
+          ) : null}
+          {chatReady ? <p>{ready.join(t.listSeparator)}</p> : null}
+          {awaiting.length > 0 ? (
+            <>
+              <p>
+                {manage
+                  ? t.stepChatAwaitingBody(awaiting.map(label).join(t.listSeparator))
+                  : t.stepChatAwaitingMember(awaiting.map(label).join(t.listSeparator))}
+              </p>
+              {manage
+                ? awaiting.map((connect) => (
+                    <a
+                      className={
+                        chatReady
+                          ? "bft-btn bft-btn-sm"
+                          : "bft-btn bft-btn-sm bft-btn-primary"
+                      }
+                      href={connect.install_url ?? undefined}
+                      key={connect.connect_id}
+                      onClick={onInstall}
+                      rel="noopener noreferrer"
+                      target="_blank"
+                    >
+                      {awaiting.length > 1
+                        ? t.authorizeAppInSlack(label(connect))
+                        : t.authorizeInSlack}
+                    </a>
+                  ))
+                : null}
+            </>
+          ) : null}
+          {messaging && !chatReady && awaiting.length === 0 ? (
+            <p>
+              {notRouted
+                ? manage
+                  ? unsure
+                    ? t.stepChatUnsureBody(notRoutedTitle)
+                    : t.stepChatStuckBody(notRoutedTitle)
+                  : t.stepChatNotRoutedMember(notRoutedTitle)
+                : manage
+                  ? t.stepChatNoneBody
+                  : t.stepChatNoneMember}
+            </p>
+          ) : null}
+        </Step>
+        {paused ? (
+          <li className="bft-operator-step bft-operator-step-wide" data-state="paused">
+            <p className="bft-operator-step-title">{t.stepPausedTitle}</p>
+            <Status tone="warn">{t.stepPaused}</Status>
+            <div className="bft-operator-step-body">
+              <p>{manage ? t.stepPausedBody(name) : t.stepPausedMember(name)}</p>
+              {manage ? (
+                <a
+                  className="bft-link"
+                  href={projectHref(org, project)}
+                  onClick={spaLinkClick}
+                >
+                  {t.stepPausedLink}
+                </a>
+              ) : null}
+            </div>
+          </li>
+        ) : (
+          <>
+            <Step
+              index={2}
+              state={greeted ? "done" : chatReady ? "now" : "later"}
+              status={
+                <Status tone={greeted ? "ok" : "neutral"}>
+                  {greeted
+                    ? t.stepDay1Started
+                    : chatReady
+                      ? t.stepDay1Starting
+                      : t.stepWaitsForChat}
+                </Status>
+              }
+              title={t.stepDay1}
+            >
+              {greeted || chatReady ? (
+                <>
+                  <p>
+                    {installed.length > 0
+                      ? t.stepDay1SlackBody(name)
+                      : t.stepDay1Body(name)}
+                  </p>
+                  {badge}
+                </>
+              ) : (
+                <p>{t.stepDay1Later(name)}</p>
+              )}
+            </Step>
+            <Step
+              index={3}
+              state={chatReady ? "now" : "later"}
+              status={
+                <Status tone="neutral">
+                  {chatReady ? t.stepGroupsNow : t.stepWaitsForChat}
+                </Status>
+              }
+              title={t.stepGroups}
+            >
+              {chatReady ? (
+                <>
+                  {installed.map((connect) =>
+                    connect.bot_username ? (
+                      <p key={connect.connect_id}>
+                        {t.stepGroupsSlack}{" "}
+                        <code className="bft-operator-command">
+                          /invite @{connect.bot_username}
+                        </code>
+                      </p>
+                    ) : (
+                      <p key={connect.connect_id}>
+                        {t.stepGroupsSlackApp(connect.app_name ?? label(connect))}
+                      </p>
+                    )
+                  )}
+                  {larkLike.length > 0 ? (
+                    <p>{t.stepGroupsLark(larkLike.join(t.listSeparator))}</p>
+                  ) : null}
+                  {installed.length > 0 ? (
+                    <p className="bft-operator-step-aside">
+                      {autoJoin.length > 0
+                        ? t.stepGroupsAutoJoin(
+                            autoJoin.map(label).join(t.listSeparator),
+                            manage
+                          )
+                        : t.stepGroupsNoAutoJoin}
+                    </p>
+                  ) : null}
+                </>
+              ) : (
+                <p>{t.stepGroupsLater(name)}</p>
+              )}
+            </Step>
+          </>
+        )}
+      </ol>
+    </section>
+  );
+}
+
+/**
+ * An AI coworker's chat platforms not connected yet, one row each: what it
+ * is, and the one action that connects it. "Other ways" opens the platform's
+ * whole section for the less common ways.
+ */
+function ChannelChoices({
+  providers,
+  messaging,
+  writes,
+  first,
+  paused,
+  onOpen,
+}: {
+  providers: OperatorProvider[];
+  messaging: Data["messaging"];
+  writes: Writes;
+  /** No chat platform is in use yet. */
+  first: boolean;
+  /** The AI coworker is paused: connecting does not start chat now. */
+  paused: boolean;
+  onOpen: (provider: OperatorProvider) => void;
+}) {
+  const [dialog, setDialog] = useState<OperatorProvider>();
+  const close = () => setDialog(undefined);
+  const titles = { slack: t.slackTitle, feishu: t.feishuTitle, lark: t.larkTitle };
+  return (
+    <section aria-labelledby="bft-channel-choices" className="bft-channel-choices">
+      <h3 className="bft-field-label" id="bft-channel-choices">
+        {first ? t.choicesFirst : t.choicesMore}
+      </h3>
+      <ul className="bft-list">
+        {providers.map((provider) => (
+          <li
+            className="bft-setting-row bft-channel-choice"
+            id={provider}
+            key={provider}
+          >
+            <span className="bft-setting-row-main">
+              <span className="bft-channel-choice-name">{titles[provider]}</span>
+              <span className="bft-setting-row-sub">
+                {(paused ? t.choicePausedNotes : t.choiceNotes)[provider]}
+              </span>
+            </span>
+            {writes.manage ? (
+              <span className="bft-actions">
+                {provider === "slack" ? null : (
+                  <Button
+                    hierarchy="tertiary-gray"
+                    onPress={() => onOpen(provider)}
+                    size="xs"
+                  >
+                    {t.otherWays}
+                  </Button>
+                )}
+                <Button
+                  hierarchy="secondary-gray"
+                  onPress={() => setDialog(provider)}
+                  size="xs"
+                >
+                  {provider === "slack" ? t.addSlack : t.scanToConnect}
+                </Button>
+              </span>
+            ) : (
+              <Status tone="neutral">{t.notConnected}</Status>
+            )}
+          </li>
+        ))}
+      </ul>
+      {dialog === "slack" && messaging.slack ? (
+        <SlackDialog
+          onClose={close}
+          onCreated={(notice) => writes.notify(notice, "slack").then(close)}
+          slack={messaging.slack}
+          writes={inSection(writes, "slack")}
+        />
+      ) : dialog === "feishu" || dialog === "lark" ? (
+        <ScanDialog
+          onClose={close}
+          onConnected={(notice) => {
+            close();
+            void writes.notify(notice, dialog);
+          }}
+          platform={dialog}
+          writes={inSection(writes, dialog)}
+        />
+      ) : null}
+    </section>
+  );
+}
+
+/** A connect's name, with its id when another connect of `connects` has the same name. */
+function sameNamed<T extends { connect_id: string }>(
+  connects: T[],
+  name: (connect: T) => string,
+  connect: T
+) {
+  const label = name(connect);
+  const twins = connects.filter((item) => name(item) === label).length;
+  return twins > 1 && label !== connect.connect_id
+    ? `${label} · ${connect.connect_id}`
+    : label;
+}
+
+/** What a Feishu or Lark route that is not ready means, and what an admin can do. */
+function RouteNext({
+  status,
+  manage,
+}: {
+  status: Feishu["route"]["status"];
+  manage: boolean;
+}) {
+  return (
+    <>
+      {t.plainRouteNext[status]} {manage ? t.plainRouteAdmin[status] : t.routeAskAdmin}
+    </>
+  );
+}
+
+/** A connect's group coverage for an AI coworker's admin, only once it has been read. */
+function PlainCoverage({
+  connect,
+  writes,
+}: {
+  connect: { connect_id: string; disabled: boolean };
+  writes: Writes;
+}) {
+  const coverage = writes.coverage?.[connect.connect_id];
+  if (!writes.manage || connect.disabled || !coverage) return null;
+  return <ConnectionCoverage coverage={coverage} />;
 }
 
 /** A titled column of sections. */
@@ -399,15 +1022,23 @@ const relative = (iso: string | null) => (iso && formatRelative(iso)) || null;
 
 // ---- Feishu ----
 
-/** A Feishu, Lark, Slack, QQ, Telegram or WeCom connect's writes: turn it on or off, or delete it after confirming. */
+/**
+ * A Feishu, Lark, Slack, QQ, Telegram or WeCom connect's writes: `extra`
+ * first, then turn it on or off, or delete it after confirming. `name` says
+ * which connect (its id by default).
+ */
 function ConnectMenu({
   connect,
   writes,
   onAsk,
+  name,
+  extra = [],
 }: {
   connect: { connect_id: string; disabled: boolean };
   writes: Writes;
   onAsk: ReturnType<typeof useConfirm>["ask"];
+  name?: string;
+  extra?: RowAction[];
 }) {
   const api = useApi();
   const { org, project } = writes;
@@ -415,6 +1046,7 @@ function ConnectMenu({
   return (
     <RowMenu
       items={[
+        ...extra,
         {
           id: connect.disabled ? "enable" : "disable",
           label: connect.disabled ? t.enable : t.disable,
@@ -430,7 +1062,7 @@ function ConnectMenu({
           onAction: () =>
             onAsk({
               title: t.deleteTitle,
-              description: t.deleteBody(id),
+              description: t.deleteBody(name ?? id),
               confirmLabel: t.delete,
               action: () =>
                 api
@@ -439,19 +1071,29 @@ function ConnectMenu({
             }),
         },
       ]}
-      name={id}
+      name={name ?? id}
     />
   );
 }
 
+/**
+ * The Swarm's Feishu apps. `plain` (an AI coworker) names each app, says the
+ * route in plain words with no route details, and keeps the request URL,
+ * secrets and members under "More settings".
+ */
 function FeishuSection({
   feishu,
   swarm,
   writes,
+  plain = false,
+  paused = false,
 }: {
   feishu: Feishu;
   swarm: string;
   writes: Writes;
+  plain?: boolean;
+  /** The AI coworker is paused: it does not reply here now. */
+  paused?: boolean;
 }) {
   const api = useApi();
   const confirm = useConfirm();
@@ -469,16 +1111,28 @@ function FeishuSection({
       action={
         <span className="bft-actions">
           <Status tone={routeTones[route.status]}>
-            {t.routeStatuses[route.status]}
+            {(plain ? t.plainRoutes : t.routeStatuses)[route.status]}
           </Status>
           {manage ? (
-            <Button hierarchy="primary" onPress={() => setScanning(true)} size="xs">
+            <Button
+              hierarchy={plain ? "secondary-gray" : "primary"}
+              onPress={() => setScanning(true)}
+              size="xs"
+            >
               {t.scanFeishu}
             </Button>
           ) : null}
         </span>
       }
-      description={t.feishuNote}
+      description={
+        plain
+          ? paused
+            ? t.plainPausedNote
+            : routed(feishu)
+              ? t.plainFeishuNote
+              : t.plainFeishuPending
+          : t.feishuNote
+      }
       id="feishu"
       level={3}
       title={t.feishuTitle}
@@ -487,84 +1141,151 @@ function FeishuSection({
         <p className="bft-quiet bft-quiet-inline">{t.feishuEmpty}</p>
       ) : (
         <ul aria-label={t.feishuConnects} className="bft-list bft-connects">
-          {feishu.connects.map((connect) => (
-            <li className="bft-connect" key={connect.connect_id}>
-              <div className="bft-connect-head">
-                <span className="bft-connect-main">
-                  <span className="bft-mono bft-truncate">{connect.connect_id}</span>
-                  <span className="bft-setting-row-sub">
-                    {[
-                      connect.disabled
-                        ? t.disabledState
-                        : (t.connectStatuses[connect.status] ??
-                          humanize(connect.status)),
-                      relative(connect.updated_at)
-                        ? t.updated(relative(connect.updated_at) ?? "")
-                        : null,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
+          {feishu.connects.map((connect) => {
+            const details = (
+              <>
+                {connect.webhook_url ? (
+                  <div className="bft-connect-url">
+                    <span className="bft-field-label">{t.webhookUrl}</span>
+                    <span className="bft-mono bft-truncate" title={connect.webhook_url}>
+                      {connect.webhook_url}
+                    </span>
+                    <CopyButton
+                      label={messages.common.copyLabel(t.webhookUrl)}
+                      text={connect.webhook_url}
+                    />
+                  </div>
+                ) : null}
+                <span className="bft-setting-row-sub">
+                  {connect.events === "socket"
+                    ? t.feishuSocket
+                    : flags([
+                        [t.secret, connect.app_secret_configured],
+                        [t.verification, connect.verification_token_configured],
+                        [t.encryption, connect.encrypt_key_configured],
+                      ])}
+                </span>
+              </>
+            );
+            if (plain) {
+              const named = (item: Feishu["connects"][number]) =>
+                feishu.apps.find((orgApp) => orgApp.app_id === item.app_id)?.name ??
+                item.app_id ??
+                item.connect_id;
+              const app = named(connect);
+              const appName = sameNamed(feishu.connects, named, connect);
+              return (
+                <li className="bft-connect" key={connect.connect_id}>
+                  <div className="bft-connect-head">
+                    <span className="bft-connect-main">
+                      <span className="bft-connect-title">
+                        <span className="bft-truncate">{app}</span>
+                        <Status tone={connect.disabled ? "error" : "ok"}>
+                          {connect.disabled
+                            ? t.disabledState
+                            : (t.connectStatuses[connect.status] ??
+                              humanize(connect.status))}
+                        </Status>
+                      </span>
+                      <PlainCoverage connect={connect} writes={writes} />
+                    </span>
+                    {manage ? (
+                      <ConnectMenu
+                        connect={connect}
+                        name={appName}
+                        onAsk={confirm.ask}
+                        writes={writes}
+                      />
+                    ) : null}
+                  </div>
+                  <MissingScopes
+                    connect={connect}
+                    manage={manage}
+                    onUpdate={() => setUpdating(connect.connect_id)}
+                  />
+                  <details className="bft-disclosure bft-connect-more">
+                    <summary>{t.moreSettings}</summary>
+                    {details}
+                    <ConnectMembers
+                      connect={connect}
+                      provider="feishu"
+                      writes={writes}
+                    />
+                  </details>
+                </li>
+              );
+            }
+            return (
+              <li className="bft-connect" key={connect.connect_id}>
+                <div className="bft-connect-head">
+                  <span className="bft-connect-main">
+                    <span className="bft-mono bft-truncate">{connect.connect_id}</span>
+                    <span className="bft-setting-row-sub">
+                      {[
+                        connect.disabled
+                          ? t.disabledState
+                          : (t.connectStatuses[connect.status] ??
+                            humanize(connect.status)),
+                        relative(connect.updated_at)
+                          ? t.updated(relative(connect.updated_at) ?? "")
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                    {writes.manage && !connect.disabled ? (
+                      <ConnectionCoverage
+                        coverage={writes.coverage?.[connect.connect_id]}
+                      />
+                    ) : null}
                   </span>
-                  {writes.manage && !connect.disabled ? (
-                    <ConnectionCoverage
-                      coverage={writes.coverage?.[connect.connect_id]}
+                  {manage ? (
+                    <ConnectMenu
+                      connect={connect}
+                      onAsk={confirm.ask}
+                      writes={writes}
                     />
                   ) : null}
-                </span>
-                {manage ? (
-                  <ConnectMenu connect={connect} onAsk={confirm.ask} writes={writes} />
-                ) : null}
-              </div>
-              {connect.webhook_url ? (
-                <div className="bft-connect-url">
-                  <span className="bft-field-label">{t.webhookUrl}</span>
-                  <span className="bft-mono bft-truncate" title={connect.webhook_url}>
-                    {connect.webhook_url}
-                  </span>
-                  <CopyButton
-                    label={messages.common.copyLabel(t.webhookUrl)}
-                    text={connect.webhook_url}
-                  />
                 </div>
-              ) : null}
-              <span className="bft-setting-row-sub">
-                {connect.events === "socket"
-                  ? t.feishuSocket
-                  : flags([
-                      [t.secret, connect.app_secret_configured],
-                      [t.verification, connect.verification_token_configured],
-                      [t.encryption, connect.encrypt_key_configured],
-                    ])}
-              </span>
-              <MissingScopes
-                connect={connect}
-                manage={manage}
-                onUpdate={() => setUpdating(connect.connect_id)}
-              />
-              <ConnectMembers connect={connect} provider="feishu" writes={writes} />
-            </li>
-          ))}
+                {details}
+                <MissingScopes
+                  connect={connect}
+                  manage={manage}
+                  onUpdate={() => setUpdating(connect.connect_id)}
+                />
+                <ConnectMembers connect={connect} provider="feishu" writes={writes} />
+              </li>
+            );
+          })}
         </ul>
       )}
-      <details className="bft-disclosure">
-        <summary>{t.routeDetails}</summary>
-        <p className="bft-form-section-note">{t.routeExplain}</p>
-        <dl className="bft-kv">
-          <div>
-            <dt>{t.routeSwarm}</dt>
-            <dd>{swarm}</dd>
-          </div>
-          <div>
-            <dt>{t.routeRouter}</dt>
-            <dd>{route.router ?? t.noRouter}</dd>
-          </div>
-          <div>
-            <dt>{t.routeConnect}</dt>
-            <dd className="bft-mono">{route.connect_id ?? t.notCreated}</dd>
-          </div>
-        </dl>
-        <p className="bft-form-section-note">{t.routeNext[route.status]}</p>
-      </details>
+      {plain ? (
+        route.status === "ready" || feishu.connects.length === 0 ? null : (
+          <p className="bft-form-section-note">
+            <RouteNext manage={manage} status={route.status} />
+          </p>
+        )
+      ) : (
+        <details className="bft-disclosure">
+          <summary>{t.routeDetails}</summary>
+          <p className="bft-form-section-note">{t.routeExplain}</p>
+          <dl className="bft-kv">
+            <div>
+              <dt>{t.routeSwarm}</dt>
+              <dd>{swarm}</dd>
+            </div>
+            <div>
+              <dt>{t.routeRouter}</dt>
+              <dd>{route.router ?? t.noRouter}</dd>
+            </div>
+            <div>
+              <dt>{t.routeConnect}</dt>
+              <dd className="bft-mono">{route.connect_id ?? t.notCreated}</dd>
+            </div>
+          </dl>
+          <p className="bft-form-section-note">{t.routeNext[route.status]}</p>
+        </details>
+      )}
       {manage && feishu.connects.length > 0 ? (
         <div className="bft-connect-checks">
           <Button
@@ -715,7 +1436,19 @@ function FeishuConnectForm({ feishu, writes }: { feishu: Feishu; writes: Writes 
  * request URL shown on the connect is then saved in the Lark Developer
  * Console. A Feishu connect, above, takes an app of the organization instead.
  */
-function LarkSection({ lark, writes }: { lark: Lark; writes: Writes }) {
+function LarkSection({
+  lark,
+  writes,
+  plain = false,
+  paused = false,
+}: {
+  lark: Lark;
+  writes: Writes;
+  /** An AI coworker's: the route in plain words, the rest under "More settings". */
+  plain?: boolean;
+  /** The AI coworker is paused: it does not reply here now. */
+  paused?: boolean;
+}) {
   const api = useApi();
   const confirm = useConfirm();
   const [adding, setAdding] = useState(false);
@@ -746,7 +1479,31 @@ function LarkSection({ lark, writes }: { lark: Lark; writes: Writes }) {
   return (
     <FormSection
       action={
-        manage ? (
+        plain ? (
+          <span className="bft-actions">
+            <Status tone={routeTones[lark.route.status]}>
+              {t.plainRoutes[lark.route.status]}
+            </Status>
+            {manage ? (
+              <>
+                <Button
+                  hierarchy="tertiary-gray"
+                  onPress={() => setAdding(true)}
+                  size="xs"
+                >
+                  {t.addLarkByHand}
+                </Button>
+                <Button
+                  hierarchy="secondary-gray"
+                  onPress={() => setScanning(true)}
+                  size="xs"
+                >
+                  {t.scanLark}
+                </Button>
+              </>
+            ) : null}
+          </span>
+        ) : manage ? (
           <span className="bft-actions">
             <Button
               hierarchy="secondary-gray"
@@ -765,7 +1522,15 @@ function LarkSection({ lark, writes }: { lark: Lark; writes: Writes }) {
           </Status>
         )
       }
-      description={t.larkNote}
+      description={
+        plain
+          ? paused
+            ? t.plainPausedNote
+            : routed(lark)
+              ? t.plainLarkNote
+              : t.plainLarkPending
+          : t.larkNote
+      }
       id="lark"
       level={3}
       title={t.larkTitle}
@@ -776,6 +1541,89 @@ function LarkSection({ lark, writes }: { lark: Lark; writes: Writes }) {
         <ul aria-label={t.larkConnects} className="bft-list bft-connects">
           {lark.connects.map((connect) => {
             const app = connect.app_name ?? connect.app_id ?? connect.connect_id;
+            const appName = sameNamed(
+              lark.connects,
+              (item) => item.app_name ?? item.app_id ?? item.connect_id,
+              connect
+            );
+            const details = (
+              <>
+                {connect.webhook_url ? (
+                  <div className="bft-connect-url">
+                    <span className="bft-field-label">{t.larkRequestUrl}</span>
+                    <span className="bft-mono bft-truncate" title={connect.webhook_url}>
+                      {connect.webhook_url}
+                    </span>
+                    <CopyButton
+                      label={messages.common.copyLabel(t.larkRequestUrl)}
+                      text={connect.webhook_url}
+                    />
+                  </div>
+                ) : null}
+                <span className="bft-setting-row-sub">
+                  {connect.events === "socket"
+                    ? t.larkSocket
+                    : flags([
+                        [t.larkAppSecret, connect.app_secret_configured],
+                        [
+                          t.larkVerificationToken,
+                          connect.verification_token_configured,
+                        ],
+                        [t.larkEncryptKey, connect.encrypt_key_configured],
+                      ])}
+                </span>
+              </>
+            );
+            if (plain)
+              return (
+                <li className="bft-connect" key={connect.connect_id}>
+                  <div className="bft-connect-head">
+                    <span className="bft-connect-main">
+                      <span className="bft-connect-title">
+                        <span className="bft-truncate">{app}</span>
+                        <Status tone={connect.disabled ? "error" : "ok"}>
+                          {connect.disabled
+                            ? t.disabledState
+                            : (t.connectStatuses[connect.status] ??
+                              humanize(connect.status))}
+                        </Status>
+                      </span>
+                      <PlainCoverage connect={connect} writes={writes} />
+                    </span>
+                    {manage ? (
+                      <ConnectMenu
+                        connect={connect}
+                        extra={[
+                          {
+                            id: "checks",
+                            label: t.runChecks,
+                            disabled: checking !== undefined,
+                            onAction: () => runChecks(connect.connect_id, app),
+                          },
+                        ]}
+                        name={appName}
+                        onAsk={confirm.ask}
+                        writes={writes}
+                      />
+                    ) : null}
+                  </div>
+                  <MissingScopes
+                    connect={connect}
+                    manage={manage}
+                    onUpdate={() => setUpdating(connect.connect_id)}
+                  />
+                  <details className="bft-disclosure bft-connect-more">
+                    <summary>{t.moreSettings}</summary>
+                    {connect.app_id ? (
+                      <span className="bft-setting-row-sub">
+                        {t.larkAppIdValue(connect.app_id)}
+                      </span>
+                    ) : null}
+                    {details}
+                    <ConnectMembers connect={connect} provider="lark" writes={writes} />
+                  </details>
+                </li>
+              );
             return (
               <li className="bft-connect" key={connect.connect_id}>
                 <div className="bft-connect-head">
@@ -824,30 +1672,7 @@ function LarkSection({ lark, writes }: { lark: Lark; writes: Writes }) {
                     />
                   ) : null}
                 </div>
-                {connect.webhook_url ? (
-                  <div className="bft-connect-url">
-                    <span className="bft-field-label">{t.larkRequestUrl}</span>
-                    <span className="bft-mono bft-truncate" title={connect.webhook_url}>
-                      {connect.webhook_url}
-                    </span>
-                    <CopyButton
-                      label={messages.common.copyLabel(t.larkRequestUrl)}
-                      text={connect.webhook_url}
-                    />
-                  </div>
-                ) : null}
-                <span className="bft-setting-row-sub">
-                  {connect.events === "socket"
-                    ? t.larkSocket
-                    : flags([
-                        [t.larkAppSecret, connect.app_secret_configured],
-                        [
-                          t.larkVerificationToken,
-                          connect.verification_token_configured,
-                        ],
-                        [t.larkEncryptKey, connect.encrypt_key_configured],
-                      ])}
-                </span>
+                {details}
                 <MissingScopes
                   connect={connect}
                   manage={manage}
@@ -867,13 +1692,18 @@ function LarkSection({ lark, writes }: { lark: Lark; writes: Writes }) {
       {result ? (
         <Checks result={result.checks} title={t.larkChecksFor(result.app)} />
       ) : null}
+      {plain && lark.connects.length > 0 && lark.route.status !== "ready" ? (
+        <p className="bft-form-section-note">
+          <RouteNext manage={manage} status={lark.route.status} />
+        </p>
+      ) : null}
       {lark.connects.some((connect) => connect.events === "webhook") ? (
         <>
           <p className="bft-form-section-note">{t.larkRequestUrlHint}</p>
           <p className="bft-form-section-note">{t.larkPublishHint}</p>
         </>
       ) : null}
-      {lark.scope_json ? (
+      {lark.scope_json && (manage || !plain) ? (
         <div className="bft-form-field">
           <h4 className="bft-field-label">{t.larkScopes}</h4>
           <ul className="bft-list bft-setting-rows">
@@ -1257,8 +2087,53 @@ function LarkDialog({
 
 // ---- Slack ----
 
-function SlackSection({ slack, writes }: { slack: Slack; writes: Writes }) {
+const slackLabel = (connect: Slack["connects"][number]) =>
+  connect.app_name ?? connect.workspace ?? connect.connect_id;
+
+/** How many of `connects` carry each name; namesakes also show their ids. */
+function slackNamesakes(connects: Slack["connects"]) {
+  const counts = new Map<string, number>();
+  for (const connect of connects)
+    counts.set(slackLabel(connect), (counts.get(slackLabel(connect)) ?? 0) + 1);
+  return counts;
+}
+
+/** A Slack connect's name on an AI coworker's page: with its id beside a namesake. */
+function slackName(
+  connects: Slack["connects"],
+  connectId: string,
+  namesakes: Map<string, number>
+) {
+  const connect = connects.find((item) => item.connect_id === connectId);
+  if (!connect) return connectId;
+  const label = slackLabel(connect);
+  return (namesakes.get(label) ?? 0) > 1 && label !== connectId
+    ? `${label} · ${connectId}`
+    : label;
+}
+
+/**
+ * A Swarm's Slack apps, each named by its app (its id too beside a namesake).
+ * `plain` (an AI coworker) keeps each app to its name, state, workspace and
+ * channels, with the rest under "More settings"; `onInstall` runs when an
+ * admin opens the install of an app not installed yet.
+ */
+function SlackSection({
+  slack,
+  writes,
+  plain = false,
+  paused = false,
+  onInstall,
+}: {
+  slack: Slack;
+  writes: Writes;
+  plain?: boolean;
+  /** The AI coworker is paused: it does not reply here now. */
+  paused?: boolean;
+  onInstall?: () => void;
+}) {
   const api = useApi();
+  const namesakes = slackNamesakes(slack.connects);
   const confirm = useConfirm();
   const [adding, setAdding] = useState(false);
   const [checking, setChecking] = useState<string>();
@@ -1292,12 +2167,24 @@ function SlackSection({ slack, writes }: { slack: Slack; writes: Writes }) {
     <FormSection
       action={
         manage ? (
-          <Button hierarchy="primary" onPress={() => setAdding(true)} size="xs">
+          <Button
+            hierarchy={plain ? "secondary-gray" : "primary"}
+            onPress={() => setAdding(true)}
+            size="xs"
+          >
             {t.addSlack}
           </Button>
         ) : undefined
       }
-      description={t.slackNote}
+      description={
+        plain
+          ? paused
+            ? t.plainPausedNote
+            : enabledConnects(slack.connects).some((connect) => connect.installed)
+              ? t.plainSlackNote
+              : t.plainSlackPending
+          : t.slackNote
+      }
       id="slack"
       level={3}
       title={t.slackTitle}
@@ -1306,76 +2193,195 @@ function SlackSection({ slack, writes }: { slack: Slack; writes: Writes }) {
         <p className="bft-quiet bft-quiet-inline">{t.slackEmpty}</p>
       ) : (
         <ul aria-label={t.slackConnects} className="bft-list bft-connects">
-          {slack.connects.map((connect) => (
-            <li className="bft-connect" key={connect.connect_id}>
-              <div className="bft-connect-head">
-                <span className="bft-connect-main">
-                  <span className="bft-connect-title">
-                    <span className="bft-mono bft-truncate">{connect.connect_id}</span>
-                    <Status
-                      tone={
-                        connect.disabled ? "error" : connect.installed ? "ok" : "warn"
-                      }
+          {slack.connects.map((connect) => {
+            const namesake = (namesakes.get(slackLabel(connect)) ?? 0) > 1;
+            const installUrl = connect.install_url;
+            if (plain)
+              return (
+                <li className="bft-connect" key={connect.connect_id}>
+                  <div className="bft-connect-head">
+                    <span className="bft-connect-main">
+                      <span className="bft-connect-title">
+                        <span className="bft-truncate">{slackLabel(connect)}</span>
+                        <Status
+                          tone={
+                            connect.disabled
+                              ? "error"
+                              : connect.installed
+                                ? "ok"
+                                : "warn"
+                          }
+                        >
+                          {connect.disabled
+                            ? t.disabledState
+                            : connect.installed
+                              ? t.installed
+                              : t.awaitingAuthorize}
+                        </Status>
+                      </span>
+                      <span className="bft-setting-row-sub bft-truncate">
+                        {[
+                          namesake ? connect.connect_id : null,
+                          connect.app_name ? connect.workspace : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                      <PlainCoverage connect={connect} writes={writes} />
+                    </span>
+                    {manage && installUrl && !connect.installed && !connect.disabled ? (
+                      <a
+                        className="bft-link bft-setting-row-link"
+                        href={installUrl}
+                        onClick={onInstall}
+                        rel="noopener noreferrer"
+                        target="_blank"
+                      >
+                        {t.authorizeInSlack}
+                      </a>
+                    ) : null}
+                    {manage ? (
+                      <ConnectMenu
+                        connect={connect}
+                        extra={[
+                          {
+                            id: "checks",
+                            label: t.runChecks,
+                            disabled: checking !== undefined,
+                            onAction: () => runChecks(connect.connect_id),
+                          },
+                          ...(installUrl && connect.installed && !connect.disabled
+                            ? [
+                                {
+                                  id: "reinstall",
+                                  label: t.reinstallInSlack,
+                                  onAction: () => {
+                                    onInstall?.();
+                                    window.open(installUrl, "_blank", "noopener");
+                                  },
+                                },
+                              ]
+                            : []),
+                        ]}
+                        name={slackName(slack.connects, connect.connect_id, namesakes)}
+                        onAsk={confirm.ask}
+                        writes={writes}
+                      />
+                    ) : null}
+                  </div>
+                  <SlackAutoJoin connect={connect} writes={writes} />
+                  <details className="bft-disclosure bft-connect-more">
+                    <summary>{t.moreSettings}</summary>
+                    <span className="bft-setting-row-sub">
+                      {[
+                        namesake ? null : connect.connect_id,
+                        connect.inbound_agent
+                          ? t.inboundTo(connect.inbound_agent)
+                          : null,
+                        flags([
+                          [t.clientSecret, connect.client_secret_configured],
+                          [t.signingSecret, connect.signing_secret_configured],
+                        ]),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                    <ConnectMembers
+                      connect={connect}
+                      provider="slack"
+                      writes={writes}
+                    />
+                  </details>
+                </li>
+              );
+            return (
+              <li className="bft-connect" key={connect.connect_id}>
+                <div className="bft-connect-head">
+                  <span className="bft-connect-main">
+                    <span className="bft-connect-title">
+                      <span
+                        className={
+                          connect.app_name || connect.workspace
+                            ? "bft-truncate"
+                            : "bft-mono bft-truncate"
+                        }
+                      >
+                        {slackLabel(connect)}
+                      </span>
+                      <Status
+                        tone={
+                          connect.disabled ? "error" : connect.installed ? "ok" : "warn"
+                        }
+                      >
+                        {connect.disabled
+                          ? t.disabledState
+                          : connect.installed
+                            ? t.installed
+                            : t.awaitingInstall}
+                      </Status>
+                    </span>
+                    <span className="bft-setting-row-sub bft-truncate">
+                      {[
+                        slackLabel(connect) !== connect.connect_id && namesake
+                          ? connect.connect_id
+                          : null,
+                        connect.app_name ? connect.workspace : null,
+                        connect.inbound_agent
+                          ? t.inboundTo(connect.inbound_agent)
+                          : null,
+                        relative(connect.updated_at)
+                          ? t.updated(relative(connect.updated_at) ?? "")
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                    {writes.manage && !connect.disabled ? (
+                      <ConnectionCoverage
+                        coverage={writes.coverage?.[connect.connect_id]}
+                      />
+                    ) : null}
+                  </span>
+                  {connect.install_url ? (
+                    <a
+                      className="bft-link bft-setting-row-link"
+                      href={connect.install_url}
+                      rel="noopener noreferrer"
+                      target="_blank"
                     >
-                      {connect.disabled
-                        ? t.disabledState
-                        : connect.installed
-                          ? t.installed
-                          : t.awaitingInstall}
-                    </Status>
-                  </span>
-                  <span className="bft-setting-row-sub bft-truncate">
-                    {[
-                      connect.workspace,
-                      connect.inbound_agent ? t.inboundTo(connect.inbound_agent) : null,
-                      relative(connect.updated_at)
-                        ? t.updated(relative(connect.updated_at) ?? "")
-                        : null,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </span>
-                  {writes.manage && !connect.disabled ? (
-                    <ConnectionCoverage
-                      coverage={writes.coverage?.[connect.connect_id]}
+                      {t.openInstall}
+                    </a>
+                  ) : null}
+                  {manage ? (
+                    <Button
+                      aria-label={t.runChecksFor(connect.connect_id)}
+                      hierarchy="tertiary-gray"
+                      isDisabled={checking !== undefined}
+                      onPress={() => runChecks(connect.connect_id)}
+                      size="xs"
+                    >
+                      {checking === connect.connect_id ? t.running : t.runChecks}
+                    </Button>
+                  ) : null}
+                  {manage ? (
+                    <ConnectMenu
+                      connect={connect}
+                      onAsk={confirm.ask}
+                      writes={writes}
                     />
                   ) : null}
+                </div>
+                <span className="bft-setting-row-sub">
+                  {flags([
+                    [t.clientSecret, connect.client_secret_configured],
+                    [t.signingSecret, connect.signing_secret_configured],
+                  ])}
                 </span>
-                {connect.install_url ? (
-                  <a
-                    className="bft-link bft-setting-row-link"
-                    href={connect.install_url}
-                    rel="noopener noreferrer"
-                    target="_blank"
-                  >
-                    {t.openInstall}
-                  </a>
-                ) : null}
-                {manage ? (
-                  <Button
-                    aria-label={t.runChecksFor(connect.connect_id)}
-                    hierarchy="tertiary-gray"
-                    isDisabled={checking !== undefined}
-                    onPress={() => runChecks(connect.connect_id)}
-                    size="xs"
-                  >
-                    {checking === connect.connect_id ? t.running : t.runChecks}
-                  </Button>
-                ) : null}
-                {manage ? (
-                  <ConnectMenu connect={connect} onAsk={confirm.ask} writes={writes} />
-                ) : null}
-              </div>
-              <span className="bft-setting-row-sub">
-                {flags([
-                  [t.clientSecret, connect.client_secret_configured],
-                  [t.signingSecret, connect.signing_secret_configured],
-                ])}
-              </span>
-              <SlackAutoJoin connect={connect} writes={writes} />
-              <ConnectMembers connect={connect} provider="slack" writes={writes} />
-            </li>
-          ))}
+                <SlackAutoJoin connect={connect} writes={writes} />
+                <ConnectMembers connect={connect} provider="slack" writes={writes} />
+              </li>
+            );
+          })}
         </ul>
       )}
       {checkError ? (
@@ -1384,7 +2390,14 @@ function SlackSection({ slack, writes }: { slack: Slack; writes: Writes }) {
         </p>
       ) : null}
       {result ? (
-        <Checks result={result.checks} title={t.checksFor(result.connectId)} />
+        <Checks
+          result={result.checks}
+          title={t.checksFor(
+            plain
+              ? slackName(slack.connects, result.connectId, namesakes)
+              : result.connectId
+          )}
+        />
       ) : null}
       {adding ? (
         <SlackDialog
@@ -1689,7 +2702,16 @@ function GrantDialog({
  * The swarm's QQ bots. A bot is connected with its AppID and AppSecret; the
  * callback address shown on the connect is then saved in the QQ bot console.
  */
-function QqSection({ qq, writes }: { qq: Qq; writes: Writes }) {
+function QqSection({
+  qq,
+  writes,
+  aside = false,
+}: {
+  qq: Qq;
+  writes: Writes;
+  /** On an AI coworker's page: not its chat, only its existing connects to manage. */
+  aside?: boolean;
+}) {
   const confirm = useConfirm();
   const [adding, setAdding] = useState(false);
   const [menuOf, setMenuOf] = useState<Qq["connects"][number] | null>(null);
@@ -1698,7 +2720,7 @@ function QqSection({ qq, writes }: { qq: Qq; writes: Writes }) {
   return (
     <FormSection
       action={
-        manage ? (
+        aside ? undefined : manage ? (
           <Button hierarchy="primary" onPress={() => setAdding(true)} size="xs">
             {t.addQq}
           </Button>
@@ -1708,7 +2730,7 @@ function QqSection({ qq, writes }: { qq: Qq; writes: Writes }) {
           </Status>
         )
       }
-      description={t.qqNote}
+      description={aside ? t.otherChannelNote : t.qqNote}
       id="qq"
       level={3}
       title={t.qqTitle}
@@ -1742,11 +2764,12 @@ function QqSection({ qq, writes }: { qq: Qq; writes: Writes }) {
                       .filter(Boolean)
                       .join(" · ")}
                   </span>
-                  {writes.manage && !connect.disabled ? (
+                  {writes.manage && !connect.disabled && !aside ? (
                     <ConnectionCoverage
                       coverage={writes.coverage?.[connect.connect_id]}
                     />
                   ) : null}
+                  {aside ? <PlainCoverage connect={connect} writes={writes} /> : null}
                 </span>
                 {manage ? (
                   <ConnectMenu connect={connect} onAsk={confirm.ask} writes={writes} />
@@ -1798,7 +2821,7 @@ function QqSection({ qq, writes }: { qq: Qq; writes: Writes }) {
           ))}
         </ul>
       )}
-      {qq.connects.length > 0 ? (
+      {qq.connects.length > 0 && !aside ? (
         <>
           <p className="bft-form-section-note">{t.qqCallbackHint}</p>
           <p className="bft-form-section-note">{t.qqRecordHint}</p>
@@ -2017,7 +3040,16 @@ function QqDialog({
  * The swarm's WeCom AI bots. A bot is connected with its Bot ID and Secret;
  * Comma holds its long connection, so nothing goes back into WeCom.
  */
-function WecomSection({ wecom, writes }: { wecom: Wecom; writes: Writes }) {
+function WecomSection({
+  wecom,
+  writes,
+  aside = false,
+}: {
+  wecom: Wecom;
+  writes: Writes;
+  /** On an AI coworker's page: not its chat, only its existing connects to manage. */
+  aside?: boolean;
+}) {
   const confirm = useConfirm();
   const [adding, setAdding] = useState(false);
   const { manage } = writes;
@@ -2025,7 +3057,7 @@ function WecomSection({ wecom, writes }: { wecom: Wecom; writes: Writes }) {
   return (
     <FormSection
       action={
-        manage ? (
+        aside ? undefined : manage ? (
           <Button hierarchy="primary" onPress={() => setAdding(true)} size="xs">
             {t.addWecom}
           </Button>
@@ -2035,7 +3067,7 @@ function WecomSection({ wecom, writes }: { wecom: Wecom; writes: Writes }) {
           </Status>
         )
       }
-      description={t.wecomNote}
+      description={aside ? t.otherChannelNote : t.wecomNote}
       id="wecom"
       level={3}
       title={t.wecomTitle}
@@ -2072,11 +3104,12 @@ function WecomSection({ wecom, writes }: { wecom: Wecom; writes: Writes }) {
                       .filter(Boolean)
                       .join(" · ")}
                   </span>
-                  {writes.manage && !connect.disabled ? (
+                  {writes.manage && !connect.disabled && !aside ? (
                     <ConnectionCoverage
                       coverage={writes.coverage?.[connect.connect_id]}
                     />
                   ) : null}
+                  {aside ? <PlainCoverage connect={connect} writes={writes} /> : null}
                 </span>
                 {manage ? (
                   <ConnectMenu connect={connect} onAsk={confirm.ask} writes={writes} />
@@ -2086,7 +3119,7 @@ function WecomSection({ wecom, writes }: { wecom: Wecom; writes: Writes }) {
           ))}
         </ul>
       )}
-      {wecom.connects.length > 0 ? (
+      {wecom.connects.length > 0 && !aside ? (
         <p className="bft-form-section-note">{t.wecomSetupHint}</p>
       ) : null}
       {adding ? (
@@ -2157,7 +3190,16 @@ function WecomDialog({
  * serves no chat until it is allowed here: anyone can write to a bot or add it
  * to a group, and those chats wait in this list without reaching the agent.
  */
-function TelegramSection({ telegram, writes }: { telegram: Telegram; writes: Writes }) {
+function TelegramSection({
+  telegram,
+  writes,
+  aside = false,
+}: {
+  telegram: Telegram;
+  writes: Writes;
+  /** On an AI coworker's page: not its chat, only its existing connects to manage. */
+  aside?: boolean;
+}) {
   const [adding, setAdding] = useState(false);
   const confirm = useConfirm();
   const { manage } = writes;
@@ -2165,7 +3207,7 @@ function TelegramSection({ telegram, writes }: { telegram: Telegram; writes: Wri
   return (
     <FormSection
       action={
-        manage ? (
+        aside ? undefined : manage ? (
           <Button hierarchy="primary" onPress={() => setAdding(true)} size="xs">
             {t.addTelegram}
           </Button>
@@ -2175,7 +3217,7 @@ function TelegramSection({ telegram, writes }: { telegram: Telegram; writes: Wri
           </Status>
         )
       }
-      description={t.telegramNote}
+      description={aside ? t.otherChannelNote : t.telegramNote}
       id="telegram"
       level={3}
       title={t.telegramTitle}
@@ -2204,11 +3246,12 @@ function TelegramSection({ telegram, writes }: { telegram: Telegram; writes: Wri
                       ? t.updated(relative(connect.updated_at) ?? "")
                       : null}
                   </span>
-                  {writes.manage && !connect.disabled ? (
+                  {writes.manage && !connect.disabled && !aside ? (
                     <ConnectionCoverage
                       coverage={writes.coverage?.[connect.connect_id]}
                     />
                   ) : null}
+                  {aside ? <PlainCoverage connect={connect} writes={writes} /> : null}
                 </span>
                 {manage ? (
                   <ConnectMenu connect={connect} onAsk={confirm.ask} writes={writes} />
@@ -2224,7 +3267,7 @@ function TelegramSection({ telegram, writes }: { telegram: Telegram; writes: Wri
           ))}
         </ul>
       )}
-      {telegram.connects.length > 0 ? (
+      {telegram.connects.length > 0 && !aside ? (
         <p className="bft-form-section-note">{t.telegramSetupHint}</p>
       ) : null}
       {adding ? (
@@ -2732,7 +3775,16 @@ function Checks({ result, title }: { result: BftRunChecks; title: string }) {
 
 // ---- Signal ----
 
-function SignalSection({ signal, writes }: { signal: Data["signal"]; writes: Writes }) {
+function SignalSection({
+  signal,
+  writes,
+  aside = false,
+}: {
+  signal: Data["signal"];
+  writes: Writes;
+  /** On an AI coworker's page: not its chat, only its existing chats to manage. */
+  aside?: boolean;
+}) {
   const api = useApi();
   const confirm = useConfirm();
   const write = useWrite();
@@ -2743,7 +3795,7 @@ function SignalSection({ signal, writes }: { signal: Data["signal"]; writes: Wri
   return (
     <FormSection
       action={
-        manage && number ? (
+        manage && number && !aside ? (
           <Button
             hierarchy="primary"
             isDisabled={write.busy}
@@ -2757,15 +3809,17 @@ function SignalSection({ signal, writes }: { signal: Data["signal"]; writes: Wri
         ) : undefined
       }
       description={
-        signal.status === "ok"
-          ? t.signalNote(number ?? t.signalNumberFallback)
-          : undefined
+        aside
+          ? t.otherChannelNote
+          : signal.status === "ok"
+            ? t.signalNote(number ?? t.signalNumberFallback)
+            : undefined
       }
       id="signal"
       level={3}
       title={t.signalTitle}
     >
-      {writes.manage && number ? (
+      {writes.manage && number && !aside ? (
         <ConnectionCoverage
           coverage={Object.values(writes.coverage ?? {}).find(
             ({ provider }) => provider === "signal"
@@ -2881,11 +3935,14 @@ function TailnetSection({
   writes,
   onRetry,
   onReread,
+  coworker,
 }: {
   tailnet: BftTailnetSection;
   writes: Writes;
   onRetry: () => void;
   onReread: () => Promise<void>;
+  /** An AI coworker's name: the note speaks of it, and connecting is not the page's main action. */
+  coworker?: string | undefined;
 }) {
   const api = useApi();
   const confirm = useConfirm();
@@ -2907,7 +3964,7 @@ function TailnetSection({
               </Button>
             ) : null}
             <Button
-              hierarchy={tailnet.enabled ? "secondary-gray" : "primary"}
+              hierarchy={tailnet.enabled || coworker ? "secondary-gray" : "primary"}
               onPress={() => setEditing(true)}
               size="xs"
             >
@@ -2937,7 +3994,7 @@ function TailnetSection({
           </span>
         ) : undefined
       }
-      description={t.tailnetNote}
+      description={coworker ? t.plainTailnetNote(coworker) : t.tailnetNote}
       id="tailnet"
       level={3}
       title={t.tailnetTitle}
@@ -3092,10 +4149,13 @@ function AccountsSection({
   accounts,
   writes,
   onRetry,
+  coworker,
 }: {
   accounts: Data["accounts"];
   writes: Writes;
   onRetry: () => void;
+  /** An AI coworker's name: the notes speak of it. */
+  coworker?: string | undefined;
 }) {
   const api = useApi();
   const confirm = useConfirm();
@@ -3195,7 +4255,7 @@ function AccountsSection({
         {confirm.dialog}
       </FormSection>
       <FormSection
-        description={t.platformsNote}
+        description={coworker ? t.plainPlatformsNote(coworker) : t.platformsNote}
         id="platforms"
         level={3}
         title={t.platformsTitle}
@@ -3312,9 +4372,12 @@ function AccountsSection({
 function ComposioSection({
   composio,
   writes,
+  coworker,
 }: {
   composio: Data["composio"];
   writes: Writes;
+  /** An AI coworker's name: the note speaks of it. */
+  coworker?: string | undefined;
 }) {
   const api = useApi();
   const confirm = useConfirm();
@@ -3323,7 +4386,7 @@ function ComposioSection({
 
   return (
     <FormSection
-      description={t.composioNote}
+      description={coworker ? t.plainComposioNote(coworker) : t.composioNote}
       id="composio"
       level={3}
       title={t.composioTitle}

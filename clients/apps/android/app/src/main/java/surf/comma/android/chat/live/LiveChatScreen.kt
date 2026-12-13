@@ -327,6 +327,18 @@ class LiveChatScreen(
     /** The top bar's sidebar button; the home that holds the sidebar sets it. */
     var onOpenSidebar: (() -> Unit)? = null
 
+    /** Opens Plugins from the empty router chat's inline onboarding. */
+    var onOpenPlugins: (() -> Unit)? = null
+
+    private val onboarding: RouterOnboardingView? = if (!router || embedded) null else RouterOnboardingView(
+        activity = activity,
+        owner = owner,
+        workspace = workspace,
+        onStartTask = ::sendPrompt,
+        onOpenPlugins = { onOpenPlugins?.invoke() },
+        onDismissInput = { composer.dismiss() },
+    ).apply { visibility = android.view.View.GONE }
+
     /** Opens the remote browser of the conversation's participant; unset, the bar offers none. */
     var onOpenBrowser: ((participant: String) -> Unit)? = null
 
@@ -360,6 +372,7 @@ class LiveChatScreen(
         // resting conversation starts below it; [updateTopInset] follows it as it changes.
         bindTopBar()
         body.addView(timeline, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        onboarding?.let { body.addView(it, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)) }
         root.addView(body, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         root.addView(topBar, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP))
         root.addView(notice, FrameLayout.LayoutParams(
@@ -496,6 +509,7 @@ class LiveChatScreen(
         localPreviews = emptyMap()
         tasks.release()
         writers.close()
+        onboarding?.release()
         timeline.release()
     }
 
@@ -573,6 +587,15 @@ class LiveChatScreen(
         if (media.http.session.value != captured || !repository.isCurrent(state)) return
         prepared = next
         timeline.hasMoreHistory = state.hasOlder && !state.loadingOlder
+        onboarding?.let { view ->
+            val show = state.cacheLoaded && state.problem == null && rows.isEmpty() && !state.reply.pending
+            view.bindScope(if (show) state.scope else null)
+            if (view.isVisible != show) view.isVisible = show
+            if (show && !firstContentShown) {
+                firstContentShown = true
+                view.doOnPreDraw { onFirstContent() }
+            }
+        }
         submit(next)
         if (media.http.session.value != captured || !repository.isCurrent(state)) return
         if (followNewCall) {
@@ -672,6 +695,18 @@ class LiveChatScreen(
         dismissSuggestions()
         owner.lifecycleScope.launch {
             val sent = repository.send(suggestion.prompt, consumeDraft = false)
+            if (sent != null) timeline.followLatest()
+            else Toast.makeText(activity, R.string.chat_send_not_ready, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Sends an onboarding starter task prompt without altering the composer's draft. */
+    private fun sendPrompt(prompt: String) {
+        val text = prompt.trim()
+        if (text.isEmpty()) return
+        dismissSuggestions()
+        owner.lifecycleScope.launch {
+            val sent = repository.send(text, consumeDraft = false)
             if (sent != null) timeline.followLatest()
             else Toast.makeText(activity, R.string.chat_send_not_ready, Toast.LENGTH_SHORT).show()
         }
@@ -887,6 +922,7 @@ class LiveChatScreen(
         // The glass composer lies straight over the content, as on iOS, with no frosted band under it.
         if (body.mode != BackdropBlurLayout.Mode.GLASS) body.setBottomBand(solid + fade, solidPx = solid, insetPx = keyboardInset)
         body.setBottomOverflow(timeline.bottomOverflowPx())
+        onboarding?.setInsets(timeline.paddingTop, composer.height + composer.liftPx.roundToInt())
         updateComposerGlass()
     }
 
@@ -921,6 +957,7 @@ class LiveChatScreen(
         if (barHeight <= 0 || delta == 0) return
         timeline.setPadding(timeline.paddingLeft, barHeight, timeline.paddingRight, timeline.paddingBottom)
         timeline.shiftForTopInset(delta)
+        onboarding?.setInsets(barHeight, composer.height + composer.liftPx.roundToInt())
     }
 
     private suspend fun awaitLaidOut() {

@@ -16,6 +16,7 @@ describe("watchFileIntents", () => {
         homeDirectory: HOME,
         statProbe: async () => ({ inodeKey: "1:1", mtimeMs: 1 }),
         readScreenshotDirectory: async () => `${HOME}/Desktop`,
+        readScreenshotName: async () => null,
         watchDirectory: (directory, onName) => {
           names.set(directory, onName);
           return () => names.delete(directory);
@@ -64,6 +65,7 @@ describe("watchFileIntents", () => {
           homeDirectory: HOME,
           statProbe: async () => ({ inodeKey: "1:1", mtimeMs: 1 }),
           readScreenshotDirectory: async () => screenshots,
+          readScreenshotName: async () => null,
           watchDirectory: (directory) => {
             watched.push(directory);
             return () => undefined;
@@ -89,6 +91,7 @@ describe("watchFileIntents", () => {
         homeDirectory: HOME,
         statProbe: async () => ({ inodeKey: "1:1", mtimeMs: 1 }),
         readScreenshotDirectory: async () => `${HOME}/Desktop`,
+        readScreenshotName: async () => null,
         watchDirectory: (directory, onName) => {
           names.set(directory, onName);
           return () => names.delete(directory);
@@ -120,6 +123,7 @@ describe("watchFileIntents", () => {
         statProbe: async (path) =>
           present.has(path) ? { inodeKey: "1:1", mtimeMs: 1 } : null,
         readScreenshotDirectory: async () => `${HOME}/Desktop`,
+        readScreenshotName: async () => null,
         watchDirectory: (directory, onName) => {
           names.set(directory, onName);
           return () => names.delete(directory);
@@ -159,6 +163,7 @@ describe("watchFileIntents", () => {
               })
             : Promise.resolve({ inodeKey: "1:2", mtimeMs: 1 }),
         readScreenshotDirectory: async () => `${HOME}/Desktop`,
+        readScreenshotName: async () => null,
         watchDirectory: (directory, onName) => {
           names.set(directory, onName);
           return () => names.delete(directory);
@@ -201,6 +206,7 @@ describe("watchFileIntents", () => {
             mtimeMs: 1,
           }),
           readScreenshotDirectory: async () => `${HOME}/Desktop`,
+          readScreenshotName: async () => null,
           watchDirectory: (directory, onName) => {
             names.set(directory, onName);
             return () => names.delete(directory);
@@ -232,6 +238,7 @@ describe("watchFileIntents", () => {
         statProbe: async (path) =>
           path.endsWith(".download") ? null : { inodeKey: "1:2", mtimeMs: 1 },
         readScreenshotDirectory: async () => `${HOME}/Desktop`,
+        readScreenshotName: async () => null,
         watchDirectory: (directory, onName) => {
           names.set(directory, onName);
           return () => names.delete(directory);
@@ -249,5 +256,189 @@ describe("watchFileIntents", () => {
     downloads("sample.pdf.download");
     await clock.advanceTo(clock.now());
     expect(seen).toEqual([[`${HOME}/Downloads/sample.pdf`, "user_dir_write"]]);
+  });
+
+  it("recognizes common macOS screenshot tool prefixes and custom screencapture name while rejecting non-images", async () => {
+    const clock = testClock();
+    const names = new Map<string, (name: string) => void>();
+    const seen: [string, HotFileSource][] = [];
+    const stop = watchFileIntents(
+      {
+        homeDirectory: HOME,
+        statProbe: async () => ({ inodeKey: "1:1", mtimeMs: 1 }),
+        readScreenshotDirectory: async () => `${HOME}/Desktop`,
+        readScreenshotName: async () => "Snap[1]+",
+        watchDirectory: (directory, onName) => {
+          names.set(directory, onName);
+          return () => names.delete(directory);
+        },
+        now: () => clock.now(),
+      },
+      (path, source) => seen.push([path, source]),
+      () => "stamp"
+    );
+    await clock.advanceTo(clock.now());
+    const desktop = names.get(`${HOME}/Desktop`)!;
+    const nfdKorean = "스크린샷 2026-12-13.png".normalize("NFD");
+    for (const file of [
+      "CleanShot 2026-12-13 at 10.20.30.png",
+      "微信截图_20261213102030.png",
+      "企业微信截图_20261213.png",
+      "PinShot_20261213.png",
+      "Shottr-2026-12-13.png",
+      "Xnip2026-12-13.png",
+      "Snipaste_2026-12-13.png",
+      "WeChat20261213.png",
+      "WXWork_20261213.png",
+      "Snap[1]+ 2026-12-13.png",
+      nfdKorean,
+      "CleanShot 2026-12-13.pdf",
+      "Snap[1]+ notes.pdf",
+      "Snap[1]+extra.png",
+    ])
+      desktop(file);
+    await clock.advanceTo(clock.now());
+    expect(seen).toEqual([
+      [`${HOME}/Desktop/CleanShot 2026-12-13 at 10.20.30.png`, "screenshot"],
+      [`${HOME}/Desktop/微信截图_20261213102030.png`, "screenshot"],
+      [`${HOME}/Desktop/企业微信截图_20261213.png`, "screenshot"],
+      [`${HOME}/Desktop/PinShot_20261213.png`, "screenshot"],
+      [`${HOME}/Desktop/Shottr-2026-12-13.png`, "screenshot"],
+      [`${HOME}/Desktop/Xnip2026-12-13.png`, "screenshot"],
+      [`${HOME}/Desktop/Snipaste_2026-12-13.png`, "screenshot"],
+      [`${HOME}/Desktop/WeChat20261213.png`, "screenshot"],
+      [`${HOME}/Desktop/WXWork_20261213.png`, "screenshot"],
+      [`${HOME}/Desktop/Snap[1]+ 2026-12-13.png`, "screenshot"],
+      [`${HOME}/Desktop/${nfdKorean}`, "screenshot"],
+    ]);
+    stop();
+  });
+
+  it("waits for readScreenshotName before registering the screenshot directory watcher", async () => {
+    const clock = testClock();
+    const names = new Map<string, (name: string) => void>();
+    const seen: [string, HotFileSource][] = [];
+    let resolveName: (value: string | null) => void = noAnswer;
+    const stop = watchFileIntents(
+      {
+        homeDirectory: HOME,
+        statProbe: async () => ({ inodeKey: "1:1", mtimeMs: 1 }),
+        readScreenshotDirectory: async () => `${HOME}/Desktop`,
+        readScreenshotName: () =>
+          new Promise((resolve) => {
+            resolveName = resolve;
+          }),
+        watchDirectory: (directory, onName) => {
+          names.set(directory, onName);
+          return () => names.delete(directory);
+        },
+        now: () => clock.now(),
+      },
+      (path, source) => seen.push([path, source]),
+      () => "stamp"
+    );
+    await clock.advanceTo(clock.now());
+    expect(names.has(`${HOME}/Desktop`)).toBe(false);
+    resolveName("MyCap");
+    await clock.advanceTo(clock.now());
+    names.get(`${HOME}/Desktop`)!("MyCap 2026-12-13.png");
+    await clock.advanceTo(clock.now());
+    expect(seen).toEqual([[`${HOME}/Desktop/MyCap 2026-12-13.png`, "screenshot"]]);
+    stop();
+  });
+
+  it("matches additional screenshot tool prefixes without false-matching snippet files", async () => {
+    const clock = testClock();
+    const names = new Map<string, (name: string) => void>();
+    const seen: [string, HotFileSource][] = [];
+    const stop = watchFileIntents(
+      {
+        homeDirectory: HOME,
+        statProbe: async () => ({ inodeKey: "1:1", mtimeMs: 1, size: 1024 }),
+        readScreenshotDirectory: async () => `${HOME}/Desktop`,
+        readScreenshotName: async () => null,
+        watchDirectory: (directory, onName) => {
+          names.set(directory, onName);
+          return () => names.delete(directory);
+        },
+        now: () => clock.now(),
+        setTimer: (ms, fn) => clock.setTimer(ms, fn),
+      },
+      (path, source) => seen.push([path, source]),
+      () => "stamp"
+    );
+    await clock.advanceTo(clock.now());
+    const desktop = names.get(`${HOME}/Desktop`)!;
+    for (const file of [
+      "Snip_2026.png",
+      "iShot_2026.png",
+      "PixPin_2026.png",
+      "QQ截图2026.png",
+      "飞书截图2026.png",
+      "snippet.png",
+      "snip.ts",
+    ])
+      desktop(file);
+    await clock.advanceTo(clock.now());
+    expect(seen).toEqual([
+      [`${HOME}/Desktop/Snip_2026.png`, "screenshot"],
+      [`${HOME}/Desktop/iShot_2026.png`, "screenshot"],
+      [`${HOME}/Desktop/PixPin_2026.png`, "screenshot"],
+      [`${HOME}/Desktop/QQ截图2026.png`, "screenshot"],
+      [`${HOME}/Desktop/飞书截图2026.png`, "screenshot"],
+    ]);
+    stop();
+  });
+
+  it("retries a 0-byte screenshot once after 150 ms and cancels pending retries on stop", async () => {
+    const clock = testClock();
+    const names = new Map<string, (name: string) => void>();
+    const seen: [string, HotFileSource][] = [];
+    const sizes = new Map<string, number>([
+      [`${HOME}/Desktop/Screenshot 2026-01-15.png`, 0],
+      [`${HOME}/Desktop/Screenshot 2026-01-16.png`, 0],
+      [`${HOME}/Desktop/Screenshot 2026-01-17.png`, 0],
+    ]);
+    const probes: string[] = [];
+    const stop = watchFileIntents(
+      {
+        homeDirectory: HOME,
+        statProbe: async (path) => {
+          probes.push(path);
+          return { inodeKey: "1:1", mtimeMs: 1, size: sizes.get(path) ?? 0 };
+        },
+        readScreenshotDirectory: async () => `${HOME}/Desktop`,
+        readScreenshotName: async () => null,
+        watchDirectory: (directory, onName) => {
+          names.set(directory, onName);
+          return () => names.delete(directory);
+        },
+        now: () => clock.now(),
+        setTimer: (ms, fn) => clock.setTimer(ms, fn),
+      },
+      (path, source) => seen.push([path, source]),
+      () => "stamp"
+    );
+    await clock.advanceTo(clock.now());
+    const desktop = names.get(`${HOME}/Desktop`)!;
+    // Case 1: 0 bytes on first stat, finishes writing before 150 ms retry.
+    desktop("Screenshot 2026-01-15.png");
+    // Case 2: stays 0 bytes on retry, dropped after 1 bounded retry.
+    desktop("Screenshot 2026-01-16.png");
+    await clock.advanceTo(clock.now());
+    expect(seen).toEqual([]);
+    sizes.set(`${HOME}/Desktop/Screenshot 2026-01-15.png`, 4096);
+    await clock.advanceTo(clock.now() + 150);
+    expect(seen).toEqual([[`${HOME}/Desktop/Screenshot 2026-01-15.png`, "screenshot"]]);
+    // Case 3: stop() cancels pending retry timer before it fires.
+    probes.length = 0;
+    desktop("Screenshot 2026-01-17.png");
+    await clock.advanceTo(clock.now());
+    expect(probes).toEqual([`${HOME}/Desktop/Screenshot 2026-01-17.png`]);
+    sizes.set(`${HOME}/Desktop/Screenshot 2026-01-17.png`, 4096);
+    stop();
+    await clock.advanceTo(clock.now() + 150);
+    expect(probes).toEqual([`${HOME}/Desktop/Screenshot 2026-01-17.png`]);
+    expect(seen).toEqual([[`${HOME}/Desktop/Screenshot 2026-01-15.png`, "screenshot"]]);
   });
 });

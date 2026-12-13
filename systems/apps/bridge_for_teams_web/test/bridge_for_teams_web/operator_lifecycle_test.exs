@@ -410,7 +410,7 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
     run_until(s, now_ms() + @hour)
     check_claims(s, "D4 replayed bootstrap does not deliver Day 1 again", "day1", 1)
 
-    # ---- D4 -> D10: the work beat, the Friday report, the review ----
+    # ---- D4 -> D10: the work beat, the daily review, the probation review ----
     run_until(s, t0 + 7 * @day + @hour)
     check_claims(s, "D7 no probation review: it counts from Day 1", "probation", 0)
 
@@ -663,7 +663,7 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
     expected_digests = digest_times(t0, 90) |> Enum.reject(paused)
 
     ledger(s, "D90 beat on each working day not paused", "beat", expected_beats)
-    ledger(s, "D90 Friday report each Friday not paused", "digest", expected_digests)
+    ledger(s, "D90 daily review on each working day not paused", "digest", expected_digests)
     check_claims(s, "D90 Day 1 fired once in all", "day1", 1)
     check_claims(s, "D90 Day 1 report fired once in all", "day1_report", 1)
 
@@ -1069,6 +1069,11 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
       })
 
     note("D3 group triage hears the Feishu chat Support")
+
+    # The new connect is a change /OPERATOR.md lists: a sync converges it,
+    # and later rows find nothing to change.
+    {:ok, _} = Operators.enqueue_prompt_refresh(org_id: s.org.id)
+    drain_all()
   end
 
   # A message in the group chat that does not mention the colleague, heard
@@ -1504,9 +1509,9 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
   defp beat_times(from, days),
     do: local_times(from, days, ~T[09:00:00], &(Date.day_of_week(&1) in 1..5))
 
-  # 17:00 in Shanghai each Friday.
+  # 20:00 in Shanghai on each working day (the daily review; Fridays add the report).
   defp digest_times(from, days),
-    do: local_times(from, days, ~T[17:00:00], &(Date.day_of_week(&1) == 5))
+    do: local_times(from, days, ~T[20:00:00], &(Date.day_of_week(&1) in 1..5))
 
   defp local_times(from, days, time, day?) do
     first =

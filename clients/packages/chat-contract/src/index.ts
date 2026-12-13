@@ -808,6 +808,13 @@ export const chatMessageSchema = lazySchema(() =>
       replyPreview: chatReplyPreviewSchema.optional(),
       parts: z.array(chatMessagePartSchema).optional(),
       platformSource: z.string().min(1).max(64).optional(),
+      /** The desktop app targeted by Point-to-Ask, for display only. */
+      screenApp: z
+        .object({
+          bundleId: z.string().min(1),
+          name: z.string().min(1),
+        })
+        .optional(),
       refs: z.array(chatConversationRefSchema),
       role: z.string(),
       /** The canonical message's place in its conversation; a pending send has none. */

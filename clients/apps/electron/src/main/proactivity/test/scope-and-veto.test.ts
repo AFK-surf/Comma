@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  anchorVetoed,
   ContextTracker,
   hardVeto,
   hasHardRefusal,
@@ -21,24 +22,29 @@ describe("hardVeto", () => {
     expect(hardVeto(focus("把截图发你"), calm, noBlocks)).toBeNull();
   });
 
-  // Apple Mail's message body is a WebKit AXWebArea (measured on a real Mac): a composer there, nowhere else.
-  it("takes a web area as the composer of a mail app only", () => {
+  // Apple Mail and Apple Notes may use a WebKit AXWebArea composer; other apps and browsers never do.
+  it("takes a web area as the composer of mail apps and Apple Notes only", () => {
     const body = {
       role: "AXWebArea",
       frame: { x: 0, y: 200, width: 700, height: 500 },
     };
-    expect(
-      hardVeto(
-        focus("请把 Q4 Review.pdf 发你", {
-          ...body,
-          bundleId: "com.apple.mail",
-          title: "New Message",
-        }),
-        calm,
-        noBlocks
-      )
-    ).toBeNull();
+    for (const bundleId of ["com.apple.mail", "com.apple.Notes"]) {
+      expect(
+        hardVeto(
+          focus("请把 Q4 Review.pdf 发你", {
+            ...body,
+            bundleId,
+            title: "New Message",
+          }),
+          calm,
+          noBlocks
+        )
+      ).toBeNull();
+    }
     expect(hardVeto(focus("x", body), calm, noBlocks)).toBe("not_editable");
+    expect(
+      hardVeto(focus("x", { ...body, bundleId: "com.google.Chrome" }), calm, noBlocks)
+    ).toBe("not_editable");
     // A message being read: the sensor says it cannot be edited, and Main never takes it as a composer.
     expect(
       hardVeto(
@@ -49,13 +55,28 @@ describe("hardVeto", () => {
     ).toBe("not_editable");
   });
 
-  it("drops password fields, password managers, private windows and user blocks", () => {
+  it("drops password fields, password managers, Comma's own apps, private windows and user blocks", () => {
     expect(hardVeto(focus("x", { subrole: "AXSecureTextField" }), calm, noBlocks)).toBe(
       "secure_field"
     );
     expect(
       hardVeto(focus("x", { bundleId: "com.1password.1password" }), calm, noBlocks)
     ).toBe("blocked_app");
+    expect(
+      hardVeto(focus("x", { bundleId: "com.apple.Passwords" }), calm, noBlocks)
+    ).toBe("blocked_app");
+    expect(
+      anchorVetoed(focus("x", { bundleId: "com.apple.Passwords" }), calm, noBlocks)
+    ).toBe(true);
+    expect(
+      hardVeto(focus("x", { bundleId: "com.apple.Settings" }), calm, noBlocks)
+    ).toBe("blocked_app");
+    expect(
+      hardVeto(focus("x", { bundleId: "surf.comma.desktop" }), calm, noBlocks)
+    ).toBe("blocked_app");
+    expect(
+      anchorVetoed(focus("x", { bundleId: "surf.comma.desktop" }), calm, noBlocks)
+    ).toBe(true);
     expect(hardVeto(focus("x", { title: "New Incognito Tab" }), calm, noBlocks)).toBe(
       "private_window"
     );
@@ -80,15 +101,42 @@ describe("hardVeto", () => {
     expect(hardVeto(focus("x"), { ...calm, screenSharing: true }, noBlocks)).toBe(
       "screen_sharing"
     );
-    expect(hardVeto(focus("x", { fullscreen: true }), calm, noBlocks)).toBe(
-      "fullscreen"
-    );
+    expect(
+      hardVeto(
+        focus("x", { bundleId: "com.apple.QuickTimePlayerX", fullscreen: true }),
+        calm,
+        noBlocks
+      )
+    ).toBe("fullscreen");
+    expect(
+      hardVeto(
+        focus("x", {
+          bundleId: "com.google.Chrome",
+          role: "AXTextArea",
+          fullscreen: true,
+        }),
+        calm,
+        noBlocks
+      )
+    ).toBe("fullscreen");
+    expect(
+      anchorVetoed(
+        focus("x", { bundleId: "com.apple.QuickTimePlayerX", fullscreen: true }),
+        calm,
+        noBlocks
+      )
+    ).toBe(true);
+    for (const bundleId of ["com.tinyspeck.slackmacgap", "com.tencent.xinWeChat"]) {
+      expect(
+        hardVeto(focus("x", { bundleId, fullscreen: true }), calm, noBlocks)
+      ).toBeNull();
+      expect(
+        anchorVetoed(focus("x", { bundleId, fullscreen: true }), calm, noBlocks)
+      ).toBe(false);
+    }
     expect(hardVeto(focus("jie tu", { markedTextLength: 6 }), calm, noBlocks)).toBe(
       "ime_composing"
     );
-    expect(
-      hardVeto(focus("ls", { bundleId: "com.apple.Terminal" }), calm, noBlocks)
-    ).toBe("app_not_allowlisted");
     expect(hardVeto(focus("q", { subrole: "AXSearchField" }), calm, noBlocks)).toBe(
       "non_chat_field"
     );
@@ -100,41 +148,44 @@ describe("hardVeto", () => {
     );
   });
 
-  it("default-denies unrelated apps and every browser, and tall canvases outside mail", () => {
-    // Unlisted apps (Finder, Raycast) never get cards.
-    expect(
-      hardVeto(focus("report.pdf", { bundleId: "com.apple.finder" }), calm, noBlocks)
-    ).toBe("app_not_allowlisted");
-    expect(
-      hardVeto(focus("report.pdf", { bundleId: "com.raycast.macos" }), calm, noBlocks)
-    ).toBe("app_not_allowlisted");
-    // PR 1 reads no browser: GitHub's file editor (a 700×450 text area) and a web mail composer alike.
-    for (const pageOrigin of ["https://github.com", "https://mail.google.com", null])
+  it("allows general apps, tall editors and browser AXTextArea while blocking single-line browser fields and chrome", () => {
+    const tall = { x: 240, y: 200, width: 700, height: 450 };
+    // Non-blocked general apps (Notes, Notion, Obsidian) and tall editors pass.
+    for (const bundleId of ["com.apple.Notes", "notion.id", "md.obsidian"]) {
+      expect(
+        hardVeto(focus("report.pdf", { bundleId, frame: tall }), calm, noBlocks)
+      ).toBeNull();
+    }
+    // Browsers allow multiline AXTextArea composers, but reject single-line AXTextField inputs.
+    for (const pageOrigin of ["https://github.com", "https://mail.google.com", null]) {
       expect(
         hardVeto(
           focus("attach report.pdf", {
             bundleId: "com.google.Chrome",
+            role: "AXTextArea",
             title: "Edit file · GitHub",
             pageOrigin,
-            frame: { x: 240, y: 200, width: 700, height: 450 },
+            frame: tall,
           }),
           calm,
           noBlocks
         )
-      ).toBe("app_not_allowlisted");
-    // A tall box is a canvas in a chat app, a message body in mail.
-    const tall = { x: 240, y: 200, width: 700, height: 450 };
-    expect(hardVeto(focus("report.pdf", { frame: tall }), calm, noBlocks)).toBe(
-      "canvas_not_composer"
-    );
-    expect(
-      hardVeto(
-        focus("report.pdf", { bundleId: "com.apple.mail", frame: tall }),
-        calm,
-        noBlocks
-      )
-    ).toBeNull();
-    // Top-bar search box or tiny rename field inside an allowlisted app is blocked.
+      ).toBeNull();
+      expect(
+        hardVeto(
+          focus("attach report.pdf", {
+            bundleId: "com.google.Chrome",
+            role: "AXTextField",
+            title: "Sign in",
+            pageOrigin,
+            frame: { x: 240, y: 200, width: 320, height: 32 },
+          }),
+          calm,
+          noBlocks
+        )
+      ).toBe("non_chat_field");
+    }
+    // Top-bar search box or tiny rename field is still blocked.
     expect(
       hardVeto(
         focus("report.pdf", {
@@ -155,6 +206,30 @@ describe("hardVeto", () => {
         noBlocks
       )
     ).toBe("chrome_or_tiny_field");
+    // Tall multiline AXTextArea near top of window (e.g. macOS Notes.app: window.y=38, element.y=86, h=680) is allowed.
+    const notesFocus = focus("我想开发一个 app", {
+      bundleId: "com.apple.Notes",
+      role: "AXTextArea",
+      frame: { x: 260, y: 86, width: 700, height: 680 },
+    });
+    notesFocus.window = {
+      ...notesFocus.window!,
+      frame: { x: 0, y: 38, width: 1000, height: 800 },
+    };
+    expect(hardVeto(notesFocus, calm, noBlocks)).toBeNull();
+
+    // Short top-bar AXTextArea (< 100pt) is still vetoed as chrome.
+    const shortTopArea = focus("search", {
+      bundleId: "com.apple.Notes",
+      role: "AXTextArea",
+      frame: { x: 260, y: 86, width: 320, height: 32 },
+    });
+    shortTopArea.window = {
+      ...shortTopArea.window!,
+      frame: { x: 0, y: 38, width: 1000, height: 800 },
+    };
+    expect(hardVeto(shortTopArea, calm, noBlocks)).toBe("chrome_or_tiny_field");
+
     // AXComboBox is rejected outright.
     expect(hardVeto(focus("report.pdf", { role: "AXComboBox" }), calm, noBlocks)).toBe(
       "not_editable"
@@ -215,7 +290,7 @@ describe("scope", () => {
   it("waits longer for CJK input that does not expose marked text", () => {
     expect(stableTextDelayMs(focus("a"))).toBe(250);
     expect(stableTextDelayMs(focus("a", { cjk: true, markedTextLength: null }))).toBe(
-      600
+      350
     );
     expect(stableTextDelayMs(focus("a", { cjk: true, markedTextLength: 0 }))).toBe(250);
   });

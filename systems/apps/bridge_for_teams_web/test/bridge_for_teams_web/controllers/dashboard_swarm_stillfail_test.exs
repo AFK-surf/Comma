@@ -39,6 +39,46 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
     end
 
     def remove_stillfail_station(_group_id, _device_id), do: {:ok, :removed}
+    def list_group_im_connects(_group_id, _provider), do: {:ok, []}
+    def slack_manifest(_name), do: {:ok, %{}}
+    def get_group(_group_id), do: {:error, :not_found}
+    def list_oauth_provider_apps(_tenant_id), do: {:ok, []}
+    def list_group_oauth_bindings(_group_id), do: {:ok, []}
+    def get_composio_settings(_tenant_id), do: {:ok, %{"configured" => false}}
+    def list_composio_connected_accounts(_tenant_id, _group_id), do: {:ok, []}
+
+    def list_tenant_stillfail_stations(_tenant_id) do
+      SystemsRuntime.get_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_tenant_owned,
+        {:ok, []}
+      )
+    end
+
+    def link_stillfail_station(tenant_id, target_group_id, source_group_id, device_id) do
+      case SystemsRuntime.get_env(:bridge_for_teams_core, :stillfail_page_test_link_result) do
+        fun when is_function(fun, 4) ->
+          fun.(tenant_id, target_group_id, source_group_id, device_id)
+
+        {:ok, _} = ok ->
+          ok
+
+        {:error, _} = err ->
+          err
+
+        nil ->
+          {:ok,
+           %{
+             "id" => device_id,
+             "name" => "Shared Monoid",
+             "workspace_id" => "ws_" <> device_id,
+             "connected" => true,
+             "connected_at" => DateTime.to_unix(~U[2026-11-24 10:00:00Z], :millisecond),
+             "shared" => true,
+             "source_group_id" => source_group_id
+           }}
+      end
+    end
   end
 
   # The Salix Device record `BridgeForTeams.Cmft.workspace_status/3` reads:
@@ -80,6 +120,8 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
       SystemsRuntime.delete_env(:bridge_for_teams_core, :cmft_device_registry)
       SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_test_cmft_v2)
       SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_page_test_stations)
+      SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_page_test_tenant_owned)
+      SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_page_test_link_result)
     end)
 
     %{conn: conn, user: user, org: org, project: project}
@@ -374,6 +416,247 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
 
       assert {:ok, %{"execution_mode" => "cloud", "cmft_workspace" => nil}} =
                Cmft.get_project_status(project.id)
+    end
+
+    test "refuses takeover when the bound Monoid station is shared",
+         %{conn: conn, org: org, project: project} do
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_stations,
+        {:ok,
+         [
+           FakeStillfailClient.station("dev_1", "Shared Monoid", true)
+           |> Map.put("shared", true)
+           |> Map.put("source_group_id", "grp1_source")
+         ]}
+      )
+
+      assert %{"station_ready" => false} = page(conn, org, project)["takeover"]
+      refused(conn, org, project, "dev_1", 409, "shared_stillfail_station")
+      assert {:ok, %{"execution_mode" => "cloud"}} = Cmft.get_project_status(project.id)
+    end
+  end
+
+  describe "SPA route /orgs/:org/projects/:id/stillfail" do
+    test "serves the SPA shell instead of 404", %{conn: conn, org: org, project: project} do
+      conn = get(conn, "/orgs/#{org.slug}/projects/#{project.id}/stillfail")
+      refute conn.status == 404
+      assert conn.status in [200, 302]
+    end
+  end
+
+  describe "organization-level Monoid workspace reuse" do
+    test "POST /stillfail/reuse links an owned org station, records audit, and enforces permissions and boundaries",
+         %{conn: conn, org: org, project: target} do
+      {:ok, source} =
+        Projects.create_project(org.id, %{"name" => "Platform", "slug" => "platform"})
+
+      {:ok, archived_src} = Projects.create_project(org.id, %{"name" => "Old", "slug" => "old"})
+      {:ok, _} = Projects.archive_project(archived_src)
+
+      %{org: other_org} = register_and_log_in_user(%{conn: build_conn()})
+
+      {:ok, other_project} =
+        Projects.create_project(other_org.id, %{"name" => "Other", "slug" => "other"})
+
+      # Happy path: org owner links Platform's owned station to Ops.
+      resp =
+        conn
+        |> post(swarm_path(org, target, "/stillfail/reuse"), %{
+          "source_project_id" => source.id,
+          "device_id" => "dev_plat"
+        })
+        |> json_response(200)
+        |> data()
+
+      assert resp["station"]["id"] == "dev_plat"
+      assert resp["station"]["shared"] == true
+      assert resp["station"]["source_project"] == %{"id" => source.id, "name" => source.name}
+
+      assert [audit] =
+               Observability.list_audit_logs(org.id,
+                 action: "project.stillfail_station_reused",
+                 result: "ok"
+               )
+
+      assert audit.resource_id == target.id
+      assert audit.metadata["source_project_id"] == source.id
+      assert audit.metadata["device_id"] == "dev_plat"
+      assert audit.metadata["workspace_id"] == "ws_dev_plat"
+
+      # Cross-org source -> 404.
+      assert %{"error" => %{"code" => "not_found"}} =
+               conn
+               |> post(swarm_path(org, target, "/stillfail/reuse"), %{
+                 "source_project_id" => other_project.id,
+                 "device_id" => "dev_other"
+               })
+               |> json_response(404)
+
+      # Archived source -> 409.
+      assert %{"error" => %{"code" => "project_archived"}} =
+               conn
+               |> post(swarm_path(org, target, "/stillfail/reuse"), %{
+                 "source_project_id" => archived_src.id,
+                 "device_id" => "dev_arch"
+               })
+               |> json_response(409)
+
+      # Self-reuse -> 422.
+      assert %{"error" => %{"code" => "same_project"}} =
+               conn
+               |> post(swarm_path(org, target, "/stillfail/reuse"), %{
+                 "source_project_id" => target.id,
+                 "device_id" => "dev_self"
+               })
+               |> json_response(422)
+
+      # Chained reuse (Salix reports :source_not_owned) -> 409.
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_link_result,
+        {:error, :source_not_owned}
+      )
+
+      assert %{"error" => %{"code" => "source_not_owned"}} =
+               conn
+               |> post(swarm_path(org, target, "/stillfail/reuse"), %{
+                 "source_project_id" => source.id,
+                 "device_id" => "dev_plat"
+               })
+               |> json_response(409)
+
+      # Workspace already connected in target swarm -> 409 workspace_already_connected.
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_link_result,
+        {:error, {:workspace_held, "dev_existing"}}
+      )
+
+      assert %{"error" => %{"code" => "workspace_already_connected"}} =
+               conn
+               |> post(swarm_path(org, target, "/stillfail/reuse"), %{
+                 "source_project_id" => source.id,
+                 "device_id" => "dev_plat"
+               })
+               |> json_response(409)
+
+      SystemsRuntime.delete_env(:bridge_for_teams_core, :stillfail_page_test_link_result)
+
+      # Target admin who is NOT org admin and NOT source project admin -> 403.
+      target_admin = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, target_admin.id, "member")
+      {:ok, _} = Memberships.put_project_member(target.id, target_admin.id, "admin")
+      {:ok, _} = Memberships.put_project_member(source.id, target_admin.id, "user")
+      target_admin_conn = log_in_user(build_conn(), target_admin)
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               target_admin_conn
+               |> post(swarm_path(org, target, "/stillfail/reuse"), %{
+                 "source_project_id" => source.id,
+                 "device_id" => "dev_plat"
+               })
+               |> json_response(403)
+
+      # Granting source project admin allows reuse.
+      {:ok, _} = Memberships.put_project_member(source.id, target_admin.id, "admin")
+
+      assert %{"station" => %{"shared" => true}} =
+               target_admin_conn
+               |> post(swarm_path(org, target, "/stillfail/reuse"), %{
+                 "source_project_id" => source.id,
+                 "device_id" => "dev_plat"
+               })
+               |> json_response(200)
+               |> data()
+    end
+
+    test "GET /stillfail and GET /connections filter available_org_stations by permission and expose monoid summary",
+         %{conn: conn, org: org, project: target} do
+      {:ok, src_a} = Projects.create_project(org.id, %{"name" => "Alpha", "slug" => "alpha"})
+      {:ok, src_b} = Projects.create_project(org.id, %{"name" => "Beta", "slug" => "beta"})
+
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_tenant_owned,
+        {:ok,
+         [
+           %{
+             "group_id" => src_a.salix_group_id,
+             "device_id" => "dev_a",
+             "workspace_id" => "ws_a",
+             "workspace_name" => "Alpha WS",
+             "station_name" => "Alpha Mac",
+             "connected" => true
+           },
+           %{
+             "group_id" => src_b.salix_group_id,
+             "device_id" => "dev_b",
+             "workspace_id" => "ws_b",
+             "workspace_name" => "Beta WS",
+             "station_name" => "Beta Mac",
+             "connected" => false
+           }
+         ]}
+      )
+
+      # When target has no bound stations, org owner sees both Alpha and Beta,
+      # and partial admin (only admin of src_a) sees only Alpha.
+      SystemsRuntime.put_env(:bridge_for_teams_core, :stillfail_page_test_stations, {:ok, []})
+      empty_owner_page = page(conn, org, target)
+
+      assert Enum.map(empty_owner_page["available_org_stations"], & &1["device_id"]) == [
+               "dev_a",
+               "dev_b"
+             ]
+
+      partial_admin = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, partial_admin.id, "member")
+      {:ok, _} = Memberships.put_project_member(target.id, partial_admin.id, "admin")
+      {:ok, _} = Memberships.put_project_member(src_a.id, partial_admin.id, "admin")
+      {:ok, _} = Memberships.put_project_member(src_b.id, partial_admin.id, "user")
+      partial_conn = log_in_user(build_conn(), partial_admin)
+
+      partial_page = page(partial_conn, org, target)
+      assert Enum.map(partial_page["available_org_stations"], & &1["device_id"]) == ["dev_a"]
+
+      # When target already binds dev_a as a shared station, dev_a is excluded from available_org_stations.
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_stations,
+        {:ok,
+         [
+           FakeStillfailClient.station("dev_a", "Alpha Monoid", true)
+           |> Map.put("shared", true)
+           |> Map.put("source_group_id", src_a.salix_group_id)
+         ]}
+      )
+
+      owner_page = page(conn, org, target)
+      assert [decorated] = owner_page["stations"]
+      assert decorated["shared"] == true
+      assert decorated["source_project"] == %{"id" => src_a.id, "name" => "Alpha"}
+      assert Enum.map(owner_page["available_org_stations"], & &1["device_id"]) == ["dev_b"]
+
+      # GET /connections exposes the same monoid summary with bound dev_a excluded.
+      connections_data =
+        conn |> get(swarm_path(org, target, "/connections")) |> json_response(200) |> data()
+
+      assert connections_data["monoid"]["status"] == "ready"
+      assert connections_data["monoid"]["max"] == 1
+      assert length(connections_data["monoid"]["stations"]) == 1
+
+      assert Enum.map(connections_data["monoid"]["available_org_stations"], & &1["device_id"]) ==
+               ["dev_b"]
+
+      # Non-admin member always gets empty available_org_stations.
+      member = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, member.id, "member")
+      {:ok, _} = Memberships.put_project_member(target.id, member.id, "user")
+      member_conn = log_in_user(build_conn(), member)
+
+      member_page = page(member_conn, org, target)
+      assert member_page["available_org_stations"] == []
     end
   end
 

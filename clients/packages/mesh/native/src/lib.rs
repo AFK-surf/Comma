@@ -2,16 +2,17 @@
 //! engine calls (clients/packages/core/native/engine.cpp, the `mesh.*` operations). It is the endpoint the station's
 //! addon binds for a client (systems/station/native/mesh, which the desktop app's core uses through Node): the same
 //! vendored iroh, BBR with a 256 KiB first window, stations looked up in the DHT without being announced, and Salix as
-//! a relay (the station's own salix.rs, and the sockets that carry its packets: carry.rs). Unlike the
-//! desktop's, it does not look stations up by mDNS: a phone dials the LAN addresses the control plane says a station
-//! is at (`addr.ips`), and a multicast socket on a phone needs a permission (iOS: an entitlement) for nothing more.
+//! a relay (the station's own salix.rs, and the sockets that carry its packets: carry.rs). With the `lookup` feature
+//! (built into the desktop shared library, not the phones' static one) and `lookup: true` on `mesh.bind`, it also looks
+//! stations up on the LAN by mDNS (`comma-station`, `ember`) without advertising, matching the station addon's client
+//! `lookup` mode; phones omit the feature because they dial `addr.ips` and a multicast socket on iOS needs an entitlement.
 //!
 //! Done on tokio's threads: each answer comes back through `complete(ctx, id, json, error, bytes)` from any thread. A
 //! connection is let go once it closes, however it does, and a stream once it is read to its end and finished, or
 //! reset.
 //!
 //! Operations (`op`, its JSON → its answer; `id` names a handle):
-//!   mesh.bind {relayUrls, salixRelay} + key → {id, endpoint}; mesh.connect {id, addr: {id, relays?, ips?, salix?}} +
+//!   mesh.bind {relayUrls, salixRelay, routePolicy?, lookup?} + key → {id, endpoint}; mesh.connect {id, addr: {id, relays?, ips?, salix?}} +
 //!     alpn → {id, remote}; mesh.networkChange {id}; mesh.endpointClose {id}
 //!   mesh.openBi / mesh.acceptBi {id} → {id} (acceptBi: {end} once the connection is gone); mesh.closed {id} →
 //!     {reason}; mesh.close {id, code, reason}; mesh.nextVia {id, last} → {via, closed}
@@ -29,7 +30,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use futures_core::Stream as _;
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets::Minimal};
@@ -47,6 +48,51 @@ const PATH_IDLE: std::time::Duration = std::time::Duration::from_secs(3);
 /// gone with a connection open is told by the core's ping (`PING_EVERY_MS`), not by this. The peers take the lower of
 /// theirs.
 const CONNECTION_IDLE_MS: u32 = 10 * 60_000;
+
+#[cfg(feature = "lookup")]
+const MDNS_SERVICE: &str = "comma-station";
+#[cfg(feature = "lookup")]
+const FORMER_MDNS_SERVICE: &str = "ember";
+
+/// mDNS lookup that degrades to a no-op when multicast cannot bind (containers/CI without multicast).
+#[cfg(feature = "lookup")]
+#[derive(Debug)]
+struct BestEffortMdns(&'static str);
+
+#[cfg(feature = "lookup")]
+#[derive(Debug)]
+struct OptionalMdns(Option<iroh_mdns_address_lookup::MdnsAddressLookup>);
+
+#[cfg(feature = "lookup")]
+impl iroh::address_lookup::AddressLookup for OptionalMdns {
+    fn resolve(
+        &self,
+        endpoint_id: EndpointId,
+    ) -> Option<Pin<Box<dyn futures_core::Stream<Item = Result<iroh::address_lookup::Item, iroh::address_lookup::Error>> + Send + 'static>>> {
+        self.0.as_ref().and_then(|m| m.resolve(endpoint_id))
+    }
+
+    fn publish(&self, data: &iroh::address_lookup::EndpointData) {
+        if let Some(m) = &self.0 {
+            m.publish(data);
+        }
+    }
+}
+
+#[cfg(feature = "lookup")]
+impl iroh::address_lookup::AddressLookupBuilder for BestEffortMdns {
+    fn into_address_lookup(
+        self,
+        endpoint: &Endpoint,
+    ) -> Result<impl iroh::address_lookup::AddressLookup, iroh::address_lookup::AddressLookupBuilderError> {
+        let inner = iroh_mdns_address_lookup::MdnsAddressLookup::builder()
+            .service_name(self.0)
+            .advertise(false)
+            .build(endpoint.id())
+            .ok();
+        Ok(OptionalMdns(inner))
+    }
+}
 
 /// `complete(ctx, id, json, json_len, error, error_len, bytes, bytes_len, has_bytes)`: an operation's answer, its JSON
 /// (when it succeeded) or its error, and its bytes if it has any. Called on any thread.
@@ -110,10 +156,14 @@ struct Inner {
     next: AtomicU64,
     /// The operations under way, by id: what `comma_mesh_abort` stops.
     running: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    /// `(stopped, in_flight_callbacks)`: once `stopped`, no new callback enters `complete`, and `shutdown` waits until
+    /// `in_flight_callbacks == 0` so `comma_mesh_stop` never returns while `ctx` is still in use.
+    callbacks: Mutex<(bool, usize)>,
+    callbacks_done: Condvar,
 }
 
 pub struct Mesh {
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
     inner: Arc<Inner>,
 }
 
@@ -387,7 +437,7 @@ impl Inner {
         }
     }
 
-    /// A client's endpoint, as the station's addon binds one (lib.rs `bind`, with `lookup`) but for mDNS.
+    /// A client's endpoint, as the station's addon binds one (lib.rs `bind`, with `lookup` when built with feature `lookup`).
     async fn bind(self: &Arc<Self>, a: &Value, key: Vec<u8>) -> Done {
         let bytes: [u8; 32] = key.as_slice().try_into().map_err(|_| "the key is not 32 bytes".to_string())?;
         let key = SecretKey::from_bytes(&bytes);
@@ -414,6 +464,13 @@ impl Inner {
                 builder = builder.relay_last();
             }
         }
+        // Stations on the same LAN without addresses from the control plane (`lookup` feature, desktop only).
+        #[cfg(feature = "lookup")]
+        if a.get("lookup").and_then(Value::as_bool).unwrap_or(false) && !relays.is_empty() {
+            builder = builder
+                .address_lookup(BestEffortMdns(MDNS_SERVICE))
+                .address_lookup(BestEffortMdns(FORMER_MDNS_SERVICE));
+        }
         // Which relay a station is on, found by its id when the control plane did not say.
         if !relays.is_empty() {
             builder = builder.address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder().no_publish());
@@ -425,6 +482,24 @@ impl Inner {
     }
 
     fn answer(&self, id: u64, done: Done) {
+        {
+            let mut cb = self.callbacks.lock().unwrap();
+            if cb.0 {
+                return;
+            }
+            cb.1 += 1;
+        }
+        struct InFlight<'a>(&'a Inner);
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                let mut cb = self.0.callbacks.lock().unwrap();
+                cb.1 -= 1;
+                if cb.1 == 0 && cb.0 {
+                    self.0.callbacks_done.notify_all();
+                }
+            }
+        }
+        let _in_flight = InFlight(self);
         let (json, error, bytes) = match done {
             Ok(answer) => (serde_json::to_vec(&answer.json).unwrap_or_default(), Vec::new(), answer.bytes),
             Err(e) => (Vec::new(), if e.is_empty() { b"failed".to_vec() } else { e.into_bytes() }, None),
@@ -435,27 +510,62 @@ impl Inner {
         };
         (self.complete)(self.ctx.0, id, json.as_ptr(), json.len(), error.as_ptr(), error.len(), b, blen, has);
     }
+
+    fn shutdown(&self) {
+        {
+            let mut cb = self.callbacks.lock().unwrap();
+            cb.0 = true;
+            while cb.1 > 0 {
+                cb = self.callbacks_done.wait(cb).unwrap();
+            }
+        }
+        for (_, work) in self.running.lock().unwrap().drain() {
+            work.abort();
+        }
+        for (_, handle) in self.handles.lock().unwrap().drain() {
+            if let Handle::Endpoint(bound) = handle {
+                if let Some(carriers) = &bound.carriers {
+                    carriers.close();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Mesh {
+    fn drop(&mut self) {
+        self.inner.shutdown();
+    }
 }
 
 impl Mesh {
     pub fn start(complete: Complete, ctx: *mut c_void) -> std::io::Result<Mesh> {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("comma-mesh").enable_all().build()?;
-        let inner = Arc::new(Inner { complete, ctx: Ctx(ctx), handles: Mutex::default(), next: AtomicU64::new(1), running: Mutex::default() });
-        Ok(Mesh { runtime, inner })
+        let inner = Arc::new(Inner {
+            complete,
+            ctx: Ctx(ctx),
+            handles: Mutex::default(),
+            next: AtomicU64::new(1),
+            running: Mutex::default(),
+            callbacks: Mutex::new((false, 0)),
+            callbacks_done: Condvar::new(),
+        });
+        Ok(Mesh { runtime: Some(runtime), inner })
     }
 
     /// Starts operation `id`. A panic in it fails it; given up (`abort`), it is never answered.
     pub fn call(&self, id: u64, op: String, json: &[u8], bytes: Option<Vec<u8>>) {
+        let Some(runtime) = &self.runtime else { return };
         let inner = self.inner.clone();
         let args: Value = serde_json::from_slice(json).unwrap_or(Value::Null);
         // Held while the work is spawned and recorded, so the work's end, which forgets it, comes after.
         let mut running = self.inner.running.lock().unwrap();
         let work = {
             let inner = inner.clone();
-            self.runtime.spawn(async move { inner.run(&op, args, bytes).await })
+            runtime.spawn(async move { inner.run(&op, args, bytes).await })
         };
         running.insert(id, work.abort_handle());
-        self.runtime.spawn(async move {
+        runtime.spawn(async move {
             let done = match work.await {
                 Ok(done) => done,
                 Err(e) if e.is_panic() => Err("the mesh failed".to_string()),
@@ -519,8 +629,11 @@ pub unsafe extern "C" fn comma_mesh_abort(mesh: *const Mesh, id: u64) {
 pub unsafe extern "C" fn comma_mesh_stop(mesh: *mut Mesh) {
     if !mesh.is_null() {
         // SAFETY: made by `comma_mesh_start`.
-        let mesh = unsafe { Box::from_raw(mesh) };
-        mesh.runtime.shutdown_background();
+        let mut mesh = unsafe { Box::from_raw(mesh) };
+        mesh.inner.shutdown();
+        if let Some(runtime) = mesh.runtime.take() {
+            runtime.shutdown_background();
+        }
     }
 }
 

@@ -1234,6 +1234,11 @@ export const defaultOpenCommaShortcut: GlobalShortcut = {
   modifiers: { alt: true, control: false, meta: false, shift: false },
 };
 
+export const defaultPointToAskShortcut: GlobalShortcut = {
+  key: "space",
+  modifiers: { alt: true, control: false, meta: true, shift: false },
+};
+
 /** A modifier Quick Chat opens with when it is tapped twice. */
 export const quickChatTapModifierSchema = z.enum(["alt", "control", "meta", "shift"]);
 export type QuickChatTapModifier = z.infer<typeof quickChatTapModifierSchema>;
@@ -1250,7 +1255,9 @@ export type QuickChatShortcut = z.infer<typeof quickChatShortcutSchema>;
 
 export const defaultQuickChatShortcut = (
   platform: "macos" | "windows"
-): QuickChatShortcut => ({ tap: platform === "windows" ? "control" : "meta" });
+): QuickChatShortcut => ({
+  tap: platform === "windows" ? "control" : "meta",
+});
 
 /** The stored Quick Chat shortcut, null read as the platform's own. */
 export const resolveQuickChatShortcut = (
@@ -1368,7 +1375,7 @@ export const proactivitySettingsSchema = z
   .object({
     sensorEnabled: z.boolean().default(false),
     fileLocalMatchEnabled: z.boolean().default(true),
-    fileCloudRankEnabled: z.boolean().default(false),
+    fileCloudRankEnabled: z.boolean().default(true),
     authorizedDocRoots: docRoots.default([]),
     blockedAppBundleIds: z.array(z.string()).default([]),
     /**
@@ -1436,6 +1443,7 @@ export const commaClientSettingsSchema = z
     // Plays a sound when a request from another person arrives.
     requestSound: z.boolean().default(true),
     openCommaShortcut: globalShortcutBindingSchema.default(defaultOpenCommaShortcut),
+    pointToAskShortcut: globalShortcutBindingSchema.default(defaultPointToAskShortcut),
     // Null: the platform's own, a double tap of ⌘ (Ctrl on Windows).
     quickChatShortcut: quickChatShortcutSchema.nullable().default(null),
     // Icon-rail item ids in the reader's order. Stored loosely: an id the
@@ -1484,6 +1492,7 @@ export const commaClientSettingsPatchSchema = z
     meetingSmartSummary: z.boolean().optional(),
     requestSound: z.boolean().optional(),
     openCommaShortcut: globalShortcutBindingSchema.optional(),
+    pointToAskShortcut: globalShortcutBindingSchema.optional(),
     quickChatShortcut: quickChatShortcutSchema.nullable().optional(),
     sidebarNavOrder: z.array(z.string()).optional(),
     onboardingCompletedUserIds: z.array(z.string()).optional(),
@@ -1532,6 +1541,7 @@ const mutableAppPreferencesSchema = z
   .strict();
 export const appPreferencesSchema = mutableAppPreferencesSchema.extend({
   openCommaShortcutStatus: z.enum(["registered", "unset", "unavailable"]).optional(),
+  pointToAskShortcutStatus: z.enum(["registered", "unset", "unavailable"]).optional(),
   /** A global-shortcut Quick Chat shortcut that the OS refused; a double tap needs no registration. */
   quickChatShortcutStatus: z.enum(["registered", "unset", "unavailable"]).optional(),
   /** This machine can run Quick Chat, which Settings offers. Never saved. */
@@ -4585,6 +4595,36 @@ const pointToAskView = z.object({
   appName: z.string(),
   summary: z.string(),
   protectedTarget: z.boolean(),
+  editableTarget: z
+    .object({
+      mode: z.enum(["replace", "insert"]),
+    })
+    .optional(),
+  fillBack: z
+    .object({
+      messageId: z.string().min(1),
+      status: z.enum(["filling", "filled", "failed"]),
+      error: z
+        .enum([
+          "locked",
+          "no_accessibility",
+          "protected_target",
+          "app_not_found",
+          "app_not_frontmost",
+          "window_changed",
+          "target_not_editable",
+          "clipboard_sensitive",
+          "clipboard_too_large",
+          "clipboard_changed",
+          "write_failed",
+          "paste_failed",
+        ])
+        .optional(),
+    })
+    .optional(),
+  regionNotice: z
+    .enum(["no_screen_recording", "occluded", "protected", "capture_failed"])
+    .optional(),
   status: z.enum([
     "ready",
     "sending",
@@ -4596,6 +4636,7 @@ const pointToAskView = z.object({
     "error",
   ]),
   draftText: z.string(),
+  activitySummary: z.string().optional(),
   messages: z.array(
     z.object({ role: z.enum(["assistant", "user"]), text: z.string(), id: z.string() })
   ),
@@ -4607,7 +4648,17 @@ const pointToAskAction = z.union([
   z
     .object({ action: z.enum(["hover", "select"]), x: z.number(), y: z.number() })
     .strict(),
+  z
+    .object({
+      action: z.literal("selectRegion"),
+      x: z.number(),
+      y: z.number(),
+      w: z.number().min(12),
+      h: z.number().min(12),
+    })
+    .strict(),
   z.object({ action: z.literal("submit"), text: z.string().min(1) }).strict(),
+  z.object({ action: z.literal("fillBack"), messageId: z.string().min(1) }).strict(),
   z
     .object({
       action: z.literal("paint"),
@@ -4635,6 +4686,72 @@ export const pointToAskActCapability = defineNativeCapability({
   output: z.void(),
   mock: undefined,
   webFallback: undefined,
+});
+export const pointToAskAppIconCapability = defineNativeCapability({
+  id: "pointToAsk.appIcon",
+  bridge: { namespace: "pointToAsk", method: "appIcon" },
+  channel: "comma:point-to-ask:app-icon",
+  permission: "point-to-ask.read",
+  handler: {
+    exportName: "PointToAskProvider",
+    member: "appIcon",
+    provider: "pointToAsk",
+    module: "../../../apps/electron/src/main/point-to-ask",
+  },
+  payloadClass: "binary",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Reads the public OS icon of a local desktop app bundle on demand; no Session data.",
+  input: z
+    .object({ bundleId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/) })
+    .strict(),
+  output: z.string().startsWith("data:image/png;base64,").max(90_000).nullable(),
+  mock: null,
+  webFallback: null,
+});
+const pointToAskDictationAudioSchema = z.custom<Uint8Array>(
+  (v) =>
+    v instanceof Uint8Array && v.byteLength > 0 && v.byteLength <= 16 * 1024 * 1024,
+  "Dictation audio payload up to 16 MiB"
+);
+export const pointToAskDictationTicketCapability = defineNativeCapability({
+  id: "pointToAsk.dictationTicket",
+  bridge: { namespace: "pointToAsk", method: "dictationTicket" },
+  channel: "comma:point-to-ask:dictation-ticket",
+  permission: "point-to-ask.control",
+  handler: {
+    exportName: "PointToAskProvider",
+    member: "dictationTicket",
+    provider: "pointToAsk",
+    module: "../../../apps/electron/src/main/point-to-ask",
+  },
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Point-to-Ask gates dictation on active selection and scope.",
+  input: z.void(),
+  output: z.object({ ticket: z.string(), url: z.string() }).nullable(),
+  mock: null,
+  webFallback: null,
+});
+export const pointToAskTranscribeDictationCapability = defineNativeCapability({
+  id: "pointToAsk.transcribeDictation",
+  bridge: { namespace: "pointToAsk", method: "transcribeDictation" },
+  channel: "comma:point-to-ask:transcribe-dictation",
+  permission: "point-to-ask.control",
+  handler: {
+    exportName: "PointToAskProvider",
+    member: "transcribeDictation",
+    provider: "pointToAsk",
+    module: "../../../apps/electron/src/main/point-to-ask",
+  },
+  payloadClass: "binary",
+  sessionAdmission: "local_only",
+  sessionAdmissionRationale:
+    "Point-to-Ask gates dictation on active selection and scope.",
+  input: z.object({ audio: pointToAskDictationAudioSchema }).strict(),
+  output: z.object({ transcript: z.string() }),
+  mock: { transcript: "" },
+  webFallback: { transcript: "" },
 });
 export const pointToAskChangedEvent = defineNativeEvent({
   id: "pointToAsk.changed",
@@ -6904,6 +7021,21 @@ export const proactivityStateSchema = z
     authEpoch: z.number().int().nonnegative(),
     /** The person paused suggestions from Settings: no sampling and no card until they resume. */
     pausedByUser: z.boolean().default(false),
+    /** Privacy-safe live trigger diagnostics (never contains user text, paths, titles, or URLs). */
+    diagnostics: z
+      .object({
+        lastFocusBundleId: z.string().max(255).nullable(),
+        lastFocusRole: z.string().max(64).nullable(),
+        lastFocusVeto: z.string().max(64).nullable(),
+        lastFocusEligible: z.boolean(),
+        poolT0Count: z.number().int().nonnegative(),
+        poolTotalCount: z.number().int().nonnegative(),
+        lastEvalDecision: z.enum(["show", "abstain"]).nullable(),
+        lastEvalReason: z.string().max(64).nullable(),
+        lastEvalAtMs: z.number().int().nonnegative().nullable(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 export type ProactivityState = z.infer<typeof proactivityStateSchema>;
@@ -9374,6 +9506,9 @@ export const nativeCapabilityRegistry = [
   browserSidebarListImportProfilesCapability,
   browserSidebarImportCookiesCapability,
   pointToAskActCapability,
+  pointToAskAppIconCapability,
+  pointToAskDictationTicketCapability,
+  pointToAskTranscribeDictationCapability,
   sitePermissionMenuStateCapability,
   sitePermissionMenuActCapability,
   peersConnectCapability,

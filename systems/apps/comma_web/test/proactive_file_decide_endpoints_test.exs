@@ -175,7 +175,7 @@ defmodule CommaWeb.ProactiveFileDecideEndpointsTest do
           body(workspace, 1, %{"input_text" => ""}),
           body(workspace, 1, %{"input_text" => "x"}),
           body(workspace, 1, %{"app_category" => "terminal"}),
-          body(workspace, 1, %{"remaining_budget_ms" => 501}),
+          body(workspace, 1, %{"remaining_budget_ms" => 5_001}),
           body(workspace, 1, %{"candidates" => []})
         ] do
       assert %{status: 400, body: %{"error" => "invalid"}} = req(ctx, ctx.bob, bad)
@@ -183,6 +183,13 @@ defmodule CommaWeb.ProactiveFileDecideEndpointsTest do
 
     refute_received {:decision_request, _, _, _}
     refute_received {:decision_meter_before, _}
+
+    for budget <- [4_500, 5_000] do
+      assert %{status: 200, body: %{"ok" => true}} =
+               req(ctx, ctx.bob, body(workspace, 1, %{"remaining_budget_ms" => budget}))
+
+      assert_received {:decision_request, _, _, _}
+    end
   end
 
   test "the member's own date and each file's dates reach the questions; an old body names no date",
@@ -230,12 +237,29 @@ defmodule CommaWeb.ProactiveFileDecideEndpointsTest do
           body(workspace, 1, %{"candidates" => [Map.put(dated, "front_ago_sec", -1)]}),
           body(workspace, 1, %{"candidates" => [Map.put(dated, "age_sec", "30")]}),
           body(workspace, 1, %{"candidates" => [Map.put(dated, "path", "/Users/lin/a.pdf")]}),
-          body(workspace, 1, %{"candidates" => [Map.delete(dated, "intent")]})
+          body(workspace, 1, %{"candidates" => [Map.delete(dated, "intent")]}),
+          body(workspace, 1, %{"candidates" => [Map.put(dated, "context", "")]}),
+          body(workspace, 1, %{
+            "candidates" => [Map.put(dated, "context", String.duplicate("a", 161))]
+          }),
+          body(workspace, 1, %{
+            "candidates" => [Map.put(dated, "context", String.duplicate("报", 54))]
+          }),
+          body(workspace, 1, %{"candidates" => [Map.put(dated, "context", "line1\nline2")]}),
+          body(workspace, 1, %{"candidates" => [Map.put(dated, "context", "bad\0text")]})
         ] do
       assert %{status: 400, body: %{"error" => "invalid"}} = req(ctx, ctx.bob, bad)
     end
 
     refute_received {:decision_request, _, _, _}
+
+    with_ctx = Map.put(dated, "context", "Terminal: ECONNREFUSED 5432")
+
+    assert %{status: 200, body: %{"ok" => true}} =
+             req(ctx, ctx.bob, body(workspace, 1, %{"candidates" => [with_ctx]}))
+
+    assert_received {:decision_request, _, _, request}
+    assert request["questions"]["pick"]["criteria"]["c0"] =~ "shows Terminal: ECONNREFUSED 5432"
   end
 
   test "a budget under 150 ms is skipped without contacting the provider", ctx do
@@ -247,6 +271,13 @@ defmodule CommaWeb.ProactiveFileDecideEndpointsTest do
 
     refute_received {:decision_request, _, _, _}
     refute_received {:decision_meter_before, _}
+
+    for budget <- [4_500, 5_000] do
+      assert %{status: 200, body: %{"ok" => true}} =
+               req(ctx, ctx.bob, body(workspace, 1, %{"remaining_budget_ms" => budget}))
+
+      assert_received {:decision_request, _, _, _}
+    end
   end
 
   test "only signed-in members of the Workspace may call", ctx do

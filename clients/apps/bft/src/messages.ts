@@ -2309,6 +2309,142 @@ const en = {
       `Messaging channels and third-party accounts for ${swarm}.`,
     messagingTitle: "Messaging",
     messagingNote: "Where people reach this Agent Swarm, and where it replies.",
+    moreChannels: "Other channels: QQ, Telegram, WeCom, Signal",
+    otherChannelsNote: (name: string) =>
+      `${name} does not chat with colleagues on these channels. They are here to see or manage existing connects; chat with ${name} on Slack, Feishu or Lark.`,
+    otherChannelNote: "Not a chat channel of this AI coworker. Existing connects only.",
+    operatorDescription: (name: string) =>
+      `Where ${name} chats with the team, and the accounts and network it works with.`,
+    operatorChatsTitle: "Chat",
+    operatorChatsNote: (name: string) =>
+      `Where people reach ${name}, and where ${name} replies.`,
+    operatorChatsPausedNote: (name: string) =>
+      `Where people reach ${name}. While paused, it does not handle messages.`,
+    operatorChatsPendingNote: (name: string) =>
+      `Once a chat is connected, people reach ${name} there and it replies there.`,
+    operatorAccountsTitle: "Accounts and tools",
+    operatorAccountsNote: (name: string) =>
+      `Third-party accounts ${name} acts with for the team.`,
+    operatorNetworkNote: (name: string) =>
+      `Devices on the organization's own network that ${name} can reach.`,
+    operatorBadgeLink: "See the first-month plan on its badge",
+    operatorStepsTitle: (name: string) => `Start working with ${name}`,
+    listSeparator: ", ",
+    stepChat: "Connect a chat",
+    stepChatDone: "Connected",
+    stepChatAwaiting: "Waiting for Slack authorization",
+    stepChatStuck: "No messages yet",
+    stepChatUnsure: "Cannot confirm yet",
+    stepChatNone: "Not connected yet",
+    stepChatPreparing: "Preparing",
+    stepChatUnread: "Cannot read now",
+    stepChatPreparingBody:
+      "The Agent Swarm is still preparing, so its chats cannot be read yet. Retry shortly.",
+    stepChatUnreadBody: "Its chats cannot be read right now. Retry shortly.",
+    stepChatAwaitingBody: (apps: string) =>
+      `${apps} is created. Authorize its install in Slack to finish; when you come back here, this page updates by itself.`,
+    stepChatAwaitingMember: (apps: string) =>
+      `${apps} still needs its install authorized in Slack. Ask a Swarm admin to finish it.`,
+    stepChatStuckBody: (platform: string) =>
+      `The ${platform} app is connected, but its messages do not arrive yet. See ${platform} below for its state, or run its checks.`,
+    stepChatUnsureBody: (platform: string) =>
+      `The ${platform} app is connected, but whether its messages arrive cannot be confirmed now. Run its checks below shortly.`,
+    stepChatNotRoutedMember: (platform: string) =>
+      `The ${platform} app is connected, but its messages are not confirmed to arrive yet. Ask a Swarm admin to check it.`,
+    stepChatNoneBody: "Pick Slack, Feishu or Lark below. One is enough.",
+    stepChatNoneMember: "Ask a Swarm admin to connect Slack, Feishu or Lark.",
+    stepDay1: "Day 1 check-in",
+    stepDay1Started: "Started by itself",
+    stepDay1Starting: "Starting by itself",
+    stepWaitsForChat: "Starts once chat is connected",
+    stepDay1Body: (name: string) =>
+      `${name} checks in with its lead in a direct message. If it cannot reach the lead, it writes the check-in into the first-month plan.`,
+    stepDay1SlackBody: (name: string) =>
+      `${name} checks in with its lead in a direct message (under Apps in Slack). If it cannot reach the lead, it writes the check-in into the first-month plan.`,
+    stepDay1Later: (name: string) =>
+      `It starts by itself after step 1: ${name} checks in with its lead in a direct message. No group is needed for it.`,
+    stepGroups: "Add it to groups",
+    stepGroupsNow: "You can do this now",
+    stepGroupsSlack: "In each Slack channel that needs help, send",
+    stepGroupsSlackApp: (app: string) =>
+      `In each Slack channel that needs help, open the channel details, then Integrations, then Add apps, and pick ${app}.`,
+    stepGroupsLark: (platforms: string) =>
+      `${platforms}: in the group settings, add the connected bot app under Bots.`,
+    stepGroupsAutoJoin: (apps: string, manage: boolean) =>
+      `${apps} also joins each new public channel by itself.${manage ? " You can turn this off below." : ""}`,
+    stepGroupsNoAutoJoin: "In Slack, it does not join new public channels by itself.",
+    stepGroupsLater: (name: string) =>
+      `Once chat is connected, add ${name} to the groups that need its help.`,
+    stepPausedTitle: "Day 1 and groups",
+    stepPaused: "Paused",
+    stepPausedBody: (name: string) =>
+      `While paused, ${name} does not handle messages or work in groups. You can still set up its connections; Day 1 and group work continue after it resumes.`,
+    stepPausedLink: "Resume on its badge",
+    stepPausedMember: (name: string) =>
+      `While paused, ${name} does not handle messages or work in groups. A Swarm admin resumes it on its badge.`,
+    choicesFirst: "Pick a platform to connect",
+    choicesMore: "You can also connect",
+    choiceNotes: {
+      slack: "Create a Slack app, then authorize it in Slack to start chatting.",
+      feishu: "Scan with Feishu: it makes a bot app and connects it.",
+      lark: "Scan with Lark: it makes a bot app and connects it.",
+    },
+    choicePausedNotes: {
+      slack: "Create and authorize a Slack app; chat starts after it resumes work.",
+      feishu:
+        "Scan with Feishu to connect a bot app; chat starts after it resumes work.",
+      lark: "Scan with Lark to connect a bot app; chat starts after it resumes work.",
+    },
+    otherWays: "Other ways",
+    scanToConnect: "Scan to connect",
+    notConnected: "Not connected",
+    authorizeInSlack: "Authorize in Slack",
+    authorizeAppInSlack: (app: string) => `Authorize ${app} in Slack`,
+    reinstallInSlack: "Install again in Slack",
+    awaitingAuthorize: "Waiting for authorization",
+    moreSettings: "More settings",
+    plainSlackNote:
+      "Mention it in a Slack channel or message it under Apps; it replies in Slack.",
+    plainPausedNote: "Paused: it does not handle messages here until it resumes.",
+    plainSlackPending:
+      "Once an app is installed, mention it in a Slack channel or message it under Apps.",
+    plainFeishuPending:
+      "Once its messages arrive, mention it in a Feishu group or message it directly.",
+    plainLarkPending:
+      "Once its messages arrive, mention it in a Lark group or message it directly.",
+    plainFeishuNote:
+      "Mention it in a Feishu group or message it directly; it replies in Feishu.",
+    plainPlatformsNote: (name: string) =>
+      `Connect an account and ${name} can act on that platform with it. The organization's OAuth settings decide which platforms are offered.`,
+    plainComposioNote: (name: string) =>
+      `Connect more apps through Composio so ${name} can act in them. One Composio API key serves the whole organization.`,
+    plainTailnetNote: (name: string) =>
+      `Put ${name} on your Tailscale network. A tailnet admin approves it once; the tailnet policy decides which devices and ports it reaches.`,
+    plainLarkNote:
+      "Mention it in a Lark group or message it directly; it replies in Lark.",
+    plainRoutes: {
+      ready: "Connected",
+      disabled: "Turned off",
+      missing_router: "No messages yet",
+      not_connected: "Not connected",
+      unknown: "State unknown",
+    },
+    plainRouteNext: {
+      ready: "",
+      disabled: "This connection is turned off, so no messages arrive.",
+      missing_router:
+        "Messages do not arrive yet. This usually settles in a few minutes.",
+      unknown: "Cannot tell now whether messages arrive.",
+      not_connected: "No app is connected, so no messages arrive.",
+    },
+    plainRouteAdmin: {
+      ready: "",
+      disabled: "Turn it on in its menu.",
+      missing_router: "If it stays, run the checks or contact support.",
+      unknown: "Run the checks again shortly.",
+      not_connected: "Connect an app above.",
+    },
+    routeAskAdmin: "Ask a Swarm admin if it needs a change.",
     accountsTitle: "Accounts",
     accountsNote: "Third-party accounts the agents of this Agent Swarm act with.",
     preparing: "Agent Swarm is still preparing. Retry shortly.",
@@ -3949,6 +4085,11 @@ const en = {
     leadListPartial: "Only the first 500 members are listed, by name.",
     leadNone: "No member matches.",
     leadPick: "Choose a lead",
+    mentorLabel: "Mentor",
+    mentorOptionalLabel: "Mentor (optional)",
+    mentorHint:
+      "Teaches it the business, team habits and who owns what. Cannot approve its actions or confirm it. You can choose one later.",
+    mentorNoneOption: "No mentor",
     probationLabel: "Probation",
     probationHint:
       "The probation counts from Day 1. During probation it may answer colleagues' questions in group chats it has been added to on its own. It asks its lead privately before changing an outside system, and asks for help when it meets a new blocker or is not sure.",
@@ -3971,6 +4112,7 @@ const en = {
       name: "Enter a name.",
       charter: "Describe the responsibilities.",
       lead: "Choose a lead.",
+      mentor: "This person is no longer in the organization. Choose someone else.",
       probation: "Enter 0 to 90 days.",
     },
     templates: {
@@ -4038,8 +4180,33 @@ const en = {
       left: "Left · handover kept",
     },
     badgeLabel: "AI colleague",
-    leadPrefix: "Lead",
+    peopleLabel: "Who looks after it",
     leadMissing: "No lead",
+    leadRole: "Assigns its work, approves risky actions and decides on confirming it.",
+    mentorRole:
+      "Teaches the business, team habits and who owns what. Cannot approve or confirm it.",
+    mentorNone: "Not chosen",
+    mentorSet: "Choose",
+    mentorSetLabel: "Choose a mentor",
+    mentorChange: "Change",
+    mentorChangeLabel: "Change mentor",
+    mentorDialogTitle: "Choose a mentor",
+    mentorDialogBody:
+      "The lead manages, the mentor teaches. A mentor helps it learn the business, team habits and who owns what, and cannot approve its actions or confirm it. It saves up its questions and asks its mentor privately now and then.",
+    workspaceLabel: "Technical mentor",
+    workspaceUnnamed: "Monoid workspace",
+    workspaceOnline: "Online",
+    workspaceOffline: "Offline",
+    workspaceNone: "Not set up",
+    workspaceUnavailable: "Could not be read now",
+    workspaceReadyNote: "It looks up code and product docs here.",
+    workspaceOfflineNote:
+      "It cannot look things up while this computer is offline, and carries on once it is back.",
+    workspaceNoneNote:
+      "Optional. Connect a Monoid workspace and it can also look up code and product docs on its own.",
+    workspaceUnavailableNote: "Refresh in a moment to check again.",
+    workspaceSetUp: "Set up",
+    workspaceManage: "Manage",
     graduate: "Confirm in role",
     graduateTitle: "Confirm this AI colleague?",
     graduateBody:
@@ -4111,7 +4278,7 @@ const en = {
     rhythmLeft: "It has left: no scheduled work.",
     scheduleKinds: {
       beat: "Work beat",
-      digest: "Friday report",
+      digest: "Daily review & Friday report",
       probation: "Probation review",
       day1: "Day 1 message to the lead",
       day1_report: "Day 1 plan",
@@ -6682,6 +6849,130 @@ const zhHans: Messages = {
     description: (swarm: string) => `${swarm} 的消息渠道和第三方账号。`,
     messagingTitle: "消息",
     messagingNote: "成员通过这些渠道联系此 Agent Swarm，并在这里收到回复。",
+    moreChannels: "其他渠道：QQ、Telegram、企业微信、Signal",
+    otherChannelsNote: (name: string) =>
+      `${name} 不在这些渠道里和同事对话，这里只用于查看或管理已有连接；和 ${name} 聊天请用 Slack、飞书或 Lark。`,
+    otherChannelNote: "不是 AI 同事的聊天渠道，仅管理已有连接。",
+    operatorDescription: (name: string) =>
+      `${name} 在哪里和同事聊天，以及工作时用的账号和网络。`,
+    operatorChatsTitle: "聊天",
+    operatorChatsNote: (name: string) => `同事在这里找 ${name}，${name} 也在这里回复。`,
+    operatorChatsPausedNote: (name: string) =>
+      `同事在这里找 ${name}。暂停期间，${name} 不处理这些消息。`,
+    operatorChatsPendingNote: (name: string) =>
+      `接通后，同事在这里找 ${name}，${name} 也在这里回复。`,
+    operatorAccountsTitle: "账号与工具",
+    operatorAccountsNote: (name: string) => `${name} 替团队办事时使用的第三方账号。`,
+    operatorNetworkNote: (name: string) => `${name} 可以访问的、组织自己网络中的设备。`,
+    operatorBadgeLink: "在工牌上查看首月计划",
+    operatorStepsTitle: (name: string) => `开始和 ${name} 合作`,
+    listSeparator: "、",
+    stepChat: "接通聊天",
+    stepChatDone: "已接通",
+    stepChatAwaiting: "等待 Slack 授权",
+    stepChatStuck: "还收不到消息",
+    stepChatUnsure: "暂时无法确认",
+    stepChatNone: "还没接通",
+    stepChatPreparing: "准备中",
+    stepChatUnread: "暂时读不到",
+    stepChatPreparingBody: "Agent Swarm 还在准备，暂时读不到聊天状态，请稍后重试。",
+    stepChatUnreadBody: "暂时读不到聊天状态，请稍后重试。",
+    stepChatAwaitingBody: (apps: string) =>
+      `「${apps}」已创建，还差在 Slack 中授权安装。授权完回到这里，页面会自动更新。`,
+    stepChatAwaitingMember: (apps: string) =>
+      `「${apps}」还差在 Slack 中授权安装，请联系 Swarm 管理员完成。`,
+    stepChatStuckBody: (platform: string) =>
+      `${platform}应用已连上，但消息还到不了这里。请在下方「${platform}」中查看状态或运行检查。`,
+    stepChatUnsureBody: (platform: string) =>
+      `${platform}应用已连上，但暂时无法确认消息能否到达。请稍后在下方「${platform}」中运行检查。`,
+    stepChatNotRoutedMember: (platform: string) =>
+      `${platform}应用已连上，但还不能确认消息能到达。请联系 Swarm 管理员检查。`,
+    stepChatNoneBody: "在下方选 Slack、飞书或 Lark，接通一个就够了。",
+    stepChatNoneMember: "请联系 Swarm 管理员接通 Slack、飞书或 Lark。",
+    stepDay1: "Day 1 报到",
+    stepDay1Started: "已自动开始",
+    stepDay1Starting: "正在自动开始",
+    stepWaitsForChat: "接通聊天后开始",
+    stepDay1Body: (name: string) =>
+      `${name} 会私聊直属主管报到；联系不上时，写进工牌上的首月计划。`,
+    stepDay1SlackBody: (name: string) =>
+      `${name} 会私聊直属主管报到（在 Slack 左侧「应用」下查看）；联系不上时，写进工牌上的首月计划。`,
+    stepDay1Later: (name: string) =>
+      `第 1 步完成后自动开始：${name} 私聊直属主管报到，不用先拉群。`,
+    stepGroups: "拉进群里协作",
+    stepGroupsNow: "现在就可以",
+    stepGroupsSlack: "在需要帮忙的 Slack 频道里发送",
+    stepGroupsSlackApp: (app: string) =>
+      `在需要帮忙的 Slack 频道里，打开频道详情 →「集成」→「添加应用」，选择「${app}」。`,
+    stepGroupsLark: (platforms: string) =>
+      `${platforms}：在群设置的「群机器人」中添加已接通的机器人应用。`,
+    stepGroupsAutoJoin: (apps: string, manage: boolean) =>
+      `${apps} 还会自动加入新建的公开频道${manage ? "，可在下方关闭" : ""}。`,
+    stepGroupsNoAutoJoin: "在 Slack 里不会自动加入新建的公开频道。",
+    stepGroupsLater: (name: string) => `接通后，把 ${name} 拉进需要它帮忙的群。`,
+    stepPausedTitle: "报到与群协作",
+    stepPaused: "已暂停",
+    stepPausedBody: (name: string) =>
+      `暂停期间 ${name} 不处理消息，也不在群里协作。连接可以照常设置，恢复工作后再继续报到和群协作。`,
+    stepPausedLink: "到工牌恢复工作",
+    stepPausedMember: (name: string) =>
+      `暂停期间 ${name} 不处理消息，也不在群里协作。恢复工作由 Swarm 管理员在工牌上操作。`,
+    choicesFirst: "选一个平台接通",
+    choicesMore: "也可以接通",
+    choiceNotes: {
+      slack: "创建 Slack 应用，在 Slack 中授权后即可聊天。",
+      feishu: "用飞书扫码，自动建好机器人应用并接通。",
+      lark: "用 Lark 扫码，自动建好机器人应用并接通。",
+    },
+    choicePausedNotes: {
+      slack: "可以先创建并授权 Slack 应用，恢复工作后才开始聊天。",
+      feishu: "可以先用飞书扫码接通机器人应用，恢复工作后才开始聊天。",
+      lark: "可以先用 Lark 扫码接通机器人应用，恢复工作后才开始聊天。",
+    },
+    otherWays: "其他方式",
+    scanToConnect: "扫码连接",
+    notConnected: "未接通",
+    authorizeInSlack: "在 Slack 中授权",
+    authorizeAppInSlack: (app: string) => `在 Slack 中授权「${app}」`,
+    reinstallInSlack: "在 Slack 中重新安装",
+    awaitingAuthorize: "等待授权",
+    moreSettings: "更多设置",
+    plainSlackNote: "在 Slack 频道里 @ 它，或在「应用」里私聊它，它会在 Slack 里回复。",
+    plainPausedNote: "已暂停：恢复工作前不处理这里的消息。",
+    plainSlackPending:
+      "应用授权安装完成后，可以在 Slack 频道里 @ 它，或在「应用」里私聊它。",
+    plainFeishuPending: "消息能到达后，可以在飞书群里 @ 它或私聊它。",
+    plainLarkPending: "消息能到达后，可以在 Lark 群里 @ 它或私聊它。",
+    plainFeishuNote: "在飞书群里 @ 它或私聊它，它会在飞书里回复。",
+    plainPlatformsNote: (name: string) =>
+      `连接账号后，${name} 可以用这个账号在对应平台办事。能连接哪些平台，由组织的 OAuth 设置决定。`,
+    plainComposioNote: (name: string) =>
+      `通过 Composio 连接更多应用，让 ${name} 可以在其中操作。整个组织共用一个 Composio API Key。`,
+    plainTailnetNote: (name: string) =>
+      `把 ${name} 接入你的 Tailscale 网络。tailnet 管理员批准一次后，${name} 只能访问 tailnet 策略允许的设备和端口。`,
+    plainLarkNote: "在 Lark 群里 @ 它或私聊它，它会在 Lark 里回复。",
+    plainRoutes: {
+      ready: "已接通",
+      disabled: "已停用",
+      missing_router: "还收不到消息",
+      not_connected: "未接通",
+      unknown: "状态未知",
+    },
+    plainRouteNext: {
+      ready: "",
+      disabled: "此连接已停用，收不到消息。",
+      missing_router: "消息还到不了这里，通常几分钟内就绪。",
+      unknown: "暂时无法确认能否收到消息。",
+      not_connected: "还没接通应用，收不到消息。",
+    },
+    plainRouteAdmin: {
+      ready: "",
+      disabled: "可在它的菜单中启用。",
+      missing_router: "一直这样请运行检查或联系支持。",
+      unknown: "请稍后运行检查。",
+      not_connected: "请在上方接通一个应用。",
+    },
+    routeAskAdmin: "如需处理，请联系 Swarm 管理员。",
     accountsTitle: "账号",
     accountsNote: "此 Agent Swarm 的 agent 使用的第三方账号。",
     preparing: "Agent Swarm 仍在准备中，请稍后重试。",
@@ -8161,6 +8452,11 @@ const zhHans: Messages = {
     leadListPartial: "只列出按姓名排序的前 500 位成员。",
     leadNone: "没有匹配的成员。",
     leadPick: "选择主管",
+    mentorLabel: "导师",
+    mentorOptionalLabel: "导师（可选）",
+    mentorHint:
+      "教它业务背景、团队规矩和谁管什么，不能审批或决定转正。也可以以后再定。",
+    mentorNoneOption: "不指定导师",
     probationLabel: "试用期",
     probationHint:
       "试用期从 Day 1 起算。试用期内可在已加入的群里主动帮同事答疑；改动外部系统前先私聊主管确认，遇到新阻塞或拿不准时私聊主管求助。",
@@ -8183,6 +8479,7 @@ const zhHans: Messages = {
       name: "请填写名字。",
       charter: "请写岗位职责。",
       lead: "请选择主管。",
+      mentor: "这位同事已不在组织里，请换一位。",
       probation: "请输入 0 到 90 天。",
     },
     templates: {
@@ -8245,8 +8542,30 @@ const zhHans: Messages = {
       left: "已离职 · 交接已留存",
     },
     badgeLabel: "AI 同事",
-    leadPrefix: "直属主管",
+    peopleLabel: "谁在带它",
     leadMissing: "未设主管",
+    leadRole: "给它派活、批准高风险操作、决定它能否转正。",
+    mentorRole: "教业务、规矩和谁管什么；不能审批或转正。",
+    mentorNone: "未指定",
+    mentorSet: "指定",
+    mentorSetLabel: "指定导师",
+    mentorChange: "更换",
+    mentorChangeLabel: "更换导师",
+    mentorDialogTitle: "选择导师",
+    mentorDialogBody:
+      "主管负责管，导师负责教。导师帮它了解业务背景、团队规矩和谁管什么，不能审批它的操作，也不能决定转正。它会把问题攒在一起，偶尔私聊导师请教。",
+    workspaceLabel: "技术导师",
+    workspaceUnnamed: "Monoid 工作区",
+    workspaceOnline: "在线",
+    workspaceOffline: "离线",
+    workspaceNone: "未设置",
+    workspaceUnavailable: "暂时读不到",
+    workspaceReadyNote: "它会在这里查代码和产品资料。",
+    workspaceOfflineNote: "这台电脑离线时它查不了，开机后会接着用。",
+    workspaceNoneNote: "可选。连上 Monoid 工作区，它还能查代码和产品资料。",
+    workspaceUnavailableNote: "稍后刷新再看。",
+    workspaceSetUp: "设置",
+    workspaceManage: "管理",
     graduate: "一键转正放权",
     graduateTitle: "让这位 AI 同事转正？",
     graduateBody: "试用期马上结束，之后它在职责和红线范围内自己做事。",
@@ -8313,7 +8632,7 @@ const zhHans: Messages = {
     rhythmLeft: "已离职，不再有定时工作。",
     scheduleKinds: {
       beat: "日常工作节拍",
-      digest: "周五 3 行周报",
+      digest: "每日复盘（周五附周报）",
       probation: "试用期满复盘",
       day1: "Day 1 私聊主管",
       day1_report: "Day 1 交首月计划",

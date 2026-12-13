@@ -9,7 +9,7 @@ defmodule CommaWeb.ProactiveTrEndpoints do
   @anchor ~w(anchor_type anchor_key device_id auth_epoch client_ts)
 
   @trigger_fields ["breakpoint_kind" | @anchor]
-  @context_fields ~w(companion_anchors local_docs)
+  @context_fields ~w(companion_anchors local_docs local_writing)
   def trigger(conn, user, session) do
     gate = Availability.check_lane_tr(user)
 
@@ -125,8 +125,23 @@ defmodule CommaWeb.ProactiveTrEndpoints do
 
     is_list(anchors) and length(anchors) <= 3 and Enum.all?(anchors, &companion?/1) and
       is_list(docs) and length(docs) <= 2 and Enum.all?(docs, &doc?/1) and
-      byte_size(Jason.encode!(docs)) <= 8192
+      byte_size(Jason.encode!(docs)) <= 8192 and local_writing?(req)
   end
+
+  defp local_writing?(%{"anchor_type" => "desktop_note", "local_writing" => %{} = w}) do
+    line? =
+      &(nul_free?(&1, &2) and not String.contains?(&1, ["\n", "\r"]) and String.trim(&1) != "")
+
+    text = w["text"]
+
+    closed?(w, ~w(app_name text), ~w(title)) and line?.(w["app_name"], 80) and
+      (w["title"] in [nil, ""] or line?.(w["title"], 160)) and
+      is_binary(text) and byte_size(text) in 12..2_000 and String.valid?(text) and
+      not String.contains?(text, <<0>>) and String.trim(text) != ""
+  end
+
+  defp local_writing?(%{"local_writing" => _}), do: false
+  defp local_writing?(_), do: true
 
   defp companion?(%{"anchor_type" => type, "anchor_key" => key} = item)
        when map_size(item) == 2 do
@@ -144,10 +159,18 @@ defmodule CommaWeb.ProactiveTrEndpoints do
   defp doc?(_), do: false
 
   defp anchor_fields(req) do
+    t = req["anchor_type"]
+    k = req["anchor_key"]
+
+    ok? =
+      if t == "desktop_note",
+        do: match?({:ok, _}, Comma.ProactiveRootIdentity.anchor(t, k)),
+        else:
+          t in SalixStore.ProactiveKernel.anchor_types() and
+            text?(k, if(t == "outlook", do: 264, else: 256))
+
     valid(
-      req["anchor_type"] in SalixStore.ProactiveKernel.anchor_types() and
-        text?(req["anchor_key"], if(req["anchor_type"] == "outlook", do: 264, else: 256)) and
-        text?(req["device_id"], 256) and epoch?(req["auth_epoch"]) and
+      ok? and text?(req["device_id"], 256) and epoch?(req["auth_epoch"]) and
         is_integer(req["client_ts"]) and req["client_ts"] >= 0
     )
   end

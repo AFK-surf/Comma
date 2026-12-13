@@ -1,0 +1,86 @@
+// Unit tests for SegmentedIndicator sliding motion and ancestor-scale geometry (#7086 + #7356).
+
+import "signals"
+import "ui"
+import "view"
+
+test "segmented indicator: ancestor scale 0.99, fallback ratio, sub-pixel rounding, and press scale stripping (#7356)" {
+  let empty_r = SegmentedRect::{ x: -1.0, y: -1.0, w: -1.0, h: -1.0 }
+  // 1. Small ancestor scale (0.99): |99 - 100| == 1.0, must use ancestor scale (100x32), not fallback 1.0 (99x31.68).
+  let r1 = measure_segmented_rect(
+    (10.0, 20.0, 99.0, 31.68),
+    (10.0, 20.0, 99.0, 31.68),
+    ancestor_scale=(0.99, 0.99),
+    track_layout=Some((100.0, 32.0)),
+  ).unwrap_or(empty_r)
+  debug_assert((r1.x - 0.0).abs() < 0.01 && (r1.w - 100.0).abs() < 0.01 && (r1.h - 32.0).abs() < 0.01, "ancestor 0.99 scale preserved: w=\{r1.w}, h=\{r1.h}")
+
+  // 2. Unscaled container with sub-pixel offset rounding (100.4 vs 100): keeps scale = 1.0.
+  let r2 = measure_segmented_rect(
+    (10.0, 20.0, 100.4, 32.4),
+    (10.0, 20.0, 100.4, 32.4),
+    ancestor_scale=(1.0, 1.0),
+    track_layout=Some((100.0, 32.0)),
+  ).unwrap_or(empty_r)
+  debug_assert((r2.w - 100.4).abs() < 0.01 && (r2.h - 32.4).abs() < 0.01, "subpixel unscaled keeps 100.4x32.4: w=\{r2.w}")
+
+  // 3. Mixed zoom 1.25 * scale 0.99 = 1.2375 -> width stays 100.0.
+  let r3 = measure_segmented_rect(
+    (10.0, 20.0, 123.75, 39.6),
+    (10.0, 20.0, 123.75, 39.6),
+    ancestor_scale=(1.2375, 1.2375),
+    track_layout=Some((100.0, 32.0)),
+  ).unwrap_or(empty_r)
+  debug_assert((r3.w - 100.0).abs() < 0.05 && (r3.h - 32.0).abs() < 0.05, "mixed zoom+scale resolves to 100x32: w=\{r3.w}")
+
+  // 4. Button press scale (0.98 around center) stripped back to resting layout bounds.
+  let unscaled_left = 64.0
+  let unscaled_w = 126.55
+  let unscaled_h = 28.0
+  let ps = 0.98
+  let r4 = measure_segmented_rect(
+    (10.0, 20.0, 240.0, 36.0),
+    (unscaled_left + (unscaled_w * 0.5) * (1.0 - ps), 22.0 + (unscaled_h * 0.5) * (1.0 - ps), unscaled_w * ps, unscaled_h * ps),
+    item_scale=(ps, ps),
+  ).unwrap_or(empty_r)
+  debug_assert((r4.x - (unscaled_left - 10.0)).abs() < 0.05 && (r4.w - unscaled_w).abs() < 0.05 && (r4.h - unscaled_h).abs() < 0.05, "press scale stripped: x=\{r4.x}, w=\{r4.w}")
+}
+
+test "segmented_button_group_node: snaps on mount, glides smoothly on selection change, and settles at rest (#7086)" {
+  ui::set_motion_chosen(Some(false))
+  let chosen = signals::signal(0)
+  let seg_ref : signals::Ref[Option[SegmentedTrack]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.padding(view::Live::Is((16.0, 16.0, 16.0, 16.0)))
+    seg_ref.v = Some(segmented_button_group_node(root, ["All", "Collaborations", "Requests"], chosen, label="Filter"))
+  }, w=500.0, h=120.0)
+  t.run_for(100.0)
+  let seg = match seg_ref.v { Some(s) => s; None => { debug_assert(false, "seg missing"); return } }
+  debug_assert(seg.is_ready(), "indicator ready after initial mount")
+  let ind = seg.indicator_view()
+  let x0 = ind.rect().0
+  let w0 = ind.rect().2
+  debug_assert(w0 > 10.0, "initial indicator has positive width: \{w0}")
+
+  // Switch selection to Requests (index 2): should glide smoothly across intermediate frames.
+  t.click(view::Role::Radio, label="Requests")
+  t.frame(ms=16.0)
+  let x_mid1 = ind.rect().0
+  t.frame(ms=48.0)
+  let x_mid2 = ind.rect().0
+  t.run_for(300.0)
+  let x_end = ind.rect().0
+  let req_btn = t.get(view::Role::Radio, label="Requests").rect
+  debug_assert(x_end > x0 + 50.0, "indicator moved right onto Requests: \{x0} -> \{x_end}")
+  debug_assert(x_mid2 > x0 && x_mid2 < x_end, "indicator smoothly interpolated mid-flight: \{x0} < \{x_mid1} < \{x_mid2} < \{x_end}")
+  debug_assert((x_end - req_btn.0).abs() <= 1.0 && (ind.rect().2 - req_btn.2).abs() <= 1.0, "indicator settled aligned to Requests button")
+
+  // Reduced motion: snaps immediately on selection change.
+  ui::set_motion_chosen(Some(true))
+  t.click(view::Role::Radio, label="All")
+  t.frame(ms=16.0)
+  let all_btn = t.get(view::Role::Radio, label="All").rect
+  debug_assert((ind.rect().0 - all_btn.0).abs() <= 1.0, "reduced motion snaps immediately to All")
+  t.dispose()
+  ui::set_motion_chosen(None)
+}

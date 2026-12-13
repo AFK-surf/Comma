@@ -5,8 +5,8 @@
 // file, its name, why, one action and a ×, over a feathered blur of what is
 // behind, with no card around it), places it on the message box's top-right
 // outer corner, and reports what happens to it. It never takes the keyboard
-// or focus, never touches the clipboard, and never opens the file: a drag
-// carries the file's URL.
+// or focus, never touches the clipboard, and only performs read-only on-device
+// Vision OCR on Main-checked screenshot paths (never uploading raw images).
 //
 // Protocol (one JSON object per line):
 //   stdin  ← {"type":"show","cardId","fileName","fileExtension","fileKind":"file"|"image","filePath",
@@ -23,6 +23,7 @@
 //             "appearance"}
 //            {"type":"repositionProposals","anchorRect","targetWindowNumber"}
 //            {"type":"hideProposals","immediate"?}
+//            {"type":"ocrImage","requestId","path"}
 //            {"type":"quit"}
 //   stdout → {"type":"ready"}
 //            {"type":"shown","cardId"}
@@ -33,6 +34,7 @@
 //             "mailKey"?,"draftId"?,"draftRev"?,"rowGeneration"?}
 //            {"type":"proposalClosed","itemId","mailKey"?,"reason":"timeout"}
 //            {"type":"proposalsHeld","items":[{"itemId","mailKey"?,"remainingMs"}]}
+//            {"type":"ocrResult","requestId","text":string|null}
 // The proposal rows (lanes R and T, and a discarded draft's undo) float 16pt inside the focused
 // window's bottom-right corner over one feathered field, apart from the file card (ProposalController).
 // Their words are Main's; the host keeps each row's time (`autoDismissMs`), held while the pointer is on
@@ -41,9 +43,11 @@
 // stdin EOF quits, as `quit` does.
 
 import AppKit
+import Darwin
 import Foundation
 import ProactiveFileCardCore
 import ProactiveFileCardUI
+import Vision
 
 func write(line: String?) {
     guard let line else { return }
@@ -52,6 +56,26 @@ func write(line: String?) {
 }
 
 func write(_ event: CardEvent) { write(line: event.line) }
+
+func runOcr(requestId: String, path: String) {
+    let reply: @Sendable (String?) -> Void = { text in
+        DispatchQueue.main.async { write(.ocrResult(requestId: requestId, text: text)) }
+    }
+    DispatchQueue.global(qos: .utility).async {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0, st.st_size <= 20 * 1024 * 1024
+        else { return reply(nil) }
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .fast
+        req.automaticallyDetectsLanguage = true
+        req.usesLanguageCorrection = false
+        do {
+            try VNImageRequestHandler(url: URL(fileURLWithPath: path)).perform([req])
+            let text = ProactivityOcrText.normalize((req.results ?? []).compactMap { $0.topCandidates(1).first?.string })
+            reply(text.isEmpty ? nil : text)
+        } catch { reply(nil) }
+    }
+}
 
 NSApplication.shared.setActivationPolicy(.accessory)
 let controller = CardController(emit: write)
@@ -71,6 +95,8 @@ DispatchQueue.global(qos: .userInitiated).async {
                         controller.handle(command)
                     case let .proposals(command):
                         proposals.handle(command)
+                    case let .ocrImage(requestId, path):
+                        runOcr(requestId: requestId, path: path)
                     }
                 }
             }

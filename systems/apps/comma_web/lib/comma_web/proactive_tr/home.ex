@@ -254,6 +254,9 @@ defmodule CommaWeb.ProactiveTr.Home do
     end
   end
 
+  defp t_recheck(_scope, %{anchor_type: "desktop_note"}, _ports),
+    do: {:error, :permission_unverifiable}
+
   defp t_recheck(scope, root, ports) do
     case ProactiveAnchorRead.read(scope, root, :reserved, ports) do
       {:ok, read} -> {:ok, read}

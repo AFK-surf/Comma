@@ -532,6 +532,18 @@ final class ConversationPane {
 
     // MARK: Sending
 
+    /// Sends a standalone prompt (such as an onboarding starter task) without altering the composer's draft.
+    func sendPrompt(_ raw: String) async {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canSend, !text.isEmpty else { return }
+        let skills = Skill.mentionedLocations(in: text, catalog: store?.skills.catalog ?? [])
+        var attempt = PendingSend(text: text, files: [], skills: skills, attachedTexts: [], replyToMessageID: nil)
+        attempt.consumeDraft = false
+        pendingSends.append(attempt)
+        dismissSuggestions()
+        await deliver(attempt)
+    }
+
     /// Takes the draft as a send without waiting for the core, so the view can start the send motion for this exact
     /// send before `deliver(_:)`. Picked Tasks go as their links, picked agent commands as their control text, and each
     /// catalog skill the text names is tagged, as on the desktop.

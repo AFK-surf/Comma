@@ -78,12 +78,43 @@ fn parent_of(p : String) -> String {
   if i < 0 { "." } else if i == 0 { "/" } else { p.slice(0, i) }
 }
 
+// Lane F's stat probe (the Electron app's `file-probes.ts` `createStatProbe`): a plain file this account can open, the
+// link at `path` never followed (`ls_fs_open_check`, `ls_fs_kind`), as its identity (`<volume>:<number>`, as
+// `${dev}:${ino}`), modification time and size; None for anything else. One `lstat`, one `open` + `fstat` and one `stat`
+// of a path the person just used, local, no directory read: on the thread that asks, as the Electron app's
+// `fs.stat` is on its main thread.
+pub fn proactivity_stat(w : World, path : String) -> Option[HotFileStat] {
+  if path == "" {
+    return None
+  }
+  let kind = ls_fs_kind(path)
+  if !kind.starts_with("file:") {
+    return None
+  }
+  let (opened, size) = ls_fs_open_check(path)
+  if opened != 1 || size < 0L {
+    return None
+  }
+  let mtime = fs_mtime_ms(w, path)
+  if mtime < 0L {
+    return None
+  }
+  Some(HotFileStat::{ inode_key: kind.slice(5, kind.length()), mtime_ms: mtime, size_bytes: size })
+}
+
 // The package's resources: the app bundle's `Contents/Resources` on macOS, `resources` beside the executable in the
 // Linux tarball and the Windows install; "" where the program is not packed (run where it was built).
 fn resources_dir(w : World) -> String {
-  let dir = exe_dir(w)
+  packed_resources(exe_dir(w), fn(p : String) { fs_exists(w, p) })
+}
+
+///|
+/// The resources of a package whose executable is in `dir` (`resources_dir`): `dir/../Resources` (a macOS app bundle)
+/// or `dir/resources` (the Linux tarball, the Windows install), whichever holds the package's fonts or build.json; ""
+/// where neither does (the program run where it was built).
+pub fn packed_resources(dir : String, exists : (String) -> Bool) -> String {
   for d in [dir + "/../Resources", dir + "/resources"] {
-    if fs_exists(w, d + "/fonts/InterVariable.ttf") || fs_exists(w, d + "/build.json") {
+    if exists(d + "/fonts/InterVariable.ttf") || exists(d + "/build.json") {
       return d
     }
   }
@@ -423,7 +454,10 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let prefs = desk_prefs_of(fs_read(w, dir + "/desktop-prefs.json").unwrap_or(""))
   // (what wakes the update checks' frames, the window shown or not: its own thread below)
   let update_clock = UpdateClock::new()
-  let shell = install_shell(bridge, opts.channel, feed, updates, mini, prefs~, wall_ms=Some(fn() { clock_now_ms(w) }), update_clock~)
+  // (the sidebar browser's download destinations resolved on a thread of their own: the Downloads folder and its names
+  // touch the disk, which a synced or scanned folder can hold up)
+  let (download_worker, download_ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
+  let shell = install_shell(bridge, opts.channel, feed, updates, mini, prefs~, wall_ms=Some(fn() { clock_now_ms(w) }), update_clock~, browser_downloads=download_worker)
   shell.use_velopack(role.velo, role.kind == UpdateKind::VelopackLibraryMissing)
   // The desktop's own parts (desk.pion, audio_host.pion, quick_chat.pion; comma_host's windows, clipboard and drops),
   // their files and programs on two threads of their own.
@@ -466,6 +500,15 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let mac_reset_gen = AtomicInt::new(0)
   let mac_apps = MacAppsHost::new(bridge, mac_worker, dir, desktop_os() == DesktopOs::MacOS, reset_gen=mac_reset_gen)
   desk.on_probed(fn(helpers : String) { mac_apps.probed(helpers) })
+  // (this computer's productivity clues for the task-first onboarding: scanned on a thread of their own, put for the
+  // workspace open at most every 30 minutes: onboarding_discovery.pion)
+  let (discovery_worker, discovery_ctx) : (ui::Worker[DiscoveryCmd, DiscoveryEv], ui::WorkerCtx[DiscoveryCmd, DiscoveryEv]) = ui::Worker::pair()
+  let discovery_platform = match desktop_os() {
+    DesktopOs::MacOS => "macos"
+    DesktopOs::Windows => "windows"
+    DesktopOs::Linux => "linux"
+  }
+  let _ = install_onboarding_discovery(bridge, discovery_worker, user_home(w), discovery_platform)
   let mac = desktop_os() == DesktopOs::MacOS
   // (a Mini App's screen kept on through the desk's awake guard, as every desktop host keeps it on: macOS's and
   // Windows' own, Linux's through the session bus's org.freedesktop.ScreenSaver Inhibit); its calendar.read on this
@@ -498,6 +541,15 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let (nearby_lanes, nearby_ctxs) = nearby_workers()
   let nearby = install_nearby(bridge, desk, nearby_lanes, dir)
   shell.nearby = Some(nearby)
+  let (notch_worker, notch_ctx) : (ui::Worker[NotchWorkerCmd, NotchWorkerEv], ui::WorkerCtx[NotchWorkerCmd, NotchWorkerEv]) = ui::Worker::pair()
+  shell.notch = Some(NotchHost::new(if mac { Some(notch_worker) } else { None }, supported=mac))
+  let (proactivity_fc_worker, proactivity_fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let (proactivity_sensor_worker, proactivity_sensor_ctx) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
+  let (proactivity_api_worker, proactivity_api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  // (the person's home and the file system's answers for Lane F: `proactivity_stat`)
+  // (the draft preview's lease and undo timers woken by a clock of their own, the preview window shown or not)
+  let preview_wake = WakeClock::new()
+  shell.proactivity = Some(ProactivityHost::new(if mac { Some(proactivity_fc_worker) } else { None }, if mac { Some(proactivity_sensor_worker) } else { None }, api_worker=if mac { Some(proactivity_api_worker) } else { None }, supported=mac, home_directory=user_home(w), stat_probe=fn(p : String) { proactivity_stat(w, p) }, preview_ports=PreviewWindowPorts::{ ..preview_window_ports(), wake_at: fn(at : Int64) { preview_wake.wake_at(at) } }))
   follow_site_permissions(desk.sites)
   let clip = comma_host::install_clipboard(bridge)
   let res = resources_dir(w)
@@ -540,6 +592,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     match shell.point_ask { Some(pa) => pa.shutdown(); None => () }
     quick.leave_clock.stop()
     meeting_wake.stop()
+    preview_wake.stop()
     shell.voice_call.stop_session()
     voice_audio_ch.close()
     comma_net::register_voice_audio(None)
@@ -570,8 +623,11 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   os_sys.attach_location(loc_worker)
   let (point_worker, point_ctx) : (ui::Worker[PointCmd, PointEv], ui::WorkerCtx[PointCmd, PointEv]) = ui::Worker::pair()
   let point_hover_gen = AtomicInt::new(0)
-  let point_ask = install_point_ask(bridge, app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) }, point_worker, point_hover_gen, if mac { env_get(w, "COMMA_POINT_ASK").unwrap_or("Alt+Shift+Space") } else { "off" })
+  let pa_env = if mac { env_get(w, "COMMA_POINT_ASK").unwrap_or("").trim() } else { "" }
+  let point_ask = install_point_ask(bridge, app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) }, point_worker, point_hover_gen, if mac { if pa_env != "" { pa_env } else { comma_app_state::point_to_ask_default } } else { "off" })
+  point_ask.attach_station_host(station_host)
   shell.point_ask = Some(point_ask)
+  shell.point_ask_env_override = pa_env != "" && pa_env != "off"
   let _ = ui::on_before_frame(fn() { point_ask.sync_from_core() })
   bridge.on_shell(fn(e : comma_app_state::Effect) { if !os_sys.effect(e) { shell.effect(e) } })
   let (sound_worker, sound_ctx) : (ui::Worker[SoundCmd, SoundEv], ui::WorkerCtx[SoundCmd, SoundEv]) = ui::Worker::pair()
@@ -641,6 +697,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     spawn(s, fn() -> Unit { update_ctx.run_loop(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) { update_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { qc_leave_clock_run(qc_leave_clock_next(qc_leave_ch), fn() { qc_mono_ms() }, fn() { ui::wake_now() }) })
     spawn(s, fn() -> Unit { meeting_wake.run(fn() { ui::wake_now() }) })
+    spawn(s, fn() -> Unit { preview_wake.run(fn() { ui::wake_now() }) })
     spawn(s, fn() -> Unit {
       update_clock_run(update_clock, fn() { clock_monotonic_us() / 1000L }, fn() { ls_clock_now_ms() }, fn(ms : Int) { ls_sleep_ms(ms) }, fn() { ui::wake_now() })
     })
@@ -704,7 +761,14 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     }
     spawn(s, fn() -> Unit { files_ctx.run_loop(fn(cmd : comma_host::FilesCmd, emit : (comma_host::FilesEv) -> Unit) { comma_host::files_step_io(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { mac_ctx.run_loop(fn(cmd : MacCmd, emit : (MacEv) -> Unit) { mac_step(w, cmd, mac_reset_gen, emit) }) })
+    spawn(s, fn() -> Unit { discovery_ctx.run_loop(fn(cmd : DiscoveryCmd, emit : (DiscoveryEv) -> Unit) { discovery_step(w, cmd, emit) }) })
     nearby_run(w, s, nearby_ctxs)
+    if mac {
+      spawn(s, fn() -> Unit { notch_worker_run(w, notch_ctx) })
+      spawn(s, fn() -> Unit { file_card_worker_run(w, proactivity_fc_ctx) })
+      spawn(s, fn() -> Unit { sensor_worker_run(w, proactivity_sensor_ctx) })
+      spawn(s, fn() -> Unit { proactivity_api_worker_run(w, proactivity_api_ctx, opts.api(), place) })
+    }
     spawn(s, fn() -> Unit { cal_ctx.run_loop(fn(cmd : CalCmd, emit : (CalEv) -> Unit) { mini_calendar_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { audio_ctx.run_loop(fn(cmd : AudioCmd, emit : (AudioEv) -> Unit) { audio_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { audio_util_ctx.run_loop(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) { audio_util_step(w, cmd, emit) }) })
@@ -713,6 +777,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     spawn(s, fn() -> Unit { qc_ws_ctx.run_loop(fn(cmd : QcWsCmd, emit : (QcDictEv) -> Unit) { qc_ws_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { sound_ctx.run_loop(fn(cmd : SoundCmd, emit : (SoundEv) -> Unit) { sound_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { loc_ctx.run_loop(fn(cmd : LocCmd, emit : (LocEv) -> Unit) { loc_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { download_ctx.run_loop(fn(cmd : BrowserDownloadCmd, emit : (BrowserDownloadEv) -> Unit) { browser_download_step(cmd, emit) }) })
     spawn(s, fn() -> Unit { run_point_worker(point_ctx, point_hover_gen) })
     spawn(s, fn() -> Unit {
       let env = real_browser_import_env(w, desktop_os())
@@ -831,6 +896,18 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     desk_worker.close()
     mac_worker.close()
     cal_worker.close()
+    match shell.notch {
+      Some(nh) => nh.dispose()
+      None => ()
+    }
+    notch_worker.close()
+    match shell.proactivity {
+      Some(ph) => ph.dispose()
+      None => ()
+    }
+    proactivity_fc_worker.close()
+    proactivity_sensor_worker.close()
+    proactivity_api_worker.close()
     files.close()
     audio_worker.close()
     audio_util_worker.close()
@@ -840,6 +917,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     point_worker.close()
     loc_worker.close()
     browser_import_worker.close()
+    download_worker.close()
     update_clock.stop()
     updates.close()
     quit_go.close()

@@ -72,7 +72,7 @@ function sentence(
 }
 
 const english: ProactivityLabels = {
-  attach: "Attach",
+  attach: "Apply",
   copy: "Copy",
   dismiss: "Dismiss",
   attachUnavailable: "Changed — copy or drag in",
@@ -89,7 +89,7 @@ const english: ProactivityLabels = {
 };
 
 const chinese: ProactivityLabels = {
-  attach: "附到输入框",
+  attach: "应用",
   copy: "复制文件",
   dismiss: "关闭",
   attachUnavailable: "内容已变，请复制或拖入",
@@ -133,6 +133,7 @@ const englishSources: Record<AnchorType, string> = {
   drive: "Google Drive file",
   gmail: "Gmail thread",
   outlook: "Outlook thread",
+  desktop_note: "your note",
 };
 
 const chineseSources: Record<AnchorType, string> = {
@@ -146,6 +147,7 @@ const chineseSources: Record<AnchorType, string> = {
   drive: "Google 云端硬盘文件",
   gmail: "Gmail 邮件",
   outlook: "Outlook 邮件",
+  desktop_note: "你的本地笔记",
 };
 
 const englishFailures: Record<string, string> = {

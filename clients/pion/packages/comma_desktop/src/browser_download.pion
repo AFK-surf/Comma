@@ -1,0 +1,334 @@
+// The web view owns the transfer and the site's session. Only the desktop picks a directory
+// and a leaf. Invar checks them again at publish time and never replaces a file.
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "hostapi"
+import "ui"
+import "utf16"
+
+extern "C" fn comma_canonical_downloads_dir(out_len : Ptr) -> Ptr
+
+extern "C" fn comma_download_slot_taken(path : Ptr) -> Int
+
+fn download_slot_taken(path : String) -> Bool {
+  let taken = comma_download_slot_taken(path.as_cstr())
+  let _ = path.length()
+  taken != 0
+}
+
+fn canonical_downloads_dir() -> String {
+  let len = ptr_alloc(8L)
+  let p = comma_canonical_downloads_dir(len)
+  let n = ptr_read_i64(len, 0L)
+  ptr_free(len)
+  if ptr_is_null(p) { return "" }
+  let bytes = bytes_from_ptr(p, n.to_int())
+  comma_browser_free(p)
+  bytes_to_valid_utf8(bytes).unwrap_or("")
+}
+
+fn download_path(dir : String, name : String, os : DesktopOs) -> String {
+  let sep = if os == DesktopOs::Windows { "\\" } else { "/" }
+  if dir.ends_with(sep) { dir + name } else { dir + sep + name }
+}
+
+fn download_device(name : String) -> Bool {
+  // Match the Windows host's stem, including a space before the extension.
+  let mut i = 0
+  while i < name.length() && name.code_unit_at(i) != 0x20 && name.code_unit_at(i) != 0x2E {
+    i += 1
+  }
+  let stem = ascii_lower(name.slice(0, i).to_string())
+  if ["con", "prn", "aux", "nul", "conin$", "conout$"].contains(stem) { return true }
+  if !stem.starts_with("com") && !stem.starts_with("lpt") { return false }
+  let digit = stem.slice(3, stem.length()).to_string()
+  ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"].contains(digit)
+}
+
+// Invar already strips path components, controls and forbidden characters before the ask.
+// Its native destination check also refuses two adjacent dots anywhere in the leaf.
+fn download_leaf(suggested : String) -> String {
+  let mut name = suggested.trim(" .").to_string()
+  while name.contains("..") { name = name.replace("..", ".") }
+  if name == "" { return "download" }
+  if download_device(name) { "_" + name } else { name }
+}
+
+// The native name limit counts UTF-8 bytes. Windows also limits the staging path
+// in UTF-16 units. Cut at a whole character.
+fn download_prefix(s : String, bytes : Int, units : Int) -> String {
+  if bytes <= 0 || units <= 0 { return "" }
+  let mut end = 0
+  let mut used = 0
+  while end < s.length() {
+    let c = s.code_unit_at(end)
+    let width = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    used += (if width == 4 { 2 } else { 1 })
+    if end + width > bytes || used > units { break }
+    end += width
+  }
+  if end == s.length() { s } else { s.slice(0, end).to_string().trim(" .").to_string() }
+}
+
+fn download_candidate(name : String, number : Int, units : Int) -> String {
+  let suffix = if number == 1 { "" } else { " (\{number})" }
+  let mut dot = name.length() - 1
+  while dot > 0 && name.code_unit_at(dot) != 0x2E { dot -= 1 }
+  if dot > 0 {
+    let stem = name.slice(0, dot).to_string()
+    let tail = suffix + name.slice(dot, name.length()).to_string()
+    let candidate = fit_download(stem, tail, units)
+    if candidate != "" { return candidate }
+  }
+  // An early dot can leave no room for even one character of the stem.
+  // In that case shorten the whole name, keeping only the counter intact.
+  fit_download(name, suffix, units)
+}
+
+fn fit_download(stem : String, tail : String, units : Int) -> String {
+  let bytes = ui::browser_download_name_max - tail.length()
+  let room = units - utf16::len(tail)
+  let base = download_prefix(stem, bytes, room)
+  if base == "" { return "" }
+  // A cut can itself produce a device name.
+  let safe = if download_device(base) { "_" + download_prefix(base, bytes - 1, room - 1) } else { base }
+  safe + tail
+}
+
+///|
+/// A destination asked of the download worker: the ticket that answers it, the tab and its request, the page's
+/// name, and the reserved names (`download_key`s) when it was sent.
+pub enum BrowserDownloadCmd {
+  Resolve(Int, Int, Int, String, ImmArray[String])
+}
+
+///|
+/// The worker's answer: the ticket, the tab and its request, the canonical directory ("" none), the free leaf.
+pub enum BrowserDownloadEv {
+  Resolved(Int, Int, Int, String, Option[String])
+}
+
+// The canonical directory and a free leaf in it, off the render thread: both touch the disk (OneDrive, slow volumes,
+// scanners). `reserved` names are taken as well.
+fn download_resolve(dir_of : () -> String, exists : (String) -> Bool, suggested : String, reserved : ImmArray[String]) -> (String, Option[String]) {
+  let dir = dir_of()
+  let os = desktop_os()
+  let held : Map[String, Bool] = Map::new()
+  for k in reserved.to_array() {
+    held.set(k, true)
+  }
+  (dir, available_download(dir, suggested, os, fn(path) { held.get(download_key(path, os)) == Some(true) || exists(path) }))
+}
+
+///|
+/// The download worker's step, on its own thread.
+pub fn browser_download_step(cmd : BrowserDownloadCmd, emit : (BrowserDownloadEv) -> Unit,
+  dir~ : () -> String = canonical_downloads_dir,
+  exists~ : (String) -> Bool = download_slot_taken,
+) -> Unit {
+  match cmd {
+    BrowserDownloadCmd::Resolve(ticket, tab, id, suggested, reserved) => {
+      let (d, name) = download_resolve(dir, exists, suggested, reserved)
+      emit(BrowserDownloadEv::Resolved(ticket, tab, id, d, name))
+    }
+  }
+}
+
+// Asks are resolved one at a time, in order: each sees the names the ones before it reserved, so two downloads of
+// one name never get the same leaf. `active` is the ticket out on the worker (0 none); a result for another ticket
+// (an install before, a request cancelled or a tab closed meanwhile) is dropped.
+struct BrowserDownloads {
+  bridge : comma_bridge::Bridge
+  dir : () -> String
+  exists : (String) -> Bool
+  saved : (String, String) -> Unit
+  worker : Option[ui::Worker[BrowserDownloadCmd, BrowserDownloadEv]]
+  queue : Array[(Int, Int, String)]
+  mut active : Int
+  mut out_tab : Int
+  mut out_id : Int
+  mut out_gone : Bool
+}
+
+// Tickets across installs: an install's results never match another's.
+let download_tickets : Array[Int] = [0]
+
+// The install now, which a closed view's pending asks are dropped from.
+let browser_files : Array[BrowserDownloads] = []
+
+fn BrowserDownloads::new(bridge : comma_bridge::Bridge, dir : () -> String, exists : (String) -> Bool, saved : (String, String) -> Unit, worker : Option[ui::Worker[BrowserDownloadCmd, BrowserDownloadEv]]) -> BrowserDownloads {
+  let files = BrowserDownloads::{ bridge, dir, exists, saved, worker, queue: [], active: 0, out_tab: 0, out_id: 0, out_gone: false }
+  for old in browser_files {
+    match old.worker {
+      Some(w) => w.unbind()
+      None => ()
+    }
+  }
+  browser_files.clear()
+  browser_files.push(files)
+  match worker {
+    Some(w) => w.bind(fn(ev : BrowserDownloadEv) { files.receive(ev) })
+    None => ()
+  }
+  files
+}
+
+// Request IDs are local to a view. Destination names are shared across all open tabs.
+let browser_reserved : Map[String, Bool] = Map::new()
+
+fn download_key(path : String, os : DesktopOs) -> String {
+  if os == DesktopOs::Linux { path } else { utf16::to_lower(path) }
+}
+
+fn available_download(dir : String, suggested : String, os : DesktopOs, taken : (String) -> Bool) -> Option[String] {
+  if dir == "" { return None }
+  let name = download_leaf(suggested)
+  // Windows stages under \.invar-{GUID}\ and requires path length + 1 < MAX_PATH.
+  let limit = if os == DesktopOs::Windows {
+    260 - utf16::len(download_path(dir, "", os)) - 7 - 38 - 3
+  } else { ui::browser_download_name_max }
+  for number in 1..<1000 {
+    let leaf = download_candidate(name, number, limit)
+    if leaf == "" { return None }
+    if !taken(download_path(dir, leaf, os)) { return Some(leaf) }
+  }
+  None
+}
+
+fn release_download(v : BrowserView, id : Int) -> Option[(String, String)] {
+  let entry = v.downloads.get(id)
+  match entry {
+    Some((dir, name)) => {
+      let os = desktop_os()
+      browser_reserved.remove(download_key(download_path(dir, name, os), os))
+      v.downloads.remove(id)
+    }
+    None => ()
+  }
+  entry
+}
+
+fn download_failed(bridge : comma_bridge::Bridge, name : String) -> Unit {
+  bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+    comma_app::en_zh("This file can't be downloaded here", "无法在此下载该文件"), name, comma_app_state::NoticeTone::NoticeFailed)))
+}
+
+fn BrowserDownloads::ask(self : BrowserDownloads, v : BrowserView, id : Int, suggested : String) -> Unit {
+  self.queue.push((v.tab, id, suggested))
+  self.pump()
+}
+
+// (the next ask sent, unless one is out; with no worker each is resolved here)
+fn BrowserDownloads::pump(self : BrowserDownloads) -> Unit {
+  while self.active == 0 && self.queue.length() > 0 {
+    let (tab, id, suggested) = self.queue.remove(0)
+    let reserved : Array[String] = browser_reserved.keys()
+    match self.worker {
+      None => {
+        let (dir, name) = download_resolve(self.dir, self.exists, suggested, reserved.to_imm())
+        self.land(tab, id, dir, name)
+      }
+      Some(w) => {
+        download_tickets[0] = download_tickets[0] + 1
+        self.active = download_tickets[0]
+        self.out_tab = tab
+        self.out_id = id
+        self.out_gone = false
+        if !w.send(BrowserDownloadCmd::Resolve(self.active, tab, id, suggested, reserved.to_imm())) {
+          self.active = 0
+          self.land(tab, id, "", None)
+        }
+      }
+    }
+  }
+}
+
+fn BrowserDownloads::receive(self : BrowserDownloads, ev : BrowserDownloadEv) -> Unit {
+  match ev {
+    BrowserDownloadEv::Resolved(ticket, _, _, dir, name) => {
+      if ticket != self.active { return }
+      self.active = 0
+      if !self.out_gone {
+        self.land(self.out_tab, self.out_id, dir, name)
+      }
+      self.pump()
+    }
+  }
+}
+
+// (an ask's destination given to its view, if the view is still open)
+fn BrowserDownloads::land(self : BrowserDownloads, tab : Int, id : Int, dir : String, name : Option[String]) -> Unit {
+  let v = match browser_view_of(tab) {
+    Some(v) => v
+    None => return
+  }
+  match name {
+    None => {
+      v.view.download_answer(id, hostapi::DownloadChoice::Cancel)
+      download_failed(self.bridge, "")
+    }
+    Some(name) => {
+      let os = desktop_os()
+      browser_reserved.set(download_key(download_path(dir, name, os), os), true)
+      v.downloads.set(id, (dir, name))
+      v.view.download_answer(id, hostapi::DownloadChoice::SaveTo(dir, Some(name)))
+    }
+  }
+}
+
+// (asks of tab `tab`, or only its request `id`, no longer answered: the one out on the worker dropped as it returns;
+// whether any was still waiting)
+fn BrowserDownloads::forget(self : BrowserDownloads, tab : Int, id? : Int) -> Bool {
+  let keep : Array[(Int, Int, String)] = []
+  for q in self.queue {
+    let (t, i, _) = q
+    if t != tab || (match id { Some(x) => i != x; None => false }) {
+      keep.push(q)
+    }
+  }
+  let mut hit = keep.length() != self.queue.length()
+  self.queue.clear()
+  for q in keep {
+    self.queue.push(q)
+  }
+  if self.active != 0 && !self.out_gone && self.out_tab == tab && (match id { Some(x) => self.out_id == x; None => true }) {
+    self.out_gone = true
+    hit = true
+  }
+  hit
+}
+
+fn BrowserDownloads::on_event(self : BrowserDownloads, v : BrowserView, event : hostapi::DownloadEvent) -> Unit {
+  match event {
+    .Progress(_, _) => ()
+    .Cancelled(id) => {
+      let _ = self.forget(v.tab, id=id)
+      let _ = release_download(v, id)
+    }
+    .Completed(id) => match release_download(v, id) {
+      Some((dir, name)) => {
+        (self.saved)(dir, name)
+        self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+          comma_app::en_zh("Saved to Downloads", "已保存到“下载”"), name, comma_app_state::NoticeTone::NoticeDone)))
+      }
+      None => ()
+    }
+    .Failed(id, reason) => {
+      // (one that failed before its destination was given is told too, with no name yet)
+      let waiting = self.forget(v.tab, id=id)
+      match release_download(v, id) {
+        Some((_, name)) => {
+          hostapi::log("browser: download failed (" + reason + ")")
+          download_failed(self.bridge, name)
+        }
+        None => {
+          if waiting {
+            hostapi::log("browser: download failed (" + reason + ")")
+            download_failed(self.bridge, "")
+          }
+        }
+      }
+    }
+  }
+}

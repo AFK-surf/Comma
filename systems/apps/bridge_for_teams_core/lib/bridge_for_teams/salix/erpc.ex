@@ -1731,6 +1731,20 @@ defmodule BridgeForTeams.Salix.Erpc do
       )
 
   @impl true
+  def link_stillfail_station(tenant_id, target_group_id, source_group_id, device_id),
+    do:
+      call(
+        @stillfail_devices,
+        :link_swarm_station,
+        [tenant_id, target_group_id, source_group_id, device_id],
+        hint: target_group_id
+      )
+
+  @impl true
+  def list_tenant_stillfail_stations(tenant_id),
+    do: call(@stillfail_devices, :list_tenant_owned, [tenant_id], hint: tenant_id)
+
+  @impl true
   def remove_stillfail_station(group_id, device_id) do
     case call(@stillfail_devices, :remove, [group_id, device_id], hint: group_id) do
       :ok -> {:ok, :removed}
@@ -1936,6 +1950,10 @@ defmodule BridgeForTeams.Salix.Erpc do
   @impl true
   def update_schedule(schedule_id, attrs),
     do: call(@schedules, :update, [schedule_id, attrs], hint: schedule_id)
+
+  @impl true
+  def update_schedule_if(schedule_id, expected, attrs),
+    do: call(@schedules, :update_if, [schedule_id, expected, attrs], hint: schedule_id)
 
   defp pop_schedule_id(attrs) do
     case Map.pop(attrs, "id") do

@@ -1,0 +1,1043 @@
+// Lane F's file card on the render thread (1:1 with `proactivity-service.ts`'s `#onFocus`, `#evaluate`, `#showCard`,
+// `#awaitShown`, `#onHostEvent`, `#onCardAction`, `#follow`, `#hideCard` and `cardFrame`, and `labels.ts`'s file card
+// words). A focus the service read (`LaneFFocusNote`) waits out `stable_text_delay_ms` on the host's own timers
+// (`card_timers`, run by `drain`), `LaneFEngine` decides (T1 asked on `ProactivityApiWorker`, never blocking), the
+// card is shown through `FileCardHostState` (a cold host spawned and the line queued until `ready`) and released
+// unless its `shown` receipt comes within `SHOWN_RECEIPT_TIMEOUT_MS`; a receipt is charged once per 60 s (`#charged`).
+// Apply runs `ProactivityHost::apply_file_paste` on the sensor worker. Any change of focus, privacy, account, settings
+// or sensor state cancels the decision in flight and hides the card at once.
+
+import "comma_protocol"
+import "json"
+
+///|
+/// A file card leaves by itself after this long (`CARD_AUTO_DISMISS_MS`).
+pub let CARD_AUTO_DISMISS_MS : Int64 = 10_000L
+
+///|
+/// The same file in the same window charges the daily budget again only after this long (`REPEAT_SHOW_FREE_MS`).
+pub let REPEAT_SHOW_FREE_MS : Int64 = 60_000L
+
+///|
+/// Without its `shown` receipt by then, a card is released without charging the budget (`SHOWN_RECEIPT_TIMEOUT_MS`).
+pub let SHOWN_RECEIPT_TIMEOUT_MS : Int64 = 1_500L
+
+///|
+pub let MAX_CHARGED_REMEMBERED : Int = 64
+
+///|
+/// The thread types the ranker may read (`READABLE_THREAD_TYPES`).
+pub fn readable_thread_types() -> Array[String] {
+  ["slack", "feishu", "lark", "gmail", "outlook", "github", "linear"]
+}
+
+///|
+/// The readable thread a window's anchor URL names (`readableThread`): a strong anchor the server accepts, of a type
+/// the ranker may read.
+pub fn readable_thread(url : Option[String]) -> Option[ThreadAnchor] {
+  let u = match url {
+    Some(u) if u != "" => u
+    _ => return None
+  }
+  match parse_strong_anchor(u) {
+    AnchorParse::Accepted(a) => {
+      let t = a.anchor_type.to_wire()
+      if fits_anchor_key(t, a.key) && readable_thread_types().contains(t) {
+        Some(ThreadAnchor::{ anchor_type: t, key: a.key })
+      } else {
+        None
+      }
+    }
+    AnchorParse::Rejected(_) => None
+  }
+}
+
+///|
+/// Where the card stands (`cardFrame`): the window for a thread a non-allowlisted app shows, else the field.
+pub fn card_frame(focus : SensorFocus) -> Option[SensorRect] {
+  if focus.veto == Some(SensorVeto::NotAllowlisted) {
+    match focus.window { Some(w) => w.frame; None => None }
+  } else {
+    match focus.element { Some(e) => e.frame; None => None }
+  }
+}
+
+///|
+/// `frame` cut to `window` (`withinWindow`); `frame` itself when they do not meet.
+pub fn within_window(frame : SensorRect, window : Option[SensorRect]) -> SensorRect {
+  let w = match window {
+    Some(w) => w
+    None => return frame
+  }
+  let x = if frame.x > w.x { frame.x } else { w.x }
+  let y = if frame.y > w.y { frame.y } else { w.y }
+  let right = if frame.x + frame.width < w.x + w.width { frame.x + frame.width } else { w.x + w.width }
+  let bottom = if frame.y + frame.height < w.y + w.height { frame.y + frame.height } else { w.y + w.height }
+  let width = right - x
+  let height = bottom - y
+  if width > 0.0 && height > 0.0 {
+    SensorRect::{ x, y, width, height }
+  } else {
+    frame
+  }
+}
+
+// `\p{P}`, `\p{Z}` and white space (`substance`'s class): ASCII punctuation (not `$+<=>^`|~`, which are symbols),
+// Latin-1, general, CJK, fullwidth and small-form punctuation, and every space separator.
+fn is_punct_or_space_cp(cp : Int) -> Bool {
+  if cp <= 0x7F {
+    return cp == 0x20 ||
+      (cp >= 0x09 && cp <= 0x0D) ||
+      (cp >= 0x21 && cp <= 0x23) ||
+      (cp >= 0x25 && cp <= 0x2A) ||
+      (cp >= 0x2C && cp <= 0x2F) ||
+      cp == 0x3A ||
+      cp == 0x3B ||
+      cp == 0x3F ||
+      cp == 0x40 ||
+      (cp >= 0x5B && cp <= 0x5D) ||
+      cp == 0x5F ||
+      cp == 0x7B ||
+      cp == 0x7D
+  }
+  cp == 0x85 ||
+  cp == 0xA0 ||
+  cp == 0xA1 ||
+  cp == 0xA7 ||
+  cp == 0xAB ||
+  cp == 0xB6 ||
+  cp == 0xB7 ||
+  cp == 0xBB ||
+  cp == 0xBF ||
+  cp == 0x1680 ||
+  (cp >= 0x2000 && cp <= 0x200A) ||
+  (cp >= 0x2010 && cp <= 0x2029) ||
+  (cp >= 0x202F && cp <= 0x2043) ||
+  (cp >= 0x2045 && cp <= 0x2051) ||
+  (cp >= 0x2053 && cp <= 0x205F) ||
+  (cp >= 0x3000 && cp <= 0x3003) ||
+  (cp >= 0x3008 && cp <= 0x3011) ||
+  (cp >= 0x3014 && cp <= 0x301F) ||
+  cp == 0x3030 ||
+  cp == 0x303D ||
+  cp == 0x30A0 ||
+  cp == 0x30FB ||
+  (cp >= 0xFE10 && cp <= 0xFE19) ||
+  (cp >= 0xFE30 && cp <= 0xFE52) ||
+  (cp >= 0xFE54 && cp <= 0xFE61) ||
+  cp == 0xFE63 ||
+  cp == 0xFE68 ||
+  cp == 0xFE6A ||
+  cp == 0xFE6B ||
+  (cp >= 0xFF01 && cp <= 0xFF03) ||
+  (cp >= 0xFF05 && cp <= 0xFF0A) ||
+  (cp >= 0xFF0C && cp <= 0xFF0F) ||
+  cp == 0xFF1A ||
+  cp == 0xFF1B ||
+  cp == 0xFF1F ||
+  cp == 0xFF20 ||
+  (cp >= 0xFF3B && cp <= 0xFF3D) ||
+  cp == 0xFF3F ||
+  cp == 0xFF5B ||
+  cp == 0xFF5D ||
+  (cp >= 0xFF5F && cp <= 0xFF65)
+}
+
+///|
+/// `text` without punctuation and spacing (`substance`): what a ranked card was judged on.
+pub fn lane_f_substance(text : String) -> String {
+  let kept : Array[Int] = []
+  for cp in proactivity_decode_codepoints(text) {
+    if !is_punct_or_space_cp(cp) {
+      kept.push(cp)
+    }
+  }
+  proactivity_encode_codepoints(kept)
+}
+
+///|
+/// Whether a card for `file_name` still fits `text` (`cardFitsText`): a length Lane F reads, no refusal, and one
+/// explicit mention that names this file.
+pub fn card_fits_text(file_name : String, text : String) -> Bool {
+  let length = proactivity_decode_codepoints(text.trim().to_string()).length()
+  if length < MIN_TEXT_CHARS || length > MAX_TEXT_CHARS {
+    return false
+  }
+  if has_hard_refusal(text) {
+    return false
+  }
+  let mention = parse_file_mention(text)
+  mention.has_explicit_mention &&
+  mention.mention_count <= 1 &&
+  mention.targets.length() <= 1 &&
+  file_matches_targets(file_name, text, mention.targets)
+}
+
+///|
+/// A folder macOS asks the person about before a read (`inAskingFolder`): no thumbnail there unless the file is T0.
+pub fn in_asking_folder(path : String, home_directory : String) -> Bool {
+  path.starts_with(home_directory + "/Desktop/") ||
+  path.starts_with(home_directory + "/Documents/") ||
+  path.starts_with(home_directory + "/Library/Mobile Documents/") ||
+  path.starts_with("/Volumes/")
+}
+
+fn show_block_wire(r : ShowBlockReason) -> String {
+  match r {
+    ShowBlockReason::Muted => "muted"
+    ShowBlockReason::Cooldown => "cooldown"
+    ShowBlockReason::DailyLimit => "daily_limit"
+  }
+}
+
+fn same_rect(a : Option[SensorRect], b : Option[SensorRect]) -> Bool {
+  match (a, b) {
+    (Some(x), Some(y)) => x == y
+    (None, None) => true
+    _ => false
+  }
+}
+
+// --- File card words (`labels.ts` `proactivityLabels`) -----------------------------------------------------------
+
+///|
+pub struct FileCardLabels {
+  pub is_zh : Bool
+  pub attach : String
+  pub copy : String
+  pub dismiss : String
+  pub attach_unavailable : String
+}
+
+///|
+pub fn file_card_labels(locale : String) -> FileCardLabels {
+  if comma_protocol::ascii_lower(locale).starts_with("zh") {
+    FileCardLabels::{ is_zh: true, attach: "应用", copy: "复制文件", dismiss: "关闭", attach_unavailable: "内容已变，请复制或拖入" }
+  } else {
+    FileCardLabels::{ is_zh: false, attach: "Apply", copy: "Copy", dismiss: "Dismiss", attach_unavailable: "Changed — copy or drag in" }
+  }
+}
+
+// (the kind of sentence a source takes: `sources[source][0]`)
+fn card_source_kind(source : Option[HotFileSource]) -> String {
+  match source {
+    Some(HotFileSource::Screenshot) => "screenshot"
+    Some(HotFileSource::DownloadComplete) => "download"
+    Some(HotFileSource::ClipboardFileUrl) => "copy"
+    Some(HotFileSource::AxDocument) => "open"
+    _ => "save"
+  }
+}
+
+///|
+/// Where the file came from, in the card's words (`labels.source`).
+pub fn FileCardLabels::source(self : FileCardLabels, source : Option[HotFileSource]) -> String {
+  match source {
+    Some(HotFileSource::Screenshot) => if self.is_zh { "截图" } else { "Screenshot" }
+    Some(HotFileSource::DownloadComplete) => if self.is_zh { "下载" } else { "Downloads" }
+    Some(HotFileSource::ClipboardFileUrl) => if self.is_zh { "已复制" } else { "Copied" }
+    Some(HotFileSource::CommaAttachment) => "Comma"
+    Some(HotFileSource::AxDocument) => if self.is_zh { "已打开的文稿" } else { "Open document" }
+    _ => if self.is_zh { "最近的文件" } else { "Recent file" }
+  }
+}
+
+// (`Math.round` of a non-negative quotient)
+fn round_div(n : Int64, d : Int64) -> Int64 {
+  (n + d / 2L) / d
+}
+
+///|
+/// How long ago, short (`labels.age`).
+pub fn FileCardLabels::age(self : FileCardLabels, ms : Int64) -> String {
+  let (sec, min, hour, day) = if self.is_zh {
+    (" 秒前", " 分钟前", " 小时前", " 天前")
+  } else {
+    ("s ago", "m ago", "h ago", "d ago")
+  }
+  let s = round_div(if ms > 0L { ms } else { 0L }, 1000L)
+  if s < 60L {
+    return s.to_string() + sec
+  }
+  let m = round_div(s, 60L)
+  if m < 60L {
+    return m.to_string() + min
+  }
+  let h = round_div(m, 60L)
+  if h < 48L {
+    h.to_string() + hour
+  } else {
+    round_div(h, 24L).to_string() + day
+  }
+}
+
+///|
+/// Why this card (`labels.reason`): the name typed (T0-B), the ranker's pick (T1), or where the file came from and when.
+pub fn FileCardLabels::reason(self : FileCardLabels, via : LaneFVia, source : Option[HotFileSource], age_ms : Int64) -> String {
+  match via {
+    LaneFVia::T0B => return if self.is_zh { "匹配你输入的文件名" } else { "Matches the name you typed" }
+    LaneFVia::T1 => return if self.is_zh { "适合这条消息" } else { "Suggested for this message" }
+    LaneFVia::T0A => ()
+  }
+  let kind = card_source_kind(source)
+  let n = if age_ms < 60_000L {
+    0L
+  } else {
+    let r = round_div(age_ms, 60_000L)
+    if r < 1L { 1L } else { r }
+  }
+  if self.is_zh {
+    if n == 0L {
+      match kind {
+        "screenshot" => "刚截的图"
+        "download" => "刚下载"
+        "copy" => "刚复制"
+        "open" => "已打开的文稿"
+        _ => "刚保存"
+      }
+    } else {
+      let ns = n.to_string()
+      match kind {
+        "screenshot" => ns + " 分钟前的截图"
+        "download" => ns + " 分钟前下载"
+        "copy" => ns + " 分钟前复制"
+        "open" => "已打开的文稿"
+        _ => ns + " 分钟前保存"
+      }
+    }
+  } else if n == 0L {
+    match kind {
+      "screenshot" => "Screenshot just taken"
+      "download" => "Downloaded just now"
+      "copy" => "Copied just now"
+      "open" => "Open document"
+      _ => "Saved just now"
+    }
+  } else {
+    let unit = n.to_string() + (if n == 1L { " minute" } else { " minutes" }) + " ago"
+    match kind {
+      "screenshot" => "Screenshot " + unit
+      "download" => "Downloaded " + unit
+      "copy" => "Copied " + unit
+      "open" => "Open document"
+      _ => "Saved " + unit
+    }
+  }
+}
+
+// --- The card on screen (`VisibleCard`) -------------------------------------------------------------------------
+
+///|
+/// The file card shown or waiting for its `shown` receipt (`VisibleCard`).
+pub struct VisibleCard {
+  pub binding : ShownCardBinding
+  pub via : LaneFVia
+  pub dismiss_key : DismissKey
+  pub app_name : String
+  pub mut mode : FileCardActionMode
+  pub mut shown : Bool
+  pub settled_at_ms : Int64
+  pub last_key_at_ms : Int64
+  pub mut anchor_rect : SensorRect
+  pub mut placement : Option[FileCardPlacement]
+  mut cancel_timer : Option[() -> Unit]
+}
+
+///|
+/// The card on screen, if any.
+pub fn ProactivityHost::visible_card(self : ProactivityHost) -> Option[VisibleCard] {
+  self.card
+}
+
+fn ProactivityHost::is_current_card(self : ProactivityHost, card : VisibleCard) -> Bool {
+  match self.card {
+    Some(c) => c.binding.card_id == card.binding.card_id
+    None => false
+  }
+}
+
+fn ProactivityHost::send_card_host(self : ProactivityHost, cmd : MainToFileCardHost) -> Unit {
+  self.apply_file_card_effects(self.service.file_card_host.send(cmd))
+}
+
+fn ProactivityHost::card_labels(self : ProactivityHost) -> FileCardLabels {
+  file_card_labels(self.service.cfg.locale)
+}
+
+// --- Policy, epochs and the decision in flight ------------------------------------------------------------------
+
+///|
+/// Whether the file card may read and show at all (`#policyAllows`).
+pub fn ProactivityHost::lane_f_policy_allows(self : ProactivityHost) -> Bool {
+  let c = self.service.cfg
+  let env = self.service.environment
+  self.service.supported &&
+  self.service.want_sensor() &&
+  self.service.sensor_running &&
+  (c.file_local_match_enabled || c.file_cloud_rank_enabled) &&
+  self.ax_granted &&
+  !env.locked &&
+  env.session_active &&
+  !env.screen_sharing
+}
+
+fn ProactivityHost::lane_f_side_effect_ok(self : ProactivityHost, epoch : Int) -> Bool {
+  epoch == self.lane_f_policy_epoch && self.lane_f_policy_allows() && self.lane_f_eligible
+}
+
+// (`#cancelInFlightDecision`: a newer moment, or none, owns what was being decided)
+fn ProactivityHost::lane_f_cancel_in_flight(self : ProactivityHost) -> Unit {
+  self.decision_seq += 1
+  match self.cancel_debounce {
+    Some(cancel) => cancel()
+    None => ()
+  }
+  self.cancel_debounce = None
+  self.lane_f.abort_in_flight()
+}
+
+// (`#invalidate`: consent, privacy, identity or sensor state changed)
+fn ProactivityHost::lane_f_invalidate(self : ProactivityHost) -> Unit {
+  self.lane_f_policy_epoch += 1
+  self.lane_f_cancel_in_flight()
+}
+
+fn ProactivityHost::lane_f_guard(self : ProactivityHost) -> DecisionGuard {
+  DecisionGuard::{
+    auth_epoch: self.service.governance.auth_epoch,
+    context_epoch: self.service.tracker.current_epoch(),
+    window_id: match self.lane_f_last_focus {
+      Some(f) => match f.window { Some(w) => match w.window_id { Some(id) => Some(id.to_int64()); None => None }; None => None }
+      None => None
+    },
+    input_text_hash: input_text_hash(self.lane_f_last_text),
+  }
+}
+
+fn ProactivityHost::card_excluded(self : ProactivityHost, card : VisibleCard) -> Bool {
+  let cfg = self.service.cfg
+  if cfg.blocked_app_bundle_ids.contains(card.binding.app_bundle_id) {
+    return true
+  }
+  let title = match card.binding.focus_at_show.window { Some(w) => w.title.unwrap_or(""); None => "" }
+  for p in cfg.blocked_window_patterns {
+    if window_excluded(p, title) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Settings changed (`applySettings`): the service follows them; a change ends the decision in flight, and a card the
+/// new settings no longer allow (off, paused, the app or window now blocked, ranked cards turned off) goes at once.
+pub fn ProactivityHost::apply_config(self : ProactivityHost, next : ProactivityConfig) -> Unit {
+  let changed = self.service.cfg != next
+  self.apply_service_effects(self.service.sync_config(next))
+  if changed {
+    self.lane_f_invalidate()
+  }
+  match self.card {
+    Some(card) =>
+      if !self.lane_f_policy_allows() || self.card_excluded(card) || (card.via == LaneFVia::T1 && !next.file_cloud_rank_enabled) {
+        self.hide_card("settings_changed")
+      }
+    None => ()
+  }
+}
+
+// (the sensor stopped or ended, the account changed: nothing in flight, no card, the moment forgotten)
+fn ProactivityHost::lane_f_stop(self : ProactivityHost, reason : String) -> Unit {
+  self.lane_f_invalidate()
+  self.hide_card(reason)
+  self.lane_f_eligible = false
+}
+
+fn ProactivityHost::lane_f_reset_context(self : ProactivityHost) -> Unit {
+  self.lane_f_last_focus = None
+  self.lane_f_last_text = ""
+  self.pending_copy = None
+  let waiting = self.file_decides.copy()
+  self.file_decides.clear()
+  for w in waiting {
+    (w.1)(None)
+  }
+}
+
+// --- `#onFocus` and `#onFocusMoved` ------------------------------------------------------------------------------
+
+///|
+/// Takes what the service's last focus left for the file card and runs `#onFocus` on it.
+pub fn ProactivityHost::lane_f_take_focus(self : ProactivityHost, now_ms : Int64) -> Unit {
+  let note = match self.service.lane_f_note {
+    Some(n) => n
+    None => return
+  }
+  self.service.lane_f_note = None
+  if !self.service.sensor_running {
+    return
+  }
+  // Lane F is for signed-in members only, and nothing is read while paused.
+  if self.service.cfg.session_id == "" || self.service.cfg.paused {
+    self.lane_f_cancel_in_flight()
+    self.hide_card("signed_out")
+    self.lane_f_last_text = ""
+    return
+  }
+  match note {
+    LaneFFocusNote::Held => {
+      self.lane_f_cancel_in_flight()
+      self.lane_f_eligible = false
+      self.hide_card("context_changed")
+    }
+    LaneFFocusNote::Seen(seen) => self.lane_f_on_focus(seen, now_ms)
+  }
+}
+
+fn ProactivityHost::lane_f_on_focus(self : ProactivityHost, seen : LaneFFocusSeen, now_ms : Int64) -> Unit {
+  let raw = seen.raw
+  let focus = seen.focus
+  // The sensor vetoes browser composers before reading a field: only a window can host a thread's card.
+  let browser_thread = seen.veto == Some(VetoReason::FromSensor(SensorVeto::NotAllowlisted)) &&
+    seen.thread_anchor.is_some() &&
+    (match raw.app { Some(a) => browser_bundle_ids().contains(a.bundle_id); None => false }) &&
+    (match raw.window {
+      Some(w) => w.window_id.is_some() && (match w.frame { Some(f) => f.width > 0.0 && f.height > 0.0; None => false })
+      None => false
+    })
+  let eligible = seen.veto.is_none() || browser_thread
+  let was_eligible = self.lane_f_eligible
+  self.lane_f_eligible = eligible
+  // A focus that stops being eligible ends whatever was in flight for it.
+  if was_eligible && !eligible {
+    self.lane_f_invalidate()
+  }
+  let previous_text = self.lane_f_last_text
+  self.lane_f_last_focus = Some(focus)
+  let text = match focus.element { Some(e) => e.value.unwrap_or(""); None => "" }
+  if text != previous_text || (seen.thread_anchor.is_some() && seen.context_changed) {
+    self.lane_f_last_change_at_ms = now_ms
+  }
+  self.lane_f_last_text = text
+  // A long text already in a box this focus found, or a jump of 200+ characters, is pasted text or a draft: local only.
+  if seen.veto.is_none() &&
+    (if seen.context_changed { text.length() > BULK_PASTE_CHARS } else { looks_like_bulk_paste(previous_text, text) }) {
+    self.local_only_epoch = self.service.tracker.current_epoch()
+  }
+  // Only a new context, a new text or a box that just became eligible starts a new decision.
+  let new_moment = seen.context_changed || text != previous_text || !was_eligible || !eligible
+  if new_moment {
+    self.lane_f_cancel_in_flight()
+  }
+  // A card leaves with its moment; one that still fits follows its field.
+  match self.card {
+    Some(card) => {
+      let win = match focus.window { Some(w) => w.window_id; None => None }
+      if seen.context_changed || !eligible || win != Some(card.binding.window_id) {
+        self.hide_card(if seen.context_changed { "context_changed" } else { "vetoed" })
+      } else if has_hard_refusal(text) {
+        self.hide_card("intent_changed")
+      } else if card.via == LaneFVia::T1 {
+        // A ranked card stays only through spacing and punctuation.
+        let shown_text = match card.binding.focus_at_show.element { Some(e) => e.value.unwrap_or(""); None => "" }
+        if lane_f_substance(text) != lane_f_substance(shown_text) {
+          self.hide_card("text_changed")
+        } else {
+          self.follow_card(card, focus)
+        }
+      } else if !card_fits_text(card.binding.file_name, text) {
+        self.hide_card("target_changed")
+      } else {
+        self.follow_card(card, focus)
+      }
+    }
+    None => ()
+  }
+  if !new_moment || !eligible || !self.lane_f_policy_allows() {
+    return
+  }
+  if self.card.is_some() {
+    return
+  }
+  let allow_short = browser_thread && (seen.context_changed || !was_eligible)
+  let entry = lane_f_entry(text, allow_short~)
+  if entry == LaneFEntry::Length {
+    return
+  }
+  let last_key_at_ms = self.lane_f_last_change_at_ms
+  let thread_anchor = seen.thread_anchor
+  self.cancel_debounce = Some(self.card_timers.set(stable_text_delay_ms(focus), fn() {
+    self.cancel_debounce = None
+    if entry == LaneFEntry::Evaluate {
+      self.lane_f_evaluate(focus, last_key_at_ms, thread_anchor)
+    }
+  }))
+}
+
+///|
+/// `focus_moved` (`#onFocusMoved`): the decision in flight ends; a card shown for another focus goes.
+pub fn ProactivityHost::lane_f_focus_moved(self : ProactivityHost, focus_change_epoch : Int) -> Unit {
+  if !self.service.sensor_running {
+    return
+  }
+  self.lane_f_cancel_in_flight()
+  match self.card {
+    Some(card) if card.binding.focus_at_show.focus_change_epoch != focus_change_epoch => self.hide_card("context_changed")
+    _ => ()
+  }
+}
+
+// --- `#evaluate` ------------------------------------------------------------------------------------------------
+
+fn ProactivityHost::log_eval(self : ProactivityHost, bundle_id : String, decision : String, via_or_reason : String) -> Unit {
+  let at = (self.now_ms)()
+  self.lane_f.last_eval = Some(LaneFEvalDiag::{
+    decision,
+    reason: proactivity_diag_clip(via_or_reason, 64),
+    at_ms: if at < 0L { 0L } else { at },
+  })
+  // (status only: the app, `eligible` = shown, and the via or the reason; never text, paths, titles or URLs)
+  match self.on_log_diag {
+    Some(cb) =>
+      cb(ProactivityDiag::{
+        event: "evaluate",
+        bundle_id: Some(proactivity_diag_clip(bundle_id, 255)),
+        role: None,
+        veto: None,
+        eligible: decision == "show",
+        reason: Some(proactivity_diag_clip(via_or_reason, 64)),
+      })
+    None => ()
+  }
+}
+
+fn ProactivityHost::lane_f_evaluate(
+  self : ProactivityHost,
+  focus : SensorFocus,
+  last_key_at_ms : Int64,
+  thread_anchor : Option[ThreadAnchor],
+) -> Unit {
+  let cfg = self.service.cfg
+  let app = match focus.app {
+    Some(a) => a
+    None => return
+  }
+  let window_id = match focus.window { Some(w) => w.window_id; None => None }
+  let frame = match card_frame(focus) {
+    Some(f) if window_id.is_some() => f
+    _ => return self.log_eval(app.bundle_id, "abstain", if window_id.is_none() { "no_window_id" } else { "no_frame" })
+  }
+  let wid = window_id.unwrap_or(0)
+  let text = match focus.element { Some(e) => e.value.unwrap_or(""); None => "" }
+  let settled_at_ms = (self.now_ms)()
+  let dguard = self.lane_f_guard()
+  let policy_epoch = self.lane_f_policy_epoch
+  let seq = self.decision_seq
+  let current = fn() -> Bool {
+    seq == self.decision_seq && self.lane_f_side_effect_ok(policy_epoch) && self.lane_f_guard() == dguard
+  }
+  if dguard.input_text_hash != input_text_hash(text) || !current() {
+    return
+  }
+  let abstain = fn(reason : String) { self.log_eval(app.bundle_id, "abstain", reason) }
+  match self.service.governance.show_blocked(app.bundle_id, settled_at_ms) {
+    Some(r) => return abstain(show_block_wire(r))
+    None => ()
+  }
+  if self.service.arbiter.explicit_active() {
+    return abstain("explicit_surface")
+  }
+  let browser_key = if focus.veto == Some(SensorVeto::NotAllowlisted) {
+    match thread_anchor { Some(t) => Some(t.key); None => None }
+  } else {
+    None
+  }
+  let key = scope_key(focus, dguard.auth_epoch, dguard.context_epoch, browser_thread=browser_key)
+  let peer = peer_hash(focus)
+  let dismissal = fn(path : String) -> DismissKey {
+    DismissKey::{ auth_epoch: dguard.auth_epoch, app_bundle_id: app.bundle_id, peer_hash: peer, canonical_path: path, window_id: Some(wid) }
+  }
+  let input = LaneFInput::{
+    anchor: thread_anchor,
+    text,
+    app_bundle_id: app.bundle_id,
+    place_labels: [app.bundle_id],
+    scope_key: key,
+    settled_at_ms,
+    settled_at_mono_ms: Some(settled_at_ms),
+    decision_guard: dguard,
+    is_guard_current: fn(_g : DecisionGuard) { current() },
+    is_dismissed: fn(path : String) { self.service.governance.is_dismissed(dismissal(path), (self.now_ms)()) },
+    local_only: self.local_only_epoch == dguard.context_epoch,
+    local_match_enabled: cfg.file_local_match_enabled,
+    cloud_rank_enabled: cfg.file_cloud_rank_enabled,
+    // (the live switch, not the one the decision started with)
+    may_call_cloud: Some(fn() { current() && self.service.cfg.file_cloud_rank_enabled }),
+    aborted: Some(fn() { seq != self.decision_seq }),
+  }
+  self.lane_f.decide(input, fn(decision : LaneFDecision) {
+    let (via, candidate) = match decision {
+      LaneFDecision::Abstain(reason, _) => return abstain(reason)
+      LaneFDecision::Show(via, c) => (via, c)
+    }
+    if !current() || self.card.is_some() {
+      return abstain("context_moved")
+    }
+    if via != LaneFVia::T1 && !self.service.cfg.file_local_match_enabled {
+      return
+    }
+    let file = candidate.file
+    let is_image = is_thumbnail_candidate(file.ext)
+    // A thumbnail reads the image: only a T0 file gets one in a folder macOS asks about.
+    let readable = file.tier == HotFileTier::T0 || !in_asking_folder(file.path, self.home_directory)
+    let thumbnail = if is_image && readable { (self.thumbnail_probe)(file.path) } else { None }
+    if via == LaneFVia::T1 && (self.now_ms)() - settled_at_ms > LANE_F_T1_BUDGET_MS {
+      return abstain("t1_late")
+    }
+    let dismiss_key = dismissal(file.path)
+    if !self.can_commit_show(seq, policy_epoch, dismiss_key) || !current() {
+      return
+    }
+    let (verdict, preempt) = self.service.arbiter.request_file_card()
+    if verdict == ArbiterVerdict::Suppressed {
+      return abstain("explicit_surface")
+    }
+    if preempt {
+      let out : Array[ProactivityEffect] = []
+      self.service.hide_overlay(true, out)
+      self.apply_service_effects(out)
+    }
+    let element_role = match focus.element { Some(e) => e.role; None => None }
+    let adapter = match focus.element {
+      Some(_) => verified_paste_adapter(self.paste_adapters, app.bundle_id, element_role, app.app_version)
+      None => None
+    }
+    self.card_seq += 1
+    let card_id = "pf-" + dguard.auth_epoch.to_string() + "-" + self.card_seq.to_string()
+    let now = (self.now_ms)()
+    let latest = self.lane_f_last_focus.unwrap_or(focus)
+    let anchor = card_frame(latest).unwrap_or(frame)
+    let placement = card_placement_for(latest)
+    let card = VisibleCard::{
+      binding: ShownCardBinding::{
+        card_id,
+        path: file.path,
+        file_name: file.file_name,
+        stat: candidate.stat,
+        scope_key: key,
+        window_id: wid,
+        pid: app.pid,
+        app_bundle_id: app.bundle_id,
+        element_hash: focus.element_hash,
+        clipboard_change_count: self.safe_paster.clipboard_change_count(),
+        focus_at_show: focus,
+        auth_epoch_at_show: dguard.auth_epoch,
+      },
+      via,
+      dismiss_key,
+      app_name: app.name,
+      mode: if adapter.is_some() { FileCardActionMode::Attach } else { FileCardActionMode::CopyOrDrag },
+      shown: false,
+      settled_at_ms,
+      last_key_at_ms,
+      anchor_rect: match placement {
+        Some(_) => within_window(anchor, match latest.window { Some(w) => w.frame; None => None })
+        None => anchor
+      },
+      placement,
+      cancel_timer: None,
+    }
+    self.log_eval(app.bundle_id, "show", via.to_wire())
+    let last_source = if file.sources.length() > 0 { Some(file.sources[file.sources.length() - 1]) } else { None }
+    self.show_card(card, last_source, now - file.last_seen_ms, file.ext, if is_image { "image" } else { "file" }, thumbnail)
+  })
+}
+
+// Repeats the synchronous guards after the asynchronous work (`#canCommitShow`).
+fn ProactivityHost::can_commit_show(self : ProactivityHost, seq : Int, policy_epoch : Int, key : DismissKey) -> Bool {
+  let now = (self.now_ms)()
+  seq == self.decision_seq &&
+  self.lane_f_side_effect_ok(policy_epoch) &&
+  self.card.is_none() &&
+  !self.service.governance.is_dismissed(key, now) &&
+  self.service.governance.show_blocked(key.app_bundle_id, now).is_none()
+}
+
+// --- `#showCard`, `#awaitShown`, `#follow`, `#hideCard` ---------------------------------------------------------
+
+fn ProactivityHost::show_card(
+  self : ProactivityHost,
+  card : VisibleCard,
+  source : Option[HotFileSource],
+  age_ms : Int64,
+  ext : String,
+  file_kind : String,
+  thumbnail : Option[String],
+) -> Unit {
+  let labels = self.card_labels()
+  self.card = Some(card)
+  let b = card.binding
+  self.send_card_host(MainToFileCardHost::Show(FileCardShow::{
+    card_id: b.card_id,
+    file_name: b.file_name,
+    file_extension: comma_protocol::ascii_upper(ext),
+    file_kind,
+    file_path: b.path,
+    reason: labels.reason(card.via, source, age_ms),
+    source_label: labels.source(source),
+    age_label: labels.age(age_ms),
+    thumbnail_png_base64: thumbnail,
+    action_mode: card.mode,
+    primary_action_label: if card.mode == FileCardActionMode::Attach { labels.attach } else { labels.copy },
+    anchor_rect: card.anchor_rect,
+    placement: card.placement,
+    target_window_number: b.window_id,
+    appearance: self.service.cfg.appearance,
+    preview: None,
+    dismiss_label: Some(labels.dismiss),
+    auto_dismiss_ms: Some(CARD_AUTO_DISMISS_MS.to_int()),
+  }))
+  // A missing receipt releases the card without charging the budget (`#awaitShown`).
+  if self.is_current_card(card) {
+    card.cancel_timer = Some(self.card_timers.set(SHOWN_RECEIPT_TIMEOUT_MS, fn() {
+      if self.is_current_card(card) && !card.shown {
+        self.hide_card("no_receipt")
+      }
+    }))
+  }
+}
+
+fn ProactivityHost::follow_card(self : ProactivityHost, card : VisibleCard, focus : SensorFocus) -> Unit {
+  let bx = match card_frame(focus) {
+    Some(f) => f
+    None => return
+  }
+  let placement = card_placement_for(focus)
+  let frame = match placement {
+    Some(_) => within_window(bx, match focus.window { Some(w) => w.frame; None => None })
+    None => bx
+  }
+  let avoid_now = match card.placement { Some(p) => p.avoid_rect; None => None }
+  let avoid_next = match placement { Some(p) => p.avoid_rect; None => None }
+  if card.anchor_rect == frame && same_rect(avoid_now, avoid_next) {
+    return
+  }
+  card.anchor_rect = frame
+  card.placement = placement
+  self.send_card_host(MainToFileCardHost::Reposition(card.binding.card_id, frame, placement))
+}
+
+// (`#forgetCard`: the card is no longer ours to show)
+fn ProactivityHost::forget_card(self : ProactivityHost, card : VisibleCard, _reason : String) -> Unit {
+  if !self.is_current_card(card) {
+    return
+  }
+  self.card = None
+  match card.cancel_timer {
+    Some(cancel) => cancel()
+    None => ()
+  }
+  card.cancel_timer = None
+  self.service.arbiter.file_card_hidden()
+}
+
+///|
+/// Hides the card on screen, if any (`#hideCard`), ending the decision in flight with it.
+pub fn ProactivityHost::hide_card(self : ProactivityHost, reason : String, immediate~ : Bool = true) -> Unit {
+  let card = match self.card {
+    Some(c) => c
+    None => return
+  }
+  self.lane_f_cancel_in_flight()
+  self.forget_card(card, reason)
+  self.send_card_host(MainToFileCardHost::Hide(card.binding.card_id, immediate))
+}
+
+// --- `#onHostEvent` and `#onCardAction` -------------------------------------------------------------------------
+
+// A file card's own events from the card host: its receipt, its close, a press on it, or a skip.
+fn ProactivityHost::on_card_host_event(self : ProactivityHost, msg : FileCardHostMessage) -> Unit {
+  let card = match self.card {
+    Some(c) => c
+    None => return
+  }
+  match msg {
+    FileCardHostMessage::Shown(id) if id == card.binding.card_id => {
+      if card.shown {
+        return
+      }
+      card.shown = true
+      match card.cancel_timer {
+        Some(cancel) => cancel()
+        None => ()
+      }
+      card.cancel_timer = None
+      // Charge only a receipt, once per file and window within `REPEAT_SHOW_FREE_MS`.
+      let now = (self.now_ms)()
+      let key = comma_protocol::encode(json::Json::Array([
+        json::Json::Int(card.dismiss_key.auth_epoch.to_int64()),
+        comma_protocol::jstr(card.binding.app_bundle_id),
+        json::Json::Int(card.binding.window_id.to_int64()),
+        comma_protocol::jstr(card.binding.path),
+      ]))
+      let mut i = 0
+      while i < self.charged.length() {
+        if now - self.charged[i].1 > REPEAT_SHOW_FREE_MS {
+          let _ = self.charged.remove(i)
+        } else {
+          i += 1
+        }
+      }
+      let mut seen = false
+      for c in self.charged {
+        if c.0 == key {
+          seen = true
+        }
+      }
+      if !seen {
+        self.service.governance.record_shown(now)
+        self.charged.push((key, now))
+        if self.charged.length() > MAX_CHARGED_REMEMBERED {
+          let _ = self.charged.remove(0)
+        }
+        self.apply_service_effects([ProactivityEffect::PersistGovernance(self.service.governance.persisted(now))])
+      }
+    }
+    FileCardHostMessage::Skipped(id, _) if id == card.binding.card_id => self.forget_card(card, "host_skipped")
+    FileCardHostMessage::Closed(id, reason) if id == card.binding.card_id =>
+      self.forget_card(card, if reason == "timeout" { "host_closed_timeout" } else { "host_closed_other" })
+    FileCardHostMessage::Action(id, action) if id == card.binding.card_id => self.on_card_action(card, action)
+    _ => ()
+  }
+}
+
+fn ProactivityHost::on_card_action(self : ProactivityHost, card : VisibleCard, action : FileCardAction) -> Unit {
+  match action {
+    FileCardAction::Dismiss => {
+      self.lane_f_cancel_in_flight()
+      let now = (self.now_ms)()
+      let _ = self.service.governance.record_rejected(card.dismiss_key, card.app_name, true, now)
+      self.hot_pool.mark_recommended(card.binding.path)
+      self.hide_card("dismissed", immediate=false)
+      self.apply_service_effects([ProactivityEffect::PersistGovernance(self.service.governance.persisted(now))])
+    }
+    FileCardAction::DragStarted => self.accept_card(card)
+    FileCardAction::Copy => self.copy_card_file(card)
+    FileCardAction::Attach => {
+      if self.paste_in_flight {
+        return
+      }
+      let focus = card.binding.focus_at_show
+      let role = match focus.element { Some(e) => e.role; None => None }
+      let version = match focus.app { Some(a) => a.app_version; None => None }
+      if card.mode != FileCardActionMode::Attach ||
+        verified_paste_adapter(self.paste_adapters, card.binding.app_bundle_id, role, version).is_none() {
+        return
+      }
+      self.paste_in_flight = true
+      let accepted : Array[Bool] = []
+      self.apply_file_paste(
+        card.binding,
+        card.binding.app_bundle_id,
+        role,
+        version~,
+        context_epoch=self.service.tracker.current_epoch(),
+        // (the card host already hid the card on the posted Cmd+V)
+        on_posted=fn() {
+          if self.is_current_card(card) {
+            accepted.push(true)
+            self.accept_card(card, hidden=true)
+          }
+        },
+        done=fn(outcome : AttachOutcome) {
+          self.paste_in_flight = false
+          if !self.is_current_card(card) {
+            return
+          }
+          match outcome {
+            AttachOutcome::Downgraded(_) => {
+              let labels = self.card_labels()
+              card.mode = FileCardActionMode::CopyOrDrag
+              self.send_card_host(MainToFileCardHost::UpdateMode(card.binding.card_id, labels.copy, labels.attach_unavailable))
+            }
+            AttachOutcome::Pasted(_) =>
+              if accepted.length() == 0 {
+                self.accept_card(card)
+              }
+          }
+        },
+      )
+    }
+  }
+}
+
+// (`#accept`: taken; its file is not offered again soon)
+fn ProactivityHost::accept_card(self : ProactivityHost, card : VisibleCard, hidden~ : Bool = false) -> Unit {
+  self.lane_f_cancel_in_flight()
+  self.service.governance.record_accepted(card.dismiss_key, (self.now_ms)())
+  self.hot_pool.mark_recommended(card.binding.path)
+  if hidden {
+    self.forget_card(card, "accepted")
+  } else {
+    self.hide_card("accepted", immediate=false)
+  }
+}
+
+// Copy: the sensor puts the file on the pasteboard (`copy_file`); its answer comes back in `drain`.
+fn ProactivityHost::copy_card_file(self : ProactivityHost, card : VisibleCard) -> Unit {
+  match self.active_sensor {
+    Some((_, link, sess)) =>
+      match sess.enqueue_request((self.now_ms)(), fn(rid : String) { MainToSensor::CopyFile(rid, card.binding.path) }) {
+        Some((rid, line)) => {
+          self.pending_copy = Some((rid, card.binding.card_id))
+          link.write(line)
+        }
+        None => ()
+      }
+    None => ()
+  }
+}
+
+// The sensor answered a `copy_file`: a copied file is a taken card.
+fn ProactivityHost::on_copy_result(self : ProactivityHost, rid : String, ok : Bool) -> Unit {
+  match self.pending_copy {
+    Some((want, card_id)) if want == rid => {
+      self.pending_copy = None
+      match self.card {
+        Some(card) if ok && card.binding.card_id == card_id => self.accept_card(card)
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+// --- T1 over `ProactivityApiWorker` -----------------------------------------------------------------------------
+
+// `LaneFEngine`'s ranker port: the request goes out on the API worker; `drain` hands the answer back.
+fn ProactivityHost::ask_file_decide(
+  self : ProactivityHost,
+  req : FileDecideRequest,
+  k : (Option[FileDecideResponse]) -> Unit,
+) -> Unit {
+  self.file_decide_seq += 1
+  let id = "fd-" + self.file_decide_seq.to_string()
+  if !self.request_file_decide(id, req) {
+    return k(None)
+  }
+  self.file_decides.push((id, k))
+  // (a worker that never answers: the engine's deadline settled the call long before; keep the list bounded)
+  while self.file_decides.length() > 16 {
+    let _ = self.file_decides.remove(0)
+  }
+}
+
+fn ProactivityHost::answer_file_decide(self : ProactivityHost, id : String, resp : Option[FileDecideResponse]) -> Unit {
+  for i in 0..<self.file_decides.length() {
+    if self.file_decides[i].0 == id {
+      let w = self.file_decides.remove(i)
+      (w.1)(resp)
+      return
+    }
+  }
+}

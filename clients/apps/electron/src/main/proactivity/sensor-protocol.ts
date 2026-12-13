@@ -138,17 +138,27 @@ export const sensorToMainSchema = z.union([
       .nullable(),
     snapshotId: z.string().max(64).nullable(),
     writtenChangeCount: z.number().int().nullable(),
+    changeCount: z.number().int().optional(),
   }),
   z.strictObject({
     type: z.literal("restore_result"),
     requestId: z.string().max(64),
     restored: z.boolean(),
+    changeCount: z.number().int().optional(),
   }),
   z.strictObject({
     type: z.literal("copy_result"),
     requestId: z.string().max(64),
     ok: z.boolean(),
     changeCount: z.number().int(),
+  }),
+  z.strictObject({
+    type: z.literal("clipboard_screenshot"),
+    path: z.string().max(1024),
+    changeCount: z.number().int(),
+    bundleId: z.string().max(255).nullable(),
+    appName: z.string().max(160).nullable(),
+    windowTitle: z.string().max(512).nullable(),
   }),
 ]);
 export type SensorToMain = z.infer<typeof sensorToMainSchema>;
@@ -176,6 +186,7 @@ export type MainToSensor =
       allowedBrowserOriginHosts: string[];
       blockedWindowPatterns: string[];
       webAreaComposerBundleIds: string[];
+      allowAllApps?: boolean;
     }
   | { type: "track_window"; windowId: number }
   | { type: "untrack_window" }

@@ -52,6 +52,12 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     end
   end
 
+  def root_for(scope, %{"type" => "desktop_note"} = anchor) do
+    subject = "desktop_note::" <> scope.owner_id
+    root = ProactiveRootIdentity.root(scope.owner_id, scope.workspace_id, subject, anchor)
+    {:ok, Map.put(root, :mail_key, MailInteraction.tr_key(root.root_key))}
+  end
+
   def root_for(scope, anchor) do
     case scope.grants[ProactiveAnchorRead.toolkit(anchor["type"])] do
       %{subject: subject} ->
@@ -65,6 +71,8 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     end
   end
 
+  def anchor_type_of("desktop_note:" <> _), do: "desktop_note"
+
   def anchor_type_of(key) when is_binary(key) do
     case String.split(key, ":", parts: 2) do
       [type, _] -> if type in ProactiveKernel.anchor_types(), do: type
@@ -76,7 +84,7 @@ defmodule CommaWeb.ProactiveTr.Drafts do
 
   def stored_root(scope, key, expected) do
     with type when is_binary(type) <- anchor_type_of(key),
-         {:ok, anchor} <- ProactiveKernel.anchor_from_key(type, key),
+         {:ok, anchor} <- ProactiveRootIdentity.anchor(type, key),
          {:ok, %{root_key: ^expected} = root} <- root_for(scope, anchor) do
       {:ok, root}
     else
@@ -88,7 +96,7 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     with true <- Availability.lane_tr_enabled_for?(owner),
          {:ok, user} <- Comma.Accounts.get_user(owner),
          {:ok, c, ports} <- context(user, %{}, workspace),
-         {:ok, anchor} <- ProactiveKernel.anchor_from_key(args["anchor_type"], args["anchor_key"]),
+         {:ok, anchor} <- ProactiveRootIdentity.anchor(args["anchor_type"], args["anchor_key"]),
          {:ok, scope} <- scope(c, ports),
          scope = %{scope | reset_generation: args["reset_generation"]},
          {:ok, root} <- root_for(scope, anchor),
@@ -113,14 +121,26 @@ defmodule CommaWeb.ProactiveTr.Drafts do
       locale = Comma.Accounts.locale(scope.owner_id)
 
       result =
-        with {:ok, read} <- ProactiveAnchorRead.read(scope, root, :draft, ports),
+        with {:ok, read} <-
+               if(root.anchor_type == "desktop_note",
+                 do:
+                   with(
+                     :error <- ProactiveLocalDocs.take_writing(args),
+                     do: {:skip, :stale_writing}
+                   ),
+                 else: ProactiveAnchorRead.read(scope, root, :draft, ports)
+               ),
              :ok <- wait_for(read),
              :ok <- check(read["evidence_rev"] == expected_rev, :evidence_changed),
              :ok <- check(read["complete"] == true, :incomplete),
              :ok <- quiet_enough(view, read, ports),
              {:ok, _} <- draft_cfg(kind, scope, ports),
              :ok <- admit_draft(kind, scope, root, read["evidence_rev"], ports),
-             input = ProactiveLocalDocs.take(read, args),
+             input =
+               if(root.anchor_type == "desktop_note",
+                 do: read,
+                 else: ProactiveLocalDocs.take(read, args)
+               ),
              {:ok, draft} <- generate_draft(kind, scope, input, ports, locale),
              :ok <- ProactiveLocalDocs.check_output(draft, input),
              :ok <- Availability.check_lane_tr(scope.owner_id) do
@@ -130,6 +150,9 @@ defmodule CommaWeb.ProactiveTr.Drafts do
       case result do
         {:ok, _} ->
           result
+
+        {:skip, :stale_writing} ->
+          :ok
 
         {:error, reason} when reason in [:rate_limited, :daily_budget_exhausted] ->
           source = ProactiveAnchorRead.source_id(scope, root.anchor_type)
@@ -352,13 +375,16 @@ defmodule CommaWeb.ProactiveTr.Drafts do
   end
 
   defp source(scope, type, subject, key, title, url) do
+    note? = type == "desktop_note"
+
     %{
-      "source_id" => ProactiveAnchorRead.source_id(scope, type),
-      "toolkit" => ProactiveAnchorRead.toolkit(type),
+      "source_id" =>
+        if(note?, do: "desktop_note", else: ProactiveAnchorRead.source_id(scope, type)),
+      "toolkit" => if(note?, do: "desktop_note", else: ProactiveAnchorRead.toolkit(type)),
       "account_subject" => subject,
       "anchor_key" => key,
       "label" => title || key,
-      "url" => url,
+      "url" => if(note?, do: url || "", else: url),
       "read_status" => "verified"
     }
   end
@@ -453,22 +479,23 @@ defmodule CommaWeb.ProactiveTr.Drafts do
 
   def consent(scope, row) do
     enabled = Comma.MemberSourceItems.enabled_source_ids(scope.profile)
-
-    if Enum.all?(row.contributing_sources, &(&1["source_id"] in enabled)),
-      do: :ok,
-      else: {:error, :consent_revoked}
+    ok? = Enum.all?(row.contributing_sources, &(&1["source_id"] in ["desktop_note" | enabled]))
+    if ok?, do: :ok, else: {:error, :consent_revoked}
   end
 
   # The contributing objects with the subject each must still be read with.
   # A rebound account (another subject) is no longer the owner's grant.
   defp objects(scope, row) do
     Enum.reduce_while(row.contributing_sources, {:ok, []}, fn source, {:ok, acc} ->
-      grant = scope.grants[source["toolkit"]]
       type = anchor_type_of(source["anchor_key"])
 
-      with %{subject: subject} <- grant,
-           true <- subject == source["account_subject"],
-           {:ok, anchor} <- ProactiveKernel.anchor_from_key(type, source["anchor_key"]) do
+      subject =
+        if source["toolkit"] == "desktop_note",
+          do: "desktop_note::" <> scope.owner_id,
+          else: get_in(scope.grants, [source["toolkit"], :subject])
+
+      with true <- is_binary(subject) and subject == source["account_subject"],
+           {:ok, anchor} <- ProactiveRootIdentity.anchor(type, source["anchor_key"]) do
         {:cont, {:ok, [Map.put(anchor, "subject", subject) | acc]}}
       else
         _ -> {:halt, {:error, :object_access_denied}}
@@ -481,10 +508,11 @@ defmodule CommaWeb.ProactiveTr.Drafts do
   end
 
   defp access(scope, objects, ports) do
-    case ProactiveAnchorRead.verify_access(scope, objects, ports) do
-      :ok -> :ok
-      {:error, :denied} -> {:error, :object_access_denied}
-      {:error, _} -> {:error, :permission_unverifiable}
+    with [_ | _] = remote <- Enum.reject(objects, &(&1["type"] == "desktop_note")),
+         {:error, reason} <- ProactiveAnchorRead.verify_access(scope, remote, ports) do
+      {:error, if(reason == :denied, do: :object_access_denied, else: :permission_unverifiable)}
+    else
+      _ -> :ok
     end
   end
 
@@ -493,11 +521,13 @@ defmodule CommaWeb.ProactiveTr.Drafts do
   defp freshness(scope, row, ports) do
     with [%{"anchor_key" => key} | _] <- row.contributing_sources,
          {:ok, root} <- stored_root(scope, key, row.root_key),
-         root = with_companions(root, row),
-         {:ok, read} <- ProactiveAnchorRead.read(scope, root, :reserved, ports),
+         false <- root.anchor_type == "desktop_note",
+         {:ok, read} <-
+           ProactiveAnchorRead.read(scope, with_companions(root, row), :reserved, ports),
          {:ok, verdict} <- ProactiveAnchorRead.verdict_against_draft(read, row) do
       {:ok, verdict in [:stale_unverified, :incomplete], verdict == :changed}
     else
+      true -> {:ok, false, false}
       {:error, reason} when reason in @transient -> {:ok, true, false}
       _ -> {:error, :object_access_denied}
     end

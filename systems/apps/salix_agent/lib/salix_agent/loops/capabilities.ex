@@ -78,6 +78,7 @@ defmodule SalixAgent.Loops.Capabilities do
   @next_run "loop.next_run"
   @store_builtins [@state_put, @state_get, @ack, @next_run]
   @builtin [@notify, @state_put, @state_get, @ack, @log, @next_run]
+  @local_builtins [@log | @store_builtins]
 
   # The external environment surface (`SalixAgent.Tools.Peers`): every tool
   # that acts on a connected device or its environments.
@@ -242,7 +243,8 @@ defmodule SalixAgent.Loops.Capabilities do
 
     result =
       with :ok <- check_allowed(loop, capability),
-           :ok <- check_incarnation(loop) do
+           :ok <- check_incarnation(loop),
+           :ok <- check_operator_pause(loop, capability) do
         execute(loop, capability, arguments, max_result_bytes || @default_result_bytes)
       end
 
@@ -275,6 +277,29 @@ defmodule SalixAgent.Loops.Capabilities do
       do: :ok,
       else: {:error, "loop incarnation #{loop.incarnation} is no longer current"}
   end
+
+  # A paused AI colleague's Loop starts no outward call of its own (a tool
+  # or a wake): the call is refused and the object is unloaded where it is,
+  # its row, checkpoint and budget kept, to wait for the adoption after the
+  # resume (`Reconciler`). A pause that cannot be read does the same; the
+  # next adoption pass asks again. The Loop's own store built-ins and its
+  # log still run, and the product's own notices about the Loop
+  # (`deliver_notification/4`) are not held.
+  defp check_operator_pause(_loop, capability) when capability in @local_builtins, do: :ok
+
+  defp check_operator_pause(loop, _capability) do
+    case SalixAgent.GroupContext.operator_pause(loop[:group_id]) do
+      :working ->
+        :ok
+
+      held ->
+        Reconciler.release_loop(loop.agent_id, loop.loop_id)
+        {:error, operator_pause_message(held)}
+    end
+  end
+
+  defp operator_pause_message(:paused), do: "the AI colleague is paused"
+  defp operator_pause_message(_unread), do: "the AI colleague's pause cannot be read now"
 
   # Salix's own check of the closed allowlist; spinfoam applies the same list
   # in the guest. A tool on the list still passes the Agent's disclosure in

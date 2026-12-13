@@ -418,6 +418,11 @@ defmodule SalixAgent.SSHToolsTest do
     alias SalixAgent.Loops
     alias SalixAgent.Loops.Capabilities
 
+    # The pause gate reads the Loop's Group through the bound Group port.
+    previous_group_context = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
+    TestSupport.configure_control_fixtures!()
+    on_exit(fn -> restore(:salix_agent, :group_context_mod, previous_group_context) end)
+
     # Exercise host calls directly without the runtime adopting the placeholder ELF.
     # A sweep in progress (host and database calls) can outlast the default
     # 5 s system-message timeout on a loaded runner; wait for it to finish.

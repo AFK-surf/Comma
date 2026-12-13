@@ -335,3 +335,55 @@ test "Tasks board: a card dragged down over the next is drawn over it, back in i
   debug_assert(seen == 1, "and drawn once: \{tbg_said(t)}")
   t.dispose()
 }
+
+test "Tasks #7273: horizontal wheel over short and tall columns chains to outer board while keeping vertical isolation" {
+  let now = comma_app_state::fixture_now_ms
+  let tasks : Array[comma_app_state::TaskItem] = []
+  for i in 0..<3 {
+    tasks.push(tbg_task("t-rev-\{i}", "Review task \{i + 1}", comma_app_state::TaskState::NeedsReview, now - i.to_int64() * 1000L))
+  }
+  for i in 0..<18 {
+    tasks.push(tbg_task("t-done-\{i}", "Done task \{i + 1}", comma_app_state::TaskState::Done, now - 10000L - i.to_int64() * 1000L))
+  }
+  for i in 0..<8 {
+    tasks.push(tbg_task("t-can-\{i}", "Canceled task \{i + 1}", comma_app_state::TaskState::Cancelled, now - 50000L - i.to_int64() * 1000L))
+  }
+  let m = tbg_board(tasks)
+  // Narrow viewport (960x680) so 3 columns (345px each) overflow the board horizontally.
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=960.0, h=680.0)
+  t.run_for(400.0)
+
+  let short_col = t.get(view::Role::ScrollArea, label=msg("tasks_needs_review")).rect
+  let tall_col = t.get(view::Role::ScrollArea, label=msg("tasks_done")).rect
+  let rev_x0 = tbg_card(t, "Review task 1").rect.0
+  let done_y0 = tbg_card(t, "Done task 1").rect.1
+
+  // 1. Horizontal wheel over short (non-overflowing) column chains to outer board.
+  t.wheel_phase(short_col.0 + short_col.2 * 0.5, short_col.1 + 80.0, 0.0, 0, dx=200.0)
+  t.run_for(300.0)
+  let rev_x1 = tbg_card(t, "Review task 1").rect.0
+  debug_assert(rev_x1 < rev_x0 - 20.0, "horizontal wheel over short column scrolled board right: \{rev_x0} -> \{rev_x1}")
+  t.wheel_phase(short_col.0 + short_col.2 * 0.5, short_col.1 + 80.0, 0.0, 0, dx=-200.0)
+  t.run_for(300.0)
+  let rev_x2 = tbg_card(t, "Review task 1").rect.0
+  debug_assert((rev_x2 - rev_x0).abs() <= 2.0, "horizontal wheel back restored board: \{rev_x2} vs \{rev_x0}")
+
+  // 2. Horizontal wheel over tall (vertically overflowing) column chains to outer board without moving column vertically.
+  t.wheel_phase(tall_col.0 + tall_col.2 * 0.5, tall_col.1 + 80.0, 0.0, 0, dx=200.0)
+  t.run_for(300.0)
+  let rev_x3 = tbg_card(t, "Review task 1").rect.0
+  let done_y1 = tbg_card(t, "Done task 1").rect.1
+  debug_assert(rev_x3 < rev_x0 - 20.0, "horizontal wheel over tall column scrolled board right: \{rev_x0} -> \{rev_x3}")
+  debug_assert((done_y1 - done_y0).abs() <= 1.0, "tall column vertical scroll stayed at top: \{done_y0} -> \{done_y1}")
+  t.wheel_phase(tall_col.0 + tall_col.2 * 0.5, tall_col.1 + 80.0, 0.0, 0, dx=-200.0)
+  t.run_for(300.0)
+
+  // 3. Vertical wheel over tall column scrolls column vertically without shifting board horizontally.
+  t.wheel(tall_col.0 + tall_col.2 * 0.5, tall_col.1 + 80.0, 120.0)
+  t.run_for(300.0)
+  let rev_x4 = tbg_card(t, "Review task 1").rect.0
+  let done_y2 = match t.query(view::Role::Button, label="Done task 1") { Some(n) => n.rect.1; None => done_y0 - 120.0 }
+  debug_assert(done_y2 < done_y0 - 20.0, "vertical wheel scrolled tall column: \{done_y0} -> \{done_y2}")
+  debug_assert((rev_x4 - rev_x0).abs() <= 2.0, "vertical wheel did not scroll board horizontally: \{rev_x4} vs \{rev_x0}")
+  t.dispose()
+}

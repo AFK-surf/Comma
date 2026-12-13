@@ -2786,3 +2786,123 @@ test "Windows sound playback uses native WinMM PlaySoundW instead of spawning Po
   debug_assert(comma_audio_play_wav("".as_cstr()) == 0, "empty path returns 0 safely")
   debug_assert(comma_audio_play_wav("C:\\nonexistent\\comma_missing_sound.wav".as_cstr()) == 0, "missing WAV returns 0 without default beep or crash")
 }
+
+test "Location worker distinguishes permission denial from transient failures" {
+  for why in ["denied", "timeout", "unavailable"] {
+    let events : Array[LocEv] = []
+    let emit = fn(e : LocEv) { events.push(e) }
+    loc_step_with(LocCmd::ShareToggle("a", "w"), emit, fn() { Err(why) }, status_fn=fn() { hostapi::PermissionStatus::Granted })
+    let denied = why == "denied"
+    debug_assert(events.length() == 1, "one setting result")
+    match events[0] {
+      LocEv::ShareResult(on, refused, None, "a", "w") => debug_assert(on != denied && refused == denied, "only denial keeps sharing off")
+      _ => panic("wrong setting result")
+    }
+    events.clear()
+    loc_step_with(LocCmd::RefreshCached("a", "w", 7), emit, fn() { Err(why) })
+    if denied {
+      debug_assert(events.length() == 1 && (events[0] is LocEv::CachedResult(None, "a", "w", 7)), "clear cached location")
+    } else {
+      debug_assert(events.length() == 0, "keep the last good location")
+    }
+  }
+}
+
+test "Location worker enables sharing after a timeout only with an existing system grant" {
+  for scenario in [
+    (hostapi::PermissionStatus::Granted, true, false),
+    (hostapi::PermissionStatus::NotDetermined, false, false),
+    (hostapi::PermissionStatus::Unsupported, false, false),
+    (hostapi::PermissionStatus::Denied, false, true),
+    (hostapi::PermissionStatus::Restricted, false, true),
+  ] {
+    let (status, enabled, denied) = scenario
+    let events : Array[LocEv] = []
+    loc_step_with(LocCmd::ShareToggle("a", "w"), fn(e) { events.push(e) }, fn() { Err("timeout") }, status_fn=fn() { status })
+    match events[0] {
+      LocEv::ShareResult(on, refused, None, "a", "w") => debug_assert(on == enabled && refused == denied, "a timeout cannot substitute for a grant")
+      _ => panic("wrong setting result")
+    }
+  }
+}
+
+test "Location worker never asks for permission in the background and falls back to the clock only without a sample time" {
+  let cmd = LocCmd::AnswerRequests(1, "a", "w", 7)
+  for status in [hostapi::PermissionStatus::Denied, hostapi::PermissionStatus::Restricted, hostapi::PermissionStatus::NotDetermined, hostapi::PermissionStatus::Unsupported] {
+    let mut reads = 0
+    loc_step_with(cmd, fn(_e) { () }, fn() { reads = reads + 1; Err("denied") }, status_fn=fn() { status }, request_fn=fn() { panic("prompt") })
+    debug_assert(reads == 0, "require a current system grant")
+  }
+  let events : Array[LocEv] = []
+  loc_step_with(cmd, fn(e) { events.push(e) }, fn() { Ok((1.0, 2.0, None, 0L)) }, status_fn=fn() { hostapi::PermissionStatus::Granted }, now_ms=fn() { 1796830800000L })
+  match events[0] {
+    LocEv::AnswerResult(1, Some(loc), false, "a", "w", 7) => debug_assert(loc.read_at == "2026-12-09T15:40:00Z", "wall clock fallback")
+    _ => panic("expected a granted read")
+  }
+}
+
+test "Automatic location answers through the desktop worker preserve the sample and clear the next message on denial" {
+  let (h, b, settle) = r14_quick_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  let o = install_os_system(b, ports=fake_os().ports(), mac=true, defer_location=true)
+  let (worker, ctx) : (ui::Worker[LocCmd, LocEv], ui::WorkerCtx[LocCmd, LocEv]) = ui::Worker::pair()
+  o.attach_location(worker)
+  let _ = ctx.recv()
+  let t = ui::Tester::tree(fn(_r : view::View) { () })
+  b.location_share_resolved(true, false, None)
+  let events = comma_protocol::location_requests_events_path()
+  let ask = fn(id : String) {
+    debug_assert(h.stream_push(events, "event: request\ndata: {\"id\":\"" + id + "\",\"group_id\":\"g_1\",\"conversation_id\":\"away\",\"status\":\"pending\"}\n\n"), "pending")
+    settle()
+  }
+  o.apply_location_status(hostapi::PermissionStatus::Granted)
+  let step = fn(denied : Bool) {
+    // A sentinel keeps a missing read from blocking the test.
+    let _ = worker.send(LocCmd::RefreshStatus)
+    let cmd = match ctx.recv() { Some(c) => c; None => panic("closed") }
+    debug_assert(cmd is LocCmd::AnswerRequests(_, _, _, _), "one automatic read")
+    debug_assert(ctx.recv() is Some(LocCmd::RefreshStatus), "no duplicate reads")
+    loc_step_with(cmd, fn(e) { ctx.emit(e) }, fn() {
+      if denied { Err("denied") } else { Ok((31.1, 121.1, Some(12.0), 1796829000000L)) }
+    }, status_fn=fn() { hostapi::PermissionStatus::Granted }, now_ms=fn() { 1796830800000L })
+    t.frame(ms=16.0)
+    settle()
+  }
+  let message = fn(words : String) {
+    b.act(comma_app_state::AppAction::SendTo("r_1", words))
+    settle()
+    let ep = "/v1/comma/groups/g_1/conversations/r_1/messages"
+    let body = match h.find("POST", ep) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing message") }
+    let _ = h.respond("POST", ep, 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"kind\":\"user_chat\",\"status\":\"active\",\"accepted_message_id\":\"" + words + "\"}")
+    settle()
+    body
+  }
+  ask("a")
+  ask("a")
+  step(false)
+  let prefix = "/v1/comma/groups/g_1/conversations/away/requests/"
+  let body = match h.find("POST", prefix + "a/location") { Some(r) => r.req.body.unwrap_or(""); None => panic("missing answer") }
+  debug_assert(body.contains("31.1") && body.contains("121.1") && body.contains("\"accuracy_m\":12"), "coordinates sent")
+  debug_assert(message("first").contains("2026-12-09T15:10:00Z"), "cache uses the OS sample")
+  let (acct, ws) = b.location_context()
+  let old = o.loc_epoch
+  o.apply_location_status(hostapi::PermissionStatus::NotDetermined)
+  debug_assert(o.loc_epoch > old && !message("reset").contains("client_location"), "a reset grant invalidates the cache")
+  o.apply_location_status(hostapi::PermissionStatus::Granted)
+  step(false)
+  let epoch = o.loc_epoch
+  loc_step_with(LocCmd::RefreshCached(acct, ws, epoch), fn(e) { ctx.emit(e) }, fn() { Err("denied") })
+  t.frame(ms=16.0)
+  let _ = worker.send(LocCmd::ShareToggle("", ""))
+  debug_assert(ctx.recv() is Some(LocCmd::RefreshStatus), "denied cache refresh checks permission again")
+  let _ = ctx.recv()
+  debug_assert(o.loc_epoch > epoch && !message("cleared").contains("client_location"), "denied refresh invalidates earlier reads")
+  ask("b")
+  step(true)
+  let _ = worker.send(LocCmd::ShareToggle("", ""))
+  debug_assert(ctx.recv() is Some(LocCmd::RefreshStatus), "denied read checks permission again")
+  debug_assert(!h.has_request("POST", prefix + "b/location") && !message("second").contains("client_location"), "denial clears the cache and leaves the card")
+  worker.close()
+  t.dispose()
+}

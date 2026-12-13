@@ -27,11 +27,15 @@ pub fn Core::point_ready(self : Core) -> Bool {
 }
 
 pub fn Core::point_ask_bind(self : Core, account : String, ws : String, home : String, id : String,
-  text : String, sc : comma_protocol::ScreenContext, parent : Option[String]) -> Bool {
+  text : String, sc : comma_protocol::ScreenContext, parent : Option[String],
+  local_files~ : Array[comma_protocol::LocalFileBlock] = []) -> Bool {
   if !self.point_to_ask_enabled() || account == "" || account != self.account_key() || self.current_workspace != Some(ws) ||
     !self.point_ready() || home != self.point_home() || !is_point_request(id) || !sc.validate() ||
     self.live.qc_point_bindings.length() != 0 || self.live.qc_sends.get(id).is_some() { return false }
-  let body = comma_protocol::quick_chat_send_body(text, id, self.info.timezone, screen_context=Some(sc), reply_to_message_id=parent)
+  for f in local_files {
+    if f.local_file_ref.trim() == "" || f.size <= 0L { return false }
+  }
+  let body = comma_protocol::quick_chat_send_body(text, id, self.info.timezone, screen_context=Some(sc), reply_to_message_id=parent, local_files~)
   self.live.qc_point_bindings.set(id, PointAskBinding::{ account, workspace: ws, home, text, body, http: None })
   true
 }
@@ -54,7 +58,14 @@ fn Core::point_body(self : Core, id : String, ws : String, home : String, text :
 }
 
 #derive(Eq)
-pub enum PointAnswer { Waiting; Streaming(String); Answer(String, String); Mixed; Unknown }
+pub enum PointAnswer {
+  Waiting
+  MixedPending
+  Streaming(String, Option[String])
+  Answer(String, String)
+  Mixed
+  Unknown
+}
 
 // Home already retains the active draft and messages across the HTTP acknowledgement.
 // Read it on revision changes. A previous turn cannot finish this one.
@@ -69,25 +80,162 @@ pub fn PointTurn::new(rows : Array[ChatRow]) -> PointTurn {
   PointTurn::{ before, current_turn_msg_id: "" }
 }
 
-pub fn PointTurn::answer(self : PointTurn, rows : Array[ChatRow], session : Array[String]) -> PointAnswer {
+pub fn PointTurn::answer(self : PointTurn, rows : Array[ChatRow], session : Array[String],
+  activity~ : Option[comma_protocol::ChatActivity] = None) -> PointAnswer {
   let id = self.current_turn_msg_id
   if id == "" { return PointAnswer::Waiting }
-  let mut result = PointAnswer::Waiting
+  let mut saw_unknown = false
+  let mut draft : Option[comma_protocol::AssistantDraft] = None
   for row in rows {
     match row {
       ChatRow::Message(m) if !m.is_user() && m.shown_in_transcript() && self.before.get(m.message_id).is_none() => {
         let ids = m.source_message_ids()
-        if ids.length() == 0 { result = PointAnswer::Unknown; continue }
+        if ids.length() == 0 { saw_unknown = true; continue }
         if !ids.contains(id) { continue }
         for src in ids { if !session.contains(src) { return PointAnswer::Mixed } }
         return PointAnswer::Answer(m.message_id, m.visible_text())
       }
-      ChatRow::Draft(d) if d.source_message_ids.contains(id) && result == PointAnswer::Waiting => {
-        for src in d.source_message_ids { if !session.contains(src) { return PointAnswer::Waiting } }
-        result = PointAnswer::Streaming(d.text)
+      ChatRow::Draft(d) if d.source_message_ids.contains(id) && draft.is_none() => {
+        draft = Some(d)
       }
       _ => ()
     }
   }
-  result
+  if saw_unknown { return PointAnswer::Unknown }
+  let act = match activity {
+    Some(a) if a.source_message_ids.contains(id) => Some(a)
+    _ => None
+  }
+  let stream_ids : Option[Array[String]] = match draft {
+    Some(d) => Some(d.source_message_ids)
+    None => match act {
+      Some(a) => Some(a.source_message_ids)
+      None => None
+    }
+  }
+  match stream_ids {
+    Some(sids) => {
+      for src in sids { if !session.contains(src) { return PointAnswer::MixedPending } }
+      let draft_text = match draft { Some(d) => d.text; None => "" }
+      let act_summary = match act {
+        Some(a) if a.summary_class == "public" && a.summary != "" => Some(a.summary)
+        _ => None
+      }
+      PointAnswer::Streaming(draft_text, act_summary)
+    }
+    None => PointAnswer::Waiting
+  }
+}
+
+///|
+/// Anchored editable target mode for Point-to-Ask one-click fill-back (1:1 with Electron `editableTarget.mode`).
+#derive(Eq)
+pub enum PointEditableMode {
+  Replace
+  Insert
+}
+
+///|
+/// Lifecycle state of a Point-to-Ask fill-back attempt (idle / filling / filled / failed).
+#derive(Eq)
+pub enum PointFillStatus {
+  Idle
+  Filling(String)
+  Filled(String)
+  Failed(String, String)
+}
+
+///|
+/// Pure sans-IO state machine governing anchored editable target, re-entrancy, streaming guard,
+/// follow-up invalidation, and 1200ms auto-close after fill-back.
+pub struct PointFillState {
+  pub mut mode : Option[PointEditableMode]
+  pub mut status : PointFillStatus
+  pub mut auto_close_at_ms : Option[Int64]
+  pub mut auto_close_msg_id : String
+}
+
+pub fn PointFillState::new() -> PointFillState {
+  PointFillState::{ mode: None, status: PointFillStatus::Idle, auto_close_at_ms: None, auto_close_msg_id: "" }
+}
+
+pub fn PointFillState::mode_str(self : PointFillState) -> String {
+  match self.mode {
+    Some(PointEditableMode::Replace) => "replace"
+    Some(PointEditableMode::Insert) => "insert"
+    None => ""
+  }
+}
+
+pub fn PointFillState::set_editable(self : PointFillState, editable : Bool, has_selection : Bool) -> Unit {
+  if editable {
+    self.mode = Some(if has_selection { PointEditableMode::Replace } else { PointEditableMode::Insert })
+  } else {
+    self.mode = None
+  }
+}
+
+pub fn PointFillState::clear(self : PointFillState) -> Unit {
+  self.mode = None
+  self.status = PointFillStatus::Idle
+  self.auto_close_at_ms = None
+  self.auto_close_msg_id = ""
+}
+
+pub fn PointFillState::on_new_question(self : PointFillState) -> Unit {
+  self.status = PointFillStatus::Idle
+  self.auto_close_at_ms = None
+  self.auto_close_msg_id = ""
+}
+
+pub fn PointFillState::can_start(self : PointFillState, msg_id : String, text : String, busy : Bool) -> Bool {
+  if self.mode.is_none() || busy || msg_id == "" || text.trim() == "" {
+    return false
+  }
+  match self.status {
+    PointFillStatus::Filling(_) => false
+    _ => true
+  }
+}
+
+pub fn PointFillState::begin(self : PointFillState, msg_id : String, text : String, busy : Bool) -> Bool {
+  if !self.can_start(msg_id, text, busy) {
+    return false
+  }
+  self.auto_close_at_ms = None
+  self.auto_close_msg_id = ""
+  self.status = PointFillStatus::Filling(msg_id)
+  true
+}
+
+pub fn PointFillState::finish(self : PointFillState, msg_id : String, ok : Bool, error : String,
+  busy : Bool, now_ms : Int64) -> Bool {
+  if busy {
+    return false
+  }
+  match self.status {
+    PointFillStatus::Filling(active_id) if active_id == msg_id => ()
+    _ => return false
+  }
+  if ok {
+    self.status = PointFillStatus::Filled(msg_id)
+    self.auto_close_at_ms = Some(now_ms + 1200L)
+    self.auto_close_msg_id = msg_id
+  } else {
+    let err = if error == "" { "paste_failed" } else { error }
+    self.status = PointFillStatus::Failed(msg_id, err)
+    self.auto_close_at_ms = None
+    self.auto_close_msg_id = ""
+  }
+  true
+}
+
+pub fn PointFillState::should_auto_close(self : PointFillState, busy : Bool, now_ms : Int64) -> Bool {
+  if busy {
+    return false
+  }
+  match (self.auto_close_at_ms, self.status) {
+    (Some(at), PointFillStatus::Filled(id)) => id == self.auto_close_msg_id && now_ms >= at
+    _ => false
+  }
 }

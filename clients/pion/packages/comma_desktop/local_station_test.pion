@@ -368,8 +368,8 @@ test "connector_runtime instances dir retiring tokens strict scope fail-closed a
   debug_assert(rt.retire_leftovers() == [], "its status not removed: no token returned")
   debug_assert(!ls_fs_exists(held_status) && ls_fs_exists(held_status + ".status.json"), "the file removed, its status left")
 
-  // Team Workspace refusal
-  debug_assert(rt.admit_workspace("ws_team", true, 1000L).is_err(), "team workspace refused")
+  // Empty workspace refused
+  debug_assert(rt.admit_workspace("", 1000L) == Err("invalid_workspace"), "empty workspace refused")
 
   // Strict fail-closed scope.json: corrupt, null, missing key all -> local_file_read
   let ws1_dir = connector_workspace_state_dir(tmp, "ws_1")
@@ -382,7 +382,7 @@ test "connector_runtime instances dir retiring tokens strict scope fail-closed a
   debug_assert(read_workspace_scope(tmp, "ws_1") == comma_protocol::LOCAL_FILE_READ_SCOPE, "missing scope fails closed to Read")
 
   // Admit ws_1, apply token, renew token -> old token retained in retiring list and revoked on eviction/shutdown
-  debug_assert(rt.admit_workspace("ws_1", false, 1000L).is_ok(), "admit ws_1")
+  debug_assert(rt.admit_workspace("ws_1", 1000L).is_ok(), "admit ws_1")
   let tok1 = comma_protocol::ConnectorToken::{
     token: "ctok_1",
     server: "wss://api.comma.surf",
@@ -424,9 +424,9 @@ test "connector_runtime instances dir retiring tokens strict scope fail-closed a
   debug_assert(read_workspace_scope(tmp, "ws_1") == "", "scope.json updated to Full")
 
   // LRU eviction at > 3 workspaces revokes BOTH current and retired tokens of evicted ws_1
-  debug_assert(rt.admit_workspace("ws_2", false, 2000L).is_ok(), "admit ws_2")
-  debug_assert(rt.admit_workspace("ws_3", false, 3000L).is_ok(), "admit ws_3")
-  match rt.admit_workspace("ws_4", false, 4000L) {
+  debug_assert(rt.admit_workspace("ws_2", 2000L).is_ok(), "admit ws_2")
+  debug_assert(rt.admit_workspace("ws_3", 3000L).is_ok(), "admit ws_3")
+  match rt.admit_workspace("ws_4", 4000L) {
     Ok(evicted) => {
       debug_assert(evicted.length() == 2, "evicted ws_1 revokes both current and retiring token")
       debug_assert(evicted[0] == ("ws_1", "ctok_1_renewed") && evicted[1] == ("ws_1", "ctok_1"), "both tokens returned")
@@ -489,7 +489,7 @@ test "local_file_snapshot station parseRecord layout 64MiB+ write and 409 wait-f
   debug_assert(!ls_fs_exists(crash_cfg), "Start removes the leftover connection")
   events.clear()
 
-  let _ = st.connector.admit_workspace("ws_1", false, 1000L)
+  let _ = st.connector.admit_workspace("ws_1", 1000L)
   let status_p = connector_instance_status_path(tmp + "/station", "ws_1")
   // Connecting or v1 status must NOT mark local files ready
   let _ = fs_write_atomic(
@@ -628,7 +628,7 @@ test "connector_runtime writes bundled Windows cua-driver.exe into electron.comp
   let tmp = "/tmp/comma-cu-cfg-" + comma_net::os_random_i64().abs().to_string()
   let _ = fs_mkdir_private(tmp)
   let rt = WorkspaceConnectorRuntime::new(tmp, tmp + "/station", "C:\\Comma\\resources", tmp, computer_use_helper_app=found)
-  debug_assert(rt.admit_workspace("ws_win", false, 1000L).is_ok(), "admit ws_win")
+  debug_assert(rt.admit_workspace("ws_win", 1000L).is_ok(), "admit ws_win")
   match rt.apply_token("ws_win", tok, 1000L) {
     Ok(cfg_path) =>
       match ls_fs_read_text(cfg_path) {
@@ -650,7 +650,7 @@ test "connector credential: what the server's mint answer carries in its env nev
   let emit = fn(ev : StationEv) { events.push(ev) }
   // (a person's own workspace, as the core's list says: it may use this computer's Drive)
   publish_drive_grants(st.connector.drive_grants, ["ws_env"])
-  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_env", false), emit)
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_env"), emit)
   let tok = comma_protocol::ConnectorToken::{
     token: "salix_tok_secret",
     server: "wss://example.invalid",
@@ -732,7 +732,7 @@ test "station loop: with no frame and nothing asked it ticks every 2 s and renew
       _ => ()
     }
   }
-  station_step_at(wall0, "", st, StationCmd::AdmitWorkspace("ws_t", false), emit)
+  station_step_at(wall0, "", st, StationCmd::AdmitWorkspace("ws_t"), emit)
   // (a credential living 4 s: renewed at 75% of it, 3 s on)
   let tok = comma_protocol::ConnectorToken::{ token: "tok_t", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_t"), name: None, alias: None, access_scope: None, expires_at: Some(wall0 / 1000L + 4L), station_device_cutover: false, env: [].to_imm() }
   station_step_at(wall0, "", st, StationCmd::TokenCreated("ws_t", Ok(tok)), emit)
@@ -830,7 +830,7 @@ test "connector W22: a new token's connection file names the proxy the system gi
     asked.push(server)
     connector_proxy(proxied_settings(), server)
   }
-  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_proxy", false), emit, proxy=system)
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_proxy"), emit, proxy=system)
   station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_proxy", Ok(tok("wss://api.example.invalid"))), emit, proxy=system)
   let text = ls_fs_read_text(connector_instance_config_path(tmp + "/station", "ws_proxy")).unwrap_or("")
   debug_assert(asked == ["wss://api.example.invalid"], "the system asked for the token's server")
@@ -845,7 +845,7 @@ fn proxy_slot(tmp : String, ws : String, server : String, proxy : (String) -> Op
   let _ = fs_mkdir_private(tmp)
   let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
   let emit = fn(_ev : StationEv) { () }
-  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace(ws, false), emit, proxy~)
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace(ws), emit, proxy~)
   let tok = comma_protocol::ConnectorToken::{ token: "tok_follow", server, connect_url: None, device_id: Some("dev_follow"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
   station_step_at(1000L, "", st, StationCmd::TokenCreated(ws, Ok(tok)), emit, proxy~)
   if state != "" {
@@ -1072,7 +1072,7 @@ test "the connection's root, where an Agent's relative paths and commands start,
   let _ = fs_mkdir_private(home)
   let st = StationWorkerState::new(tmp, tmp, home, desktop_os())
   let events : Array[StationEv] = []
-  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_root", false), fn(ev : StationEv) { events.push(ev) })
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_root"), fn(ev : StationEv) { events.push(ev) })
   let tok = comma_protocol::ConnectorToken::{ token: "tok_r", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_r"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
   station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_root", Ok(tok)), fn(ev : StationEv) { events.push(ev) })
   let text = ls_fs_read_text(connector_instance_config_path(tmp + "/station", "ws_root")).unwrap_or("")
@@ -1115,7 +1115,7 @@ test "no home, no connection: nothing minted or written, the reason said, a scop
   let st = StationWorkerState::new(tmp, tmp, "", desktop_os())
   let events : Array[StationEv] = []
   let emit = fn(ev : StationEv) { events.push(ev) }
-  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_h", false), emit)
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_h"), emit)
   debug_assert(events.length() == 1 && (match events[0] { StationEv::ConnectorBlocked("ws_h", "home_unavailable") => true; _ => false }), "the reason said, nothing minted")
   debug_assert(st.connector.slots.length() == 0 && !ls_fs_exists(connector_instance_config_path(tmp + "/station", "ws_h")), "no slot, no connection file")
   events.clear()
@@ -1133,7 +1133,7 @@ test "an Agent's commands: synch in the connection's bin_dir runs this computer'
   let events : Array[StationEv] = []
   // (a person's own workspace, as the core's list says: it may use this computer's Drive)
   publish_drive_grants(st.connector.drive_grants, ["ws_s"])
-  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_s", false), fn(ev : StationEv) { events.push(ev) })
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_s"), fn(ev : StationEv) { events.push(ev) })
   let tok = comma_protocol::ConnectorToken::{ token: "tok_s", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_s"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
   station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_s", Ok(tok)), fn(ev : StationEv) { events.push(ev) })
   let text = ls_fs_read_text(connector_instance_config_path(tmp + "/station", "ws_s")).unwrap_or("")
@@ -1178,7 +1178,7 @@ test "an Agent's synch: none while the Drive node is held, then this computer's 
   let none = fn(_ : StationEv) { () }
   // (a person's own workspace, as the core's list says: it may use this computer's Drive)
   publish_drive_grants(st.connector.drive_grants, ["ws_h"])
-  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_h", false), none)
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_h"), none)
   let tok = comma_protocol::ConnectorToken::{ token: "tok_h", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_h"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
   station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_h", Ok(tok)), none)
   debug_assert(ls_fs_exists(connector_instance_config_path(tmp + "/station", "ws_h")), "the connection published")
@@ -1202,7 +1202,7 @@ test "an Agent's commands that cannot be written publish no connection" {
   let emit = fn(ev : StationEv) { events.push(ev) }
   // (a person's own workspace, as the core's list says: it may use this computer's Drive)
   publish_drive_grants(st.connector.drive_grants, ["ws_f"])
-  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_f", false), emit)
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_f"), emit)
   let tok = comma_protocol::ConnectorToken::{ token: "tok_f", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_f"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
   events.clear()
   station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_f", Ok(tok)), emit)
@@ -1228,7 +1228,7 @@ test "an Agent's commands that cannot be written publish no connection" {
   // (the way cleared, the workspace admitted again: a new credential asked for at once, and published)
   let _ = ls_fs_remove(state + "/bin")
   events.clear()
-  station_step_at(1550L, "", st, StationCmd::AdmitWorkspace("ws_f", false), emit)
+  station_step_at(1550L, "", st, StationCmd::AdmitWorkspace("ws_f"), emit)
   let mut asked = false
   for ev in events {
     match ev {

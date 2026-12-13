@@ -340,6 +340,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       get("/usage", DashboardAPIController, :project_usage)
       get("/stillfail", DashboardAPIController, :project_stillfail)
       post("/stillfail/line", DashboardAPIController, :connect_project_stillfail)
+      post("/stillfail/reuse", DashboardAPIController, :reuse_project_stillfail)
       put("/stillfail/takeover", DashboardAPIController, :set_project_stillfail_takeover)
       delete("/stillfail/stations", DashboardAPIController, :disconnect_project_stillfail)
 
@@ -1212,7 +1213,8 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     # retired Schedules page is its Scheduled view), Connections (the retired
     # Integrations page is its messaging section), Settings (Access is a
     # section of it), and the retired Websites page, which opens the Overview.
-    for page <- ~w(agents devices plugins skills usage tasks schedules settings access websites) do
+    for page <-
+          ~w(agents devices plugins skills usage tasks schedules settings access websites stillfail) do
       get("/orgs/:org/projects/:id/#{page}", SPAController, :index)
     end
 

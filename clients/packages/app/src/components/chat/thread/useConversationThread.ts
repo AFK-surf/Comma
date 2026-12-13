@@ -29,6 +29,7 @@ export function useConversationThread({
   afterMessages,
   anchoredTails,
   responseFeedback,
+  routerOnboarding,
   conversationId,
   conversationKind = "user_chat",
   contentMode = "interactive",
@@ -270,6 +271,7 @@ export function useConversationThread({
     },
     resize,
     responseFeedback,
+    routerOnboarding,
     revealVideo,
     rows: {
       groupId,

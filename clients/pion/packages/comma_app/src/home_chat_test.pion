@@ -63,11 +63,11 @@ test "Home Desk journey: live ChatLoaded empty->thread, live TasksLoaded in the 
   let all = signals::untracked(fn() { m.review_tasks().length() })
   let says_all = t.query(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "\{all}")])) is Some(_)
   debug_assert(all >= 2 && says_all && !shows(t, "Report for Approve release notes"), "review Tasks in the dock, not the deck: \{joined(drawn_words(t))}")
-  // Narrow viewport (< 681) folds deck and keeps reactive running bar count
+  // Narrow viewport (< 681) folds greeting rail, keeps decisions entry pill + reactive running bar count
   m.act(comma_app_state::AppAction::Resized(640.0, 800.0, 400.0))
   t.resize(640.0, 800.0)
   t.run_shown(250.0)
-  debug_assert(!shows(t, "To decide") && shows(t, "1 in progress"), "narrow viewport folds deck and keeps reactive running bar: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Button, label=msg("home_deck_title")) is Some(_) && shows(t, "1 in progress"), "narrow viewport shows decisions pill and keeps reactive running bar: \{joined(drawn_words(t))}")
   t.dispose()
 }
 

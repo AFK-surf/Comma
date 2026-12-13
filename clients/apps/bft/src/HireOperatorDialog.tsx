@@ -2,6 +2,7 @@ import { ChoiceList } from "@comma/ui/components/choice-list";
 import { Dropdown, SearchSelect } from "@comma/ui/components/dropdown";
 import { useId, useState } from "react";
 import { messages } from "./messages";
+import { MentorSelect } from "./MentorSelect";
 import {
   applyTemplate,
   hireFormError,
@@ -199,7 +200,15 @@ function HireForm({
         }
         label={t.leadLabel}
         muted={!lead}
-        onChange={(leadUserId) => set({ leadUserId })}
+        onChange={(leadUserId) =>
+          // A lead does not mentor the same colleague too.
+          setForm((current) => ({
+            ...current,
+            leadUserId,
+            mentorUserId:
+              current.mentorUserId === leadUserId ? null : current.mentorUserId,
+          }))
+        }
         searchPlaceholder={t.leadSearch}
         value={form.leadUserId}
       />
@@ -207,6 +216,16 @@ function HireForm({
         <p className="bft-quiet">{t.leadListPartial}</p>
       )}
       <FieldError message={fieldError("lead", write.fields.lead_user_id)} />
+      <MentorSelect
+        disabled={write.busy}
+        error={write.fields.mentor_user_id ? t.errors.mentor : undefined}
+        hint={t.mentorHint}
+        label={t.mentorOptionalLabel}
+        leadId={form.leadUserId}
+        members={options.members}
+        onChange={(id) => set({ mentorUserId: id || null })}
+        value={form.mentorUserId ?? ""}
+      />
       <div className="bft-form-field">
         <p className="bft-field-label" id={ids.probation}>
           {t.probationLabel}

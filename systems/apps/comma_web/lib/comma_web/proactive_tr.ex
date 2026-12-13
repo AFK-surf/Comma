@@ -243,7 +243,7 @@ defmodule CommaWeb.ProactiveTr do
     gone? = view != nil and is_map(view["tr"]["draft"]) and ready_draft(scope, view, ports) == nil
     closed? = view != nil and (view["dismissed"] or gone?)
 
-    with {:ok, read} <- read_root(scope, root, ports),
+    with {:ok, read} <- read_root(scope, root, req, ports),
          true <- is_binary(read["evidence_rev"]) || {:skip, :abstain},
          false <- absorbed?(scope, root, ports),
          read = Map.merge(read, Map.take(req, ["local_docs"])),
@@ -345,19 +345,31 @@ defmodule CommaWeb.ProactiveTr do
           intent_epoch: view && view["intent_epoch"],
           accepted?: view != nil and view["accepted"],
           r?: r_kind != nil,
-          t?: scores.t_bp >= @bars.t,
+          t?: root.anchor_type != "desktop_note" and scores.t_bp >= @bars.t,
           owner_responsible?: owner_responsible?(read),
           complete?: read["complete"],
           at_anchor?: at_anchor?
         })
 
       case {view, lane} do
-        {%{"dismissed" => true}, _} -> skipped(:already_handled, root)
-        {_, {:lane, "R"}} -> queue_draft(scope, root, read, r_kind, ports)
-        {_, {:lane, "T"}} -> propose_t(scope, root, read, false, ports)
+        {%{"dismissed" => true}, _} ->
+          skipped(:already_handled, root)
+
+        {_, {:lane, "R"}} ->
+          queue_draft(scope, root, read, r_kind, ports)
+
+        {_, lane} when root.anchor_type == "desktop_note" and elem(lane, 0) == :lane ->
+          skipped(:abstain, root)
+
+        {_, {:lane, "T"}} ->
+          propose_t(scope, root, read, false, ports)
+
         # T in place of a failed R: only at the anchor, and the client checks again.
-        {_, {:lane, "T", :fallback}} -> propose_t(scope, root, read, true, ports)
-        {_, {:skip, reason}} -> skipped(reason, root)
+        {_, {:lane, "T", :fallback}} ->
+          propose_t(scope, root, read, true, ports)
+
+        {_, {:skip, reason}} ->
+          skipped(reason, root)
       end
     else
       {:error, _} -> skipped(:already_handled, root)
@@ -410,7 +422,13 @@ defmodule CommaWeb.ProactiveTr do
             do: %{"anchor_type" => edge["type"], "anchor_key" => edge["key"]}
 
       args = if companions == [], do: args, else: Map.put(args, "companion_anchors", companions)
-      job = args |> ProactiveLocalDocs.stage(read) |> CommaWeb.ProactiveDraftWorker.new()
+
+      args =
+        if root.anchor_type == "desktop_note",
+          do: ProactiveLocalDocs.stage_writing(args, read),
+          else: ProactiveLocalDocs.stage(args, read)
+
+      job = CommaWeb.ProactiveDraftWorker.new(args)
 
       case ports.enqueue.(job) do
         {:ok, _} -> pending(root)
@@ -536,6 +554,8 @@ defmodule CommaWeb.ProactiveTr do
     end
   end
 
+  defp reread(_scope, %{anchor_type: "desktop_note"}, _ports), do: {:ok, :local_writing}
+
   defp reread(scope, root, ports) do
     case ProactiveAnchorRead.read(scope, root, :reserved, ports) do
       {:ok, read} -> {:ok, read}
@@ -543,6 +563,8 @@ defmodule CommaWeb.ProactiveTr do
       {:error, _} -> {:skip, :read_failed}
     end
   end
+
+  defp deliverable(_scope, _root, _row, :local_writing), do: :ok
 
   defp deliverable(scope, root, row, read) do
     case ProactiveAnchorRead.verdict_against_draft(read, row) do
@@ -579,7 +601,38 @@ defmodule CommaWeb.ProactiveTr do
     end
   end
 
-  defp read_root(scope, root, ports) do
+  defp read_root(scope, %{anchor_type: "desktop_note"} = root, %{"local_writing" => %{} = w}, p) do
+    app = w["app_name"]
+    t = w["title"]
+    title = if is_binary(t) and String.trim(t) != "", do: t, else: app
+    ts = DateTime.from_unix!((now_ms(p) - 300_000) * 1000, :microsecond) |> DateTime.to_iso8601()
+    rev = :crypto.hash(:sha256, [app, 0, title, 0, w["text"]]) |> Base.encode16(case: :lower)
+
+    m = %{
+      "id" => "note#1",
+      "author" => "owner",
+      "author_id" => scope.owner_id,
+      "text" => w["text"],
+      "ts" => ts
+    }
+
+    {:ok,
+     %{
+       "root_key" => root.root_key,
+       "anchor_key" => root.anchor_key,
+       "anchor_type" => "desktop_note",
+       "title" => title,
+       "owner_ids" => [scope.owner_id],
+       "complete" => true,
+       "edges" => [],
+       "evidence_rev" => rev,
+       "messages" => [m]
+     }}
+  end
+
+  defp read_root(_scope, %{anchor_type: "desktop_note"}, _req, _ports), do: {:skip, :abstain}
+
+  defp read_root(scope, root, _req, ports) do
     case ProactiveAnchorRead.read(scope, root, :trigger, ports) do
       {:ok, _} = result ->
         result

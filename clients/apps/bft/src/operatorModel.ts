@@ -70,6 +70,31 @@ const docSchema = z
   })
   .catch({ status: "unavailable" });
 
+const personSchema = z.object({
+  id: z.string(),
+  name: z.string().nullable(),
+  email: z.string(),
+});
+
+/**
+ * Who teaches the colleague: a colleague mentor (no say over its work, no
+ * approvals) and the Swarm's Monoid workspace, which it can ask about code.
+ * `none`: no workspace is connected, the usual case; `unavailable`: it could
+ * not be read now, which never means `none`.
+ */
+const mentorSchema = z.object({
+  person: personSchema.nullable().catch(null),
+  workspace: z
+    .object({
+      status: z.enum(["ready", "offline", "none", "unavailable"]).catch("unavailable"),
+      name: z.string().nullable().catch(null),
+      station_name: z.string().nullable().catch(null),
+    })
+    .catch({ status: "unavailable", name: null, station_name: null }),
+});
+
+export type OperatorMentor = z.infer<typeof mentorSchema>;
+
 export const operatorSchema = z.object({
   operator: z.object({
     role_template: z.enum(operatorTemplates).catch("custom"),
@@ -82,13 +107,9 @@ export const operatorSchema = z.object({
     // A state this client does not know reads as unknown, never as active.
     status: z.enum(["probation", "active", "paused", "unknown"]).catch("unknown"),
   }),
-  lead: z
-    .object({
-      id: z.string(),
-      name: z.string().nullable(),
-      email: z.string(),
-    })
-    .nullable(),
+  lead: personSchema.nullable(),
+  /** Missing from a server that predates mentors: then nothing is shown. */
+  mentor: mentorSchema.optional().catch(undefined),
   router_agent_id: z.string().nullable(),
   plan: z.object({
     status: z.enum(["ready", "pending", "unavailable"]).catch("unavailable"),
@@ -167,6 +188,8 @@ export type OperatorChange =
   | { charter: string }
   | { probation_days: number }
   | { graduate: true }
+  /** A member of the organization, or null for no colleague mentor. */
+  | { mentor_user_id: string | null }
   | {
       role_template: OperatorTemplate;
       charter: string;
@@ -179,6 +202,8 @@ export interface HireForm {
   name: string;
   charter: string;
   leadUserId: string;
+  /** The optional colleague mentor; null for none. */
+  mentorUserId: string | null;
   probationDays: number;
   pluginIds: string[];
   departmentId: string | null;
@@ -223,6 +248,7 @@ export function initialHireForm(
       name: "",
       charter: "",
       leadUserId,
+      mentorUserId: null,
       probationDays: defaultProbationDays,
       pluginIds: [],
       departmentId: null,
@@ -267,6 +293,7 @@ export function hireRequest(form: HireForm) {
     role_template: form.template,
     charter: form.charter.trim(),
     lead_user_id: form.leadUserId,
+    ...(form.mentorUserId ? { mentor_user_id: form.mentorUserId } : {}),
     probation_days: form.probationDays,
     plugin_ids: form.pluginIds,
     timezone: form.timezone,

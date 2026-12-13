@@ -85,18 +85,19 @@ it("starts silent and saves each switch as the whole next value", async () => {
   expect(toggle("proactivity.files.local")).toBeDisabled();
   expect(toggle("proactivity.files.cloud")).toBeDisabled();
 
-  // Turning suggestions on starts matching on this Mac, which sends nothing;
-  // ranking with Comma stays off until it is chosen.
+  // Turning suggestions on enables both local matching and cloud ranking by default;
+  // the person can still toggle cloud ranking off at any time for local-only mode.
   await t.user.click(toggle("proactivity.files.sensor"));
   expect(toggle("proactivity.files.local")).toBeChecked();
-  expect(toggle("proactivity.files.cloud")).not.toBeChecked();
+  expect(toggle("proactivity.files.cloud")).toBeChecked();
   await t.user.click(toggle("proactivity.files.cloud"));
+  expect(toggle("proactivity.files.cloud")).not.toBeChecked();
   await t.user.click(toggle("proactivity.files.local"));
   const on = { ...defaultProactivitySettings, sensorEnabled: true };
   expect(t.saves).toEqual([
-    { ...on, fileLocalMatchEnabled: true },
     { ...on, fileLocalMatchEnabled: true, fileCloudRankEnabled: true },
-    { ...on, fileCloudRankEnabled: true },
+    { ...on, fileLocalMatchEnabled: true, fileCloudRankEnabled: false },
+    { ...on, fileLocalMatchEnabled: false, fileCloudRankEnabled: false },
   ]);
 });
 
@@ -219,7 +220,7 @@ it("excludes a window by what its title contains, once", async () => {
   const t = await open();
   expect(
     screen.getByText(
-      "Browsers are always excluded from file suggestions. A window is also excluded when its title contains text you add, such as a group or project name. For Task and draft suggestions, Comma reads only the page address of Slack, GitHub, Linear, Notion and Google Docs or Drive tabs, never what is on the page. Excluded windows are skipped."
+      "In browsers, only multiline text boxes are read—address bars, search fields, password fields, and single-line inputs are always skipped. Private windows and any windows or sites listed here are always excluded."
     )
   ).toBeInTheDocument();
 
@@ -301,6 +302,10 @@ it("reports the sensor, its permissions and today's use", async () => {
         { bundleId: "com.tinyspeck.slackmacgap", appName: "Slack", verified: true },
         { bundleId: "com.tencent.xinWeChat", appName: "WeChat", verified: false },
         { bundleId: "com.apple.MobileSMS", appName: "Messages", verified: true },
+        { bundleId: "com.electron.lark", appName: "Feishu", verified: true },
+        { bundleId: "com.bytedance.macos.feishu", appName: "Feishu", verified: true },
+        { bundleId: "com.larksuite.larkApp", appName: "Lark", verified: true },
+        { bundleId: "com.larksuite.macos.lark", appName: "Lark", verified: true },
       ],
       todayStats: { shownCount: 3, dailyShowLimit: 8, t1Calls: 14, dailyT1Limit: 120 },
     }),
@@ -314,14 +319,14 @@ it("reports the sensor, its permissions and today's use", async () => {
     "sends Comma your typing (no emails, phone numbers or keys) and the files’ names and dates. Kept encrypted in your workspace. Never file contents."
   );
   expect(row("proactivity.files.sensor")).toHaveTextContent(
-    "Offers a file you recently downloaded, captured, copied, saved or had open beside the message box in chat and mail apps."
+    "Offers a file you recently downloaded, captured, copied, saved or had open beside the input box in supported apps."
   );
   expect(
     screen.getByText("Up to 8 suggestions a day, 3 so far today.")
   ).toBeInTheDocument();
-  // Attach only where it was checked to leave the file unsent.
+  // Apply only where it was checked to leave the file unsent, with duplicate app names collapsed.
   expect(row("proactivity.files.attach")).toHaveTextContent(
-    "In Slack and Messages, Attach adds the file to your unsent message and never sends it."
+    "In Slack, Messages, Feishu, and Lark, Apply inserts the file into your unsent message and never sends it."
   );
   // Screen sharing is noticed only for some apps, and the page says so.
   expect(row("proactivity.files.screen-sharing")).toHaveTextContent(

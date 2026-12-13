@@ -29,6 +29,18 @@ describe("strong anchors", () => {
       "https://app.slack.com/client/T0123ABCD/C0123ABCD/thread/C0123ABCD-1700000000.123456",
       "slack slack:acme/C0123ABCD/1700000000.123456",
     ],
+    [
+      "https://app.slack.com/client/T0123ABCD/C0123ABCD/thread/C0123ABCD-1700000000.123456?cdn_fallback=1",
+      "slack slack:acme/C0123ABCD/1700000000.123456",
+    ],
+    [
+      "https://app.slack.com/client/T0123ABCD/C0123ABCD/thread/C0123ABCD-1700000000.123456/?cdn_fallback=1#reply",
+      "slack slack:acme/C0123ABCD/1700000000.123456",
+    ],
+    [
+      "https://app.slack.com/client/T0123ABCD/C0123ABCD/thread/C0123ABCD-1700000000.123456/",
+      "slack slack:acme/C0123ABCD/1700000000.123456",
+    ],
     ["https://app.slack.com/client/T0123ABCD/D0123ABCD", "rejected bad_path"],
     [
       "https://acme.slack.com/archives/D0123ABCD/p1700000000123456",
@@ -62,6 +74,10 @@ describe("strong anchors", () => {
     expect(slackArchive(web.replace("C0123", "C9999"), verified)).toBeNull();
     expect(slackArchive(web.replaceAll("C0123", "D0123"), verified)).toBeNull();
     expect(slackArchive(web.replaceAll("C0123", "G0123"), verified)).toBeNull();
+    expect(slackArchive(web + "//", verified)).toBeNull();
+    expect(slackArchive(web + "/extra", verified)).toBeNull();
+    expect(slackArchive(web + "?a=1\\b", verified)).toBeNull();
+    expect(slackArchive(web + "?a=1 2", verified)).toBeNull();
   });
 
   it("takes only the Gmail thread id from a mailbox or label", () => {
@@ -174,9 +190,13 @@ describe("strong anchors", () => {
       [`applink.${domain}/client/chat/open?openChatId=oc_A-b`, "oc_A-b"],
       [`applink.${domain}/client/message/open?id=om_x_2`, "om_x_2"],
       [`team.${domain}/messenger/chat/oc_a`, "oc_a"],
+      [`team.${domain}/messenger/chat/oc_a?from=notification`, "oc_a"],
       [`team.${domain}/messenger/thread/omt_b`, "omt_b"],
+      [`team.${domain}/messenger/thread/omt_b/`, "omt_b"],
       [`team.${domain}/messenger/message/om_c`, "om_c"],
+      [`team.${domain}/messenger/message/om_c/?lang=en`, "om_c"],
       [`team.${domain}/messenger/oc_d`, "oc_d"],
+      [`team.${domain}/messenger/om_a?token=unused`, "om_a"],
     ] as const) {
       expect(key("https://" + path)).toBe(`${type} ${type}:${id}`);
     }
@@ -191,8 +211,8 @@ describe("strong anchors", () => {
       "applink.feishu.cn/messenger/oc_a",
       "applink.feishu.cn/client/chat/open?openChatId=oc_a&other=1",
       "team.feishu.cn/messenger/chat/oc_%61",
-      "team.feishu.cn/messenger/om_a?token=unused",
-      "team.feishu.cn/messenger/thread/omt_a/",
+      "team.feishu.cn/messenger/thread/omt_a//",
+      "team.feishu.cn/messenger/chat/oc_a/extra",
       "team.feishu.cn/other/../messenger/om_a",
       "team.larksuite.com/messenger/omt_",
       "team.feishu.cn/messenger/oc_" + "x".repeat(129),
@@ -285,6 +305,31 @@ describe("strong anchors", () => {
       "device_id",
       "workspace_id",
     ]);
+  });
+
+  it("passes local_writing through anchorTriggerBody and never parses desktop_note as a URL", () => {
+    expect(key("desktop_note:0123456789abcdef0123456789abcdef")).toBe(
+      "rejected not_url"
+    );
+    const body = anchorTriggerBody({
+      workspace_id: "ws",
+      anchor_type: "desktop_note",
+      anchor_key: "desktop_note:0123456789abcdef0123456789abcdef",
+      breakpoint_kind: "idle_pause",
+      device_id: "dev",
+      auth_epoch: 1,
+      client_ts: 1,
+      local_writing: {
+        app_name: "Notes",
+        title: "Spec",
+        text: "Plan to build a prototype.",
+      },
+    });
+    expect(body.local_writing).toEqual({
+      app_name: "Notes",
+      title: "Spec",
+      text: "Plan to build a prototype.",
+    });
   });
 });
 

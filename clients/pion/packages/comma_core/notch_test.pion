@@ -1,0 +1,211 @@
+// Unit tests for Notch progress selection and task projection, aligned 1:1 with
+// `clients/packages/app/src/components/tasks/test/NotchTaskSync.test.ts` (#7410).
+
+import "comma_protocol"
+
+fn nt_task(
+  id : String,
+  status : String,
+  updated_at : Double,
+  latest_agent_text~ : Option[String] = None,
+  together~ : Array[String] = [],
+  loop_state~ : Option[String] = None,
+  task_loop~ : Option[comma_protocol::TaskLoop] = None,
+  kind~ : String = "agent_task",
+) -> comma_protocol::TaskConversation {
+  comma_protocol::TaskConversation::{
+    group_id: "group-1",
+    id,
+    kind,
+    status,
+    title: "Task " + id,
+    activity_status: Some(id),
+    origin: None,
+    labels: [],
+    requested_by: None,
+    requested_by_id: None,
+    requested_by_avatar: None,
+    review_version: None,
+    parent_message_id: None,
+    created_at: None,
+    updated_at: Some(updated_at),
+    loop_state,
+    client_platform: None,
+    last_message_role: None,
+    last_message_text: None,
+    latest_agent_text,
+    together,
+    together_count: None,
+    task_loop,
+    pull_request: None,
+    runs_on: None,
+    station_host: None,
+  }
+}
+
+fn nt_loop(state : String) -> comma_protocol::TaskLoop {
+  comma_protocol::TaskLoop::{
+    state,
+    reason: "",
+    cadence: comma_protocol::TaskCadence::NoCadence,
+    next_run_at: None,
+  }
+}
+
+fn nt_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+test "to_notch_task_items: projects only in-progress one-shot tasks into the native Notch contract" {
+  let items = to_notch_task_items([
+    nt_task("running", "active", 20.0),
+    nt_task("collab", "active", 25.0, together=["u1", "u2"]),
+    nt_task("review", "needs_review", 10.0),
+    nt_task("done", "done", 5.0),
+    nt_task("loop", "active", 30.0, loop_state=Some("active"), task_loop=Some(nt_loop("active"))),
+    nt_task("not-task", "active", 35.0, kind="chat"),
+  ], "workspace-1")
+  debug_assert(items.length() == 1, "only the one-shot in-progress agent_task")
+  let it = items[0]
+  debug_assert(it.id == "running", "id")
+  debug_assert(it.conversation_id == "running", "conversation_id")
+  debug_assert(it.group_id == "group-1", "group_id")
+  debug_assert(it.workspace_id == "workspace-1", "workspace_id")
+  debug_assert(it.status == NotchTaskStatus::InProgress, "status")
+  debug_assert(it.subtitle == "", "empty subtitle")
+  debug_assert(it.progress_text.is_none(), "no progress_text when empty")
+  debug_assert(it.title == "Task running", "title")
+  debug_assert(it.updated_at == 20.0, "updated_at")
+}
+
+test "select_notch_progress: normalizes latestAgentText, hides empty/title-duplicate, truncates at 200 scalars" {
+  let long_progress = "  " + nt_repeat("a", 199) + "🚀tail  "
+  let items = to_notch_task_items([
+    nt_task("with-text", "active", 40.0, latest_agent_text=Some("  Checking\n\tbuild   logs  ")),
+    nt_task("dup-title", "active", 30.0, latest_agent_text=Some("  task   dup-title \n")),
+    nt_task("blank", "active", 20.0, latest_agent_text=Some("   \n\t  ")),
+    nt_task("long", "active", 10.0, latest_agent_text=Some(long_progress)),
+  ], "workspace-1")
+  debug_assert(items.length() == 4, "all four running tasks kept")
+  debug_assert(items[0].id == "with-text" && items[0].subtitle == "Checking build logs" && items[0].progress_text == Some("Checking build logs"), "normalized whitespace")
+  debug_assert(items[1].id == "dup-title" && items[1].subtitle == "" && items[1].progress_text.is_none(), "title duplicate hidden")
+  debug_assert(items[2].id == "blank" && items[2].subtitle == "" && items[2].progress_text.is_none(), "blank hidden")
+  let want_long = nt_repeat("a", 199) + "🚀"
+  debug_assert(items[3].id == "long" && items[3].subtitle == want_long && items[3].progress_text == Some(want_long), "200 Unicode scalar truncation preserves emoji")
+}
+
+test "to_notch_task_items: carries run_started_at and caps at 20 newest first" {
+  let runs : Map[String, Int64] = Map::new()
+  runs.set("running", 15L)
+  let one = to_notch_task_items([nt_task("running", "active", 20.0)], "workspace-1", run_started_at=runs)
+  debug_assert(one[0].run_started_at == Some(15L), "carries run_started_at")
+
+  debug_assert(to_notch_task_items([nt_task("review", "needs_review", 10.0)], "workspace-1").length() == 0, "empty when none in progress")
+
+  let many : Array[comma_protocol::TaskConversation] = []
+  for n in 1..<26 {
+    many.push(nt_task("t" + n.to_string(), "active", n.to_double()))
+  }
+  let capped = to_notch_task_items(many, "workspace-1")
+  debug_assert(capped.length() == 20, "capped at MAX_NOTCH_TASKS = 20")
+  debug_assert(capped[0].id == "t25", "newest first")
+  debug_assert(capped[19].id == "t6", "20th newest last")
+}
+
+test "with_worker_steps: prefers valid live step and falls back on blank or title-duplicate step" {
+  let tasks = to_notch_task_items([
+    nt_task("live", "active", 40.0, latest_agent_text=Some("Drafting summary")),
+    nt_task("blank-step", "active", 30.0, latest_agent_text=Some("Checking logs")),
+    nt_task("dup-step", "active", 20.0, latest_agent_text=Some("Running suite")),
+    nt_task("empty", "active", 10.0),
+  ], "workspace-1")
+  let steps : Map[String, String] = Map::new()
+  steps.set("live", "  Read\nSKILL.md  ")
+  steps.set("blank-step", "  \n\t ")
+  steps.set("dup-step", "Task dup-step")
+
+  let out = with_worker_steps(tasks, steps)
+  debug_assert(out[0].subtitle == "Read SKILL.md" && out[0].progress_text == Some("Read SKILL.md"), "live step wins")
+  debug_assert(out[1].subtitle == "Checking logs" && out[1].progress_text == Some("Checking logs"), "blank step falls back")
+  debug_assert(out[2].subtitle == "Running suite" && out[2].progress_text == Some("Running suite"), "title-dup step falls back")
+  debug_assert(out[3].subtitle == "" && out[3].progress_text.is_none(), "empty stays empty")
+}
+
+test "notch_step_feed_tasks: ranks one-shot, collaborative, loop, and background tasks" {
+  let all = [
+    nt_task("one-shot", "active", 5.0),
+    nt_task("collab-old", "active", 10.0, together=["u1", "u2"]),
+    nt_task("loop-new", "active", 40.0, loop_state=Some("active"), task_loop=Some(nt_loop("active"))),
+    nt_task("loop-paused", "active", 45.0, loop_state=Some("paused"), task_loop=Some(nt_loop("paused"))),
+    nt_task("collab-new", "active", 50.0, together=["u1", "u3"]),
+    nt_task("collab-done", "done", 60.0, together=["u1", "u4"]),
+  ]
+  let running = to_notch_task_items(all, "workspace-1")
+  let collab = to_notch_collaborative_task_items(all, "workspace-1")
+  let loops = to_notch_loop_task_items(all, "workspace-1")
+  debug_assert(running.length() == 1 && running[0].id == "one-shot", "only one-shot in Notch")
+  debug_assert(collab.length() == 2 && collab[0].item.id == "collab-new" && collab[1].item.id == "collab-old", "active collaborative newest first")
+  debug_assert(loops.length() == 1 && loops[0].item.id == "loop-new", "only active loops")
+
+  let idle : Array[FollowedNotchTaskItem] = []
+  idle.extend(collab)
+  idle.extend(loops)
+  let followed = notch_step_feed_tasks(running, idle_between_runs=idle)
+  debug_assert(followed.length() == 2 && followed[0].item.id == "one-shot" && followed[1].item.id == "collab-new", "one-shot first then newest idle")
+
+  let bg = to_notch_task_items([
+    nt_task("bg-newest", "active", 100.0),
+    nt_task("bg-older", "active", 50.0),
+  ], "workspace-2")
+  let watched = notch_step_feed_tasks(running, idle_between_runs=collab, background_tasks=bg, prefer_primary=true)
+  debug_assert(watched.length() == 2 && watched[0].item.id == "one-shot" && watched[1].item.id == "collab-new", "prefer_primary keeps active workspace feeds")
+  let unwatched = notch_step_feed_tasks(running, idle_between_runs=collab, background_tasks=bg, prefer_primary=false)
+  debug_assert(unwatched.length() == 2 && unwatched[0].item.id == "bg-newest" && unwatched[1].item.id == "bg-older", "unwatched ranks all running globally newest first")
+}
+
+test "with_workspace_labels: omits personal prefix, keeps team org name, dedupes same-name subtitle" {
+  let workspaces = [
+    NotchWorkspaceMeta::{ id: "workspace-1", name: "Ada", kind: "standard", org_name: "" },
+    NotchWorkspaceMeta::{ id: "workspace-2", name: "Team", kind: "team", org_name: "Acme" },
+  ]
+  let own = to_notch_task_items([
+    nt_task("personal-progress", "active", 25.0, latest_agent_text=Some("Reviewing diff")),
+    nt_task("personal-empty", "active", 20.0),
+  ], "workspace-1")
+  let others = to_notch_task_items([
+    nt_task("team-progress", "active", 35.0, latest_agent_text=Some("  Syncing\nrelease notes ")),
+    nt_task("team-same-name", "active", 32.0, latest_agent_text=Some("Acme")),
+    nt_task("team-empty", "active", 30.0),
+  ], "workspace-2")
+  let combined : Array[NotchTaskItem] = []
+  combined.extend(own)
+  combined.extend(others)
+  let labeled = with_workspace_labels(combined, workspaces, fn(ws : String, text : String) { ws + " · " + text })
+  debug_assert(labeled[0].subtitle == "Reviewing diff" && labeled[0].progress_text == Some("Reviewing diff"), "personal keeps progress")
+  debug_assert(labeled[1].subtitle == "" && labeled[1].progress_text.is_none(), "personal empty stays empty")
+  debug_assert(labeled[2].subtitle == "Acme · Syncing release notes" && labeled[2].progress_text == Some("Syncing release notes"), "team prefixed")
+  debug_assert(labeled[3].subtitle == "Acme" && labeled[3].progress_text.is_none(), "team same-name clears progressText")
+  debug_assert(labeled[4].subtitle == "Acme" && labeled[4].progress_text.is_none(), "team empty shows org name")
+
+  // Single workspace leaves tasks untouched.
+  let single = with_workspace_labels(own, [workspaces[0]], fn(ws : String, text : String) { ws + " · " + text })
+  debug_assert(single == own, "single workspace unchanged")
+
+  // Team workspace with a live Worker step retains the "Acme · <step>" prefix when steps are applied before labels.
+  let live_steps : Map[String, String] = Map::new()
+  live_steps.set("team-progress", "  Running\npionc2 test  ")
+  let stepped_then_labeled = with_workspace_labels(
+    with_worker_steps(others, live_steps),
+    workspaces,
+    fn(ws : String, text : String) { ws + " · " + text },
+  )
+  debug_assert(
+    stepped_then_labeled[0].subtitle == "Acme · Running pionc2 test" &&
+      stepped_then_labeled[0].progress_text == Some("Running pionc2 test"),
+    "team workspace live step keeps Acme prefix",
+  )
+}

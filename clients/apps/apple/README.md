@@ -37,7 +37,7 @@ Requires iOS 18.4 (WebKit delegate that refuses file pickers). Nonpersistent WKW
 Universal Links: entitlements associate `app.comma.surf` and `app-staging.comma.surf`; the web Worker serves `/.well-known/apple-app-site-association` (no redirect or auth) naming `D9AAN3VJK8.surf.comma.ios` for `/a/*` only. Before release:
 
 1. Deploy the merged web Worker through the mainline release flow.
-2. Enable Associated Domains on the phone App ID, regenerate profiles, and repack `IOS_TESTFLIGHT_CONFIG`.
+2. Enable Associated Domains on the phone App ID. Regenerate its profile and update `IOS_APP_PROFILE_B64`.
 3. Confirm the signed application identifier matches the AASA entry (update AASA for a custom bundle or prefix).
 4. On a physical device verify cold and warm opens, sign-in continuation, revoked links, and the web fallback.
 
@@ -59,15 +59,47 @@ Tests: `VoiceSocketTest`, optional `voice_swift_http`. Before a release, on a ph
 ## TestFlight
 
 GitHub Actions > iOS TestFlight from `main`; `source_ref` must be `main` or a tag on `main`; backend `production` (default) or `staging` (API URL only; APNs production either way). `version_bump`: `none`, `patch`, `minor`, `major` over the highest TestFlight, pending, or project version; build numbers always increase and are shared by phone, Watch, and Live Activity. After a bump, update `project.yml` and regenerate.
-Secret `IOS_TESTFLIGHT_CONFIG` (environment `ios-testflight`, ≤ 48 KiB) packs `api.p8`, `distribution.p12`, `p12-password`, and the profiles `app`, `activity`, `share`, `watch`, `watch-widgets` (`.mobileprovision`; app and share need `group.surf.comma.ios`):
 
-```sh
-python3 clients/apps/apple/scripts/testflight-config.py pack \
-  --signing-dir /path/to/private-signing-files --issuer-id YOUR_ISSUER_ID \
-  --output /path/to/private-signing-files/testflight-config.b64
-```
+The `ios-testflight` environment uses the AFK-surf organization standard for GitHub Actions secrets and variables.
 
-Defaults: App ID `6817786267`, Team `D9AAN3VJK8`, API key `3WNBU47WU9`, group `Internal Testers` (`--app-id`, `--key-id`, `--team-id`, `--group`). Runners: self-hosted Tartelet, Xcode 27.1, XcodeGen 2.44.1, ASC 2.6.0.
+### Organization secrets
+
+| Secret                          | Value                                                    |
+| ------------------------------- | -------------------------------------------------------- |
+| `IOS_DISTRIBUTION_P12_B64`      | Base64 distribution certificate and private key (`.p12`) |
+| `IOS_DISTRIBUTION_P12_PASSWORD` | Password for the `.p12` file                             |
+| `ASC_PRIVATE_KEY_B64`           | Base64 App Store Connect API private key (`.p8`)         |
+
+### Organization variables
+
+| Variable           | Value                                                       |
+| ------------------ | ----------------------------------------------------------- |
+| `IOS_SIGNING_SHA1` | Optional SHA-1 fingerprint for the distribution certificate |
+| `ASC_KEY_ID`       | App Store Connect API key ID                                |
+| `ASC_ISSUER_ID`    | App Store Connect API issuer ID                             |
+
+### `ios-testflight` environment secrets
+
+Set each secret to the single-line Base64 value of its `.mobileprovision` file.
+The app and share profiles need `group.surf.comma.ios`.
+
+| Secret                          | Profile         |
+| ------------------------------- | --------------- |
+| `IOS_APP_PROFILE_B64`           | iOS app         |
+| `IOS_ACTIVITY_PROFILE_B64`      | Live Activity   |
+| `IOS_SHARE_PROFILE_B64`         | Share extension |
+| `IOS_WATCH_PROFILE_B64`         | Watch app       |
+| `IOS_WATCH_WIDGETS_PROFILE_B64` | Watch widgets   |
+
+### `ios-testflight` environment variables
+
+| Variable               | Default            |
+| ---------------------- | ------------------ |
+| `IOS_TEAM_ID`          | `D9AAN3VJK8`       |
+| `IOS_ASC_APP_ID`       | `6817786267`       |
+| `IOS_TESTFLIGHT_GROUP` | `Internal Testers` |
+
+Runners use self-hosted Tartelet, Xcode 27.1, XcodeGen 2.44.1, and ASC 2.6.0.
 Re-run keeps version, build, and source. An immutable upload marker precedes upload; a retry after it reconciles Apple's build and never assumes a timeout means rejection (20-minute waits). A number conflict stops before the marker; use a new run or `resume_build_id` (with `version_bump: none`). Publication only adds builds to the internal group. One release per App ID at a time.
 
 ## App Store listing

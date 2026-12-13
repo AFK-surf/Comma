@@ -6,10 +6,10 @@ import { access, realpath, stat } from "node:fs/promises";
 import type { MainClock } from "../clock";
 import type { HotFileStat } from "./hot-file-pool";
 
-export const STAT_PROBE_TIMEOUT_MS = 30;
+export const STAT_PROBE_TIMEOUT_MS = 100;
 export const SPOTLIGHT_TIMEOUT_MS = 80;
 export const SPOTLIGHT_MAX_RESULTS = 4;
-export const THUMBNAIL_TIMEOUT_MS = 30;
+export const THUMBNAIL_TIMEOUT_MS = 200;
 export const THUMBNAIL_SIZE = 144;
 export const THUMBNAIL_EXTENSIONS = new Set([
   "png",
@@ -51,7 +51,10 @@ export interface SpotlightResult {
   truncated: boolean;
 }
 export type SpotlightProbe = (query: string) => Promise<SpotlightResult>;
-export type ThumbnailProbe = (path: string) => Promise<string | null>;
+export type ThumbnailProbe = (
+  path: string,
+  timeoutMs?: number
+) => Promise<string | null>;
 
 export function createStatProbe(
   clock: MainClock,
@@ -60,7 +63,11 @@ export function createStatProbe(
       await access(path, constants.R_OK);
       const stats = await stat(path, { bigint: true });
       if (!stats.isFile()) return null;
-      return { inodeKey: `${stats.dev}:${stats.ino}`, mtimeMs: Number(stats.mtimeMs) };
+      return {
+        inodeKey: `${stats.dev}:${stats.ino}`,
+        mtimeMs: Number(stats.mtimeMs),
+        size: Number(stats.size),
+      };
     },
   }: { readStat?: (path: string) => Promise<HotFileStat | null> } = {}
 ): StatProbe {
@@ -137,8 +144,13 @@ export function createThumbnailProbe(
   }: { sourceBytes?: (path: string) => Promise<number> } = {}
 ): ThumbnailProbe {
   let running = 0;
-  return (path) => {
-    if (running >= THUMBNAIL_MAX_CONCURRENT) return Promise.resolve(null);
+  return (path, timeoutMs) => {
+    const deadline =
+      timeoutMs === undefined
+        ? THUMBNAIL_TIMEOUT_MS
+        : Math.min(THUMBNAIL_TIMEOUT_MS, Math.max(0, timeoutMs));
+    if (deadline <= 0 || running >= THUMBNAIL_MAX_CONCURRENT)
+      return Promise.resolve(null);
     running++;
     // Once the deadline passed nothing more is done with the image: no PNG is encoded for a card that is gone.
     let late = false;
@@ -156,7 +168,7 @@ export function createThumbnailProbe(
         running--;
       }
     })();
-    return withDeadline(clock, THUMBNAIL_TIMEOUT_MS, work, null, () => {
+    return withDeadline(clock, deadline, work, null, () => {
       late = true;
     });
   };

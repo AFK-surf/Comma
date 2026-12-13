@@ -258,9 +258,8 @@ pub struct MeshEndpoint {
 }
 
 ///|
-/// Binds an endpoint with the 32-byte secret `key`: through the iroh relays `relays` when there are any, through
-/// Salix too with `salix_relay`; `route_policy` is the control plane's (`relay-first`, or "" for its default).
-pub fn mesh_bind(c : MeshCaller, key : Bytes, relays~ : Array[String] = [], salix_relay~ : Bool = false, route_policy~ : String = "") -> Result[MeshEndpoint, MeshError] {
+/// The JSON arguments for `mesh.bind`: relays, Salix relay flag, optional route policy, and optional LAN mDNS lookup.
+pub fn mesh_bind_args(relays : Array[String], salix_relay : Bool, route_policy : String, lookup : Bool) -> json::Json {
   let urls : Array[json::Json] = []
   for r in relays {
     urls.push(json::Json::Str(r))
@@ -269,7 +268,18 @@ pub fn mesh_bind(c : MeshCaller, key : Bytes, relays~ : Array[String] = [], sali
   if route_policy != "" {
     args.push(("routePolicy", json::Json::Str(route_policy)))
   }
-  let a = c.call("mesh.bind", json::Json::obj(args), bytes=Some(key))?
+  if lookup {
+    args.push(("lookup", json::Json::Bool(true)))
+  }
+  json::Json::obj(args)
+}
+
+///|
+/// Binds an endpoint with the 32-byte secret `key`: through the iroh relays `relays` when there are any, through
+/// Salix too with `salix_relay`; `route_policy` is the control plane's (`relay-first`, or "" for its default);
+/// `lookup` turns on LAN mDNS discovery when relays are given (desktop builds).
+pub fn mesh_bind(c : MeshCaller, key : Bytes, relays~ : Array[String] = [], salix_relay~ : Bool = false, route_policy~ : String = "", lookup~ : Bool = false) -> Result[MeshEndpoint, MeshError] {
+  let a = c.call("mesh.bind", mesh_bind_args(relays, salix_relay, route_policy, lookup), bytes=Some(key))?
   Ok(MeshEndpoint::{ handle: answer_id(a), id: answer_str(a, "endpoint") })
 }
 

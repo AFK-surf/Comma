@@ -42,6 +42,14 @@ defmodule Comma.ProactiveRootIdentity do
   """
   def anchor(anchor_type, anchor_key, anchor_url \\ nil)
 
+  def anchor("desktop_note", "desktop_note:" <> hex = key, nil) do
+    if Regex.match?(~r/\A[0-9a-f]{32,64}\z/, hex),
+      do: {:ok, %{"type" => "desktop_note", "key" => key}},
+      else: {:error, :invalid_anchor}
+  end
+
+  def anchor("desktop_note", _key, _url), do: {:error, :invalid_anchor}
+
   def anchor(type, key, nil), do: ProactiveKernel.anchor_from_key(type, key)
 
   def anchor(type, key, url) when is_binary(url) do

@@ -2,6 +2,7 @@ import { Dropdown } from "@comma/ui/components/dropdown";
 import { useState, type ReactNode } from "react";
 import { formatRelative, humanize } from "./format";
 import { messages } from "./messages";
+import { MentorSelect } from "./MentorSelect";
 import { larkTriagePaths, orgHref, projectHref } from "./navSpec";
 import {
   defaultProbationDays,
@@ -13,6 +14,7 @@ import {
   type OperatorBadgeData,
   type OperatorChange,
   type OperatorDoc,
+  type OperatorMentor,
   type OperatorTemplate,
 } from "./operatorModel";
 import { useApi, useResource } from "./resource";
@@ -27,11 +29,12 @@ const triageProviders = new Set(["feishu", "lark", "telegram"]);
 const providerLabel = (value: string) =>
   messages.project.providers[value.toLowerCase()] ?? humanize(value);
 
-type Editing = "charter" | "probation" | "graduate" | null;
+type Editing = "charter" | "probation" | "graduate" | "mentor" | null;
 
 /**
- * An AI colleague's badge on its Swarm's Overview: the head (state, lead and
- * the lead's actions) and four quiet panels: role and red lines, the
+ * An AI colleague's badge on its Swarm's Overview: the head (state, the
+ * lead's actions, and who looks after it: its lead, its mentor and its
+ * technical mentor) and four quiet panels: role and red lines, the
  * first-month plan, chats and tools, and the work rhythm.
  */
 export function OperatorBadge({
@@ -129,54 +132,60 @@ export function OperatorBadgeView({
   return (
     <div className="bft-operator">
       <section aria-label={t.badgeLabel} className="bft-panel bft-operator-head">
-        <div className="bft-operator-head-main">
-          <span className="bft-tag">{t.badgeLabel}</span>
-          <span className="bft-status" data-tone={paused || left ? "warn" : "ok"}>
-            {statusLabel(operator, left)}
-          </span>
-          <span className="bft-muted bft-truncate">
-            {t.leadPrefix}: {data.lead ? personLabel(data.lead) : t.leadMissing}
-          </span>
-        </div>
-        {admin && !left ? (
-          <div className="bft-page-actions">
-            {operator.probation_ends_at !== null ? (
+        <div className="bft-operator-head-row">
+          <div className="bft-operator-head-main">
+            <span className="bft-tag">{t.badgeLabel}</span>
+            <span className="bft-status" data-tone={paused || left ? "warn" : "ok"}>
+              {statusLabel(operator, left)}
+            </span>
+          </div>
+          {admin && !left ? (
+            <div className="bft-page-actions">
+              {operator.probation_ends_at !== null ? (
+                <button
+                  className="bft-btn bft-btn-primary"
+                  onClick={() => setEditing("graduate")}
+                  type="button"
+                >
+                  {t.graduate}
+                </button>
+              ) : null}
               <button
-                className="bft-btn bft-btn-primary"
-                onClick={() => setEditing("graduate")}
+                className="bft-btn"
+                onClick={() => setEditing("probation")}
                 type="button"
               >
-                {t.graduate}
+                {t.adjustProbation}
               </button>
-            ) : null}
-            <button
-              className="bft-btn"
-              onClick={() => setEditing("probation")}
-              type="button"
-            >
-              {t.adjustProbation}
-            </button>
-            <button
-              className="bft-btn"
-              disabled={pauseWrite.busy}
-              title={paused ? undefined : t.pauseHint}
-              onClick={() =>
-                pauseWrite.run(
-                  () => api.pauseOperator(org, project, !paused),
-                  onChanged
-                )
-              }
-              type="button"
-            >
-              {paused ? t.resume : t.pause}
-            </button>
-          </div>
-        ) : null}
-        {pauseWrite.error ? (
-          <p className="bft-dialog-error" role="alert">
-            {pauseWrite.error}
-          </p>
-        ) : null}
+              <button
+                className="bft-btn"
+                disabled={pauseWrite.busy}
+                title={paused ? undefined : t.pauseHint}
+                onClick={() =>
+                  pauseWrite.run(
+                    () => api.pauseOperator(org, project, !paused),
+                    onChanged
+                  )
+                }
+                type="button"
+              >
+                {paused ? t.resume : t.pause}
+              </button>
+            </div>
+          ) : null}
+          {pauseWrite.error ? (
+            <p className="bft-dialog-error" role="alert">
+              {pauseWrite.error}
+            </p>
+          ) : null}
+        </div>
+        <OperatorPeople
+          canEdit={admin && !left}
+          lead={data.lead}
+          mentor={data.mentor}
+          onEditMentor={() => setEditing("mentor")}
+          stillfailHref={href("/stillfail")}
+        />
       </section>
       {needsChat || chatsLost ? (
         <output className="bft-notice">
@@ -375,8 +384,210 @@ export function OperatorBadgeView({
           submitLabel={t.graduate}
           title={t.graduateTitle}
         />
+      ) : editing === "mentor" ? (
+        <MentorDialog
+          current={data.mentor?.person ?? null}
+          leadId={data.lead?.id ?? null}
+          onClose={() => setEditing(null)}
+          onSaved={onChanged}
+          org={org}
+          project={project}
+        />
       ) : null}
     </div>
+  );
+}
+
+/**
+ * Who looks after the colleague, one column each: the lead (manages), the
+ * optional colleague mentor (teaches, no approvals) and the Swarm's Monoid
+ * workspace (answers technical questions). No workspace is the usual case
+ * and reads as a quiet option, never as a problem.
+ */
+function OperatorPeople({
+  lead,
+  mentor,
+  canEdit,
+  stillfailHref,
+  onEditMentor,
+}: {
+  lead: OperatorBadgeData["lead"];
+  mentor: OperatorMentor | undefined;
+  canEdit: boolean;
+  stillfailHref: string;
+  onEditMentor: () => void;
+}) {
+  return (
+    <dl aria-label={t.peopleLabel} className="bft-operator-people">
+      <div className="bft-operator-person">
+        <dt>{t.leadLabel}</dt>
+        <dd
+          className="bft-operator-person-value"
+          {...(lead ? { title: personLabel(lead) } : { "data-empty": "" })}
+        >
+          <span className="bft-truncate">
+            {lead ? personLabel(lead) : t.leadMissing}
+          </span>
+        </dd>
+        <dd className="bft-operator-person-note">{t.leadRole}</dd>
+      </div>
+      {mentor ? (
+        <>
+          <div className="bft-operator-person">
+            <dt>
+              {t.mentorLabel}
+              {canEdit ? (
+                <button
+                  aria-label={mentor.person ? t.mentorChangeLabel : t.mentorSetLabel}
+                  className="bft-link bft-operator-person-action"
+                  onClick={onEditMentor}
+                  type="button"
+                >
+                  {mentor.person ? t.mentorChange : t.mentorSet}
+                </button>
+              ) : null}
+            </dt>
+            <dd
+              className="bft-operator-person-value"
+              {...(mentor.person
+                ? { title: personLabel(mentor.person) }
+                : { "data-empty": "" })}
+            >
+              <span className="bft-truncate">
+                {mentor.person ? personLabel(mentor.person) : t.mentorNone}
+              </span>
+            </dd>
+            <dd className="bft-operator-person-note">{t.mentorRole}</dd>
+          </div>
+          <WorkspaceMentor
+            canEdit={canEdit}
+            href={stillfailHref}
+            workspace={mentor.workspace}
+          />
+        </>
+      ) : null}
+    </dl>
+  );
+}
+
+function WorkspaceMentor({
+  workspace,
+  canEdit,
+  href,
+}: {
+  workspace: OperatorMentor["workspace"];
+  canEdit: boolean;
+  href: string;
+}) {
+  const { status } = workspace;
+  const paired = status === "ready" || status === "offline";
+  const name = paired
+    ? [workspace.name, workspace.station_name].filter(Boolean).join(" · ") ||
+      t.workspaceUnnamed
+    : status === "none"
+      ? t.workspaceNone
+      : t.workspaceUnavailable;
+  const note =
+    status === "ready"
+      ? t.workspaceReadyNote
+      : status === "offline"
+        ? t.workspaceOfflineNote
+        : status === "none"
+          ? t.workspaceNoneNote
+          : t.workspaceUnavailableNote;
+  return (
+    <div className="bft-operator-person">
+      <dt>
+        {t.workspaceLabel}
+        {canEdit && status !== "unavailable" ? (
+          <a
+            className="bft-link bft-operator-person-action"
+            href={href}
+            onClick={spaLinkClick}
+          >
+            {status === "none" ? t.workspaceSetUp : t.workspaceManage}
+          </a>
+        ) : null}
+      </dt>
+      <dd
+        className="bft-operator-person-value"
+        {...(paired ? { title: name } : { "data-empty": "" })}
+      >
+        <span className="bft-truncate">{name}</span>
+        {paired ? (
+          <span className="bft-status" data-tone={status === "ready" ? "ok" : "warn"}>
+            {status === "ready" ? t.workspaceOnline : t.workspaceOffline}
+          </span>
+        ) : null}
+      </dd>
+      <dd className="bft-operator-person-note">{note}</dd>
+    </div>
+  );
+}
+
+/** Sets, changes or clears the colleague mentor; the members load on open. */
+function MentorDialog({
+  org,
+  project,
+  current,
+  leadId,
+  onClose,
+  onSaved,
+}: {
+  org: string;
+  project: string;
+  current: OperatorMentor["person"];
+  leadId: string | null;
+  onClose: () => void;
+  onSaved: () => unknown;
+}) {
+  const api = useApi();
+  const write = useWrite();
+  const [options, retry] = useResource(`operator-hire-options:${org}`, (signal) =>
+    api.operatorHireOptions(org, signal)
+  );
+  const [picked, setPicked] = useState(current?.id ?? "");
+  return (
+    <FormDialog
+      description={t.mentorDialogBody}
+      onClose={() => {
+        if (!write.busy) onClose();
+      }}
+      onSubmit={() =>
+        write.run(
+          () => api.updateOperator(org, project, { mentor_user_id: picked || null }),
+          () => {
+            onClose();
+            return onSaved();
+          }
+        )
+      }
+      submitDisabled={options.state !== "ready" || picked === (current?.id ?? "")}
+      title={t.mentorDialogTitle}
+      write={write}
+    >
+      {options.state === "ready" ? (
+        <>
+          <MentorSelect
+            current={current}
+            disabled={write.busy}
+            error={write.fields.mentor_user_id ? t.errors.mentor : undefined}
+            label={t.mentorLabel}
+            leadId={leadId}
+            members={options.data.members}
+            onChange={setPicked}
+            value={picked}
+          />
+          {options.data.members_complete ? null : (
+            <p className="bft-quiet bft-quiet-inline">{t.leadListPartial}</p>
+          )}
+        </>
+      ) : options.state === "error" ? (
+        <ErrorState onRetry={retry} />
+      ) : (
+        <Skeleton height={36} />
+      )}
+    </FormDialog>
   );
 }
 

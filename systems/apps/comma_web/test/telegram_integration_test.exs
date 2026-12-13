@@ -1149,10 +1149,20 @@ defmodule CommaWeb.TelegramIntegrationTest do
 
     assert complete_login(session, workspace).status == 200
     settle_receive({:telegram_message, "42001", _confirmation})
+    settle_receive({:telegram_task_links, "42001", _onboarding_text, _onboarding_buttons})
+
+    webhook_request(
+      private_update(SystemsRuntime.Proc.unique_integer([:positive]), "/start"),
+      @webhook_secret
+    )
+    |> expect_json(200)
+
+    settle_receive({:telegram_task_links, "42001", start_text, start_buttons})
+    assert start_text =~ "Telegram Team"
+    assert start_text =~ "/help"
+    assert Enum.any?(start_buttons, &String.starts_with?(Map.get(&1, "callback_data", ""), "ob:"))
 
     for {command, expected} <- [
-          {"/start",
-           "Connected to Comma workspace “Telegram Team”. You can message Comma here now.\n\n/start"},
           {"/help@comma_product_bot", "/status"},
           {"/link", "sign in with Telegram"},
           {"/status", "Telegram Team"},
@@ -1186,6 +1196,7 @@ defmodule CommaWeb.TelegramIntegrationTest do
   test "device browsing reauthorizes clicks, pages bounded lists and rejects stale choices", c do
     assert complete_login(c.session, c.workspace).status == 200
     settle_receive({:telegram_message, "42001", "Telegram is now connected" <> _})
+    settle_receive({:telegram_task_links, "42001", _onboarding_text, _onboarding_buttons})
 
     for i <- 1..7 do
       {:ok, token} =

@@ -765,6 +765,13 @@ defmodule BridgeForTeams.Salix.Client do
   # has, a new one's line to connect with, and removing one or all of them.
   @callback stillfail_stations(group_id :: String.t()) :: result()
   @callback stillfail_connect_line(tenant_id :: String.t(), group_id :: String.t()) :: result()
+  @callback link_stillfail_station(
+              tenant_id :: String.t(),
+              target_group_id :: String.t(),
+              source_group_id :: String.t(),
+              device_id :: String.t()
+            ) :: result()
+  @callback list_tenant_stillfail_stations(tenant_id :: String.t()) :: result()
   @callback remove_stillfail_station(group_id :: String.t(), device_id :: String.t()) :: result()
   @callback remove_stillfail_stations(group_id :: String.t()) :: result()
   @optional_callbacks station_usage: 6,
@@ -773,6 +780,8 @@ defmodule BridgeForTeams.Salix.Client do
                       station_tasks: 2,
                       stillfail_stations: 1,
                       stillfail_connect_line: 2,
+                      link_stillfail_station: 4,
+                      list_tenant_stillfail_stations: 1,
                       remove_stillfail_station: 2,
                       remove_stillfail_stations: 1
   @callback session_trace(agent_id :: String.t(), session_id :: String.t(), opts :: keyword()) ::
@@ -969,6 +978,13 @@ defmodule BridgeForTeams.Salix.Client do
   # merged definition, `{:error, :not_found}` for an unknown id, or
   # `{:error, :conflict}` when the CAS retry budget is exhausted.
   @callback update_schedule(schedule_id :: String.t(), attrs()) :: result()
+  # As `update_schedule/2`, only while each field of `expected` still holds
+  # its value, checked under the row lock of the write
+  # (`SalixCluster.Schedules.update_if/3`); otherwise `{:error, :stale}` and
+  # nothing is written.
+  @callback update_schedule_if(schedule_id :: String.t(), expected :: attrs(), attrs()) ::
+              result()
+  @optional_callbacks update_schedule_if: 3
 
   # ---- Public devices (SalixEnv.Control, app :salix_env) ----
   # Salix is the source of truth for project devices and their current

@@ -343,3 +343,74 @@ test "people picker: each person with their face, their picture once its bytes a
   debug_assert(drawn, "Bo's row shows their picture")
   t.dispose()
 }
+
+test "people tasks (#7080): Leave task confirms, hides optimistically, closes sidebar tab, and restores on failure" {
+  let m = pp_model()
+  let active_collab = comma_app_state::CollabRow::{ id: "col_active", invited: false, title: "Build Linux together", task: "cnv_member_1", group: "g_cat", workspace: "w_cat", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 800L }
+  let invited_collab = comma_app_state::CollabRow::{ id: "col_invited", invited: true, title: "Pending invite", task: "cnv_invited_1", group: "g_cat", workspace: "w_cat", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 600L }
+  pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_a", "Ann Lee")]), collabs: Some([active_collab, invited_collab]) })
+  m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = page(m)
+  t.run_for(300.0)
+
+  // Open the active collaboration in the right sidebar first.
+  t.click(view::Role::Button, label="Build Linux together")
+  t.run_for(300.0)
+  debug_assert(signals::untracked(fn() { m.sidebar.tabs.get() }).length() == 1, "sidebar tab opened")
+
+  // Only the active collaboration gets the trailing ... menu button (invited does not).
+  t.click(view::Role::Button, label=msg("inbox_item_actions"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("people_member_leave"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("people_member_leave_title")) is Some(_), "leave confirmation dialog shown")
+  debug_assert(!fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AnswerCollaboration("col_active", "leave"))), "no call before confirm")
+
+  // Confirming dispatches AnswerCollaboration("col_active", "leave"), hides row immediately, and closes sidebar tab.
+  t.click(view::Role::Button, label=msg("people_member_leave_confirm"))
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AnswerCollaboration("col_active", "leave"))), "dispatched leave")
+  debug_assert(t.query(view::Role::Button, label="Build Linux together") is None, "hidden optimistically while in flight")
+  debug_assert(signals::untracked(fn() { m.sidebar.tabs.get() }).length() == 0, "matching sidebar tab closed")
+
+  // Failure settles "answer:col_active" -> row is restored.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Change("answer:col_active", "failed"))))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label="Build Linux together") is Some(_), "restored on leave failure")
+  t.dispose()
+}
+
+test "home daily collabs (#7080): active member collaboration offers Leave task via hover ... menu" {
+  let m = comma_app_state::AppModel::new()
+  let _ = m.dispatch(comma_app_state::AppAction::SignedIn)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([("peopleEnabled", "true")])))
+  let active_collab = comma_app_state::CollabRow::{ id: "c_home_1", invited: false, title: "Shared Home Task", task: "t_home_1", group: "g1", workspace: "ws1", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 800L }
+  let invited_collab = comma_app_state::CollabRow::{ id: "c_home_2", invited: true, title: "Invited Home Task", task: "t_home_2", group: "g1", workspace: "ws1", host: "u_b", host_name: "Bo", host_avatar: "", members: [], member_people: [], at_ms: 600L }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    people: Some([pp_person("u_a", "Ann Lee")]),
+    collabs: Some([active_collab, invited_collab]),
+  })))
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = page(m)
+  t.run_for(500.0)
+
+  let row = t.get(view::Role::Button, label="Shared Home Task").rect
+  // Hover over the active member collaboration row to reveal trailing ... button.
+  t.move_to(row.0 + row.2 * 0.5, row.1 + row.3 * 0.5)
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("inbox_item_actions"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("people_member_leave"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("people_member_leave_title")) is Some(_), "Home leave dialog shown")
+  t.click(view::Role::Button, label=msg("people_member_leave_confirm"))
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AnswerCollaboration("c_home_1", "leave"))), "Home dispatched leave")
+  debug_assert(t.query(view::Role::Button, label="Shared Home Task") is None, "Home row hidden optimistically")
+  t.dispose()
+}

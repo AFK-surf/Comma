@@ -1,0 +1,646 @@
+// The draft preview's own window and what it asks of the system (`ProactivityHost::preview_window_tree` in a window
+// beside the app's, `window_kind("proactive-preview")`): the window opened, brought to the front and closed, the timers
+// its lease and its 10 s undo run on, where a draft is saved and the file written there (`AtomicFs`: a new owner-only
+// file through its own handle, fsynced, then renamed over the place picked, never over a link), and a source opened in
+// the browser. 1:1 with Electron's `preview-window.ts` and the main process's `EphemeralPreviewManager` deps (index.ts).
+//
+// What reaches the system goes through `PreviewWindowPorts`, so the tests drive the same host with scripted windows,
+// clock and disk. The timers live on the render thread (`PreviewTimers`, run by `ProactivityHost::drain`): each asks
+// for a frame at its time (`wake_at`; the app's own clock thread in production, so they run with the window hidden).
+//
+// Where to save is the system's own save panel (`hostapi::pick_save_path`, Electron's `dialog.showSaveDialog` with
+// `createDirectory` and `showOverwriteConfirmation`): the person renames, picks or makes the folder, and confirms
+// replacing a file there. The panel only answers a path; the host writes nothing there, so the lease and the account
+// are checked again before the file is put in place. A panel still open when the preview closes or the account
+// changes is closed (`SavePath::end`) and its answer never told.
+
+import "comma_app"
+import "hostapi"
+import "ui"
+import "comma_host"
+import "view"
+
+///|
+/// What the preview window shows, as `comma_host::window_kind` routes it.
+pub let PREVIEW_WINDOW_WHAT : String = "proactive-preview"
+
+///|
+/// The preview's ways to the system.
+pub struct PreviewWindowPorts {
+  // (a window opened for the preview: its id, 0 where none opened)
+  pub open : () -> Int
+  // (window `wid` brought to the front: false when it is gone)
+  pub front : (Int) -> Bool
+  pub close : (Int) -> Unit
+  // (tells `f` each window the system or the person closed)
+  pub when_closed : ((Int) -> Unit) -> Unit
+  // (a frame asked for at this time on the host's `now_ms` clock)
+  pub wake_at : (Int64) -> Unit
+  pub open_url : (String) -> Bool
+  // (a folder asked of the person: a look that answers None while the system asks, then Some(None) called off or
+  // Some(Some(dir)); None where this host asks none)
+  pub pick_folder : () -> Option[() -> Option[Option[String]]]
+  // (the save panel opened with this name: None where this host has none)
+  pub pick_save_path : (String) -> Option[PreviewSaveAsk]
+  // (what is at a path, a link never followed: `ls_fs_kind`'s "none", "dir", "other", "unknown" or "file:...")
+  pub path_kind : (String) -> String
+  pub fs : AtomicFs
+}
+
+///|
+/// A save panel open (`hostapi::SavePath`): how it stands, and closing it (its answer no longer told).
+pub struct PreviewSaveAsk {
+  pub look : () -> hostapi::SavePathResult
+  pub end : () -> Unit
+}
+
+///|
+/// The system's (Invar's windows, `hostapi`'s pick and URL, the native file calls). `wake_at` asks a frame through
+/// Invar's own timer, which waits for a window to draw; `main` gives the app's clock thread instead.
+pub fn preview_window_ports(now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }) -> PreviewWindowPorts {
+  PreviewWindowPorts::{
+    open: fn() {
+      if !hostapi::windows_in_process() {
+        return 0
+      }
+      // (createProactivePreviewWindowOptions: 760 by 860, at least 480 by 480)
+      ui::window_open_spec(ui::WindowSpec::new(
+        what=PREVIEW_WINDOW_WHAT,
+        role=PREVIEW_WINDOW_WHAT,
+        title=comma_app::msg("ui_proactive_draft_label"),
+        w=760.0,
+        h=860.0,
+        min_w=480.0,
+        min_h=480.0,
+      ))
+    },
+    front: fn(wid : Int) {
+      let _ = hostapi::window_front_id(wid)
+      ui::window_shows(wid) is Some(_)
+    },
+    // (after the frame or event under way: the window may ask to close from its own handler)
+    close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
+    when_closed: fn(f : (Int) -> Unit) { ui::when_window_closed(f) },
+    wake_at: fn(at : Int64) {
+      let left = at - now_ms()
+      ui::wake_after(if left > 0L { left.to_double() } else { 0.0 })
+    },
+    open_url: fn(url : String) { hostapi::open_url(url) },
+    pick_folder: fn() {
+      match hostapi::pick(hostapi::PickKind::Folder) {
+        Some(p) =>
+          Some(fn() -> Option[Option[String]] {
+            match p.files() {
+              None => None
+              Some(picked) =>
+                if picked.length() > 0 && picked[0].src != "" { Some(Some(picked[0].src)) } else { Some(None) }
+            }
+          })
+        None => None
+      }
+    },
+    pick_save_path: fn(name : String) {
+      match hostapi::pick_save_path(name) {
+        Some(sp) => Some(PreviewSaveAsk::{ look: fn() { sp.result() }, end: fn() { sp.end() } })
+        None => None
+      }
+    },
+    path_kind: fn(path : String) { ls_fs_kind(path) },
+    fs: native_atomic_fs(),
+  }
+}
+
+extern "C" fn comma_fs_fd_open(path : Ptr, how : Int) -> Int64
+
+extern "C" fn comma_fs_fd_write(fd : Int64, data : Ptr, len : Int64) -> Int
+
+extern "C" fn comma_fs_fd_fsync(fd : Int64) -> Int
+
+extern "C" fn comma_fs_fd_close(fd : Int64) -> Int
+
+// (the native calls' codes as `write_file_atomically` reads them: -2 the disk or the quota full)
+fn fd_code(rc : Int) -> Result[Unit, String] {
+  if rc == 0 {
+    Ok(())
+  } else if rc == -2 {
+    Err("ENOSPC")
+  } else {
+    Err("EIO")
+  }
+}
+
+///|
+/// The file calls of a save (`AtomicFs`) on this computer: "wx" opens a new owner-only file and never follows a link
+/// (`O_CREAT|O_EXCL|O_NOFOLLOW`, the mode always 0600), "r" a directory for its fsync. A rename replaces a plain file
+/// at its target as Node's `fs.rename` does (the person confirmed it in the save panel), and is refused where a link,
+/// a folder or anything else is there (`rename(2)` would replace the link itself, never write through it; refused all
+/// the same). POSIX only: on Windows every open fails (the preview is macOS-only).
+pub fn native_atomic_fs() -> AtomicFs {
+  AtomicFs::{
+    open: fn(path : String, flags : String, _mode : Int) {
+      let how = if flags == "wx" { 1 } else if flags == "r" { 2 } else { 0 }
+      let fd = comma_fs_fd_open(path.as_cstr(), how)
+      let _ = path.length()
+      if fd >= 0L {
+        Ok(fd.to_int())
+      } else if fd == -2L {
+        Err("ENOSPC")
+      } else {
+        Err("EIO")
+      }
+    },
+    write: fn(fd : Int, data : Bytes) {
+      let n = data.length()
+      let buf = ptr_alloc(if n > 0 { n.to_int64() } else { 1L })
+      for i in 0..<n {
+        ptr_write_u8(buf, i.to_int64(), data[i].to_int())
+      }
+      let rc = comma_fs_fd_write(fd.to_int64(), buf, n.to_int64())
+      ptr_free(buf)
+      fd_code(rc)
+    },
+    fsync: fn(fd : Int) { fd_code(comma_fs_fd_fsync(fd.to_int64())) },
+    close: fn(fd : Int) { fd_code(comma_fs_fd_close(fd.to_int64())) },
+    rename: fn(from : String, to : String) {
+      if !preview_save_target_kind_ok(ls_fs_kind(to)) {
+        return Err("ELOOP")
+      }
+      // (`comma_fs_rename`: rename(2), the target's own entry replaced, a link there never followed)
+      if ls_fs_rename(from, to) { Ok(()) } else { Err("EIO") }
+    },
+    unlink: fn(path : String) { if ls_fs_remove(path) { Ok(()) } else { Err("EIO") } },
+  }
+}
+
+///|
+/// Whether a save may put its file where `kind` (`ls_fs_kind`) says what is: nothing yet, or a plain file the person
+/// chose to replace. A link, a folder, anything else, or what cannot be told is refused (fail closed).
+pub fn preview_save_target_kind_ok(kind : String) -> Bool {
+  kind == "none" || kind.starts_with("file:")
+}
+
+///|
+/// The path the save panel answered, checked before anything is written there: absolute, no NUL, no `.` or `..` part
+/// (it never leaves the folder it names), a file name of its own, and nothing there but a plain file (a link there is
+/// refused: `preview_save_target_kind_ok`). The path, or the failure's code.
+pub fn preview_checked_save_path(path : String, kind : (String) -> String) -> Result[String, String] {
+  if path == "" || path.code_unit_at(0) != 0x2F || path.code_unit_at(path.length() - 1) == 0x2F {
+    return Err("invalid_path")
+  }
+  let mut start = 1
+  for i in 1..<(path.length() + 1) {
+    if i == path.length() || path.code_unit_at(i) == 0x2F {
+      let part = path.slice(start, i).to_string()
+      if part == "" || part == "." || part == ".." {
+        return Err("invalid_path")
+      }
+      start = i + 1
+    } else if path.code_unit_at(i) == 0 {
+      return Err("invalid_path")
+    }
+  }
+  if !preview_save_target_kind_ok(kind(path)) {
+    return Err("invalid_path")
+  }
+  Ok(path)
+}
+
+struct PreviewTimer {
+  id : Int
+  at : Int64
+  run : () -> Unit
+}
+
+///|
+/// The preview's timers (`PreviewClock::set_timer`): run on the render thread by `fire_due` (each `drain`), each
+/// asking a frame at its time through `wake_at`.
+pub struct PreviewTimers {
+  now : () -> Int64
+  wake_at : (Int64) -> Unit
+  timers : Array[PreviewTimer]
+  // (the ids of the timers `fire_due` took out and has not run yet: one cancelled meanwhile is dropped here)
+  firing : Array[Int]
+  mut next_id : Int
+}
+
+///|
+pub fn PreviewTimers::new(now : () -> Int64, wake_at : (Int64) -> Unit) -> PreviewTimers {
+  PreviewTimers::{ now, wake_at, timers: [], firing: [], next_id: 0 }
+}
+
+///|
+/// `run` once `delay_ms` has passed; the answer cancels it.
+pub fn PreviewTimers::set(self : PreviewTimers, delay_ms : Int64, run : () -> Unit) -> () -> Unit {
+  self.next_id += 1
+  let id = self.next_id
+  let at = (self.now)() + (if delay_ms > 0L { delay_ms } else { 0L })
+  self.timers.push(PreviewTimer::{ id, at, run })
+  (self.wake_at)(at)
+  fn() { self.cancel(id) }
+}
+
+fn PreviewTimers::cancel(self : PreviewTimers, id : Int) -> Unit {
+  for i in 0..<self.firing.length() {
+    if self.firing[i] == id {
+      let _ = self.firing.remove(i)
+      break
+    }
+  }
+  for i in 0..<self.timers.length() {
+    if self.timers[i].id == id {
+      let _ = self.timers.remove(i)
+      return
+    }
+  }
+}
+
+///|
+/// The timers waiting.
+pub fn PreviewTimers::pending(self : PreviewTimers) -> Int {
+  self.timers.length()
+}
+
+///|
+/// Runs each timer due by now, the earliest first (one set while these run waits for the next call), and asks a
+/// frame for the next one still waiting. How many ran.
+pub fn PreviewTimers::fire_due(self : PreviewTimers) -> Int {
+  let now = (self.now)()
+  // (taken out first, earliest first and by the order they were set: one set while these run waits)
+  let due : Array[PreviewTimer] = []
+  while true {
+    let mut best = -1
+    for i in 0..<self.timers.length() {
+      let t = self.timers[i]
+      if t.at <= now && (best < 0 || t.at < self.timers[best].at) {
+        best = i
+      }
+    }
+    if best < 0 {
+      break
+    }
+    let t = self.timers.remove(best)
+    self.firing.push(t.id)
+    due.push(t)
+  }
+  // (one an earlier one cancelled, in this same round, never runs)
+  let mut ran = 0
+  for t in due {
+    if self.firing.contains(t.id) {
+      self.cancel(t.id)
+      ran += 1
+      (t.run)()
+    }
+  }
+  let mut next : Option[Int64] = None
+  for t in self.timers {
+    next = match next { Some(n) if n <= t.at => Some(n); _ => Some(t.at) }
+  }
+  match next {
+    Some(at) => (self.wake_at)(at)
+    None => ()
+  }
+  ran
+}
+
+///|
+/// Clears every timer (the host disposed).
+pub fn PreviewTimers::clear(self : PreviewTimers) -> Unit {
+  self.timers.clear()
+  self.firing.clear()
+}
+
+///|
+/// The failure line of a preview action (`ProactivePreviewWindowApp.tsx`'s `failure`): "" when none is said (a retry
+/// already shows why).
+pub fn preview_action_failure(kind : String, error_code : Option[String], artifact : Option[PreviewArtifactKind]) -> String {
+  let code = error_code.unwrap_or("")
+  if code == "stale_workspace" || code == "device_mismatch" {
+    return comma_app::msg("ui_proactive_draft_failed_scope")
+  }
+  if kind == "convert" {
+    return if code == "already_accepted" {
+      comma_app::msg("ui_proactive_draft_failed_accepted")
+    } else {
+      comma_app::msg("ui_proactive_draft_failed_convert")
+    }
+  }
+  if kind == "save" {
+    return match artifact {
+      Some(PreviewArtifactKind::Image) => comma_app::msg("ui_proactive_draft_failed_save_image")
+      Some(PreviewArtifactKind::Demo) => comma_app::msg("ui_proactive_draft_failed_save_demo")
+      _ => comma_app::msg("ui_proactive_draft_failed_save")
+    }
+  }
+  if kind == "discard" {
+    return comma_app::msg("ui_proactive_draft_failed_discard")
+  }
+  ""
+}
+
+///|
+/// The file name a save suggests (`onSaveLocal`): `prd.md`, `demo.html`, or `draft` with the image's extension.
+pub fn preview_suggested_file_name(p : ProactiveDraftPreview) -> String {
+  match p.artifact_kind {
+    PreviewArtifactKind::Image => "draft" + proactive_image_extension(p.artifact_mime).unwrap_or(".png")
+    PreviewArtifactKind::Demo => "demo.html"
+    PreviewArtifactKind::Prd => "prd.md"
+  }
+}
+
+///|
+/// Opens the preview's window, or brings the open one to the front (`ProactivePreviewWindow.open`).
+pub fn ProactivityHost::open_preview_window(self : ProactivityHost) -> Unit {
+  match self.preview_wid {
+    Some(wid) =>
+      if (self.preview_ports.front)(wid) {
+        return
+      } else {
+        // (closed behind the host's back: forgotten, opened again)
+        self.preview_wid = None
+      }
+    None => ()
+  }
+  let wid = (self.preview_ports.open)()
+  if wid > 0 {
+    self.preview_wid = Some(wid)
+  }
+}
+
+///|
+/// Closes the preview's window as the app ends the preview: let go of first, so its close is no person's close.
+pub fn ProactivityHost::close_preview_window(self : ProactivityHost) -> Unit {
+  self.end_save_wait()
+  match self.preview_wid {
+    Some(wid) => {
+      self.preview_wid = None
+      (self.preview_ports.close)(wid)
+    }
+    None => ()
+  }
+}
+
+///|
+/// The window `wid` the person or the system closed: for the preview's, a close without Apply (its draft discarded,
+/// with its undo).
+pub fn ProactivityHost::preview_window_closed(self : ProactivityHost, wid : Int) -> Unit {
+  if self.preview_wid != Some(wid) {
+    return
+  }
+  self.preview_wid = None
+  self.end_save_wait()
+  let _ = self.preview_manager.close_without_apply()
+  self.sync_preview_state_to_window(self.preview_manager.state())
+}
+
+///|
+/// The preview's window id, where one is open.
+pub fn ProactivityHost::preview_window_id(self : ProactivityHost) -> Option[Int] {
+  self.preview_wid
+}
+
+///|
+/// Installs the preview's window: its kind's tree (this host's model and callbacks) and the system's closes.
+pub fn ProactivityHost::install_preview_window(self : ProactivityHost) -> Unit {
+  comma_host::window_kind(PREVIEW_WINDOW_WHAT, fn(root : view::View, wid : Int, _what : String) {
+    if self.preview_wid == Some(wid) {
+      let _ = self.preview_window_tree(root, cb=self.preview_callbacks())
+    }
+  })
+  (self.preview_ports.when_closed)(fn(wid : Int) { self.preview_window_closed(wid) })
+}
+
+///|
+/// Where a draft named `name` is saved (`choose_save_path`): the system's save panel opened with that name, its answer
+/// told once the person has given it (`poll_save_wait`): Ok(Some(path)) picked and checked
+/// (`preview_checked_save_path`), Ok(None) called off, Err a failure's code (no panel on this host, the panel failed,
+/// a path refused). One panel at a time: one still open is closed and told called off.
+pub fn ProactivityHost::choose_save_path(self : ProactivityHost, name : String, k : (Result[Option[String], String]) -> Unit) -> Unit {
+  self.end_save_wait()
+  match (self.preview_ports.pick_save_path)(name) {
+    None => k(Err("save_panel_unavailable"))
+    Some(ask) => self.save_wait = Some((ask, k))
+  }
+}
+
+// The save panel's answer, told once the person has given it (`drain`); the panel let go of then.
+fn ProactivityHost::poll_save_wait(self : ProactivityHost) -> Unit {
+  let (ask, k) = match self.save_wait {
+    Some(w) => w
+    None => return
+  }
+  let answer : Result[Option[String], String] = match (ask.look)() {
+    hostapi::SavePathResult::Picking => return
+    hostapi::SavePathResult::Picked(path) =>
+      match preview_checked_save_path(path, self.preview_ports.path_kind) {
+        Ok(p) => Ok(Some(p))
+        Err(code) => Err(code)
+      }
+    hostapi::SavePathResult::CalledOff => Ok(None)
+    hostapi::SavePathResult::Failed => Err("save_panel_failed")
+  }
+  self.save_wait = None
+  (ask.end)()
+  k(answer)
+}
+
+///|
+/// Closes a save panel still open (the preview closed, the account changed, the host disposed): its answer, if one
+/// comes, is never told, and the save waiting on it is told called off at once, so nothing waits on it.
+pub fn ProactivityHost::end_save_wait(self : ProactivityHost) -> Unit {
+  match self.save_wait {
+    Some((ask, k)) => {
+      self.save_wait = None
+      (ask.end)()
+      k(Ok(None))
+    }
+    None => ()
+  }
+}
+
+///|
+/// Whether a save panel is open for the preview.
+pub fn ProactivityHost::save_panel_open(self : ProactivityHost) -> Bool {
+  self.save_wait is Some(_)
+}
+
+// Each folder pick the system has answered, told now (`drain`).
+fn ProactivityHost::poll_folder_waits(self : ProactivityHost) -> Unit {
+  let mut i = 0
+  while i < self.folder_waits.length() {
+    let (look, told) = self.folder_waits[i]
+    match look() {
+      Some(answer) => {
+        let _ = self.folder_waits.remove(i)
+        told(answer)
+      }
+      None => i = i + 1
+    }
+  }
+}
+
+///|
+/// The undo banner's countdown in the window (`undo_state`), once a second until the manager lets it go.
+pub fn ProactivityHost::sync_undo_to_window(self : ProactivityHost) -> Unit {
+  match self.undo_tick {
+    Some(cancel) => {
+      self.undo_tick = None
+      cancel()
+    }
+    None => ()
+  }
+  match self.preview_manager.undo_banner() {
+    Some(b) => {
+      let left = b.expires_at_ms - (self.now_ms)()
+      let secs = if left > 0L { ((left + 999L) / 1000L).to_int() } else { 0 }
+      self.preview_window_model.undo_state.set(Some(comma_app::ProactivePreviewUndoState::{ draft_id: b.draft_id, seconds_left: secs }))
+      if left > 0L {
+        let step = if left % 1000L == 0L { 1000L } else { left % 1000L }
+        self.undo_tick = Some(self.preview_timers.set(step, fn() {
+          self.undo_tick = None
+          self.sync_undo_to_window()
+        }))
+      }
+    }
+    None => self.preview_window_model.undo_state.set(None)
+  }
+}
+
+// The workspace the preview's calls name (`open_draft_preview`'s).
+fn ProactivityHost::preview_workspace(self : ProactivityHost) -> String {
+  if self.service.cfg.workspace_id != "" { self.service.cfg.workspace_id } else { "default" }
+}
+
+// One preview action at a time (`act`): its failure said in the window's line, a save called off none.
+fn ProactivityHost::preview_act(self : ProactivityHost, kind : String, work : ((Bool, Option[String]) -> Unit) -> Unit) -> Unit {
+  let model = self.preview_window_model
+  if model.busy_action.untracked() != "" {
+    return
+  }
+  model.busy_action.set(kind)
+  model.action_error.set("")
+  let artifact = match self.preview_manager.shown() { Some(p) => Some(p.artifact_kind); None => None }
+  work(fn(ok : Bool, code : Option[String]) {
+    model.busy_action.set("")
+    if !ok {
+      model.action_error.set(preview_action_failure(kind, code, artifact))
+    }
+  })
+}
+
+///|
+/// The preview window's callbacks (`ProactivePreviewWindowApp.tsx`'s bridge calls) over this host's preview manager,
+/// its local run and the API worker.
+pub fn ProactivityHost::preview_callbacks(self : ProactivityHost) -> comma_app::ProactivePreviewWindowCallbacks {
+  comma_app::ProactivePreviewWindowCallbacks::{
+    on_open_source: fn(url : String) { let _ = self.preview_manager.open_external_source(url) },
+    on_save_local: fn() {
+      match self.preview_manager.shown() {
+        Some(p) =>
+          self.preview_act("save", fn(done : (Bool, Option[String]) -> Unit) {
+            self.preview_manager.save_draft_local(self.preview_workspace(), p.draft_id, p.draft_rev, preview_suggested_file_name(p), false, done=fn(o : SaveDraftLocalOutcome) {
+              done(o.ok || o.canceled, o.error_code)
+            })
+          })
+        None => ()
+      }
+    },
+    on_discard: fn() {
+      match self.preview_manager.shown() {
+        Some(p) =>
+          self.preview_act("discard", fn(done : (Bool, Option[String]) -> Unit) {
+            self.preview_manager.discard_draft(self.preview_workspace(), p.draft_id, p.draft_rev, done=fn(o : DiscardDraftOutcome) { done(o.ok, None) })
+          })
+        None => ()
+      }
+    },
+    on_undo_discard: fn() {
+      match self.preview_manager.undo_banner() {
+        Some(b) => self.preview_manager.undo_discard_draft(self.preview_workspace(), b.draft_id, b.row_generation)
+        None => ()
+      }
+    },
+    on_retry: fn() {
+      match self.preview_manager.state() {
+        ProactiveDraftPreviewState::Error(_, Some(did), drev, _, Some(true)) => self.open_draft_preview(did, drev)
+        _ => ()
+      }
+    },
+    // (answered later: the folder the person picks fills the field once the system says it)
+    on_pick_directory: fn() {
+      let model = self.preview_window_model
+      match (self.preview_ports.pick_folder)() {
+        Some(look) =>
+          self.folder_waits.push((look, fn(dir : Option[String]) {
+            match dir {
+              Some(d) => {
+                model.picked_dir.set(d)
+                model.local_error.set("")
+              }
+              None => ()
+            }
+          }))
+        None => ()
+      }
+      None
+    },
+    on_convert_to_task: fn(target : comma_app::ProactiveTaskTarget, dir : String) { self.convert_preview_to_task(target, dir) },
+  }
+}
+
+///|
+/// The shown draft made a Task (`applyProposal` with the sandbox target, the Lane R row's own call), or run on this
+/// Mac through the local run (`runOnThisMac`). A Task made ends the preview (`ApplyTaskDone`, `drain`).
+pub fn ProactivityHost::convert_preview_to_task(self : ProactivityHost, target : comma_app::ProactiveTaskTarget, dir : String) -> Unit {
+  let p = match self.preview_manager.shown() {
+    Some(p) => p
+    None => return
+  }
+  let ws = self.preview_workspace()
+  match target {
+    comma_app::ProactiveTaskTarget::Sandbox =>
+      match self.api_worker {
+        Some(w) => {
+          self.preview_window_model.busy_action.set("convert")
+          self.preview_window_model.action_error.set("")
+          let _ = w.send(ProactivityApiCmd::ApplyTask(ws, p.mail_key, ProposalLane::LaneR, Some(p.draft_id), Some(p.draft_rev), p.intent_epoch, self.service.governance.auth_epoch, false))
+        }
+        None => self.preview_window_model.action_error.set(preview_action_failure("convert", None, Some(p.artifact_kind)))
+      }
+    comma_app::ProactiveTaskTarget::Station(runtime) =>
+      match self.local_run.state().run_scope {
+        Some(v) => {
+          let origin = LocalRunOrigin::{
+            workspace_id: v.run_scope.workspace_id,
+            device_id: v.run_scope.device_id,
+            user_id: v.run_scope.user_id,
+            scope_epoch: v.scope_epoch,
+          }
+          self.preview_act("convert", fn(done : (Bool, Option[String]) -> Unit) {
+            self.local_run.run_on_this_mac(origin, p.draft_id, p.draft_rev, runtime, dir, LocalRunMode::Remembered, done=fn(a : LocalRunAnswer) { done(a.ok, a.error_code) })
+          })
+        }
+        None => self.preview_window_model.action_error.set(preview_action_failure("convert", Some("stale_workspace"), Some(p.artifact_kind)))
+      }
+  }
+}
+
+// An Apply answered for the preview's draft (`ApplyTaskDone`): a Task made ends the preview; a failure is said.
+fn ProactivityHost::preview_apply_answered(self : ProactivityHost, mail_key : String, draft_rev : Option[Int], res : ApplyTaskResult) -> Unit {
+  let p = match self.preview_manager.shown() {
+    Some(p) => p
+    None => return
+  }
+  if p.mail_key != mail_key || (draft_rev is Some(_) && draft_rev != Some(p.draft_rev)) {
+    return
+  }
+  let model = self.preview_window_model
+  if model.busy_action.untracked() == "convert" {
+    model.busy_action.set("")
+  }
+  match res {
+    ApplyTaskResult::Created(_, _, _, _) | ApplyTaskResult::AlreadyAccepted409(_, _, _) => {
+      let _ = self.preview_manager.applied(p.draft_id, draft_rev=Some(p.draft_rev))
+    }
+    ApplyTaskResult::Failed(code, _) => model.action_error.set(preview_action_failure("convert", Some(code), Some(p.artifact_kind)))
+  }
+}

@@ -197,6 +197,32 @@ defmodule SalixCluster.Schedules do
   end
 
   @doc """
+  Merge `changes` into the definition only while each field of `expected`
+  still holds its value there, checked under the same row lock as the
+  write (`update/2`). A definition that changed meanwhile answers
+  `{:error, :stale}` and is not written.
+  """
+  @spec update_if(String.t(), map(), map()) ::
+          {:ok, schedule()} | {:error, :not_found} | {:error, :stale} | {:error, term()}
+  def update_if(id, expected, changes) when is_map(expected) and is_map(changes) do
+    expected = stringify(expected)
+    changes = stringify(changes)
+
+    store().update(id, fn current ->
+      if Enum.all?(expected, fn {key, value} -> Map.get(current, key) == value end) do
+        merged = merge_changes(current, changes)
+
+        case validate(merged) do
+          :ok -> {:ok, merged, next_fire_ms(merged)}
+          {:error, _} = error -> error
+        end
+      else
+        {:error, :stale}
+      end
+    end)
+  end
+
+  @doc """
   Delete a schedule definition (idempotent). Unscoped — callers that have an
   owner must use `delete_agent_owned/2` or `delete_task_owned/2`.
   """
@@ -285,7 +311,11 @@ defmodule SalixCluster.Schedules do
   """
   @spec last_outcome(schedule(), map() | nil) :: String.t() | nil
   def last_outcome(_schedule, nil), do: nil
-  def last_outcome(_schedule, %{"disposition" => "skipped_stale"}), do: "skipped"
+
+  def last_outcome(_schedule, %{"disposition" => skipped})
+      when skipped in ["skipped_stale", "skipped_paused"],
+      do: "skipped"
+
   def last_outcome(_schedule, %{"disposition" => "undeliverable"}), do: "failed"
 
   def last_outcome(schedule, %{"scheduled_for_ms" => at}) when is_integer(at) do
@@ -381,7 +411,8 @@ defmodule SalixCluster.Schedules do
   @spec fire(schedule(), integer(), keyword()) ::
           {:ok, atom()} | {:error, term()}
   def fire(%{"id" => id} = schedule, scheduled_for_ms, opts \\ []) do
-    with {:ok, receiver} <- receiver_module(schedule) do
+    with {:ok, receiver} <- receiver_module(schedule),
+         :working <- claim_gate(schedule, receiver, scheduled_for_ms, opts) do
       claim =
         schedule
         |> claim_attributes()
@@ -411,6 +442,109 @@ defmodule SalixCluster.Schedules do
     end
   end
 
+  # A paused AI colleague's Group starts no new Agent or Task schedule round
+  # (`SalixAgent.GroupContext.operator_pause/1`). Asked before the claim, a
+  # pause skips a recurring window (`skip_paused_window/4`) and holds a
+  # one-shot without a diagnostic. Asked again in `dispatch_and_advance/6`,
+  # for a window claimed before the pause was read and for claim recovery
+  # and repair, it holds the window (`{:ok, :blocked}`): it fires once after
+  # the resume. A pause that cannot be read holds the window too and the
+  # next sweep asks again.
+  defp claim_gate(schedule, receiver, scheduled_for_ms, opts) do
+    case operator_gate(schedule) do
+      :paused ->
+        if Map.has_key?(schedule, "run_at"),
+          do: {:ok, :blocked},
+          else: skip_paused_window(schedule, receiver, scheduled_for_ms, opts)
+
+      gate ->
+        settle_gate(gate, schedule, scheduled_for_ms, opts)
+    end
+  end
+
+  defp dispatch_gate(schedule, scheduled_for_ms, opts),
+    do: settle_gate(operator_gate(schedule), schedule, scheduled_for_ms, opts)
+
+  defp settle_gate(:working, _schedule, _scheduled_for_ms, _opts), do: :working
+
+  defp settle_gate(:paused, schedule, scheduled_for_ms, opts) do
+    emit_schedule_diagnostic(
+      schedule,
+      scheduled_for_ms,
+      "blocked",
+      "operator",
+      :operator_paused,
+      opts
+    )
+
+    {:ok, :blocked}
+  end
+
+  defp settle_gate({:error, reason}, schedule, scheduled_for_ms, opts) do
+    reason = {:operator_pause_unavailable, reason}
+    emit_schedule_diagnostic(schedule, scheduled_for_ms, "failed", "operator", reason, opts)
+    {:error, reason}
+  end
+
+  # Skip only this window: a `skipped_paused` claim, then the anchor moves
+  # to the window itself. Read again (a crash before the advance), the claim
+  # moves it to the same window, so no later window is skipped with it.
+  defp skip_paused_window(schedule, receiver, scheduled_for_ms, opts) do
+    claim =
+      schedule
+      |> claim_attributes()
+      |> Map.put("disposition", "skipped_paused")
+      |> Map.put("fired_at", opts[:now] || SystemsClock.system_time(:millisecond))
+
+    case claim_window(schedule["id"], scheduled_for_ms, claim) do
+      :claimed ->
+        advance_paused_skip(schedule, scheduled_for_ms, opts)
+
+      :exists ->
+        resume_claim(schedule, receiver, scheduled_for_ms, opts)
+
+      {:error, reason} = error ->
+        emit_schedule_diagnostic(schedule, scheduled_for_ms, "failed", "claim", reason, opts)
+        error
+    end
+  end
+
+  defp advance_paused_skip(schedule, scheduled_for_ms, opts) do
+    with :ok <- advance(schedule, scheduled_for_ms, opts) do
+      emit_schedule_diagnostic(
+        schedule,
+        scheduled_for_ms,
+        "skipped",
+        "operator",
+        :operator_paused,
+        opts
+      )
+
+      {:ok, :skipped}
+    end
+  end
+
+  # Only Agent and Task schedules start a round of the Group's own Agents.
+  # The Group is the receiver's own target: the Task's
+  # (`SalixCluster.TaskSchedules.receive/3`) or the Agent's (`receive/3`).
+  defp operator_gate(%{"receiver" => "task"} = schedule),
+    do: SalixAgent.GroupContext.operator_pause(receiver_payload(schedule)["agent_group_id"])
+
+  defp operator_gate(schedule) do
+    agent_id = receiver_payload(schedule)["agent_id"]
+
+    cond do
+      (schedule["receiver"] || "agent") != "agent" ->
+        :working
+
+      Ids.valid_agent_id?(agent_id) ->
+        SalixAgent.GroupContext.operator_pause(Ids.group_id_from_agent!(agent_id))
+
+      true ->
+        {:error, :group_not_found}
+    end
+  end
+
   @doc """
   Re-dispatch one exact, already-claimed window without creating a new claim.
 
@@ -429,7 +563,7 @@ defmodule SalixCluster.Schedules do
             dispatch_and_advance(schedule, receiver, :exists, scheduled_for_ms, opts, target)
           end
 
-        {:ok, %{disposition: :skipped_stale}} ->
+        {:ok, %{disposition: skipped}} when skipped in [:skipped_stale, :skipped_paused] ->
           {:error, :claim_not_dispatch}
 
         # Terminal decision already durable: nothing to re-dispatch.
@@ -641,8 +775,13 @@ defmodule SalixCluster.Schedules do
       |> Keyword.put(:scheduled_for, scheduled_for_ms)
       |> Keyword.put(:claimed_target, target)
 
-    result = apply(receiver, :receive, [receiver_payload(schedule), claim_status, receiver_opts])
+    with :working <- dispatch_gate(schedule, scheduled_for_ms, opts) do
+      apply(receiver, :receive, [receiver_payload(schedule), claim_status, receiver_opts])
+      |> settle_receiver_result(schedule, claim_status, scheduled_for_ms, opts)
+    end
+  end
 
+  defp settle_receiver_result(result, schedule, claim_status, scheduled_for_ms, opts) do
     case result do
       # A bounded receiver batch left durable work. Keep this same claim and
       # definition for the next sweep. This is not a terminal receiver ACK.
@@ -808,6 +947,9 @@ defmodule SalixCluster.Schedules do
 
       {:ok, %{disposition: :skipped_stale}} ->
         skip_stale(schedule, opts[:now] || SystemsClock.system_time(:millisecond))
+
+      {:ok, %{disposition: :skipped_paused}} ->
+        advance_paused_skip(schedule, scheduled_for_ms, opts)
 
       # Follow the durable terminal decision: never re-dispatch, advance if
       # the anchor has not caught up (a crash between resolve and advance
@@ -1022,6 +1164,15 @@ defmodule SalixCluster.Schedules do
   defp schedule_severity("blocked"), do: "warning"
   defp schedule_severity("undeliverable"), do: "warning"
   defp schedule_severity(_status), do: "error"
+
+  defp schedule_summary("skipped", "operator"),
+    do: "Schedule window skipped: the AI colleague is paused"
+
+  defp schedule_summary("blocked", "operator"),
+    do: "Schedule held: the AI colleague is paused; fires once after the resume"
+
+  defp schedule_summary("failed", "operator"),
+    do: "Schedule held: the AI colleague's pause cannot be read; will retry"
 
   defp schedule_summary("skipped", _stage), do: "Schedule fire skipped stale window"
 

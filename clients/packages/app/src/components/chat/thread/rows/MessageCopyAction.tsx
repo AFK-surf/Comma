@@ -1,3 +1,4 @@
+import type { ChatMessage } from "@comma/core/chat";
 import { useCommaMessages } from "@comma/i18n/react";
 import { CheckIcon, CopyIcon } from "@comma/ui/components/icons";
 import { Tooltip } from "@comma/ui/components/tooltip";
@@ -14,6 +15,7 @@ export const MessageCopyAction = memo(function MessageCopyAction({
   copyText,
   messageId,
   platform,
+  screenApp,
 }: {
   ariaLabel: string;
   /** Actions after Copy. */
@@ -21,6 +23,7 @@ export const MessageCopyAction = memo(function MessageCopyAction({
   copyText: string;
   messageId: string;
   platform?: string | undefined;
+  screenApp?: ChatMessage["screenApp"] | undefined;
 }) {
   const messagesApi = useCommaMessages();
   const [copied, setCopied] = useState(false);
@@ -60,7 +63,7 @@ export const MessageCopyAction = memo(function MessageCopyAction({
       className="comma-chat-message-actions"
       data-testid={`chat-message-actions-${messageId}`}
     >
-      <MessagePlatformBadge platform={platform} />
+      <MessagePlatformBadge platform={platform} screenApp={screenApp} />
       <Tooltip content={messagesApi.common_copy()} placement="bottom">
         <AriaButton
           aria-label={copied ? messagesApi.chat_copied() : ariaLabel}

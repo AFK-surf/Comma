@@ -156,7 +156,10 @@ defmodule Comma.ProactiveDrafts do
           enabled = if profile, do: Comma.MemberSourceItems.enabled_source_ids(profile), else: []
 
           if is_nil(profile) or
-               not Enum.all?(attrs.contributing_sources, &(&1["source_id"] in enabled)) do
+               not Enum.all?(
+                 attrs.contributing_sources,
+                 &(&1["source_id"] in ["desktop_note" | enabled])
+               ) do
             Repo.rollback(:source_revoked)
           end
 

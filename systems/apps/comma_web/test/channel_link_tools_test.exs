@@ -333,7 +333,7 @@ defmodule CommaWeb.ChannelLinkToolsTest do
   test "a Signal claim redeemed on the account ends the waiting call", c do
     request = waiting_request(c, "signal", "call-signal", 600)
 
-    :ok =
+    {:ok, _welcome} =
       CommaWeb.ChannelLinkTools.signal_bound(%{
         "tenant_id" => tenant(c),
         "group_id" => group(c),
@@ -351,7 +351,7 @@ defmodule CommaWeb.ChannelLinkToolsTest do
            }
 
     # A binding with nothing waiting is nothing.
-    :ok =
+    {:ok, _welcome} =
       CommaWeb.ChannelLinkTools.signal_bound(%{
         "tenant_id" => tenant(c),
         "group_id" => group(c),

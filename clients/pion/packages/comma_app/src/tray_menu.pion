@@ -17,6 +17,20 @@ import "view"
 pub let TRAY_MENU_WIDTH : Double = 260.0
 
 ///|
+/// Windows drawn tray menu card width in logical points (fits `Comma Staging <ver>` and `Open Comma Staging  Alt+,` without truncation).
+pub let TRAY_MENU_WIDTH_WINDOWS : Double = 288.0
+
+///|
+/// Platform-appropriate popover card width in logical points.
+pub fn tray_menu_width(platform : comma_app_state::Platform) -> Double {
+  if platform == comma_app_state::Platform::Windows {
+    TRAY_MENU_WIDTH_WINDOWS
+  } else {
+    TRAY_MENU_WIDTH
+  }
+}
+
+///|
 /// Transparent shadow gutter around the 260pt card inside the floating `MBPanel` so `shadow_lg` never clips.
 pub let TRAY_SHADOW_PAD : Double = 12.0
 
@@ -54,6 +68,7 @@ pub enum TrayMenuAction {
 /// Desktop host inputs the pure tray menu reads alongside `AppModel`.
 #derive(Eq)
 pub struct TrayMenuExtras {
+  pub product_name : String
   pub open_keys : String
   pub point_to_ask_enabled : Bool
   pub quick_chat_enabled : Bool
@@ -66,6 +81,7 @@ pub struct TrayMenuExtras {
 ///|
 /// Default host extras (no desktop-only extras attached).
 pub let tray_menu_extras_default : TrayMenuExtras = TrayMenuExtras::{
+  product_name: "Comma",
   open_keys: "",
   point_to_ask_enabled: false,
   quick_chat_enabled: false,
@@ -73,6 +89,162 @@ pub let tray_menu_extras_default : TrayMenuExtras = TrayMenuExtras::{
   usage_refreshing: false,
   usage_refresh_failed: false,
   now_ms: 0L,
+}
+
+///|
+/// Visual skin tokens for the tray popover (`Windows` matches Electron's Windows 11 light/dark drawn menu 1:1;
+/// macOS/Linux follow Comma's semantic popup tokens).
+#derive(Eq)
+pub struct TraySkin {
+  pub windows : Bool
+  pub dark : Bool
+  pub width : Double
+  pub card_radius : Double
+  pub card_bg : Int64
+  pub card_border : Int64
+  pub card_border_width : Double
+  pub sep_color : Int64
+  pub sep_inset_x : Double
+  pub sep_pad_y : Double
+  pub row_height : Double
+  pub row_gutter_x : Double
+  pub row_pad_x : Double
+  pub row_radius : Double
+  pub row_hover_bg : Int64
+  pub row_hover_danger_bg : Int64
+  pub header_height : Double
+  pub header_pad_x : Double
+  pub text_primary : Int64
+  pub text_muted : Int64
+  pub text_shortcut : Int64
+  pub text_disabled : Int64
+  pub text_error : Int64
+  pub text_brand : Int64
+  pub bar_track_bg : Int64
+  pub bar_track_border : Int64
+  pub bar_fill : Int64
+  pub bar_fill_crit : Int64
+  pub capsule_bg : Int64
+  pub capsule_err_bg : Int64
+}
+
+///|
+/// Whether the tray menu should render in dark mode: on Windows the taskbar tray menu follows the OS system
+/// appearance (`ui::system_dark()`), independent of Comma's in-app theme override.
+pub fn tray_menu_is_dark(platform : comma_app_state::Platform) -> Bool {
+  if platform == comma_app_state::Platform::Windows {
+    ui::system_dark()
+  } else {
+    comma_ui::is_dark()
+  }
+}
+
+///|
+/// Resolves the tray menu skin for `platform` and `dark`.
+pub fn tray_menu_skin(platform : comma_app_state::Platform, dark : Bool) -> TraySkin {
+  if platform == comma_app_state::Platform::Windows {
+    if dark {
+      TraySkin::{
+        windows: true,
+        dark: true,
+        width: TRAY_MENU_WIDTH_WINDOWS,
+        card_radius: 8.0,
+        card_bg: 0x1F1F1FFFL,
+        card_border: 0xFFFFFF1AL,
+        card_border_width: 1.0,
+        sep_color: 0x5E5E5EFFL,
+        sep_inset_x: 0.0,
+        sep_pad_y: 7.0,
+        row_height: 28.0,
+        row_gutter_x: 0.0,
+        row_pad_x: 18.0,
+        row_radius: 0.0,
+        row_hover_bg: 0x363635FFL,
+        row_hover_danger_bg: 0x55160CFFL,
+        header_height: 28.0,
+        header_pad_x: 18.0,
+        text_primary: 0xF2F2F2FFL,
+        text_muted: 0x9E9E9EFFL,
+        text_shortcut: 0xC4C4C4FFL,
+        text_disabled: 0x7A7A7AFFL,
+        text_error: 0xF97066FFL,
+        text_brand: 0xF2F2F2FFL,
+        bar_track_bg: 0xFFFFFF1AL,
+        bar_track_border: 0xFFFFFF24L,
+        bar_fill: 0xF2F2F2FFL,
+        bar_fill_crit: 0xF97066FFL,
+        capsule_bg: 0xFFFFFF1AL,
+        capsule_err_bg: 0xF9706638L,
+      }
+    } else {
+      TraySkin::{
+        windows: true,
+        dark: false,
+        width: TRAY_MENU_WIDTH_WINDOWS,
+        card_radius: 8.0,
+        card_bg: 0xFFFFFFFFL,
+        card_border: 0x00000017L,
+        card_border_width: 1.0,
+        sep_color: 0xE5E7EBFFL,
+        sep_inset_x: 0.0,
+        sep_pad_y: 7.0,
+        row_height: 28.0,
+        row_gutter_x: 0.0,
+        row_pad_x: 18.0,
+        row_radius: 0.0,
+        row_hover_bg: 0xF2F2F2FFL,
+        row_hover_danger_bg: 0xFEE4E2FFL,
+        header_height: 28.0,
+        header_pad_x: 18.0,
+        text_primary: 0x1F1F1FFFL,
+        text_muted: 0x5F6368FFL,
+        text_shortcut: 0x5F6368FFL,
+        text_disabled: 0x9AA0A6FFL,
+        text_error: 0xD92D20FFL,
+        text_brand: 0x1F1F1FFFL,
+        bar_track_bg: 0x0000000DL,
+        bar_track_border: 0x00000014L,
+        bar_fill: 0x1F1F1FFFL,
+        bar_fill_crit: 0xD92D20FFL,
+        capsule_bg: 0x0000000FL,
+        capsule_err_bg: 0xD92D201FL,
+      }
+    }
+  } else {
+    let c = comma_ui::colors()
+    TraySkin::{
+      windows: false,
+      dark,
+      width: TRAY_MENU_WIDTH,
+      card_radius: comma_tokens::radius_xl,
+      card_bg: c.bg_popup_secondary,
+      card_border: c.border_menu_primary,
+      card_border_width: comma_tokens::border_width_0_5,
+      sep_color: c.border_secondary,
+      sep_inset_x: comma_tokens::space_lg,
+      sep_pad_y: comma_tokens::space_xs,
+      row_height: 26.0,
+      row_gutter_x: comma_tokens::space_sm,
+      row_pad_x: comma_tokens::space_lg - 2.0,
+      row_radius: comma_tokens::radius_sm,
+      row_hover_bg: c.bg_quaternary,
+      row_hover_danger_bg: c.menu_hover_error,
+      header_height: 22.0,
+      header_pad_x: TRAY_INSET,
+      text_primary: c.text_primary,
+      text_muted: c.text_tertiary,
+      text_shortcut: c.text_quaternary,
+      text_disabled: c.text_disabled,
+      text_error: c.text_error_primary,
+      text_brand: c.fg_brand_primary,
+      bar_track_bg: comma_ui::alpha(c.text_primary, if dark { 0.10 } else { 0.05 }),
+      bar_track_border: comma_ui::alpha(c.text_primary, if dark { 0.14 } else { 0.07 }),
+      bar_fill: c.bg_brand_solid,
+      bar_fill_crit: c.bg_error_solid,
+      capsule_bg: comma_ui::alpha(c.text_primary, if dark { 0.10 } else { 0.06 }),
+      capsule_err_bg: comma_ui::alpha(c.bg_error_solid, if dark { 0.22 } else { 0.12 }),
+    }
+  }
 }
 
 ///|
@@ -530,7 +702,10 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
     ""
   }
   // 1. Open Comma and Quick Chat, from the top as the old tray (status-tray.ts :373-392: no header above them)
-  let name_args = [("productName", "Comma")]
+  let win = m.platform == comma_app_state::Platform::Windows
+  let product = if extras.product_name != "" { extras.product_name } else { "Comma" }
+  let name_args = [("productName", product)]
+  let section_label = fn(s : String) { if win { s } else { tray_upper_ascii(s) } }
   let open_hint = tray_shortcut_display(extras.open_keys, m.platform)
   push_row(rows, row_ids, "action:open", TrayRowKind::ActionRow(msg("electron_tray_open", args=name_args), open_hint, TrayMenuAction::OpenComma, false, false, false, false, "", false))
   if signed_in && extras.quick_chat_enabled {
@@ -546,7 +721,7 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
     let tasks = tray_in_progress_tasks(m.tasks.get())
     if tasks.length() > 0 {
       push_sep(rows, row_ids)
-      push_row(rows, row_ids, "tasks:header", TrayRowKind::SectionHeader(tray_upper_ascii(msg("tasks_in_progress"))))
+      push_row(rows, row_ids, "tasks:header", TrayRowKind::SectionHeader(section_label(msg("tasks_in_progress"))))
       for t in tasks {
         push_row(rows, row_ids, "task:" + t.0, TrayRowKind::ActionRow(t.1, "", TrayMenuAction::OpenTask(t.0), false, false, false, false, "", false))
       }
@@ -565,8 +740,8 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
       }
     }
     let comma_header = match feed.billing {
-      Some(b) if b.subscribed && b.plan != "" => tray_upper_ascii(b.plan)
-      _ => tray_upper_ascii(msg("electron_tray_usage_header", args=name_args))
+      Some(b) if b.subscribed && b.plan != "" => section_label(b.plan)
+      _ => section_label(msg("electron_tray_usage_header", args=name_args))
     }
     push_row(rows, row_ids, "usage:comma:header", TrayRowKind::SectionHeader(comma_header))
     match feed.billing {
@@ -636,7 +811,7 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
         record_ts(comma_app_state::iso_ms(p.observed_at))
       }
       push_sep(rows, row_ids)
-      push_row(rows, row_ids, "usage:" + p.id + ":header", TrayRowKind::SectionHeader(tray_upper_ascii(title)))
+      push_row(rows, row_ids, "usage:" + p.id + ":header", TrayRowKind::SectionHeader(section_label(title)))
       for entry in tray_ordered_windows(p) {
         let (label, w) = entry
         let rem = if w.percent < 0 { 0 } else if w.percent > 100 { 100 } else { w.percent }
@@ -656,16 +831,23 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
     push_row(rows, row_ids, "action:usage-settings", TrayRowKind::ActionRow(msg("electron_tray_usage_settings"), "", TrayMenuAction::OpenUsageSettings, false, false, false, false, "", false))
   }
 
-  // 5. Settings
+  // 5. Settings (live GoSettings chord from shortcut_table: default, rebound chord, or hidden when unbound / non-chord sequence)
   push_sep(rows, row_ids)
-  let settings_key = if mac { "⌘ ," } else { "Ctrl+," }
+  let settings_binding = comma_app_state::binding_in(m.shortcut_table(), comma_app_state::Shortcut::GoSettings)
+  let settings_key = match settings_binding {
+    comma_app_state::Binding::Chord(_) => {
+      let caps = comma_app_state::binding_caps(settings_binding, m.platform)
+      if caps.length() == 0 { "" } else if mac { caps.join(" ") } else { caps.join("+") }
+    }
+    _ => ""
+  }
   push_row(rows, row_ids, "action:settings", TrayRowKind::ActionRow(msg("electron_tray_settings"), settings_key, TrayMenuAction::OpenSettings, false, false, false, false, "", false))
 
   // 6. Version header, Check for Updates, Quit (the old tray had no other row: status-tray.ts :360-450)
   push_sep(rows, row_ids)
   let ver = m.version
   if ver != "" {
-    push_row(rows, row_ids, "version:header", TrayRowKind::SectionHeader(msg("electron_tray_version", args=[("productName", "Comma"), ("version", ver)])))
+    push_row(rows, row_ids, "version:header", TrayRowKind::SectionHeader(msg("electron_tray_version", args=[("productName", product), ("version", ver)])))
   }
   push_row(rows, row_ids, "action:check-updates", TrayRowKind::ActionRow(msg("electron_tray_check_updates"), "", TrayMenuAction::CheckUpdates, false, false, false, false, "", false))
   push_sep(rows, row_ids)
@@ -680,14 +862,15 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
 ///|
 /// Estimates the rendered popover card height (logical points) for `snap`, so the native `MBPanel` sizes cleanly
 /// without scrollbars or clipped rows.
-pub fn tray_menu_estimated_height(snap : TrayMenuSnapshot) -> Double {
+pub fn tray_menu_estimated_height(snap : TrayMenuSnapshot, platform~ : comma_app_state::Platform = comma_app_state::Platform::MacOS) -> Double {
+  let win = platform == comma_app_state::Platform::Windows
   // Top + bottom card padding (6 + 6) + 2px border breathing room
   let mut h = comma_tokens::space_sm * 2.0 + 2.0
   for r in snap.rows {
     match r {
-      TrayRowKind::Separator => h = h + 9.0
-      TrayRowKind::SectionHeader(_) => h = h + 22.0
-      TrayRowKind::ActionRow(_, _, _, _, _, _, _, _, _) => h = h + 26.0
+      TrayRowKind::Separator => h = h + (if win { 15.0 } else { 9.0 })
+      TrayRowKind::SectionHeader(_) => h = h + (if win { 28.0 } else { 22.0 })
+      TrayRowKind::ActionRow(_, _, _, _, _, _, _, _, _) => h = h + (if win { 28.0 } else { 26.0 })
       TrayRowKind::MeterRow(_, _, frac, _) => h = h + (if frac >= 0.0 { 52.0 } else { 24.0 })
     }
   }
@@ -703,7 +886,7 @@ fn tray_tabular_look(role : comma_tokens::TypeRole, weight~ : Int = comma_tokens
   }
 }
 
-fn tray_status_capsule_live(parent : view::View, text : () -> String, error : () -> Bool) -> Unit {
+fn tray_status_capsule_live(parent : view::View, text : () -> String, error : () -> Bool, skin : () -> TraySkin) -> Unit {
   let _ = parent.box(fn(pill : view::View) -> Unit {
     let _ = pill
     .shrink(view::Live::Is(0.0))
@@ -714,12 +897,8 @@ fn tray_status_capsule_live(parent : view::View, text : () -> String, error : ()
     .padding(view::Live::Is((9.0, 0.0, 9.0, 0.0)))
     .radius(view::Live::Is(comma_tokens::radius_full))
     .ground(view::Live::By(fn() {
-      let c = comma_ui::colors()
-      if error() {
-        comma_ui::alpha(c.bg_error_solid, if comma_ui::is_dark() { 0.22 } else { 0.12 })
-      } else {
-        comma_ui::alpha(c.text_primary, if comma_ui::is_dark() { 0.10 } else { 0.06 })
-      }
+      let s = skin()
+      if error() { s.capsule_err_bg } else { s.capsule_bg }
     }))
     let _ = pill.box(fn(lbl : view::View) -> Unit {
       let _ = lbl.words(
@@ -736,8 +915,8 @@ fn tray_status_capsule_live(parent : view::View, text : () -> String, error : ()
           diagonal_fractions: false,
         },
       ).ink(view::Live::By(fn() {
-        let c = comma_ui::colors()
-        if error() { c.text_error_primary } else { c.text_secondary }
+        let s = skin()
+        if error() { s.text_error } else { s.text_muted }
       }))
     })
   })
@@ -822,8 +1001,10 @@ fn tray_menu_shape(snap : TrayMenuSnapshot) -> TrayMenuShape {
   TrayMenuShape::{ row_ids: snap.row_ids, slots, fixed_bars }
 }
 
-fn tray_meter_row_view(parent : view::View, row_at : () -> TrayRowKind, fixed_bar~ : Bool = true) -> Unit {
-  let track_w = TRAY_MENU_WIDTH - TRAY_INSET * 2.0
+fn tray_meter_row_view(parent : view::View, row_at : () -> TrayRowKind, skin : () -> TraySkin, fixed_bar~ : Bool = true) -> Unit {
+  let s0 = signals::untracked(skin)
+  let inset = if s0.windows { s0.row_pad_x } else { TRAY_INSET }
+  let track_w = s0.width - inset * 2.0
   let get_title = fn() { match row_at() { TrayRowKind::MeterRow(t, _, _, _) => t; _ => "" } }
   let get_detail = fn() { match row_at() { TrayRowKind::MeterRow(_, d, _, _) => d; _ => "" } }
   let get_frac = fn() { match row_at() { TrayRowKind::MeterRow(_, _, f, _) => f; _ => -1.0 } }
@@ -835,20 +1016,20 @@ fn tray_meter_row_view(parent : view::View, row_at : () -> TrayRowKind, fixed_ba
   let _ = parent.box(fn(row : view::View) -> Unit {
     let _ = row
     .height(view::Live::Is(Some(if fixed_bar { 52.0 } else { 24.0 })))
-    .padding(view::Live::Is(if fixed_bar { (TRAY_INSET, 6.0, TRAY_INSET, 14.0) } else { (TRAY_INSET, 3.0, TRAY_INSET, 3.0) }))
+    .padding(view::Live::Is(if fixed_bar { (inset, 6.0, inset, 14.0) } else { (inset, 3.0, inset, 3.0) }))
     .gap(view::Live::Is(6.0))
-    // Top text row: label on left, tabular detail on right (12pt/11pt fits "Weekly · all models" + "94% · resets 3d 23h" without truncation at 260pt)
+    // Top text row: label on left, tabular detail on right (12pt/11pt fits "Weekly · all models" + "94% · resets 3d 23h" without truncation)
     let _ = row.box(fn(hdr : view::View) -> Unit {
       let _ = hdr.row(view::Live::Is(true)).height(view::Live::Is(Some(18.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
       let _ = hdr.box(fn(lhs : view::View) -> Unit {
         let _ = lhs.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        let _ = lhs.words(view::Live::By(get_title), look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_regular, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_primary })).allow_ellipsis(view::Live::Is(true))
+        let _ = lhs.words(view::Live::By(get_title), look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_regular, max_lines=1)).ink(view::Live::By(fn() { skin().text_primary })).allow_ellipsis(view::Live::Is(true))
       })
       let _ = hdr.box(fn(rhs : view::View) -> Unit {
         let _ = rhs.shrink(view::Live::Is(0.0))
         let _ = rhs.words(view::Live::By(get_detail), look=tray_tabular_look(comma_tokens::type_micro, weight=comma_tokens::weight_regular)).ink(view::Live::By(fn() {
-          let c = comma_ui::colors()
-          if get_crit() { c.text_error_primary } else { c.text_tertiary }
+          let s = skin()
+          if get_crit() { s.text_error } else { s.text_muted }
         }))
       })
     })
@@ -866,8 +1047,8 @@ fn tray_meter_row_view(parent : view::View, row_at : () -> TrayRowKind, fixed_ba
           comma_ui::face(
             track,
             fn() { comma_tokens::radius_xs },
-            fn() { comma_ui::alpha(comma_ui::colors().text_primary, if comma_ui::is_dark() { 0.10 } else { 0.05 }) },
-            edge=fn() { (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().text_primary, if comma_ui::is_dark() { 0.14 } else { 0.07 })) },
+            fn() { skin().bar_track_bg },
+            edge=fn() { (comma_tokens::border_width_0_5, skin().bar_track_border) },
           )
           let _ = track.box(fn(fill : view::View) -> Unit {
             let _ = fill
@@ -881,8 +1062,8 @@ fn tray_meter_row_view(parent : view::View, row_at : () -> TrayRowKind, fixed_ba
             .height(view::Live::Is(Some(TRAY_BAR_HEIGHT)))
             .radius(view::Live::Is(comma_tokens::radius_xs))
             .ground(view::Live::By(fn() {
-              let c = comma_ui::colors()
-              if get_crit() { c.bg_error_solid } else { c.bg_brand_solid }
+              let s = skin()
+              if get_crit() { s.bar_fill_crit } else { s.bar_fill }
             }))
           })
         })
@@ -906,7 +1087,9 @@ fn tray_action_row_view(
   action : TrayMenuAction,
   row_at : () -> TrayRowKind,
   on_action : (TrayMenuAction) -> Unit,
+  skin : () -> TraySkin,
 ) -> Unit {
+  let s0 = signals::untracked(skin)
   let get_title = fn() { match row_at() { TrayRowKind::ActionRow(t, _, _, _, _, _, _, _, _) => t; _ => "" } }
   let get_hint = fn() { match row_at() { TrayRowKind::ActionRow(_, h, _, _, _, _, _, _, _) => h; _ => "" } }
   let get_disabled = fn() { match row_at() { TrayRowKind::ActionRow(_, _, _, d, _, _, _, _, _) => d; _ => false } }
@@ -915,9 +1098,10 @@ fn tray_action_row_view(
   let get_rec = fn() { match row_at() { TrayRowKind::ActionRow(_, _, _, _, _, _, rec, _, _) => rec; _ => false } }
   let get_cap = fn() { match row_at() { TrayRowKind::ActionRow(_, _, _, _, _, _, _, cap, _) => cap; _ => "" } }
   let get_cap_err = fn() { match row_at() { TrayRowKind::ActionRow(_, _, _, _, _, _, _, _, ce) => ce; _ => false } }
-  // Outer 6pt gutter + inner 10pt horizontal padding = exact 16pt alignment with headers & meter rows
   let _ = parent.box(fn(gutter : view::View) -> Unit {
-    let _ = gutter.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+    if s0.row_gutter_x > 0.0 {
+      let _ = gutter.padding(view::Live::Is((s0.row_gutter_x, 0.0, s0.row_gutter_x, 0.0)))
+    }
     let _ = menu.item(
       gutter,
       get_title,
@@ -929,18 +1113,18 @@ fn tray_action_row_view(
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .gap(view::Live::Is(comma_tokens::space_md))
-        .height(view::Live::Is(Some(26.0)))
-        .padding(view::Live::Is((comma_tokens::space_lg - 2.0, 0.0, comma_tokens::space_lg - 2.0, 0.0)))
-        .radius(view::Live::Is(comma_tokens::radius_sm))
+        .height(view::Live::Is(Some(s0.row_height)))
+        .padding(view::Live::Is((s0.row_pad_x, 0.0, s0.row_pad_x, 0.0)))
+        .radius(view::Live::Is(s0.row_radius))
         .cursor(view::Live::By(fn() { comma_ui::interactive_cursor(disabled=fn() { it.disabled() }) }))
         .ground(view::Live::By(fn() {
-          let c = comma_ui::colors()
-          comma_ui::alpha(if get_danger() { c.menu_hover_error } else { c.bg_quaternary }, hand.shown(r))
+          let s = skin()
+          comma_ui::alpha(if get_danger() { s.row_hover_danger_bg } else { s.row_hover_bg }, hand.shown(r))
         }))
         .on_pointer_moved(fn() { if !it.disabled() && !it.focused() { let _ = r.ask_focus() } })
         let ink = fn() {
-          let c = comma_ui::colors()
-          if get_disabled() { c.text_disabled } else if get_danger() { c.text_error_primary } else { c.text_primary }
+          let s = skin()
+          if get_disabled() { s.text_disabled } else if get_danger() { s.text_error } else { s.text_primary }
         }
         let _ = r.box(fn(w : view::View) -> Unit {
           let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -964,14 +1148,14 @@ fn tray_action_row_view(
             let _ = tr.shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
             match kind {
               TrayTrailingKind::Rec => tray_rec_capsule(tr)
-              TrayTrailingKind::Capsule => tray_status_capsule_live(tr, get_cap, get_cap_err)
+              TrayTrailingKind::Capsule => tray_status_capsule_live(tr, get_cap, get_cap_err, skin)
               TrayTrailingKind::Check => {
-                let _ = comma_ui::icon_node(tr, comma_icons::outlined_checkmark_1_small, comma_tokens::space_lg + 2.0, fn() { comma_ui::colors().fg_brand_primary })
+                let _ = comma_ui::icon_node(tr, comma_icons::outlined_checkmark_1_small, comma_tokens::space_lg + 2.0, fn() { skin().text_brand })
               }
               TrayTrailingKind::Hint => {
                 let _ = tr.box(fn(sh : view::View) -> Unit {
                   let _ = sh.shrink(view::Live::Is(0.0))
-                  let _ = sh.words(view::Live::By(get_hint), look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_regular, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+                  let _ = sh.words(view::Live::By(get_hint), look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_regular, max_lines=1)).ink(view::Live::By(fn() { skin().text_shortcut }))
                 })
               }
               TrayTrailingKind::None => ()
@@ -990,29 +1174,54 @@ fn tray_mount_slot(
   slot : TrayRowSlot,
   row_at : () -> TrayRowKind,
   on_action : (TrayMenuAction) -> Unit,
+  skin : () -> TraySkin,
   fixed_bar~ : Bool = true,
 ) -> Unit {
+  let s0 = signals::untracked(skin)
   match slot {
     TrayRowSlot::SepSlot => {
-      let _ = parent.box(fn(dv : view::View) -> Unit {
-        let _ = dv.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
-        let _ = comma_ui::divider_node(dv, inset=comma_tokens::space_xs)
-      })
+      if s0.windows {
+        let _ = parent.box(fn(dv : view::View) -> Unit {
+          let _ = dv.padding(view::Live::Is((s0.sep_inset_x, s0.sep_pad_y, s0.sep_inset_x, s0.sep_pad_y)))
+          let _ = dv.box(fn(line : view::View) -> Unit {
+            let _ = line.height(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() { skin().sep_color }))
+          })
+        })
+      } else {
+        let _ = parent.box(fn(dv : view::View) -> Unit {
+          let _ = dv.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+          let _ = comma_ui::divider_node(dv, inset=comma_tokens::space_xs)
+        })
+      }
     }
     TrayRowSlot::HeaderSlot => {
       let get_label = fn() { match row_at() { TrayRowKind::SectionHeader(l) => l; _ => "" } }
-      let _ = parent.box(fn(sh : view::View) -> Unit {
-        let _ = sh.padding(view::Live::Is((TRAY_INSET, comma_tokens::space_xs, TRAY_INSET, comma_tokens::space_xxs)))
-        let _ = sh.box(fn(sl : view::View) -> Unit {
-          let _ = sl.words(view::Live::By(get_label), look=comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_semibold, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary })).allow_ellipsis(view::Live::Is(true))
+      if s0.windows {
+        let _ = parent.box(fn(sh : view::View) -> Unit {
+          let _ = sh
+          .height(view::Live::Is(Some(s0.header_height)))
+          .padding(view::Live::Is((s0.header_pad_x, 0.0, s0.header_pad_x, 0.0)))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = sh.box(fn(sl : view::View) -> Unit {
+            let _ = sl.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = sl.words(view::Live::By(get_label), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_regular, max_lines=1)).ink(view::Live::By(fn() { skin().text_muted })).allow_ellipsis(view::Live::Is(true))
+          })
         })
-      })
+      } else {
+        let _ = parent.box(fn(sh : view::View) -> Unit {
+          let _ = sh.padding(view::Live::Is((TRAY_INSET, comma_tokens::space_xs, TRAY_INSET, comma_tokens::space_xxs)))
+          let _ = sh.box(fn(sl : view::View) -> Unit {
+            let _ = sl.words(view::Live::By(get_label), look=comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_semibold, max_lines=1)).ink(view::Live::By(fn() { skin().text_muted })).allow_ellipsis(view::Live::Is(true))
+          })
+        })
+      }
     }
     TrayRowSlot::ActionSlot(act) => {
-      tray_action_row_view(parent, menu, act, row_at, on_action)
+      tray_action_row_view(parent, menu, act, row_at, on_action, skin)
     }
     TrayRowSlot::MeterSlot => {
-      tray_meter_row_view(parent, row_at, fixed_bar~)
+      tray_meter_row_view(parent, row_at, skin, fixed_bar~)
     }
   }
 }
@@ -1063,31 +1272,35 @@ pub fn tray_menu_tree(
     },
     loc="tray_menu.pion:shape",
   )
+  let skin = fn() -> TraySkin {
+    tray_menu_skin(m.platform, tray_menu_is_dark(m.platform))
+  }
+  let card_w = tray_menu_width(m.platform)
   let _ = root.box(fn(frame : view::View) -> Unit {
     if shadow_pad > 0.0 {
       let _ = frame.padding(view::Live::Is((shadow_pad, shadow_pad, shadow_pad, shadow_pad)))
     }
     let _ = frame.box(fn(card : view::View) -> Unit {
       let _ = card
-      .width(view::Live::Is(Some(TRAY_MENU_WIDTH)))
+      .width(view::Live::Is(Some(card_w)))
       .padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
       .max_height(view::Live::By(fn() { let mh = max_height(); if mh > 0.0 { Some(mh) } else { None } }))
       comma_ui::face(
         card,
-        fn() { comma_tokens::radius_xl },
-        fn() { comma_ui::colors().bg_popup_secondary },
-        edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_menu_primary) },
-        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) },
+        fn() { skin().card_radius },
+        fn() { skin().card_bg },
+        edge=fn() { let s = skin(); (s.card_border_width, s.card_border) },
+        shadow=fn() { if skin().dark { comma_tokens::shadow_dark_lg() } else { comma_tokens::shadow_lg() } },
       )
       let _ = card.box(fn(inner : view::View) -> Unit {
         let _ = inner
-        .width(view::Live::Is(Some(TRAY_MENU_WIDTH)))
+        .width(view::Live::Is(Some(card_w)))
         .clips(view::Live::Is(true))
         .min_height(view::Live::Is(Some(0.0)))
         .shrink(view::Live::Is(1.0))
         let _ = inner.scrolls(view::Scroll::new(), fn(sc : view::View) -> Unit {
           sc.switch_by(fn() { shape_sig.get() }, fn(body : view::View, shape : TrayMenuShape) -> Unit {
-            let _ = body.width(view::Live::Is(Some(TRAY_MENU_WIDTH)))
+            let _ = body.width(view::Live::Is(Some(card_w)))
             let init_snap = signals::untracked(fn() { snap_sig.get() })
             let init_rows = init_snap.rows
             let init_ids = shape.row_ids
@@ -1133,7 +1346,7 @@ pub fn tray_menu_tree(
                   let rsig = row_sigs[idx]
                   let row_at = fn() { rsig.get() }
                   let fixed_bar = if idx < fixed_bars.length() { fixed_bars[idx] } else { false }
-                  tray_mount_slot(mv, menu, slot, row_at, on_action, fixed_bar~)
+                  tray_mount_slot(mv, menu, slot, row_at, on_action, skin, fixed_bar~)
                 }
                 // Place non-visible keyboard focus on the menu container so Down + Enter works immediately from a fresh
                 // open, including warm reopens that reuse the existing view tree.

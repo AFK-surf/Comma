@@ -69,8 +69,16 @@ defmodule SalixIM.SignalInbound do
     case SignalConnects.redeem_claim(event["account_id"], code, peer) do
       {:ok, bound} ->
         # A Router that started this claim from the chat is waiting for it.
-        SalixIM.Ports.ChannelLinks.signal_bound(bound)
-        reply(event, "Signal is connected to Comma. Send a message here to get started.")
+        welcome =
+          case SalixIM.Ports.ChannelLinks.signal_bound(bound) do
+            {:ok, text} when is_binary(text) and text != "" ->
+              text
+
+            _ ->
+              "Signal is connected to Comma. Tell me what's on your plate — I can help triage your inbox, prep upcoming meetings, or run tasks in the background."
+          end
+
+        reply(event, welcome)
 
       {:error, :signal_peer_in_use} ->
         reply(

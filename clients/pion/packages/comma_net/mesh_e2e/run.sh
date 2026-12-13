@@ -18,7 +18,7 @@ case "$(uname -s)" in
 esac
 if [ -z "${COMMA_MESH_LIB:-}" ] || [ -z "${COMMA_MESH_STATION:-}" ] || [ -z "${COMMA_SALIX_RELAY:-}" ]; then
   target="${CARGO_TARGET_DIR:-$crate/target}"
-  (cd "$crate" && cargo +1.95.0 rustc --release --locked --lib --crate-type cdylib && cargo +1.95.0 build --release --locked --example mesh_station --example salix_relay)
+  (cd "$crate" && cargo +1.95.0 rustc --release --locked --features lookup --lib --crate-type cdylib && cargo +1.95.0 build --release --locked --features lookup --example mesh_station --example salix_relay)
   COMMA_MESH_LIB="${COMMA_MESH_LIB:-$target/release/$name}"
   COMMA_MESH_STATION="${COMMA_MESH_STATION:-$target/release/examples/mesh_station}"
   COMMA_SALIX_RELAY="${COMMA_SALIX_RELAY:-$target/release/examples/salix_relay}"

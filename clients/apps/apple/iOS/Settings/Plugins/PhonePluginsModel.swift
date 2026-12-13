@@ -183,11 +183,11 @@ final class PhonePluginsModel {
     /// Starts connecting `plugin` (or reconnecting its `connection` and `binding`), or sends the `credential` its form
     /// asked for. Sent, the value goes to the attempt and operation of the form the core asked for last. Returns the
     /// browser authorization link when there is one.
-    func install(_ plugin: PhonePlugin, credential: String? = nil, connection: String? = nil, binding: String? = nil) async -> URL? {
+    func install(_ plugin: PhonePlugin, credential: String? = nil, connection: String? = nil, binding: String? = nil, origin: String = "plugins") async -> URL? {
         guard scope.current else { return nil }
         let form = credential == nil ? nil : configuration(for: plugin)
         let reauthorize = form.map { $0.operation == .reauthorize } ?? (connection != nil || binding != nil)
-        var params: [String: Any] = ["plugin": plugin.id, "origin": "plugins"]
+        var params: [String: Any] = ["plugin": plugin.id, "origin": origin]
         if let key = form?.key ?? plugin.credentialKey, let credential { params["configValues"] = [key: credential] }
         if let attempt = form?.attemptID { params["attemptId"] = attempt }
         if reauthorize {

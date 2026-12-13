@@ -109,42 +109,20 @@ describe("onboarding thread", () => {
         result: { item: "apps", connected: ["GitHub"] },
       })
     );
+    // Naming is no longer forced during onboarding: apps flows straight to permissions on macOS.
     expect(said(connected).slice(4)).toEqual([
       "user:apps",
       "Comma:bridge:apps0",
-      "Comma:question:name",
+      "Comma:question:permissions",
     ]);
     // The reply follows the card's leave; Comma answers a beat after it lands.
     expect(connected.messages[4]!.sentAt).toBe(20_200);
     expect(connected.messages[5]!.sentAt).toBe(20_200 + 900 + 1000);
     expect(connected.results.apps).toEqual({ item: "apps", connected: ["GitHub"] });
-    expect(connected.card).toBe("name");
-
-    const named = play(
-      run(connected, {
-        type: "finish",
-        at: 40_000,
-        result: { item: "name", name: "Atlas", named: true },
-      }),
-      "Atlas"
-    );
-    // The name gets two lines, a stagger apart: the acknowledgement, then
-    // what the Router does from now on; the next question a stagger later.
-    expect(said(named).slice(7)).toEqual([
-      "user:name",
-      "Atlas:bridge:name0",
-      "Atlas:bridge:name1",
-      "Atlas:question:permissions",
-    ]);
-    const answered = named.messages.slice(8).map((message) => message.sentAt);
-    expect(answered).toEqual([
-      40_200 + 900 + 1000,
-      40_200 + 900 + 1000 + 2500,
-      40_200 + 900 + 1000 + 5000,
-    ]);
+    expect(connected.card).toBe("permissions");
 
     const done = play(
-      run(named, {
+      run(connected, {
         type: "finish",
         at: 60_000,
         result: {
@@ -154,15 +132,14 @@ describe("onboarding thread", () => {
           computerUse: false,
           missing: ["accessibility", "screenRecording", "notifications"],
         },
-      }),
-      "Atlas"
+      })
     );
     // Before the welcome page, Comma reminds the user what is still off.
     expect(done.phase).toBe("welcome");
-    expect(said(done).slice(11)).toEqual([
+    expect(said(done).slice(7)).toEqual([
       "user:permissions",
-      "Atlas:bridge:permissions0",
-      "Atlas:recap:accessibility,screenRecording,notifications",
+      "Comma:bridge:permissions0",
+      "Comma:recap:accessibility,screenRecording,notifications",
     ]);
   });
 
@@ -311,7 +288,6 @@ describe("onboarding thread", () => {
     const thread = initialOnboardingThread({
       at: 0,
       items: mac,
-      results: { name: { item: "name", name: "Atlas", named: true } },
       speaker: "Comma",
       start: "permissions",
     });
@@ -321,11 +297,7 @@ describe("onboarding thread", () => {
       "Comma:question:apps",
       "user:apps",
       "Comma:bridge:apps0",
-      "Comma:question:name",
-      "user:name",
-      "Atlas:bridge:name0",
-      "Atlas:bridge:name1",
-      "Atlas:question:permissions",
+      "Comma:question:permissions",
     ]);
     // An item passed without a result was skipped.
     expect(thread.results.apps).toEqual({ item: "apps", connected: [] });
@@ -449,6 +421,6 @@ describe("onboardingLightDepth", () => {
     // ...Comma's answer landing does, in the beat before its next line.
     const answered = run(answering, { type: "landed", id: 5, at: 23_000 });
     expect(onboardingMessageInFlight(answered)).toBe(false);
-    expect(onboardingLightDepth(answered)).toBe(1 / 4);
+    expect(onboardingLightDepth(answered)).toBe(1 / 3);
   });
 });

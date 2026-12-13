@@ -76,9 +76,20 @@ test "point_ask: only this turn may finish, including pre-ack messages, mixed ba
   let draft = comma_protocol::AssistantDraft::{conversation_id: "c", draft_id: "d", response_key: "r", revision: None,
     source_message_ids: ["B"], status: .Streaming, text: "live" }
   let stream = ChatRow::Draft(draft)
-  for _ in 0..<50 { debug_assert(turn.answer([late,stream],session) == PointAnswer::Streaming("live"), "stable projection") }
+  for _ in 0..<50 { debug_assert(turn.answer([late,stream],session) == PointAnswer::Streaming("live", None), "stable projection") }
   let changed = ChatRow::Draft(comma_protocol::AssistantDraft::{ ..draft,source_message_ids: ["B","external"] })
-  debug_assert(turn.answer([changed],session) == PointAnswer::Waiting, "same text no longer attributable")
+  debug_assert(turn.answer([changed],session) == PointAnswer::MixedPending, "mixed draft marks pending")
+  // Public activity populates activity_summary only; generic/non-public hides summary; draft and public activity stay split.
+  let pub_act = comma_protocol::ChatActivity::{
+    response_key: "r", phase: "execution", status: "running", summary_class: "public",
+    summary: "Reading screen context", goal: "", target: "", tool_name: "", source_message_ids: ["B"],
+  }
+  debug_assert(turn.answer([late], session, activity=Some(pub_act)) == PointAnswer::Streaming("", Some("Reading screen context")), "public activity only")
+  let gen_act = comma_protocol::ChatActivity::{ ..pub_act, summary_class: "generic", summary: "internal trace" }
+  debug_assert(turn.answer([late], session, activity=Some(gen_act)) == PointAnswer::Streaming("", None), "non-public activity hidden")
+  debug_assert(turn.answer([late, stream], session, activity=Some(pub_act)) == PointAnswer::Streaming("live", Some("Reading screen context")), "draft + public activity split")
+  let mixed_act = comma_protocol::ChatActivity::{ ..pub_act, source_message_ids: ["B", "external"] }
+  debug_assert(turn.answer([late], session, activity=Some(mixed_act)) == PointAnswer::MixedPending, "mixed activity marks pending")
   let mixed = ChatRow::Message(make_assistant_msg("mix","private",Some(["B","outside"])))
   debug_assert(turn.answer([mixed],session) == PointAnswer::Mixed, "suppress mixed text")
   let missing = ChatRow::Message(make_assistant_msg("unknown","private",None))
@@ -178,4 +189,85 @@ test "point_ask: validation failure and absent binding never post, retry freezes
   h.cmd(ask); let _ = h.respond("POST",path,503,"{}")
   h.cmd(CoreCmd::SelectWorkspace("ws_2")); h.advance(1000L)
   debug_assert(h.find("POST",path).is_none(), "no retry across workspaces")
+}
+
+test "point_ask: screen_app metadata extraction and region local_files encoding (#7495, #7502)" {
+  let parse_msg = fn(raw : String) -> comma_protocol::SalixMessage {
+    let j = match json::parse(raw) { Ok(v) => v; Err(_) => panic("bad json") }
+    match comma_protocol::decode_message(j, "$") { Ok(m) => m; Err(_) => panic("bad msg") }
+  }
+  let m_notes = parse_msg("{\"message_id\":\"pa-notes\",\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"metadata\":{\"screen_context\":{\"app\":{\"bundle_id\":\"com.apple.Notes\",\"name\":\"Notes\"}}}}")
+  debug_assert(m_notes.screen_app() == Some(comma_protocol::ScreenApp::{ bundle_id: "com.apple.Notes", name: "Notes" }), "notes screen_app")
+  let m_wechat = parse_msg("{\"message_id\":\"pa-wc\",\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"metadata\":{\"screen_context\":{\"app\":{\"bundle_id\":\"com.tencent.xinWeChat\",\"name\":\"WeChat\"}}}}")
+  debug_assert(m_wechat.screen_app() == Some(comma_protocol::ScreenApp::{ bundle_id: "com.tencent.xinWeChat", name: "WeChat" }), "wechat screen_app")
+  let m_blank = parse_msg("{\"message_id\":\"pa-b\",\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"metadata\":{\"screen_context\":{\"app\":{\"bundle_id\":\"   \",\"name\":\"Notes\"}}}}")
+  debug_assert(m_blank.screen_app().is_none(), "blank bundle_id rejected")
+  let m_noname = parse_msg("{\"message_id\":\"pa-n\",\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"metadata\":{\"screen_context\":{\"app\":{\"bundle_id\":\"com.apple.Notes\"}}}}")
+  debug_assert(m_noname.screen_app().is_none(), "missing name rejected")
+  let m_agent = parse_msg("{\"message_id\":\"pa-a\",\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"metadata\":{\"screen_context\":{\"app\":{\"bundle_id\":\"com.apple.Notes\",\"name\":\"Notes\"}}}}")
+  debug_assert(m_agent.screen_app().is_none(), "agent message ignored")
+  let m_plat = parse_msg("{\"message_id\":\"pa-p\",\"kind\":\"app_event\",\"actor_type\":\"system\",\"content\":[],\"platform_message\":{\"provider\":\"wechat\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},\"metadata\":{\"screen_context\":{\"app\":{\"bundle_id\":\"com.apple.Notes\",\"name\":\"Notes\"}}}}")
+  debug_assert(m_plat.screen_app().is_none() && m_plat.platform_source() == Some("wechat"), "platform message keeps platform_source and skips screen_app")
+
+  // Region local_files block encoding in quick_chat_send_body
+  let lf = comma_protocol::LocalFileBlock::{ local_file_ref: "lfi1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", display_name: "region.png", media_type: "image/png", size: 1024L }
+  let body = comma_protocol::quick_chat_send_body("What is this?", "point-ask-r1", Some("Asia/Tokyo"), screen_context=Some(sample_sc()), local_files=[lf])
+  debug_assert(body.get_str("message_type") == Some("quick_chat"), "quick_chat message_type")
+  debug_assert(body.get("screen_context").is_some(), "screen_context preserved")
+  let content = body.get("message").unwrap_or(json::Json::Null).get_array("content").unwrap_or([])
+  debug_assert(content.length() == 2 && content[0].get_str("type") == Some("text") && content[1].get_str("type") == Some("local_file"), "text + local_file blocks")
+}
+
+test "point_ask: PointFillState editable mode, re-entrancy, streaming guard, follow-up cancel, and 1200ms auto-close" {
+  let fs = PointFillState::new()
+  debug_assert(fs.mode.is_none() && fs.mode_str() == "", "initially non-editable")
+  debug_assert(!fs.begin("m1", "hello", false), "cannot fill when not editable")
+
+  // Editable with selection -> Replace; without selection -> Insert.
+  fs.set_editable(true, true)
+  debug_assert(fs.mode == Some(PointEditableMode::Replace) && fs.mode_str() == "replace", "replace mode")
+  fs.set_editable(true, false)
+  debug_assert(fs.mode == Some(PointEditableMode::Insert) && fs.mode_str() == "insert", "insert mode")
+
+  // Streaming/sending or blank text blocks start.
+  debug_assert(!fs.begin("m1", "hello", true), "blocked while busy/streaming")
+  debug_assert(!fs.begin("m1", "   ", false), "blocked on blank text")
+  debug_assert(!fs.begin("", "hello", false), "blocked on empty message id")
+
+  // Re-entrancy guard while filling.
+  debug_assert(fs.begin("m1", "Fixed sentence.", false), "starts filling")
+  debug_assert(fs.status == PointFillStatus::Filling("m1"), "filling status")
+  debug_assert(!fs.begin("m1", "Fixed sentence.", false), "re-entrant start blocked")
+
+  // Stale message id cannot finish active fill.
+  debug_assert(!fs.finish("m_other", true, "", false, 1000L), "mismatched msg id ignored")
+  debug_assert(fs.status == PointFillStatus::Filling("m1"), "still filling")
+
+  // Success arms 1200ms auto-close timer.
+  debug_assert(fs.finish("m1", true, "", false, 1000L), "finish ok")
+  debug_assert(fs.status == PointFillStatus::Filled("m1"), "filled status")
+  debug_assert(!fs.should_auto_close(false, 2199L), "not due before 1200ms")
+  debug_assert(!fs.should_auto_close(true, 2500L), "blocked if busy/streaming")
+  debug_assert(fs.should_auto_close(false, 2200L), "due at 1200ms")
+
+  // Follow-up question clears status & auto-close while preserving anchored editable mode.
+  fs.on_new_question()
+  debug_assert(fs.mode == Some(PointEditableMode::Insert), "mode preserved across follow-up")
+  debug_assert(fs.status == PointFillStatus::Idle && !fs.should_auto_close(false, 5000L), "auto-close cancelled")
+
+  // User submits follow-up while fill is in flight -> late fill result is discarded and never closes.
+  debug_assert(fs.begin("m2", "Reply 2", false), "start m2")
+  fs.on_new_question()
+  debug_assert(!fs.finish("m2", true, "", true, 3000L), "late fill while busy discarded")
+  debug_assert(!fs.finish("m2", true, "", false, 3000L), "late fill after on_new_question discarded")
+  debug_assert(!fs.should_auto_close(false, 9000L), "never auto-closes after follow-up")
+
+  // Failure surfaces structured error and allows retry.
+  debug_assert(fs.begin("m3", "Reply 3", false), "start m3")
+  debug_assert(fs.finish("m3", false, "window_changed", false, 4000L), "finish failed")
+  debug_assert(fs.status == PointFillStatus::Failed("m3", "window_changed"), "error preserved")
+  debug_assert(!fs.should_auto_close(false, 9000L), "no auto-close on failure")
+  debug_assert(fs.begin("m3", "Reply 3", false), "retry allowed after failure")
+  debug_assert(fs.finish("m3", false, "", false, 4500L), "empty error defaults to paste_failed")
+  debug_assert(fs.status == PointFillStatus::Failed("m3", "paste_failed"), "default error")
 }

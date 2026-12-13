@@ -6,8 +6,10 @@
 //   said, never faked);
 // - the desk worker keeps and reads back the preferences and site permissions, and the app reset removes the
 //   desktop's files and only those;
-// - the helpers are probed (each said available or unavailable with its guide); a Synchronicity `synch`, an MCP
-//   stdio server and an mDNS browser stood in by scripts on PATH answer through the same code the real ones do
+// - the helpers are probed in the package's own resources (`resources_dir`: a macOS app bundle's helpers, NotchHost,
+//   ProactiveFileCardHost, Computer Use and MacAppsHost, are looked for there alone; "" where the program is not
+//   packed, each said unavailable then) and on PATH, each said available or unavailable with its guide; a
+//   Synchronicity `synch`, an MCP stdio server and an mDNS browser stood in by scripts on PATH answer through the same code the real ones do
 //   (POSIX systems: Windows has no `/bin/sh`, its helpers said unavailable there); the Mac apps' switches turned on
 //   (macOS asked first) and off through a MacAppsHost stood in the same way, kept in their file.
 
@@ -74,7 +76,7 @@ fn le32_at(b : Bytes, at : Int) -> Int {
 
 ///|
 /// The host's steps: each passed step marked, each failure said; `said` what is reported as found (not a failure).
-pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], said : Array[(String, String)]) -> Unit {
+pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], said : Array[(String, String)], resources~ : String = "") -> Unit {
   let dir = smoke_tmp(w)
   // The microphone: a scripted second through the recording thread's own loop.
   let events : Channel[String] = Channel::new(0)
@@ -184,7 +186,9 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
     write_script(w, bin + "/dns-sd", "case \"$1\" in -B) echo '10:00:00.100  Add        2   4 local.               _comma-nearby._tcp.  Lin'\"'\"'s Mac';; -L) echo \"$2._comma-nearby._tcp.local. can be reached at lin.local.:48123 (interface 4)\"; echo ' id=r-1 airDrop=ad-9';; esac\n")
   }
   let path = bin + (if posix { ":" } else { ";" }) + env_get(w, "PATH").unwrap_or("")
-  desk_step(w, DeskCmd::Probe("", "", path, dir, false), fn(e : DeskEv) {
+  // (the package's resources, as the app's own start probes them: an app bundle's helpers found in it)
+  said.push(("helpers_resources", if resources == "" { "unpacked" } else { resources }))
+  desk_step(w, DeskCmd::Probe(resources, "", path, dir, false), fn(e : DeskEv) {
     match e {
       DeskEv::Probed(helpers, synch) => {
         let items = match json::parse(helpers) {
@@ -192,10 +196,14 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
           Err(_) => []
         }
         let mut structured = items.length() == all_helpers().length()
+        let mut bundled_synch = false
         for it in items {
           let st = it.get_str("status").unwrap_or("")
           structured = structured && (st == "available" && it.get_str("path").unwrap_or("") != "" || st == "unavailable" && it.get_str("reason").unwrap_or("") != "")
           said.push(("helper_" + it.get_str("helper").unwrap_or("?"), st))
+          if it.get_str("helper").unwrap_or("") == Helper::Synch.name() && resources != "" && it.get_str("path").unwrap_or("").starts_with(resources) {
+            bundled_synch = true
+          }
         }
         if structured {
           mark("helpers_probed_structured")
@@ -206,7 +214,9 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
           Ok(v) => v.get_str("status").unwrap_or("")
           Err(_) => ""
         }
-        if !posix || st == "running" {
+        // (the package's own `synch`, found before the stand-in on PATH, answers as it is: running or stopped, read
+        // through its CLI all the same)
+        if !posix || st == "running" || bundled_synch && st == "stopped" {
           if posix {
             mark("synch_daemon_status_read")
           }

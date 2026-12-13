@@ -10,6 +10,7 @@ defmodule CommaWeb.TelegramIntegration do
   alias Comma.{IMGuest, TelegramLinks, Workspaces}
 
   alias CommaWeb.{
+    IMOnboarding,
     IMGuestIntegration,
     TelegramBot,
     TelegramCommands,
@@ -117,6 +118,8 @@ defmodule CommaWeb.TelegramIntegration do
           result.identity["id"],
           "Telegram is now connected to Comma workspace “#{result.workspace["name"]}”."
         )
+
+      _ = send_onboarding_card(result.user, result.workspace, result.identity)
 
       # A Router that started this attempt from the chat is waiting for it.
       CommaWeb.ChannelLinkTools.linked(result.workspace, "telegram", %{
@@ -230,6 +233,14 @@ defmodule CommaWeb.TelegramIntegration do
     end)
   end
 
+  defp handle_callback(%{"callback_query" => %{"data" => "ob:" <> task_id} = callback}, identity) do
+    _ = TelegramBot.answer_device_callback(callback["id"], "")
+
+    with_bound_sender(identity, fn binding ->
+      handle_onboarding_task_tap(binding, identity, callback, task_id)
+    end)
+  end
+
   defp handle_callback(update, identity), do: deliver_or_onboard(update, identity)
 
   defp with_bound_sender(identity, fun) do
@@ -333,11 +344,17 @@ defmodule CommaWeb.TelegramIntegration do
           IMGuestIntegration.guest_welcome_message("telegram", identity["language_code"])
         )
 
-      {:ok, %{workspace: workspace}} ->
-        best_effort_message(
-          identity["id"],
-          TelegramCommands.bound_help(identity["language_code"], workspace["name"])
-        )
+      {:ok, %{user: user, workspace: workspace}} ->
+        case send_onboarding_card(user, workspace, identity, include_help_hint: true) do
+          :ok ->
+            :ok
+
+          _ ->
+            best_effort_message(
+              identity["id"],
+              TelegramCommands.bound_help(identity["language_code"], workspace["name"])
+            )
+        end
 
       {:error, :telegram_not_linked} ->
         cond do
@@ -364,6 +381,75 @@ defmodule CommaWeb.TelegramIntegration do
               IMGuestIntegration.guest_welcome_message("telegram", identity["language_code"])
             )
         end
+    end
+  end
+
+  defp send_onboarding_card(user, workspace, identity, opts \\ []) do
+    case IMOnboarding.telegram_welcome(user, workspace, identity["language_code"], opts) do
+      {:ok, text, buttons} when buttons != [] ->
+        case TelegramBot.send_task_links(identity["id"], text, buttons) do
+          {:ok, _} -> :ok
+          _ -> :error
+        end
+
+      {:ok, text, _buttons} ->
+        best_effort_message(identity["id"], text)
+
+      _ ->
+        :error
+    end
+  rescue
+    error ->
+      Logger.warning("telegram_onboarding_card_failed", reason: Exception.message(error))
+      :error
+  end
+
+  defp handle_onboarding_task_tap(
+         %{user: user, workspace: workspace, link: link},
+         identity,
+         callback,
+         task_id
+       ) do
+    lang = IMOnboarding.resolve_lang(identity["language_code"], user)
+
+    with {:ok, %{"tasks" => tasks}} <-
+           Comma.OnboardingTasks.list_tasks(user, %{}, workspace["id"], locale: lang),
+         %{} = task <- IMOnboarding.match_callback_task(tasks, task_id) do
+      if IMOnboarding.needs_plugin?(task) do
+        {text, buttons} =
+          IMOnboarding.telegram_connect_prompt(task, identity["language_code"], user)
+
+        _ = TelegramBot.send_task_links(identity["id"], text, buttons)
+        :ok
+      else
+        prompt = task["prompt"] || task["title"] || ""
+        synthetic_id = 1_000_000_000 + :erlang.phash2({callback["id"], task_id}, 1_000_000_000)
+        chat_id = get_in(callback, ["message", "chat", "id"]) || identity["id"]
+        from = callback["from"] || %{"id" => identity["id"]}
+
+        synthetic_update = %{
+          "update_id" => synthetic_id,
+          "message" => %{
+            "message_id" => synthetic_id,
+            "chat" => %{"id" => chat_id, "type" => "private"},
+            "from" => from,
+            "text" => prompt,
+            "date" => SystemsClock.system_time(:second)
+          }
+        }
+
+        deliver_bound(synthetic_update, identity, workspace, link, [])
+      end
+    else
+      _ ->
+        best_effort_message(
+          identity["id"],
+          if(lang == "zh",
+            do: "这条快捷任务已更新，发 /start 可刷新推荐任务，或者直接告诉我你想处理什么。",
+            else:
+              "That starter task is no longer current. Send /start to refresh suggestions, or just tell me what you'd like to do."
+          )
+        )
     end
   end
 

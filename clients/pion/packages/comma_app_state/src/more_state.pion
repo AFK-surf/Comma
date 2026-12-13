@@ -921,6 +921,20 @@ pub struct ChatSender {
 }
 
 ///|
+/// Where a person's message came from (MessagePlatformBadge.tsx `platformSource` / `screenApp` / `clientSource`):
+/// `platform` the external chat platform (`wechat`, `telegram`, `signal`, `slack`, `feishu`, `lark`, `imessage`, `discord`);
+/// `screen_app_bundle_id` and `screen_app_name` the Point-to-Ask source desktop app (`metadata.screen_context.app`);
+/// `client_source` the Comma app it was sent from (`iphone`, `watch`, `android`, `mac`, `windows`, `linux`, `web`).
+#derive(Eq)
+pub struct ChatSource {
+  pub message : String
+  pub platform : String
+  pub screen_app_bundle_id : String
+  pub screen_app_name : String
+  pub client_source : String
+}
+
+///|
 /// Whether `a` and `b` are one sender's (messageRelationships.ts `sameMessageSender`): two participants said apart never
 /// are; else the same role, actor and platform.
 pub fn same_sender(a : ChatSender, b : ChatSender) -> Bool {
@@ -1144,6 +1158,8 @@ pub enum MoreFeed {
   ChatFiles(Array[ChatFile])
   ChatReplies(Array[ReplyLink])
   ChatSenders(Array[ChatSender])
+  ChatSources(Array[ChatSource])
+  ScreenAppIcon(String, Bytes)
   Targets(Array[CollabTarget])
   Roster(Array[CollabMember])
   // a send or change by its key: sending | sent | failed:<why>
@@ -1949,6 +1965,8 @@ pub struct MoreState {
   chat_files : signals::Signal[Array[ChatFile]]
   chat_replies : signals::Signal[Array[ReplyLink]]
   chat_senders : signals::Signal[Array[ChatSender]]
+  chat_sources : signals::Signal[Array[ChatSource]]
+  screen_app_icons : signals::Signal[Array[(String, Bytes)]]
   // Where held messages begin after messages read around one not held (`MoreFeed::HistoryBoundaries`).
   history_boundaries : signals::Signal[Array[String]]
   targets : signals::Signal[Array[CollabTarget]]
@@ -2318,6 +2336,8 @@ pub fn MoreState::new() -> MoreState {
     chat_files: signals::signal([]),
     chat_replies: signals::signal([]),
     chat_senders: signals::signal([]),
+    chat_sources: signals::signal([]),
+    screen_app_icons: signals::signal([]),
     history_boundaries: signals::signal([]),
     targets: signals::signal([]),
     roster: signals::signal([]),
@@ -2418,6 +2438,7 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.chat_files.set([])
   self.chat_replies.set([])
   self.chat_senders.set([])
+  self.chat_sources.set([])
   self.targets.set([])
   self.roster.set([])
   self.changes.set([])
@@ -2863,6 +2884,35 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::ChatFiles(xs) => s.chat_files.set(xs)
     MoreFeed::ChatReplies(xs) => s.chat_replies.set(xs)
     MoreFeed::ChatSenders(xs) => s.chat_senders.set(xs)
+    MoreFeed::ChatSources(xs) => s.chat_sources.set(xs)
+    MoreFeed::ScreenAppIcon(bid, png) => {
+      let cur = signals::untracked(fn() { s.screen_app_icons.get() })
+      let next : Array[(String, Bytes)] = []
+      let mut found = false
+      for p in cur {
+        if p.0 == bid {
+          next.push((bid, png))
+          found = true
+        } else {
+          next.push(p)
+        }
+      }
+      if !found {
+        if next.length() >= 128 {
+          let trimmed : Array[(String, Bytes)] = []
+          for i in 1..<next.length() {
+            trimmed.push(next[i])
+          }
+          trimmed.push((bid, png))
+          s.screen_app_icons.set(trimmed)
+        } else {
+          next.push((bid, png))
+          s.screen_app_icons.set(next)
+        }
+      } else {
+        s.screen_app_icons.set(next)
+      }
+    }
     MoreFeed::HistoryBoundaries(xs) => if signals::untracked(fn() { s.history_boundaries.get() }) != xs { s.history_boundaries.set(xs) }
     MoreFeed::Targets(xs) => s.targets.set(xs)
     MoreFeed::Roster(xs) => {

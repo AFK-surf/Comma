@@ -1,0 +1,2010 @@
+// macOS NotchHost companion process bridge (1:1 port of `clients/apps/electron/src/main/notch.ts`
+// and `clients/apps/electron/native/macos/NotchHost/Sources/NotchHost/CommaNotchContracts.generated.swift`).
+//
+// - Drives the existing Swift `NotchHost` binary over stdio NDJSON on a dedicated background worker
+//   (`ui::Worker[NotchWorkerCmd, NotchWorkerEv]` + `proc::child_spawn`), never blocking the render thread.
+// - Enforces the exact Swift contract: optional fields that are `None` are ALWAYS omitted (never serialized
+//   as explicit `null`, which `CommaNativeContractValidation.decodeOptional` rejects), string lengths and
+//   numeric bounds match `CommaNotchContracts.generated.swift` verbatim.
+// - On non-macOS platforms (Windows / Linux), all operations are clean no-ops with zero spawned processes
+//   and zero compiler warnings.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "crypto"
+import "hostapi"
+import "json"
+import "proc"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// macOS `sockaddr_un.sun_path` maximum length in bytes (including NUL terminator).
+pub let NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES : Int = 104
+
+///|
+/// Reserve bytes for atomic staging filename beside the socket (`notch.ts:38`).
+pub let NOTCH_BRIDGE_STAGING_RESERVE_BYTES : Int = 12
+
+///|
+/// Maximum number of tasks sent to `NotchHost` (`notch.ts:121`).
+pub let NOTCH_TASK_LIST_LENGTH : Int = 20
+
+///|
+/// Maximum number of dismissed task runs remembered (`notch.ts:200`).
+pub let MAX_DISMISSED_TASKS : Int = 200
+
+///|
+/// Minimum interval (ms) between automatic restarts after an unexpected `NotchHost` exit (`notch.ts:115`).
+pub let NOTCH_HOST_RESTORE_INTERVAL_MS : Int64 = 60_000L
+
+///|
+/// `compactSideWidth` bounds (`capability-leaves.ts:513`, `CommaNotchContracts.generated.swift:402`).
+pub let NOTCH_SIDE_WIDTH_MIN : Int = 32
+
+///|
+pub let NOTCH_SIDE_WIDTH_DEFAULT : Int = 156
+
+///|
+pub let NOTCH_SIDE_WIDTH_MAX : Int = 240
+
+///|
+/// Maximum safe integer for `runStartedAt` (`CommaNotchContracts.generated.swift:621`).
+pub let NOTCH_RUN_STARTED_AT_MAX : Int64 = 9007199254740991L
+
+///|
+/// Clamps a side-width preference into `[32, 240]`.
+pub fn clamp_notch_side_width(w : Int) -> Int {
+  if w < NOTCH_SIDE_WIDTH_MIN {
+    NOTCH_SIDE_WIDTH_MIN
+  } else if w > NOTCH_SIDE_WIDTH_MAX {
+    NOTCH_SIDE_WIDTH_MAX
+  } else {
+    w
+  }
+}
+
+///|
+/// Parses a `notchSideWidth` preference string into a valid `[32, 240]` integer (default `156`).
+pub fn parse_notch_side_width(raw : String) -> Int {
+  let trimmed = raw.trim()
+  if trimmed == "" {
+    return NOTCH_SIDE_WIDTH_DEFAULT
+  }
+  match trimmed.to_int() {
+    Some(v) => clamp_notch_side_width(v)
+    None => NOTCH_SIDE_WIDTH_DEFAULT
+  }
+}
+
+// --- Socket path computation (1:1 `notchBridgeSocketPathForRuntime` in `notch.ts:45-69`) -----------------------
+
+fn notch_norm_posix(path : String) -> String {
+  let trimmed = path.trim()
+  if trimmed == "" {
+    return "."
+  }
+  let sb = StringBuilder::new()
+  let mut prev_slash = false
+  for i in 0..<trimmed.length() {
+    let c = trimmed.code_unit_at(i)
+    if c == 0x2F {
+      if !prev_slash {
+        sb.write_string("/")
+        prev_slash = true
+      }
+    } else {
+      sb.write_string(trimmed.slice(i, i + 1))
+      prev_slash = false
+    }
+  }
+  let s = sb.to_string()
+  if s.length() > 1 && s.ends_with("/") {
+    s.slice(0, s.length() - 1)
+  } else {
+    s
+  }
+}
+
+fn notch_join_posix(a : String, b : String) -> String {
+  if a == "" || a == "." {
+    b
+  } else if a == "/" {
+    "/" + b
+  } else if a.ends_with("/") {
+    a + b
+  } else {
+    a + "/" + b
+  }
+}
+
+///|
+/// Computes a short, per-runtime Unix-domain socket path for `NotchHost` <-> ComputerUse pairing that
+/// always satisfies macOS's 104-byte `sun_path` limit including the 12-byte atomic staging reserve
+/// (`notch.ts:45-69`).
+pub fn notch_bridge_socket_path_for_runtime(runtime_root : String, temp_root~ : String = "/tmp") -> String {
+  let canonical = notch_norm_posix(runtime_root)
+  let norm_temp = notch_norm_posix(temp_root)
+  let digest = crypto::sha256_hex(canonical.to_bytes()).slice(0, 16)
+  let file_name = digest + ".sock"
+  let dir = notch_join_posix(norm_temp, "comma-notch")
+  let candidate = notch_join_posix(dir, file_name)
+  let staging_budget = dir.length() + 1 + NOTCH_BRIDGE_STAGING_RESERVE_BYTES + 1
+  if candidate.length() + 1 <= NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES &&
+     staging_budget <= NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES {
+    return candidate
+  }
+  let temp_digest = crypto::sha256_hex(norm_temp.to_bytes()).slice(0, 12)
+  "/tmp/comma-n-" + temp_digest + "/" + file_name
+}
+
+// --- Wire contract types (1:1 `CommaNotchContracts.generated.swift` & `main.swift`) ----------------------------
+
+///|
+/// Settings > General > Notch presentation (`notch.ts:24-29`).
+#derive(Eq)
+pub struct NotchPresentation {
+  pub visible : Bool
+  pub side_width : Int
+}
+
+///|
+pub fn default_notch_presentation() -> NotchPresentation {
+  NotchPresentation::{ visible: false, side_width: NOTCH_SIDE_WIDTH_DEFAULT }
+}
+
+///|
+/// Authenticated local bridge socket config handed to `NotchHost` (`notch.ts:32-35`).
+#derive(Eq)
+pub struct NotchBridgeConfig {
+  pub socket_path : String
+  pub token : String
+}
+
+///|
+/// AirDrop transfer phase (`CommaNotchScenePayloadAirDropTransferPhase`).
+#derive(Eq)
+pub enum NotchAirDropPhase {
+  Offer
+  Receiving
+  Completed
+  Failed
+}
+
+///|
+pub fn NotchAirDropPhase::as_str(self : NotchAirDropPhase) -> String {
+  match self {
+    NotchAirDropPhase::Offer => "offer"
+    NotchAirDropPhase::Receiving => "receiving"
+    NotchAirDropPhase::Completed => "completed"
+    NotchAirDropPhase::Failed => "failed"
+  }
+}
+
+///|
+/// AirDrop transfer card inside `NotchScenePayload` (`CommaNotchScenePayloadAirDropTransfer`).
+#derive(Eq)
+pub struct NotchAirDropTransfer {
+  pub accept_label : Option[String]
+  pub decline_label : Option[String]
+  pub phase : NotchAirDropPhase
+  pub preview : Option[String]
+  pub progress : Option[Double]
+  pub request_id : String
+  pub subtitle : Option[String]
+  pub title : String
+}
+
+///|
+/// AirDrop wrapper inside `NotchScenePayload` (`CommaNotchScenePayloadAirDrop`).
+/// `Some(NotchAirDropPayload::{ transfer: None })` encodes as `{}` to clear AirDrop.
+#derive(Eq)
+pub struct NotchAirDropPayload {
+  pub transfer : Option[NotchAirDropTransfer]
+}
+
+///|
+/// Scene payload sent to `NotchHost` (`CommaNotchScenePayload`).
+/// Every `None` field MUST be omitted on the wire (never `null`).
+#derive(Eq)
+pub struct NotchScenePayload {
+  pub air_drop : Option[NotchAirDropPayload]
+  pub compact_side_width : Option[Int]
+  pub detail : Option[String]
+  pub dismiss_task_label : Option[String]
+  pub has_activity : Option[Bool]
+  pub list_subtitle : Option[String]
+  pub list_title : Option[String]
+  pub notify : Option[Bool]
+  pub open_chat_label : Option[String]
+  pub subtitle : Option[String]
+  pub tasks : Option[Array[comma_core::NotchTaskItem]]
+  pub title : Option[String]
+}
+
+///|
+pub fn NotchScenePayload::empty() -> NotchScenePayload {
+  NotchScenePayload::{
+    air_drop: None,
+    compact_side_width: None,
+    detail: None,
+    dismiss_task_label: None,
+    has_activity: None,
+    list_subtitle: None,
+    list_title: None,
+    notify: None,
+    open_chat_label: None,
+    subtitle: None,
+    tasks: None,
+    title: None,
+  }
+}
+
+///|
+pub fn NotchScenePayload::is_empty(self : NotchScenePayload) -> Bool {
+  self.air_drop.is_none() &&
+  self.compact_side_width.is_none() &&
+  self.detail.is_none() &&
+  self.dismiss_task_label.is_none() &&
+  self.has_activity.is_none() &&
+  self.list_subtitle.is_none() &&
+  self.list_title.is_none() &&
+  self.notify.is_none() &&
+  self.open_chat_label.is_none() &&
+  self.subtitle.is_none() &&
+  self.tasks.is_none() &&
+  self.title.is_none()
+}
+
+///|
+/// Localized fallback labels for the Notch task list (populated on the render thread).
+#derive(Eq)
+pub struct NotchLabels {
+  pub list_title : String
+  pub list_subtitle : String
+  pub open_chat_label : String
+  pub dismiss_task_label : String
+}
+
+///|
+pub fn default_notch_labels() -> NotchLabels {
+  NotchLabels::{
+    list_title: "Conversation activity",
+    list_subtitle: "Open a conversation to inspect its latest state.",
+    open_chat_label: "Open chat",
+    dismiss_task_label: "Dismiss",
+  }
+}
+
+///|
+/// One of Main's own rows (Quick Chat's): `stands_for` names the renderer Task id it became so
+/// the Notch replaces the row in place instead of showing a duplicate (`notch.ts:91-93`).
+#derive(Eq)
+pub struct MainNotchTaskItem {
+  pub item : comma_core::NotchTaskItem
+  pub stands_for : Option[String]
+}
+
+///|
+/// Event payload emitted by `NotchHost` on stdout (`EventPayload` in `main.swift:25-31`).
+#derive(Eq)
+pub struct NotchEventPayload {
+  pub running : Option[Bool]
+  pub has_activity : Option[Bool]
+  pub method : Option[String]
+  pub action : Option[String]
+  pub value : Option[String]
+}
+
+///|
+/// Event line emitted by `NotchHost` on stdout (`HostEvent` in `main.swift:18-23`).
+#derive(Eq)
+pub struct NotchHostEvent {
+  pub kind : String
+  pub id : Option[String]
+  pub payload : Option[NotchEventPayload]
+  pub error : Option[String]
+}
+
+// --- Strict JSONL Encoder & Decoder (zero explicit `null`) -----------------------------------------------------
+
+fn finite_double(v : Double) -> Double {
+  // NaN != NaN; Infinity - Infinity is NaN.
+  if v != v || (v - v) != 0.0 { 0.0 } else { v }
+}
+
+fn notch_clamp_unit(v : Double) -> Double {
+  let f = finite_double(v)
+  if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
+}
+
+///|
+/// Encodes a `NotchTaskItem` strictly matching `CommaNotchScenePayloadTask`:
+/// omits `progressText` and `runStartedAt` when absent, enforces scalar length caps and numeric bounds.
+/// Returns `None` if any required min-length-1 identifier is empty.
+pub fn encode_notch_task_item(t : comma_core::NotchTaskItem) -> Option[json::Json] {
+  let cid = comma_core::notch_truncate_scalars(t.conversation_id, 256)
+  let gid = comma_core::notch_truncate_scalars(t.group_id, 256)
+  let id = comma_core::notch_truncate_scalars(t.id, 256)
+  let wid = comma_core::notch_truncate_scalars(t.workspace_id, 256)
+  if cid == "" || gid == "" || id == "" || wid == "" {
+    return None
+  }
+  let fields : Array[(String, json::Json)] = [
+    ("conversationId", comma_protocol::jstr(cid)),
+    ("groupId", comma_protocol::jstr(gid)),
+    ("id", comma_protocol::jstr(id)),
+  ]
+  match t.progress_text {
+    Some(p) => fields.push(("progressText", comma_protocol::jstr(comma_core::notch_truncate_scalars(p, 2048))))
+    None => ()
+  }
+  match t.run_started_at {
+    Some(ms) if ms >= 1L && ms <= NOTCH_RUN_STARTED_AT_MAX => fields.push(("runStartedAt", json::Json::Int(ms)))
+    _ => ()
+  }
+  fields.push(("status", comma_protocol::jstr(t.status.as_str())))
+  fields.push(("subtitle", comma_protocol::jstr(comma_core::notch_truncate_scalars(t.subtitle, 2048))))
+  fields.push(("title", comma_protocol::jstr(comma_core::notch_truncate_scalars(t.title, 2048))))
+  fields.push(("updatedAt", json::Json::Float(finite_double(t.updated_at))))
+  fields.push(("workspaceId", comma_protocol::jstr(wid)))
+  Some(comma_protocol::jobj(fields))
+}
+
+fn encode_airdrop_transfer(tr : NotchAirDropTransfer) -> Option[json::Json] {
+  let req_id = comma_core::notch_truncate_scalars(tr.request_id, 64)
+  if req_id == "" {
+    return None
+  }
+  let fields : Array[(String, json::Json)] = []
+  match tr.accept_label {
+    Some(v) => fields.push(("acceptLabel", comma_protocol::jstr(comma_core::notch_truncate_scalars(v, 64))))
+    None => ()
+  }
+  match tr.decline_label {
+    Some(v) => fields.push(("declineLabel", comma_protocol::jstr(comma_core::notch_truncate_scalars(v, 64))))
+    None => ()
+  }
+  fields.push(("phase", comma_protocol::jstr(tr.phase.as_str())))
+  match tr.preview {
+    Some(v) => fields.push(("preview", comma_protocol::jstr(comma_core::notch_truncate_scalars(v, 700000))))
+    None => ()
+  }
+  match tr.progress {
+    Some(v) => fields.push(("progress", json::Json::Float(notch_clamp_unit(v))))
+    None => ()
+  }
+  fields.push(("requestId", comma_protocol::jstr(req_id)))
+  match tr.subtitle {
+    Some(v) => fields.push(("subtitle", comma_protocol::jstr(comma_core::notch_truncate_scalars(v, 512))))
+    None => ()
+  }
+  fields.push(("title", comma_protocol::jstr(comma_core::notch_truncate_scalars(tr.title, 256))))
+  Some(comma_protocol::jobj(fields))
+}
+
+///|
+/// Encodes a `NotchScenePayload` strictly matching `CommaNotchScenePayload`:
+/// every `None` field is omitted (never `null`).
+pub fn encode_notch_scene_payload(p : NotchScenePayload) -> json::Json {
+  let fields : Array[(String, json::Json)] = []
+  match p.air_drop {
+    Some(ad) => {
+      let ad_fields : Array[(String, json::Json)] = []
+      match ad.transfer {
+        Some(tr) =>
+          match encode_airdrop_transfer(tr) {
+            Some(j) => ad_fields.push(("transfer", j))
+            None => ()
+          }
+        None => ()
+      }
+      fields.push(("airDrop", comma_protocol::jobj(ad_fields)))
+    }
+    None => ()
+  }
+  match p.compact_side_width {
+    Some(w) => fields.push(("compactSideWidth", json::Json::Int(clamp_notch_side_width(w).to_int64())))
+    None => ()
+  }
+  match p.detail {
+    Some(v) => fields.push(("detail", comma_protocol::jstr(v)))
+    None => ()
+  }
+  match p.dismiss_task_label {
+    Some(v) => fields.push(("dismissTaskLabel", comma_protocol::jstr(comma_core::notch_truncate_scalars(v, 128))))
+    None => ()
+  }
+  match p.has_activity {
+    Some(v) => fields.push(("hasActivity", json::Json::Bool(v)))
+    None => ()
+  }
+  match p.list_subtitle {
+    Some(v) => fields.push(("listSubtitle", comma_protocol::jstr(comma_core::notch_truncate_scalars(v, 2048))))
+    None => ()
+  }
+  match p.list_title {
+    Some(v) => fields.push(("listTitle", comma_protocol::jstr(comma_core::notch_truncate_scalars(v, 256))))
+    None => ()
+  }
+  match p.notify {
+    Some(v) => fields.push(("notify", json::Json::Bool(v)))
+    None => ()
+  }
+  match p.open_chat_label {
+    Some(v) => fields.push(("openChatLabel", comma_protocol::jstr(comma_core::notch_truncate_scalars(v, 128))))
+    None => ()
+  }
+  match p.subtitle {
+    Some(v) => fields.push(("subtitle", comma_protocol::jstr(v)))
+    None => ()
+  }
+  match p.tasks {
+    Some(xs) => {
+      let arr : Array[json::Json] = []
+      for t in xs {
+        if arr.length() >= 100 {
+          break
+        }
+        match encode_notch_task_item(t) {
+          Some(j) => arr.push(j)
+          None => ()
+        }
+      }
+      fields.push(("tasks", json::Json::Array(arr)))
+    }
+    None => ()
+  }
+  match p.title {
+    Some(v) => fields.push(("title", comma_protocol::jstr(v)))
+    None => ()
+  }
+  comma_protocol::jobj(fields)
+}
+
+///|
+/// Encodes a single `HostCommand` NDJSON line (terminated with `\n`) matching `main.swift:11-16`.
+/// Optional fields (`id`, `payload`, `bridge`) are omitted when `None`.
+pub fn encode_notch_command_line(
+  id : Option[String],
+  method : String,
+  payload~ : Option[NotchScenePayload] = None,
+  bridge~ : Option[NotchBridgeConfig] = None,
+) -> String {
+  let fields : Array[(String, json::Json)] = []
+  match id {
+    Some(v) if v != "" => fields.push(("id", comma_protocol::jstr(v)))
+    _ => ()
+  }
+  fields.push(("method", comma_protocol::jstr(method)))
+  match payload {
+    Some(p) => fields.push(("payload", encode_notch_scene_payload(p)))
+    None => ()
+  }
+  match bridge {
+    Some(b) => fields.push(("bridge", comma_protocol::jobj([
+      ("socketPath", comma_protocol::jstr(b.socket_path)),
+      ("token", comma_protocol::jstr(b.token)),
+    ])))
+    None => ()
+  }
+  comma_protocol::encode(comma_protocol::jobj(fields)) + "\n"
+}
+
+fn opt_str_strict(v : json::Json, key : String) -> Result[Option[String], Unit] {
+  match v.get(key) {
+    None => Ok(None)
+    Some(json::Json::Str(s)) => Ok(Some(s))
+    Some(_) => Err(())
+  }
+}
+
+fn opt_bool_strict(v : json::Json, key : String) -> Result[Option[Bool], Unit] {
+  match v.get(key) {
+    None => Ok(None)
+    Some(json::Json::Bool(b)) => Ok(Some(b))
+    Some(_) => Err(())
+  }
+}
+
+///|
+/// Decodes one stdout JSONL event line from `NotchHost` (`isNotchHostEvent` in `notch.ts:165-194`).
+pub fn decode_notch_event_line(line : String) -> Option[NotchHostEvent] {
+  let trimmed = line.trim()
+  if trimmed == "" {
+    return None
+  }
+  let v = match json::parse(trimmed) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  match v {
+    json::Json::Object(_) => ()
+    _ => return None
+  }
+  let kind = match v.get("type") {
+    Some(json::Json::Str(s)) => s
+    _ => return None
+  }
+  let id = match opt_str_strict(v, "id") {
+    Ok(x) => x
+    Err(_) => return None
+  }
+  let error = match opt_str_strict(v, "error") {
+    Ok(x) => x
+    Err(_) => return None
+  }
+  let payload = match v.get("payload") {
+    None => None
+    Some(p) => {
+      match p {
+        json::Json::Object(_) => ()
+        _ => return None
+      }
+      let running = match opt_bool_strict(p, "running") { Ok(x) => x; Err(_) => return None }
+      let has_activity = match opt_bool_strict(p, "hasActivity") { Ok(x) => x; Err(_) => return None }
+      let method = match opt_str_strict(p, "method") { Ok(x) => x; Err(_) => return None }
+      let action = match opt_str_strict(p, "action") { Ok(x) => x; Err(_) => return None }
+      let value = match opt_str_strict(p, "value") { Ok(x) => x; Err(_) => return None }
+      Some(NotchEventPayload::{ running, has_activity, method, action, value })
+    }
+  }
+  Some(NotchHostEvent::{ kind, id, payload, error })
+}
+
+// --- Pure sans-IO NotchService state machine (1:1 `notch.ts:215-966`) ------------------------------------------
+
+#derive(Eq)
+enum DismissedRun {
+  At(Int64)
+  NextRun
+}
+
+fn run_of(task : comma_core::NotchTaskItem) -> Int64 {
+  task.run_started_at.unwrap_or(0L)
+}
+
+///|
+/// Effects emitted by `NotchService` for the host worker or desktop shell to execute.
+#derive(Eq)
+pub enum NotchOut {
+  /// Spawn a new `NotchHost` generation at `prog` and immediately write `initial_lines`.
+  SpawnAndSend(Int, String, Array[String])
+  /// Write a single NDJSON line to the active generation's stdin.
+  SendLine(Int, String)
+  /// Stop the given host generation.
+  StopHost(Int)
+  /// User clicked a task row in `NotchHost` (`task:open`): close notch, focus window, select workspace, open task.
+  OpenTask(comma_core::NotchTaskItem)
+  /// User clicked Accept or Decline on an AirDrop offer in `NotchHost` (`airdrop:accept` / `airdrop:decline`).
+  AirDropAction(String, String)
+  /// `NotchHost` requested a main window action (`window:minimize`, `window:toggleMaximize`, `window:focus`).
+  WindowAction(String)
+  /// Forwarded `NotchHostEvent` (`ready`, `ack`, `error`, `action`, `exit`).
+  Event(NotchHostEvent)
+}
+
+///|
+/// Pure sans-IO state machine mirroring Electron's `NotchService` (`notch.ts:215-966`).
+pub struct NotchService {
+  pub supported : Bool
+  mut binary_path : String
+  mut presentation : NotchPresentation
+  mut bridge_config : Option[NotchBridgeConfig]
+  mut labels : NotchLabels
+  mut retained_scene : NotchScenePayload
+  mut renderer_tasks : Option[Array[comma_core::NotchTaskItem]]
+  mut main_tasks : Array[MainNotchTaskItem]
+  mut dismissed_tasks : Array[(String, DismissedRun)]
+  mut generation : Int
+  mut host_alive : Bool
+  mut last_host_restore_ms : Option[Int64]
+  mut msg_seq : Int
+}
+
+///|
+pub fn NotchService::new(
+  supported : Bool,
+  binary_path~ : String = "",
+  presentation~ : NotchPresentation = default_notch_presentation(),
+  labels~ : NotchLabels = default_notch_labels(),
+) -> NotchService {
+  NotchService::{
+    supported,
+    binary_path,
+    presentation: NotchPresentation::{
+      visible: presentation.visible,
+      side_width: clamp_notch_side_width(presentation.side_width),
+    },
+    bridge_config: None,
+    labels,
+    retained_scene: NotchScenePayload::empty(),
+    renderer_tasks: None,
+    main_tasks: [],
+    dismissed_tasks: [],
+    generation: 0,
+    host_alive: false,
+    last_host_restore_ms: None,
+    msg_seq: 0,
+  }
+}
+
+///|
+pub fn NotchService::generation_now(self : NotchService) -> Int {
+  self.generation
+}
+
+///|
+pub fn NotchService::is_running(self : NotchService) -> Bool {
+  self.host_alive
+}
+
+///|
+pub fn NotchService::set_labels(self : NotchService, labels : NotchLabels) -> Unit {
+  self.labels = labels
+}
+
+///|
+pub fn NotchService::set_binary_path(self : NotchService, path : String) -> Array[NotchOut] {
+  if self.binary_path == path {
+    return []
+  }
+  self.binary_path = path
+  if !self.supported || !self.presentation.visible || path == "" || self.host_alive {
+    return []
+  }
+  let scene = self.kept_scene()
+  if !scene.is_empty() {
+    self.command("update", payload=Some(scene))
+  } else if self.bridge_config.is_some() {
+    self.command("start")
+  } else {
+    []
+  }
+}
+
+fn NotchService::next_id(self : NotchService) -> String {
+  self.msg_seq = self.msg_seq + 1
+  "notch-" + self.generation.to_string() + "-" + self.msg_seq.to_string()
+}
+
+fn NotchService::dismissed_get(self : NotchService, id : String) -> Option[DismissedRun] {
+  for entry in self.dismissed_tasks {
+    if entry.0 == id {
+      return Some(entry.1)
+    }
+  }
+  None
+}
+
+fn NotchService::dismissed_delete(self : NotchService, id : String) -> Unit {
+  let kept : Array[(String, DismissedRun)] = []
+  for entry in self.dismissed_tasks {
+    if entry.0 != id {
+      kept.push(entry)
+    }
+  }
+  self.dismissed_tasks = kept
+}
+
+fn NotchService::remember_dismissal(self : NotchService, id : String, run : DismissedRun) -> Unit {
+  self.dismissed_delete(id)
+  self.dismissed_tasks.push((id, run))
+  if self.dismissed_tasks.length() > MAX_DISMISSED_TASKS {
+    let drop = self.dismissed_tasks.length() - MAX_DISMISSED_TASKS
+    let kept : Array[(String, DismissedRun)] = []
+    for i in drop..<self.dismissed_tasks.length() {
+      kept.push(self.dismissed_tasks[i])
+    }
+    self.dismissed_tasks = kept
+  }
+}
+
+fn NotchService::is_dismissed(self : NotchService, task : comma_core::NotchTaskItem) -> Bool {
+  match self.dismissed_get(task.id) {
+    Some(DismissedRun::At(r)) => r == run_of(task)
+    _ => false
+  }
+}
+
+fn NotchService::settle_dismissed_runs(
+  self : NotchService,
+  renderer_by_id : Map[String, comma_core::NotchTaskItem],
+) -> Unit {
+  for m in self.main_tasks {
+    match m.stands_for {
+      Some(sf) if self.dismissed_get(m.item.id).is_some() => {
+        let run = match renderer_by_id.get(sf) {
+          Some(r) => DismissedRun::At(run_of(r))
+          None => self.dismissed_get(sf).unwrap_or(DismissedRun::NextRun)
+        }
+        if self.dismissed_get(sf) != Some(run) {
+          self.remember_dismissal(sf, run)
+        }
+      }
+      _ => ()
+    }
+  }
+  let next : Array[(String, DismissedRun)] = []
+  for entry in self.dismissed_tasks {
+    let id = entry.0
+    let run = entry.1
+    match renderer_by_id.get(id) {
+      None => next.push((id, run))
+      Some(r) =>
+        match run {
+          DismissedRun::NextRun => next.push((id, DismissedRun::At(run_of(r))))
+          DismissedRun::At(prev) =>
+            if prev == run_of(r) {
+              next.push((id, run))
+            }
+        }
+    }
+  }
+  self.dismissed_tasks = next
+}
+
+fn merge_retained_scene(prev : NotchScenePayload, next : NotchScenePayload) -> NotchScenePayload {
+  NotchScenePayload::{
+    air_drop: if next.air_drop.is_some() { next.air_drop } else { prev.air_drop },
+    compact_side_width: if next.compact_side_width.is_some() { next.compact_side_width } else { prev.compact_side_width },
+    detail: if next.detail.is_some() { next.detail } else { prev.detail },
+    dismiss_task_label: if next.dismiss_task_label.is_some() { next.dismiss_task_label } else { prev.dismiss_task_label },
+    has_activity: if next.has_activity.is_some() { next.has_activity } else { prev.has_activity },
+    list_subtitle: if next.list_subtitle.is_some() { next.list_subtitle } else { prev.list_subtitle },
+    list_title: if next.list_title.is_some() { next.list_title } else { prev.list_title },
+    notify: None,
+    open_chat_label: if next.open_chat_label.is_some() { next.open_chat_label } else { prev.open_chat_label },
+    subtitle: if next.subtitle.is_some() { next.subtitle } else { prev.subtitle },
+    tasks: None,
+    title: if next.title.is_some() { next.title } else { prev.title },
+  }
+}
+
+fn NotchService::retain_scene(self : NotchService, payload : NotchScenePayload) -> Unit {
+  match payload.tasks {
+    Some(ts) => self.renderer_tasks = Some(ts.copy())
+    None => ()
+  }
+  self.retained_scene = merge_retained_scene(self.retained_scene, payload)
+}
+
+fn sort_notch_tasks_desc(items : Array[comma_core::NotchTaskItem]) -> Array[comma_core::NotchTaskItem] {
+  let out = items.copy()
+  let mut i = 1
+  while i < out.length() {
+    let cur = out[i]
+    let mut j = i
+    while j > 0 && out[j - 1].updated_at < cur.updated_at {
+      out[j] = out[j - 1]
+      j = j - 1
+    }
+    out[j] = cur
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Computes the merged task list (renderer tasks + Quick Chat `stands_for` in-place replacement),
+/// excluding dismissed runs, newest first, capped at `NOTCH_TASK_LIST_LENGTH` (`notch.ts:498-534`).
+pub fn NotchService::current_tasks(self : NotchService) -> Array[comma_core::NotchTaskItem] {
+  let renderer_tasks = match self.renderer_tasks {
+    Some(xs) => xs
+    None => []
+  }
+  let renderer_by_id : Map[String, comma_core::NotchTaskItem] = Map::new()
+  for t in renderer_tasks {
+    renderer_by_id.set(t.id, t)
+  }
+  let shown_in_place : Map[String, Bool] = Map::new()
+  let merged_main : Array[comma_core::NotchTaskItem] = []
+  for m in self.main_tasks {
+    if renderer_by_id.contains(m.item.id) {
+      continue
+    }
+    match m.stands_for {
+      Some(sf) =>
+        match renderer_by_id.get(sf) {
+          Some(r) => {
+            shown_in_place.set(r.id, true)
+            // Keep Main's row id and drop `run_started_at` so dismissal of Main's row stays sticky (`notch.ts:510-511`).
+            merged_main.push(comma_core::NotchTaskItem::{ ..r, id: m.item.id, run_started_at: None })
+          }
+          None => merged_main.push(m.item)
+        }
+      None => merged_main.push(m.item)
+    }
+  }
+  self.settle_dismissed_runs(renderer_by_id)
+  let combined : Array[comma_core::NotchTaskItem] = []
+  for t in renderer_tasks {
+    if !shown_in_place.contains(t.id) && !self.is_dismissed(t) {
+      combined.push(t)
+    }
+  }
+  for t in merged_main {
+    if !self.is_dismissed(t) {
+      combined.push(t)
+    }
+  }
+  let sorted = sort_notch_tasks_desc(combined)
+  if sorted.length() <= NOTCH_TASK_LIST_LENGTH {
+    return sorted
+  }
+  let out : Array[comma_core::NotchTaskItem] = Array::with_capacity(NOTCH_TASK_LIST_LENGTH)
+  for i in 0..<NOTCH_TASK_LIST_LENGTH {
+    out.push(sorted[i])
+  }
+  out
+}
+
+fn NotchService::task_scene(self : NotchService) -> NotchScenePayload {
+  let tasks = self.current_tasks()
+  NotchScenePayload::{
+    ..NotchScenePayload::empty(),
+    dismiss_task_label: Some(self.retained_scene.dismiss_task_label.unwrap_or(self.labels.dismiss_task_label)),
+    has_activity: Some(tasks.length() > 0),
+    list_subtitle: Some(self.retained_scene.list_subtitle.unwrap_or(self.labels.list_subtitle)),
+    list_title: Some(self.retained_scene.list_title.unwrap_or(self.labels.list_title)),
+    open_chat_label: Some(self.retained_scene.open_chat_label.unwrap_or(self.labels.open_chat_label)),
+    tasks: Some(tasks),
+  }
+}
+
+fn NotchService::with_all_tasks(self : NotchService, payload : NotchScenePayload) -> NotchScenePayload {
+  if payload.tasks.is_none() {
+    return payload
+  }
+  let ts = self.task_scene()
+  NotchScenePayload::{
+    ..payload,
+    dismiss_task_label: ts.dismiss_task_label,
+    has_activity: ts.has_activity,
+    list_subtitle: ts.list_subtitle,
+    list_title: ts.list_title,
+    open_chat_label: ts.open_chat_label,
+    tasks: ts.tasks,
+  }
+}
+
+fn NotchService::kept_scene(self : NotchService) -> NotchScenePayload {
+  if self.renderer_tasks.is_some() || self.main_tasks.length() > 0 {
+    let ts = self.task_scene()
+    NotchScenePayload::{
+      ..self.retained_scene,
+      dismiss_task_label: ts.dismiss_task_label,
+      has_activity: ts.has_activity,
+      list_subtitle: ts.list_subtitle,
+      list_title: ts.list_title,
+      open_chat_label: ts.open_chat_label,
+      tasks: ts.tasks,
+    }
+  } else {
+    self.retained_scene
+  }
+}
+
+fn NotchService::command(
+  self : NotchService,
+  method : String,
+  payload~ : Option[NotchScenePayload] = None,
+  bridge~ : Option[NotchBridgeConfig] = None,
+) -> Array[NotchOut] {
+  if !self.supported || !self.presentation.visible || self.binary_path == "" {
+    return []
+  }
+  if self.host_alive {
+    let line = encode_notch_command_line(Some(self.next_id()), method, payload~, bridge~)
+    return [NotchOut::SendLine(self.generation, line)]
+  }
+  // Spawn a new host generation: send `configure` (compactSideWidth) and optional `bridge` ahead of the command (`notch.ts:726-740`).
+  self.generation = self.generation + 1
+  self.host_alive = true
+  let gen = self.generation
+  let lines : Array[String] = []
+  let cfg_payload = NotchScenePayload::{
+    ..NotchScenePayload::empty(),
+    compact_side_width: Some(self.presentation.side_width),
+  }
+  lines.push(encode_notch_command_line(Some(self.next_id()), "configure", payload=Some(cfg_payload)))
+  match self.bridge_config {
+    Some(b) => lines.push(encode_notch_command_line(Some(self.next_id()), "bridge", bridge=Some(b)))
+    None => ()
+  }
+  lines.push(encode_notch_command_line(Some(self.next_id()), method, payload~, bridge~))
+  [NotchOut::SpawnAndSend(gen, self.binary_path, lines)]
+}
+
+fn NotchService::stop_host(self : NotchService) -> Array[NotchOut] {
+  if !self.host_alive {
+    return []
+  }
+  let gen = self.generation
+  self.host_alive = false
+  [NotchOut::StopHost(gen)]
+}
+
+///|
+/// Applies Settings > General > Notch (`notch.ts:312-347`).
+pub fn NotchService::set_presentation(self : NotchService, next : NotchPresentation) -> Array[NotchOut] {
+  let clamped = NotchPresentation::{
+    visible: next.visible,
+    side_width: clamp_notch_side_width(next.side_width),
+  }
+  let prev = self.presentation
+  if prev == clamped {
+    return []
+  }
+  self.presentation = clamped
+  if !self.supported {
+    return []
+  }
+  if !clamped.visible {
+    return self.stop_host()
+  }
+  if !prev.visible {
+    let scene = self.kept_scene()
+    if !scene.is_empty() {
+      return self.command("update", payload=Some(scene))
+    } else if self.bridge_config.is_some() {
+      return self.command("start")
+    }
+    return []
+  }
+  if self.host_alive {
+    let cfg = NotchScenePayload::{
+      ..NotchScenePayload::empty(),
+      compact_side_width: Some(clamped.side_width),
+    }
+    return [NotchOut::SendLine(self.generation, encode_notch_command_line(Some(self.next_id()), "configure", payload=Some(cfg)))]
+  }
+  []
+}
+
+///|
+/// Configures or clears the authenticated Computer Use bridge (`notch.ts:354-379`).
+pub fn NotchService::set_bridge_config(self : NotchService, config : Option[NotchBridgeConfig]) -> Array[NotchOut] {
+  if self.bridge_config == config {
+    return []
+  }
+  self.bridge_config = config
+  if !self.supported || !self.presentation.visible {
+    return []
+  }
+  if self.host_alive {
+    return [NotchOut::SendLine(self.generation, encode_notch_command_line(Some(self.next_id()), "bridge", bridge=self.bridge_config))]
+  }
+  if self.bridge_config.is_some() {
+    return self.command("start")
+  }
+  []
+}
+
+///|
+pub fn NotchService::start(self : NotchService) -> Array[NotchOut] {
+  self.command("start")
+}
+
+///|
+pub fn NotchService::show(self : NotchService, payload : NotchScenePayload) -> Array[NotchOut] {
+  self.retain_scene(payload)
+  let with_tasks = self.with_all_tasks(payload)
+  let p = NotchScenePayload::{
+    ..with_tasks,
+    notify: Some(with_tasks.notify.unwrap_or(true)),
+  }
+  self.command("show", payload=Some(p))
+}
+
+///|
+pub fn NotchService::update(self : NotchService, payload : NotchScenePayload) -> Array[NotchOut] {
+  self.retain_scene(payload)
+  self.command("update", payload=Some(self.with_all_tasks(payload)))
+}
+
+///|
+/// Ends the renderer's scene while keeping Main's own Quick Chat rows (`notch.ts:400-406`).
+pub fn NotchService::hide(self : NotchService) -> Array[NotchOut] {
+  self.retained_scene = NotchScenePayload::empty()
+  self.renderer_tasks = None
+  if self.main_tasks.length() == 0 {
+    return self.command("hide")
+  }
+  let ts = self.task_scene()
+  self.command("update", payload=Some(NotchScenePayload::{
+    ..ts,
+    air_drop: Some(NotchAirDropPayload::{ transfer: None }),
+  }))
+}
+
+///|
+/// Replaces Main's own Tasks (Quick Chat's), optionally bouncing the compact Notch (`notch.ts:408-417`).
+pub fn NotchService::set_main_tasks(
+  self : NotchService,
+  items : Array[MainNotchTaskItem],
+  notify~ : Bool = false,
+) -> Array[NotchOut] {
+  if items.length() == 0 && self.main_tasks.length() == 0 {
+    return []
+  }
+  self.main_tasks = items.copy()
+  let ts = self.task_scene()
+  let p = if notify { NotchScenePayload::{ ..ts, notify: Some(true) } } else { ts }
+  self.command("update", payload=Some(p))
+}
+
+///|
+/// Whether the Notch currently shows Main's Task with `id` and no renderer Task has it (`notch.ts:419-424`).
+pub fn NotchService::shows_main_task(self : NotchService, id : String) -> Bool {
+  let mut in_main = false
+  for m in self.main_tasks {
+    if m.item.id == id {
+      in_main = true
+      break
+    }
+  }
+  if !in_main {
+    return false
+  }
+  match self.renderer_tasks {
+    Some(xs) => {
+      for t in xs {
+        if t.id == id {
+          return false
+        }
+      }
+      true
+    }
+    None => true
+  }
+}
+
+///|
+pub fn NotchService::open(self : NotchService) -> Array[NotchOut] { self.command("open") }
+
+///|
+pub fn NotchService::close(self : NotchService) -> Array[NotchOut] { self.command("close") }
+
+///|
+pub fn NotchService::toggle(self : NotchService) -> Array[NotchOut] { self.command("toggle") }
+
+///|
+pub fn NotchService::pulse(self : NotchService) -> Array[NotchOut] { self.command("pulse") }
+
+///|
+pub fn NotchService::status(self : NotchService) -> Array[NotchOut] { self.command("status") }
+
+///|
+/// Shows a Settings width preview once without retaining it (`notch.ts:446-448`).
+pub fn NotchService::preview(self : NotchService, side_width : Int, title : String) -> Array[NotchOut] {
+  let p = NotchScenePayload::{
+    ..NotchScenePayload::empty(),
+    compact_side_width: Some(clamp_notch_side_width(side_width)),
+    title: Some(comma_core::notch_truncate_scalars(title, 256)),
+  }
+  self.command("preview", payload=Some(p))
+}
+
+///|
+pub fn NotchService::stop(self : NotchService) -> Array[NotchOut] {
+  let out = self.command("stop")
+  out.extend(self.stop_host())
+  out
+}
+
+///|
+pub fn NotchService::dispose(self : NotchService) -> Array[NotchOut] {
+  self.stop_host()
+}
+
+///|
+pub fn NotchService::reset(self : NotchService) -> Array[NotchOut] {
+  let out = self.stop_host()
+  self.retained_scene = NotchScenePayload::empty()
+  self.renderer_tasks = None
+  self.main_tasks = []
+  self.dismissed_tasks = []
+  self.last_host_restore_ms = None
+  self.presentation = default_notch_presentation()
+  self.bridge_config = None
+  out
+}
+
+fn NotchService::dismiss_task(self : NotchService, id : String) -> Array[NotchOut] {
+  let mut found : Option[comma_core::NotchTaskItem] = None
+  match self.renderer_tasks {
+    Some(xs) => {
+      for t in xs {
+        if t.id == id {
+          found = Some(t)
+          break
+        }
+      }
+    }
+    None => ()
+  }
+  if found.is_none() {
+    for m in self.main_tasks {
+      if m.item.id == id {
+        found = Some(m.item)
+        break
+      }
+    }
+  }
+  match found {
+    Some(task) => {
+      self.remember_dismissal(id, DismissedRun::At(run_of(task)))
+      self.command("update", payload=Some(self.task_scene()))
+    }
+    None => []
+  }
+}
+
+///|
+/// Handles one stdout line from generation `gen`. Stale generations are ignored.
+pub fn NotchService::on_worker_line(self : NotchService, gen : Int, line : String) -> Array[NotchOut] {
+  if !self.host_alive || gen != self.generation {
+    return []
+  }
+  let ev = match decode_notch_event_line(line) {
+    Some(e) => e
+    None => return []
+  }
+  let out : Array[NotchOut] = []
+  if ev.kind == "action" {
+    match ev.payload {
+      Some(p) =>
+        match p.action {
+          Some("task:dismiss") =>
+            match p.value {
+              Some(id) if id != "" => out.extend(self.dismiss_task(id))
+              _ => ()
+            }
+          Some("task:open") =>
+            match p.value {
+              Some(id) if id != "" => {
+                let current = self.current_tasks()
+                for t in current {
+                  if t.id == id {
+                    out.extend(self.close())
+                    out.push(NotchOut::OpenTask(t))
+                    break
+                  }
+                }
+              }
+              _ => ()
+            }
+          Some("airdrop:accept") =>
+            match p.value {
+              Some(req_id) if req_id != "" => out.push(NotchOut::AirDropAction("accept", req_id))
+              _ => ()
+            }
+          Some("airdrop:decline") =>
+            match p.value {
+              Some(req_id) if req_id != "" => out.push(NotchOut::AirDropAction("decline", req_id))
+              _ => ()
+            }
+          Some(act) if act.starts_with("window:") => out.push(NotchOut::WindowAction(act))
+          _ => ()
+        }
+      None => ()
+    }
+  }
+  out.push(NotchOut::Event(ev))
+  out
+}
+
+///|
+/// Handles unexpected exit of generation `gen`, restoring the kept scene with a 60s throttle (`notch.ts:902-951`).
+pub fn NotchService::on_worker_exit(
+  self : NotchService,
+  gen : Int,
+  code : Int,
+  err : String,
+  now_ms : Int64,
+) -> Array[NotchOut] {
+  if !self.host_alive || gen != self.generation {
+    return []
+  }
+  self.host_alive = false
+  let err_msg = if err != "" {
+    Some(err)
+  } else if code != 0 {
+    Some("NotchHost exited with code " + code.to_string())
+  } else {
+    None
+  }
+  let out : Array[NotchOut] = [
+    NotchOut::Event(NotchHostEvent::{
+      kind: "exit",
+      id: None,
+      payload: Some(NotchEventPayload::{
+        running: Some(false),
+        has_activity: None,
+        method: None,
+        action: None,
+        value: None,
+      }),
+      error: err_msg,
+    }),
+  ]
+  if !self.presentation.visible {
+    return out
+  }
+  let scene = self.kept_scene()
+  let has_scene = !scene.is_empty()
+  if !has_scene && self.bridge_config.is_none() {
+    return out
+  }
+  match self.last_host_restore_ms {
+    Some(prev) if now_ms - prev < NOTCH_HOST_RESTORE_INTERVAL_MS => return out
+    _ => ()
+  }
+  self.last_host_restore_ms = Some(now_ms)
+  if has_scene {
+    out.extend(self.command("update", payload=Some(scene)))
+  } else {
+    out.extend(self.command("start"))
+  }
+  out
+}
+
+// --- Background worker host (100% off UI thread, cross-platform safe) ------------------------------------------
+
+///|
+/// Thread-safe stdin queue & stop flag for one running `NotchHost` child generation.
+pub struct NotchChildLink {
+  stdin : Mutex[Array[String]]
+  stop : AtomicInt
+}
+
+///|
+pub fn NotchChildLink::new(initial : Array[String]) -> NotchChildLink {
+  NotchChildLink::{ stdin: Mutex::new(initial.copy()), stop: AtomicInt::new(0) }
+}
+
+///|
+pub fn NotchChildLink::write(self : NotchChildLink, line : String) -> Unit {
+  self.stdin.with_lock(fn(xs : Array[String]) -> Unit { xs.push(line) })
+}
+
+///|
+pub fn NotchChildLink::end(self : NotchChildLink) -> Unit {
+  self.stop.store(1)
+}
+
+fn NotchChildLink::take(self : NotchChildLink) -> Array[String] {
+  let out : Array[String] = []
+  self.stdin.with_lock(fn(xs : Array[String]) -> Unit {
+    for l in xs {
+      out.push(l)
+    }
+    xs.clear()
+  })
+  out
+}
+
+///|
+pub enum NotchWorkerCmd {
+  Run(Int, String, NotchChildLink)
+}
+
+///|
+pub enum NotchWorkerEv {
+  Line(Int, String)
+  Exited(Int, Int, String)
+}
+
+let NOTCH_MAX_EVENT_LINE_BYTES : Int = 262144
+
+///|
+/// Worker thread loop for `NotchHost`: runs child process I/O completely off the render thread.
+pub fn notch_worker_run(w : World, ctx : ui::WorkerCtx[NotchWorkerCmd, NotchWorkerEv]) -> Unit {
+  while true {
+    match ctx.recv() {
+      None => return
+      Some(NotchWorkerCmd::Run(gen, prog, link)) => notch_run_child(w, gen, prog, link, fn(ev) { ctx.emit(ev) })
+    }
+  }
+}
+
+fn notch_run_child(
+  w : World,
+  gen : Int,
+  prog : String,
+  link : NotchChildLink,
+  emit : (NotchWorkerEv) -> Unit,
+) -> Unit {
+  let child = match proc::child_spawn(w, [prog], proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => {
+      emit(NotchWorkerEv::Exited(gen, -1, e.message))
+      return
+    }
+  }
+  let mut held = ""
+  let mut err_tail = ""
+  let mut stopping = false
+  let mut stopped_at = 0L
+  let mut done = false
+  while !done {
+    for line in link.take() {
+      let _ = proc::child_write_stdin_str(w, child, line)
+    }
+    if link.stop.load() != 0 && !stopping {
+      stopping = true
+      stopped_at = clock_now_ms(w)
+      proc::child_close_stdin(w, child)
+      let _ = proc::child_terminate_tree(w, child)
+    }
+    if stopping && clock_now_ms(w) - stopped_at > 2000L {
+      let _ = proc::child_kill_tree(w, child)
+    }
+    match proc::child_read_stderr_timeout(w, child, 4096, 0) {
+      Ok(proc::ReadChunk::Data(b)) => {
+        let t = err_tail + b.to_string()
+        err_tail = if t.length() > 4096 { t.slice(t.length() - 4096, t.length()) } else { t }
+      }
+      _ => ()
+    }
+    match proc::child_read_stdout_timeout(w, child, 65536, 50) {
+      Ok(proc::ReadChunk::Data(b)) => {
+        held = held + b.to_string()
+        let mut at = held.index_of("\n")
+        while at >= 0 && at <= NOTCH_MAX_EVENT_LINE_BYTES {
+          let line = held.slice(0, at).trim()
+          if line != "" {
+            emit(NotchWorkerEv::Line(gen, line))
+          }
+          held = held.slice(at + 1, held.length())
+          at = held.index_of("\n")
+        }
+        if at > NOTCH_MAX_EVENT_LINE_BYTES || (at < 0 && held.length() > NOTCH_MAX_EVENT_LINE_BYTES) {
+          held = ""
+          link.end()
+        }
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      _ => done = true
+    }
+  }
+  let tail = held.trim()
+  if tail != "" && tail.length() <= NOTCH_MAX_EVENT_LINE_BYTES {
+    emit(NotchWorkerEv::Line(gen, tail))
+  }
+  let code = match proc::child_wait(w, child) {
+    Ok(proc::ExitStatus::Exited(c)) => c
+    _ => -2
+  }
+  proc::child_close(w, child)
+  emit(NotchWorkerEv::Exited(gen, code, err_tail))
+}
+
+///|
+/// Live desktop host wrapping `NotchService` and its background worker thread.
+/// On non-macOS platforms, `worker` is `None` and all calls are clean no-ops.
+pub struct NotchHost {
+  pub service : NotchService
+  worker : Option[ui::Worker[NotchWorkerCmd, NotchWorkerEv]]
+  now_ms : () -> Int64
+  mut active_link : Option[(Int, NotchChildLink)]
+  mut active_prog : String
+  mut ready_gen : Int
+  mut last_airdrop : Option[NotchAirDropTransfer]
+  mut on_open_task : Option[(comma_core::NotchTaskItem) -> Unit]
+  mut on_airdrop_action : Option[(String, String) -> Unit]
+  mut on_window_action : Option[(String) -> Unit]
+  mut on_host_ready : Option[(String, Bool) -> Unit]
+  mut on_event : Option[(NotchHostEvent) -> Unit]
+}
+
+///|
+pub fn NotchHost::new(
+  worker : Option[ui::Worker[NotchWorkerCmd, NotchWorkerEv]],
+  supported~ : Bool = desktop_os() == DesktopOs::MacOS,
+  now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
+) -> NotchHost {
+  let nh = NotchHost::{
+    service: NotchService::new(supported),
+    worker: if supported { worker } else { None },
+    now_ms,
+    active_link: None,
+    active_prog: "",
+    ready_gen: 0,
+    last_airdrop: None,
+    on_open_task: None,
+    on_airdrop_action: None,
+    on_window_action: None,
+    on_host_ready: None,
+    on_event: None,
+  }
+  match nh.worker {
+    Some(wk) => {
+      let _ = ui::on_before_frame(fn() {
+        let _ = wk.drain(fn(ev : NotchWorkerEv) {
+          nh.heard(ev)
+        })
+      })
+    }
+    None => ()
+  }
+  nh
+}
+
+///|
+pub fn NotchHost::on_open_task(self : NotchHost, f : (comma_core::NotchTaskItem) -> Unit) -> Unit {
+  self.on_open_task = Some(f)
+}
+
+///|
+pub fn NotchHost::on_airdrop_action(self : NotchHost, f : (String, String) -> Unit) -> Unit {
+  self.on_airdrop_action = Some(f)
+}
+
+///|
+pub fn NotchHost::on_window_action(self : NotchHost, f : (String) -> Unit) -> Unit {
+  self.on_window_action = Some(f)
+}
+
+///|
+pub fn NotchHost::on_host_ready(self : NotchHost, f : (String, Bool) -> Unit) -> Unit {
+  self.on_host_ready = Some(f)
+}
+
+///|
+pub fn NotchHost::on_event(self : NotchHost, f : (NotchHostEvent) -> Unit) -> Unit {
+  self.on_event = Some(f)
+}
+
+fn NotchHost::heard(self : NotchHost, ev : NotchWorkerEv) -> Unit {
+  let outs = match ev {
+    NotchWorkerEv::Line(gen, line) => {
+      let res = self.service.on_worker_line(gen, line)
+      if gen == self.service.generation_now() && self.ready_gen != gen {
+        for o in res {
+          match o {
+            NotchOut::Event(e) if e.kind == "ready" || e.kind == "ack" => {
+              self.ready_gen = gen
+              match self.on_host_ready {
+                Some(f) => f(self.active_prog, true)
+                None => ()
+              }
+              break
+            }
+            _ => ()
+          }
+        }
+      }
+      res
+    }
+    NotchWorkerEv::Exited(gen, code, err) => {
+      let was_current = gen == self.service.generation_now()
+      let was_ready = self.ready_gen == gen
+      match self.active_link {
+        Some((g, _)) if g == gen => self.active_link = None
+        _ => ()
+      }
+      if was_current && !was_ready {
+        // Fail-closed: host exited before becoming ready; notify DeskHost to revert toggle and do not auto-respawn.
+        let _ = self.service.set_presentation(NotchPresentation::{
+          visible: false,
+          side_width: self.service.presentation.side_width,
+        })
+        match self.on_host_ready {
+          Some(f) => f("", false)
+          None => ()
+        }
+        []
+      } else {
+        self.service.on_worker_exit(gen, code, err, (self.now_ms)())
+      }
+    }
+  }
+  self.apply(outs)
+}
+
+fn NotchHost::apply(self : NotchHost, outs : Array[NotchOut]) -> Unit {
+  for o in outs {
+    match o {
+      NotchOut::SpawnAndSend(gen, prog, lines) => {
+        match self.active_link {
+          Some((_, prev)) => prev.end()
+          None => ()
+        }
+        self.active_prog = prog
+        let link = NotchChildLink::new(lines)
+        self.active_link = Some((gen, link))
+        match self.worker {
+          Some(wk) => { let _ = wk.send(NotchWorkerCmd::Run(gen, prog, link)) }
+          None => ()
+        }
+      }
+      NotchOut::SendLine(gen, line) =>
+        match self.active_link {
+          Some((g, link)) if g == gen => link.write(line)
+          _ => ()
+        }
+      NotchOut::StopHost(gen) =>
+        match self.active_link {
+          Some((g, link)) if g == gen => {
+            link.end()
+            self.active_link = None
+          }
+          _ => ()
+        }
+      NotchOut::OpenTask(task) =>
+        match self.on_open_task {
+          Some(f) => f(task)
+          None => ()
+        }
+      NotchOut::AirDropAction(verb, req_id) =>
+        match self.on_airdrop_action {
+          Some(f) => f(verb, req_id)
+          None => ()
+        }
+      NotchOut::WindowAction(action) =>
+        match self.on_window_action {
+          Some(f) => f(action)
+          None => ()
+        }
+      NotchOut::Event(ev) => {
+        match ev.error {
+          Some(e) if e != "" => hostapi::log("notch: " + e)
+          _ => ()
+        }
+        match self.on_event {
+          Some(f) => f(ev)
+          None => ()
+        }
+      }
+    }
+  }
+}
+
+///|
+pub fn NotchHost::start_if_idle(self : NotchHost) -> Unit {
+  if !self.service.is_running() {
+    self.apply(self.service.start())
+  }
+}
+
+///|
+/// Updates or clears the active AirDrop transfer card in `NotchHost` (`reception.ts:401`).
+/// Sends `airDrop: {}` when transitioning from `Some` to `None`.
+pub fn NotchHost::update_airdrop(self : NotchHost, transfer : Option[NotchAirDropTransfer]) -> Unit {
+  if self.last_airdrop == transfer {
+    return
+  }
+  self.last_airdrop = transfer
+  let payload = NotchScenePayload::{
+    ..NotchScenePayload::empty(),
+    air_drop: Some(NotchAirDropPayload::{ transfer }),
+  }
+  self.apply(self.service.update(payload))
+}
+
+///|
+pub fn NotchHost::set_binary_path(self : NotchHost, path : String) -> Unit {
+  self.apply(self.service.set_binary_path(path))
+}
+
+///|
+pub fn NotchHost::set_presentation(self : NotchHost, next : NotchPresentation) -> Unit {
+  self.apply(self.service.set_presentation(next))
+}
+
+///|
+pub fn NotchHost::set_bridge_config(self : NotchHost, config : Option[NotchBridgeConfig]) -> Unit {
+  self.apply(self.service.set_bridge_config(config))
+}
+
+///|
+pub fn NotchHost::set_labels(self : NotchHost, labels : NotchLabels) -> Unit {
+  self.service.set_labels(labels)
+}
+
+///|
+pub fn NotchHost::update_tasks(
+  self : NotchHost,
+  tasks : Array[comma_core::NotchTaskItem],
+  labels : NotchLabels,
+) -> Unit {
+  self.service.set_labels(labels)
+  let payload = NotchScenePayload::{
+    ..NotchScenePayload::empty(),
+    dismiss_task_label: Some(labels.dismiss_task_label),
+    has_activity: Some(tasks.length() > 0),
+    list_subtitle: Some(labels.list_subtitle),
+    list_title: Some(labels.list_title),
+    open_chat_label: Some(labels.open_chat_label),
+    tasks: Some(tasks),
+  }
+  self.apply(self.service.update(payload))
+}
+
+///|
+pub fn NotchHost::set_main_tasks(
+  self : NotchHost,
+  items : Array[MainNotchTaskItem],
+  notify~ : Bool = false,
+) -> Unit {
+  self.apply(self.service.set_main_tasks(items, notify~))
+}
+
+///|
+pub fn NotchHost::hide(self : NotchHost) -> Unit {
+  self.apply(self.service.hide())
+}
+
+///|
+pub fn NotchHost::close(self : NotchHost) -> Unit {
+  self.apply(self.service.close())
+}
+
+///|
+pub fn NotchHost::preview(self : NotchHost, side_width : Int, title : String) -> Unit {
+  self.apply(self.service.preview(side_width, title))
+}
+
+///|
+/// Cleanly stops `NotchHost` child process and closes its background worker on app quit.
+pub fn NotchHost::dispose(self : NotchHost) -> Unit {
+  self.apply(self.service.dispose())
+  match self.active_link {
+    Some((_, link)) => {
+      link.end()
+      self.active_link = None
+    }
+    None => ()
+  }
+  match self.worker {
+    Some(wk) => wk.close()
+    None => ()
+  }
+}
+
+///|
+/// Tracks Quick Chat provisional Notch rows (`stands_for`) and removes each bound row as soon as its
+/// real Task finishes and leaves `in_progress`, preventing zombie rows from lingering in the Notch.
+pub struct QuickChatNotchTracker {
+  pub rows : Array[MainNotchTaskItem]
+  seen_ids : Map[String, Bool]
+  bound_live : Map[String, Bool]
+  mut last_req : String
+}
+
+///|
+pub fn QuickChatNotchTracker::new() -> QuickChatNotchTracker {
+  QuickChatNotchTracker::{
+    rows: [],
+    seen_ids: Map::new(),
+    bound_live: Map::new(),
+    last_req: "",
+  }
+}
+
+///|
+pub fn QuickChatNotchTracker::on_send(
+  self : QuickChatNotchTracker,
+  req_id : String,
+  text : String,
+  ws_id : String,
+  group_id : String,
+  now_ms : Double,
+  current_task_ids : Array[String],
+) -> Bool {
+  let trimmed = text.trim()
+  if req_id == "" || req_id == self.last_req || trimmed == "" {
+    return false
+  }
+  self.last_req = req_id
+  self.seen_ids.clear()
+  for id in current_task_ids {
+    self.seen_ids.set(id, true)
+  }
+  let safe_ws = if ws_id != "" { ws_id } else { "default" }
+  let safe_grp = if group_id != "" { group_id } else { "quick-chat" }
+  self.rows.push(MainNotchTaskItem::{
+    item: comma_core::NotchTaskItem::{
+      id: "qc:" + req_id,
+      conversation_id: "qc:" + req_id,
+      group_id: safe_grp,
+      workspace_id: safe_ws,
+      title: comma_core::notch_truncate_scalars(trimmed, 200),
+      subtitle: "",
+      progress_text: None,
+      status: comma_core::NotchTaskStatus::InProgress,
+      updated_at: now_ms,
+      run_started_at: None,
+    },
+    stands_for: None,
+  })
+  while self.rows.length() > NOTCH_TASK_LIST_LENGTH {
+    let _ = self.rows.remove(0)
+  }
+  true
+}
+
+///|
+/// Reconciles Quick Chat provisional rows against the latest in-progress `tasks`:
+/// binds unbound rows to newly-arrived tasks via `stands_for`, and drops any bound row
+/// whose real task has since finished and left `tasks`. Returns `true` if `rows` changed.
+pub fn QuickChatNotchTracker::reconcile_tasks(
+  self : QuickChatNotchTracker,
+  tasks : Array[comma_core::NotchTaskItem],
+) -> Bool {
+  if self.rows.length() == 0 {
+    return false
+  }
+  let live_ids : Map[String, Bool] = Map::new()
+  for t in tasks {
+    live_ids.set(t.id, true)
+  }
+  let mut changed = false
+  for t in tasks {
+    if !self.seen_ids.contains(t.id) {
+      self.seen_ids.set(t.id, true)
+      let mut idx = self.rows.length() - 1
+      while idx >= 0 {
+        if self.rows[idx].stands_for.is_none() {
+          self.rows[idx] = MainNotchTaskItem::{ ..self.rows[idx], stands_for: Some(t.id) }
+          self.bound_live.set(t.id, true)
+          changed = true
+          break
+        }
+        idx = idx - 1
+      }
+    }
+  }
+  let kept : Array[MainNotchTaskItem] = []
+  for r in self.rows {
+    match r.stands_for {
+      Some(sf) =>
+        if live_ids.contains(sf) {
+          self.bound_live.set(sf, true)
+          kept.push(r)
+        } else if self.bound_live.contains(sf) {
+          // Real task was live and has now finished: remove provisional row so no zombie remains.
+          self.bound_live.remove(sf)
+          changed = true
+        } else {
+          kept.push(r)
+        }
+      None => kept.push(r)
+    }
+  }
+  if kept.length() != self.rows.length() {
+    self.rows.clear()
+    self.rows.extend(kept)
+  }
+  changed
+}
+
+///|
+pub fn QuickChatNotchTracker::clear(self : QuickChatNotchTracker) -> Unit {
+  self.rows.clear()
+  self.seen_ids.clear()
+  self.bound_live.clear()
+  self.last_req = ""
+}
+
+///|
+/// Projects an `AirDropTransfer` from `AppModel.nearby.airdrop` into `NotchAirDropTransfer`
+/// (`reception.ts:401`), using localized labels for offer/receiving/completed/failed phases.
+pub fn notch_airdrop_transfer_of(tr : comma_app_state::AirDropTransfer) -> Option[NotchAirDropTransfer] {
+  if tr.request_id == "" {
+    return None
+  }
+  let phase = if tr.phase == "offer" {
+    NotchAirDropPhase::Offer
+  } else if tr.phase == "receiving" {
+    NotchAirDropPhase::Receiving
+  } else if tr.phase == "completed" {
+    NotchAirDropPhase::Completed
+  } else if tr.phase == "failed" {
+    NotchAirDropPhase::Failed
+  } else {
+    return None
+  }
+  let sender = if tr.sender_name.trim() != "" { tr.sender_name.trim() } else { comma_app::msg("airdrop_unknown_sender") }
+  let chat_label = if tr.chat_title != "" { tr.chat_title } else { comma_app::msg("nav_home") }
+  let count = tr.files.length()
+  let fc = count.to_string()
+  let title = match phase {
+    NotchAirDropPhase::Offer =>
+      if count > 1 {
+        comma_app::msg("airdrop_offer_files_title", args=[("sender", sender), ("count", fc), ("formattedCount", fc)])
+      } else {
+        comma_app::msg("airdrop_offer_title", args=[("sender", sender)])
+      }
+    NotchAirDropPhase::Receiving =>
+      if count > 1 {
+        comma_app::msg("airdrop_receiving_files_title", args=[("sender", sender), ("count", fc), ("formattedCount", fc)])
+      } else {
+        comma_app::msg("airdrop_receiving_title", args=[("sender", sender)])
+      }
+    NotchAirDropPhase::Completed =>
+      if count > 1 {
+        comma_app::msg("airdrop_completed_files_title", args=[("chat", chat_label), ("count", fc), ("formattedCount", fc)])
+      } else {
+        comma_app::msg("airdrop_completed_title", args=[("chat", chat_label)])
+      }
+    NotchAirDropPhase::Failed => comma_app::msg("airdrop_failed_title")
+  }
+  let subtitle : Option[String] = match phase {
+    NotchAirDropPhase::Failed =>
+      if tr.failure == "no_chat" {
+        Some(comma_app::msg("airdrop_failed_no_chat"))
+      } else if tr.failure == "directory" {
+        Some(comma_app::msg("airdrop_failed_directory"))
+      } else if tr.failure == "attach" {
+        Some(comma_app::msg("airdrop_failed_attach"))
+      } else if tr.failure == "workspace" {
+        Some(comma_app::msg("airdrop_failed_workspace"))
+      } else {
+        Some(comma_app::msg("airdrop_failed_transfer"))
+      }
+    _ =>
+      if tr.chat_title != "" && tr.workspace_label != "" {
+        Some(comma_app::msg("airdrop_chat_destination_workspace", args=[("chat", tr.chat_title), ("workspace", tr.workspace_label)]))
+      } else if tr.chat_title != "" {
+        Some(comma_app::msg("airdrop_chat_destination", args=[("chat", tr.chat_title)]))
+      } else if tr.files.length() > 0 && tr.files[0].name != "" {
+        Some(tr.files[0].name)
+      } else {
+        None
+      }
+  }
+  let preview : Option[String] = if phase == NotchAirDropPhase::Completed && tr.files.length() > 0 && tr.files[0].preview != "" {
+    Some(tr.files[0].preview)
+  } else {
+    None
+  }
+  Some(NotchAirDropTransfer::{
+    accept_label: if phase == NotchAirDropPhase::Offer { Some(comma_app::msg("airdrop_accept")) } else { None },
+    decline_label: if phase == NotchAirDropPhase::Offer { Some(comma_app::msg("airdrop_decline")) } else { None },
+    phase,
+    preview,
+    progress: if phase == NotchAirDropPhase::Receiving { tr.progress } else { None },
+    request_id: tr.request_id,
+    subtitle,
+    title,
+  })
+}
+
+///|
+/// Wires `NotchHost` reactively to the desktop shell's `Bridge`, `DeskHost`, and `root` view:
+/// single-owner `DeskHost::notch_to` delegation, presentation prefs (`showInNotch` / `notchSideWidth`),
+/// `#7410` task projection + live Worker steps, Quick Chat `stands_for` lifecycle, AirDrop transfers,
+/// and `task:open` / `airdrop:accept|decline` actions.
+pub fn notch_follow(
+  nh : NotchHost,
+  bridge : comma_bridge::Bridge,
+  desk : Option[DeskHost],
+  root : view::View,
+) -> Unit {
+  let m = bridge.model
+  nh.on_open_task(fn(task : comma_core::NotchTaskItem) {
+    window_to_front()
+    if task.workspace_id != "" && signals::untracked(fn() { m.ui.workspace_id.get() }) != task.workspace_id {
+      bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(task.workspace_id)))
+    }
+    bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+    bridge.act(comma_app_state::AppAction::SelectTask(Some(task.conversation_id)))
+  })
+  nh.on_airdrop_action(fn(verb : String, req_id : String) {
+    bridge.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::AirDrop(verb, req_id)))
+  })
+  nh.on_window_action(fn(action : String) {
+    if action == "window:focus" {
+      window_to_front()
+    }
+    // Note: Invar `hostapi` currently exposes `window_set_visible` / `window_front_id` only
+    // (no `window_minimize` or `window_toggle_maximize` primitive yet), so those remain no-ops.
+  })
+  // Single NotchHost process owner: delegate `DeskHost::notch_to` here so `DeskHost` never spawns a second process,
+  // while keeping `DeskHost`'s 0600 `notch-bridge.json` write and fail-closed `notch_said` toggle revert intact.
+  match desk {
+    Some(d) => {
+      nh.on_host_ready(fn(prog : String, ok : Bool) { d.notch_said(prog, ok) })
+      d.notch_to(fn(cmd : DeskCmd) {
+        match cmd {
+          DeskCmd::NotchBridge(prog, _) => {
+            nh.set_binary_path(prog)
+            if d.dir != "" && d.notch_bridge_token != "" {
+              nh.set_bridge_config(Some(NotchBridgeConfig::{
+                socket_path: notch_bridge_socket_path_for_runtime(d.dir),
+                token: d.notch_bridge_token,
+              }))
+            }
+            let width = parse_notch_side_width(signals::untracked(fn() { m.pref("notchSideWidth", NOTCH_SIDE_WIDTH_DEFAULT.to_string()) }))
+            nh.set_presentation(NotchPresentation::{ visible: true, side_width: width })
+            nh.start_if_idle()
+          }
+          DeskCmd::NotchStop => {
+            let width = parse_notch_side_width(signals::untracked(fn() { m.pref("notchSideWidth", NOTCH_SIDE_WIDTH_DEFAULT.to_string()) }))
+            nh.set_presentation(NotchPresentation::{ visible: false, side_width: width })
+          }
+          _ => ()
+        }
+      })
+    }
+    None => ()
+  }
+  // Presentation preferences (`NotchPresentation`: visible + sideWidth) + `notchSideWidth` persistence.
+  root.reacts(fn() {
+    (
+      m.pref_on("showInNotch", false),
+      parse_notch_side_width(m.pref("notchSideWidth", NOTCH_SIDE_WIDTH_DEFAULT.to_string())),
+    )
+  }, fn(x : (Bool, Int)) {
+    match desk {
+      Some(d) => d.set_notch_side_width(x.1)
+      None => ()
+    }
+    nh.set_presentation(NotchPresentation::{ visible: x.0, side_width: x.1 })
+  })
+  // AirDrop reception -> NotchHost (`reception.ts:401`: at most one active transfer, cleared with `airDrop: {}`).
+  root.reacts(fn() { (m.nearby.airdrop.get(), comma_app::locale()) }, fn(x : (comma_app_state::AirDropSnapshot, comma_i18n::Locale)) {
+    let transfer = if x.0.transfers.length() > 0 { notch_airdrop_transfer_of(x.0.transfers[0]) } else { None }
+    nh.update_airdrop(transfer)
+  })
+  // Quick Chat provisional rows (`stands_for` seamless handoff + cleanup on completion).
+  let qc_tracker = QuickChatNotchTracker::new()
+  root.reacts(fn() { m.quick_chat.state.get() }, fn(qc : comma_app_state::QuickChatState) {
+    let ws_id = if qc.workspace_id != "" { qc.workspace_id } else { signals::untracked(fn() { m.ui.workspace_id.get() }) }
+    let mut grp_id = "quick-chat"
+    for w in bridge.ports.core.workspaces() {
+      if w.id == ws_id {
+        grp_id = w.group_id
+        break
+      }
+    }
+    let cur_ids : Array[String] = []
+    for t in bridge.ports.core.tasks_in(Some(comma_protocol::TaskBucket::InProgress)) {
+      cur_ids.push(t.id)
+    }
+    if qc_tracker.on_send(qc.active_request_id, qc.text, ws_id, grp_id, bridge.ports.core.now_ms().to_double(), cur_ids) {
+      nh.set_main_tasks(qc_tracker.rows, notify=true)
+    }
+  }, at_start=false)
+  // Renderer task projection + live Worker steps (`m.more.task_steps`, kept live unwatched on desktop via `Core::follows_workers_unwatched`).
+  root.reacts(fn() {
+    let _ = bridge.ports.signals.tasks.get()
+    let _ = bridge.ports.signals.workspaces.get()
+    let _ = m.tasks.get()
+    let live_steps = m.more.task_steps.get()
+    (m.route.get() == comma_app_state::Route::Login, comma_app::locale(), bridge.ports.signals.chats_version.get(), live_steps)
+  }, fn(x : (Bool, comma_i18n::Locale, Int, Array[(String, String)])) {
+    if x.0 {
+      qc_tracker.clear()
+      nh.set_main_tasks([])
+      nh.hide()
+      return
+    }
+    let step_map : Map[String, String] = Map::new()
+    for s in x.3 {
+      if s.1 != "" {
+        step_map.set(s.0, s.1)
+      }
+    }
+    let tasks = bridge.ports.core.notch_tasks(fn(ws : String, text : String) {
+      comma_app::msg("workspace_labeled", args=[("workspace", ws), ("text", text)])
+    }, extra_steps=step_map)
+    if qc_tracker.reconcile_tasks(tasks) {
+      nh.set_main_tasks(qc_tracker.rows)
+    }
+    let labels = NotchLabels::{
+      list_title: comma_app::msg("notch_tasks_title"),
+      list_subtitle: comma_app::msg("notch_tasks_subtitle"),
+      open_chat_label: comma_app::msg("inbox_open_chat"),
+      dismiss_task_label: comma_app::msg("notch_task_dismiss"),
+    }
+    nh.update_tasks(tasks, labels)
+  })
+}

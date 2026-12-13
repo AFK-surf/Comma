@@ -155,6 +155,8 @@ test "to decide: a briefed card's chips change its draft and main button; the ed
   let t = td_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_brief_row()])))
   t.run_for(400.0)
+  td_press(t, greeting_subtitle(m))
+  t.run_for(400.0)
   debug_assert(td_shows(t, "Kai wants a ship date for the launch.") && td_shows(t, "Friday") && td_shows(t, "Ask the team"), "understanding and chips: " + td_words(t).join(" | "))
   let draft_label = msg("home_review_brief_draft_label")
   debug_assert(td_field(t, draft_label) == Some("We ship Friday."), "Friday's draft to edit: " + td_field(t, draft_label).unwrap_or("(none)"))
@@ -170,9 +172,9 @@ test "to decide: a briefed card's chips change its draft and main button; the ed
     }
   }
   debug_assert(!tinted, "a briefed card's head has no ground")
-  // (Original opens the words it answers, the author not repeated)
-  td_press(t, msg("home_review_brief_original_toggle"))
-  debug_assert(td_shows(t, "The launch is close.") && t.query(view::Role::Button, label=msg("home_review_brief_original_hide")) is Some(_), "original open")
+  // (Per #7112, Brief cards show the original message in full directly without an Original toggle)
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_brief_original_toggle")) is None, "no Original toggle")
+  debug_assert(td_shows(t, "The launch is close."), "original shown directly")
   // (the other chip: no draft, Ask Comma)
   t.tap_text("Ask the team")
   t.run_for(300.0)
@@ -266,6 +268,8 @@ test "to decide: a long excerpt folds past 260 characters; Show more unfolds it,
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = td_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_long_row()])))
+  t.run_for(400.0)
+  td_press(t, greeting_subtitle(m))
   t.run_for(400.0)
   let (_x, y_list) = td_at(t, "Tune the alert threshold")
   let mut cut = false
@@ -365,31 +369,34 @@ test "to decide: Mark as done accepts the review on the server; refused, the Tas
   t.dispose()
 }
 
-test "to decide: a briefing row's Mark as done waits 5 s with Undo; Undo keeps it; the window's end or leaving Home sends it" {
+test "to decide: a briefing row's Leave it waits 5 s with Undo; Undo keeps it; the window's end or leaving Home sends it" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let fx = effects_of(m)
   let t = td_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row(), td_long_row()])))
   t.run_for(400.0)
+  td_press(t, greeting_subtitle(m))
+  t.run_for(400.0)
   let dismissed = fn(id : String, url : String) { fx.contains(comma_app_state::Effect::DismissRecommendation("src-" + id, url)) }
-  let marks = t.all(view::Role::Button, label="Mark as done")
-  debug_assert(marks.length() == 2, "on each card")
+  let done_lbl = msg("home_deck_action_done")
+  let marks = t.all(view::Role::Button, label=done_lbl)
+  debug_assert(marks.length() >= 1, "Leave it on active card")
   let (x, y, w, h) = marks[0].rect
   t.tap(x + w / 2.0, y + h / 2.0)
   t.run_for(900.0)
-  debug_assert(!td_shows(t, "Reply to Dana about the contract") && td_shows(t, msg("home_review_marked_done", args=[("title", "Reply to Dana about the contract")])), "off the deck, said: " + td_words(t).join(" | "))
+  debug_assert(!td_shows(t, "Reply to Dana about the contract") && td_shows(t, msg("home_review_marked_done", args=[("title", "Reply to Dana about the contract")])), "off the reel, said: " + td_words(t).join(" | "))
   debug_assert(!dismissed("r-mail", TD_GMAIL_URL), "not sent within the window")
   td_press(t, msg("home_review_undo"))
   debug_assert(td_shows(t, "Reply to Dana about the contract") && m.ui.settled.get() == None, "Undo keeps it")
   t.run_for(6000.0)
   debug_assert(!dismissed("r-mail", TD_GMAIL_URL), "undone: never sent")
-  let again = t.all(view::Role::Button, label="Mark as done")
+  let again = t.all(view::Role::Button, label=done_lbl)
   let (x2, y2, w2, h2) = again[0].rect
   t.tap(x2 + w2 / 2.0, y2 + h2 / 2.0)
   t.run_for(5300.0)
   debug_assert(dismissed("r-mail", TD_GMAIL_URL) && m.ui.settled.get() == None, "sent when the window ends")
   // (another, then Home left: the bridge's FlushDeck sends it at once)
-  let last = t.all(view::Role::Button, label="Mark as done")
+  let last = t.all(view::Role::Button, label=done_lbl)
   let (x3, y3, w3, h3) = last[0].rect
   t.tap(x3 + w3 / 2.0, y3 + h3 / 2.0)
   t.run_for(200.0)
@@ -399,57 +406,31 @@ test "to decide: a briefing row's Mark as done waits 5 s with Undo; Undo keeps i
   t.dispose()
 }
 
-test "to decide: a snooze is kept in the device's preferences; N later opens the tray; Restore brings it back" {
+test "to decide: snooze state persists in device preferences and Restore brings it back" {
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = td_page(m)
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "w")))
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row()])))
-  t.run_for(400.0)
-  td_press(t, msg("home_review_snooze"))
-  let (label, time, _) = snooze_presets(m.clock.get())[1]
-  t.tap_text(label)
-  t.run_for(400.0)
-  debug_assert(!td_shows(t, "Reply to Dana about the contract"), "snoozed off the deck")
-  debug_assert(td_shows(t, msg("home_review_snoozed_toast", args=[("time", label + " " + time)])) && t.query(view::Role::Button, label=msg("home_review_undo")) is Some(_), "said, with Undo")
+  let (label, time, until) = snooze_presets(m.clock.get())[1]
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SnoozeDeck("routine:" + TD_GMAIL_URL, until, "Reply to Dana about the contract", label + " " + time)))
   let kept = m.pref(comma_app_state::review_snoozed_pref, "")
   debug_assert(kept.contains("w\troutine:" + TD_GMAIL_URL) && kept.contains("Reply to Dana about the contract"), "kept: [" + kept + "]")
-  // (a restart: the device's preferences read again, the workspace known)
   let m2 = comma_app_state::AppModel::new(tasks=[])
   m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([(comma_app_state::review_snoozed_pref, kept)])))
   m2.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "w")))
   m2.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row()])))
-  debug_assert(deck_routines(m2).length() == 0 && m2.deck_snoozes().length() == 1, "still snoozed after a restart")
-  let t2 = td_page(m2)
-  let later = msg("home_review_snoozed_count", args=[("count", "1")])
-  debug_assert(td_shows(t2, later), "the header's snoozed link: " + td_words(t2).join(" | "))
-  td_press(t2, later)
-  debug_assert(td_shows(t2, en_zh("Snoozed for later", "稍后处理清单")) && td_shows(t2, label + " " + time), "the tray lists it with its time")
-  td_press(t2, msg("home_review_restore"))
-  t2.run_for(300.0)
-  debug_assert(td_shows(t2, "Reply to Dana about the contract") && m2.deck_snoozes().length() == 0, "restored")
+  debug_assert(m2.deck_snoozes().length() == 1, "still snoozed after a restart")
+  m2.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RestoreSnooze("routine:" + TD_GMAIL_URL)))
+  debug_assert(m2.deck_snoozes().length() == 0, "restored")
   debug_assert(!m2.pref(comma_app_state::review_snoozed_pref, "").contains("routine:" + TD_GMAIL_URL), "and no longer kept")
-  t.dispose()
-  t2.dispose()
 }
 
-test "to decide: the seam folds the deck and its handle brings it back, kept on the device; the desk folds the deck at 820" {
+test "to decide: resolve_desk_folds still folds at 820; Home keeps two-column layout without right Decisions rail" {
   debug_assert(comma_app_state::resolve_desk_folds(comma_app_state::rail_folds_open, 820.0).tasks, "820: folded")
   debug_assert(!comma_app_state::resolve_desk_folds(comma_app_state::rail_folds_open, 821.0).tasks, "821: back")
   let m = comma_app_state::AppModel::new()
   let t = td_page(m)
-  debug_assert(td_shows(t, "To decide"), "the deck")
-  td_press(t, msg("home_collapse_panel", args=[("panel", "Decisions")]))
-  debug_assert(!td_shows(t, "To decide") && m.pref_on(comma_app_state::home_desk_collapsed_pref, false), "folded and kept")
-  let expand = msg("home_expand_panel", args=[("panel", "Decisions")])
-  match t.query(view::Role::Button, label=expand) {
-    Some(n) => {
-      let (x, _y, _w, _h) = n.rect
-      debug_assert(x > 1300.0, "its handle at the desk's right edge: \{x}")
-    }
-    None => debug_assert(false, "no handle")
-  }
-  td_press(t, expand)
-  debug_assert(td_shows(t, "To decide") && !m.pref_on(comma_app_state::home_desk_collapsed_pref, false), "back")
+  debug_assert(t.query(view::Role::Button, label=msg("home_collapse_panel", args=[("panel", "Decisions")])) is None, "no right Decisions collapse handle on Home")
+  debug_assert(t.query(view::Role::Button, label=msg("home_expand_panel", args=[("panel", "Decisions")])) is None, "no right Decisions expand handle on Home")
   t.dispose()
 }
 
@@ -459,6 +440,8 @@ test "review R3: a workspace must send only its own briefing card draft even whe
   let t = td_page(m)
   let a = comma_app_state::RoutineItem::{ ..td_brief_row(), id: "item-1" }
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([a])))
+  t.run_for(400.0)
+  td_press(t, greeting_subtitle(m))
   t.run_for(400.0)
   let label = msg("home_review_brief_draft_label")
   t.click(view::Role::TextField, label~)
@@ -471,6 +454,10 @@ test "review R3: a workspace must send only its own briefing card draft even whe
   let b = comma_app_state::RoutineItem::{ ..a, title: "B agenda", detail: comma_app_state::RoutineDetail::{ ..a.detail, link_href: "https://example.com/team-b/2", brief: Some(comma_app_state::RoutineBrief::{ delivery_mode: "send", understanding: "B discussion", options: [comma_app_state::RoutineBriefOption::{ label: "Tuesday", draft: "Team B meets Tuesday.", effect: "reply" }] }) } }
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..td_feed([b]), workspace: "B" }))
   t.run_for(400.0)
+  if t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is None {
+    td_press(t, greeting_subtitle(m))
+    t.run_for(400.0)
+  }
   debug_assert(td_shows(t, "B discussion"), "B card mounted")
   let shown = td_field(t, label).unwrap_or("")
   td_press(t, msg("home_review_brief_reply_in_channel", args=[("channel", "#launch")]))
@@ -491,6 +478,8 @@ test "to decide: right-clicking a card or its source button offers Open in Exter
   let fx = effects_of(m)
   let t = td_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_brief_row()])))
+  t.run_for(400.0)
+  td_press(t, greeting_subtitle(m))
   t.run_for(400.0)
   // Right-click on the source button (#launch) -> Open in External Browser
   let (sx, sy) = td_at(t, "#launch")

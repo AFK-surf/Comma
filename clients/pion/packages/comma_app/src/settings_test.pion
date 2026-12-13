@@ -41,6 +41,7 @@ test "Settings: every category draws a body of its own (none is blank)" {
     (comma_app_state::SettingsTab::UsageBilling, msg("settings_redeem_code")),
     (comma_app_state::SettingsTab::Meeting, msg("settings_meeting_start")),
     (comma_app_state::SettingsTab::Briefing, msg("settings_recommendations")),
+    (comma_app_state::SettingsTab::Proactivity, msg("settings_proactivity_sensor")),
     (comma_app_state::SettingsTab::Channels, msg("settings_telegram_setup_note")),
     (comma_app_state::SettingsTab::Browser, msg("settings_browser_storage_title")),
     (comma_app_state::SettingsTab::Labels, msg("settings_labels_new")),
@@ -67,6 +68,7 @@ test "Settings: every category draws a body of its own (none is blank)" {
   ]
   debug_assert(expect.length() == comma_app_state::settings_all_tabs().length(), "every category")
   let (m, t, _) = opened(comma_app_state::SettingsTab::CondensedWorkspace)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), proactivity_enabled: true })))
   for e in expect {
     let (tab, word) = e
     m.act(comma_app_state::AppAction::OpenSettings(tab))
@@ -957,5 +959,76 @@ test "desktop flags: Debug shows the account switches to members and hides them 
   m.act(.More(.Fed(.GuestState(true, true, false))))
   t.run_for(500.0)
   debug_assert(!shows(t, msg("settings_debug_proactivity")) && !shows(t, msg("settings_debug_point_to_ask")), "guest")
+  t.dispose()
+}
+
+test "proactivity settings: standalone page after Briefing when offered, falls back to General when off (#7466)" {
+  // 1. Opening Proactivity when proactivity_enabled == false falls back to General and hides sidebar item.
+  let (m, t, _fx) = opened(.Proactivity)
+  debug_assert(m.settings.get() == Some(.General), "unavailable proactivity falls back to General")
+  debug_assert(!shows(t, msg("settings_proactivity")), "sidebar hides Proactive suggestions when off")
+
+  // 2. Enabling proactivity_enabled surfaces Proactive suggestions right after Briefing in both personal and team groups.
+  let groups_on = comma_app_state::settings_groups(proactivity=true)
+  let work_tabs = groups_on[1].1
+  let mut briefing_idx = -1
+  let mut proactivity_idx = -1
+  for i, tab in work_tabs {
+    if tab == .Briefing { briefing_idx = i }
+    if tab == .Proactivity { proactivity_idx = i }
+  }
+  debug_assert(briefing_idx >= 0 && proactivity_idx == briefing_idx + 1, "Proactivity follows Briefing in personal workspace")
+  let team_groups_on = comma_app_state::settings_groups(team=true, proactivity=true)
+  let ws_tabs = team_groups_on[2].1
+  let mut t_briefing = -1
+  let mut t_pro = -1
+  for i, tab in ws_tabs {
+    if tab == .Briefing { t_briefing = i }
+    if tab == .Proactivity { t_pro = i }
+  }
+  debug_assert(t_briefing >= 0 && t_pro == t_briefing + 1, "Proactivity follows Briefing in team workspace")
+
+  let feed_on = comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), proactivity_enabled: true }
+  m.act(.Settings(.Loaded(feed_on)))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_proactivity")), "sidebar shows Proactive suggestions when offered")
+  m.act(.OpenSettings(.Proactivity))
+  t.run_for(400.0)
+  debug_assert(m.settings.get() == Some(.Proactivity), "Proactivity opens when offered")
+  debug_assert(shows(t, msg("settings_proactivity_sensor")), "sensor row shown on Proactivity page")
+  debug_assert(shows(t, msg("settings_proactivity_local_cli_manage_title")), "Devices link row shown")
+
+  // 3. Turning proactivity_enabled back off while viewing Proactivity falls back to General.
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..feed_on, proactivity_enabled: false })))
+  t.run_for(400.0)
+  debug_assert(m.settings.get() == Some(.General), "revoked proactivity returns to General")
+  debug_assert(!shows(t, msg("settings_proactivity")), "sidebar hides Proactive suggestions again")
+  t.dispose()
+}
+
+test "proactivity settings (#7536): turning suggestions on turns matching and ranking with Comma on; ranking can be turned off alone" {
+  let (m, t, fx) = opened(.General)
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), proactivity_enabled: true })))
+  m.act(.OpenSettings(.Proactivity))
+  t.run_for(400.0)
+  // (ranking with Comma reads on before the person chose: the default)
+  debug_assert(m.pref_on("proactivityFileCloudRankEnabled", comma_app_state::proactivity_cloud_rank_default), "ranking defaults on")
+  m.act(.Settings(.Do(.SetPref("proactivityFileLocalMatchEnabled", "false"))))
+  m.act(.Settings(.Do(.SetPref("proactivityFileCloudRankEnabled", "false"))))
+  fx.clear()
+  t.click(view::Role::Switch, label=msg("settings_proactivity_sensor"))
+  t.run_for(300.0)
+  debug_assert(
+    sent(fx, .SetPref("proactivityFileLocalMatchEnabled", "true")) &&
+    sent(fx, .SetPref("proactivityFileCloudRankEnabled", "true")) &&
+    sent(fx, .SetPref("proactivitySensorEnabled", "true")),
+    "suggestions on: matching and ranking with Comma on with them",
+  )
+  debug_assert(m.pref_on("proactivitySensorEnabled", false) && m.pref_on("proactivityFileLocalMatchEnabled", false) && m.pref_on("proactivityFileCloudRankEnabled", false), "all three on")
+  fx.clear()
+  t.click(view::Role::Switch, label=msg("settings_proactivity_cloud"))
+  t.run_for(300.0)
+  debug_assert(sent(fx, .SetPref("proactivityFileCloudRankEnabled", "false")) && !sent(fx, .SetPref("proactivitySensorEnabled", "false")) && !sent(fx, .SetPref("proactivityFileLocalMatchEnabled", "false")), "ranking with Comma off alone")
+  debug_assert(m.pref_on("proactivitySensorEnabled", false) && m.pref_on("proactivityFileLocalMatchEnabled", false), "suggestions and matching stay on")
   t.dispose()
 }

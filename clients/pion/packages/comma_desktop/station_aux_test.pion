@@ -18,7 +18,7 @@ fn aux_rig(aw : ui::Worker[StationAuxCmd, StationEv]) -> (comma_bridge::Bridge, 
   let sw : ui::Worker[StationCmd, StationEv] = ui::Worker::inline(fn(cmd : StationCmd, emit : (StationEv) -> Unit) {
     station_cmds.push(match cmd {
       StationCmd::Start => "start"
-      StationCmd::AdmitWorkspace(ws, _) => "admit:" + ws
+      StationCmd::AdmitWorkspace(ws) => "admit:" + ws
       _ => "other"
     })
     station_step_at(1000L, "", st, cmd, emit)

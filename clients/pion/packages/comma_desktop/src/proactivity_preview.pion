@@ -1,0 +1,1568 @@
+// Memory-only ephemeral draft preview manager and preview-window security rules:
+// 1:1 port of `clients/apps/electron/src/main/proactivity/ephemeral-preview-manager.ts`
+// and `clients/apps/electron/src/main/proactivity/preview-window.ts`.
+
+import "base64"
+import "comma_app"
+
+pub let LEASE_RENEW_AHEAD_MS : Int64 = 5000L
+pub let LEASE_RENEW_MIN_MS : Int64 = 1000L
+pub let PREVIEW_REQUEST_TIMEOUT_MS : Int64 = 10000L
+pub let DEFAULT_UNDO_WINDOW_MS : Int64 = 10000L
+pub let MAX_PENDING_DISCARDS : Int = 16
+pub let HTML_PREVIEW_RUNTIME_URL : String = "comma-preview://runtime/index.html"
+
+#derive(Eq)
+pub enum AtomicWriteResult {
+  Written
+  DiskFull
+  WriteFailed
+  Expired
+}
+
+pub struct AtomicFs {
+  open : (String, String, Int) -> Result[Int, String]
+  write : (Int, Bytes) -> Result[Unit, String]
+  fsync : (Int) -> Result[Unit, String]
+  close : (Int) -> Result[Unit, String]
+  rename : (String, String) -> Result[Unit, String]
+  unlink : (String) -> Result[Unit, String]
+}
+
+fn preview_dirname(path : String) -> String {
+  let mut last = -1
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 0x2F || c == 0x5C {
+      last = i
+    }
+  }
+  if last < 0 {
+    "."
+  } else if last == 0 {
+    "/"
+  } else {
+    path.slice(0, last).to_string()
+  }
+}
+
+fn preview_basename(path : String) -> String {
+  let mut last = -1
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 0x2F || c == 0x5C {
+      last = i
+    }
+  }
+  if last < 0 {
+    path
+  } else {
+    path.slice(last + 1, path.length()).to_string()
+  }
+}
+
+fn preview_join(dir : String, name : String) -> String {
+  if dir == "" || dir == "." {
+    name
+  } else if dir.ends_with("/") || dir.ends_with("\\") {
+    dir + name
+  } else {
+    dir + "/" + name
+  }
+}
+
+fn preview_ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let out = if c >= 0x41 && c <= 0x5A { c + 32 } else { c }
+    sb.write_byte(out.to_byte())
+  }
+  sb.to_string()
+}
+
+fn preview_error_to_write_result(code : String) -> AtomicWriteResult {
+  if code == "ENOSPC" || code == "EDQUOT" {
+    AtomicWriteResult::DiskFull
+  } else {
+    AtomicWriteResult::WriteFailed
+  }
+}
+
+///|
+/// Recheck authorization immediately before rename. Only the completed file may replace the destination.
+pub fn write_file_atomically(
+  fs : AtomicFs,
+  path : String,
+  data : Bytes,
+  may_commit : () -> Bool,
+  temp_suffix~ : () -> String = fn() { os_random_hex(6) },
+) -> AtomicWriteResult {
+  let dir = preview_dirname(path)
+  let base = preview_basename(path)
+  let suffix = temp_suffix()
+  let temporary = preview_join(dir, "." + base + "." + suffix + ".tmp")
+  let fd = match (fs.open)(temporary, "wx", 384) {
+    Ok(h) => h
+    Err(code) => return preview_error_to_write_result(code)
+  }
+  match (fs.write)(fd, data) {
+    Ok(_) => ()
+    Err(code) => {
+      let _ = (fs.close)(fd)
+      let _ = (fs.unlink)(temporary)
+      return preview_error_to_write_result(code)
+    }
+  }
+  match (fs.fsync)(fd) {
+    Ok(_) => ()
+    Err(code) => {
+      let _ = (fs.close)(fd)
+      let _ = (fs.unlink)(temporary)
+      return preview_error_to_write_result(code)
+    }
+  }
+  match (fs.close)(fd) {
+    Ok(_) => ()
+    Err(code) => {
+      let _ = (fs.unlink)(temporary)
+      return preview_error_to_write_result(code)
+    }
+  }
+  if !may_commit() {
+    let _ = (fs.unlink)(temporary)
+    return AtomicWriteResult::Expired
+  }
+  match (fs.rename)(temporary, path) {
+    Ok(_) => ()
+    Err(code) => {
+      let _ = (fs.unlink)(temporary)
+      return preview_error_to_write_result(code)
+    }
+  }
+  // Best-effort directory fsync so the rename itself survives power loss.
+  match (fs.open)(dir, "r", 0) {
+    Ok(dir_fd) => {
+      let _ = (fs.fsync)(dir_fd)
+      let _ = (fs.close)(dir_fd)
+    }
+    Err(_) => ()
+  }
+  AtomicWriteResult::Written
+}
+
+///|
+/// Build an ephemeral in-memory partition name for preview window sequence `seq`.
+pub fn preview_partition(seq : Int) -> String {
+  "proactive-preview-" + seq.to_string()
+}
+
+///|
+/// Reject persistent partitions so preview windows always stay strictly in memory.
+pub fn validate_preview_partition(partition : String) -> Result[Unit, String] {
+  if partition.starts_with("persist:") {
+    Err("The preview window's partition must stay in memory.")
+  } else {
+    Ok(())
+  }
+}
+
+fn preview_extract_scheme(raw : String) -> Option[(String, Int)] {
+  let n = raw.length()
+  if n == 0 {
+    return None
+  }
+  let mut colon = -1
+  for i in 0..<n {
+    let c = raw.code_unit_at(i)
+    if c == 0x3A {
+      colon = i
+      break
+    }
+    let valid = (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) ||
+      (i > 0 && ((c >= 0x30 && c <= 0x39) || c == 0x2B || c == 0x2D || c == 0x2E))
+    if !valid {
+      return None
+    }
+  }
+  if colon <= 0 {
+    return None
+  }
+  Some((preview_ascii_lower(raw.slice(0, colon).to_string()), colon))
+}
+
+fn preview_authority_of(raw : String, after_scheme : Int) -> Option[String] {
+  let n = raw.length()
+  if after_scheme + 2 > n {
+    return None
+  }
+  if raw.code_unit_at(after_scheme) != 0x2F || raw.code_unit_at(after_scheme + 1) != 0x2F {
+    return None
+  }
+  let start = after_scheme + 2
+  let mut end = n
+  for i in start..<n {
+    let c = raw.code_unit_at(i)
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      end = i
+      break
+    }
+    if c <= 0x20 {
+      return None
+    }
+  }
+  if end <= start {
+    return None
+  }
+  Some(raw.slice(start, end).to_string())
+}
+
+fn preview_url_origin(raw : String) -> Option[String] {
+  let (scheme, colon) = match preview_extract_scheme(raw) {
+    Some(v) => v
+    None => return None
+  }
+  let auth = match preview_authority_of(raw, colon + 1) {
+    Some(a) => a
+    None => return None
+  }
+  if scheme == "assets" && auth == "." {
+    return Some("assets://.")
+  }
+  if scheme != "http" && scheme != "https" {
+    return None
+  }
+  // Strip userinfo if present when computing origin; reject empty host.
+  let mut host_start = 0
+  for i in 0..<auth.length() {
+    if auth.code_unit_at(i) == 0x40 {
+      host_start = i + 1
+    }
+  }
+  let host_port = preview_ascii_lower(auth.slice(host_start, auth.length()).to_string())
+  if host_port == "" || host_port.starts_with(":") {
+    return None
+  }
+  let normalized = if scheme == "https" && host_port.ends_with(":443") {
+    host_port.slice(0, host_port.length() - 4).to_string()
+  } else if scheme == "http" && host_port.ends_with(":80") {
+    host_port.slice(0, host_port.length() - 3).to_string()
+  } else {
+    host_port
+  }
+  Some(scheme + "://" + normalized)
+}
+
+///|
+/// Only credential-free HTTPS URLs may be opened externally from a preview draft: the one rule the preview window
+/// also shows its sources' links by (`comma_app::is_openable_source_url`).
+pub fn is_openable_source_url(raw : String) -> Bool {
+  comma_app::is_openable_source_url(raw)
+}
+
+///|
+/// Strict preview-window request filter (1:1 with `isPreviewRequestAllowed`).
+pub fn is_preview_request_allowed(
+  raw : String,
+  allowed_origins : Array[String],
+  runtime_url~ : String = HTML_PREVIEW_RUNTIME_URL,
+) -> Bool {
+  if raw == "" {
+    return false
+  }
+  if raw == runtime_url {
+    return true
+  }
+  let (scheme, _) = match preview_extract_scheme(raw) {
+    Some(v) => v
+    None => return false
+  }
+  if scheme == "data" || scheme == "blob" {
+    return true
+  }
+  let origin = match preview_url_origin(raw) {
+    Some(o) => o
+    None => return false
+  }
+  if origin == "null" {
+    return false
+  }
+  for allowed in allowed_origins {
+    if allowed == origin {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Request filter inside preview webRequest hook, isolating `comma-preview:` frames
+/// so sandboxed HTML demos cannot reach external origins.
+pub fn is_preview_subframe_request_allowed(
+  raw : String,
+  referrer : String,
+  frame_urls : Array[String],
+  allowed_origins : Array[String],
+  runtime_url~ : String = HTML_PREVIEW_RUNTIME_URL,
+) -> Bool {
+  if raw.starts_with("comma-preview:") {
+    return raw == runtime_url
+  }
+  let mut inside_preview = referrer.starts_with("comma-preview:")
+  if !inside_preview {
+    for u in frame_urls {
+      if u.starts_with("comma-preview:") {
+        inside_preview = true
+        break
+      }
+    }
+  }
+  if inside_preview {
+    return raw.starts_with("blob:") || raw.starts_with("data:")
+  }
+  is_preview_request_allowed(raw, allowed_origins, runtime_url=runtime_url)
+}
+
+///|
+/// A PRD draft's Markdown, at most (`PROACTIVE_DRAFT_MAX_BYTES`, UTF-8 bytes).
+pub let PROACTIVE_DRAFT_MAX_BYTES : Int = 65_536
+
+///|
+/// An image's or a Demo's caption, at most (`PROACTIVE_IMAGE_CAPTION_MAX_BYTES`, UTF-8 bytes).
+pub let PROACTIVE_IMAGE_CAPTION_MAX_BYTES : Int = 4_096
+
+///|
+/// A Demo's HTML, at most (`PROACTIVE_DEMO_HTML_MAX_BYTES`, UTF-8 bytes).
+pub let PROACTIVE_DEMO_HTML_MAX_BYTES : Int = 131_072
+
+// The length of the well-formed UTF-8 scalar at `i` of `s` (1 to 4 bytes), 0 where none starts there (a stray or
+// truncated byte, an overlong form, an encoded surrogate `ED A0..BF`, above U+10FFFF: Unicode Table 3-7).
+fn utf8_scalar_len(s : String, i : Int) -> Int {
+  let n = s.length()
+  let b0 = s.code_unit_at(i)
+  let cont = fn(k : Int, lo : Int, hi : Int) -> Bool {
+    i + k < n && s.code_unit_at(i + k) >= lo && s.code_unit_at(i + k) <= hi
+  }
+  if b0 < 0x80 {
+    1
+  } else if b0 >= 0xC2 && b0 <= 0xDF {
+    if cont(1, 0x80, 0xBF) { 2 } else { 0 }
+  } else if b0 >= 0xE0 && b0 <= 0xEF {
+    let (lo, hi) = if b0 == 0xE0 { (0xA0, 0xBF) } else if b0 == 0xED { (0x80, 0x9F) } else { (0x80, 0xBF) }
+    if cont(1, lo, hi) && cont(2, 0x80, 0xBF) { 3 } else { 0 }
+  } else if b0 >= 0xF0 && b0 <= 0xF4 {
+    let (lo, hi) = if b0 == 0xF0 { (0x90, 0xBF) } else if b0 == 0xF4 { (0x80, 0x8F) } else { (0x80, 0xBF) }
+    if cont(1, lo, hi) && cont(2, 0x80, 0xBF) && cont(3, 0x80, 0xBF) { 4 } else { 0 }
+  } else {
+    0
+  }
+}
+
+// Whether `s` is well-formed UTF-8 (so well-formed UTF-16 once a JavaScript string: `isWellFormed`).
+fn utf8_well_formed(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let k = utf8_scalar_len(s, i)
+    if k == 0 {
+      return false
+    }
+    i += k
+  }
+  true
+}
+
+///|
+/// A Demo's HTML the preview takes (`isValidDemoHtml`, native-bridge): not empty, well-formed (no lone surrogate, no
+/// malformed byte) and at most `PROACTIVE_DEMO_HTML_MAX_BYTES` in UTF-8. Its content is never run here: the window
+/// shows it as text.
+pub fn is_valid_demo_html(value : String) -> Bool {
+  value.length() >= 1 && value.length() <= PROACTIVE_DEMO_HTML_MAX_BYTES && utf8_well_formed(value)
+}
+
+// The byte length of a bidirectional control at `i` of `s` (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to
+// U+2069), 0 where none is: a file name could hide its real extension behind one.
+fn bidi_control_len(s : String, i : Int) -> Int {
+  let n = s.length()
+  let b0 = s.code_unit_at(i)
+  if b0 == 0xD8 && i + 1 < n && s.code_unit_at(i + 1) == 0x9C {
+    return 2
+  }
+  if b0 != 0xE2 || i + 2 >= n {
+    return 0
+  }
+  let b1 = s.code_unit_at(i + 1)
+  let b2 = s.code_unit_at(i + 2)
+  if (b1 == 0x80 && (b2 == 0x8E || b2 == 0x8F || (b2 >= 0xAA && b2 <= 0xAE))) || (b1 == 0x81 && b2 >= 0xA6 && b2 <= 0xA9) {
+    3
+  } else {
+    0
+  }
+}
+
+// The byte length of `s`'s first `units` UTF-16 code units (`slice(0, units)` as JavaScript counts), never cutting a
+// scalar: a pair that would be cut in two is left out whole.
+fn utf16_prefix_bytes(s : String, units : Int) -> Int {
+  let mut i = 0
+  let mut used = 0
+  while i < s.length() {
+    let k = utf8_scalar_len(s, i)
+    let step = if k == 0 { 1 } else { k }
+    let cost = if k == 4 { 2 } else { 1 }
+    if used + cost > units {
+      break
+    }
+    used += cost
+    i += step
+  }
+  i
+}
+
+///|
+/// Sanitize a suggested file name and enforce its expected extension.
+pub fn safe_file_name(name : String, ext~ : String = ".md") -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < name.length() {
+    let c = name.code_unit_at(i)
+    // (dropped: shown, a bidi control could turn `exe.md` around)
+    let bidi = bidi_control_len(name, i)
+    if bidi > 0 {
+      i += bidi
+      continue
+    }
+    if c == 0x2F || c == 0x5C || c == 0x3A || c < 0x20 {
+      sb.write_byte(0x2D.to_byte())
+    } else {
+      sb.write_string(name.slice(i, i + 1).to_string())
+    }
+    i += 1
+  }
+  let replaced = sb.to_string()
+  let mut start = 0
+  while start < replaced.length() && replaced.code_unit_at(start) == 0x2E {
+    start += 1
+  }
+  let trimmed = replaced.slice(start, replaced.length()).to_string().trim().to_string()
+  // (120 UTF-16 units at most, as JavaScript slices, never a character cut in two)
+  let plain = trimmed.slice(0, utf16_prefix_bytes(trimmed, 120)).to_string()
+  let stripped = if ext == ".md" {
+    plain
+  } else {
+    let lower = preview_ascii_lower(plain)
+    let mut cut = plain.length()
+    for suffix in [".jpeg", ".webp", ".html", ".png", ".jpg", ".md"] {
+      if lower.ends_with(suffix) {
+        cut = plain.length() - suffix.length()
+        break
+      }
+    }
+    plain.slice(0, cut).to_string()
+  }
+  let base = if stripped != "" {
+    stripped
+  } else if ext == ".md" {
+    "prd"
+  } else if ext == ".html" {
+    "demo"
+  } else {
+    "image"
+  }
+  if preview_ascii_lower(base).ends_with(preview_ascii_lower(ext)) {
+    base
+  } else {
+    base + ext
+  }
+}
+
+///|
+/// Map validated proactive image MIME types to file extensions.
+pub fn proactive_image_extension(mime : String) -> Option[String] {
+  if mime == "image/png" {
+    Some(".png")
+  } else if mime == "image/jpeg" {
+    Some(".jpg")
+  } else if mime == "image/webp" {
+    Some(".webp")
+  } else {
+    None
+  }
+}
+
+///|
+/// Decode base64 image payload and verify its magic signature matches `mime`.
+pub fn decode_validated_image(image_base64 : String, mime : String) -> Option[Bytes] {
+  let raw = match base64::decode(image_base64) {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  if mime == "image/png" {
+    if raw.length() >= 8 &&
+      raw[0].to_int() == 0x89 && raw[1].to_int() == 0x50 &&
+      raw[2].to_int() == 0x4E && raw[3].to_int() == 0x47 &&
+      raw[4].to_int() == 0x0D && raw[5].to_int() == 0x0A &&
+      raw[6].to_int() == 0x1A && raw[7].to_int() == 0x0A {
+      Some(raw)
+    } else {
+      None
+    }
+  } else if mime == "image/jpeg" {
+    if raw.length() >= 3 &&
+      raw[0].to_int() == 0xFF && raw[1].to_int() == 0xD8 && raw[2].to_int() == 0xFF {
+      Some(raw)
+    } else {
+      None
+    }
+  } else if mime == "image/webp" {
+    if raw.length() >= 12 &&
+      raw[0].to_int() == 0x52 && raw[1].to_int() == 0x49 &&
+      raw[2].to_int() == 0x46 && raw[3].to_int() == 0x46 &&
+      raw[8].to_int() == 0x57 && raw[9].to_int() == 0x45 &&
+      raw[10].to_int() == 0x42 && raw[11].to_int() == 0x50 {
+      Some(raw)
+    } else {
+      None
+    }
+  } else {
+    None
+  }
+}
+
+// ---- EphemeralPreviewManager state machine ----
+
+#derive(Eq)
+pub enum PreviewArtifactKind {
+  Prd
+  Image
+  Demo
+}
+
+#derive(Eq)
+pub struct PreviewSource {
+  source_id : String
+  toolkit : String
+  label : String
+  url : String
+  unread : Bool
+}
+
+#derive(Eq)
+pub struct ProactiveDraftPreview {
+  draft_id : String
+  draft_rev : Int
+  row_generation : Int
+  mail_key : String
+  intent_epoch : String
+  evidence_rev : String
+  title : String
+  body_markdown : String
+  artifact_kind : PreviewArtifactKind
+  artifact_mime : String
+  image_base64 : String
+  demo_html : String
+  snapshot_at_ms : Int64
+  valid_until_ms : Int64
+  expires_at_ms : Int64
+  stale_unverified : Bool
+  discussion_updated : Bool
+  // (`ImmArray`: a preview crosses from the API worker as it is, `Send`)
+  contributing_sources : ImmArray[PreviewSource]
+}
+
+#derive(Eq)
+pub struct ProactiveDraftPreviewLease {
+  draft_id : String
+  draft_rev : Int
+  row_generation : Int
+  evidence_rev : Option[String]
+  valid_until_ms : Int64
+  expires_at_ms : Int64
+  stale_unverified : Bool
+  discussion_updated : Bool
+}
+
+#derive(Eq)
+pub struct PreviewApiError {
+  error_code : String
+  retryable : Bool
+}
+
+#derive(Eq)
+pub struct DiscardAck {
+  row_generation : Int
+  burn_at_ms : Int64
+  undo_window_ms : Int64
+}
+
+#derive(Eq)
+pub struct SaveLocalAckInput {
+  workspace_id : String
+  mail_key : String
+  draft_id : String
+  draft_rev : Int
+  intent_epoch : String
+  burn_after_save : Bool
+}
+
+pub struct PreviewLeaseView {
+  valid_until_ms : Int64
+  renewing : Bool
+}
+
+pub enum ProactiveDraftPreviewState {
+  None
+  Loading(String, String, Option[Int])
+  Open(String, String, Int, ProactiveDraftPreview, PreviewLeaseView)
+  Error(Option[String], Option[String], Option[Int], String, Option[Bool])
+}
+
+pub struct PreviewUndoBanner {
+  draft_id : String
+  draft_rev : Int
+  row_generation : Int
+  expires_at_ms : Int64
+}
+
+pub struct PendingDiscard {
+  workspace_id : String
+  draft_id : String
+  draft_rev : Int
+  epoch : Int
+}
+
+pub struct PreviewAuthFence {
+  mut epoch : Int
+}
+
+pub fn PreviewAuthFence::new(epoch~ : Int = 1) -> PreviewAuthFence {
+  PreviewAuthFence::{ epoch }
+}
+
+pub fn PreviewAuthFence::bump(self : PreviewAuthFence) -> Int {
+  self.epoch += 1
+  self.epoch
+}
+
+pub fn PreviewAuthFence::is_current(self : PreviewAuthFence, epoch : Int) -> Bool {
+  self.epoch == epoch
+}
+
+pub struct PreviewClock {
+  now : () -> Int64
+  set_timer : (Int64, () -> Unit) -> () -> Unit
+}
+
+///|
+/// The server's preview calls: each runs off the render thread and answers once through its last argument
+/// (`ProactivityHost` sends them to the API worker as `ProactivityApiCmd`s).
+pub struct PreviewApi {
+  preview : (String, String, Option[Int], Int64, (Result[ProactiveDraftPreview, PreviewApiError]) -> Unit) -> Unit
+  preview_lease : (String, String, Int, Int64, (Result[ProactiveDraftPreviewLease, PreviewApiError]) -> Unit) -> Unit
+  discard : (String, String, Int, Int64, (Result[DiscardAck, PreviewApiError]) -> Unit) -> Unit
+  undo_discard : (String, String, Int, Int64, (Result[Unit, PreviewApiError]) -> Unit) -> Unit
+  apply_save_local_ack : (SaveLocalAckInput, Int64, (Result[Unit, PreviewApiError]) -> Unit) -> Unit
+}
+
+pub struct EphemeralPreviewDeps {
+  clock : PreviewClock
+  api : PreviewApi
+  fence : PreviewAuthFence
+  is_current_workspace : (String) -> Bool
+  publish : (ProactiveDraftPreviewState) -> Unit
+  // (the place the person picks for a file of the suggested name (Electron's `showSaveDialog`), told once they have
+  // answered: Ok(Some(path)), Ok(None) called off, Err the failure's code)
+  choose_save_path : (String, (Result[Option[String], String]) -> Unit) -> Unit
+  open_external : (String) -> Bool
+  open_window : () -> Unit
+  close_window : () -> Unit
+  undo_changed : () -> Unit
+  fs : AtomicFs
+  temp_suffix : () -> String
+}
+
+pub struct PreviewDraftOutcome {
+  ok : Bool
+  preview : Option[ProactiveDraftPreview]
+  error_code : Option[String]
+  retryable : Option[Bool]
+}
+
+pub struct DiscardDraftOutcome {
+  ok : Bool
+  row_generation : Option[Int]
+  burn_at_ms : Option[Int64]
+  undo_window_ms : Option[Int64]
+}
+
+pub struct UndoDiscardOutcome {
+  ok : Bool
+  error_code : Option[String]
+}
+
+pub struct SaveDraftLocalOutcome {
+  ok : Bool
+  saved_path : Option[String]
+  canceled : Bool
+  error_code : Option[String]
+}
+
+struct OpenPreview {
+  id : Int
+  workspace_id : String
+  epoch : Int
+  mut shown : ProactiveDraftPreview
+  mut renewing : Bool
+  mut cancel_renew : Option[() -> Unit]
+  mut cancel_expiry : Option[() -> Unit]
+}
+
+struct LoadingPreview {
+  workspace_id : String
+  draft_id : String
+  draft_rev : Option[Int]
+  mut closed : Bool
+}
+
+struct UndoBannerState {
+  id : Int
+  banner : PreviewUndoBanner
+  cancel : () -> Unit
+}
+
+pub struct EphemeralPreviewManager {
+  deps : EphemeralPreviewDeps
+  mut open : Option[OpenPreview]
+  mut undo : Option[UndoBannerState]
+  mut state : ProactiveDraftPreviewState
+  mut seq : Int
+  mut next_open_id : Int
+  mut next_undo_id : Int
+  mut loading : Option[LoadingPreview]
+  pending_discards : Array[PendingDiscard]
+  mut flushing : Bool
+}
+
+pub fn EphemeralPreviewManager::new(deps : EphemeralPreviewDeps) -> EphemeralPreviewManager {
+  EphemeralPreviewManager::{
+    deps,
+    open: None,
+    undo: None,
+    state: ProactiveDraftPreviewState::None,
+    seq: 0,
+    next_open_id: 0,
+    next_undo_id: 0,
+    loading: None,
+    pending_discards: [],
+    flushing: false,
+  }
+}
+
+pub fn EphemeralPreviewManager::state(self : EphemeralPreviewManager) -> ProactiveDraftPreviewState {
+  self.state
+}
+
+pub fn EphemeralPreviewManager::shown(self : EphemeralPreviewManager) -> Option[ProactiveDraftPreview] {
+  match self.open {
+    Some(o) => Some(o.shown)
+    None => None
+  }
+}
+
+pub fn EphemeralPreviewManager::idle(self : EphemeralPreviewManager) -> Bool {
+  self.open is None && self.loading is None
+}
+
+pub fn EphemeralPreviewManager::shows_draft(
+  self : EphemeralPreviewManager,
+  draft_id : String,
+  draft_rev~ : Option[Int] = None,
+) -> Bool {
+  match self.loading {
+    Some(l) =>
+      l.draft_id == draft_id && match draft_rev {
+        None => true
+        Some(r) => l.draft_rev == Some(r)
+      }
+    None =>
+      match self.open {
+        Some(o) =>
+          o.shown.draft_id == draft_id && match draft_rev {
+            None => true
+            Some(r) => o.shown.draft_rev == r
+          }
+        None => false
+      }
+  }
+}
+
+pub fn EphemeralPreviewManager::pending_discards(self : EphemeralPreviewManager) -> Array[PendingDiscard] {
+  let out : Array[PendingDiscard] = []
+  for item in self.pending_discards {
+    out.push(item)
+  }
+  out
+}
+
+pub fn EphemeralPreviewManager::undo_banner(self : EphemeralPreviewManager) -> Option[PreviewUndoBanner] {
+  match self.undo {
+    Some(u) => Some(u.banner)
+    None => None
+  }
+}
+
+fn cancel_open_lease(open : OpenPreview) -> Unit {
+  match open.cancel_renew {
+    Some(c) => {
+      open.cancel_renew = None
+      c()
+    }
+    None => ()
+  }
+  match open.cancel_expiry {
+    Some(c) => {
+      open.cancel_expiry = None
+      c()
+    }
+    None => ()
+  }
+}
+
+fn EphemeralPreviewManager::publish(self : EphemeralPreviewManager, next : ProactiveDraftPreviewState) -> Unit {
+  self.state = next
+  (self.deps.publish)(next)
+}
+
+fn EphemeralPreviewManager::publish_open(self : EphemeralPreviewManager) -> Unit {
+  match self.open {
+    Some(o) =>
+      self.publish(
+        ProactiveDraftPreviewState::Open(
+          o.workspace_id,
+          o.shown.draft_id,
+          o.shown.draft_rev,
+          o.shown,
+          PreviewLeaseView::{ valid_until_ms: o.shown.valid_until_ms, renewing: o.renewing },
+        ),
+      )
+    None => ()
+  }
+}
+
+fn EphemeralPreviewManager::clear_open(
+  self : EphemeralPreviewManager,
+  error_code~ : Option[String] = None,
+  retryable~ : Option[Bool] = None,
+  ws~ : Option[String] = None,
+  did~ : Option[String] = None,
+  drev~ : Option[Int] = None,
+) -> Unit {
+  let prev = self.open
+  self.open = None
+  self.seq += 1
+  match prev {
+    Some(o) => cancel_open_lease(o)
+    None => ()
+  }
+  let about_ws = match ws {
+    Some(_) => ws
+    None => match prev { Some(o) => Some(o.workspace_id); None => None }
+  }
+  let about_did = match did {
+    Some(_) => did
+    None => match prev { Some(o) => Some(o.shown.draft_id); None => None }
+  }
+  let about_drev = match drev {
+    Some(_) => drev
+    None => match prev { Some(o) => Some(o.shown.draft_rev); None => None }
+  }
+  match error_code {
+    Some(code) =>
+      self.publish(ProactiveDraftPreviewState::Error(about_ws, about_did, about_drev, code, retryable))
+    None => self.publish(ProactiveDraftPreviewState::None)
+  }
+}
+
+fn EphemeralPreviewManager::end(
+  self : EphemeralPreviewManager,
+  error_code~ : Option[String] = None,
+  retryable~ : Option[Bool] = None,
+  ws~ : Option[String] = None,
+  did~ : Option[String] = None,
+  drev~ : Option[Int] = None,
+) -> Unit {
+  match self.loading {
+    Some(l) => {
+      l.closed = true
+      self.loading = None
+    }
+    None => ()
+  }
+  self.clear_open(error_code=error_code, retryable=retryable, ws=ws, did=did, drev=drev)
+  (self.deps.close_window)()
+}
+
+fn EphemeralPreviewManager::end_draft(
+  self : EphemeralPreviewManager,
+  draft_id : String,
+  draft_rev~ : Option[Int] = None,
+) -> Bool {
+  if !self.shows_draft(draft_id, draft_rev=draft_rev) {
+    return false
+  }
+  self.end()
+  true
+}
+
+///|
+/// Auth epoch switch or full reset: immediately destroy preview, undo banner, and queued discards.
+pub fn EphemeralPreviewManager::reset(self : EphemeralPreviewManager) -> Unit {
+  let had_undo = self.undo is Some(_)
+  match self.undo {
+    Some(u) => (u.cancel)()
+    None => ()
+  }
+  self.undo = None
+  if had_undo {
+    (self.deps.undo_changed)()
+  }
+  self.pending_discards.clear()
+  self.flushing = false
+  self.end()
+}
+
+fn EphemeralPreviewManager::is_same_open(self : EphemeralPreviewManager, open_id : Int) -> Bool {
+  match self.open {
+    Some(o) => o.id == open_id
+    None => false
+  }
+}
+
+fn EphemeralPreviewManager::arm_lease(self : EphemeralPreviewManager) -> Unit {
+  let open = match self.open {
+    Some(o) => o
+    None => return
+  }
+  let now = (self.deps.clock.now)()
+  let min_end = if open.shown.valid_until_ms < open.shown.expires_at_ms {
+    open.shown.valid_until_ms
+  } else {
+    open.shown.expires_at_ms
+  }
+  let left = min_end - now
+  let code_at = fn(at : Int64) -> String {
+    if at >= open.shown.expires_at_ms { "draft_expired" } else { "lease_expired" }
+  }
+  if left <= 0L {
+    self.end(error_code=Some(code_at(now)), retryable=Some(true))
+    return
+  }
+  cancel_open_lease(open)
+  let oid = open.id
+  open.cancel_expiry = Some((self.deps.clock.set_timer)(left, fn() {
+    if self.is_same_open(oid) {
+      self.end(error_code=Some(code_at((self.deps.clock.now)())), retryable=Some(true))
+    }
+  }))
+  let renew_delay = if left - LEASE_RENEW_AHEAD_MS > LEASE_RENEW_MIN_MS {
+    left - LEASE_RENEW_AHEAD_MS
+  } else {
+    LEASE_RENEW_MIN_MS
+  }
+  open.cancel_renew = Some((self.deps.clock.set_timer)(renew_delay, fn() {
+    self.renew_open(oid)
+  }))
+}
+
+fn EphemeralPreviewManager::verify_live(
+  self : EphemeralPreviewManager,
+  open : OpenPreview,
+  timeout_ms : Int64,
+  k : (Result[ProactiveDraftPreviewLease, PreviewApiError]) -> Unit,
+) -> Unit {
+  match open.shown.artifact_kind {
+    PreviewArtifactKind::Prd =>
+      (self.deps.api.preview)(open.workspace_id, open.shown.draft_id, Some(open.shown.draft_rev), timeout_ms, fn(r : Result[ProactiveDraftPreview, PreviewApiError]) {
+        match r {
+          Ok(p) =>
+            k(Ok(ProactiveDraftPreviewLease::{
+              draft_id: p.draft_id,
+              draft_rev: p.draft_rev,
+              row_generation: p.row_generation,
+              evidence_rev: Some(p.evidence_rev),
+              valid_until_ms: p.valid_until_ms,
+              expires_at_ms: p.expires_at_ms,
+              stale_unverified: p.stale_unverified,
+              discussion_updated: p.discussion_updated,
+            }))
+          Err(e) => k(Err(e))
+        }
+      })
+    PreviewArtifactKind::Image | PreviewArtifactKind::Demo =>
+      (self.deps.api.preview_lease)(open.workspace_id, open.shown.draft_id, open.shown.draft_rev, timeout_ms, k)
+  }
+}
+
+fn EphemeralPreviewManager::apply_lease(
+  self : EphemeralPreviewManager,
+  open : OpenPreview,
+  fresh : ProactiveDraftPreviewLease,
+) -> Option[String] {
+  if !self.is_same_open(open.id) ||
+    fresh.draft_id != open.shown.draft_id ||
+    fresh.draft_rev != open.shown.draft_rev ||
+    fresh.row_generation != open.shown.row_generation {
+    if self.is_same_open(open.id) {
+      self.end(error_code=Some("draft_rev_changed"), retryable=Some(false))
+    }
+    return Some("draft_rev_changed")
+  }
+  let ev_changed = match fresh.evidence_rev {
+    Some(r) => r != open.shown.evidence_rev
+    None => false
+  }
+  open.shown = ProactiveDraftPreview::{
+    ..open.shown,
+    valid_until_ms: fresh.valid_until_ms,
+    expires_at_ms: fresh.expires_at_ms,
+    stale_unverified: fresh.stale_unverified,
+    discussion_updated: open.shown.discussion_updated || fresh.discussion_updated || ev_changed,
+  }
+  self.arm_lease()
+  if !self.is_same_open(open.id) {
+    return match self.state {
+      ProactiveDraftPreviewState::Error(_, _, _, c, _) => Some(c)
+      _ => Some("lease_expired")
+    }
+  }
+  self.publish_open()
+  None
+}
+
+fn EphemeralPreviewManager::renew_open(self : EphemeralPreviewManager, open_id : Int) -> Unit {
+  let open = match self.open {
+    Some(o) => if o.id == open_id { o } else { return }
+    None => return
+  }
+  let seq = self.seq
+  open.renewing = true
+  self.publish_open()
+  let left = open.shown.valid_until_ms - (self.deps.clock.now)()
+  let capped = if left < PREVIEW_REQUEST_TIMEOUT_MS { left } else { PREVIEW_REQUEST_TIMEOUT_MS }
+  let timeout_ms = if capped > LEASE_RENEW_MIN_MS { capped } else { LEASE_RENEW_MIN_MS }
+  self.verify_live(open, timeout_ms, fn(result : Result[ProactiveDraftPreviewLease, PreviewApiError]) {
+    if !self.is_same_open(open_id) || seq != self.seq || !self.deps.fence.is_current(open.epoch) {
+      return
+    }
+    open.renewing = false
+    match result {
+      Err(err) => self.end(error_code=Some(err.error_code), retryable=Some(err.retryable))
+      Ok(fresh) => {
+        let _ = self.apply_lease(open, fresh)
+      }
+    }
+  })
+}
+
+fn preview_failed(code : String, retryable~ : Option[Bool] = None) -> PreviewDraftOutcome {
+  PreviewDraftOutcome::{ ok: false, preview: None, error_code: Some(code), retryable }
+}
+
+///|
+/// Open and lease a draft preview in memory (Markdown PRD, Image, or sandboxed HTML Demo). The request runs off
+/// the render thread; `done` hears the outcome when its answer arrives.
+pub fn EphemeralPreviewManager::preview_draft(
+  self : EphemeralPreviewManager,
+  workspace_id : String,
+  draft_id : String,
+  draft_rev~ : Option[Int] = None,
+  done~ : (PreviewDraftOutcome) -> Unit = fn(_o : PreviewDraftOutcome) { () },
+) -> Unit {
+  if !(self.deps.is_current_workspace)(workspace_id) {
+    return done(preview_failed("stale_workspace"))
+  }
+  let epoch = self.deps.fence.epoch
+  (self.deps.open_window)()
+  match self.open {
+    Some(o) =>
+      if o.shown.draft_id != draft_id {
+        self.clear_open()
+      }
+    None => ()
+  }
+  self.seq += 1
+  let seq = self.seq
+  let known_rev = match draft_rev {
+    Some(r) => Some(r)
+    None => match self.open { Some(o) => Some(o.shown.draft_rev); None => None }
+  }
+  if self.open is None {
+    self.publish(ProactiveDraftPreviewState::Loading(workspace_id, draft_id, known_rev))
+  }
+  let loading = LoadingPreview::{ workspace_id, draft_id, draft_rev: known_rev, closed: false }
+  self.loading = Some(loading)
+  (self.deps.api.preview)(workspace_id, draft_id, known_rev, PREVIEW_REQUEST_TIMEOUT_MS, fn(result : Result[ProactiveDraftPreview, PreviewApiError]) {
+    match self.loading {
+      Some(cur) =>
+        if cur.workspace_id == loading.workspace_id && cur.draft_id == loading.draft_id && cur.draft_rev == loading.draft_rev {
+          self.loading = None
+        }
+      None => ()
+    }
+    match result {
+      Ok(p) => {
+        let rev_mismatch = match loading.draft_rev {
+          Some(expected) => p.draft_rev != expected
+          None => false
+        }
+        if p.draft_id != draft_id || rev_mismatch {
+          if !loading.closed && seq == self.seq && self.deps.fence.is_current(epoch) {
+            self.clear_open(
+              error_code=Some("draft_rev_changed"),
+              retryable=Some(false),
+              ws=Some(workspace_id),
+              did=Some(draft_id),
+              drev=known_rev,
+            )
+          }
+          return done(preview_failed("draft_rev_changed", retryable=Some(false)))
+        }
+        if loading.closed {
+          if loading.draft_rev is None && self.deps.fence.is_current(epoch) {
+            self.discard_internal(workspace_id, draft_id, p.draft_rev, fn(_d : DiscardDraftOutcome) { () })
+          }
+          return done(preview_failed("closed"))
+        }
+        if seq != self.seq || !self.deps.fence.is_current(epoch) {
+          return done(preview_failed("aborted"))
+        }
+        self.flush_pending_discards()
+        match self.open {
+          Some(prev) => cancel_open_lease(prev)
+          None => ()
+        }
+        self.next_open_id += 1
+        let oid = self.next_open_id
+        let open = OpenPreview::{
+          id: oid,
+          workspace_id,
+          epoch,
+          shown: p,
+          renewing: false,
+          cancel_renew: None,
+          cancel_expiry: None,
+        }
+        self.open = Some(open)
+        self.arm_lease()
+        if self.is_same_open(oid) {
+          self.publish_open()
+        }
+        if self.is_same_open(oid) {
+          done(PreviewDraftOutcome::{ ok: true, preview: Some(open.shown), error_code: None, retryable: None })
+        } else {
+          let code = match self.state {
+            ProactiveDraftPreviewState::Error(_, _, _, c, _) => c
+            _ => "lease_expired"
+          }
+          done(preview_failed(code))
+        }
+      }
+      Err(err) => {
+        if loading.closed {
+          return done(preview_failed("closed"))
+        }
+        if seq != self.seq || !self.deps.fence.is_current(epoch) {
+          return done(preview_failed("aborted"))
+        }
+        self.clear_open(
+          error_code=Some(err.error_code),
+          retryable=Some(err.retryable),
+          ws=Some(workspace_id),
+          did=Some(draft_id),
+          drev=known_rev,
+        )
+        done(preview_failed(err.error_code, retryable=Some(err.retryable)))
+      }
+    }
+  })
+}
+
+///|
+/// Closes the preview without applying it; true when one was open or loading (its discard runs on).
+pub fn EphemeralPreviewManager::close_without_apply(
+  self : EphemeralPreviewManager,
+  done~ : (DiscardDraftOutcome) -> Unit = fn(_d : DiscardDraftOutcome) { () },
+) -> Bool {
+  match (self.open, self.loading) {
+    (None, Some(l)) => {
+      self.loading = None
+      l.closed = true
+      self.clear_open()
+      match l.draft_rev {
+        None => ()
+        Some(rev) => self.discard_internal(l.workspace_id, l.draft_id, rev, done)
+      }
+      true
+    }
+    (Some(o), _) => {
+      self.clear_open()
+      self.discard_internal(o.workspace_id, o.shown.draft_id, o.shown.draft_rev, done)
+      true
+    }
+    (None, None) => false
+  }
+}
+
+fn discard_failed() -> DiscardDraftOutcome {
+  DiscardDraftOutcome::{ ok: false, row_generation: None, burn_at_ms: None, undo_window_ms: None }
+}
+
+pub fn EphemeralPreviewManager::discard_draft(
+  self : EphemeralPreviewManager,
+  workspace_id : String,
+  draft_id : String,
+  draft_rev : Int,
+  done~ : (DiscardDraftOutcome) -> Unit = fn(_d : DiscardDraftOutcome) { () },
+) -> Unit {
+  if !(self.deps.is_current_workspace)(workspace_id) {
+    return done(discard_failed())
+  }
+  let _ = self.end_draft(draft_id)
+  self.discard_internal(workspace_id, draft_id, draft_rev, done)
+}
+
+fn EphemeralPreviewManager::remove_pending_discard(self : EphemeralPreviewManager, draft_id : String) -> Unit {
+  let mut idx = -1
+  for i in 0..<self.pending_discards.length() {
+    if self.pending_discards[i].draft_id == draft_id {
+      idx = i
+      break
+    }
+  }
+  if idx >= 0 {
+    let _ = self.pending_discards.remove(idx)
+  }
+}
+
+fn EphemeralPreviewManager::keep_discard(self : EphemeralPreviewManager, d : PendingDiscard) -> Unit {
+  self.remove_pending_discard(d.draft_id)
+  self.pending_discards.push(d)
+  while self.pending_discards.length() > MAX_PENDING_DISCARDS {
+    let _ = self.pending_discards.remove(0)
+  }
+}
+
+fn EphemeralPreviewManager::discard_internal(
+  self : EphemeralPreviewManager,
+  workspace_id : String,
+  draft_id : String,
+  draft_rev : Int,
+  done : (DiscardDraftOutcome) -> Unit,
+) -> Unit {
+  let epoch = self.deps.fence.epoch
+  (self.deps.api.discard)(workspace_id, draft_id, draft_rev, PREVIEW_REQUEST_TIMEOUT_MS, fn(result : Result[DiscardAck, PreviewApiError]) {
+    if !self.deps.fence.is_current(epoch) {
+      return done(discard_failed())
+    }
+    match result {
+      Err(err) => {
+        if err.retryable || err.error_code == "network" || err.error_code == "aborted" {
+          self.keep_discard(PendingDiscard::{ workspace_id, draft_id, draft_rev, epoch })
+        }
+        done(discard_failed())
+      }
+      Ok(ack) => {
+        self.remove_pending_discard(draft_id)
+        let now = (self.deps.clock.now)()
+        let max_window = if ack.undo_window_ms > 0L { ack.undo_window_ms } else { DEFAULT_UNDO_WINDOW_MS }
+        let raw_remaining = ack.burn_at_ms - now
+        let remaining_ms = if raw_remaining < max_window { raw_remaining } else { max_window }
+        match self.undo {
+          Some(prev) => (prev.cancel)()
+          None => ()
+        }
+        let outcome = DiscardDraftOutcome::{
+          ok: true,
+          row_generation: Some(ack.row_generation),
+          burn_at_ms: Some(ack.burn_at_ms),
+          undo_window_ms: Some(ack.undo_window_ms),
+        }
+        if remaining_ms <= 0L {
+          self.undo = None
+          (self.deps.undo_changed)()
+          return done(outcome)
+        }
+        self.next_undo_id += 1
+        let uid = self.next_undo_id
+        let expires_at_ms = now + remaining_ms
+        let cancel = (self.deps.clock.set_timer)(remaining_ms, fn() {
+          match self.undo {
+            Some(cur) =>
+              if cur.id == uid {
+                self.undo = None
+                (self.deps.undo_changed)()
+              }
+            None => ()
+          }
+        })
+        self.undo = Some(UndoBannerState::{
+          id: uid,
+          banner: PreviewUndoBanner::{ draft_id, draft_rev, row_generation: ack.row_generation, expires_at_ms },
+          cancel,
+        })
+        (self.deps.undo_changed)()
+        done(outcome)
+      }
+    }
+  })
+}
+
+///|
+/// Retries the queued discards one by one, stopping at the first that still cannot reach the server.
+pub fn EphemeralPreviewManager::flush_pending_discards(self : EphemeralPreviewManager) -> Unit {
+  if self.flushing || self.pending_discards.length() == 0 {
+    return
+  }
+  self.flushing = true
+  self.flush_from(self.pending_discards(), 0)
+}
+
+fn EphemeralPreviewManager::flush_from(self : EphemeralPreviewManager, snapshot : Array[PendingDiscard], i : Int) -> Unit {
+  if i >= snapshot.length() {
+    self.flushing = false
+    return
+  }
+  let d = snapshot[i]
+  if !self.deps.fence.is_current(d.epoch) {
+    self.remove_pending_discard(d.draft_id)
+    return self.flush_from(snapshot, i + 1)
+  }
+  (self.deps.api.discard)(d.workspace_id, d.draft_id, d.draft_rev, PREVIEW_REQUEST_TIMEOUT_MS, fn(result : Result[DiscardAck, PreviewApiError]) {
+    // (an answer from before an account switch: `reset` already ended this flush, and a newer one may be running)
+    if !self.deps.fence.is_current(d.epoch) {
+      return
+    }
+    match result {
+      Err(err) if err.retryable || err.error_code == "network" => {
+        self.flushing = false
+      }
+      _ => {
+        self.remove_pending_discard(d.draft_id)
+        self.flush_from(snapshot, i + 1)
+      }
+    }
+  })
+}
+
+pub fn EphemeralPreviewManager::undo_discard_draft(
+  self : EphemeralPreviewManager,
+  workspace_id : String,
+  draft_id : String,
+  row_generation : Int,
+  done~ : (UndoDiscardOutcome) -> Unit = fn(_u : UndoDiscardOutcome) { () },
+) -> Unit {
+  if !(self.deps.is_current_workspace)(workspace_id) {
+    return done(UndoDiscardOutcome::{ ok: false, error_code: Some("stale_workspace") })
+  }
+  let epoch = self.deps.fence.epoch
+  (self.deps.api.undo_discard)(workspace_id, draft_id, row_generation, PREVIEW_REQUEST_TIMEOUT_MS, fn(result : Result[Unit, PreviewApiError]) {
+    if !self.deps.fence.is_current(epoch) {
+      return done(UndoDiscardOutcome::{ ok: false, error_code: Some("aborted") })
+    }
+    match self.undo {
+      Some(u) =>
+        if u.banner.draft_id == draft_id {
+          (u.cancel)()
+          self.undo = None
+          (self.deps.undo_changed)()
+        }
+      None => ()
+    }
+    match result {
+      Ok(_) => done(UndoDiscardOutcome::{ ok: true, error_code: None })
+      Err(err) => done(UndoDiscardOutcome::{ ok: false, error_code: Some(err.error_code) })
+    }
+  })
+}
+
+pub fn EphemeralPreviewManager::applied(
+  self : EphemeralPreviewManager,
+  draft_id : String,
+  draft_rev~ : Option[Int] = None,
+) -> Bool {
+  self.end_draft(draft_id, draft_rev=draft_rev)
+}
+
+pub fn EphemeralPreviewManager::saved_and_burned(self : EphemeralPreviewManager, draft_id : String) -> Unit {
+  let _ = self.end_draft(draft_id)
+}
+
+fn save_failed(code : String) -> SaveDraftLocalOutcome {
+  SaveDraftLocalOutcome::{ ok: false, saved_path: None, canceled: false, error_code: Some(code) }
+}
+
+pub fn EphemeralPreviewManager::save_draft_local(
+  self : EphemeralPreviewManager,
+  workspace_id : String,
+  draft_id : String,
+  draft_rev : Int,
+  suggested_file_name : String,
+  burn_after_save : Bool,
+  done~ : (SaveDraftLocalOutcome) -> Unit = fn(_s : SaveDraftLocalOutcome) { () },
+) -> Unit {
+  if !(self.deps.is_current_workspace)(workspace_id) {
+    return done(save_failed("stale_workspace"))
+  }
+  let open = match self.open {
+    Some(o) =>
+      if o.shown.draft_id != draft_id {
+        return done(save_failed("draft_not_open"))
+      } else {
+        o
+      }
+    None => return done(save_failed("draft_not_open"))
+  }
+  if open.shown.draft_rev != draft_rev {
+    return done(save_failed("draft_rev_mismatch"))
+  }
+  let snapshot = open.shown
+  let ext = match snapshot.artifact_kind {
+    PreviewArtifactKind::Image =>
+      match proactive_image_extension(snapshot.artifact_mime) {
+        Some(e) => e
+        None => return done(save_failed("invalid_image"))
+      }
+    PreviewArtifactKind::Demo => ".html"
+    PreviewArtifactKind::Prd => ".md"
+  }
+  let payload = match snapshot.artifact_kind {
+    PreviewArtifactKind::Image =>
+      match decode_validated_image(snapshot.image_base64, snapshot.artifact_mime) {
+        Some(b) => b
+        None => return done(save_failed("invalid_image"))
+      }
+    PreviewArtifactKind::Demo => snapshot.demo_html.to_bytes()
+    PreviewArtifactKind::Prd => snapshot.body_markdown.to_bytes()
+  }
+  let epoch = self.deps.fence.epoch
+  let oid = open.id
+  let failure = fn() -> Option[String] {
+    if !self.deps.fence.is_current(epoch) {
+      return Some("aborted")
+    }
+    let now = (self.deps.clock.now)()
+    if now >= open.shown.expires_at_ms {
+      return Some("draft_expired")
+    }
+    if !self.is_same_open(oid) ||
+      open.shown.draft_id != draft_id ||
+      open.shown.draft_rev != draft_rev ||
+      open.shown.row_generation != snapshot.row_generation ||
+      now >= open.shown.valid_until_ms {
+      return Some("lease_expired")
+    }
+    None
+  }
+  match failure() {
+    Some(code) => return done(save_failed(code))
+    None => ()
+  }
+  (self.deps.choose_save_path)(safe_file_name(suggested_file_name, ext=ext), fn(picked : Result[Option[String], String]) {
+    let path = match picked {
+      Ok(Some(p)) => p
+      Ok(None) => return done(SaveDraftLocalOutcome::{ ok: false, saved_path: None, canceled: true, error_code: None })
+      Err(code) => return done(save_failed(code))
+    }
+    match failure() {
+      Some(code) => return done(save_failed(code))
+      None => ()
+    }
+    let lower_path = preview_ascii_lower(path)
+    let ext_ok = match snapshot.artifact_kind {
+      PreviewArtifactKind::Image =>
+        if snapshot.artifact_mime == "image/jpeg" {
+          lower_path.ends_with(".jpg") || lower_path.ends_with(".jpeg")
+        } else {
+          lower_path.ends_with(ext)
+        }
+      PreviewArtifactKind::Demo => lower_path.ends_with(".html")
+      PreviewArtifactKind::Prd => true
+    }
+    if !ext_ok {
+      return done(save_failed("invalid_extension"))
+    }
+    self.verify_live(open, PREVIEW_REQUEST_TIMEOUT_MS, fn(verified : Result[ProactiveDraftPreviewLease, PreviewApiError]) {
+      let live = match verified {
+        Ok(l) => l
+        Err(err) => {
+          if self.is_same_open(oid) {
+            self.end(error_code=Some(err.error_code), retryable=Some(err.retryable))
+          }
+          return done(save_failed(err.error_code))
+        }
+      }
+      match self.apply_lease(open, live) {
+        Some(code) => return done(save_failed(code))
+        None => ()
+      }
+      match failure() {
+        Some(code) => return done(save_failed(code))
+        None => ()
+      }
+      let written = write_file_atomically(
+        self.deps.fs,
+        path,
+        payload,
+        fn() { failure() is None },
+        temp_suffix=self.deps.temp_suffix,
+      )
+      match written {
+        AtomicWriteResult::Expired => return done(save_failed(failure().unwrap_or("draft_expired")))
+        AtomicWriteResult::DiskFull => return done(save_failed("disk_full"))
+        AtomicWriteResult::WriteFailed => return done(save_failed("write_failed"))
+        AtomicWriteResult::Written => ()
+      }
+      if !burn_after_save {
+        return done(SaveDraftLocalOutcome::{ ok: true, saved_path: Some(path), canceled: false, error_code: None })
+      }
+      let ack_input = SaveLocalAckInput::{
+        workspace_id,
+        mail_key: snapshot.mail_key,
+        draft_id,
+        draft_rev,
+        intent_epoch: snapshot.intent_epoch,
+        burn_after_save: true,
+      }
+      (self.deps.api.apply_save_local_ack)(ack_input, PREVIEW_REQUEST_TIMEOUT_MS, fn(ack : Result[Unit, PreviewApiError]) {
+        match ack {
+          Err(_) => done(SaveDraftLocalOutcome::{ ok: true, saved_path: Some(path), canceled: false, error_code: Some("ack_failed") })
+          Ok(_) => {
+            self.saved_and_burned(draft_id)
+            done(SaveDraftLocalOutcome::{ ok: true, saved_path: Some(path), canceled: false, error_code: None })
+          }
+        }
+      })
+    })
+  })
+}
+
+pub fn EphemeralPreviewManager::open_external_source(self : EphemeralPreviewManager, url : String) -> Bool {
+  let open = match self.open {
+    Some(o) => o
+    None => return false
+  }
+  if !is_openable_source_url(url) {
+    return false
+  }
+  let mut own = open.shown.body_markdown.contains(url)
+  if !own {
+    for src in open.shown.contributing_sources {
+      if src.url == url {
+        own = true
+        break
+      }
+    }
+  }
+  if !own {
+    return false
+  }
+  (self.deps.open_external)(url)
+}

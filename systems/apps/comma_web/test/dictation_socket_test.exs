@@ -1,6 +1,7 @@
 defmodule CommaWeb.DictationSocketTest do
   use SystemsClock.Case, async: false
 
+  import Plug.Conn
   import Plug.Test
 
   alias CommaWeb.DictationSocket
@@ -534,6 +535,48 @@ defmodule CommaWeb.DictationSocketTest do
 
     ticket = conn(:post, "/v1/comma/me/dictation/tickets") |> CommaWeb.Router.call(opts)
     assert ticket.status == 401
+  end
+
+  test "the dictation socket skips first-party CORS and session lifecycle headers without emitting CORS headers" do
+    opts = CommaWeb.Router.init([])
+
+    for origin <- ["assets://.", "null", "http://127.0.0.1:5174"] do
+      no_upgrade =
+        :get
+        |> conn("/v1/comma/dictation?ticket=none")
+        |> put_req_header("origin", origin)
+        |> CommaWeb.Router.call(opts)
+
+      assert no_upgrade.status == 426
+      assert %{"error" => "websocket_required"} = Jason.decode!(no_upgrade.resp_body)
+      assert get_resp_header(no_upgrade, "access-control-allow-origin") == []
+      assert get_resp_header(no_upgrade, "access-control-allow-credentials") == []
+
+      upgrade =
+        :get
+        |> conn("/v1/comma/dictation?ticket=none")
+        |> put_req_header("origin", origin)
+        |> put_req_header("upgrade", "websocket")
+        |> CommaWeb.Router.call(opts)
+
+      assert {upgrade.status, Jason.decode!(upgrade.resp_body)["error"]} in [
+               {401, "invalid_ticket"},
+               {503, "dictation_unavailable"}
+             ]
+
+      assert get_resp_header(upgrade, "access-control-allow-origin") == []
+      assert get_resp_header(upgrade, "access-control-allow-credentials") == []
+    end
+
+    # Other /v1 routes keep strict first-party origin rejection.
+    ticket =
+      :post
+      |> conn("/v1/comma/me/dictation/tickets")
+      |> put_req_header("origin", "assets://.")
+      |> CommaWeb.Router.call(opts)
+
+    assert ticket.status == 403
+    assert %{"error" => "origin_not_allowed"} = Jason.decode!(ticket.resp_body)
   end
 
   test "a member has two dictation sockets at most" do

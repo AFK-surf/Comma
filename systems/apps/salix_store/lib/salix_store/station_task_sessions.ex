@@ -736,6 +736,16 @@ defmodule SalixStore.StationTaskSessions do
     )
   end
 
+  @doc "The Sessions of other stations taking part in `conversation` across a bounded set of linked Groups."
+  def of_task_in_groups([], _conversation), do: {:ok, []}
+
+  def of_task_in_groups(groups, conversation) when is_list(groups) and is_binary(conversation) do
+    rows(
+      "SELECT #{@columns} FROM station_task_sessions WHERE group_id = ANY($1) AND conversation_id = $2 ORDER BY group_id ASC, device_id ASC, session ASC",
+      [groups, conversation]
+    )
+  end
+
   @doc "The Sessions of other stations taking part in the given Tasks, grouped by conversation_id."
   def of_tasks(_group, []), do: {:ok, %{}}
 

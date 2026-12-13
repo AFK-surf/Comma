@@ -1,6 +1,6 @@
 // Lane F's decision (REQ-F-03..F-06): privacy/refusal hard gate -> exact-filename 0 ms fast path (T0-A)
 // -> thin candidate collection (up to 8 files: working set + token overlap + recent fallback) to the
-// server's ranker (T1) under an end-to-end monotonic 500 ms hard cutoff. Abstains whenever unsure.
+// server's ranker (T1) under an end-to-end monotonic 4500 ms hard cutoff. Abstains whenever unsure.
 import { basename, extname } from "node:path";
 
 import type { MainClock } from "../clock";
@@ -11,6 +11,8 @@ import type {
 } from "./arbiter-and-governance";
 import { withDeadline, type SpotlightProbe, type StatProbe } from "./file-probes";
 import {
+  clipBytes,
+  HOT_POOL_MAX_CONTEXT_BYTES,
   hotFileRejection,
   type HotFile,
   type HotFilePool,
@@ -29,17 +31,21 @@ import {
   laneFEntry,
   hasSendOrFileCue,
   redactOutboundText,
+  redactSensitiveText,
 } from "./scope-and-veto";
 import type { WorkingSet } from "./working-set";
 
 export const MAX_CANDIDATES = 8;
 export const WORKING_SET_ACTIVE_MS = 10 * 60 * 1000;
 export const T0A_WINDOW_MS = 180_000;
-export const MAX_T1_CALLS_PER_SCOPE = 2;
+export const MAX_T1_CALLS_PER_SCOPE = 6;
+export const MAX_T1_ATTEMPTS_PER_SCOPE = 12;
+export const DESKTOP_T1_MIN_GAP_MS = 1_500;
+export const MAX_BROWSER_T1_CALLS_PER_SCOPE = 2;
 // Match the server's peer-turn horizon and file-thread cache lifetime.
 const THREAD_WINDOW_MS = 15 * 60_000;
 const THREAD_COOLDOWN_MS = 10_000;
-export const T1_BUDGET_MS = 500;
+export const T1_BUDGET_MS = 4_500;
 export const T1_MIN_REMAINING_MS = 150;
 
 // REQ-F-06 release thresholds, in basis points (also parsed by tools/ranker-bench).
@@ -108,6 +114,7 @@ export interface FileDecideRequest {
     front_ago_sec?: number;
     intent: FileDecideIntent;
     edge_match: boolean;
+    context?: string;
   }[];
   remaining_budget_ms: number;
 }
@@ -145,7 +152,7 @@ const ISSUE_APPS = [
   "com.github.GitHubClient",
   "com.height.Height",
 ];
-const CHAT_APPS = [
+export const CHAT_APPS = [
   "com.tinyspeck.slackmacgap",
   "com.electron.lark",
   "com.larksuite.larkApp",
@@ -161,21 +168,18 @@ const CHAT_APPS = [
   "com.tencent.qq",
   "com.alibaba.DingTalkMac",
 ];
-const BROWSERS = [
-  "com.google.Chrome",
-  "com.apple.Safari",
-  "company.thebrowser.Browser",
-  "com.microsoft.edgemac",
-  "com.brave.Browser",
-  "org.mozilla.firefox",
-];
+const DOC_APPS = ["com.apple.Notes", "notion.id", "md.obsidian"];
 
 export function appCategory(bundleId: string): AppCategory {
   if (CHAT_APPS.includes(bundleId)) return "chat";
   if (MAIL_BUNDLE_IDS.has(bundleId)) return "mail";
   if (ISSUE_APPS.includes(bundleId)) return "issue";
-  if (BROWSERS.includes(bundleId)) return "browser";
-  if (bundleId.startsWith("com.microsoft.") || bundleId.startsWith("com.apple.iWork"))
+  if (BROWSER_BUNDLE_IDS.includes(bundleId)) return "browser";
+  if (
+    DOC_APPS.includes(bundleId) ||
+    bundleId.startsWith("com.microsoft.") ||
+    bundleId.startsWith("com.apple.iWork")
+  )
     return "doc";
   return "other";
 }
@@ -185,6 +189,31 @@ const COMMON_TOKENS = new Set(
     " "
   )
 );
+
+const CONTEXT_STOPWORDS = new Set(
+  "this that with from have your will about into more what when where here there they them then than been were some just only also very much most such each which their would could should".split(
+    " "
+  )
+);
+
+function hanBigramOverlap(source: string, haystack: string, seen: Set<string>): number {
+  let score = 0;
+  for (const run of source.match(/\p{Script=Han}{2,}/gu) ?? []) {
+    const chars = [...run];
+    for (let i = 0; i + 2 <= chars.length; i++) {
+      const bigram = chars[i]! + chars[i + 1]!;
+      if (
+        !COMMON_TOKENS.has(bigram) &&
+        !seen.has(bigram) &&
+        haystack.includes(bigram)
+      ) {
+        seen.add(bigram);
+        score += 1;
+      }
+    }
+  }
+  return score;
+}
 
 export function simpleTokenOverlap(text: string, fileName: string): number {
   const haystack = text.normalize("NFKC").toLowerCase();
@@ -201,21 +230,32 @@ export function simpleTokenOverlap(text: string, fileName: string): number {
       score += 1;
     }
   }
-  for (const run of rawStem.match(/\p{Script=Han}{2,}/gu) ?? []) {
-    const chars = [...run];
-    for (let i = 0; i + 2 <= chars.length; i++) {
-      const bigram = chars[i]! + chars[i + 1]!;
-      if (
-        !COMMON_TOKENS.has(bigram) &&
-        !seen.has(bigram) &&
-        haystack.includes(bigram)
-      ) {
-        seen.add(bigram);
-        score += 1;
-      }
+  return score + hanBigramOverlap(rawStem, haystack, seen);
+}
+
+export function contextTokenOverlap(text: string, context?: string): number {
+  if (!context) return 0;
+  const haystack = text.normalize("NFKC").toLowerCase();
+  const stripped = context
+    .replace(/\[(?:email|phone|token|secret)\]/gi, " ")
+    .normalize("NFKC")
+    .toLowerCase();
+  const words = new Set(haystack.match(/[a-z0-9]+/g) ?? []);
+  const seen = new Set<string>();
+  let score = 0;
+  for (const w of stripped.match(/[a-z0-9]+/g) ?? []) {
+    if (
+      (w.length >= 4 || (w.length >= 3 && /\d/.test(w))) &&
+      !COMMON_TOKENS.has(w) &&
+      !CONTEXT_STOPWORDS.has(w) &&
+      !seen.has(w) &&
+      words.has(w)
+    ) {
+      seen.add(w);
+      score += 1;
     }
   }
-  return score;
+  return score + hanBigramOverlap(stripped, haystack, seen);
 }
 
 export interface Candidate {
@@ -271,7 +311,10 @@ export class LaneFEngine {
   // Keep passive events out of T0. They may inform T1 or explicitly authorized excerpts.
   readonly #recallPool: HotFilePool | undefined;
   readonly #workingSet: Pick<WorkingSet, "frontAgoMs"> | undefined;
-  readonly #t1CallsByScope = new Map<string, { starts: number[]; readyAt: number }>();
+  readonly #t1CallsByScope = new Map<
+    string,
+    { starts: number[]; readyAt: number; attempts: number }
+  >();
 
   constructor(deps: {
     clock: MainClock;
@@ -420,7 +463,8 @@ export class LaneFEngine {
       fresh: isFresh(file, now),
       working: isWorking(file),
       frontAgo: frontAgo(file) ?? Infinity,
-      overlap: simpleTokenOverlap(input.text, file.fileName),
+      nameOverlap: simpleTokenOverlap(input.text, file.fileName),
+      ctxOverlap: contextTokenOverlap(input.text, file.context),
       recency: Math.max(file.modifiedAtMs ?? 0, file.openedAtMs ?? 0, file.lastSeenMs),
     }));
 
@@ -428,10 +472,10 @@ export class LaneFEngine {
       !!input.anchor ||
       scored.some((s) => s.fresh) ||
       hasSendOrFileCue(input.text) ||
-      scored.some((s) => s.overlap > 0);
+      scored.some((s) => s.nameOverlap > 0 || s.ctxOverlap > 0);
     if (!admitted) return { kind: "abstain", reason: "no_evidence" };
 
-    // Priority: 1. working set (fresh / recently in front) -> 2. token overlap -> 3. recent fallback.
+    // Priority: 1. working set (fresh / recently in front) -> 2. filename overlap -> 3. context overlap -> 4. recent fallback.
     const ranked = scored.toSorted((a, b) => {
       if (a.working !== b.working) return a.working ? -1 : 1;
       if (a.working && b.working) {
@@ -439,8 +483,10 @@ export class LaneFEngine {
         if (a.frontAgo !== b.frontAgo) return a.frontAgo - b.frontAgo;
         return b.file.lastSeenMs - a.file.lastSeenMs;
       }
-      if (a.overlap > 0 !== b.overlap > 0) return a.overlap > 0 ? -1 : 1;
-      if (a.overlap !== b.overlap) return b.overlap - a.overlap;
+      if (a.nameOverlap > 0 !== b.nameOverlap > 0) return a.nameOverlap > 0 ? -1 : 1;
+      if (a.nameOverlap !== b.nameOverlap) return b.nameOverlap - a.nameOverlap;
+      if (a.ctxOverlap > 0 !== b.ctxOverlap > 0) return a.ctxOverlap > 0 ? -1 : 1;
+      if (a.ctxOverlap !== b.ctxOverlap) return b.ctxOverlap - a.ctxOverlap;
       return b.recency - a.recency || b.file.lastSeenMs - a.file.lastSeenMs;
     });
 
@@ -459,7 +505,8 @@ export class LaneFEngine {
       !candidates.some(
         (c) =>
           isFresh(c.file, postProbeNow) ||
-          simpleTokenOverlap(input.text, c.file.fileName) > 0
+          simpleTokenOverlap(input.text, c.file.fileName) > 0 ||
+          contextTokenOverlap(input.text, c.file.context) > 0
       )
     )
       return { kind: "abstain", reason: "no_evidence" };
@@ -477,16 +524,22 @@ export class LaneFEngine {
     this.#onT1Candidates?.(candidates);
     if (!this.#fileDecide) return { kind: "abstain", reason: "t1_unavailable" };
     const browser = input.anchor && BROWSER_BUNDLE_IDS.includes(input.appBundleId);
-    const at = browser ? this.#monotonicNow() : 0;
+    const at = this.#monotonicNow();
     const calls = this.#t1CallsByScope.get(input.scopeKey) ?? {
       starts: [],
       readyAt: 0,
+      attempts: 0,
     };
+    if (at < calls.readyAt) return { kind: "abstain", reason: "t1_scope_limit" };
     if (browser) {
-      if (at < calls.readyAt) return { kind: "abstain", reason: "t1_scope_limit" };
       calls.starts = calls.starts.filter((start) => at - start < THREAD_WINDOW_MS);
+    } else if (calls.attempts >= MAX_T1_ATTEMPTS_PER_SCOPE) {
+      return { kind: "abstain", reason: "t1_scope_limit" };
     }
-    if (calls.starts.length >= MAX_T1_CALLS_PER_SCOPE)
+    const scopeLimit = browser
+      ? MAX_BROWSER_T1_CALLS_PER_SCOPE
+      : MAX_T1_CALLS_PER_SCOPE;
+    if (calls.starts.length >= scopeLimit)
       return { kind: "abstain", reason: "t1_scope_limit" };
     const remaining = T1_BUDGET_MS - elapsedMs();
     if (remaining < T1_MIN_REMAINING_MS)
@@ -496,7 +549,15 @@ export class LaneFEngine {
     if (input.signal?.aborted) return { kind: "abstain", reason: "policy_changed" };
     if (!this.#governance.takeT1Call())
       return { kind: "abstain", reason: "t1_daily_limit" };
-    calls.starts.push(at);
+    const callToken = at;
+    calls.starts.push(callToken);
+    if (!browser) calls.attempts += 1;
+    const refundScopeCall = (throttle: boolean) => {
+      const idx = calls.starts.lastIndexOf(callToken);
+      if (idx >= 0) calls.starts.splice(idx, 1);
+      if (throttle && !browser)
+        calls.readyAt = this.#monotonicNow() + DESKTOP_T1_MIN_GAP_MS;
+    };
     if (browser) calls.readyAt = at + T1_BUDGET_MS + THREAD_COOLDOWN_MS;
     this.#t1CallsByScope.delete(input.scopeKey);
     this.#t1CallsByScope.set(input.scopeKey, calls);
@@ -524,6 +585,7 @@ export class LaneFEngine {
         ...frontAgoField(this.#workingSet?.frontAgoMs(file.path) ?? null),
         intent: fileDecideIntent(file.sources[file.sources.length - 1]),
         edge_match: file.sourceEdges.some((edge) => input.placeLabels.includes(edge)),
+        ...candidateContextField(file.context),
       })),
       remaining_budget_ms: Math.floor(remaining),
     };
@@ -546,14 +608,21 @@ export class LaneFEngine {
     if (browser) calls.readyAt = this.#monotonicNow() + THREAD_COOLDOWN_MS;
     input.signal?.removeEventListener("abort", abort);
     this.#telemetry.latency("f_t1_end_to_end", this.#monotonicNow() - started);
-    if (input.signal?.aborted) return { kind: "abstain", reason: "policy_changed" };
-    if (!response)
+    if (input.signal?.aborted) {
+      refundScopeCall(false);
+      return { kind: "abstain", reason: "policy_changed" };
+    }
+    if (!response) {
+      if (!browser || late) refundScopeCall(true);
       return late
-        ? { kind: "abstain", reason: "t1_no_answer", timedOut: true }
+        ? { kind: "abstain", reason: "t1_timeout", timedOut: true }
         : { kind: "abstain", reason: "t1_no_answer" };
+    }
     if (elapsedMs() > T1_BUDGET_MS) return { kind: "abstain", reason: "t1_late" };
-    if (!input.isGuardCurrent(input.guard))
+    if (!input.isGuardCurrent(input.guard)) {
+      refundScopeCall(false);
       return { kind: "abstain", reason: "context_moved" };
+    }
     const pick = /^c(\d)$/.exec(response.pick);
     const index = pick ? Number(pick[1]) : -1;
     if (
@@ -630,6 +699,17 @@ function frontAgoField(ms: number | null) {
   return ms === null ? {} : { front_ago_sec: Math.max(0, Math.floor(ms / 1000)) };
 }
 
+function candidateContextField(context?: string) {
+  if (!context) return {};
+  const clean = clipBytes(
+    redactSensitiveText(context)
+      .replace(/[\p{Cc}\s]+/gu, " ")
+      .trim(),
+    HOT_POOL_MAX_CONTEXT_BYTES
+  ).trim();
+  return clean ? { context: clean } : {};
+}
+
 function funnelStageOf(decision: LaneFDecision): FunnelStage {
   if (decision.kind === "show") return decision.via === "T1" ? "t1_shown" : "t0_direct";
   switch (decision.reason) {
@@ -647,6 +727,7 @@ function funnelStageOf(decision: LaneFDecision): FunnelStage {
     case "t1_below_threshold":
       return "t1_abstained";
     case "t1_late":
+    case "t1_timeout":
       return "t1_timeout";
     case "t1_no_answer":
       return decision.timedOut ? "t1_timeout" : "t1_no_answer";

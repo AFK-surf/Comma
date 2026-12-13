@@ -9,7 +9,9 @@
 //   read from their records (name, the receiver's `id` and `airDrop` TXT keys, addresses, port).
 // - NotchHost, MacAppsHost, OpenDropKit (AirDrop), Computer Use (`cua-driver` on Windows) and Blender: found by name in
 //   the package's `native/<os>/<arch>/` (as the Electron package lays them), on PATH, or where their installers put
-//   them. MacAppsHost answers MCP's JSON-RPC 2.0 a line at a time on its stdio (`mac-apps/engine.ts`: `serve`,
+//   them. The helpers that run as Comma's child under its macOS permissions (NotchHost, MacAppsHost,
+//   ProactiveFileCardHost, the Computer Use daemon: `Helper::bundled_only`) are found in the app bundle alone, as the Electron app's are
+//   (`native-paths.ts`): never on PATH, and by their variable only in a build that is not packed. MacAppsHost answers MCP's JSON-RPC 2.0 a line at a time on its stdio (`mac-apps/engine.ts`: `serve`,
 //   `initialize`, `notifications/initialized`, then the call): `helper_rpc` runs one such session and reads the call's
 //   answer.
 //
@@ -33,11 +35,23 @@ pub enum Helper {
   OpenDropKit
   ComputerUse
   Blender
+  ProactiveFileCardHost
+  ComputerUseDaemon
 }
 
 ///|
 pub fn all_helpers() -> Array[Helper] {
-  [Helper::Synch, Helper::Nearby, Helper::NotchHost, Helper::MacAppsHost, Helper::OpenDropKit, Helper::ComputerUse, Helper::Blender]
+  [
+    Helper::Synch,
+    Helper::Nearby,
+    Helper::NotchHost,
+    Helper::MacAppsHost,
+    Helper::OpenDropKit,
+    Helper::ComputerUse,
+    Helper::Blender,
+    Helper::ProactiveFileCardHost,
+    Helper::ComputerUseDaemon,
+  ]
 }
 
 ///|
@@ -51,6 +65,8 @@ pub fn Helper::name(self : Helper) -> String {
     Helper::OpenDropKit => "opendropkit"
     Helper::ComputerUse => "computer-use"
     Helper::Blender => "blender"
+    Helper::ProactiveFileCardHost => "proactive-file-card-host"
+    Helper::ComputerUseDaemon => "computer-use-daemon"
   }
 }
 
@@ -60,7 +76,11 @@ pub fn Helper::on(self : Helper, os : DesktopOs) -> Bool {
   match self {
     Helper::Synch | Helper::Blender => true
     Helper::Nearby => os != DesktopOs::Windows
-    Helper::NotchHost | Helper::MacAppsHost | Helper::OpenDropKit => os == DesktopOs::MacOS
+    Helper::NotchHost
+    | Helper::MacAppsHost
+    | Helper::OpenDropKit
+    | Helper::ProactiveFileCardHost
+    | Helper::ComputerUseDaemon => os == DesktopOs::MacOS
     Helper::ComputerUse => os == DesktopOs::Windows
   }
 }
@@ -77,7 +97,43 @@ pub fn Helper::programs(self : Helper, os : DesktopOs) -> Array[String] {
     Helper::OpenDropKit => ["opendropkit"]
     Helper::ComputerUse => ["cua-driver.exe"]
     Helper::Blender => [exe("blender"), "Blender"]
+    Helper::ProactiveFileCardHost => ["ProactiveFileCardHost"]
+    Helper::ComputerUseDaemon => ["CommaComputerUseDaemon", "CommaComputerUseHelper.app/Contents/MacOS/CommaComputerUseDaemon"]
   }
+}
+
+///|
+/// Whether it is looked for in the app bundle alone on `os`: a program run as Comma's child takes Comma's macOS
+/// permissions (Accessibility, Screen Recording, Calendars, Apple Events), so one found on PATH, or named by a variable
+/// another program of this account could set, would run with them. Only a build that is not packed (`resources` "")
+/// takes its variable.
+pub fn Helper::bundled_only(self : Helper, os : DesktopOs) -> Bool {
+  os == DesktopOs::MacOS && self.needs_macos_14()
+}
+
+///|
+/// Whether it needs macOS 14 (its Swift package's `.macOS(.v14)`) while the app keeps macOS 13.
+pub fn Helper::needs_macos_14(self : Helper) -> Bool {
+  match self {
+    Helper::NotchHost | Helper::MacAppsHost | Helper::ProactiveFileCardHost | Helper::ComputerUseDaemon => true
+    _ => false
+  }
+}
+
+///|
+/// Whether `resources` is a macOS app bundle's resources (`<name>.app/Contents/Resources`, or as `resources_dir` says it,
+/// `<name>.app/Contents/MacOS/../Resources`).
+pub fn mac_bundle_resources(resources : String) -> Bool {
+  let mut r = resources
+  while r.length() > 1 && r.code_unit_at(r.length() - 1) == 0x2F {
+    r = r.slice(0, r.length() - 1)
+  }
+  for tail in [".app/Contents/Resources", ".app/Contents/MacOS/../Resources"] {
+    if r.length() > tail.length() && r.ends_with(tail) {
+      return true
+    }
+  }
+  false
 }
 
 ///|
@@ -110,11 +166,11 @@ pub fn Helper::guide(self : Helper) -> String {
   match self {
     Helper::Synch => comma_app::en_zh("Comes with Comma's package; reinstall Comma to restore it, or set COMMA_HELPER_SYNCH to its path.", "随 Comma 安装包提供，重新安装 Comma 即可恢复，或用 COMMA_HELPER_SYNCH 指向其路径。")
     Helper::Nearby => comma_app::en_zh("Install Avahi (avahi-utils) to find Comma nearby.", "安装 Avahi（avahi-utils）以发现附近的 Comma。")
-    Helper::NotchHost => comma_app::en_zh("Not bundled with Comma Pion; set COMMA_HELPER_NOTCH if using a custom helper.", "纯 Pion 安装包不包含旧版 NotchHost；如需自定义 helper，请设置 COMMA_HELPER_NOTCH。")
-    Helper::MacAppsHost => comma_app::en_zh("Comes with Comma's macOS package; reinstall Comma to restore it, or set COMMA_HELPER_MAC_APPS to its path.", "随 Comma 的 macOS 安装包提供，重新安装 Comma 即可恢复，或用 COMMA_HELPER_MAC_APPS 指向其路径。")
+    Helper::NotchHost | Helper::MacAppsHost => comma_app::en_zh("Comes with Comma's macOS package; reinstall Comma to restore it.", "随 Comma 的 macOS 安装包提供，重新安装 Comma 即可恢复。")
     Helper::OpenDropKit => comma_app::en_zh("Comes with Comma's macOS package; reinstall Comma to restore it, or set COMMA_HELPER_OPENDROPKIT to its path.", "随 Comma 的 macOS 安装包提供，重新安装 Comma 即可恢复，或用 COMMA_HELPER_OPENDROPKIT 指向其路径。")
     Helper::ComputerUse => comma_app::en_zh("Comes with Comma's Windows package (Cua Driver); reinstall Comma to restore it, or set COMMA_HELPER_COMPUTER_USE to its path.", "随 Comma 的 Windows 安装包（Cua Driver）提供，重新安装 Comma 即可恢复，或用 COMMA_HELPER_COMPUTER_USE 指向其路径。")
     Helper::Blender => comma_app::en_zh("Install Blender from blender.org, or set COMMA_HELPER_BLENDER to its program.", "从 blender.org 安装 Blender，或用 COMMA_HELPER_BLENDER 指向其程序。")
+    Helper::ProactiveFileCardHost | Helper::ComputerUseDaemon => comma_app::en_zh("Comes with Comma's macOS package; reinstall Comma to restore it.", "随 Comma 的 macOS 安装包提供，重新安装 Comma 即可恢复。")
   }
 }
 
@@ -138,8 +194,8 @@ pub fn HelperIssue::code(self : HelperIssue) -> String {
 }
 
 ///|
-/// The minimum Darwin kernel major version MacAppsHost requires (`Package.swift` targets `.macOS(.v14)` == Darwin 23;
-/// the main desktop app targets macOS 13.0 == Darwin 22).
+/// The minimum Darwin kernel major version the macOS 14 helpers require (`Helper::needs_macos_14`: their `Package.swift`
+/// targets `.macOS(.v14)` == Darwin 23; the main desktop app targets macOS 13.0 == Darwin 22).
 pub let MAC_APPS_MIN_DARWIN_MAJOR : Int = 23
 
 ///|
@@ -184,15 +240,39 @@ pub fn Helper::env_name(self : Helper) -> String {
     Helper::OpenDropKit => "COMMA_HELPER_OPENDROPKIT"
     Helper::ComputerUse => "COMMA_HELPER_COMPUTER_USE"
     Helper::Blender => "COMMA_HELPER_BLENDER"
+    Helper::ProactiveFileCardHost => "COMMA_HELPER_PROACTIVE_FILE_CARD_HOST"
+    Helper::ComputerUseDaemon => "COMMA_HELPER_COMPUTER_USE_DAEMON"
   }
 }
 
 ///|
 /// Where to look for `h` on `os`, in order: what `env` names, the package's native directory (`resources`), PATH's
 /// directories, its installers' places. An inheriting Windows build (`inherit`) keeps Computer Use where the Electron app
-/// did, and it is looked for there alone (`inherited_computer_use_path`).
+/// did, and it is looked for there alone (`inherited_computer_use_path`). A helper found in the bundle alone
+/// (`Helper::bundled_only`) is looked for in the app bundle's `native/darwin/<arch>/` and `native/macos/` (the Electron
+/// app's place for it, `native-paths.ts`) and nowhere else; its variable is taken only where the program is not packed
+/// (`resources` ""), and a `resources` that is not an app bundle's gives none.
 pub fn helper_candidates(h : Helper, os : DesktopOs, env : String, resources : String, arch : String, path : String, inherit~ : Bool = false) -> Array[String] {
   let out : Array[String] = []
+  if h.bundled_only(os) {
+    if resources == "" {
+      if env != "" {
+        out.push(env)
+      }
+      return out
+    }
+    if !mac_bundle_resources(resources) {
+      return out
+    }
+    let arches = if arch != "" { [arch] } else { ["arm64", "x64"] }
+    for p in h.programs(os) {
+      for a in arches {
+        out.push(resources + "/native/darwin/" + a + "/" + p)
+      }
+      out.push(resources + "/native/macos/" + p)
+    }
+    return out
+  }
   if env != "" {
     out.push(env)
   }
@@ -246,13 +326,13 @@ pub fn inherited_computer_use_path(resources : String) -> String {
 
 ///|
 /// The helper probed among `candidates` (`exists` the file system's answer): found at the first that is there, else
-/// missing and why. On macOS, `darwin_major` (from `uname -r`) gates `MacAppsHost` (`minos 14.0`, Darwin 23+) while
-/// the main app keeps macOS 13.0 support. On the desk worker: no words made here.
+/// missing and why. On macOS, `darwin_major` (from `uname -r`) gates the macOS 14 helpers (`Helper::needs_macos_14`:
+/// `minos 14.0`, Darwin 23+) while the main app keeps macOS 13.0 support. On the desk worker: no words made here.
 pub fn probe_helper(h : Helper, os : DesktopOs, candidates : Array[String], exists : (String) -> Bool, darwin_major~ : Option[Int] = None) -> HelperState {
   if !h.on(os) {
     return HelperState::Missing(HelperIssue::NotForThisSystem)
   }
-  if h == Helper::MacAppsHost && os == DesktopOs::MacOS {
+  if h.needs_macos_14() && os == DesktopOs::MacOS {
     match darwin_major {
       Some(v) if v < MAC_APPS_MIN_DARWIN_MAJOR => return HelperState::Missing(HelperIssue::RequiresMacOS14)
       _ => ()

@@ -272,3 +272,105 @@ test "R4 E2E: location card Always preserves native sample_ts_ms in the next out
     "next POST after Always card must preserve native CLLocation.timestamp read_at: " + msg_body,
   )
 }
+
+test "Automatic location answers batch pending ids, wait for a grant and retry failures only on a new update" {
+  let (h, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"},{\"id\":\"ws_2\",\"group_id\":\"g_2\",\"name\":\"Team\",\"status\":\"ready\"}]}")
+  let reads : Array[Int] = []
+  b.on_location_requests(fn(id : Int) { reads.push(id); true })
+  let grant = fn(status : comma_app_state::PermStatus) {
+    let hp = b.model.host_permissions.get()
+    b.act(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..hp, location: status }))
+    settle()
+  }
+  let path = comma_protocol::location_requests_events_path()
+  let snapshot = fn(rows : String) {
+    debug_assert(h.stream_push(path, "event: snapshot\ndata: {\"data\":[" + rows + "]}\n\n"), "account stream")
+    settle()
+  }
+  let a = "{\"id\":\"a\",\"group_id\":\"g_1\",\"conversation_id\":\"other\",\"status\":\"pending\"}"
+  let both = a + ",{\"id\":\"b\",\"group_id\":\"g_1\",\"conversation_id\":\"other\",\"status\":\"pending\"}"
+  let all = both + ",{\"id\":\"c\",\"group_id\":\"g_2\",\"conversation_id\":\"team\",\"status\":\"pending\"}"
+  let pos = Some(comma_protocol::ClientLocation::{ latitude: 31.1, longitude: 121.1, accuracy_m: Some(5.0), read_at: "2026-12-09T15:10:00Z" })
+  let prefix = "/v1/comma/groups/g_1/conversations/other/requests/"
+  b.location_share_resolved(true, false, None)
+  grant(comma_app_state::PermStatus::PermUnknown)
+  snapshot(all)
+  grant(comma_app_state::PermStatus::PermDenied)
+  debug_assert(reads.length() == 0, "no read before a grant")
+  grant(comma_app_state::PermStatus::PermGranted)
+  snapshot(all)
+  debug_assert(reads.length() == 1, "one read for both pending ids even on replay")
+  b.answer_location_requests(reads[0], None)
+  settle()
+  debug_assert(reads.length() == 1, "no hot retry")
+  snapshot(all)
+  debug_assert(reads.length() == 2, "retry on the next feed update")
+  b.answer_location_requests(reads[1], pos)
+  snapshot(all)
+  debug_assert(reads.length() == 2 && h.has_request("POST", prefix + "a/location") && h.has_request("POST", prefix + "b/location"), "one answer per request")
+  debug_assert(!h.has_request("POST", "/v1/comma/groups/g_2/conversations/team/requests/") && !h.stream_open(prefix + "events"), "no other workspace or per-chat subscription")
+  snapshot("")
+  snapshot(a)
+  debug_assert(reads.length() == 3, "id eligible after leaving the list")
+  snapshot("")
+  b.answer_location_requests(reads[2], pos)
+  snapshot(a)
+  debug_assert(reads.length() == 4, "a settled request is dropped while reading")
+  b.act(comma_app_state::AppAction::SetLocationSharing(false))
+  settle()
+  debug_assert(!h.stream_open(path), "turning sharing off closes the account stream")
+  b.answer_location_requests(reads[3], pos)
+  b.location_share_resolved(true, false, None)
+  snapshot(a)
+  debug_assert(reads.length() == 5, "sharing restarted")
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  settle()
+  debug_assert(b.location_context().1 == "ws_2", "switched while reading")
+  b.location_share_resolved(true, false, None)
+  snapshot(a)
+  b.answer_location_requests(reads[4], pos)
+  let mut posts = 0
+  for r in h.sent {
+    if r.req.path.starts_with(prefix) && r.req.method == "POST" { posts = posts + 1 }
+  }
+  debug_assert(posts == 2 && reads.length() == 5, "no stale answers even when sharing is enabled in both workspaces")
+}
+
+test "Automatic location answers leave an open card usable on failure and update it on success" {
+  let (h, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}")
+  let reads : Array[Int] = []
+  b.on_location_requests(fn(id : Int) { reads.push(id); true })
+  let hp = b.model.host_permissions.get()
+  b.act(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..hp, location: comma_app_state::PermStatus::PermGranted }))
+  b.location_share_resolved(true, false, None)
+  h.cmd(.OpenChat("g_1", "r_1"))
+  h.cmd(.WatchRequests("g_1", "r_1"))
+  let path = "/v1/comma/groups/g_1/conversations/r_1/requests/"
+  let pos = Some(comma_protocol::ClientLocation::{ latitude: 1.0, longitude: 2.0, accuracy_m: None, read_at: "2026-12-09T15:10:00Z" })
+  let cards = fn() { h.core.chat_cards("r_1") }
+  for i, status in [409, 503, 200] {
+    let id = "rq" + i.to_string()
+    let card = "{\"id\":\"" + id + "\",\"type\":\"location\",\"location\":{\"reason\":\"Nearby\"},"
+    debug_assert(h.stream_push(path + "events", "event: request\ndata: " + card + "\"status\":\"pending\"}\n\n"), "open card")
+    debug_assert(h.stream_push(comma_protocol::location_requests_events_path(), "event: request\ndata: {\"id\":\"" + id + "\",\"group_id\":\"g_1\",\"conversation_id\":\"r_1\",\"status\":\"pending\"}\n\n"), "own request")
+    settle()
+    debug_assert(reads.length() == i + 1 && cards().requests.length() == i + 1, "one read per pending card")
+    b.answer_location_requests(reads[i], pos)
+    debug_assert(cards().requests_busy.length() == 0, "a background read never takes the card's busy state")
+    if status == 503 {
+      h.cmd(.DeclineRequest("g_1", "r_1", id))
+      debug_assert(h.has_request("POST", path + id + "/decline"), "manual decline can start during automatic answer")
+    }
+    let reply = if status == 200 { card + "\"status\":\"completed\",\"outcome\":\"shared\"}" } else { "{\"error\":\"unavailable\"}" }
+    debug_assert(h.respond("POST", path + id + "/location", status, reply), "automatic answer")
+    settle()
+    let after = cards()
+    debug_assert(after.request_error.is_none() && after.request_failures.length() == 0, "no card error from a background answer")
+    debug_assert(after.requests_busy.contains(id) == (status == 503), "only a manual action owns busy")
+    if status == 503 {
+      let _ = h.respond("POST", path + id + "/decline", 200, card + "\"status\":\"cancelled\"}")
+    } else if status == 200 {
+      debug_assert(after.requests[0].id == id && after.requests[0].outcome == Some("shared"), "receipt without another stream event")
+    }
+  }
+}

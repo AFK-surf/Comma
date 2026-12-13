@@ -761,6 +761,31 @@ pub fn Bridge::confirmed_team_workspace_ids(self : Bridge) -> Option[Array[Strin
   }
 }
 
+///|
+/// The signed-in user id and workspace ids allowed to connect local computers (`Core::workspace_local_computers`)
+/// confirmed by a live `GET /workspaces` answer under the current session (`Some((user_id, []))` when none remain);
+/// `None` when signed out, switched to a new account/lease, or before a live workspaces response succeeds (cached
+/// workspaces never count).
+pub fn Bridge::confirmed_local_computer_workspaces(self : Bridge) -> Option[(String, Array[String])] {
+  if !self.signed_in || !self.ports.core.workspaces_answered() {
+    return None
+  }
+  let user_id = match self.ports.core.session().phase {
+    comma_protocol::SessionPhase::SignedIn(p, _) => p.user_id
+    _ => ""
+  }
+  if user_id == "" {
+    return None
+  }
+  let ids : Array[String] = []
+  for w in self.ports.core.workspaces() {
+    if self.ports.core.workspace_local_computers(w.id) {
+      ids.push(w.id)
+    }
+  }
+  Some((user_id, ids))
+}
+
 // (`drive/index.ts` `#loadNode`, `#enroll`: Drive shown in a workspace that uses this device's node and the node ready:
 // told to the core, which looks at it once for each sign-in; the zone its enrollment gets set on the node)
 fn Bridge::drive_node_enroll(self : Bridge, ws : String) -> Unit {

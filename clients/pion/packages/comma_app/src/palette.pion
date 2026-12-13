@@ -218,19 +218,20 @@ fn row_look(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, wo
   }
 }
 
-// (a palette row: its 20 glyph `mt-xxs text-fg-tertiary` (lit fg-secondary), its title `text-sm font-regular
-// text-sidebar-text-primary` (lit text-primary) over its subtitle `text-xs text-sidebar-text-tertiary` (`flex-col
-// gap-xs`), its meta `text-sm text-quaternary` or its keycaps; lit (`bg-sidebar-bg-item`) as the model's lit row is,
-// by the keys or the pointer, over `duration-[50ms]`)
+// (a palette row: its 20 glyph aligned to the first line's 20 band `text-fg-tertiary` (lit fg-secondary), its title
+// `text-sm font-regular text-sidebar-text-primary` (lit text-primary) over its subtitle `text-xs
+// text-sidebar-text-tertiary` (`flex-col gap-xs`), its meta `text-sm text-quaternary` or its keycaps; lit
+// (`bg-sidebar-bg-item`) as the model's lit row is, by the keys or the pointer, over `duration-[50ms]`)
 fn palette_row(parent : view::View, m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, look : RowLook, lit : () -> Bool, pointed : () -> Unit, left : () -> Unit) -> view::View {
-  plain_button(parent, fn() { look.title }, fn() { palette_choose(m, e) }, fn(r : view::View) {
+  // (its own ground is the lit one: no hover ground of the plain button's under it)
+  plain_button(parent, fn() { look.title }, fn() { palette_choose(m, e) }, hover_ground=false, fn(r : view::View) {
     let shown = comma_ui::eased_by(r, lit, 50.0, comma_tokens::ease_smooth_out)
     let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_lg))
     .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, shown.shown(r)) }))
     let _ = r.on_pointer_moved(pointed)
-    r.reacts(fn() { r.pointed() }, fn(on : Bool) { if !on { left() } }, at_start=false)
+    r.reacts(fn() { r.pointed() || r.pointed_in() }, fn(on : Bool) { if !on { left() } }, at_start=false)
     let _ = r.box(fn(slot : view::View) -> Unit {
-      let _ = slot.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = slot.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
       match look.status {
         Some(st) => { let _ = status_glyph_node(slot, st, comma_tokens::space_2xl) }
         None => { let _ = comma_ui::icon_node(slot, ic(look.icon), comma_tokens::space_2xl, fn() { let c = comma_ui::colors(); if lit() { c.fg_secondary } else { c.fg_tertiary } }) }
@@ -387,11 +388,14 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
             _ => ()
           }
         }
+        // (the list's pointer state let go: its Task's wait and the row it lit without showing; the list sets it)
+        let cancel_pointer : Array[() -> Unit] = [fn() {  }]
         // (the keys light a row and show its Task, bringing it into sight: ↑ ↓ round past either end, Home and End
-        // the first and last, Ctrl+N and Ctrl+P as ↓ and ↑)
+        // the first and last, Ctrl+N and Ctrl+P as ↓ and ↑; what the pointer lit is let go, never given back after)
         let light = fn(i : Int) {
           let all = signals::untracked(fn() { rows() })
           if i >= 0 && i < all.length() {
+            cancel_pointer[0]()
             m.act(comma_app_state::AppAction::PaletteLight(i, all[i].task()))
             reveal(i)
           }
@@ -460,18 +464,19 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
           Some(t) => { let _ = o.focus_opens(t) }
           None => ()
         }
-        // (the list beside the preview: `padding-inline md xl`, the split `384px 1fr` with `column-gap xl`)
+        // (the list beside the preview: symmetric `padding-inline md` when single-column, `md xl` when split `384px 1fr` with `column-gap xl`)
         let _ = d.box(fn(body : view::View) -> Unit {
-          let _ = body.alpha(view::Live::By(fn() { fg_alpha(e.shown(d)) })).fill().row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_xl, 0.0)))
-          let split = fn() { m.window.get().0 >= palette_preview_min_width }
+          let split = fn() { m.window.get().0 >= palette_preview_min_width && preview_task(m) != "" }
           let shows = fn() {
             let words = match m.palette.get() { Some(p) => p.query; None => "" }
             comma_app_state::palette_shows(words, palette_groups_now(m), m.more.palette_found.get())
           }
+          let showing_split = fn() { split() && shows() == comma_app_state::PaletteShows::PaletteRows }
+          let _ = body.alpha(view::Live::By(fn() { fg_alpha(e.shown(d)) })).fill().row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::By(fn() { (comma_tokens::space_md, 0.0, if showing_split() { comma_tokens::space_xl } else { comma_tokens::space_md }, 0.0) }))
           let _ = body.box(fn(col : view::View) -> Unit {
             let _ = col.fill()
             // (split: the list's 384 column, fixed; else all of the row)
-            let _ = col.basis(view::Live::By(fn() { Some(if split() && shows() == comma_app_state::PaletteShows::PaletteRows { palette_list_width } else { 0.0 }) })).grow(view::Live::By(fn() { if split() && shows() == comma_app_state::PaletteShows::PaletteRows { 0.0 } else { 1.0 } })).shrink(view::Live::By(fn() { if split() && shows() == comma_app_state::PaletteShows::PaletteRows { 0.0 } else { 1.0 } }))
+            let _ = col.basis(view::Live::By(fn() { Some(if showing_split() { palette_list_width } else { 0.0 }) })).grow(view::Live::By(fn() { if showing_split() { 0.0 } else { 1.0 } })).shrink(view::Live::By(fn() { if showing_split() { 0.0 } else { 1.0 } }))
             col.switch_by(fn() { (palette_groups_now(m), shows(), palette_words(m)) }, fn(lv : view::View, now : (Array[comma_app_state::PaletteGroup], comma_app_state::PaletteShows, String)) -> Unit {
               let (groups, state, words) = now
               let _ = lv.fill()
@@ -518,9 +523,11 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
                 }
               })
               // (the pointer: the row it moves onto lit at once; its Task shown in the preview once the pointer rests
-              // there `pointerIntent` long, unless the keys lit another meanwhile; leaving before then gives the lit row
-              // back to the preview's Task's)
+              // there `pointerIntent` long, unless the keys lit another meanwhile. Leaving a row stops its wait only: the
+              // 2 px between rows and the group headings are still the list. Leaving the list before the wait is over
+              // gives the lit row back to the preview's Task's (handlePointerIntentCancel))
               let pending : Array[Option[(Int, () -> Unit)]] = [None]
+              let uncommitted : Array[Option[Int]] = [None]
               let cancel_pending = fn() {
                 match pending[0] {
                   Some((_, stop)) => stop()
@@ -528,7 +535,15 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
                 }
                 pending[0] = None
               }
-              let _ = lv.owns(cancel_pending)
+              cancel_pointer[0] = fn() {
+                cancel_pending()
+                uncommitted[0] = None
+              }
+              let _ = lv.owns(fn() {
+                cancel_pending()
+                uncommitted[0] = None
+                cancel_pointer[0] = fn() {  }
+              })
               let point = fn(i : Int, rv : view::View) {
                 let at = match signals::untracked(fn() { m.palette.get() }) { Some(p) => p.active; None => 0 }
                 match pending[0] {
@@ -539,9 +554,11 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
                   m.act(comma_app_state::AppAction::PalettePoint(i))
                 }
                 cancel_pending()
+                uncommitted[0] = Some(i)
                 let task = flat[i].task()
                 let stop = ui::after(rv, comma_tokens::ms_pointer_intent, fn() {
                   pending[0] = None
+                  uncommitted[0] = None
                   let now = match signals::untracked(fn() { m.palette.get() }) { Some(p) => p.active; None => -1 }
                   if now == i && task != "" {
                     m.act(comma_app_state::AppAction::PalettePreview(task))
@@ -549,36 +566,41 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
                 })
                 pending[0] = Some((i, stop))
               }
-              let left = fn(i : Int) {
+              let left_row = fn(i : Int) {
                 match pending[0] {
-                  Some((j, _)) =>
-                    if j == i {
-                      cancel_pending()
+                  Some((j, _)) => if j == i { cancel_pending() }
+                  None => ()
+                }
+              }
+              let left_list = fn() {
+                cancel_pending()
+                match uncommitted[0] {
+                  Some(i) => {
+                    uncommitted[0] = None
+                    let at = match signals::untracked(fn() { m.palette.get() }) { Some(p) => p.active; None => 0 }
+                    if at == i {
                       let shown = signals::untracked(fn() { m.more.palette_preview.get() })
                       let all = signals::untracked(fn() { rows() })
-                      let at = match signals::untracked(fn() { m.palette.get() }) { Some(p) => p.active; None => 0 }
-                      if at == i {
-                        // (handlePointerIntentCancel: the lit row goes back to the Task the preview shows)
-                        let back = comma_app_state::palette_preview(all, shown)
-                        for x, r in all {
-                          if back != "" && r.task() == back {
-                            m.act(comma_app_state::AppAction::PalettePoint(x))
-                            break
-                          }
+                      let back = comma_app_state::palette_preview(all, shown)
+                      for x, r in all {
+                        if back != "" && r.task() == back {
+                          m.act(comma_app_state::AppAction::PalettePoint(x))
+                          break
                         }
                       }
                     }
+                  }
                   None => ()
                 }
               }
               let area = comma_ui::scroll_area_node(lv, fn(s : view::View) {
-                let _ = s.padding(view::Live::Is((0.0, 0.0, comma_tokens::space_lg, 0.0)))
+                let _ = s.padding(view::Live::By(fn() { (0.0, 0.0, if showing_split() { comma_tokens::space_lg } else { 0.0 }, 0.0) }))
                 let mut n = 0
                 for g in groups {
                   let start = n
                   n += g.entries.length()
                   let _ = s.box(fn(gv : view::View) -> Unit {
-                    let _ = gv.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_xxs))
+                    let _ = gv.padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_xxs))
                     group_heads.set(start, gv)
                     let _ = gv.box(fn(h : view::View) -> Unit {
                       let _ = h.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_sm)))
@@ -595,7 +617,7 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
                           Some(v) => point(at, v)
                           None => ()
                         }
-                      }, fn() { left(at) })
+                      }, fn() { left_row(at) })
                       holder[0] = Some(rv)
                       row_views.set(at, rv)
                       i += 1
@@ -603,10 +625,13 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
                   })
                 }
               }, label=msg("search_palette_results"), scroll=list)
+              // (the list's whole box is the list's: the gaps between rows and the headings point at it)
+              let _ = area.points(view::Live::Is(true))
+              area.reacts(fn() { area.pointed() || area.pointed_in() }, fn(inside : Bool) { if !inside { left_list() } }, at_start=false)
               list_area[0] = Some(area)
             })
           })
-          body.show(fn() { split() && shows() == comma_app_state::PaletteShows::PaletteRows }, fn(pv : view::View) -> Unit {
+          body.show(showing_split, fn(pv : view::View) -> Unit {
             let _ = pv.fill().margin(view::Live::Is((0.0, comma_tokens::space_md, 0.0, comma_tokens::space_lg)))
             pv.switch_by(fn() { preview_task(m) }, fn(box : view::View, id : String) -> Unit {
               let _ = box.fill()

@@ -134,8 +134,8 @@ test "parity gate: Home's task panel sits 8 over the composer, their left edges 
     let gap = shell_top - (py + ph)
     debug_assert(gap >= 6.0 && gap <= 10.0, "the task panel's foot to the composer's top: \{gap} (React: 8, margin-block-end md), chat of \{chat.length()}")
     debug_assert((px - shell_left).abs() < 0.5, "the panel and the composer start at one left edge: \{px} vs \{shell_left}")
-    // (3-column Home at 1440px: left rail 300 + seam 16 = 316px right of old 2-column 140/145 -> panel 456, Add attachment 461)
-    debug_assert(px == 456.0 && ax == 461.0, "React's left edges: panel \{px} (456), Add attachment \{ax} (461)")
+    // (2-column Home at 1440px without permanently docked right deck rail: panel 570, Add attachment 575)
+    debug_assert(px == 570.0 && ax == 575.0, "2-column Home left edges: panel \{px} (570), Add attachment \{ax} (575)")
     t.dispose()
   }
 }
@@ -316,7 +316,7 @@ test "parity gate: Reply opens the message's thread over a dimmed transcript; th
   t.dispose()
 }
 
-test "parity gate: a briefing card in To decide has its source, its quote, Ask Comma and the three round actions (HomeFirstPrinciples)" {
+test "parity gate: a briefing card in HomeReel has its source, its quote, Ask Comma, Leave it, and Tell Comma (HomeFirstPrinciples #7112)" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = gate_page(m)
   let row = fn(id : String, title : String, text : String, url : String) -> comma_app_state::RoutineItem {
@@ -332,29 +332,14 @@ test "parity gate: a briefing card in To decide has its source, its quote, Ask C
     ],
   }))
   t.run_for(400.0)
-  debug_assert(gate_shows(t, "2") && gate_shows(t, "Review the next mock issue") && gate_shows(t, "Review COMMA-NEXT") && gate_shows(t, "Custom CRM"), "the cards, their count and words: \{gate_words(t).join(" | ")}")
-  debug_assert(t.query(view::Role::Button, label="Open in Linear") is Some(_) && t.query(view::Role::Button, label="Open in Custom CRM") is None, "a source with its link opens it; one without is a label")
-  debug_assert(t.all(view::Role::Button, label=msg("home_review_action_start_task")).length() == 2, "Ask Comma on each")
-  for k in [msg("home_review_edit_in_chat"), msg("home_review_snooze"), "Mark as done"] {
-    let bs = t.all(view::Role::Button, label=k)
-    debug_assert(bs.length() == 2, "\{k} on each card:\n\{gate_dump(t)}")
-    let (_x, _y, w, h) = bs[0].rect
-    debug_assert(w == 32.0 && h == 32.0, "\{k}: a 32 round action, \{w}x\{h}")
-  }
-  // (the actions on Ask Comma's line, at the card's end)
-  let (ax, ay, _aw, ah) = t.all(view::Role::Button, label=msg("home_review_action_start_task"))[0].rect
-  let (cx, cy, _cw, ch) = t.all(view::Role::Button, label="Mark as done")[0].rect
-  debug_assert((ay + ah / 2.0 - (cy + ch / 2.0)).abs() < 0.5 && cx > ax + 200.0, "one footer line, the round actions at its end")
-  // (Edit in chat stages its prompt as a tile in Home's composer, its words left as they are; Remind later takes the
-  // card away for now)
-  let (ex, ey, ew, eh) = t.all(view::Role::Button, label=msg("home_review_edit_in_chat"))[0].rect
-  t.tap(ex + ew / 2.0, ey + eh / 2.0)
-  t.run_for(200.0)
-  debug_assert(m.snippets_for("home").length() == 1 && m.snippets_for("home")[0].text == "Look into Review the next mock issue", "its prompt staged in Home's composer:\n\{gate_dump(t)}")
-  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_show_in_text_field_named", args=[("name", "Look into Review the next mock issue")])) is Some(_), "its tile")
-  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SnoozeReview("routine:r2", m.clock.get() + 3600000L)))
+  t.click(view::Role::Button, label=greeting_subtitle(m))
   t.run_for(400.0)
-  debug_assert(!gate_shows(t, "Team follow-ups") && gate_shows(t, "1"), "snoozed: gone till later, the count follows")
+  debug_assert(gate_shows(t, "Review the next mock issue") && gate_shows(t, "Review COMMA-NEXT"), "first card in HomeReel: \{gate_words(t).join(" | ")}")
+  debug_assert(t.query(view::Role::Button, label="Open in Linear") is Some(_), "a source with its link opens it")
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_action_start_task")) is Some(_), "Ask Comma on card")
+  debug_assert(t.query(view::Role::Button, label=msg("home_deck_action_done")) is Some(_), "Leave it on card")
+  debug_assert(t.query(view::Role::TextField, label=en_zh("Tell Comma…", "对 Comma 说点什么…")) is Some(_), "inline Tell Comma field on card")
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_snooze")) is None, "no Snooze button (#7112)")
   t.dispose()
 }
 
@@ -391,13 +376,12 @@ test "parity gate: the browser's sign-in is LegacyLoginScreen's: Sign in to Comm
   td.dispose()
 }
 
-test "parity gate: the empty deck's Connect apps opens Plugins; Invite member sends the core's invite" {
+test "parity gate: Connect apps opens Plugins; Invite member sends the core's invite" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = gate_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "empty" }))
   t.run_for(400.0)
-  debug_assert(gate_shows(t, msg("recommendations_empty")), "no source: the empty briefing's words: \{gate_words(t).join(" | ")}")
-  let connect_btns = t.all(view::Role::Button, label=msg("recommendations_connect_apps"))
+  let connect_btns = t.all(view::Role::Button, label=msg("home_daily_connect_action"))
   debug_assert(connect_btns.length() >= 1, "Connect apps button present")
   let (cbx, cby, cbw, cbh) = connect_btns[connect_btns.length() - 1].rect
   t.tap(cbx + cbw / 2.0, cby + cbh / 2.0)

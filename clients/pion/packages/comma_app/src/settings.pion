@@ -30,6 +30,7 @@ fn tab_icon(t : comma_app_state::SettingsTab) -> comma_icons::Icon {
     comma_app_state::SettingsTab::UsageBilling => ic("CreditCard2Icon")
     comma_app_state::SettingsTab::Meeting => ic("VideoIcon")
     comma_app_state::SettingsTab::Briefing => ic("ShapesPlusXSquareCircleIcon")
+    comma_app_state::SettingsTab::Proactivity => ic("SparklesIcon")
     comma_app_state::SettingsTab::Channels => ic("ChainLink3Icon")
     comma_app_state::SettingsTab::Browser => ic("GlobeIcon")
     comma_app_state::SettingsTab::Labels => ic("TagLabelIcon")
@@ -68,6 +69,7 @@ fn tab_label(t : comma_app_state::SettingsTab) -> String {
     comma_app_state::SettingsTab::UsageBilling => msg("settings_usage_billing")
     comma_app_state::SettingsTab::Meeting => msg("settings_meeting")
     comma_app_state::SettingsTab::Briefing => msg("settings_recommendations")
+    comma_app_state::SettingsTab::Proactivity => msg("settings_proactivity")
     comma_app_state::SettingsTab::Channels => msg("settings_channels")
     comma_app_state::SettingsTab::Browser => msg("settings_browser")
     comma_app_state::SettingsTab::Labels => msg("settings_labels")
@@ -1177,9 +1179,9 @@ fn models_category(c : view::View, f : Frame) -> Unit {
   // (the provider profiles, off ones included: each its mark, name and plan, its quota left, what needs the person or
   // that it is off; pressed, its page; Add provider profile opens its dialog)
   let _ = c.box(fn(sec : view::View) -> Unit {
-    sec.switch_by(fn() { if listed() { match mv.get() { Some(v) => Some(v.profiles); None => None } } else { None } }, fn(s : view::View, shown : Option[Array[comma_app_state::ProfileRow]]) -> Unit {
+    sec.switch_by(fn() { if listed() { match mv.get() { Some(v) => Some((v.profiles, v.more_profiles)); None => None } } else { None } }, fn(s : view::View, shown : Option[(Array[comma_app_state::ProfileRow], Bool)]) -> Unit {
       section(s, msg("settings_providers_profiles"), fn(card : view::View) {
-        let profiles = match shown {
+        let (profiles, more) = match shown {
           Some(ps) => ps
           None => {
             models_waiting(card, m, failed, msg("settings_providers_profiles"))
@@ -1220,6 +1222,12 @@ fn models_category(c : view::View, f : Frame) -> Unit {
                 let _ = words_node(b, fn() { ch }, comma_tokens::type_micro, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
               })
             }
+          })
+        }
+        // (another page of profiles, after them: `models.profiles.more`)
+        if more {
+          row(card, msg("settings_providers_more_profiles"), "", fn(x : view::View) {
+            row_button(x, fn() { msg("settings_providers_more_profiles") }, fn() { act_do(m, comma_app_state::SettingsCmd::MoreProfiles) })
           })
         }
         row(card, msg("settings_providers_add_profile"), "", fn(x : view::View) {
@@ -1410,6 +1418,21 @@ pub fn theme_studio(parent : view::View, m : comma_app_state::AppModel, back~ : 
           let _ = row_box.box(fn(sc : view::View) -> Unit {
             let _ = sc.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
             comma_ui::face(sc, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+            let scheme_key = fn(s : comma_app_state::Scheme) -> String {
+              match s {
+                comma_app_state::Scheme::System => "system"
+                comma_app_state::Scheme::Light => "light"
+                comma_app_state::Scheme::Dark => "dark"
+              }
+            }
+            let seg = comma_ui::segmented_indicator_node(
+              sc,
+              fn() { scheme_key(scheme_now.get()) },
+              fn() { comma_tokens::radius_md },
+              fn() { comma_ui::colors().bg_primary },
+              edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+              shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+            )
             for opt in [(comma_app_state::Scheme::System, msg("settings_appearance_system"), ""), (comma_app_state::Scheme::Light, msg("settings_appearance_light"), "SunIcon"), (comma_app_state::Scheme::Dark, msg("settings_appearance_dark"), "MoonIcon")] {
               let (scheme, label, icon) = opt
               let on = fn() { scheme_now.get() == scheme }
@@ -1421,8 +1444,8 @@ pub fn theme_studio(parent : view::View, m : comma_app_state::AppModel, back~ : 
                 } else {
                   let _ = b.width(view::Live::Is(Some(comma_tokens::space_4xl)))
                 }
-                let hand = comma_ui::eased_by(b, fn() { on() || comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-                comma_ui::face(b, fn() { if icon == "" { comma_tokens::radius_md } else { comma_tokens::radius_sm } }, fn() { comma_ui::alpha(comma_ui::colors().bg_primary, hand.shown(b)) }, edge=fn() { (comma_tokens::border_width_0_5, if on() { comma_ui::colors().border_primary } else { 0L }) }, shadow=fn() { if on() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } })
+                let hand = comma_ui::eased_by(b, fn() { (!seg.is_ready() && on()) || (!on() && comma_ui::lit(b, fn() { true })) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+                comma_ui::face(b, fn() { if icon == "" { comma_tokens::radius_md } else { comma_tokens::radius_sm } }, fn() { comma_ui::alpha(comma_ui::colors().bg_primary, hand.shown(b)) }, edge=fn() { (comma_tokens::border_width_0_5, if on() && !seg.is_ready() { comma_ui::colors().border_primary } else { 0L }) }, shadow=fn() { if on() && !seg.is_ready() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } })
                 studio_press(b, b)
                 if icon == "" {
                   let _ = words_node(b, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
@@ -1431,6 +1454,7 @@ pub fn theme_studio(parent : view::View, m : comma_app_state::AppModel, back~ : 
                 }
               })
               let _ = btn.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label~, pressed=on())) }))
+              seg.register(scheme_key(scheme), btn)
             }
           })
         })
@@ -2092,6 +2116,9 @@ pub fn settings_items(m : comma_app_state::AppModel, tabs : Array[comma_app_stat
           add(t, g, msg(s.title_key()), match comma_i18n::key_named(s.title_key() + "_description") { Some(_) => msg(s.title_key() + "_description"); None => "" }, [])
         }
         add(t, msg("settings_commands"), msg("settings_open_comma"), msg("settings_open_comma_description"), [])
+        if m.platform == comma_app_state::Platform::MacOS && m.settings_feed.get().point_to_ask_enabled {
+          add(t, msg("settings_commands"), msg("settings_debug_point_to_ask_title"), msg("settings_open_comma_description"), ["hotkey", "shortcut", "点选", "快捷键"])
+        }
       }
       comma_app_state::SettingsTab::UsageBilling => {
         add(t, msg("settings_your_plan"), msg("settings_your_plan"), "", [])
@@ -2266,11 +2293,11 @@ fn settings_rail(side : view::View, m : comma_app_state::AppModel) -> Unit {
     let _ = sc.fill()
     let _ = comma_ui::scroll_area_node(sc, fn(s : view::View) {
       // (what the search finds changes with what the pages show: Model & API's agents once its catalog is read)
-      s.switch_by(fn() { (m.settings_query.get(), locale(), m.settings_feed.get().team, team_name(m), m.can(comma_app_state::web_sign_in), m.condensed_workspace_visible(), models_agents_shown(m)) }, fn(g : view::View, k : (String, comma_i18n::Locale, Bool, String, Bool, Bool, Bool)) -> Unit {
+      s.switch_by(fn() { (m.settings_query.get(), locale(), m.settings_feed.get().team, team_name(m), m.can(comma_app_state::web_sign_in), m.condensed_workspace_visible(), models_agents_shown(m), m.settings_feed.get().proactivity_enabled) }, fn(g : view::View, k : (String, comma_i18n::Locale, Bool, String, Bool, Bool, Bool, Bool)) -> Unit {
         // (the nav: `gap-xl pb-xl pr-[calc(var(--scroll-area-scrollbar-size)+var(--scroll-area-scrollbar-inset)+var(--spacing-xs))]`,
         // its rows clear of the scrollbar)
         let _ = g.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((0.0, 0.0, comma_tokens::css_scroll_area_scrollbar_size + comma_tokens::css_scroll_area_scrollbar_inset + comma_tokens::space_xs, comma_tokens::space_xl)))
-        let groups = comma_app_state::settings_groups_for("", tab_label, team=k.2, platform=m.platform, web=k.4, condensed=k.5)
+        let groups = comma_app_state::settings_groups_for("", tab_label, team=k.2, platform=m.platform, web=k.4, condensed=k.5, proactivity=k.7)
         if k.0.trim(" ").to_string() != "" {
           let tabs : Array[comma_app_state::SettingsTab] = []
           for grp in groups {
@@ -2315,10 +2342,10 @@ fn settings_tab_row(v : view::View, m : comma_app_state::AppModel) -> Unit {
   sync_selected(signals::untracked(fn() { m.settings.get() }))
   v.reacts(fn() { m.settings.get() }, sync_selected, at_start=false)
   let _ = comma_ui::scroll_area_x_node(v, scroll~, fn(s : view::View) {
-    s.switch_by(fn() { (locale(), m.settings_feed.get().team, m.can(comma_app_state::web_sign_in), m.condensed_workspace_visible()) }, fn(r : view::View, k : (comma_i18n::Locale, Bool, Bool, Bool)) -> Unit {
+    s.switch_by(fn() { (locale(), m.settings_feed.get().team, m.can(comma_app_state::web_sign_in), m.condensed_workspace_visible(), m.settings_feed.get().proactivity_enabled) }, fn(r : view::View, k : (comma_i18n::Locale, Bool, Bool, Bool, Bool)) -> Unit {
       let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_3xl, 0.0))).min_height(view::Live::Is(Some(comma_tokens::space_6xl)))
       tabs.clear()
-      for grp in comma_app_state::settings_groups_for("", tab_label, team=k.1, platform=m.platform, web=k.2, condensed=k.3) {
+      for grp in comma_app_state::settings_groups_for("", tab_label, team=k.1, platform=m.platform, web=k.2, condensed=k.3, proactivity=k.4) {
         for t in grp.1 {
           tabs.push((t, settings_tab(r, m, t, selected_tab)))
         }

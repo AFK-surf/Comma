@@ -1,0 +1,117 @@
+// Point-to-Ask's compact pill turning into the expanded card (comma_app point_ask_panel_node, PointToAskSurface.tsx
+// startExpandMorph, #7532): the question typed into the pill and sent with Enter as a person would, then the panel
+// pictured 0, 90, 180 and 280 ms after it, light and dark, in the panel window's own size (548 wide: the card's
+// max-w-[420px] and the shadow's room each side). With COMMA_SHOTS_FILM=1 the turn is also filmed at 60 fps.
+//
+//   point-ask-morph-<ms>ms-<mode>.png     point-ask-morph-<mode>.mp4
+
+import "comma_app"
+import "comma_ui"
+import "film"
+import "signals"
+import "ui"
+import "view"
+
+fn point_ask_morph_panel(root : view::View) -> Unit {
+  let state = signals::signal(comma_app::PointAskUiState::{
+    ..comma_app::point_ask_closed_ui,
+    bundle_id: "com.apple.Notes",
+    app_name: "Notes",
+    summary: "Q4 budget",
+  })
+  comma_app::point_ask_panel_node(root, state, fn(q) {
+    state.set(comma_app::PointAskUiState::{ ..state.untracked(), question: q, awaiting: true, draft_text: "", activity_summary: Some("Reading Notes") })
+  }, fn() { () }, fn() { () })
+}
+
+// (the question in the pill, the caret's blink and the field settled)
+let point_ask_morph_prepare : String = "type Who approves the Q4 budget?\nwait 400"
+
+fn point_ask_morph_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    for at in [0, 90, 180, 280] {
+      let name = "point-ask-morph-\{at}ms-\{mode}"
+      if !wanted(name) {
+        continue
+      }
+      let path = "\{dir}/\{name}.png"
+      let ok = film::picture(point_ask_morph_panel, path=path, w=548.0, h=420.0, scale=2.0, dark=dark,
+        prepare=point_ask_morph_prepare, script="enter", at=at.to_double(), theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+    let name = "point-ask-morph-\{mode}"
+    if comma_ui_shots_film() && wanted(name) {
+      let out = "\{dir}/\{name}.mp4"
+      let ok = film::film(point_ask_morph_panel, script="wait 500\nenter\nwait 1000", out=out, w=548.0, h=420.0, scale=2.0,
+        dark=dark, prepare=point_ask_morph_prepare, theme=comma_ui::ui_theme)
+      film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  failed += point_ask_fill_back_shots(dir, wanted)
+  failed
+}
+
+fn point_ask_fill_back_panel(state_init : comma_app::PointAskUiState) -> (view::View) -> Unit {
+  fn(root : view::View) {
+    let state = signals::signal(state_init)
+    comma_app::point_ask_panel_node(root, state, fn(_q) { () }, fn() { () }, fn() { () }, auto_focus=false)
+  }
+}
+
+fn point_ask_fill_back_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let base = comma_app::PointAskUiState::{
+    ..comma_app::point_ask_closed_ui,
+    bundle_id: "com.apple.Notes",
+    app_name: "Notes",
+    summary: "Q4 product memo",
+    question: "Tighten this paragraph for the team update.",
+    answer: "We shipped one-click fill-back for Point to Ask so edits land directly in your active draft without breaking flow.",
+    answer_id: "ans-shot-1",
+    editable_mode: "replace",
+  }
+  let states : Array[(String, comma_app::PointAskUiState, String, Double)] = [
+    ("point-ask-fill-back-idle", base, "", 80.0),
+    ("point-ask-fill-back-filled", comma_app::PointAskUiState::{ ..base, fill_back_msg_id: "ans-shot-1", fill_back_status: "filled" }, "", 80.0),
+    ("point-ask-fill-back-failed", comma_app::PointAskUiState::{
+      ..base,
+      editable_mode: "insert",
+      fill_back_msg_id: "ans-shot-1",
+      fill_back_status: "failed",
+      fill_back_error: "window_changed",
+    }, "tap Copy", 120.0),
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(Some(comma_tokens::default_theme))
+    for item in states {
+      let (stem, st, script, at) = item
+      let name = "\{stem}-\{mode}"
+      if !wanted(name) {
+        continue
+      }
+      let path = "\{dir}/\{name}.png"
+      let ok = film::picture(point_ask_fill_back_panel(st), path=path, w=548.0, h=420.0, scale=2.0,
+        dark=dark, script=script, at=at, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  failed
+}
+
+fn comma_ui_shots_film() -> Bool {
+  ui::env("COMMA_SHOTS_FILM") == "1"
+}

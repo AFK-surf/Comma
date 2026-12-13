@@ -756,6 +756,98 @@ pub fn Bridge::location_context(self : Bridge) -> (String, String) {
   (self.ports.core.account_key(), self.ports.core.current_workspace().unwrap_or(""))
 }
 
+// Only the desktop installs this reader. The worker returns the batch number. Destinations
+// stay on the main thread, which checks the account, sharing and pending list again.
+struct LocationAnswers {
+  read : (Int) -> Bool
+  mut context : Option[(String, String)]
+  mut version : Int
+  mut batch : Int
+  mut tried : Map[String, (Int, comma_protocol::OwnLocationRequest)]
+}
+
+pub fn Bridge::on_location_requests(self : Bridge, read : (Int) -> Bool) -> Unit {
+  self.location_answers = Some(LocationAnswers::{ read, context: None, version: -1, batch: 0, tried: Map::new() })
+  self.follow_location_requests()
+}
+
+fn Bridge::automatic_location_context(self : Bridge) -> Option[(String, String)] {
+  if !self.ports.core.location_sharing_enabled() || self.ports.core.lease().is_none() ||
+    !signals::untracked(fn() { self.model.location_sharing.get() && self.model.host_permissions.get().location == comma_app_state::PermStatus::PermGranted }) {
+    return None
+  }
+  Some(self.location_context())
+}
+
+fn Bridge::follow_location_requests(self : Bridge) -> Unit {
+  let a = match self.location_answers {
+    Some(a) => a
+    None => return
+  }
+  let context = self.automatic_location_context()
+  let version = self.ports.core.version_location_requests()
+  if context == a.context && version == a.version {
+    return
+  }
+  if context != a.context {
+    a.tried.clear()
+    a.context = context
+  }
+  a.version = version
+  if context.is_none() {
+    return
+  }
+  let next : Map[String, (Int, comma_protocol::OwnLocationRequest)] = Map::new()
+  let batch = a.batch + 1
+  let mut fresh = false
+  for r in self.ports.core.pending_location_requests() {
+    match a.tried.get(r.id) {
+      Some((id, prev)) if prev == r => next.set(r.id, (id, r))
+      _ => {
+        next.set(r.id, (batch, r))
+        fresh = true
+      }
+    }
+  }
+  a.tried = next
+  if fresh {
+    a.batch = batch
+    if !(a.read)(batch) {
+      self.answer_location_requests(batch, None)
+    }
+  }
+}
+
+// A failed read is eligible again on the next feed change, never on each bridge sync.
+pub fn Bridge::answer_location_requests(self : Bridge, batch : Int, loc : Option[comma_protocol::ClientLocation]) -> Unit {
+  let a = match self.location_answers {
+    Some(a) => a
+    None => return
+  }
+  let (acct, ws) = match a.context {
+    Some(ctx) if Some(ctx) == self.automatic_location_context() => ctx
+    _ => return
+  }
+  let mut reported = false
+  for r in self.ports.core.pending_location_requests() {
+    if a.tried.get(r.id) != Some((batch, r)) {
+      continue
+    }
+    match loc {
+      None => a.tried.remove(r.id)
+      Some(pos) => {
+        if !reported {
+          self.report_client_location(loc, account_key=acct, workspace_id=ws)
+          reported = true
+        }
+        (self.ports.dispatch)(comma_core::CoreCmd::AutoShareRequestLocation(r, pos))
+        // A snapshot may repeat an id. Keep it tried until it leaves the pending list.
+        a.tried.set(r.id, (0, r))
+      }
+    }
+  }
+}
+
 ///|
 /// Current wall-clock epoch milliseconds from the core clock (deterministic in tests, real wall clock in production).
 pub fn Bridge::now_ms(self : Bridge) -> Int64 {

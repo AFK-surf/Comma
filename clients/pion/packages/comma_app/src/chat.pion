@@ -1547,9 +1547,258 @@ fn bubble_task_run(title : String, id : String, ink : Int64) -> text::Run {
 /// person's own at the column's end in bg-brand-solid and white; another person's (`other`, a Task together,
 /// `.comma-chat-message-other`) at its start on markdown-bg-message in text-primary. `beside` makes what stands next to it
 /// (its actions: before it on its far side, `sm` apart). The bubble's node.
-fn user_bubble_impl(parent : view::View, plain : Option[String], runs : () -> Array[text::Run], tail~ : Bool = true, other~ : Bool = false, model? : comma_app_state::AppModel, beside? : (view::View) -> Unit) -> view::View {
-  let ground = fn() { let c = comma_ui::colors(); if other { c.markdown_bg_message } else { c.bg_brand_solid } }
-  let ink = fn() { let c = comma_ui::colors(); if other { c.text_primary } else { c.text_white } }
+///|
+/// Whether `key` is a known external chat platform (`MessagePlatformBadge.tsx` `platforms`).
+fn is_known_chat_platform(key : String) -> Bool {
+  key == "wechat" || key == "telegram" || key == "signal" || key == "slack" ||
+  key == "feishu" || key == "lark" || key == "imessage" || key == "discord"
+}
+
+///|
+/// The Comma client source name for `platform` (`MessagePlatformBadge.tsx` `thisClientSource`).
+fn this_client_source_name(platform : comma_app_state::Platform) -> String {
+  match platform {
+    comma_app_state::Platform::MacOS => "mac"
+    comma_app_state::Platform::Windows => "windows"
+    comma_app_state::Platform::Linux => "linux"
+  }
+}
+
+///|
+/// The Comma app a person's message was sent from, when it is not this one (`MessagePlatformBadge.tsx` `otherClientSource`).
+pub fn other_client_source(source : String, platform : comma_app_state::Platform) -> Option[String] {
+  if source != "" && source != "raycast" && source != this_client_source_name(platform) {
+    Some(source)
+  } else {
+    None
+  }
+}
+
+///|
+/// What a person's message takes its bubble colour from: its chat platform or a Point-to-Ask source app
+/// that maps to a known chat platform (`MessagePlatformBadge.tsx` `messageBubblePlatform`).
+pub fn message_bubble_platform(src : comma_app_state::ChatSource) -> Option[String] {
+  if src.platform != "" {
+    return Some(src.platform)
+  }
+  if src.screen_app_bundle_id != "" && src.screen_app_name != "" {
+    let key = resolve_point_to_ask_app_key(src.screen_app_bundle_id, src.screen_app_name)
+    if is_known_chat_platform(key) {
+      return Some(key)
+    }
+  }
+  None
+}
+
+///|
+/// Platform bubble `(background, foreground)` colours (`MessagePlatformBadge.tsx` `platforms` + `messagePlatformBadge.css`).
+pub fn platform_bubble_colors(platform : String, dark : Bool) -> Option[(Int64, Int64)] {
+  match platform {
+    "wechat" => Some((0x9DF29FFFL, 0x082D07FFL))
+    "telegram" => Some((0xB8EAF7FFL, 0x082B3AFFL))
+    "signal" => Some((0x3B6DE3FFL, 0xFFFFFFFFL))
+    "slack" => Some((0x611F69FFL, 0xFFFFFFFFL))
+    "feishu" | "lark" => Some((0x2C61E8FFL, 0xFFFFFFFFL))
+    "imessage" => Some((if dark { 0x30D65BFFL } else { 0x4BDE70FFL }, 0xFFFFFFFFL))
+    "discord" => Some((0x5865F2FFL, 0xFFFFFFFFL))
+    _ => None
+  }
+}
+
+fn platform_display_name(key : String) -> String {
+  match key {
+    "wechat" => "WeChat"
+    "telegram" => "Telegram"
+    "signal" => "Signal"
+    "slack" => "Slack"
+    "feishu" => "Feishu"
+    "lark" => "Lark"
+    "imessage" => "iMessage"
+    "discord" => "Discord"
+    "iphone" => "iPhone"
+    "watch" => "Apple Watch"
+    "android" => "Android"
+    "mac" => "Mac"
+    "windows" => "Windows"
+    "linux" => "Linux"
+    "web" => "Web"
+    _ => key
+  }
+}
+
+fn client_source_icon_name(key : String) -> Option[String] {
+  match key {
+    "iphone" | "android" => Some("PhoneDynamicIslandIcon")
+    "watch" => Some("Smartwatch2Icon")
+    "mac" | "windows" | "linux" => Some("MacbookAirIcon")
+    "web" => Some("GlobeIcon")
+    _ => None
+  }
+}
+
+fn chat_source_for(model : Option[comma_app_state::AppModel], msg_id : String) -> Option[comma_app_state::ChatSource] {
+  if msg_id == "" {
+    return None
+  }
+  match model {
+    Some(mdl) => {
+      for s in mdl.more.chat_sources.get() {
+        if s.message == msg_id {
+          return Some(s)
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+fn screen_app_icon_bytes_for(model : Option[comma_app_state::AppModel], bundle_id : String) -> Option[Bytes] {
+  if bundle_id == "" {
+    return None
+  }
+  match model {
+    Some(mdl) => {
+      for pair in mdl.more.screen_app_icons.get() {
+        if pair.0 == bundle_id {
+          return Some(pair.1)
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+// (`.comma-chat-platform-badge`: 24×28 slot aligned horizontally with Copy beside a user bubble;
+// 18×18 icon; when `data-client-source` (Comma client source or screenApp without native PNG / color logo),
+// renders a 12×12 white glyph inside an 18×18 circular grey disc `fg_quaternary` light / `fg_senary` dark.)
+fn message_platform_badge_slot(parent : view::View, model : Option[comma_app_state::AppModel], read_src : () -> Option[comma_app_state::ChatSource]) -> Unit {
+  let platform = match model { Some(mdl) => mdl.platform; None => comma_app_state::Platform::MacOS }
+  parent.switch_by(fn() -> Option[(String, String, String, Option[Bytes])] {
+    let src = match read_src() { Some(s) => s; None => return None }
+    let screen_app = if src.platform != "" { None } else if src.screen_app_bundle_id != "" && src.screen_app_name != "" { Some((src.screen_app_bundle_id, src.screen_app_name)) } else { None }
+    let source_badge = if src.platform != "" { Some(src.platform) } else if screen_app.is_some() { None } else { other_client_source(src.client_source, platform) }
+    let screen_key = match (source_badge, screen_app) {
+      (None, Some((bid, name))) => resolve_point_to_ask_app_key(bid, name)
+      _ => ""
+    }
+    let resolved_platform = match source_badge {
+      Some(p) => p
+      None => if screen_key != "" && is_known_chat_platform(screen_key) { screen_key } else { "" }
+    }
+    if resolved_platform == "" && (screen_app.is_none() || screen_key == "") {
+      return None
+    }
+    let (bid, app_name) = match screen_app { Some(pair) => pair; None => ("", "") }
+    let native_png = if resolved_platform == "" && bid != "" { screen_app_icon_bytes_for(model, bid) } else { None }
+    Some((resolved_platform, bid, if resolved_platform != "" { platform_display_name(resolved_platform) } else { app_name }, native_png))
+  }, fn(slot : view::View, badge : Option[(String, String, String, Option[Bytes])]) -> Unit {
+    let (resolved_platform, bid, title, native_png) = match badge { Some(b) => b; None => return }
+    let icon_side = 18.0 // `.comma-chat-platform-badge-icon { width: 18px; height: 18px; }`
+    let disc_pad = 3.0   // `padding: 3px` inside 18px circle -> 12px inner glyph
+    let disc_glyph = icon_side - 2.0 * disc_pad
+    let _ = slot
+    .width(view::Live::Is(Some(comma_tokens::space_3xl))) // 24px
+    .height(view::Live::Is(Some(comma_tokens::space_4xl - comma_tokens::space_xs))) // 28px
+    .margin(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0))) // 6px down, aligned with Copy
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .says(view::Live::Is(Some(view::said(view::Role::Image, label=title))))
+    // 1. Native OS app icon PNG for non-chat desktop apps
+    if resolved_platform == "" {
+      match native_png {
+        Some(png) => {
+          let key = mac_icon_key("point-badge/" + bid)
+          ui::add_image(key, png)
+          let _ = mac_glyph(slot, mac_icon_image + key, icon_side)
+          return
+        }
+        None => ()
+      }
+    }
+    // 2. Known chat platform or Comma client source
+    if resolved_platform != "" {
+      match client_source_icon_name(resolved_platform) {
+        Some(cl_icon) => {
+          let _ = slot.box(fn(disc : view::View) -> Unit {
+            let _ = disc.width(view::Live::Is(Some(icon_side))).height(view::Live::Is(Some(icon_side)))
+              .radius(view::Live::Is(comma_tokens::radius_full))
+              .ground(view::Live::By(fn() { let c = comma_ui::colors(); if comma_ui::is_dark() { c.fg_senary } else { c.fg_quaternary } }))
+              .lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            let _ = comma_ui::icon_node(disc, ic(cl_icon), disc_glyph, fn() { comma_ui::colors().fg_white })
+          })
+          return
+        }
+        None => ()
+      }
+      let brand_ink = fn() -> Int64 {
+        match platform_bubble_colors(resolved_platform, comma_ui::is_dark()) {
+          Some((bg, _)) => bg
+          None => comma_ui::colors().text_tertiary
+        }
+      }
+      let logo_name = if resolved_platform == "imessage" { "IMessageProviderLogo" } else { resolved_platform }
+      if comma_ui::brand_logo_node(slot, logo_name, icon_side, ink=brand_ink).is_some() {
+        return
+      }
+      let fallback = if resolved_platform == "discord" { "DiscordBrandIcon" } else { "GlobeIcon" }
+      let _ = comma_ui::icon_node(slot, ic(fallback), icon_side, brand_ink)
+      return
+    }
+    // 3. Desktop screen app (non-chat platform, no native PNG)
+    let screen_key = resolve_point_to_ask_app_key(bid, title)
+    let is_mono = is_monochrome_provider_brand(screen_key)
+    if !is_mono && comma_ui::brand_logo_node(slot, screen_key, icon_side).is_some() {
+      return
+    }
+    // Monochrome provider logo or fallback glyph inside grey disc (`data-client-source`)
+    let _ = slot.box(fn(disc : view::View) -> Unit {
+      let _ = disc.width(view::Live::Is(Some(icon_side))).height(view::Live::Is(Some(icon_side)))
+        .radius(view::Live::Is(comma_tokens::radius_full))
+        .ground(view::Live::By(fn() { let c = comma_ui::colors(); if comma_ui::is_dark() { c.fg_senary } else { c.fg_quaternary } }))
+        .lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      if is_mono && comma_ui::brand_logo_node(disc, screen_key, disc_glyph, ink=fn() { comma_ui::colors().fg_white }).is_some() {
+        return
+      }
+      let glyph = match screen_key {
+        "notes" => "FileTextIcon"
+        "mail" => "InboxIcon"
+        "safari" => "brandMarks.safari"
+        "chrome" | "google chrome" => "brandMarks.chrome"
+        "firefox" => "brandMarks.firefox"
+        "figma" => "brandMarks.figma"
+        _ => "WindowAppIcon"
+      }
+      let _ = comma_ui::icon_node(disc, ic(glyph), disc_glyph, fn() { comma_ui::colors().fg_white })
+    })
+  })
+}
+
+fn user_bubble_impl(parent : view::View, plain : Option[String], runs : () -> Array[text::Run], tail~ : Bool = true, other~ : Bool = false, model? : comma_app_state::AppModel, beside? : (view::View) -> Unit, colors_override? : () -> Option[(Int64, Int64)]) -> view::View {
+  let ground = fn() {
+    let c = comma_ui::colors()
+    if other {
+      c.markdown_bg_message
+    } else {
+      match colors_override {
+        Some(f) => match f() { Some((bg, _)) => bg; None => c.bg_brand_solid }
+        None => c.bg_brand_solid
+      }
+    }
+  }
+  let ink = fn() {
+    let c = comma_ui::colors()
+    if other {
+      c.text_primary
+    } else {
+      match colors_override {
+        Some(f) => match f() { Some((_, fg)) => fg; None => c.text_white }
+        None => c.text_white
+      }
+    }
+  }
   let made : Array[view::View] = []
   let _ = parent.box(fn(row : view::View) -> Unit {
     let _ = row
@@ -1667,18 +1916,18 @@ fn user_bubble_impl(parent : view::View, plain : Option[String], runs : () -> Ar
   made[0]
 }
 
-pub fn user_bubble_node(parent : view::View, runs : () -> Array[text::Run], tail~ : Bool = true, other~ : Bool = false, model? : comma_app_state::AppModel, beside? : (view::View) -> Unit) -> view::View {
-  user_bubble_impl(parent, None, runs, tail~, other~, model?=model, beside?=beside)
+pub fn user_bubble_node(parent : view::View, runs : () -> Array[text::Run], tail~ : Bool = true, other~ : Bool = false, model? : comma_app_state::AppModel, beside? : (view::View) -> Unit, colors_override? : () -> Option[(Int64, Int64)]) -> view::View {
+  user_bubble_impl(parent, None, runs, tail~, other~, model?=model, beside?=beside, colors_override?=colors_override)
 }
 
 ///|
 /// The person's bubble saying `words` (`user_bubble_node`), its plain `http(s)://` addresses links.
-pub fn user_bubble(parent : view::View, words : String, tail~ : Bool = true, model? : comma_app_state::AppModel, other~ : Bool = false, beside? : (view::View) -> Unit) -> view::View {
+pub fn user_bubble(parent : view::View, words : String, tail~ : Bool = true, model? : comma_app_state::AppModel, other~ : Bool = false, beside? : (view::View) -> Unit, colors_override? : () -> Option[(Int64, Int64)]) -> view::View {
   if !words.contains("http://") && !words.contains("https://") {
-    user_bubble_impl(parent, Some(words), fn() { [] }, tail~, other~, model?=model, beside?=beside)
+    user_bubble_impl(parent, Some(words), fn() { [] }, tail~, other~, model?=model, beside?=beside, colors_override?=colors_override)
   } else {
     let runs = plain_url_runs(words)
-    user_bubble_impl(parent, None, fn() { runs }, tail~, other~, model?=model, beside?=beside)
+    user_bubble_impl(parent, None, fn() { runs }, tail~, other~, model?=model, beside?=beside, colors_override?=colors_override)
   }
 }
 
@@ -1941,14 +2190,35 @@ pub fn message_node(parent : view::View, m : comma_app_state::Message, tasks : A
           let _ = slot.margin(top_margin).min_width(view::Live::Is(Some(0.0)))
         })
       }
-      let user_beside : Option[(view::View) -> Unit] = match actions {
-        Some(a) if at == bubble_at && !agent => Some(fn(v : view::View) { let _ = message_actions(v, a, msg("chat_copy_message"), fn() { message_words(signals::untracked(a.now)) }) })
-        _ => None
+      let msg_id = m.id
+      let bubble_colors = fn() -> Option[(Int64, Int64)] {
+        match chat_source_for(model, msg_id) {
+          Some(src) =>
+            match message_bubble_platform(src) {
+              Some(p) => platform_bubble_colors(p, comma_ui::is_dark())
+              None => None
+            }
+          None => None
+        }
+      }
+      let user_beside : Option[(view::View) -> Unit] = if at == bubble_at && !agent {
+        Some(fn(v : view::View) {
+          let _ = v.box(fn(slot : view::View) -> Unit {
+            let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xxs)).shrink(view::Live::Is(0.0))
+            match actions {
+              Some(a) => { let _ = message_actions(slot, a, msg("chat_copy_message"), fn() { message_words(signals::untracked(a.now)) }) }
+              None => ()
+            }
+            message_platform_badge_slot(slot, model, fn() { chat_source_for(model, msg_id) })
+          })
+        })
+      } else {
+        None
       }
       prev = signals::untracked(first_kind)
       match p {
         comma_app_state::Part::Said(words) => {
-          let ub = user_bubble(msg_box, words, tail~, model?=model, other~, beside?=user_beside)
+          let ub = user_bubble(msg_box, words, tail~, model?=model, other~, beside?=user_beside, colors_override=bubble_colors)
           match anchor_out { Some(xs) => xs.push(ub); None => () }
         }
         comma_app_state::Part::Quote(q) => { let _ = user_quote_pill(msg_box, q, other~) }
@@ -2004,7 +2274,7 @@ pub fn message_node(parent : view::View, m : comma_app_state::Message, tasks : A
                 }
               }
               runs
-            }, tail~, other~, model?=model, beside?=user_beside)
+            }, tail~, other~, model?=model, beside?=user_beside, colors_override=bubble_colors)
             match anchor_out { Some(xs) => xs.push(ub); None => () }
           } else {
           anchor(agent_bubble(msg_box, fn(b : view::View) {
@@ -4974,8 +5244,31 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
         })
         row_box_ref.v = Some(row_box)
         if is_user_kind {
-          let ground = fn() { comma_ui::colors().bg_brand_solid }
-          let ink = fn() { comma_ui::colors().text_white }
+          let read_src = fn() -> Option[comma_app_state::ChatSource] {
+            let k = read_key()
+            let mid = if k.starts_with("id:") { k.slice(3, k.length()) } else { read_msg_untracked().id }
+            chat_source_for(model, mid)
+          }
+          let ground = fn() -> Int64 {
+            match read_src() {
+              Some(src) =>
+                match message_bubble_platform(src) {
+                  Some(p) => match platform_bubble_colors(p, comma_ui::is_dark()) { Some((bg, _)) => bg; None => comma_ui::colors().bg_brand_solid }
+                  None => comma_ui::colors().bg_brand_solid
+                }
+              None => comma_ui::colors().bg_brand_solid
+            }
+          }
+          let ink = fn() -> Int64 {
+            match read_src() {
+              Some(src) =>
+                match message_bubble_platform(src) {
+                  Some(p) => match platform_bubble_colors(p, comma_ui::is_dark()) { Some((_, fg)) => fg; None => comma_ui::colors().text_white }
+                  None => comma_ui::colors().text_white
+                }
+              None => comma_ui::colors().text_white
+            }
+          }
           let acts = match model {
             Some(mdl) => Some(RowActions::{ model: mdl, thread, now: read_msg_untracked, row: row_box, forward: true, labeled: false })
             None => None
@@ -5001,12 +5294,16 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
             .lies_along(view::Live::Is(view::Lies::End))
             .min_width(view::Live::Is(Some(0.0)))
             .padding(view::Live::By(fn() { (slack(), 0.0, 0.0, 0.0) }))
-            match acts {
-              Some(a) => {
-                let _ = message_actions(r, a, msg("chat_copy_message"), fn() { message_words(read_msg_untracked()) }, reset_key=read_key)
+            let _ = r.box(fn(beside_box : view::View) -> Unit {
+              let _ = beside_box.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xxs)).shrink(view::Live::Is(0.0))
+              match acts {
+                Some(a) => {
+                  let _ = message_actions(beside_box, a, msg("chat_copy_message"), fn() { message_words(read_msg_untracked()) }, reset_key=read_key)
+                }
+                None => ()
               }
-              None => ()
-            }
+              message_platform_badge_slot(beside_box, model, read_src)
+            })
             let bubble = r.box(fn(b : view::View) -> Unit {
               let _ = b
               .min_width(view::Live::Is(Some(50.0)))

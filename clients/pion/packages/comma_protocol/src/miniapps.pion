@@ -467,6 +467,21 @@ pub fn mini_app_bytes_json(b : Bytes) -> json::Json {
 }
 
 ///|
+/// Standard base64 encoding of `b`.
+pub fn base64_encode(b : Bytes) -> String {
+  base64::encode(b)
+}
+
+///|
+/// Standard base64 decoding of `s`, or `None` when malformed.
+pub fn base64_decode(s : String) -> Option[Bytes] {
+  match base64::decode(s) {
+    Ok(b) => Some(b)
+    Err(_) => None
+  }
+}
+
+///|
 /// Bytes a frame sent as `{"$bytes": base64}` (an ArrayBuffer or a typed array: native-host.ts `toBytes`); None for
 /// anything else.
 pub fn mini_app_bytes_of(v : json::Json) -> Option[Bytes] {

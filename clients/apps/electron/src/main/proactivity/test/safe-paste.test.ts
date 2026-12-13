@@ -163,6 +163,37 @@ describe("SafePaster", () => {
     expect(busy.calls).toEqual(["paste:7:7001", "discard:s1"]);
   });
 
+  it("restores after the settle window when restoreAfterSettle is set, unless the person copied meanwhile", async () => {
+    const settleAdapter: PasteAdapter = { ...adapter, restoreAfterSettle: true };
+    const quiet = fakeSensor({
+      samples: [focus("发截图"), ...Array(8).fill(focus("发截图"))],
+    });
+    const a = paster(quiet.sensor);
+    expect(
+      await run(
+        a.clock,
+        a.paster.attach(card(), settleAdapter, {
+          onPosted: () => quiet.calls.push("onPosted"),
+        })
+      )
+    ).toEqual({
+      status: "pasted",
+      clipboardRestored: true,
+    });
+    expect(quiet.calls).toEqual(["paste:7:7001", "onPosted", "restore:s1"]);
+
+    const busy = fakeSensor({
+      samples: [focus("发截图"), ...Array(8).fill(focus("发截图"))],
+      userCopiesDuringPaste: true,
+    });
+    const b = paster(busy.sensor);
+    expect(await run(b.clock, b.paster.attach(card(), settleAdapter))).toEqual({
+      status: "pasted",
+      clipboardRestored: false,
+    });
+    expect(busy.calls).toEqual(["paste:7:7001", "discard:s1"]);
+  });
+
   it("never pastes into another input of the same window and title", async () => {
     const { sensor, calls } = fakeSensor({
       samples: [focus("发截图", { elementHash: 9009 })],
@@ -187,6 +218,29 @@ describe("verifiedPasteAdapter", () => {
     expect(
       verifiedPasteAdapter([adapter], { ...target, role: "AXTextField" })
     ).toBeUndefined();
-    expect(verifiedPasteAdapter(DEFAULT_PASTE_ADAPTERS, target)).toBeUndefined();
+    for (const bundleId of [
+      "com.tinyspeck.slackmacgap",
+      "com.tencent.xinWeChat",
+      "com.electron.lark",
+      "com.bytedance.macos.feishu",
+      "com.larksuite.larkApp",
+      "com.larksuite.macos.lark",
+      "com.apple.MobileSMS",
+      "ru.keepcoder.Telegram",
+      "com.hnc.Discord",
+      "net.whatsapp.WhatsApp",
+    ]) {
+      for (const role of ["AXTextArea", "AXTextField"]) {
+        expect(
+          verifiedPasteAdapter(DEFAULT_PASTE_ADAPTERS, { bundleId, role })
+        ).toMatchObject({ bundleId, verified: true, restoreAfterSettle: true });
+      }
+    }
+    expect(
+      verifiedPasteAdapter(DEFAULT_PASTE_ADAPTERS, {
+        bundleId: "com.apple.mail",
+        role: "AXTextArea",
+      })
+    ).toBeUndefined();
   });
 });

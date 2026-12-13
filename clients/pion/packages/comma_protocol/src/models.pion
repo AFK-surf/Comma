@@ -835,6 +835,7 @@ pub struct ChatActivity {
   pub goal : String
   pub target : String
   pub tool_name : String
+  pub source_message_ids : Array[String]
 }
 
 // `commaConversationEventSchema` (api-schemas.ts:495): the fields the chat runtime reads.
@@ -959,6 +960,22 @@ fn decode_activity(d : json::Json) -> Option[ChatActivity] {
   if public && summary == "" {
     return None
   }
+  let source_message_ids : Array[String] = []
+  match d.get("source_message_ids") {
+    Some(json::Json::Null) | None => ()
+    Some(_) =>
+      match d.get_array("source_message_ids") {
+        Some(xs) => {
+          for x in xs {
+            match x {
+              json::Json::Str(s) if s != "" => source_message_ids.push(s)
+              _ => return None
+            }
+          }
+        }
+        None => return None
+      }
+  }
   Some(ChatActivity::{
     response_key,
     phase,
@@ -968,6 +985,7 @@ fn decode_activity(d : json::Json) -> Option[ChatActivity] {
     goal: if public { activity_prose(d, "goal")? } else { "" },
     target: if public { activity_prose(d, "target")? } else { "" },
     tool_name: if public { activity_prose(d, "tool_name")? } else { "" },
+    source_message_ids,
   })
 }
 

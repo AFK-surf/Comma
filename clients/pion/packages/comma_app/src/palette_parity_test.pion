@@ -282,3 +282,292 @@ test "P2-375: a file an Agent attached found by name under its Task; Enter opens
   debug_assert(m.right_sidebar_open.get() && m.more.preview_tabs.get().active == Some("att:m_1:0") && shows(t, "q3.xlsx"), "the file's tab shown in the Chat Sidebar")
   t.dispose()
 }
+
+fn pp_close_button_rect(t : ui::Tester) -> (Double, Double, Double, Double) {
+  for b in t.all(view::Role::Button, label=msg("search_palette_close")) {
+    if (b.rect.2 - comma_tokens::space_2xl).abs() < 1.0 && (b.rect.3 - comma_tokens::space_2xl).abs() < 1.0 {
+      return b.rect
+    }
+  }
+  debug_assert(false, "close X button shown")
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+fn pp_runs_rect(t : ui::Tester, whole : String) -> (Double, Double, Double, Double) {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.runs.length() > 0 {
+      let b = StringBuilder::new()
+      for r in d.runs {
+        b.write_string(r.text)
+      }
+      if b.to_string() == whole {
+        return (d.x, d.y, d.w, d.h)
+      }
+    }
+  }
+  debug_assert(false, "runs `\{whole}` shown")
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+fn pp_word_in(t : ui::Tester, text : String, within : (Double, Double, Double, Double)) -> (Double, Double, Double, Double) {
+  let (bx, by, bw, bh) = within
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words == text && d.x >= bx - 1.0 && d.y >= by - 1.0 && d.x + d.w <= bx + bw + 1.0 && d.y + d.h <= by + bh + 1.0 {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  debug_assert(false, "word `\{text}` shown in rect")
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+fn pp_row_icon_rect(t : ui::Tester, row : (Double, Double, Double, Double)) -> (Double, Double, Double, Double) {
+  let (rx, ry, _, rh) = row
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.image is Some(_) && d.x >= rx && d.x <= rx + 32.0 && d.y >= ry - 1.0 && d.y + d.h <= ry + rh + 1.0 && (d.w - comma_tokens::space_2xl).abs() < 1.0 && (d.h - comma_tokens::space_2xl).abs() < 1.0 {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  debug_assert(false, "row icon shown")
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+fn pp_row_keycap_right_rect(t : ui::Tester, row : (Double, Double, Double, Double)) -> (Double, Double, Double, Double) {
+  let (rx, ry, rw, rh) = row
+  let mut best : Option[(Double, Double, Double, Double)] = None
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.ground % 256L != 0L && d.x >= rx + rw * 0.5 && d.x + d.w <= rx + rw + 0.5 && d.y >= ry && d.y + d.h <= ry + rh && (d.h - comma_tokens::space_2xl).abs() < 1.0 {
+      match best {
+        Some(prev) => if d.x + d.w > prev.0 + prev.2 { best = Some((d.x, d.y, d.w, d.h)) }
+        None => best = Some((d.x, d.y, d.w, d.h))
+      }
+    }
+  }
+  match best {
+    Some(r) => r
+    None => {
+      debug_assert(false, "row keycap shown")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
+
+test "palette alignment: single-column query 'c' aligns left baseline, full-width pill, right keycaps with close X, and row vertical centers" {
+  for sz in [(1440.0, 900.0), (960.0, 720.0)] {
+    let (ww, wh) = sz
+    let m = comma_app_state::AppModel::new(w=ww, h=wh, platform=comma_app_state::Platform::Linux, tasks=[], files=[], threads=[])
+    let t = page(m)
+    t.run_for(800.0)
+    m.act(comma_app_state::AppAction::OpenPalette)
+    t.run_for(800.0)
+    m.act(comma_app_state::AppAction::PaletteType("c"))
+    t.run_for(300.0)
+    let dialog = t.get(view::Role::Dialog, label=msg("search_palette_label")).rect
+    let input = t.get(view::Role::TextField, label=msg("search_palette_label")).rect
+    let close_x = pp_close_button_rect(t)
+    let actions_h = pp_word_in(t, msg("search_palette_actions"), dialog)
+    let nav_h = pp_word_in(t, msg("search_palette_navigate_hint"), dialog)
+    let row0 = pp_row(t, msg("settings_go_comma_assistant"))
+    let row1 = pp_row(t, msg("settings_toggle_comma_chat"))
+    let icon0 = pp_row_icon_rect(t, row0)
+    let icon1 = pp_row_icon_rect(t, row1)
+    let title0 = pp_runs_rect(t, msg("settings_go_comma_assistant"))
+    let title1 = pp_runs_rect(t, msg("settings_toggle_comma_chat"))
+    let kc0 = pp_row_keycap_right_rect(t, row0)
+    let kc1 = pp_row_keycap_right_rect(t, row1)
+
+    // Left baseline alignment: input, Actions heading, row icons, footer Navigate
+    debug_assert((input.0 - actions_h.0).abs() <= 1.0, "[\{ww}x\{wh}] input.x \{input.0} vs actions.x \{actions_h.0}")
+    debug_assert((input.0 - icon0.0).abs() <= 1.5, "[\{ww}x\{wh}] input.x \{input.0} vs row0 icon.x \{icon0.0}")
+    debug_assert((input.0 - icon1.0).abs() <= 1.5, "[\{ww}x\{wh}] input.x \{input.0} vs row1 icon.x \{icon1.0}")
+    debug_assert((input.0 - nav_h.0).abs() <= 1.0, "[\{ww}x\{wh}] input.x \{input.0} vs footer.x \{nav_h.0}")
+
+    // Full-width pill (not truncated to 384) with symmetric 8 DIP left/right inset
+    let left_inset = row0.0 - dialog.0
+    let right_inset = (dialog.0 + dialog.2) - (row0.0 + row0.2)
+    debug_assert(row0.2 > palette_list_width + 100.0, "[\{ww}x\{wh}] full-width pill \{row0.2} > \{palette_list_width}")
+    debug_assert((left_inset - comma_tokens::space_md).abs() <= 0.5 && (right_inset - comma_tokens::space_md).abs() <= 0.5, "[\{ww}x\{wh}] symmetric insets L=\{left_inset} R=\{right_inset}")
+
+    // Right edge alignment: row keycaps aligned across rows and with close X button
+    let close_r = close_x.0 + close_x.2
+    let kc0_r = kc0.0 + kc0.2
+    let kc1_r = kc1.0 + kc1.2
+    debug_assert((kc0_r - kc1_r).abs() <= 0.5, "[\{ww}x\{wh}] keycap right edges \{kc0_r} vs \{kc1_r}")
+    debug_assert((kc0_r - close_r).abs() <= 0.5, "[\{ww}x\{wh}] keycap right \{kc0_r} vs close X right \{close_r}")
+
+    // Vertical center alignment within each row
+    let i0_cy = icon0.1 + icon0.3 * 0.5
+    let t0_cy = title0.1 + title0.3 * 0.5
+    let k0_cy = kc0.1 + kc0.3 * 0.5
+    debug_assert((i0_cy - t0_cy).abs() <= 1.5 && (i0_cy - k0_cy).abs() <= 1.5 && (t0_cy - k0_cy).abs() <= 1.5, "[\{ww}x\{wh}] row0 cy icon=\{i0_cy} title=\{t0_cy} keycap=\{k0_cy}")
+    let i1_cy = icon1.1 + icon1.3 * 0.5
+    let t1_cy = title1.1 + title1.3 * 0.5
+    let k1_cy = kc1.1 + kc1.3 * 0.5
+    debug_assert((i1_cy - t1_cy).abs() <= 1.5 && (i1_cy - k1_cy).abs() <= 1.5 && (t1_cy - k1_cy).abs() <= 1.5, "[\{ww}x\{wh}] row1 cy icon=\{i1_cy} title=\{t1_cy} keycap=\{k1_cy}")
+    t.dispose()
+  }
+}
+
+test "palette alignment: split view with tasks keeps left baseline aligned and renders non-overlapping list and preview" {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, platform=comma_app_state::Platform::Linux, tasks=[pp_task("t-a", "Alpha plan", 1), pp_task("t-b", "Beta plan", 2)], threads=[])
+  let t = page(m)
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::OpenPalette)
+  t.run_for(800.0)
+  let dialog = t.get(view::Role::Dialog, label=msg("search_palette_label")).rect
+  let input = t.get(view::Role::TextField, label=msg("search_palette_label")).rect
+  let close_x = pp_close_button_rect(t)
+  let tasks_h = pp_word_in(t, msg("search_palette_tasks"), dialog)
+  let actions_h = pp_word_in(t, msg("search_palette_actions"), dialog)
+  let area = t.get(view::Role::ScrollArea, label=msg("search_palette_results")).rect
+  let previews = t.all(view::Role::Region, label="Alpha plan")
+  debug_assert(previews.length() == 1, "split preview shown when tasks exist")
+  let pv = previews[0].rect
+  let action_row = pp_row(t, msg("settings_go_comma_assistant"))
+  let action_icon = pp_row_icon_rect(t, action_row)
+
+  // Left baseline alignment in split mode
+  debug_assert((input.0 - tasks_h.0).abs() <= 1.0, "split input.x \{input.0} vs tasks.x \{tasks_h.0}")
+  debug_assert((input.0 - actions_h.0).abs() <= 1.0, "split input.x \{input.0} vs actions.x \{actions_h.0}")
+  debug_assert((input.0 - action_icon.0).abs() <= 1.5, "split input.x \{input.0} vs action icon.x \{action_icon.0}")
+
+  // Split column geometry: list column 384 wide, non-overlapping preview aligned to close X right edge
+  debug_assert((area.2 - palette_list_width).abs() <= 1.0, "split list width \{area.2} == \{palette_list_width}")
+  debug_assert(area.0 + area.2 + comma_tokens::space_xl - 0.5 <= pv.0, "no overlap: list right \{area.0 + area.2} vs preview x \{pv.0}")
+  debug_assert(((pv.0 + pv.2) - (close_x.0 + close_x.2)).abs() <= 0.5, "preview right \{pv.0 + pv.2} vs close X right \{close_x.0 + close_x.2}")
+  t.dispose()
+}
+
+// --- the pointer crossing the list: the gaps between rows and the headings are the list's ---------------------------
+
+fn pp_rows_model(n : Int) -> comma_app_state::AppModel {
+  let tasks : Array[comma_app_state::TaskItem] = []
+  for i in 0..<n {
+    tasks.push(pp_task("t-\{i}", "Row task \{i}", i + 1))
+  }
+  comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks~, threads=[])
+}
+
+fn pp_mid(r : (Double, Double, Double, Double)) -> (Double, Double) {
+  (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+}
+
+// (one 60 fps frame with the pointer at (x, y))
+fn pp_step(t : ui::Tester, x : Double, y : Double) -> Unit {
+  t.move_to(x, y)
+  t.run_shown(16.0)
+}
+
+test "palette pointer: crossing the 2 px between rows never gives the lit row back to the previewed one, nor previews from the gap" {
+  let m = pp_rows_model(12)
+  let t = pp_open(m)
+  let bg = comma_ui::colors().sidebar_bg_item
+  let row0 = pp_row(t, "Row task 0")
+  let row5 = pp_row(t, "Row task 5")
+  let row6 = pp_row(t, "Row task 6")
+  debug_assert(m.more.palette_preview.get() == "" || m.more.palette_preview.get() == "t-0", "the first Task previewed")
+  debug_assert(row6.1 - (row5.1 + row5.3) > 1.0, "a gap between rows: \{row5.1 + row5.3} to \{row6.1}")
+  let (x, y5) = pp_mid(row5)
+  pp_step(t, x, y5)
+  debug_assert(pp_active(m) == 5, "row 5 lit at once")
+  // (row 0's ground eased out (50 ms), the pointer's wait on row 5 not over yet)
+  t.run_shown(48.0)
+  debug_assert(pp_ground(t, row0) == 0L && m.more.palette_preview.get() != "t-5", "row 0 no longer lit, row 5 not previewed yet")
+  // (into the gap's middle: across it, resting 30 ms, then 150 ms)
+  let gap = row5.1 + row5.3 + 1.0
+  let mut ms = 0.0
+  while ms < 150.0 {
+    pp_step(t, x, gap)
+    ms += 16.0
+    debug_assert(pp_active(m) == 5, "in the gap at \{ms} ms: row 5 still lit, not \{pp_active(m)}")
+    debug_assert(pp_ground(t, row0) == 0L, "in the gap at \{ms} ms: the previewed row never lit again")
+  }
+  debug_assert(t.all(view::Role::Region, label="Row task 0").length() == 1 && t.all(view::Role::Region, label="Row task 5").length() == 0, "resting in the gap previews nothing new")
+  // (on into the next row, every frame)
+  let mut y = gap
+  while y < row6.1 + row6.3 * 0.5 {
+    y += 3.0
+    pp_step(t, x, y)
+    let a = pp_active(m)
+    debug_assert(a == 5 || a == 6, "toward row 6 at y \{y}: row \{a} lit")
+    debug_assert(pp_ground(t, row0) == 0L, "toward row 6 at y \{y}: the previewed row never lit again")
+  }
+  debug_assert(pp_active(m) == 6 && pp_ground(t, row6) == bg, "row 6 lit")
+  t.run_shown(150.0)
+  debug_assert(m.more.palette_preview.get() == "t-6", "rested on row 6: its Task previewed")
+  t.dispose()
+}
+
+test "palette pointer: a row passed over quickly gives the lit row back as the pointer leaves the list; one rested on keeps it" {
+  let m = pp_rows_model(12)
+  let t = pp_open(m)
+  // (passed over in under 100 ms, then out to the preview: the preview's row lit again)
+  let (x4, y4) = pp_mid(pp_row(t, "Row task 4"))
+  pp_step(t, x4, y4)
+  debug_assert(pp_active(m) == 4, "row 4 lit at once")
+  let (px, py) = pp_mid(t.get(view::Role::Region, label="Row task 0").rect)
+  pp_step(t, px, py)
+  debug_assert(pp_active(m) == 0, "out of the list to the preview: row 0 lit again, not \{pp_active(m)}")
+  // (and out to the search field)
+  pp_step(t, x4, y4)
+  debug_assert(pp_active(m) == 4, "row 4 lit again")
+  let (fx, fy) = pp_mid(t.get(view::Role::TextField, label=msg("search_palette_label")).rect)
+  pp_step(t, fx, fy)
+  debug_assert(pp_active(m) == 0, "out of the list to the field: row 0 lit again, not \{pp_active(m)}")
+  // (rested on for 100 ms and more: its Task previewed, the row kept as the pointer leaves)
+  pp_step(t, x4, y4)
+  t.run_shown(150.0)
+  debug_assert(m.more.palette_preview.get() == "t-4", "row 4 rested on: its Task previewed")
+  let (qx, qy) = pp_mid(t.get(view::Role::Region, label="Row task 4").rect)
+  pp_step(t, qx, qy)
+  t.run_shown(150.0)
+  debug_assert(pp_active(m) == 4, "out to the preview after resting: row 4 kept, not \{pp_active(m)}")
+  t.dispose()
+}
+
+test "palette pointer: the keys moving the lit row let the pointer's go; leaving the list then keeps the keys' row" {
+  let m = pp_rows_model(3)
+  let t = pp_open(m)
+  // (an Action row (no Task, the preview stays the first Task's) passed over, the keys down and back up to it)
+  let rows = comma_app_state::palette_flat(palette_groups_now(m))
+  let first_action = 3
+  debug_assert(rows[first_action].task() == "", "row 3 an Action")
+  let (ax, ay) = pp_mid(pp_row(t, shortcut_title(match rows[first_action] { comma_app_state::PaletteEntry::PaletteAction(s) => s; _ => comma_app_state::Shortcut::GoInbox })))
+  pp_step(t, ax, ay)
+  debug_assert(pp_active(m) == first_action, "the Action row lit by the pointer")
+  t.key(ui::key_code_down)
+  debug_assert(pp_active(m) == first_action + 1, "the keys: down")
+  t.key(ui::key_code_up)
+  debug_assert(pp_active(m) == first_action, "the keys: back up")
+  let (px, py) = pp_mid(t.get(view::Role::Region, label="Row task 0").rect)
+  pp_step(t, px, py)
+  t.run_shown(150.0)
+  debug_assert(pp_active(m) == first_action, "out of the list: the keys' row kept, not \{pp_active(m)}")
+  t.dispose()
+}
+
+test "palette pointer: crossing from the Tasks to the Actions over the heading never gives the lit row back" {
+  let m = pp_rows_model(3)
+  let t = pp_open(m)
+  let row0 = pp_row(t, "Row task 0")
+  let last = pp_row(t, "Row task 2")
+  let rows = comma_app_state::palette_flat(palette_groups_now(m))
+  let action = pp_row(t, shortcut_title(match rows[3] { comma_app_state::PaletteEntry::PaletteAction(s) => s; _ => comma_app_state::Shortcut::GoInbox }))
+  debug_assert(action.1 - (last.1 + last.3) > 8.0, "the Actions heading between: \{last.1 + last.3} to \{action.1}")
+  // (onto row 2's foot, row 0's ground eased out (50 ms), then on down before the pointer's wait there is over)
+  let x = last.0 + last.2 * 0.5
+  let y2 = last.1 + last.3 - 4.0
+  pp_step(t, x, y2)
+  debug_assert(pp_active(m) == 2, "row 2 lit")
+  t.run_shown(48.0)
+  debug_assert(pp_ground(t, row0) == 0L, "row 0 no longer lit")
+  let mut y = y2
+  while y < action.1 + action.3 * 0.5 {
+    y += 3.0
+    pp_step(t, x, y)
+    let a = pp_active(m)
+    debug_assert(a == 2 || a == 3, "over the heading at y \{y}: row \{a} lit")
+    debug_assert(pp_ground(t, row0) == 0L, "over the heading at y \{y}: the previewed row never lit again")
+  }
+  debug_assert(pp_active(m) == 3, "the first Action lit")
+  t.dispose()
+}

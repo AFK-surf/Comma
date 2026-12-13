@@ -66,12 +66,12 @@ test "highlighter: TypeScript, Bash, JSON, Python classes" {
   debug_assert(lang_of("Rust") == Lang::Rust && lang_of("exs") == Lang::Elixir && lang_of("pion") == Lang::Pion && lang_of("zz") == Lang::Text, "languages")
 }
 
-test "Home: the empty chat, To decide and the task panel's running popover; the deck folds below 681 (1024 keeps it)" {
+test "Home: the empty chat, greeting rail and the task panel's running popover (two-column Home without docked right deck)" {
   let m = comma_app_state::AppModel::new()
   let t = page(m)
   t.run_for(800.0)
   debug_assert(shows(t, msg("chat_empty_title")), "the empty chat's words")
-  debug_assert(shows(t, "To decide") && shows(t, "冒烟任务") && !shows(t, "Running"), "the deck holds To decide with no Running dock: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, "To decide") && !shows(t, "Running"), "Home keeps two-column layout without permanently docked To decide rail: \{joined(drawn_words(t))}")
   // (the Tasks Router Chat made run in the task panel's "N running" popover: ChatTaskDock's, never the workspace's)
   debug_assert(!shows(t, "2 in progress"), "nothing made here yet: nothing running in its dock")
   m.act(comma_app_state::AppAction::ChatLoaded("home", [comma_app_state::Message::{ id: "m-made", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TaskCard("t-q4"), comma_app_state::Part::TaskCard("t-trip")] }]))
@@ -90,10 +90,6 @@ test "Home: the empty chat, To decide and the task panel's running popover; the 
   t.run_for(400.0)
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), "tapping a running task in the popover opens it")
   t.dispose()
-  let n = page(comma_app_state::AppModel::new(w=1100.0, h=700.0), w=1100.0, h=700.0)
-  n.run_for(300.0)
-  debug_assert(shows(n, "To decide"), "1100 keeps the deck in three-column Home: \{joined(drawn_words(n))}")
-  n.dispose()
   debug_assert(initial_deck_width(1440.0) == 417.0 && initial_deck_width(1024.0) == 400.0, "the deck's first width")
 }
 

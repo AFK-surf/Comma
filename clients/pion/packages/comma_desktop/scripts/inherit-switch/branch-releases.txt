@@ -1,0 +1,5 @@
+# Fix releases of the switched Windows build packed off main, one line each: <version> <full commit SHA>.
+# comma-pion-windows-inherit-release.yml takes a package run not of main only for inherit-publish, only for a version
+# named here, and only when that run built exactly the commit named. A line is added by a pull request to main that the
+# release's owner approves, after checking the commit's ancestry from the released commit and its whole diff (workflows,
+# packaging scripts and dependencies included).

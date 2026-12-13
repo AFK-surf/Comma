@@ -60,6 +60,8 @@ export interface StatusTrayContent {
   /** Quick Chat runs: the menu has a row that starts it. */
   quickChat?: boolean | undefined;
   pointToAskEnabled?: boolean | undefined;
+  /** The accelerator of Point to Ask's global shortcut, while it holds one. */
+  pointToAskAccelerator?: string | undefined;
   /** What opens Quick Chat (`quickChatShortcut`); null is the platform's double tap. */
   quickChatShortcut?: QuickChatShortcut | null | undefined;
   /** The accelerator of Quick Chat's global shortcut, while it holds one. */
@@ -226,7 +228,10 @@ export function statusTrayPreferenceContent(
   preferences: AppPreferences
 ): Pick<
   StatusTrayContent,
-  "openCommaAccelerator" | "quickChatAccelerator" | "quickChatShortcut"
+  | "openCommaAccelerator"
+  | "pointToAskAccelerator"
+  | "quickChatAccelerator"
+  | "quickChatShortcut"
 > {
   const settings = preferences.clientSettings ?? defaultCommaClientSettings;
   const quickChat = settings.quickChatShortcut;
@@ -234,6 +239,10 @@ export function statusTrayPreferenceContent(
     openCommaAccelerator:
       preferences.openCommaShortcutStatus === "registered"
         ? shortcutAccelerator(settings.openCommaShortcut)
+        : undefined,
+    pointToAskAccelerator:
+      preferences.pointToAskShortcutStatus === "registered"
+        ? shortcutAccelerator(settings.pointToAskShortcut)
         : undefined,
     quickChatAccelerator:
       quickChat &&
@@ -399,7 +408,7 @@ export function createCommaStatusTray({
               click: onPointToAsk,
               id: "point-to-ask",
               label: messages.electron_tray_point_to_ask({}, language),
-              ...shortcut("Alt+Shift+Space"),
+              ...shortcut(next.pointToAskAccelerator),
             },
           ]
         : []),

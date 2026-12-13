@@ -77,4 +77,91 @@ defmodule SalixStore.StillfailStationsTest do
     assert dup.device_id == "dev_dup"
     assert is_nil(dup.workspace_id)
   end
+
+  test "link_shared supports same-tenant borrowing, rejects chaining/cross-tenant/cap, and separates unlink from cascade remove" do
+    group_a = "grp1_sf_owner_a"
+    group_b = "grp1_sf_borrow_b"
+    group_c = "grp1_sf_borrow_c"
+    other_tenant = "ten1_sf_other"
+
+    assert {:ok, _} = StillfailStations.register(@tenant, group_a, "dev_owned", max: 1)
+
+    assert {:ok, _} =
+             StillfailStations.claim_workspace(@tenant, group_a, "dev_owned", "ws_shared")
+
+    # Self-link refused.
+    assert {:error, :same_group} =
+             StillfailStations.link_shared(@tenant, group_a, group_a, "dev_owned", nil, max: 1)
+
+    # Cross-tenant link refused (fail-closed).
+    assert {:error, :source_not_found} =
+             StillfailStations.link_shared(
+               other_tenant,
+               group_b,
+               group_a,
+               "dev_owned",
+               nil,
+               max: 1
+             )
+
+    # Borrowing succeeds and inherits workspace_id.
+    assert {:ok, linked_b} =
+             StillfailStations.link_shared(@tenant, group_b, group_a, "dev_owned", nil, max: 1)
+
+    assert linked_b.source_group_id == group_a
+    assert linked_b.workspace_id == "ws_shared"
+
+    # Idempotent re-link succeeds even at max: 1.
+    assert {:ok, ^linked_b} =
+             StillfailStations.link_shared(@tenant, group_b, group_a, "dev_owned", nil, max: 1)
+
+    # Chained borrowing (A -> B -> C) is rejected.
+    assert {:error, :source_not_owned} =
+             StillfailStations.link_shared(@tenant, group_c, group_b, "dev_owned", nil, max: 1)
+
+    # Linking a second station into group_b hits max: 1.
+    assert {:ok, _} = StillfailStations.register(@tenant, group_c, "dev_other", max: 1)
+
+    assert {:error, :too_many_stillfail_stations} =
+             StillfailStations.link_shared(@tenant, group_b, group_c, "dev_other", nil, max: 1)
+
+    # Directory queries reflect ownership and link relationships.
+    assert {:ok, ^group_a} = StillfailStations.owner_group(@tenant, group_a, "dev_owned")
+    assert {:ok, ^group_a} = StillfailStations.owner_group(@tenant, group_b, "dev_owned")
+    assert :error = StillfailStations.owner_group(@tenant, group_c, "dev_owned")
+    assert StillfailStations.linked_device?(@tenant, group_b, "dev_owned", group_a)
+    refute StillfailStations.linked_device?(other_tenant, group_b, "dev_owned", group_a)
+    refute StillfailStations.linked_device?(@tenant, group_c, "dev_owned", group_a)
+    assert [^group_b] = StillfailStations.linked_groups(@tenant, group_a, "dev_owned")
+    assert {:ok, true} = StillfailStations.stillfail_device?(@tenant, group_b, "dev_owned")
+
+    assert {:ok, owned_rows} = StillfailStations.list_owned_by_tenant(@tenant)
+
+    assert Enum.map(owned_rows, &{&1.group_id, &1.device_id}) == [
+             {group_c, "dev_other"},
+             {group_a, "dev_owned"}
+           ]
+
+    # Borrower unlink deletes only borrower row and preserves owner row.
+    assert {:ok, :unlinked} = StillfailStations.remove_in_group(@tenant, group_b, "dev_owned")
+    assert {:ok, false} = StillfailStations.stillfail_device?(@tenant, group_b, "dev_owned")
+    assert {:ok, true} = StillfailStations.stillfail_device?(@tenant, group_a, "dev_owned")
+
+    # Re-link group_b and also link a fourth group, then remove owner -> cascades to all borrowers.
+    group_d = "grp1_sf_borrow_d"
+
+    assert {:ok, _} =
+             StillfailStations.link_shared(@tenant, group_b, group_a, "dev_owned", nil, max: 1)
+
+    assert {:ok, _} =
+             StillfailStations.link_shared(@tenant, group_d, group_a, "dev_owned", nil, max: 1)
+
+    assert [^group_b, ^group_d] = StillfailStations.linked_groups(@tenant, group_a, "dev_owned")
+
+    assert {:ok, :removed} = StillfailStations.remove_in_group(@tenant, group_a, "dev_owned")
+    assert {:ok, false} = StillfailStations.stillfail_device?(@tenant, group_a, "dev_owned")
+    assert {:ok, false} = StillfailStations.stillfail_device?(@tenant, group_b, "dev_owned")
+    assert {:ok, false} = StillfailStations.stillfail_device?(@tenant, group_d, "dev_owned")
+    assert [] == StillfailStations.linked_groups(@tenant, group_a, "dev_owned")
+  end
 end

@@ -1,7 +1,7 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createBftApi } from "../src/api";
+import { BftApiError, createBftApi } from "../src/api";
 import { HireOperatorDialog } from "../src/HireOperatorDialog";
 import { messages } from "../src/messages";
 import { hireRequest, initialHireForm, templateCharter } from "../src/operatorModel";
@@ -68,6 +68,41 @@ describe("HireOperatorDialog", () => {
       plugin_ids: [],
       work_beat_cron: "0 9 * * 1-5",
     });
+    // No mentor unless one is picked.
+    expect(hire.mock.calls[0]?.[1]).not.toHaveProperty("mentor_user_id");
+  });
+
+  it("hires with an optional mentor, never offering the lead, and says when it is refused", async () => {
+    const { hire, user } = setup();
+    await screen.findByDisplayValue(t.templates.customer_support.name);
+    hire.mockRejectedValueOnce(
+      new BftApiError(422, "Check the highlighted field.", "invalid_operator", {
+        mentor_user_id: "is invalid",
+      })
+    );
+
+    await user.click(screen.getByRole("button", { name: t.mentorOptionalLabel }));
+    // Maya is the lead.
+    expect(
+      screen.queryByRole("button", { name: /maya@example.com/ })
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /lin@example.com/ }));
+    expect(screen.getByText("Lin Wu · lin@example.com")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: t.hireConfirm }));
+    expect(await screen.findByText(t.errors.mentor)).toBeInTheDocument();
+    expect(hire.mock.calls[0]?.[1]).toMatchObject({
+      lead_user_id: "usr_maya",
+      mentor_user_id: "usr_lin",
+    });
+
+    // Making the mentor the lead leaves no mentor.
+    await user.click(screen.getByRole("button", { name: t.leadLabel }));
+    await user.click(screen.getByRole("button", { name: /lin@example.com/ }));
+    await user.click(screen.getByRole("button", { name: t.hireConfirm }));
+    await waitFor(() => expect(hire).toHaveBeenCalledTimes(2));
+    expect(hire.mock.calls[1]?.[1]).toMatchObject({ lead_user_id: "usr_lin" });
+    expect(hire.mock.calls[1]?.[1]).not.toHaveProperty("mentor_user_id");
   });
 
   it("takes another probation and a tool, and refuses a length over 90 days", async () => {

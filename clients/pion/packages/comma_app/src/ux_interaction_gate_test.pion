@@ -264,33 +264,31 @@ test "UX Gate 3: all right sidebars (Chat, Drive, Apps, Home deck) drag-resize a
   debug_assert(m.clamped_sidebar_width() < 720.0 && m.route_width() >= 240.0, "narrow Inbox clamps sidebar dynamically: side=\{m.clamped_sidebar_width()}, route=\{m.route_width()}")
   t.dispose()
 
-  // 3b. Home "To decide" decision deck drag-to-resize (positive-coordinate gutter handle + homeDeckWidth persistence)
+  // 3b. Home Greet left rail drag-to-resize (homeGreetWidth persistence; right Decisions rail removed in #7112)
   let mh = comma_app_state::AppModel::new(tasks=[])
   let fxh = effects_of(mh)
   let th = page(mh)
-  // Old: Home deck was fixed width; New: this test drags the deck splitter by 90px across live layout frames.
   ui::sizes_across_known([("", 16)])
   th.run_shown(300.0)
-  let deck_sa = th.get(view::Role::ScrollArea, label=en_zh("Decisions", "待拍板"))
-  let dw0 = deck_sa.rect.2
-  // Positive-coordinate 16px splitter occupies the `space_xl` (16px) left gutter directly left of `deck_sa`.
-  let dx = deck_sa.rect.0 - comma_tokens::space_md
-  let dy = deck_sa.rect.1 + deck_sa.rect.3 * 0.5
-  th.move_to(dx, dy)
+  let greet_g = th.get(view::Role::Group, label=msg("home_greet_panel"))
+  let gw0 = greet_g.rect.2
+  let gx = greet_g.rect.0 + greet_g.rect.2 + comma_tokens::space_md
+  let gy = greet_g.rect.1 + greet_g.rect.3 * 0.5
+  th.move_to(gx, gy)
   th.run_shown(50.0)
-  debug_assert(th.cursor() == view::Cursor::ResizeX, "Home deck leading gutter shows ResizeX cursor")
-  th.drag(dx, dy, dx - 90.0, dy)
+  debug_assert(th.cursor() == view::Cursor::ResizeX, "Home greet trailing gutter shows ResizeX cursor")
+  th.drag(gx, gy, gx + 90.0, gy)
   th.run_shown(150.0)
-  let dw1 = th.get(view::Role::ScrollArea, label=en_zh("Decisions", "待拍板")).rect.2
-  debug_assert(dw1 >= dw0 + 60.0, "Home deck drag widened from \{dw0} to \{dw1}")
-  let mut saved_deck_pref_count = 0
+  let gw1 = th.get(view::Role::Group, label=msg("home_greet_panel")).rect.2
+  debug_assert(gw1 >= gw0 + 60.0, "Home greet drag widened from \{gw0} to \{gw1}")
+  let mut saved_greet_pref_count = 0
   for e in fxh {
     match e {
-      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetPref(k, _)) if k == "homeDeckWidth" => saved_deck_pref_count += 1
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetPref(k, _)) if k == "homeGreetWidth" => saved_greet_pref_count += 1
       _ => ()
     }
   }
-  debug_assert(saved_deck_pref_count == 1, "Home deck drag persists homeDeckWidth preference exactly once on release (got \{saved_deck_pref_count})")
+  debug_assert(saved_greet_pref_count == 1, "Home greet drag persists homeGreetWidth preference exactly once on release (got \{saved_greet_pref_count})")
   th.dispose()
 
   // 3c. Drive Preview Sidebar drag-to-resize

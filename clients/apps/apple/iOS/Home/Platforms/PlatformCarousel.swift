@@ -9,6 +9,7 @@ struct PlatformCarousel: View {
     let store: CommaStore
     let open: (PlatformRoutine) -> Void
     @State private var track = PlatformStripTrack()
+    @State private var pluginsOpen = false
     @Environment(\.layoutDirection) private var layoutDirection
 
     static let spacing: CGFloat = 12
@@ -50,7 +51,10 @@ struct PlatformCarousel: View {
             } else if model.feed == nil {
                 unavailable(retry: { Task { await model.load(store: store) } })
             } else {
-                RoutineStatusCard().padding(.horizontal, Self.margin).padding(.top, 8)
+                RoutineStatusCard {
+                    if store.workspace != nil { pluginsOpen = true }
+                }
+                .padding(.horizontal, Self.margin).padding(.top, 8)
             }
             if model.failure == .rateLimited {
                 Text("Too many refreshes in the last hour. Try again later.").font(.footnote)
@@ -67,6 +71,17 @@ struct PlatformCarousel: View {
         // scene phase, because the card's hosting controller forwards only a few environment values.
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             Task { await model.reloadIfStale(store: store) }
+        }
+        .sheet(isPresented: $pluginsOpen, onDismiss: {
+            Task { await model.load(store: store) }
+        }) {
+            if let workspace = store.workspace {
+                NavigationStack {
+                    PhonePluginsView(model: PhonePluginsModel(store: store, workspace: workspace))
+                        .sheetCloseButton { pluginsOpen = false }
+                }
+                .commaSheet([.large])
+            }
         }
     }
 
@@ -198,22 +213,41 @@ struct PlatformScrollIndicator: View {
     }
 }
 
-/// Stands in for the cards before any app is connected: the sample marks the desktop shows, and where to
-/// connect apps.
+/// Stands in for the cards before any app is connected: sample marks and a direct tap into Plugins.
 private struct RoutineStatusCard: View {
+    let connect: () -> Void
     @ScaledMetric(relativeTo: .body) private var minHeight: CGFloat = 104
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: PlatformCard.radius, style: .continuous)
-        VStack(alignment: .leading, spacing: 8) {
-            ProviderLogoStack(sources: ProviderArtwork.samples.map {
-                RecommendationSource(connectionID: $0, appID: $0, appName: $0)
-            })
-            Text("Connect apps in Comma on your computer").font(.subheadline).foregroundStyle(CommaTheme.textQuaternary)
+        Button(action: connect) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
+                    ProviderLogoStack(sources: ProviderArtwork.samples.map {
+                        RecommendationSource(connectionID: $0, appID: $0, appName: $0)
+                    })
+                    Spacer(minLength: 0)
+                    CentralIcon("central-chevron-right-small", size: 18, relativeTo: .subheadline)
+                        .foregroundStyle(CommaTheme.textQuaternary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Connect your apps")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(CommaTheme.textPrimary)
+                    Text("Get daily briefings from Gmail, Calendar, and GitHub")
+                        .font(.footnote)
+                        .foregroundStyle(CommaTheme.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .bottomLeading)
+            .background(CommaTheme.bgSecondary, in: shape)
+            .overlay(shape.strokeBorder(CommaTheme.borderPrimary, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+            .contentShape(shape)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .bottomLeading)
-        .overlay(shape.strokeBorder(CommaTheme.borderPrimary, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+        .buttonStyle(TactileButtonStyle(scale: 0.98))
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("homeConnectApps")
     }
 }

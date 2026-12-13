@@ -1,0 +1,608 @@
+// This computer's productivity clues for the task-first onboarding, 1:1 with the Electron app's
+// `modules/onboarding-discovery` (#7511): a metadata-only scan that asks the OS for no permission and reads no file's
+// content, no browser data, mail, keychain or TCC database:
+//
+// - the productivity apps installed (`APP_SIGNATURES`, at most 16; macOS `/Applications` and `~/Applications`);
+// - the active git repositories under `~/{Projects,Code,Developer,src,workspace,repos}` (at most 200 entries read a
+//   directory, 6 kept, the newest first): each by its folder's name, its checked-out branch (`.git/HEAD`) and its
+//   remote's host only (`extract_remote_host`: never the URL, its user or token, or its path);
+// - recent documents only from directories a caller names (none by default: macOS's TCC-protected `~/Desktop` and
+//   `~/Downloads` are never scanned unasked), their names checked against `SENSITIVE_FILENAME`;
+// - the device's name (`clean_hostname`).
+//
+// `OnboardingDiscovery` follows the workspace open on the render thread and, at most once per workspace every 30
+// minutes, scans on a worker of its own (never the render thread) and puts the result for that workspace
+// (`onboarding.reportComputerContext`). The file system, the clock and the scan are given, so tests inject them.
+
+import "comma_bridge"
+import "comma_protocol"
+import "ui"
+
+pub let DISCOVERY_MAX_APPS : Int = 16
+
+pub let DISCOVERY_MAX_REPOS : Int = 6
+
+pub let DISCOVERY_MAX_DOCS : Int = 5
+
+pub let DISCOVERY_MAX_DIR_ENTRIES : Int = 200
+
+pub let DISCOVERY_RECENT_DOC_WINDOW_MS : Int64 = 7L * 24L * 3600L * 1000L
+
+pub let DISCOVERY_REFRESH_MS : Int64 = 30L * 60L * 1000L
+
+// `DEFAULT_PROJECT_SUBDIRS`.
+pub fn discovery_project_subdirs() -> Array[String] {
+  ["Projects", "Code", "Developer", "src", "workspace", "repos"]
+}
+
+// `APP_SIGNATURES`: an entry's name (case aside, `.app` optional) and the app's slug.
+fn app_signatures() -> Array[(Array[String], String)] {
+  [
+  (["slack"], "slack"),
+  (["linear"], "linear"),
+  (["notion"], "notion"),
+  (["feishu"], "feishu"),
+  (["lark"], "lark"),
+  (["figma"], "figma"),
+  (["cursor"], "cursor"),
+  (["visual studio code"], "vscode"),
+  (["xcode"], "xcode"),
+  (["mimestream"], "mimestream"),
+  (["spark", "spark desktop"], "spark"),
+  (["google chrome"], "chrome"),
+  (["arc"], "arc"),
+  (["zoom.us"], "zoom"),
+  (["obsidian"], "obsidian"),
+  (["github desktop"], "github"),
+  ]
+}
+
+// `DOC_EXTENSIONS`.
+fn doc_extensions() -> Array[String] {
+  [".pdf", ".md", ".docx", ".pptx", ".xlsx", ".txt", ".csv"]
+}
+
+// The words of `SENSITIVE_FILENAME` found anywhere in a name (case aside).
+fn sensitive_words() -> Array[String] {
+  [
+  "password", "passwd", "secret", "token", "credential", "apikey", "api_key", "private", "id_rsa", "id_ed25519", "keychain",
+  "wallet", "seedphrase", "passport", "tax", "bank", "ssn", "密码", "身份证", "密钥", "银行卡",
+  ]
+}
+
+// The key files' extensions of `SENSITIVE_FILENAME` (`\.(pem|key|p12|pfx|kdbx|jks)(?:\.|$)`).
+fn sensitive_exts() -> Array[String] {
+  ["pem", "key", "p12", "pfx", "kdbx", "jks"]
+}
+
+///|
+/// What the scan reads of the file system: a directory's names, what is at a path without following a link (`dir`,
+/// `file`, `none` or `other`), when it last changed (ms, -1 unknown) and a small file's text.
+pub struct DiscoveryFs {
+  list_dir : (String) -> Array[String]
+  kind : (String) -> String
+  mtime_ms : (String) -> Int64
+  read_text : (String) -> Option[String]
+}
+
+///|
+/// Where the scan looks (`ScanOptions`): the apps' directories, the project roots, the documents' directories (none by
+/// default), now (ms), the platform (`macos`, `windows`, `linux`) and the host's name.
+pub struct DiscoveryScan {
+  app_dirs : Array[String]
+  project_roots : Array[String]
+  doc_dirs : Array[String]
+  now_ms : Int64
+  platform : String
+  hostname : String
+}
+
+fn od_join(dir : String, name : String) -> String {
+  if dir.ends_with("/") || dir.ends_with("\\") { dir + name } else { dir + "/" + name }
+}
+
+///|
+/// The scan's places by default for a home directory on a platform: the apps' directories on macOS only, the six
+/// project roots under the home, and no documents' directory (never `~/Desktop` or `~/Downloads`).
+pub fn default_discovery_scan(home : String, platform : String, hostname : String, now_ms : Int64) -> DiscoveryScan {
+  let roots : Array[String] = []
+  for sub in discovery_project_subdirs() {
+    roots.push(od_join(home, sub))
+  }
+  DiscoveryScan::{
+    app_dirs: if platform == "macos" { ["/Applications", od_join(home, "Applications")] } else { [] },
+    project_roots: roots,
+    doc_dirs: [],
+    now_ms,
+    platform,
+    hostname,
+  }
+}
+
+fn od_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn od_last_index(s : String, c : Int) -> Int {
+  let mut i = s.length() - 1
+  while i >= 0 {
+    if s.code_unit_at(i) == c {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+fn od_trim(s : String) -> String {
+  s.trim(" \t\r\n").to_string()
+}
+
+// (`.slice(0, n)` over a string's first `n` characters: never cutting a UTF-8 sequence)
+fn od_cut(s : String, n : Int) -> String {
+  let mut count = 0
+  for i in 0..<s.length() {
+    if (s.code_unit_at(i) & 0xC0) != 0x80 {
+      if count == n {
+        return s.slice(0, i).to_string()
+      }
+      count += 1
+    }
+  }
+  s
+}
+
+///|
+/// The device's name as the onboarding says it (`cleanHostname`): `.local` and `.lan` at its end dropped, trimmed, at
+/// most 80 characters, `My Computer` when nothing is left.
+pub fn clean_hostname(raw : String) -> String {
+  let mut s = raw
+  if od_lower(s).ends_with(".local") {
+    s = s.slice(0, s.length() - 6).to_string()
+  }
+  if od_lower(s).ends_with(".lan") {
+    s = s.slice(0, s.length() - 4).to_string()
+  }
+  let out = od_cut(od_trim(s), 80)
+  if out == "" { "My Computer" } else { out }
+}
+
+///|
+/// A file's name that may say something private (`SENSITIVE_FILENAME`): a secret's word anywhere in it, `env` as a dot
+/// part of it (`.env`, `env.local`, `prod.env`), or a key file's extension as a dot part.
+pub fn sensitive_filename(name : String) -> Bool {
+  let l = od_lower(name)
+  for w in sensitive_words() {
+    if l.contains(w) {
+      return true
+    }
+  }
+  let parts = l.split(".")
+  for i, p in parts {
+    if p == "env" {
+      // (`(?:^|\.)env(?:\.|$)`: at the start or after a dot, then a dot or the end)
+      return true
+    }
+    if i > 0 && sensitive_exts().contains(p) {
+      return true
+    }
+  }
+  false
+}
+
+fn is_host_char(c : Int) -> Bool {
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 46 || c == 45
+}
+
+///|
+/// Only the host (`github.com`) of a git remote's URL (`extractRemoteHost`): an SSH remote's (`git@host:org/repo`) or a
+/// URL's host name, lower case and at most 120 characters; its user, password or token and its path are never kept.
+/// None when it names none.
+pub fn extract_remote_host(raw : String) -> Option[String] {
+  let t = od_trim(raw)
+  if t == "" {
+    return None
+  }
+  if !t.contains("://") {
+    // (`^(?:[^@\s/:]+@)?([a-zA-Z0-9.-]+):`)
+    let mut start = 0
+    let at = t.index_of("@")
+    if at > 0 {
+      let mut user_ok = true
+      for i in 0..<at {
+        let c = t.code_unit_at(i)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 47 || c == 58 {
+          user_ok = false
+        }
+      }
+      if user_ok {
+        start = at + 1
+      }
+    }
+    let mut i = start
+    while i < t.length() && is_host_char(t.code_unit_at(i)) {
+      i += 1
+    }
+    if i > start && i < t.length() && t.code_unit_at(i) == 58 {
+      return Some(od_cut(od_lower(t.slice(start, i).to_string()), 120))
+    }
+  }
+  // (`new URL(trimmed).hostname`: the authority after `scheme://`, its userinfo and port dropped)
+  let sep = t.index_of("://")
+  if sep <= 0 {
+    return None
+  }
+  for i in 0..<sep {
+    let c = t.code_unit_at(i)
+    let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (i > 0 && ((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46))
+    if !ok {
+      return None
+    }
+  }
+  let rest = t.slice(sep + 3, t.length()).to_string()
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 47 || c == 63 || c == 35 || c == 92 {
+      end = i
+      break
+    }
+  }
+  let mut auth = rest.slice(0, end).to_string()
+  let at = od_last_index(auth, 64)
+  if at >= 0 {
+    auth = auth.slice(at + 1, auth.length()).to_string()
+  }
+  let host = if auth.starts_with("[") {
+    let close = auth.index_of("]")
+    if close < 0 { return None }
+    auth.slice(0, close + 1).to_string()
+  } else {
+    let colon = auth.index_of(":")
+    if colon >= 0 { auth.slice(0, colon).to_string() } else { auth }
+  }
+  if host == "" { None } else { Some(od_cut(od_lower(host), 120)) }
+}
+
+fn app_slug(entry : String) -> Option[String] {
+  let l = od_lower(entry)
+  let base = if l.ends_with(".app") { l.slice(0, l.length() - 4).to_string() } else { l }
+  for sig in app_signatures() {
+    if sig.0.contains(base) || sig.0.contains(l) {
+      return Some(sig.1)
+    }
+  }
+  None
+}
+
+fn scan_installed_apps(fs : DiscoveryFs, dirs : Array[String]) -> Array[String] {
+  let found : Array[String] = []
+  for dir in dirs {
+    for entry in (fs.list_dir)(dir) {
+      match app_slug(entry) {
+        Some(slug) => if !found.contains(slug) { found.push(slug) }
+        None => ()
+      }
+      if found.length() >= DISCOVERY_MAX_APPS {
+        return found
+      }
+    }
+  }
+  found
+}
+
+// (`inspectGitRepo`)
+fn inspect_git_repo(fs : DiscoveryFs, dir : String, name : String) -> Option[comma_protocol::ComputerRepo] {
+  let git = od_join(dir, ".git")
+  if (fs.kind)(git) != "dir" {
+    return None
+  }
+  let mut updated = (fs.mtime_ms)(git)
+  let mut branch : Option[String] = None
+  let head = od_join(git, "HEAD")
+  match (fs.read_text)(head) {
+    Some(text) => {
+      let hm = (fs.mtime_ms)(head)
+      if hm > updated {
+        updated = hm
+      }
+      let h = od_trim(text)
+      // (`^ref:\s+refs\/heads\/(.+)$`)
+      if h.starts_with("ref:") {
+        let r = od_trim(h.slice(4, h.length()).to_string())
+        if h.length() > 4 && (h.code_unit_at(4) == 32 || h.code_unit_at(4) == 9) && r.starts_with("refs/heads/") && r.length() > 11 {
+          branch = Some(od_cut(od_trim(r.slice(11, r.length()).to_string()), 80))
+        }
+      }
+    }
+    None => ()
+  }
+  let mut remote_host : Option[String] = None
+  match (fs.read_text)(od_join(git, "config")) {
+    Some(cfg) => {
+      // (`^\s*url\s*=\s*(.+)$`, the first such line)
+      for line in cfg.split("\n") {
+        let l = od_trim(line)
+        if l.starts_with("url") {
+          let after = od_trim(l.slice(3, l.length()).to_string())
+          if after.starts_with("=") {
+            let v = od_trim(after.slice(1, after.length()).to_string())
+            if v != "" {
+              remote_host = extract_remote_host(v)
+              break
+            }
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  let n = od_cut(od_trim(name), 80)
+  if n == "" || n.starts_with(".") {
+    return None
+  }
+  Some(comma_protocol::ComputerRepo::{ name: n, branch, remote_host, updated_at: Some(if updated < 0L { 0L } else { updated / 1000L }) })
+}
+
+fn newest_first[T](xs : Array[T], at : (T) -> Int64) -> Array[T] {
+  // (a stable sort, newest first: `toSorted((a, b) => b.updatedAt - a.updatedAt)`)
+  let out : Array[T] = []
+  for x in xs {
+    let mut i = out.length()
+    while i > 0 && at(out[i - 1]) < at(x) {
+      i -= 1
+    }
+    out.insert(i, x)
+  }
+  out
+}
+
+fn repo_at(r : comma_protocol::ComputerRepo) -> Int64 {
+  r.updated_at.unwrap_or(0L)
+}
+
+fn doc_at(d : comma_protocol::ComputerDoc) -> Int64 {
+  d.updated_at.unwrap_or(0L)
+}
+
+// (`scanActiveRepos`: each root's first 200 entries, the folders not hidden, one per name (the newest), 6 newest)
+fn scan_active_repos(fs : DiscoveryFs, roots : Array[String]) -> Array[comma_protocol::ComputerRepo] {
+  let seen : Array[comma_protocol::ComputerRepo] = []
+  for root in roots {
+    let entries = (fs.list_dir)(root)
+    let n = if entries.length() < DISCOVERY_MAX_DIR_ENTRIES { entries.length() } else { DISCOVERY_MAX_DIR_ENTRIES }
+    for i in 0..<n {
+      let name = entries[i]
+      if name.starts_with(".") {
+        continue
+      }
+      let full = od_join(root, name)
+      if (fs.kind)(full) != "dir" {
+        continue
+      }
+      match inspect_git_repo(fs, full, name) {
+        Some(repo) => {
+          let mut at = -1
+          for j, r in seen {
+            if r.name == repo.name {
+              at = j
+            }
+          }
+          if at < 0 {
+            seen.push(repo)
+          } else if repo_at(repo) > repo_at(seen[at]) {
+            seen[at] = repo
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  let sorted = newest_first(seen, repo_at)
+  let out : Array[comma_protocol::ComputerRepo] = []
+  for r in sorted {
+    if out.length() < DISCOVERY_MAX_REPOS {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn extension_of(name : String) -> String {
+  // (`path.extname`: from the last dot, not a leading one)
+  let dot = od_last_index(name, 46)
+  if dot <= 0 { "" } else { od_lower(name.slice(dot, name.length()).to_string()) }
+}
+
+// (`scanRecentDocs`: each directory's first 200 entries, plain files not hidden with a document's extension and no
+// sensitive name, changed in the last 7 days; one per name (the newest), 5 newest)
+fn scan_recent_docs(fs : DiscoveryFs, dirs : Array[String], now_ms : Int64) -> Array[comma_protocol::ComputerDoc] {
+  let cutoff = now_ms - DISCOVERY_RECENT_DOC_WINDOW_MS
+  let seen : Array[comma_protocol::ComputerDoc] = []
+  for dir in dirs {
+    let entries = (fs.list_dir)(dir)
+    let n = if entries.length() < DISCOVERY_MAX_DIR_ENTRIES { entries.length() } else { DISCOVERY_MAX_DIR_ENTRIES }
+    for i in 0..<n {
+      let name = entries[i]
+      if name.starts_with(".") {
+        continue
+      }
+      let full = od_join(dir, name)
+      if (fs.kind)(full) != "file" {
+        continue
+      }
+      let ext = extension_of(name)
+      if !doc_extensions().contains(ext) || sensitive_filename(name) {
+        continue
+      }
+      let mtime = (fs.mtime_ms)(full)
+      if mtime < 0L || mtime < cutoff {
+        continue
+      }
+      let clean = od_cut(od_trim(name), 100)
+      let doc = comma_protocol::ComputerDoc::{ name: clean, ext: Some(ext.slice(1, ext.length()).to_string()), updated_at: Some(mtime / 1000L) }
+      let mut at = -1
+      for j, d in seen {
+        if d.name == clean {
+          at = j
+        }
+      }
+      if at < 0 {
+        seen.push(doc)
+      } else if doc_at(doc) > doc_at(seen[at]) {
+        seen[at] = doc
+      }
+    }
+  }
+  let sorted = newest_first(seen, doc_at)
+  let out : Array[comma_protocol::ComputerDoc] = []
+  for d in sorted {
+    if out.length() < DISCOVERY_MAX_DOCS {
+      out.push(d)
+    }
+  }
+  out
+}
+
+///|
+/// The privacy-safe, permission-free scan (`scanComputerContext`).
+pub fn scan_computer_context(fs : DiscoveryFs, o : DiscoveryScan) -> comma_protocol::ComputerContext {
+  comma_protocol::ComputerContext::{
+    device_name: Some(clean_hostname(o.hostname)),
+    platform: Some(o.platform),
+    installed_apps: scan_installed_apps(fs, o.app_dirs).to_imm(),
+    active_repos: scan_active_repos(fs, o.project_roots).to_imm(),
+    recent_docs: scan_recent_docs(fs, o.doc_dirs, o.now_ms).to_imm(),
+  }
+}
+
+///|
+/// The real file system for the scan (a link is never followed: `ls_fs_kind`).
+pub fn world_discovery_fs(w : World) -> DiscoveryFs {
+  DiscoveryFs::{
+    list_dir: fn(p : String) { if fs_is_dir(w, p) { fs_list_dir(w, p) } else { [] } },
+    kind: fn(p : String) {
+      let k = ls_fs_kind(p)
+      if k == "dir" { "dir" } else if k.starts_with("file:") { "file" } else if k == "none" { "none" } else { "other" }
+    },
+    mtime_ms: fn(p : String) { fs_mtime_ms(w, p) },
+    read_text: fn(p : String) {
+      // (HEAD and config are small: anything over 64 KiB is no git file to read)
+      if fs_size(w, p) > 65536L {
+        return None
+      }
+      match fs_read(w, p) {
+        Ok(t) => Some(t)
+        Err(_) => None
+      }
+    },
+  }
+}
+
+///|
+/// What the discovery's worker is asked: scan for a workspace (its id, the home directory, the platform).
+pub enum DiscoveryCmd {
+  DiscoveryScanFor(String, String, String)
+}
+
+///|
+/// What it says: a workspace's scan, done.
+pub enum DiscoveryEv {
+  DiscoveryScanned(String, comma_protocol::ComputerContext)
+}
+
+///|
+/// The worker's step (its own thread, with a `World`): the scan, never the render thread's.
+pub fn discovery_step(w : World, cmd : DiscoveryCmd, emit : (DiscoveryEv) -> Unit) -> Unit {
+  match cmd {
+    DiscoveryCmd::DiscoveryScanFor(ws, home, platform) => {
+      let os = if platform == "macos" { DesktopOs::MacOS } else if platform == "windows" { DesktopOs::Windows } else { DesktopOs::Linux }
+      let o = default_discovery_scan(home, platform, local_device_name(w, os), clock_now_ms(w))
+      emit(DiscoveryEv::DiscoveryScanned(ws, scan_computer_context(world_discovery_fs(w), o)))
+    }
+  }
+}
+
+///|
+/// The discovery on the render thread (`startOnboardingDiscovery`): the workspace open, the clock, the scan (started
+/// for a workspace, answered later with `scanned`) and the report are given.
+pub struct OnboardingDiscovery {
+  workspace : () -> String
+  now : () -> Int64
+  scan : (String) -> Bool
+  report : (String, comma_protocol::ComputerContext) -> Unit
+  reported_at : Map[String, Int64]
+  mut in_flight : String
+  mut stopped : Bool
+}
+
+///|
+/// A discovery over those.
+pub fn OnboardingDiscovery::new(workspace : () -> String, now : () -> Int64, scan : (String) -> Bool, report : (String, comma_protocol::ComputerContext) -> Unit) -> OnboardingDiscovery {
+  OnboardingDiscovery::{ workspace, now, scan, report, reported_at: Map::new(), in_flight: "", stopped: false }
+}
+
+///|
+/// Looks at the workspace open: one not reported in the last 30 minutes, and not being scanned, is scanned now.
+pub fn OnboardingDiscovery::tick(self : OnboardingDiscovery) -> Unit {
+  if self.stopped {
+    return
+  }
+  let ws = (self.workspace)()
+  if ws == "" || self.in_flight == ws {
+    return
+  }
+  match self.reported_at.get(ws) {
+    Some(last) => if (self.now)() - last < DISCOVERY_REFRESH_MS { return }
+    None => ()
+  }
+  if (self.scan)(ws) {
+    self.in_flight = ws
+  }
+}
+
+///|
+/// A workspace's scan came back: put for that workspace (even when another is open now), its time kept.
+pub fn OnboardingDiscovery::scanned(self : OnboardingDiscovery, ws : String, c : comma_protocol::ComputerContext) -> Unit {
+  if self.in_flight == ws {
+    self.in_flight = ""
+  }
+  if self.stopped {
+    return
+  }
+  (self.report)(ws, c)
+  self.reported_at.set(ws, (self.now)())
+}
+
+///|
+/// Stops: nothing more is scanned or put.
+pub fn OnboardingDiscovery::stop(self : OnboardingDiscovery) -> Unit {
+  self.stopped = true
+}
+
+///|
+/// The discovery over the bridge and its worker: ticked before each frame, its scans on `worker`.
+pub fn install_onboarding_discovery(bridge : comma_bridge::Bridge, worker : ui::Worker[DiscoveryCmd, DiscoveryEv], home : String, platform : String) -> OnboardingDiscovery {
+  let d = OnboardingDiscovery::new(
+    fn() { bridge.workspace_open() },
+    fn() { clock_monotonic_us() / 1000L },
+    fn(ws : String) { worker.send(DiscoveryCmd::DiscoveryScanFor(ws, home, platform)) },
+    fn(ws : String, c : comma_protocol::ComputerContext) { bridge.report_computer_context(ws, c) },
+  )
+  worker.bind(fn(ev : DiscoveryEv) {
+    match ev {
+      DiscoveryEv::DiscoveryScanned(ws, c) => d.scanned(ws, c)
+    }
+  })
+  let _ = ui::on_before_frame(fn() { d.tick() })
+  d
+}

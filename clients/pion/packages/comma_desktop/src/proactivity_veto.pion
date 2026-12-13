@@ -1,0 +1,2033 @@
+// Proactivity scope/veto chain, sensitive text redaction, and 11 strong-anchor local parser
+// (1:1 port of Electron's `scope-and-veto.ts` and `anchor-trigger.ts`).
+//
+// Pure sans-IO, 100% cross-platform unit-testable.
+// Security invariants:
+// - Never transmit raw URLs, private DMs/groups, or unredacted sensitive text.
+// - Reject non-https, userinfo, non-default ports, backslashes, whitespace/control chars, and path traversal.
+
+import "comma_protocol"
+import "crypto"
+import "json"
+
+// --- Built-in Blocklists & Allowlists (`scope-and-veto.ts`) -----------------------------------------------------
+
+///|
+pub let OWN_BUNDLE_ID_PREFIX : String = "surf.comma."
+
+///|
+pub let MIN_COMPOSER_WIDTH_PT : Double = 140.0
+
+///|
+pub let MIN_COMPOSER_HEIGHT_PT : Double = 22.0
+
+///|
+pub let TOP_CHROME_STRIP_PT : Double = 72.0
+
+///|
+/// An `AXTextArea` at least this tall is a multiline editor, not the window's chrome (`hardVeto`, #7538).
+pub let TALL_TEXT_AREA_PT : Double = 100.0
+
+///|
+/// A non-composer `AXTextArea` at least this tall takes the file card inside it (`cardPlacementFor`, #7538).
+pub let INSIDE_TEXT_AREA_PT : Double = 240.0
+
+///|
+/// Where the file card goes for `focus` (`cardPlacementFor`, proactivity-service.ts): inside the field for a thread a
+/// non-allowlisted app shows, for a tall editor outside the chat apps (around its text), and for a web-area composer
+/// (around its text); None beside the field, as before.
+pub fn card_placement_for(focus : SensorFocus) -> Option[FileCardPlacement] {
+  if focus.veto == Some(SensorVeto::NotAllowlisted) {
+    return Some(FileCardPlacement::{ kind: "inside", avoid_rect: None })
+  }
+  let bundle_id = match focus.app { Some(a) => a.bundle_id; None => "" }
+  let element = match focus.element {
+    Some(e) => e
+    None => return None
+  }
+  let role = element.role.unwrap_or("")
+  let height = match element.frame { Some(f) => f.height; None => 0.0 }
+  if !is_allowed_composer_bundle_id(bundle_id) && role == "AXTextArea" && height >= INSIDE_TEXT_AREA_PT {
+    return Some(FileCardPlacement::{ kind: "inside", avoid_rect: element.text_bounds })
+  }
+  if bundle_id == "" || !web_area_composer_bundle_ids().contains(bundle_id) || role != "AXWebArea" {
+    return None
+  }
+  Some(FileCardPlacement::{ kind: "inside", avoid_rect: element.text_bounds })
+}
+
+///|
+pub let STABLE_TEXT_MS : Int64 = 250L
+
+///|
+pub let STABLE_TEXT_CJK_MS : Int64 = 350L
+
+///|
+pub let MIN_TEXT_CHARS : Int = 2
+
+///|
+pub let MAX_TEXT_CHARS : Int = 500
+
+///|
+pub let BULK_PASTE_CHARS : Int = 200
+
+///|
+pub fn built_in_blocked_bundle_ids() -> Array[String] {
+  [
+    "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.bitwarden.desktop",
+    "org.keepassxc.keepassxc",
+    "com.apple.keychainaccess",
+    "com.apple.Passwords",
+    "com.apple.systempreferences",
+    "com.apple.Settings",
+  ]
+}
+
+///|
+pub fn is_built_in_blocked_bundle_id(bundle_id : String) -> Bool {
+  built_in_blocked_bundle_ids().contains(bundle_id) || bundle_id.starts_with(OWN_BUNDLE_ID_PREFIX)
+}
+
+///|
+pub fn browser_bundle_ids() -> Array[String] {
+  [
+    "com.apple.Safari",
+    "com.apple.SafariTechnologyPreview",
+    "com.google.Chrome",
+    "com.google.Chrome.canary",
+    "company.thebrowser.Browser",
+    "com.microsoft.edgemac",
+    "com.brave.Browser",
+    "org.mozilla.firefox",
+    "com.vivaldi.Vivaldi",
+    "com.operasoftware.Opera",
+  ]
+}
+
+///|
+pub fn allowed_composer_bundle_ids() -> Array[String] {
+  [
+    "com.apple.MobileSMS",
+    "com.tinyspeck.slackmacgap",
+    "com.hnc.Discord",
+    "ru.keepcoder.Telegram",
+    "net.whatsapp.WhatsApp",
+    "com.electron.lark",
+    "com.larksuite.larkApp",
+    "com.bytedance.macos.feishu",
+    "com.larksuite.macos.lark",
+    "com.tencent.xinWeChat",
+    "com.apple.mail",
+    "com.readdle.SparkDesktop",
+    "com.microsoft.Outlook",
+    "com.linear",
+  ]
+}
+
+///|
+pub fn is_allowed_composer_bundle_id(bundle_id : String) -> Bool {
+  allowed_composer_bundle_ids().contains(bundle_id)
+}
+
+///|
+pub fn mail_bundle_ids() -> Array[String] {
+  [
+    "com.apple.mail",
+    "com.readdle.SparkDesktop",
+    "com.microsoft.Outlook",
+  ]
+}
+
+///|
+pub fn web_area_composer_bundle_ids() -> Array[String] {
+  [
+    "com.apple.mail",
+    "com.readdle.SparkDesktop",
+    "com.microsoft.Outlook",
+    "com.apple.Notes",
+  ]
+}
+
+///|
+pub fn non_draft_subroles() -> Array[String] {
+  ["AXSearchField", "AXSecureTextField"]
+}
+
+///|
+pub fn private_window_markers() -> Array[String] {
+  [
+    "private browsing",
+    "incognito",
+    "inprivate",
+    "private window",
+    "无痕",
+    "隐私浏览",
+    "隱私瀏覽",
+    "シークレット",
+  ]
+}
+
+///|
+#derive(Eq)
+pub enum VetoReason {
+  FromSensor(SensorVeto)
+  UserBlockedApp
+  UserBlockedWindow
+  PrivateWindow
+  NotEditable
+  NonChatField
+  ChromeOrTinyField
+  SessionInactive
+  SensorOff
+}
+
+///|
+pub fn VetoReason::to_wire(self : VetoReason) -> String {
+  match self {
+    VetoReason::FromSensor(v) => v.to_wire()
+    VetoReason::UserBlockedApp => "user_blocked_app"
+    VetoReason::UserBlockedWindow => "user_blocked_window"
+    VetoReason::PrivateWindow => "private_window"
+    VetoReason::NotEditable => "not_editable"
+    VetoReason::NonChatField => "non_chat_field"
+    VetoReason::ChromeOrTinyField => "chrome_or_tiny_field"
+    VetoReason::SessionInactive => "session_inactive"
+    VetoReason::SensorOff => "sensor_off"
+  }
+}
+
+///|
+#derive(Eq)
+pub struct DeviceEnvironment {
+  pub locked : Bool
+  pub session_active : Bool
+  pub screen_sharing : Bool
+}
+
+///|
+pub fn environment_unreported() -> DeviceEnvironment {
+  DeviceEnvironment::{ locked: true, session_active: false, screen_sharing: false }
+}
+
+///|
+#derive(Eq)
+pub struct VetoSettings {
+  pub blocked_app_bundle_ids : Array[String]
+  pub blocked_window_patterns : Array[String]
+}
+
+///|
+pub fn empty_veto_settings() -> VetoSettings {
+  VetoSettings::{ blocked_app_bundle_ids: [], blocked_window_patterns: [] }
+}
+
+///|
+pub fn window_excluded(pattern : String, title : String) -> Bool {
+  let needle = comma_protocol::ascii_lower(pattern.trim().to_string())
+  needle != "" && comma_protocol::ascii_lower(title).contains(needle)
+}
+
+fn title_has_private_marker(title_lower : String) -> Bool {
+  for marker in private_window_markers() {
+    if title_lower.contains(marker) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Full hard-veto scope evaluation (`hardVeto` in `scope-and-veto.ts`).
+/// Returns `None` if the composer is eligible; `Some(reason)` otherwise.
+pub fn evaluate_scope(
+  focus : SensorFocus,
+  environment : DeviceEnvironment,
+  settings : VetoSettings,
+) -> Option[VetoReason] {
+  if environment.locked {
+    return Some(VetoReason::FromSensor(SensorVeto::ScreenLocked))
+  }
+  if !environment.session_active {
+    return Some(VetoReason::SessionInactive)
+  }
+  if environment.screen_sharing {
+    return Some(VetoReason::FromSensor(SensorVeto::ScreenSharing))
+  }
+  match focus.veto {
+    Some(v) => return Some(VetoReason::FromSensor(v))
+    None => ()
+  }
+  let app = match focus.app {
+    Some(a) => a
+    None => return Some(VetoReason::FromSensor(SensorVeto::NoFocus))
+  }
+  let element = match focus.element {
+    Some(el) => el
+    None => return Some(VetoReason::FromSensor(SensorVeto::NoFocus))
+  }
+  if is_built_in_blocked_bundle_id(app.bundle_id) {
+    return Some(VetoReason::FromSensor(SensorVeto::BlockedApp))
+  }
+  if settings.blocked_app_bundle_ids.contains(app.bundle_id) {
+    return Some(VetoReason::UserBlockedApp)
+  }
+  if element.subrole == Some("AXSecureTextField") || element.role == Some("AXSecureTextField") {
+    return Some(VetoReason::FromSensor(SensorVeto::SecureField))
+  }
+  match focus.window {
+    Some(w) if w.fullscreen && !is_allowed_composer_bundle_id(app.bundle_id) =>
+      return Some(VetoReason::FromSensor(SensorVeto::Fullscreen))
+    _ => ()
+  }
+  let raw_title = match focus.window {
+    Some(w) => w.title.unwrap_or("")
+    None => ""
+  }
+  let title_lower = comma_protocol::ascii_lower(raw_title)
+  if title_has_private_marker(title_lower) {
+    return Some(VetoReason::PrivateWindow)
+  }
+  for pat in settings.blocked_window_patterns {
+    if window_excluded(pat, title_lower) {
+      return Some(VetoReason::UserBlockedWindow)
+    }
+  }
+  if element.marked_text_length.unwrap_or(0) > 0 {
+    return Some(VetoReason::FromSensor(SensorVeto::ImeComposing))
+  }
+  let role_str = element.role.unwrap_or("")
+  let role_ok = role_str == "AXTextArea" ||
+    role_str == "AXTextField" ||
+    (role_str == "AXWebArea" && web_area_composer_bundle_ids().contains(app.bundle_id))
+  if !element.editable || !role_ok {
+    return Some(VetoReason::NotEditable)
+  }
+  if non_draft_subroles().contains(element.subrole.unwrap_or("")) {
+    return Some(VetoReason::NonChatField)
+  }
+  if browser_bundle_ids().contains(app.bundle_id) && role_str != "AXTextArea" {
+    return Some(VetoReason::NonChatField)
+  }
+  let frame = match element.frame {
+    Some(f) => f
+    None => return Some(VetoReason::ChromeOrTinyField)
+  }
+  if frame.width < MIN_COMPOSER_WIDTH_PT || frame.height < MIN_COMPOSER_HEIGHT_PT {
+    return Some(VetoReason::ChromeOrTinyField)
+  }
+  match focus.window {
+    Some(w) => match w.frame {
+      // (#7538: a tall multiline editor near the window's top, Notes' body, is no chrome)
+      Some(wf) if frame.y - wf.y < TOP_CHROME_STRIP_PT && !(role_str == "AXTextArea" && frame.height >= TALL_TEXT_AREA_PT) =>
+        return Some(VetoReason::ChromeOrTinyField)
+      _ => ()
+    }
+    None => ()
+  }
+  None
+}
+
+///|
+/// Whether Lanes T/R must treat this focus as a privacy veto (`anchorVetoed`).
+pub fn anchor_vetoed(
+  focus : SensorFocus,
+  environment : DeviceEnvironment,
+  settings : VetoSettings,
+) -> Bool {
+  if environment.locked || !environment.session_active || environment.screen_sharing {
+    return true
+  }
+  match focus.veto {
+    Some(v) if !v.is_anchor_carrying() => return true
+    _ => ()
+  }
+  let app = match focus.app {
+    Some(a) => a
+    None => return true
+  }
+  if is_built_in_blocked_bundle_id(app.bundle_id) || settings.blocked_app_bundle_ids.contains(app.bundle_id) {
+    return true
+  }
+  match focus.window {
+    Some(w) if w.fullscreen && !is_allowed_composer_bundle_id(app.bundle_id) => return true
+    _ => ()
+  }
+  let title_lower = comma_protocol::ascii_lower(match focus.window {
+    Some(w) => w.title.unwrap_or("")
+    None => ""
+  })
+  if title_has_private_marker(title_lower) {
+    return true
+  }
+  for pat in settings.blocked_window_patterns {
+    if window_excluded(pat, title_lower) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Strips sensitive content (field value, documentPath, pageOrigin, anchorUrl) from a vetoed focus.
+pub fn without_content(focus : SensorFocus) -> SensorFocus {
+  let win = match focus.window {
+    Some(w) => Some(SensorWindow::{
+      window_id: w.window_id,
+      title: w.title,
+      frame: w.frame,
+      document_path: None,
+      page_origin: None,
+      fullscreen: w.fullscreen,
+      anchor_url: None,
+    })
+    None => None
+  }
+  let elem = match focus.element {
+    Some(el) => Some(SensorElement::{
+      role: el.role,
+      subrole: el.subrole,
+      editable: el.editable,
+      value: None,
+      frame: el.frame,
+      marked_text_length: el.marked_text_length,
+      text_bounds: el.text_bounds,
+    })
+    None => None
+  }
+  SensorFocus::{ ..focus, window: win, element: elem }
+}
+
+///|
+pub fn stable_text_delay_ms(focus : SensorFocus) -> Int64 {
+  let no_marked = match focus.element {
+    Some(el) => el.marked_text_length.is_none()
+    None => true
+  }
+  if focus.cjk_input_source && no_marked {
+    STABLE_TEXT_CJK_MS
+  } else {
+    STABLE_TEXT_MS
+  }
+}
+
+///|
+pub fn looks_like_bulk_paste(previous : String, next : String) -> Bool {
+  next.length() - previous.length() > BULK_PASTE_CHARS
+}
+
+///|
+/// Strips unread badges `(\d+)`, `[\d+]`, `{\d+}`, lowercases ASCII, collapses whitespace.
+pub fn normalize_peer_or_title(title : Option[String]) -> String {
+  let raw = comma_protocol::ascii_lower(title.unwrap_or(""))
+  let stripped = StringBuilder::new()
+  let n = raw.length()
+  let mut i = 0
+  while i < n {
+    let c = raw.code_unit_at(i)
+    if c == 0x28 || c == 0x5B || c == 0x7B {
+      let mut j = i + 1
+      while j < n && is_ascii_ws(raw.code_unit_at(j)) {
+        j = j + 1
+      }
+      let digits_start = j
+      while j < n && is_ascii_digit(raw.code_unit_at(j)) {
+        j = j + 1
+      }
+      let digits_end = j
+      while j < n && is_ascii_ws(raw.code_unit_at(j)) {
+        j = j + 1
+      }
+      let close_ok = j < n && (raw.code_unit_at(j) == 0x29 || raw.code_unit_at(j) == 0x5D || raw.code_unit_at(j) == 0x7D)
+      if digits_end > digits_start && close_ok {
+        i = j + 1
+        continue
+      }
+    }
+    stripped.write_string(raw.slice(i, i + 1))
+    i = i + 1
+  }
+  let s = stripped.to_string()
+  let out = StringBuilder::new()
+  let mut prev_ws = true
+  for k in 0..<s.length() {
+    let cp = s.code_unit_at(k)
+    if cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D {
+      if !prev_ws {
+        out.write_char(' ')
+        prev_ws = true
+      }
+    } else {
+      out.write_string(s.slice(k, k + 1))
+      prev_ws = false
+    }
+  }
+  out.to_string().trim().to_string()
+}
+
+fn proactivity_short_hash(value : String) -> String {
+  let hex = proactivity_sha256_hex(value)
+  if hex.length() >= 24 { hex.slice(0, 24) } else { hex }
+}
+
+///|
+pub fn proactivity_sha256_hex(value : String) -> String {
+  let digest = crypto::sha256(value.to_bytes())
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  for i in 0..<digest.length() {
+    let b = digest[i].to_int()
+    sb.write_string(digits.slice((b >> 4) & 0xF, ((b >> 4) & 0xF) + 1))
+    sb.write_string(digits.slice(b & 0xF, (b & 0xF) + 1))
+  }
+  sb.to_string()
+}
+
+///|
+pub fn scope_key(
+  focus : SensorFocus,
+  auth_epoch : Int,
+  context_epoch : Int,
+  browser_thread~ : Option[String] = None,
+) -> String {
+  match browser_thread {
+    Some(bt) if bt != "" => {
+      let arr = json::Json::Array([
+        json::Json::Int(auth_epoch.to_int64()),
+        comma_protocol::jstr(bt),
+      ])
+      return proactivity_short_hash(comma_protocol::encode(arr))
+    }
+    _ => ()
+  }
+  let arr = json::Json::Array([
+    json::Json::Int(auth_epoch.to_int64()),
+    json::Json::Int(context_epoch.to_int64()),
+    match focus.element_hash { Some(h) => json::Json::Int(h); None => json::Json::Null },
+    match focus.app { Some(a) => json::Json::Int(a.pid.to_int64()); None => json::Json::Null },
+    match focus.window { Some(w) => match w.window_id { Some(id) => json::Json::Int(id.to_int64()); None => json::Json::Null }; None => json::Json::Null },
+    match focus.element { Some(el) => match el.role { Some(r) => comma_protocol::jstr(r); None => json::Json::Null }; None => json::Json::Null },
+    match focus.element { Some(el) => match el.subrole { Some(r) => comma_protocol::jstr(r); None => json::Json::Null }; None => json::Json::Null },
+    comma_protocol::jstr(normalize_peer_or_title(match focus.window { Some(w) => w.title; None => None })),
+  ])
+  proactivity_short_hash(comma_protocol::encode(arr))
+}
+
+///|
+pub fn peer_hash(focus : SensorFocus) -> String {
+  let arr = json::Json::Array([
+    match focus.app { Some(a) => comma_protocol::jstr(a.bundle_id); None => json::Json::Null },
+    comma_protocol::jstr(normalize_peer_or_title(match focus.window { Some(w) => w.title; None => None })),
+  ])
+  proactivity_short_hash(comma_protocol::encode(arr))
+}
+
+///|
+pub fn input_text_hash(text : String) -> String {
+  proactivity_short_hash(text)
+}
+
+///|
+/// Tracks composer context identity across focus events (`ContextTracker`).
+pub struct ContextTracker {
+  mut epoch : Int
+  mut last_identity : Option[String]
+  mut last_text : String
+}
+
+///|
+pub fn ContextTracker::new() -> ContextTracker {
+  ContextTracker::{ epoch: 0, last_identity: None, last_text: "" }
+}
+
+///|
+pub fn ContextTracker::current_epoch(self : ContextTracker) -> Int {
+  self.epoch
+}
+
+///|
+pub fn ContextTracker::observe(self : ContextTracker, focus : SensorFocus, thread_key~ : Option[String] = None) -> Bool {
+  let arr = json::Json::Array([
+    match thread_key { Some(t) => comma_protocol::jstr(t); None => json::Json::Null },
+    json::Json::Int(focus.focus_change_epoch.to_int64()),
+    match focus.element_hash { Some(h) => json::Json::Int(h); None => json::Json::Null },
+    match focus.app { Some(a) => json::Json::Int(a.pid.to_int64()); None => json::Json::Null },
+    match focus.window { Some(w) => match w.window_id { Some(id) => json::Json::Int(id.to_int64()); None => json::Json::Null }; None => json::Json::Null },
+    match focus.element { Some(el) => match el.role { Some(r) => comma_protocol::jstr(r); None => json::Json::Null }; None => json::Json::Null },
+    match focus.element { Some(el) => match el.subrole { Some(r) => comma_protocol::jstr(r); None => json::Json::Null }; None => json::Json::Null },
+    comma_protocol::jstr(normalize_peer_or_title(match focus.window { Some(w) => w.title; None => None })),
+  ])
+  let identity = comma_protocol::encode(arr)
+  let text = match focus.element {
+    Some(el) => el.value.unwrap_or("")
+    None => ""
+  }
+  let changed = match self.last_identity {
+    None => true
+    Some(prev_id) => prev_id != identity || (self.last_text.trim().to_string() != "" && text.trim().to_string() == "")
+  }
+  self.last_identity = Some(identity)
+  self.last_text = text
+  if changed {
+    self.epoch = self.epoch + 1
+  }
+  changed
+}
+
+///|
+pub fn ContextTracker::reset(self : ContextTracker) -> Unit {
+  self.epoch = self.epoch + 1
+  self.last_identity = None
+  self.last_text = ""
+}
+
+// --- Sensitive Text Redaction (`redactSensitiveText` / `redactOutboundText`) ------------------------------------
+
+fn is_ascii_digit(c : Int) -> Bool {
+  c >= 0x30 && c <= 0x39
+}
+
+fn is_ascii_lower(c : Int) -> Bool {
+  c >= 0x61 && c <= 0x7A
+}
+
+fn is_ascii_upper(c : Int) -> Bool {
+  c >= 0x41 && c <= 0x5A
+}
+
+fn is_ascii_alpha(c : Int) -> Bool {
+  is_ascii_lower(c) || is_ascii_upper(c)
+}
+
+fn is_ascii_alnum(c : Int) -> Bool {
+  is_ascii_alpha(c) || is_ascii_digit(c)
+}
+
+fn is_ascii_hex(c : Int) -> Bool {
+  is_ascii_digit(c) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)
+}
+
+fn is_ascii_word(c : Int) -> Bool {
+  is_ascii_alnum(c) || c == 0x5F
+}
+
+fn is_ascii_ws(c : Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D
+}
+
+fn is_email_local(c : Int) -> Bool {
+  is_ascii_word(c) || c == 0x2E || c == 0x2B || c == 0x2D
+}
+
+fn is_email_domain_char(c : Int) -> Bool {
+  is_ascii_word(c) || c == 0x2D
+}
+
+fn is_bearer_tok(c : Int) -> Bool {
+  is_ascii_word(c) || c == 0x2D || c == 0x2E || c == 0x7E || c == 0x2B || c == 0x2F
+}
+
+fn is_jwt_part_char(c : Int) -> Bool {
+  is_ascii_word(c) || c == 0x2D
+}
+
+fn is_secret_char(c : Int) -> Bool {
+  is_ascii_alnum(c) || c == 0x5F || c == 0x2D
+}
+
+fn is_b64_secret_char(c : Int) -> Bool {
+  is_ascii_alnum(c) || c == 0x2B || c == 0x2F || c == 0x5F || c == 0x2D
+}
+
+fn match_email_at(s : String, start : Int) -> Int {
+  let n = s.length()
+  let mut i = start
+  while i < n && is_email_local(s.code_unit_at(i)) {
+    i = i + 1
+  }
+  if i == start || i >= n || s.code_unit_at(i) != 0x40 {
+    return -1
+  }
+  i = i + 1
+  let dom_start = i
+  while i < n && is_email_domain_char(s.code_unit_at(i)) {
+    i = i + 1
+  }
+  if i == dom_start {
+    return -1
+  }
+  let mut dots = 0
+  while i < n && s.code_unit_at(i) == 0x2E {
+    let seg_start = i + 1
+    let mut j = seg_start
+    while j < n && is_email_domain_char(s.code_unit_at(j)) {
+      j = j + 1
+    }
+    if j == seg_start {
+      break
+    }
+    dots = dots + 1
+    i = j
+  }
+  if dots > 0 { i } else { -1 }
+}
+
+fn at_word_boundary_left(s : String, i : Int) -> Bool {
+  i == 0 || !is_ascii_word(s.code_unit_at(i - 1))
+}
+
+fn at_word_boundary_right(s : String, i : Int) -> Bool {
+  i >= s.length() || !is_ascii_word(s.code_unit_at(i))
+}
+
+fn match_bearer_at(s : String, start : Int) -> Int {
+  let n = s.length()
+  if !at_word_boundary_left(s, start) || start + 7 > n {
+    return -1
+  }
+  if comma_protocol::ascii_lower(s.slice(start, start + 6)) != "bearer" {
+    return -1
+  }
+  let mut i = start + 6
+  if i >= n || !is_ascii_ws(s.code_unit_at(i)) {
+    return -1
+  }
+  while i < n && is_ascii_ws(s.code_unit_at(i)) {
+    i = i + 1
+  }
+  let tok_start = i
+  while i < n && is_bearer_tok(s.code_unit_at(i)) {
+    i = i + 1
+  }
+  if i == tok_start {
+    return -1
+  }
+  while i < n && s.code_unit_at(i) == 0x3D {
+    i = i + 1
+  }
+  i
+}
+
+fn match_jwt_at(s : String, start : Int) -> Int {
+  let n = s.length()
+  if !at_word_boundary_left(s, start) || start + 3 > n || s.slice(start, start + 3) != "eyJ" {
+    return -1
+  }
+  let mut i = start + 3
+  let p1_start = i
+  while i < n && is_jwt_part_char(s.code_unit_at(i)) {
+    i = i + 1
+  }
+  if i - p1_start < 8 || i >= n || s.code_unit_at(i) != 0x2E {
+    return -1
+  }
+  i = i + 1
+  let p2_start = i
+  while i < n && is_jwt_part_char(s.code_unit_at(i)) {
+    i = i + 1
+  }
+  if i - p2_start < 8 || i >= n || s.code_unit_at(i) != 0x2E {
+    return -1
+  }
+  i = i + 1
+  let p3_start = i
+  while i < n && is_jwt_part_char(s.code_unit_at(i)) {
+    i = i + 1
+  }
+  if i - p3_start < 8 || !at_word_boundary_right(s, i) {
+    return -1
+  }
+  i
+}
+
+fn match_prefixed_secret_at(s : String, start : Int) -> Int {
+  let n = s.length()
+  if !at_word_boundary_left(s, start) {
+    return -1
+  }
+  // Pattern 1: (sk|pk|rk)[-_](live|test|proj|ant)?[-_]?[A-Za-z0-9_-]{16,}
+  if start + 3 <= n {
+    let p2 = s.slice(start, start + 2)
+    let sep = s.code_unit_at(start + 2)
+    if (p2 == "sk" || p2 == "pk" || p2 == "rk") && (sep == 0x2D || sep == 0x5F) {
+      let mut i = start + 3
+      let sub4 = if i + 4 <= n { s.slice(i, i + 4) } else { "" }
+      let sub3 = if i + 3 <= n { s.slice(i, i + 3) } else { "" }
+      if sub4 == "live" || sub4 == "test" || sub4 == "proj" {
+        i = i + 4
+        if i < n && (s.code_unit_at(i) == 0x2D || s.code_unit_at(i) == 0x5F) {
+          i = i + 1
+        }
+      } else if sub3 == "ant" {
+        i = i + 3
+        if i < n && (s.code_unit_at(i) == 0x2D || s.code_unit_at(i) == 0x5F) {
+          i = i + 1
+        }
+      }
+      let tail_start = i
+      while i < n && is_secret_char(s.code_unit_at(i)) {
+        i = i + 1
+      }
+      if i - tail_start >= 16 && at_word_boundary_right(s, i) {
+        return i
+      }
+    }
+  }
+  // Pattern 2: (ghp|gho|ghu|ghs|ghr|github_pat|xox[abpr]|AKIA|ASIA)[A-Za-z0-9_-]{12,}
+  let prefixes = ["github_pat", "xoxa", "xoxb", "xoxp", "xoxr", "AKIA", "ASIA", "ghp", "gho", "ghu", "ghs", "ghr"]
+  for pref in prefixes {
+    let pl = pref.length()
+    if start + pl <= n && s.slice(start, start + pl) == pref {
+      let mut i = start + pl
+      let tail_start = i
+      while i < n && is_secret_char(s.code_unit_at(i)) {
+        i = i + 1
+      }
+      if i - tail_start >= 12 && at_word_boundary_right(s, i) {
+        return i
+      }
+    }
+  }
+  -1
+}
+
+fn match_hex32_at(s : String, start : Int) -> Int {
+  let n = s.length()
+  if !at_word_boundary_left(s, start) {
+    return -1
+  }
+  let mut i = start
+  while i < n && is_ascii_hex(s.code_unit_at(i)) {
+    i = i + 1
+  }
+  if i - start >= 32 && at_word_boundary_right(s, i) { i } else { -1 }
+}
+
+fn match_b64_40_at(s : String, start : Int) -> Int {
+  let n = s.length()
+  if !at_word_boundary_left(s, start) {
+    return -1
+  }
+  let mut i = start
+  while i < n && is_b64_secret_char(s.code_unit_at(i)) {
+    i = i + 1
+  }
+  if i - start < 40 {
+    return -1
+  }
+  let mut eq = 0
+  while i < n && eq < 2 && s.code_unit_at(i) == 0x3D {
+    i = i + 1
+    eq = eq + 1
+  }
+  i
+}
+
+fn match_phone_at(s : String, start : Int) -> Int {
+  let n = s.length()
+  let mut i = start
+  if i < n && s.code_unit_at(i) == 0x2B {
+    i = i + 1
+  }
+  if i >= n || !is_ascii_digit(s.code_unit_at(i)) {
+    return -1
+  }
+  let first_digit = i
+  i = i + 1
+  let mut last_digit = -1
+  while i < n {
+    let c = s.code_unit_at(i)
+    if is_ascii_digit(c) {
+      if i - first_digit >= 9 {
+        last_digit = i
+      }
+      i = i + 1
+    } else if c == 0x20 || c == 0x09 || c == 0x2D {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  if last_digit >= 0 { last_digit + 1 } else { -1 }
+}
+
+///|
+/// Redacts emails, Bearer tokens, JWTs, API/provider secrets, long hex/base64 secrets, and phone numbers.
+pub fn redact_sensitive_text(text : String) -> String {
+  let pass1 = redact_pass(text, fn(s, i) { match_email_at(s, i) }, "[email]")
+  let pass2 = redact_pass(pass1, fn(s, i) { match_bearer_at(s, i) }, "[token]")
+  let pass3 = redact_pass(pass2, fn(s, i) { match_jwt_at(s, i) }, "[token]")
+  let pass4 = redact_pass(pass3, fn(s, i) { match_prefixed_secret_at(s, i) }, "[secret]")
+  let pass5 = redact_pass(pass4, fn(s, i) { match_hex32_at(s, i) }, "[secret]")
+  let pass6 = redact_pass(pass5, fn(s, i) { match_b64_40_at(s, i) }, "[secret]")
+  redact_pass(pass6, fn(s, i) { match_phone_at(s, i) }, "[phone]")
+}
+
+fn redact_pass(s : String, matcher : (String, Int) -> Int, replacement : String) -> String {
+  let out = StringBuilder::new()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let end = matcher(s, i)
+    if end > i {
+      out.write_string(replacement)
+      i = end
+    } else {
+      out.write_string(s.slice(i, i + 1))
+      i = i + 1
+    }
+  }
+  out.to_string()
+}
+
+///|
+/// Redacts sensitive text and bounds to `MAX_TEXT_CHARS` Unicode scalar values (`redactOutboundText`).
+pub fn redact_outbound_text(text : String) -> String {
+  let redacted = redact_sensitive_text(text)
+  let bytes = redacted.to_bytes()
+  let n = bytes.length()
+  let mut count = 0
+  let mut cut = n
+  let mut i = 0
+  while i < n {
+    let b = bytes[i].to_int()
+    if (b & 0xC0) != 0x80 {
+      if count >= MAX_TEXT_CHARS {
+        cut = i
+        break
+      }
+      count = count + 1
+    }
+    i = i + 1
+  }
+  if cut == n {
+    return redacted
+  }
+  let res = Bytes::new(cut)
+  for k in 0..<cut {
+    res[k] = bytes[k]
+  }
+  res.to_string()
+}
+
+// --- 11 Strong Anchors (`anchor-trigger.ts`) --------------------------------------------------------------------
+
+///|
+#derive(Eq)
+pub enum AnchorType {
+  Slack
+  Feishu
+  Lark
+  Github
+  GithubRun
+  Linear
+  Notion
+  Drive
+  Gmail
+  Outlook
+  DesktopNote
+}
+
+///|
+pub fn AnchorType::to_wire(self : AnchorType) -> String {
+  match self {
+    AnchorType::Slack => "slack"
+    AnchorType::Feishu => "feishu"
+    AnchorType::Lark => "lark"
+    AnchorType::Github => "github"
+    AnchorType::GithubRun => "github_run"
+    AnchorType::Linear => "linear"
+    AnchorType::Notion => "notion"
+    AnchorType::Drive => "drive"
+    AnchorType::Gmail => "gmail"
+    AnchorType::Outlook => "outlook"
+    AnchorType::DesktopNote => "desktop_note"
+  }
+}
+
+///|
+pub fn AnchorType::from_wire(s : String) -> Option[AnchorType] {
+  match s {
+    "slack" => Some(AnchorType::Slack)
+    "feishu" => Some(AnchorType::Feishu)
+    "lark" => Some(AnchorType::Lark)
+    "github" => Some(AnchorType::Github)
+    "github_run" => Some(AnchorType::GithubRun)
+    "linear" => Some(AnchorType::Linear)
+    "notion" => Some(AnchorType::Notion)
+    "drive" => Some(AnchorType::Drive)
+    "gmail" => Some(AnchorType::Gmail)
+    "outlook" => Some(AnchorType::Outlook)
+    "desktop_note" => Some(AnchorType::DesktopNote)
+    _ => None
+  }
+}
+
+///|
+#derive(Eq)
+pub enum BreakpointKind {
+  WindowSwitch
+  TabSwitch
+  CopyThenSwitch
+  IdlePause
+}
+
+///|
+pub fn BreakpointKind::to_wire(self : BreakpointKind) -> String {
+  match self {
+    BreakpointKind::WindowSwitch => "window_switch"
+    BreakpointKind::TabSwitch => "tab_switch"
+    BreakpointKind::CopyThenSwitch => "copy_then_switch"
+    BreakpointKind::IdlePause => "idle_pause"
+  }
+}
+
+///|
+#derive(Eq)
+pub struct StrongAnchor {
+  pub anchor_type : AnchorType
+  pub key : String
+  pub document_edge : Bool
+}
+
+///|
+#derive(Eq)
+pub enum AnchorRejection {
+  NotUrl
+  NotHttps
+  Userinfo
+  Port
+  UnknownHost
+  BadPath
+  DmOrPrivateGroupOutOfScope
+}
+
+///|
+pub fn AnchorRejection::to_wire(self : AnchorRejection) -> String {
+  match self {
+    AnchorRejection::NotUrl => "not_url"
+    AnchorRejection::NotHttps => "not_https"
+    AnchorRejection::Userinfo => "userinfo"
+    AnchorRejection::Port => "port"
+    AnchorRejection::UnknownHost => "unknown_host"
+    AnchorRejection::BadPath => "bad_path"
+    AnchorRejection::DmOrPrivateGroupOutOfScope => "dm_or_private_group_out_of_scope"
+  }
+}
+
+///|
+#derive(Eq)
+pub enum AnchorParse {
+  Accepted(StrongAnchor)
+  Rejected(AnchorRejection)
+}
+
+fn accept_anchor(t : AnchorType, key : String) -> AnchorParse {
+  let doc_edge = t == AnchorType::Notion || t == AnchorType::Drive
+  AnchorParse::Accepted(StrongAnchor::{ anchor_type: t, key, document_edge: doc_edge })
+}
+
+fn has_backslash_ws_or_ctrl(s : String) -> Bool {
+  let bytes = s.to_bytes()
+  let n = bytes.length()
+  let mut i = 0
+  while i < n {
+    let b = bytes[i].to_int()
+    if b == 0x5C || b <= 0x20 || b == 0x7F {
+      return true
+    }
+    // UTF-8 C1 controls U+0080..U+009F are 0xC2 0x80..0x9F
+    if b == 0xC2 && i + 1 < n {
+      let b1 = bytes[i + 1].to_int()
+      if b1 >= 0x80 && b1 <= 0x9F {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn has_backslash_or_ws(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let cp = s.code_unit_at(i)
+    if cp == 0x5C || cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D {
+      return true
+    }
+  }
+  false
+}
+
+fn hex_val(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 {
+    c - 0x30
+  } else if c >= 0x41 && c <= 0x46 {
+    c - 0x41 + 10
+  } else if c >= 0x61 && c <= 0x66 {
+    c - 0x61 + 10
+  } else {
+    -1
+  }
+}
+
+fn decode_uri_component_strict(s : String) -> Option[String] {
+  let bytes = s.to_bytes()
+  let n = bytes.length()
+  let out : Array[Byte] = []
+  let mut i = 0
+  while i < n {
+    let b = bytes[i].to_int()
+    if b == 0x25 {
+      if i + 2 >= n {
+        return None
+      }
+      let hi = hex_val(bytes[i + 1].to_int())
+      let lo = hex_val(bytes[i + 2].to_int())
+      if hi < 0 || lo < 0 {
+        return None
+      }
+      out.push(((hi << 4) | lo).to_byte())
+      i = i + 3
+    } else {
+      out.push(bytes[i])
+      i = i + 1
+    }
+  }
+  let res = Bytes::new(out.length())
+  for k in 0..<out.length() {
+    res[k] = out[k]
+  }
+  Some(res.to_string())
+}
+
+fn url_segments(pathname : String) -> Option[Array[String]] {
+  if !pathname.starts_with("/") {
+    return None
+  }
+  let raw_parts : Array[String] = []
+  for p in pathname.slice(1, pathname.length()).split("/") {
+    raw_parts.push(p)
+  }
+  if raw_parts.length() > 0 && raw_parts[raw_parts.length() - 1] == "" {
+    let _ = raw_parts.pop()
+  }
+  let out : Array[String] = []
+  for part in raw_parts {
+    match decode_uri_component_strict(part) {
+      Some(dec) if dec != "" && !dec.contains("/") => out.push(dec)
+      _ => return None
+    }
+  }
+  Some(out)
+}
+
+fn parse_query_param(query : String, key : String) -> Option[String] {
+  if query == "" {
+    return None
+  }
+  let q = if query.starts_with("?") { query.slice(1, query.length()) } else { query }
+  for pair in q.split("&") {
+    let eq = pair.index_of("=")
+    if eq >= 0 {
+      let k = pair.slice(0, eq)
+      if k == key {
+        let v = pair.slice(eq + 1, pair.length())
+        return decode_uri_component_strict(v)
+      }
+    }
+  }
+  None
+}
+
+fn is_valid_subdomain_label(s : String) -> Bool {
+  let n = s.length()
+  if n < 1 || n > 63 {
+    return false
+  }
+  for i in 0..<n {
+    let c = s.code_unit_at(i)
+    let ok = is_ascii_lower(c) || is_ascii_digit(c) || (c == 0x2D && i > 0 && i < n - 1)
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn is_valid_suite_id(s : String) -> Bool {
+  let rest = if s.starts_with("oc_") {
+    s.slice(3, s.length())
+  } else if s.starts_with("omt_") {
+    s.slice(4, s.length())
+  } else if s.starts_with("om_") {
+    s.slice(3, s.length())
+  } else {
+    return false
+  }
+  if rest.length() < 1 || rest.length() > 128 {
+    return false
+  }
+  for i in 0..<rest.length() {
+    if !is_secret_char(rest.code_unit_at(i)) {
+      return false
+    }
+  }
+  true
+}
+
+fn is_upper_alnum_min(s : String, start : Int, min_len : Int) -> Bool {
+  if s.length() - start < min_len {
+    return false
+  }
+  for i in start..<s.length() {
+    let c = s.code_unit_at(i)
+    if !(is_ascii_upper(c) || is_ascii_digit(c)) {
+      return false
+    }
+  }
+  true
+}
+
+fn is_all_digits_range(s : String, min_len : Int, max_len : Int) -> Bool {
+  let n = s.length()
+  if n < min_len || n > max_len {
+    return false
+  }
+  for i in 0..<n {
+    if !is_ascii_digit(s.code_unit_at(i)) {
+      return false
+    }
+  }
+  true
+}
+
+fn is_positive_integer(s : String) -> Bool {
+  let n = s.length()
+  if n < 1 || n > 16 {
+    return false
+  }
+  let c0 = s.code_unit_at(0)
+  if c0 < 0x31 || c0 > 0x39 {
+    return false
+  }
+  for i in 1..<n {
+    if !is_ascii_digit(s.code_unit_at(i)) {
+      return false
+    }
+  }
+  true
+}
+
+fn is_slack_thread_ts(s : String) -> Bool {
+  let dot = s.index_of(".")
+  if dot < 1 || dot > 14 {
+    return false
+  }
+  let left = s.slice(0, dot)
+  let right = s.slice(dot + 1, s.length())
+  is_all_digits_range(left, 1, 14) && is_all_digits_range(right, 6, 6)
+}
+
+fn is_github_owner(s : String) -> Bool {
+  let n = s.length()
+  if n < 1 || n > 39 || !is_ascii_alnum(s.code_unit_at(0)) {
+    return false
+  }
+  for i in 1..<n {
+    let c = s.code_unit_at(i)
+    if !(is_ascii_alnum(c) || c == 0x2D) {
+      return false
+    }
+  }
+  true
+}
+
+fn is_github_repo(s : String) -> Bool {
+  let n = s.length()
+  if n < 1 || n > 100 || s == "." || s == ".." {
+    return false
+  }
+  for i in 0..<n {
+    let c = s.code_unit_at(i)
+    if !(is_ascii_alnum(c) || c == 0x2E || c == 0x5F || c == 0x2D) {
+      return false
+    }
+  }
+  true
+}
+
+fn is_linear_slug(s : String) -> Bool {
+  let n = s.length()
+  if n < 1 || n > 64 {
+    return false
+  }
+  let c0 = s.code_unit_at(0)
+  if !(is_ascii_lower(c0) || is_ascii_digit(c0)) {
+    return false
+  }
+  for i in 1..<n {
+    let c = s.code_unit_at(i)
+    if !(is_ascii_lower(c) || is_ascii_digit(c) || c == 0x2D) {
+      return false
+    }
+  }
+  true
+}
+
+fn parse_linear_issue(s : String) -> Option[(String, String)] {
+  let dash = s.index_of("-")
+  if dash < 1 || dash > 16 {
+    return None
+  }
+  let team = s.slice(0, dash)
+  let num = s.slice(dash + 1, s.length())
+  if !is_ascii_alpha(team.code_unit_at(0)) {
+    return None
+  }
+  for i in 1..<team.length() {
+    if !is_ascii_alnum(team.code_unit_at(i)) {
+      return None
+    }
+  }
+  if !is_positive_integer(num) {
+    return None
+  }
+  Some((ascii_upper(team), num))
+}
+
+fn ascii_upper(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x61 && c <= 0x7A {
+      sb.write_char((c - 32).unsafe_to_char())
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn is_drive_file_id(s : String) -> Bool {
+  let n = s.length()
+  if n < 20 || n > 128 {
+    return false
+  }
+  for i in 0..<n {
+    if !is_secret_char(s.code_unit_at(i)) {
+      return false
+    }
+  }
+  true
+}
+
+fn notion_trailing_id(segment : String) -> Option[String] {
+  let n = segment.length()
+  if n < 32 {
+    return None
+  }
+  let tail = segment.slice(n - 32, n)
+  for i in 0..<32 {
+    if !is_ascii_hex(tail.code_unit_at(i)) {
+      return None
+    }
+  }
+  Some(comma_protocol::ascii_lower(tail))
+}
+
+fn is_outlook_host(host : String) -> Bool {
+  host == "outlook.office.com" || host == "outlook.office365.com" || host == "outlook.live.com"
+}
+
+fn has_pct_encoded_byte(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i + 2 < n {
+    if s.code_unit_at(i) == 0x25 && hex_val(s.code_unit_at(i + 1)) >= 0 && hex_val(s.code_unit_at(i + 2)) >= 0 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn is_valid_outlook_id(id : String) -> Bool {
+  let n = id.length()
+  if n < 8 || n > 256 {
+    return false
+  }
+  let mut eq = 0
+  let mut end = n
+  while end > 0 && eq < 2 && id.code_unit_at(end - 1) == 0x3D {
+    end = end - 1
+    eq = eq + 1
+  }
+  for i in 0..<end {
+    let c = id.code_unit_at(i)
+    if !(is_ascii_alnum(c) || c == 0x5F || c == 0x2B || c == 0x2D) {
+      return false
+    }
+  }
+  true
+}
+
+fn parse_mail_anchor(raw : String, host : String, path : String, hash : String) -> AnchorParse {
+  if raw.to_bytes().length() > 2048 {
+    return AnchorParse::Rejected(AnchorRejection::NotUrl)
+  }
+  if has_backslash_ws_or_ctrl(raw) {
+    return AnchorParse::Rejected(AnchorRejection::BadPath)
+  }
+  if host == "mail.google.com" {
+    // Must match ^/mail/u/\d+/$
+    if !path.starts_with("/mail/u/") || !path.ends_with("/") {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    let idx_part = path.slice(8, path.length() - 1)
+    if !is_all_digits_range(idx_part, 1, 16) {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    if !hash.starts_with("#") {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    let h = hash.slice(1, hash.length())
+    let slash = h.index_of("/")
+    if slash <= 0 {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    let prefix = h.slice(0, slash)
+    let rest = h.slice(slash + 1, h.length())
+    let thread_id = if prefix == "label" {
+      let slash2 = rest.index_of("/")
+      if slash2 <= 0 {
+        return AnchorParse::Rejected(AnchorRejection::BadPath)
+      }
+      let raw_label = rest.slice(0, slash2)
+      let tid = rest.slice(slash2 + 1, rest.length())
+      let label_seg = match url_segments("/" + raw_label) {
+        Some(xs) if xs.length() == 1 => xs[0]
+        _ => return AnchorParse::Rejected(AnchorRejection::BadPath)
+      }
+      if label_seg == "." || label_seg.contains("..") || label_seg.contains("\\") || has_backslash_ws_or_ctrl(label_seg) || has_pct_encoded_byte(label_seg) {
+        return AnchorParse::Rejected(AnchorRejection::BadPath)
+      }
+      tid
+    } else if prefix == "inbox" || prefix == "all" || prefix == "sent" || prefix == "starred" || prefix == "snoozed" || prefix == "drafts" || prefix == "imp" {
+      rest
+    } else {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    if thread_id.length() < 8 || thread_id.length() > 128 {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    for i in 0..<thread_id.length() {
+      if !is_secret_char(thread_id.code_unit_at(i)) {
+        return AnchorParse::Rejected(AnchorRejection::BadPath)
+      }
+    }
+    return accept_anchor(AnchorType::Gmail, "gmail:" + thread_id)
+  }
+  // Outlook: ^/mail/(?:[A-Za-z0-9_-]+/)*id/([^/]+)$
+  if !path.starts_with("/mail/") {
+    return AnchorParse::Rejected(AnchorRejection::BadPath)
+  }
+  let parts : Array[String] = []
+  for p in path.slice(6, path.length()).split("/") {
+    parts.push(p)
+  }
+  if parts.length() < 2 || parts[parts.length() - 2] != "id" {
+    return AnchorParse::Rejected(AnchorRejection::BadPath)
+  }
+  for k in 0..<(parts.length() - 2) {
+    let seg = parts[k]
+    if seg == "" {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    for i in 0..<seg.length() {
+      if !is_secret_char(seg.code_unit_at(i)) {
+        return AnchorParse::Rejected(AnchorRejection::BadPath)
+      }
+    }
+  }
+  let raw_id = parts[parts.length() - 1]
+  let decoded_id = match url_segments("/" + raw_id) {
+    Some(xs) if xs.length() == 1 => xs[0]
+    _ => return AnchorParse::Rejected(AnchorRejection::BadPath)
+  }
+  if !is_valid_outlook_id(decoded_id) {
+    return AnchorParse::Rejected(AnchorRejection::BadPath)
+  }
+  accept_anchor(AnchorType::Outlook, "outlook:" + decoded_id)
+}
+
+///|
+/// Local strong-anchor URL parser (1:1 port of `parseStrongAnchor` in `anchor-trigger.ts`).
+/// Parses URLs into canonical keys without ever leaking raw URLs or private DMs/groups.
+pub fn parse_strong_anchor(raw : String) -> AnchorParse {
+  if raw.length() > 2048 || raw.to_bytes().length() > 2048 {
+    return AnchorParse::Rejected(AnchorRejection::NotUrl)
+  }
+  let scheme_end = raw.index_of("://")
+  if scheme_end <= 0 {
+    return AnchorParse::Rejected(AnchorRejection::NotUrl)
+  }
+  let scheme = comma_protocol::ascii_lower(raw.slice(0, scheme_end))
+  // Validate scheme characters (RFC 3986)
+  if !is_ascii_alpha(scheme.code_unit_at(0)) {
+    return AnchorParse::Rejected(AnchorRejection::NotUrl)
+  }
+  for i in 1..<scheme.length() {
+    let c = scheme.code_unit_at(i)
+    if !(is_ascii_alnum(c) || c == 0x2B || c == 0x2D || c == 0x2E) {
+      return AnchorParse::Rejected(AnchorRejection::NotUrl)
+    }
+  }
+  if scheme != "https" {
+    return AnchorParse::Rejected(AnchorRejection::NotHttps)
+  }
+  let after_scheme = raw.slice(scheme_end + 3, raw.length())
+  if after_scheme == "" {
+    return AnchorParse::Rejected(AnchorRejection::NotUrl)
+  }
+  // Find end of authority: first '/', '?', '#' or '\\'
+  let mut auth_end = after_scheme.length()
+  for i in 0..<after_scheme.length() {
+    let c = after_scheme.code_unit_at(i)
+    if c == 0x2F || c == 0x3F || c == 0x23 || c == 0x5C {
+      auth_end = i
+      break
+    }
+  }
+  let authority = after_scheme.slice(0, auth_end)
+  if authority == "" {
+    return AnchorParse::Rejected(AnchorRejection::NotUrl)
+  }
+  if authority.contains("@") {
+    return AnchorParse::Rejected(AnchorRejection::Userinfo)
+  }
+  let colon = authority.index_of(":")
+  let host_raw = if colon >= 0 {
+    let port_str = authority.slice(colon + 1, authority.length())
+    if !is_all_digits_range(port_str, 1, 5) {
+      return AnchorParse::Rejected(AnchorRejection::NotUrl)
+    }
+    let port_num = port_str.to_int().unwrap_or(0)
+    if port_num <= 0 || port_num > 65535 {
+      return AnchorParse::Rejected(AnchorRejection::NotUrl)
+    }
+    if port_num != 443 {
+      return AnchorParse::Rejected(AnchorRejection::Port)
+    }
+    authority.slice(0, colon)
+  } else {
+    authority
+  }
+  let host = comma_protocol::ascii_lower(host_raw)
+  if host == "" {
+    return AnchorParse::Rejected(AnchorRejection::NotUrl)
+  }
+  for i in 0..<host.length() {
+    let c = host.code_unit_at(i)
+    if !(is_ascii_lower(c) || is_ascii_digit(c) || c == 0x2E || c == 0x2D) {
+      return AnchorParse::Rejected(AnchorRejection::NotUrl)
+    }
+  }
+  let tail = if auth_end < after_scheme.length() { after_scheme.slice(auth_end, after_scheme.length()) } else { "/" }
+  let hash_idx = tail.index_of("#")
+  let before_hash = if hash_idx >= 0 { tail.slice(0, hash_idx) } else { tail }
+  let hash = if hash_idx >= 0 { tail.slice(hash_idx, tail.length()) } else { "" }
+  let q_idx = before_hash.index_of("?")
+  let path_raw = if q_idx >= 0 { before_hash.slice(0, q_idx) } else { before_hash }
+  let query = if q_idx >= 0 { before_hash.slice(q_idx, before_hash.length()) } else { "" }
+  let pathname = if path_raw == "" { "/" } else { path_raw }
+
+  // 1. Gmail & Outlook
+  if host == "mail.google.com" || is_outlook_host(host) {
+    return parse_mail_anchor(raw, host, pathname, hash)
+  }
+
+  // 2. Feishu & Lark (`^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.(feishu\.cn|larksuite\.com)$`)
+  let suite_suffix : Option[(AnchorType, String)] = if host.ends_with(".feishu.cn") {
+    let sub = host.slice(0, host.length() - 10)
+    if is_valid_subdomain_label(sub) { Some((AnchorType::Feishu, sub)) } else { None }
+  } else if host.ends_with(".larksuite.com") {
+    let sub = host.slice(0, host.length() - 14)
+    if is_valid_subdomain_label(sub) { Some((AnchorType::Lark, sub)) } else { None }
+  } else {
+    None
+  }
+  match suite_suffix {
+    Some((atype, sub)) => {
+      if has_backslash_or_ws(raw) || !before_hash.starts_with("/") {
+        return AnchorParse::Rejected(AnchorRejection::BadPath)
+      }
+      let suite_path = before_hash
+      let id = if sub == "applink" {
+        let chat_p = "/client/chat/open?openChatId="
+        let msg_p = "/client/message/open?id="
+        if suite_path.starts_with(chat_p + "oc_") {
+          suite_path.slice(chat_p.length(), suite_path.length())
+        } else if suite_path.starts_with(msg_p + "om_") {
+          suite_path.slice(msg_p.length(), suite_path.length())
+        } else {
+          return AnchorParse::Rejected(AnchorRejection::BadPath)
+        }
+      } else {
+        let clean = if pathname.ends_with("/") && pathname.length() > 1 {
+          pathname.slice(0, pathname.length() - 1)
+        } else {
+          pathname
+        }
+        let mut slash = -1
+        for i in 0..<clean.length() {
+          if clean.code_unit_at(i) == 0x2F {
+            slash = i
+          }
+        }
+        if slash < 0 {
+          return AnchorParse::Rejected(AnchorRejection::BadPath)
+        }
+        let dir = clean.slice(0, slash)
+        let candidate = clean.slice(slash + 1, clean.length())
+        let req_prefix = match dir {
+          "/messenger/chat" => Some("oc_")
+          "/messenger/thread" => Some("omt_")
+          "/messenger/message" => Some("om_")
+          "/messenger" => Some("")
+          _ => None
+        }
+        match req_prefix {
+          Some(pref) if candidate.starts_with(pref) => candidate
+          _ => return AnchorParse::Rejected(AnchorRejection::BadPath)
+        }
+      }
+      if is_valid_suite_id(id) {
+        return accept_anchor(atype, atype.to_wire() + ":" + id)
+      }
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    None => ()
+  }
+
+  // Reject backslashes or control characters in path before segmenting
+  if has_backslash_ws_or_ctrl(pathname) {
+    return AnchorParse::Rejected(AnchorRejection::BadPath)
+  }
+  let segs = match url_segments(pathname) {
+    Some(xs) => xs
+    None => return AnchorParse::Rejected(AnchorRejection::BadPath)
+  }
+
+  // 3. Slack (`^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.slack\.com$`)
+  if host.ends_with(".slack.com") {
+    let sub = host.slice(0, host.length() - 10)
+    if is_valid_subdomain_label(sub) {
+      if segs.length() != 3 || segs[0] != "archives" {
+        return AnchorParse::Rejected(AnchorRejection::BadPath)
+      }
+      let ch = segs[1]
+      let perm = segs[2]
+      if (ch.starts_with("D") || ch.starts_with("G")) && is_upper_alnum_min(ch, 1, 6) {
+        return AnchorParse::Rejected(AnchorRejection::DmOrPrivateGroupOutOfScope)
+      }
+      if !ch.starts_with("C") || !is_upper_alnum_min(ch, 1, 6) {
+        return AnchorParse::Rejected(AnchorRejection::BadPath)
+      }
+      if !perm.starts_with("p") || !is_all_digits_range(perm.slice(1, perm.length()), 7, 20) {
+        return AnchorParse::Rejected(AnchorRejection::BadPath)
+      }
+      let digits = perm.slice(1, perm.length())
+      let ts = match parse_query_param(query, "thread_ts") {
+        Some(tts) => if is_slack_thread_ts(tts) { tts } else { return AnchorParse::Rejected(AnchorRejection::BadPath) }
+        None => digits.slice(0, digits.length() - 6) + "." + digits.slice(digits.length() - 6, digits.length())
+      }
+      return accept_anchor(AnchorType::Slack, "slack:" + sub + "/" + ch + "/" + ts)
+    }
+  }
+
+  // 4. GitHub (`github.com`)
+  if host == "github.com" {
+    if segs.length() < 4 {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    let owner = segs[0]
+    let repo = segs[1]
+    let kind = segs[2]
+    if !is_github_owner(owner) || !is_github_repo(repo) {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    let repo_key = comma_protocol::ascii_lower(owner) + "/" + comma_protocol::ascii_lower(repo)
+    if (kind == "pull" || kind == "issues") && segs.length() == 4 {
+      if !is_positive_integer(segs[3]) {
+        return AnchorParse::Rejected(AnchorRejection::BadPath)
+      }
+      return accept_anchor(AnchorType::Github, "github:" + repo_key + "/" + kind + "/" + segs[3])
+    }
+    if kind == "actions" && segs.length() == 5 && segs[3] == "runs" {
+      if !is_positive_integer(segs[4]) {
+        return AnchorParse::Rejected(AnchorRejection::BadPath)
+      }
+      return accept_anchor(AnchorType::GithubRun, "github_run:" + repo_key + "/" + segs[4])
+    }
+    return AnchorParse::Rejected(AnchorRejection::BadPath)
+  }
+
+  // 5. Linear (`linear.app`)
+  if host == "linear.app" {
+    if segs.length() < 3 || segs[1] != "issue" {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    let workspace = comma_protocol::ascii_lower(segs[0])
+    if !is_linear_slug(workspace) {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    match parse_linear_issue(segs[2]) {
+      Some((team, num)) => return accept_anchor(AnchorType::Linear, "linear:" + workspace + "/" + team + "-" + num)
+      None => return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+  }
+
+  // 6. Notion (`notion.so` / `www.notion.so`)
+  if host == "notion.so" || host == "www.notion.so" {
+    if segs.length() == 0 {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    match notion_trailing_id(segs[segs.length() - 1]) {
+      Some(id) => return accept_anchor(AnchorType::Notion, "notion:" + id)
+      None => return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+  }
+
+  // 7. Google Drive / Docs (`docs.google.com`, `drive.google.com`)
+  if host == "docs.google.com" {
+    if segs.length() < 3 || segs[1] != "d" {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    let k = segs[0]
+    if k != "document" && k != "spreadsheets" && k != "presentation" {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    if !is_drive_file_id(segs[2]) {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    return accept_anchor(AnchorType::Drive, "drive:" + segs[2])
+  }
+  if host == "drive.google.com" {
+    if segs.length() < 3 || segs[0] != "file" || segs[1] != "d" {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    if !is_drive_file_id(segs[2]) {
+      return AnchorParse::Rejected(AnchorRejection::BadPath)
+    }
+    return accept_anchor(AnchorType::Drive, "drive:" + segs[2])
+  }
+
+  AnchorParse::Rejected(AnchorRejection::UnknownHost)
+}
+
+///|
+/// Builds a canonical `desktop_note` anchor (`desktop_note:<sha256_32>`).
+pub fn make_desktop_note_anchor(bundle_id : String, title_or_win : String) -> StrongAnchor {
+  let digest = proactivity_sha256_hex(bundle_id + "\u{0}" + title_or_win)
+  StrongAnchor::{
+    anchor_type: AnchorType::DesktopNote,
+    key: "desktop_note:" + digest.slice(0, 32),
+    document_edge: false,
+  }
+}
+
+///|
+#derive(Eq)
+pub struct SlackThreadRef {
+  pub team : String
+  pub channel : String
+  pub ts : String
+}
+
+///|
+#derive(Eq)
+pub struct SlackChannelInfo {
+  pub team : String
+  pub host : String
+  pub channel : String
+}
+
+///|
+/// Parses `https://app.slack.com/client/T.../C.../thread/C...-1234567890.123456`.
+pub fn slack_thread(raw : String) -> Option[SlackThreadRef] {
+  if raw.length() > 2048 || has_backslash_ws_or_ctrl(raw) {
+    return None
+  }
+  let prefix = "https://app.slack.com/client/"
+  if !raw.starts_with(prefix) {
+    return None
+  }
+  let rest = raw.slice(prefix.length(), raw.length())
+  let mut cut = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 0x3F || c == 0x23 {
+      cut = i
+      break
+    }
+  }
+  let mut path = rest.slice(0, cut)
+  if path.ends_with("/") {
+    path = path.slice(0, path.length() - 1)
+  }
+  let parts : Array[String] = []
+  for p in path.split("/") {
+    parts.push(p)
+  }
+  if parts.length() != 4 || parts[2] != "thread" {
+    return None
+  }
+  let team = parts[0]
+  let channel = parts[1]
+  let th = parts[3]
+  if !team.starts_with("T") || team.length() < 7 || team.length() > 32 || !is_upper_alnum_min(team, 1, 6) {
+    return None
+  }
+  if !channel.starts_with("C") || channel.length() < 7 || channel.length() > 32 || !is_upper_alnum_min(channel, 1, 6) {
+    return None
+  }
+  if !th.starts_with(channel + "-") {
+    return None
+  }
+  let ts = th.slice(channel.length() + 1, th.length())
+  let dot = ts.index_of(".")
+  if dot < 1 || dot > 12 {
+    return None
+  }
+  if !is_all_digits_range(ts.slice(0, dot), 1, 12) || !is_all_digits_range(ts.slice(dot + 1, ts.length()), 6, 6) {
+    return None
+  }
+  Some(SlackThreadRef::{ team, channel, ts })
+}
+
+///|
+/// Rewrites an `app.slack.com` web thread URL to a verified workspace archive URL.
+pub fn slack_archive(raw : String, verified : SlackChannelInfo) -> Option[String] {
+  let r = match slack_thread(raw) {
+    Some(x) => x
+    None => return None
+  }
+  if verified.channel != r.channel || verified.team != r.team || !is_valid_subdomain_label(verified.host) {
+    return None
+  }
+  let dot = r.ts.index_of(".")
+  let compact = r.ts.slice(0, dot) + r.ts.slice(dot + 1, r.ts.length())
+  Some("https://" + verified.host + ".slack.com/archives/" + verified.channel + "/p" + compact)
+}
+
+// --- Anchor Presence & Breakpoints (`AnchorPresence`) -----------------------------------------------------------
+
+///|
+pub let IDLE_PAUSE_MS : Int64 = 45_000L
+
+///|
+pub let PRESENCE_KEPT_MS : Int64 = 10L * 60L * 1000L
+
+///|
+pub let PRESENCE_MAX : Int = 64
+
+///|
+#derive(Eq)
+pub struct AnchorObservation {
+  pub window_id : Option[Int]
+  pub url : Option[String]
+  pub frame : Option[SensorRect]
+}
+
+///|
+#derive(Eq)
+pub struct Breakpoint {
+  pub anchor : StrongAnchor
+  pub kind : BreakpointKind
+  pub frame : Option[SensorRect]
+}
+
+///|
+pub struct AnchorPresence {
+  mut current_anchor : Option[StrongAnchor]
+  mut current_window_id : Option[Int]
+  mut current_frame : Option[SensorRect]
+  mut copied : Bool
+  mut idle_fired : Bool
+  mut visit_started_at : Int64
+  left : Array[(String, Int64)]
+}
+
+///|
+pub fn AnchorPresence::new() -> AnchorPresence {
+  AnchorPresence::{
+    current_anchor: None,
+    current_window_id: None,
+    current_frame: None,
+    copied: false,
+    idle_fired: false,
+    visit_started_at: 0L,
+    left: [],
+  }
+}
+
+fn AnchorPresence::remember_left(self : AnchorPresence, key : String, now_ms : Int64) -> Unit {
+  let kept : Array[(String, Int64)] = []
+  for item in self.left {
+    if item.0 != key && now_ms - item.1 <= PRESENCE_KEPT_MS {
+      kept.push(item)
+    }
+  }
+  kept.push((key, now_ms))
+  while kept.length() > PRESENCE_MAX {
+    let _ = kept.remove(0)
+  }
+  self.left.clear()
+  for item in kept {
+    self.left.push(item)
+  }
+}
+
+fn AnchorPresence::remove_left(self : AnchorPresence, key : String) -> Unit {
+  let mut i = 0
+  while i < self.left.length() {
+    if self.left[i].0 == key {
+      let _ = self.left.remove(i)
+    } else {
+      i = i + 1
+    }
+  }
+}
+
+///|
+pub fn AnchorPresence::observe(self : AnchorPresence, obs : AnchorObservation, now_ms : Int64) -> Option[Breakpoint] {
+  let anchor = match obs.url {
+    Some(u) => match parse_strong_anchor(u) {
+      AnchorParse::Accepted(a) => Some(a)
+      AnchorParse::Rejected(_) => None
+    }
+    None => None
+  }
+  let same_window = obs.window_id == self.current_window_id
+  let same_anchor = match (anchor, self.current_anchor) {
+    (Some(a), Some(b)) => a.key == b.key
+    (None, None) => true
+    _ => false
+  }
+  if same_window && same_anchor {
+    match obs.frame {
+      Some(f) => self.current_frame = Some(f)
+      None => ()
+    }
+    return None
+  }
+  let bp = match self.current_anchor {
+    Some(prev) => {
+      self.remember_left(prev.key, now_ms)
+      let kind = if self.copied {
+        BreakpointKind::CopyThenSwitch
+      } else if same_window {
+        BreakpointKind::TabSwitch
+      } else {
+        BreakpointKind::WindowSwitch
+      }
+      Some(Breakpoint::{ anchor: prev, kind, frame: obs.frame })
+    }
+    None => None
+  }
+  self.current_anchor = anchor
+  self.current_window_id = obs.window_id
+  self.current_frame = obs.frame
+  self.copied = false
+  self.idle_fired = false
+  self.visit_started_at = now_ms
+  match anchor {
+    Some(a) => self.remove_left(a.key)
+    None => ()
+  }
+  bp
+}
+
+///|
+pub fn AnchorPresence::interrupt(self : AnchorPresence, now_ms : Int64) -> Unit {
+  match self.current_anchor {
+    Some(a) => self.remember_left(a.key, now_ms)
+    None => ()
+  }
+  self.current_anchor = None
+  self.current_window_id = None
+  self.current_frame = None
+  self.copied = false
+  self.idle_fired = false
+}
+
+///|
+pub fn AnchorPresence::note_clipboard_change(self : AnchorPresence) -> Unit {
+  if self.current_anchor.is_some() {
+    self.copied = true
+  }
+}
+
+///|
+pub fn AnchorPresence::idle(self : AnchorPresence, now_ms : Int64) -> Option[Breakpoint] {
+  match self.current_anchor {
+    Some(a) if !self.idle_fired && now_ms - self.visit_started_at >= IDLE_PAUSE_MS => {
+      self.idle_fired = true
+      Some(Breakpoint::{ anchor: a, kind: BreakpointKind::IdlePause, frame: self.current_frame })
+    }
+    _ => None
+  }
+}
+
+///|
+pub fn AnchorPresence::idle_due_in(self : AnchorPresence, now_ms : Int64) -> Option[Int64] {
+  if self.current_anchor.is_none() || self.idle_fired {
+    return None
+  }
+  let rem = self.visit_started_at + IDLE_PAUSE_MS - now_ms
+  Some(if rem > 0L { rem } else { 0L })
+}
+
+///|
+pub fn AnchorPresence::in_front(self : AnchorPresence, anchor_key : String) -> Bool {
+  match self.current_anchor {
+    Some(a) => a.key == anchor_key
+    None => false
+  }
+}
+
+///|
+pub fn AnchorPresence::left_ago_ms(self : AnchorPresence, anchor_key : String, now_ms : Int64) -> Option[Int64] {
+  if self.in_front(anchor_key) {
+    return Some(0L)
+  }
+  for item in self.left {
+    if item.0 == anchor_key {
+      let ago = now_ms - item.1
+      if ago <= PRESENCE_KEPT_MS {
+        return Some(ago)
+      }
+      return None
+    }
+  }
+  None
+}
+
+///|
+pub fn AnchorPresence::moved(self : AnchorPresence, window_id : Int, frame : SensorRect) -> Unit {
+  if self.current_window_id == Some(window_id) {
+    self.current_frame = Some(frame)
+  }
+}
+
+///|
+pub fn AnchorPresence::reset(self : AnchorPresence) -> Unit {
+  self.current_anchor = None
+  self.current_window_id = None
+  self.current_frame = None
+  self.copied = false
+  self.idle_fired = false
+  self.visit_started_at = 0L
+  self.left.clear()
+}

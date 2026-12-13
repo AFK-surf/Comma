@@ -24,7 +24,8 @@ This runs Comma Dev (`comma-dev://`). Never select the staging flavor (it shares
 | `play.decoder_service_account` | Runtime identity needs `iam.serviceAccounts.getAccessToken` on it; no private key in config |
 | `play.certificate_digests` | **Play Console → App integrity → App signing key certificate** SHA-256, as unpadded URL-safe base64 of the 32 bytes (not the upload key) |
 
-App Attest: enable it on the main iOS App ID and refresh the profile in `IOS_TESTFLIGHT_CONFIG`. Play Integrity checks package `surf.comma.android` from a Play internal-testing install.
+Enable App Attest on the main iOS App ID. Regenerate the profile and update `IOS_APP_PROFILE_B64` in `ios-testflight`.
+See the [TestFlight secrets and variables](../clients/apps/apple/README.md#testflight). Play Integrity checks package `surf.comma.android` from a Play internal-testing install.
 
 ## Local model switching
 

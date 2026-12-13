@@ -1,0 +1,541 @@
+// Permanent UI Alignment & Geometry Gate for Comma's 6 high-frequency desktop surfaces:
+//   1. Left sidebar rail + account menu + workspace switcher submenu
+//   2. Settings modal (General, Appearance, Models, Keyboard shortcuts)
+//   3. Modal dialogs (New task compose dialog, People invite dialog)
+//   4. Dropdown / action menus (People add, Plugins skill, Home calendar)
+//   5. Home To-decide cards + Tasks detail top bar + chat cards (choice_row, reminders)
+//   6. Command Palette (empty and typed)
+//
+// Combines Invar's built-in audit gates (`first_line_faults`, `line_start_faults`, `words_over_faults`,
+// `corner_clearance_faults`, `AuditPolicy`) with Invar's native geometric alignment helpers
+// (`ui::align_{left,right,center_x,mid_y}_faults`, `<= 1.0 DIP` tolerance).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn ag_r1(v : Double) -> String {
+  ((v * 10.0).round() / 10.0).to_string()
+}
+
+fn ag_word(t : ui::Tester, text : String) -> (Double, Double, Double, Double) {
+  for d in t.drawn() {
+    if d.words == text && d.alpha > 0.05 && d.w > 0.5 && d.h > 0.5 {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  debug_assert(false, "alignment gate: word `\{text}` not found in drawn frame")
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+fn ag_role(t : ui::Tester, role : view::Role, label : String) -> (Double, Double, Double, Double) {
+  match t.query(role, label~) {
+    Some(n) => n.rect
+    None => {
+      debug_assert(false, "alignment gate: role node `\{label}` not found")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
+
+fn ag_assert_no_faults(ctx : String, faults : Array[String]) -> Unit {
+  if !faults.is_empty() {
+    let mut msg = "\{ctx}:"
+    for f in faults {
+      msg = "\{msg}\n  - \{f}"
+    }
+    debug_assert(false, msg)
+  }
+}
+
+/// Assert that all named rects share the same left edge `x` within `tol` DIP.
+fn ag_assert_left_aligned(ctx : String, items : Array[(String, (Double, Double, Double, Double))], tol~ : Double = 1.0) -> Unit {
+  ag_assert_no_faults(ctx, ui::align_left_faults(items, tolerance=tol))
+}
+
+/// Assert that all named rects share the same right edge `x + w` within `tol` DIP.
+fn ag_assert_right_aligned(ctx : String, items : Array[(String, (Double, Double, Double, Double))], tol~ : Double = 1.0) -> Unit {
+  ag_assert_no_faults(ctx, ui::align_right_faults(items, tolerance=tol))
+}
+
+/// Assert that all named rects share the same horizontal center `x + w / 2` within `tol` DIP.
+fn ag_assert_center_x_aligned(ctx : String, items : Array[(String, (Double, Double, Double, Double))], tol~ : Double = 1.0) -> Unit {
+  ag_assert_no_faults(ctx, ui::align_center_x_faults(items, tolerance=tol))
+}
+
+/// Assert that all named rects in a horizontal row share the same vertical midpoint `y + h / 2` within `tol` DIP.
+fn ag_assert_mid_y_aligned(ctx : String, items : Array[(String, (Double, Double, Double, Double))], tol~ : Double = 1.0) -> Unit {
+  ag_assert_no_faults(ctx, ui::align_mid_y_faults(items, tolerance=tol))
+}
+
+/// Reusable Invar AuditPolicy focusing on line-alignment, corner-clearance, and text-overlap gates.
+fn ag_policy() -> ui::AuditPolicy {
+  ui::AuditPolicy::{
+    ..ui::AuditPolicy::default(),
+    room: false,
+    tree_room: false,
+    scroll: false,
+    corner: false,
+    corner_clearance: true,
+    unseen_press: false,
+    focus_visible: false,
+    shadow_clip: false,
+    first_line: true,
+    line_start: true,
+    words_over: true,
+  }
+}
+
+fn ag_setup_account_menu(m : comma_app_state::AppModel) -> Unit {
+  let fed = fn(f : comma_app_state::MoreFeed) { let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_acme", name: "Acme", kind: "team", org_name: "Acme AI, Inc.", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_design", name: "design-team", kind: "team", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_xp", name: "xp test", kind: "team", org_name: "", icon_hash: "", status: "", org_status: None },
+  ], "ws_acme")))
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspaceRights(true, true)))
+  fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))
+  let feed = m.settings_feed.get()
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, other_accounts: [("u_kai", "kai@example.com")] })))
+  fed(comma_app_state::MoreFeed::Invitations([comma_app_state::TeamInvitationRow::{ binding_id: "b-inv-1", binding_version: 1L, org_name: "Northwind Labs", invited_by: "Ray Ortiz", comma_email: "lin@example.com", invited_by_email: "ray@example.com" }], []))
+}
+
+fn ag_setup_home_desk(m : comma_app_state::AppModel) -> Unit {
+  let row = fn(id : String, title : String, prompt : String, url : String, detail : comma_app_state::RoutineDetail) -> comma_app_state::RoutineItem {
+    comma_app_state::RoutineItem::{
+      id,
+      title,
+      text: title,
+      action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "Reply", prompt, href: "" }),
+      source_id: "src-" + id,
+      source_url: url,
+      image_url: "",
+      detail: comma_app_state::RoutineDetail::{ ..detail, link_href: url },
+    }
+  }
+  let brief = row("r-brief", "Answer Kai about the launch", "Answer Kai about the launch", "https://acme.slack.com/archives/C1/p1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "slack",
+    source_name: "Slack",
+    link_label: "Launch thread",
+    quote: "Kai: when do we ship?\nThe launch is close.",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, author: "Kai", channel: "#launch", relationship: "mentioned_you" },
+    brief: Some(comma_app_state::RoutineBrief::{
+      delivery_mode: "send",
+      understanding: "Kai wants a ship date for the launch before Friday's review.",
+      options: [
+        comma_app_state::RoutineBriefOption::{ label: "Friday", draft: "We ship Friday after the review.", effect: "reply" },
+        comma_app_state::RoutineBriefOption::{ label: "Ask the team", draft: "", effect: "task" },
+      ],
+    }),
+  })
+  let mail = row("r-mail", "Reply to Dana about the contract", "Hi Dana,\n\nThanks for the note, we will send the contract by Friday.\n\nBest", "https://mail.google.com/mail/u/0/#inbox/m1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "gmail",
+    source_name: "Gmail",
+    link_label: "Contract",
+    quote: "Reply to Dana about the contract\nDana: Can you send the contract?",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, author: "Dana", subject: "Contract" },
+  })
+  let long = row("r-long", "Review the outage report", "Review the outage report", "https://linear.app/acme/issue/OPS-7", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "linear",
+    source_name: "Linear",
+    quote: "Outage review\nThe checkout service returned errors for twelve minutes while the database failed over to its replica, and the retry queue filled before the alerts fired.\n- Refund the double charges\n- Tune the alert threshold",
+  })
+  let _ = m.dispatch(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+    ..comma_app_state::routines_none,
+    workspace: "w",
+    state: "fresh",
+    has_snapshot: true,
+    cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items: [brief, mail, long] }],
+  }))
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    briefing: Some(comma_app_state::BriefingView::{
+      member: true,
+      auto_sources: true,
+      schedule_on: true,
+      hour: 8,
+      minute: 0,
+      timezone: "UTC",
+      sources: [],
+    }),
+  })))
+}
+
+fn ag_setup_skills(m : comma_app_state::AppModel) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
+  let row = fn(id : String, name : String, description : String, source : String) { comma_app_state::SkillCatalogRow::{ id, name, description, source } }
+  let rows = [
+    row("release-notes", "Release notes", "Drafts release notes from the merged pull requests of a milestone.", "custom"),
+  ]
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkillCatalog(rows, comma_app_state::SkillsStatus::SkillsReady))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkillPage(Some(comma_app_state::SkillPageFeed::{
+    skill: "release-notes",
+    status: comma_app_state::SkillsStatus::SkillsReady,
+    content: "# Release notes",
+    files: ["SKILL.md", "references/a.md"],
+    path: "references/a.md",
+    file: comma_app_state::SkillFileState::SkillFileShown("# Areas"),
+  })))))
+}
+
+test "alignment gate 1: left sidebar rail, account menu, and workspace switcher" {
+  let m = comma_app_state::AppModel::new()
+  ag_setup_account_menu(m)
+  let t = page(m)
+  t.run_for(600.0)
+
+  // All left-rail nav items + footer share the exact horizontal center axis.
+  let rail_items : Array[(String, (Double, Double, Double, Double))] = []
+  for lbl in ["Home", "Inbox", "Tasks", "Drive", "Apps", "Plugins", "Acme"] {
+    rail_items.push((lbl, ag_role(t, view::Role::Button, lbl)))
+  }
+  ag_assert_center_x_aligned("left-rail", rail_items)
+  ag_assert_left_aligned("left-rail", rail_items)
+
+  // Account menu rows share exact left/right bounds and vertical row midpoint.
+  t.click(view::Role::Button, label="Acme")
+  t.run_for(500.0)
+  t.assert_audit_with(ag_policy(), label="1a-account-menu")
+  let acct_rows : Array[(String, (Double, Double, Double, Double))] = [
+    ("Invite and manage members", ag_role(t, view::Role::MenuItem, "Invite and manage members")),
+    ("Switch workspace", ag_role(t, view::Role::MenuItem, "Switch workspace")),
+    ("Sign out", ag_role(t, view::Role::MenuItem, "Sign out")),
+  ]
+  ag_assert_left_aligned("account-menu", acct_rows)
+  ag_assert_right_aligned("account-menu", acct_rows)
+  ag_assert_mid_y_aligned("account-menu-switch-row", [
+    ("row", ag_role(t, view::Role::MenuItem, "Switch workspace")),
+    ("label", ag_word(t, "Switch workspace")),
+  ])
+
+  // Workspace switcher submenu: section headers + plain rows share left/right column; avatar rows share text column.
+  t.click(view::Role::MenuItem, label=msg("nav_workspace_switcher"))
+  t.run_for(700.0)
+  t.assert_audit_with(ag_policy(), label="1b-account-menu-switch")
+  ag_assert_left_aligned("workspace-sub-col", [
+    ("lin@example.com", ag_word(t, "lin@example.com")),
+    ("Invitations", ag_word(t, "Invitations")),
+    ("Account", ag_word(t, "Account")),
+    ("Create team workspace…", ag_word(t, "Create team workspace…")),
+    ("Add an account…", ag_word(t, "Add an account…")),
+  ])
+  ag_assert_left_aligned("workspace-sub-avatar-text", [
+    ("Personal", ag_word(t, "Personal")),
+    ("Acme AI, Inc.", ag_word(t, "Acme AI, Inc.")),
+    ("Join Northwind Labs", ag_word(t, "Join Northwind Labs")),
+    ("Invited by Ray Ortiz", ag_word(t, "Invited by Ray Ortiz")),
+    ("kai@example.com", ag_word(t, "kai@example.com")),
+  ])
+  t.dispose()
+}
+
+test "alignment gate 2: settings modal sidebar and content panels" {
+  let tabs : Array[(String, comma_app_state::SettingsTab)] = [
+    ("2a-settings-general", comma_app_state::SettingsTab::General),
+    ("2b-settings-appearance", comma_app_state::SettingsTab::Appearance),
+    ("2c-settings-models", comma_app_state::SettingsTab::Models),
+    ("2d-settings-shortcuts", comma_app_state::SettingsTab::KeyboardShortcuts),
+    ("2e-settings-proactivity", comma_app_state::SettingsTab::Proactivity),
+  ]
+  for pair in tabs {
+    let ms = comma_app_state::AppModel::new()
+    if pair.1 == comma_app_state::SettingsTab::Proactivity {
+      let _ = ms.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+        ..ms.settings_feed.get(),
+        proactivity_enabled: true,
+      })))
+    }
+    let _ = ms.dispatch(comma_app_state::AppAction::OpenSettings(pair.1))
+    let ts = page(ms)
+    ts.run_for(600.0)
+    ts.assert_audit_with(ag_policy(), label=pair.0)
+    // Sidebar group headings & category buttons share left/right alignment.
+    ag_assert_left_aligned(pair.0 + "-sidebar-headings", [
+      ("Preferences", ag_word(ts, "Preferences")),
+      ("Work", ag_word(ts, "Work")),
+      ("System", ag_word(ts, "System")),
+    ])
+    ag_assert_left_aligned(pair.0 + "-sidebar-rows", [
+      ("General", ag_role(ts, view::Role::Button, "General")),
+      ("Privacy", ag_role(ts, view::Role::Button, "Privacy")),
+      ("Profile", ag_role(ts, view::Role::Button, "Profile")),
+      ("Appearance", ag_role(ts, view::Role::Button, "Appearance")),
+    ])
+    ag_assert_right_aligned(pair.0 + "-sidebar-rows", [
+      ("General", ag_role(ts, view::Role::Button, "General")),
+      ("Privacy", ag_role(ts, view::Role::Button, "Privacy")),
+      ("Profile", ag_role(ts, view::Role::Button, "Profile")),
+      ("Appearance", ag_role(ts, view::Role::Button, "Appearance")),
+    ])
+    if pair.0 == "2a-settings-general" {
+      // Section headings and card row text share the same left baseline (<= 0.5 DIP card border).
+      ag_assert_left_aligned("settings-general-content", [
+        ("Tone", ag_word(ts, "Tone")),
+        ("Reply style", ag_word(ts, "Reply style")),
+        ("System prompt", ag_word(ts, "System prompt")),
+        ("Custom instructions", ag_word(ts, "Custom instructions")),
+        ("Default home view", ag_word(ts, "Default home view")),
+        ("Language", ag_word(ts, "Language")),
+        ("Launch Comma at login", ag_word(ts, "Launch Comma at login")),
+      ])
+      ag_assert_right_aligned("settings-general-right", [
+        ("Tone", ag_word(ts, "Tone")),
+        ("Edit", ag_role(ts, view::Role::Button, "Edit")),
+      ])
+    }
+    ts.dispose()
+  }
+}
+
+test "alignment gate 3: modal dialogs (New task and People invite)" {
+  // 3a. New task compose dialog
+  let m3a = comma_app_state::AppModel::new()
+  let _ = m3a.dispatch(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "claude-opus-5-5", name: "Opus 5.5", vendor: "anthropic", family: "Opus", efforts: [], explicit: false, default: true },
+  ]))
+  let _ = m3a.dispatch(comma_app_state::AppAction::OpenNewTask)
+  let t3a = page(m3a)
+  t3a.run_for(600.0)
+  t3a.assert_audit_with(ag_policy(), label="3a-new-task-dialog")
+  let nt_cloud = ag_role(t3a, view::Role::Button, "Cloud computer")
+  let nt_kind = ag_role(t3a, view::Role::Button, "New task")
+  let mut nt_close : (Double, Double, Double, Double) = (0.0, 0.0, 0.0, 0.0)
+  for b in t3a.all(view::Role::Button, label=msg("common_close")) {
+    if b.rect.2 <= 48.0 && b.rect.3 <= 48.0 {
+      nt_close = b.rect
+      break
+    }
+  }
+  debug_assert(nt_close.2 > 0.0, "3a-new-task-dialog close icon button not found")
+  let nt_attach = ag_role(t3a, view::Role::Button, msg("chat_add_attachment"))
+  let nt_model = ag_role(t3a, view::Role::Button, "Opus 5.5")
+  let nt_create = ag_role(t3a, view::Role::Button, msg("station_task_create"))
+  ag_assert_mid_y_aligned("new-task-header", [("Cloud computer", nt_cloud), ("New task", nt_kind), ("Close", nt_close)])
+  ag_assert_mid_y_aligned("new-task-footer", [("Attach", nt_attach), ("Opus 5.5", nt_model), ("Create task", nt_create)])
+  ag_assert_left_aligned("new-task-left", [("Cloud computer", nt_cloud), ("Attach", nt_attach)])
+  t3a.dispose()
+
+  // 3b. People invite dialog
+  let m3b = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::People))
+  let _ = m3b.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m3b.settings_feed.get(), people: Some([]) })))
+  let t3b = page(m3b)
+  t3b.run_for(600.0)
+  t3b.click(view::Role::Button, label=msg("people_add"))
+  t3b.run_for(400.0)
+  t3b.click(view::Role::MenuItem, label=msg("people_add_enter"))
+  t3b.run_for(600.0)
+  t3b.assert_audit_with(ag_policy(), label="3b-people-invite-dialog")
+  let title_r = ag_word(t3b, msg("people_add_enter_title"))
+  let cancel_r = ag_role(t3b, view::Role::Button, msg("people_cancel"))
+  let accept_r = ag_role(t3b, view::Role::Button, "Accept")
+  ag_assert_right_aligned("invite-dialog-right", [("title", title_r), ("Accept", accept_r)])
+  ag_assert_mid_y_aligned("invite-dialog-actions", [("Cancel", cancel_r), ("Accept", accept_r)])
+  t3b.dispose()
+}
+
+test "alignment gate 4: dropdown and action menus" {
+  // 4a. People add menu
+  let m4a = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::People))
+  let _ = m4a.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m4a.settings_feed.get(), people: Some([]) })))
+  let t4a = page(m4a)
+  t4a.run_for(600.0)
+  t4a.click(view::Role::Button, label=msg("people_add"))
+  t4a.run_for(400.0)
+  t4a.assert_audit_with(ag_policy(), label="4a-people-add-menu")
+  let p_items : Array[(String, (Double, Double, Double, Double))] = []
+  for mi in t4a.all(view::Role::MenuItem) {
+    p_items.push((mi.label, mi.rect))
+  }
+  debug_assert(p_items.length() >= 3, "4a-people-add-menu has >= 3 items")
+  ag_assert_left_aligned("4a-people-add-menu", p_items)
+  ag_assert_right_aligned("4a-people-add-menu", p_items)
+  t4a.dispose()
+
+  // 4b. Plugins skill menu
+  let m4b = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+  ag_setup_skills(m4b)
+  let t4b = page(m4b)
+  t4b.run_for(600.0)
+  t4b.click(view::Role::Tab, label=msg("plugins_skills"))
+  t4b.run_for(400.0)
+  t4b.click(view::Role::Button, label="View Release notes skill details")
+  t4b.run_for(400.0)
+  t4b.click(view::Role::Button, label=msg("plugins_skills_actions"))
+  t4b.run_for(600.0)
+  t4b.assert_audit_with(ag_policy(), label="4b-plugins-skill-menu")
+  let s_items : Array[(String, (Double, Double, Double, Double))] = []
+  for mi in t4b.all(view::Role::MenuItem) {
+    s_items.push((mi.label, mi.rect))
+  }
+  debug_assert(s_items.length() >= 2, "4b-plugins-skill-menu has >= 2 items")
+  ag_assert_left_aligned("4b-plugins-skill-menu", s_items)
+  ag_assert_right_aligned("4b-plugins-skill-menu", s_items)
+  t4b.dispose()
+
+  // 4c. Home calendar menu
+  let m4c = comma_app_state::AppModel::new()
+  ag_setup_account_menu(m4c)
+  ag_setup_home_desk(m4c)
+  let t4c = page(m4c)
+  t4c.run_for(600.0)
+  t4c.click(view::Role::Button, label=msg("home_daily_meetings_connect"))
+  t4c.run_for(600.0)
+  t4c.assert_audit_with(ag_policy(), label="4c-home-calendar-menu")
+  let c_items : Array[(String, (Double, Double, Double, Double))] = []
+  for mi in t4c.all(view::Role::MenuItem) {
+    c_items.push((mi.label, mi.rect))
+  }
+  debug_assert(c_items.length() >= 2, "4c-home-calendar-menu has >= 2 items")
+  ag_assert_left_aligned("4c-home-calendar-menu", c_items)
+  ag_assert_right_aligned("4c-home-calendar-menu", c_items)
+  t4c.dispose()
+}
+
+test "alignment gate 5: Home briefing, HomeReel expanded cards, Tasks detail top bar, and chat cards first-line alignment" {
+  // 5a. Home + HomeReel expanded @ 1440x900
+  let m5a = comma_app_state::AppModel::new()
+  ag_setup_home_desk(m5a)
+  let t5a = reel_page(m5a)
+  t5a.run_for(600.0)
+  t5a.assert_audit_with(ag_policy(), label="5a-home-1440")
+  // Left briefing column left baseline.
+  ag_assert_left_aligned("home-left-col", [
+    ("Wed, Jul 3", ag_word(t5a, "Wed, Jul 3")),
+    ("Good morning, Lin.", ag_word(t5a, "Good morning, Lin.")),
+    ("Meetings", ag_word(t5a, "Meetings")),
+    ("Scheduled & Loops", ag_word(t5a, "Scheduled & Loops")),
+  ])
+  // Open HomeReel from greeting subtitle and audit expanded reel (`first_line` / `line_start` / `words_over` all green).
+  t5a.click(view::Role::Button, label=greeting_subtitle(m5a))
+  t5a.run_for(600.0)
+  t5a.assert_audit_with(ag_policy(), label="5a-home-reel-card1-1440")
+  // Card 1 (Brief): title first line and source link share exact vertical midpoint via `lines_up_first_line`.
+  let kai_title = ag_word(t5a, "Answer Kai about the launch")
+  let kai_src = ag_word(t5a, "#launch")
+  ag_assert_mid_y_aligned("home-reel-brief-head", [("title", kai_title), ("#launch", kai_src)])
+  // Step to Card 2 (Gmail): audit + verify badge, title, and source share first-line vertical midpoint.
+  ui::set_reduced_motion(Some(true))
+  t5a.key(ui::key_code_right)
+  t5a.run_for(200.0)
+  t5a.assert_audit_with(ag_policy(), label="5a-home-reel-card2-1440")
+  let dana_title = ag_word(t5a, "Reply to Dana about the contract")
+  let dana_src = ag_word(t5a, "Gmail")
+  ag_assert_mid_y_aligned("home-reel-mail-head", [("title", dana_title), ("Gmail", dana_src)])
+  let mut dana_badge : Option[(Double, Double, Double, Double)] = None
+  for d in t5a.drawn() {
+    if (d.w - 24.0).abs() < 0.5 && (d.h - 24.0).abs() < 0.5 && d.x < dana_title.0 && (d.y - dana_title.1).abs() < 8.0 && d.edge.0 > 0.0 {
+      dana_badge = Some((d.x, d.y, d.w, d.h))
+      break
+    }
+  }
+  match dana_badge {
+    Some(b) => ag_assert_mid_y_aligned("home-reel-mail-badge-title", [("badge", b), ("title", dana_title)])
+    None => debug_assert(false, "24x24 Gmail icon badge not found beside `Reply to Dana about the contract`")
+  }
+  // Step to Card 3 (Linear): audit + verify title and source share first-line vertical midpoint.
+  t5a.key(ui::key_code_right)
+  t5a.run_for(200.0)
+  ui::set_reduced_motion(None)
+  t5a.assert_audit_with(ag_policy(), label="5a-home-reel-card3-1440")
+  let linear_title = ag_word(t5a, "Review the outage report")
+  let linear_src = ag_word(t5a, "Linear")
+  ag_assert_mid_y_aligned("home-reel-linear-head", [("title", linear_title), ("Linear", linear_src)])
+  t5a.dispose()
+
+  // 5b. Home + HomeReel expanded @ 1024x700
+  let m5b = comma_app_state::AppModel::new()
+  ag_setup_home_desk(m5b)
+  let t5b = page(m5b, w=1024.0, h=700.0)
+  t5b.run_for(600.0)
+  t5b.assert_audit_with(ag_policy(), label="5b-home-1024x700")
+  t5b.click(view::Role::Button, label=greeting_subtitle(m5b))
+  t5b.run_for(600.0)
+  t5b.assert_audit_with(ag_policy(), label="5b-home-reel-1024x700")
+  t5b.dispose()
+
+  // 5c. Tasks detail top bar
+  let m5c = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")))
+  let t5c = page(m5c)
+  t5c.run_for(600.0)
+  t5c.assert_audit_with(ag_policy(), label="5c-tasks-detail")
+  ag_assert_mid_y_aligned("tasks-detail-topbar", [
+    ("title", ag_word(t5c, "冒烟任务")),
+    ("Share", ag_role(t5c, view::Role::Button, "Share")),
+    ("Next task", ag_role(t5c, view::Role::Button, "Next task")),
+    ("Previous task", ag_role(t5c, view::Role::Button, "Previous task")),
+    ("Show task details", ag_role(t5c, view::Role::Button, "Show task details")),
+  ])
+  t5c.dispose()
+
+  // 5d. Chat cards (`cards.pion`): `choice_row` radio + `mac_app_item` reminders circle aligned to first line via `lines_up_first_line`.
+  let q_part = comma_app_state::Part::Card(comma_app_state::Card::Question("q1", "Which release train?", [
+    comma_app_state::Choice::{ id: "o1", label: "Canary channel with automatic nightly builds", detail: "Ships first to internal team workspaces.", recommended: true },
+    comma_app_state::Choice::{ id: "o2", label: "Stable channel", detail: "Waits for next Monday's window.", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: false, dismiss: false }))
+  let rem_part = comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(comma_app_state::MacAppItemCard::{
+    id: "mac:2", app: "reminders", item_id: "550e8400-e29b-41d4-a716-446655440000",
+    title: "Follow up with design team about alignment audit",
+    start: "", end: "", all_day: false, calendar: "", color: "#007AFF", location: "",
+    due: "2026-12-14T10:00:00Z", completed: false, list: "Work",
+    folder: "", detail: "", address: "", latitude: None, longitude: None, category: "",
+  }))
+  let m5d = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-cards")),
+    tasks=[comma_app_state::TaskItem::{ id: "t-cards", title: "Cards check", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms, report: "" }],
+    threads=[("t-cards", [comma_app_state::Message::{ id: "m-cards", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [q_part, rem_part] }])],
+  )
+  let t5d = page(m5d)
+  t5d.run_for(600.0)
+  // Verify the 16x16 reminders circle aligns with the 24pt `type_regular` title first-line midpoint (0.0 DIP drift).
+  let rem_title = ag_word(t5d, "Follow up with design team about alignment audit")
+  let rem_first_line_mid = rem_title.1 + comma_tokens::type_regular.line / 2.0
+  let mut rem_circle : Option[(Double, Double, Double, Double)] = None
+  for d in t5d.drawn() {
+    if (d.w - comma_tokens::space_xl).abs() < 0.5 && (d.h - comma_tokens::space_xl).abs() < 0.5 && d.x < rem_title.0 && (d.y - rem_title.1).abs() < 12.0 && d.edge.0 > 0.0 {
+      rem_circle = Some((d.x, d.y, d.w, d.h))
+      break
+    }
+  }
+  match rem_circle {
+    Some(c) => {
+      let c_mid = c.1 + c.3 / 2.0
+      let diff = (c_mid - rem_first_line_mid).abs()
+      debug_assert(diff <= 1.0, "reminders circle mid-y \{ag_r1(c_mid)} off first line mid-y \{ag_r1(rem_first_line_mid)} by \{ag_r1(diff)} DIP")
+    }
+    None => debug_assert(false, "16x16 reminders circle not found beside title")
+  }
+  t5d.dispose()
+}
+
+test "alignment gate 6: Command Palette (empty and typed)" {
+  let m6 = comma_app_state::AppModel::new()
+  let t6 = page(m6)
+  t6.run_for(800.0)
+  m6.act(comma_app_state::AppAction::OpenPalette)
+  t6.run_for(800.0)
+  t6.assert_audit_with(ag_policy(), label="6a-palette")
+  ag_assert_left_aligned("palette-col", [
+    ("Actions", ag_word(t6, "Actions")),
+    ("Navigate", ag_word(t6, "Navigate")),
+  ])
+  ag_assert_left_aligned("palette-rows", [
+    ("Go to Comma assistant", ag_word(t6, "Go to Comma assistant")),
+    ("Go to Inbox", ag_word(t6, "Go to Inbox")),
+    ("Go to Tasks", ag_word(t6, "Go to Tasks")),
+  ])
+  ag_assert_mid_y_aligned("palette-footer", [
+    ("Navigate", ag_word(t6, "Navigate")),
+    ("Select", ag_word(t6, "Select")),
+    ("Command Search", ag_word(t6, "Command Search")),
+  ])
+  m6.act(comma_app_state::AppAction::PaletteType("go"))
+  t6.run_for(400.0)
+  t6.assert_audit_with(ag_policy(), label="6b-palette-typed")
+  t6.dispose()
+}

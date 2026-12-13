@@ -2,7 +2,7 @@ import type { SessionProductLease } from "@comma/session-contract";
 import { describe, expect, it } from "vitest";
 
 import { createFileDecideClient, FILE_DECIDE_PATH } from "../proactive-api";
-import type { FileDecideRequest } from "../lane-f-engine";
+import { T1_BUDGET_MS, type FileDecideRequest } from "../lane-f-engine";
 
 const lease: SessionProductLease = {
   audience: "https://api.comma.test",
@@ -68,7 +68,7 @@ describe("createFileDecideClient", () => {
     });
   });
 
-  it("posts exactly the server's whitelisted fields, with the budget kept in 1..500", async () => {
+  it("posts exactly the server's whitelisted fields, with the budget kept in 1..2500", async () => {
     const { decide, sent } = client({
       ok: true,
       need_bp: 9_000,
@@ -114,6 +114,14 @@ describe("createFileDecideClient", () => {
         },
       },
     ]);
+
+    await decide(
+      { ...request, remaining_budget_ms: T1_BUDGET_MS + 500 },
+      new AbortController().signal
+    );
+    expect((sent[1]!.body as { remaining_budget_ms: number }).remaining_budget_ms).toBe(
+      T1_BUDGET_MS
+    );
   });
 
   it("keeps ranking independent from draft capabilities and cancels refusals", async () => {
@@ -154,5 +162,20 @@ describe("createFileDecideClient", () => {
     expect(await skipped.decide(request, new AbortController().signal)).toBeNull();
     const refused = client({ error: "invalid" }, 400);
     expect(await refused.decide(request, new AbortController().signal)).toBeNull();
+  });
+
+  it("forwards optional candidate context when present", async () => {
+    const { decide, sent } = client(null);
+    const withCtx: FileDecideRequest = {
+      ...request,
+      candidates: [
+        { ...request.candidates[0]!, context: "Terminal: ECONNREFUSED 5432" },
+        request.candidates[1]!,
+      ],
+    };
+    await decide(withCtx, new AbortController().signal);
+    const body = sent[0]!.body as { candidates: Record<string, unknown>[] };
+    expect(body.candidates[0]?.context).toBe("Terminal: ECONNREFUSED 5432");
+    expect("context" in body.candidates[1]!).toBe(false);
   });
 });

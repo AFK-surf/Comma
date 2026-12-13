@@ -379,6 +379,16 @@ defmodule SalixCluster.MultinodeTest do
     :ok = :erpc.call(node, Application, :put_env, [:salix_env, :transfer_port, 0])
     :ok = :erpc.call(node, Application, :put_env, [:salix_cluster, :enabled, false])
 
+    # The schedule pause gate reads Groups through the bound Group port, as
+    # on this node.
+    :ok =
+      :erpc.call(node, Application, :put_env, [
+        :salix_agent,
+        :group_context_mod,
+        SystemsRuntime.get_env(:salix_agent, :group_context_mod) ||
+          SalixAgent.TestSupport.GroupContext
+      ])
+
     {:ok, _} = :erpc.call(node, Application, :ensure_all_started, [:salix_cluster])
     # The ring reads the peer's readiness on its own; telling it here orders the
     # peer before any placement this test makes.

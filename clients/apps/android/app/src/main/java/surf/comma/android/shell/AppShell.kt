@@ -164,6 +164,7 @@ class AppShell(
             }
         }
         router.onOpenSidebar = { closeRouter() }
+        router.onOpenPlugins = ::openPlugins
         // As on iOS, a Task's card in the router chat opens the Task in the dock, over the chat.
         router.onOpenTaskCard = { id, summary -> store.openTask(id, summary?.groupId ?: router.referencedTaskGroup(id)) }
         router.onOpenBrowser = ::openRouterBrowser
@@ -611,6 +612,15 @@ class AppShell(
     fun openSettings() {
         closeRouter()
         showTab(AppTab.SETTINGS)
+    }
+
+    override fun openPlugins() {
+        closeRouter()
+        search?.dismiss()
+        if (dock.isOpen) dock.minimize()
+        showTab(AppTab.SETTINGS)
+        settings.host.popToRoot()
+        settings.openFromList(surf.comma.android.settings.desktop.PluginsPage(settings))
     }
 
     /** The router chat's own remote browser: the browser of the participant working in the router conversation. */

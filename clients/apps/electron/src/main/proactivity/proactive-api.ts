@@ -16,7 +16,11 @@ import {
 } from "@comma/native-bridge";
 import { z } from "zod";
 
-import type { FileDecidePort, FileDecideRequest } from "./lane-f-engine";
+import {
+  T1_BUDGET_MS,
+  type FileDecidePort,
+  type FileDecideRequest,
+} from "./lane-f-engine";
 import type { proxyCommaApiRequest } from "../protocol";
 import {
   ANCHOR_TYPES,
@@ -462,10 +466,11 @@ export function fileDecideBody(
         : { front_ago_sec: candidate.front_ago_sec }),
       intent: candidate.intent,
       edge_match: candidate.edge_match,
+      ...(candidate.context === undefined ? {} : { context: candidate.context }),
     })),
-    // The server takes 1..500 ms.
+    // The server takes 1..5000 ms; the client caps at T1_BUDGET_MS (4500 ms).
     remaining_budget_ms: Math.min(
-      500,
+      T1_BUDGET_MS,
       Math.max(1, Math.floor(request.remaining_budget_ms))
     ),
   };

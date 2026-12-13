@@ -216,7 +216,7 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         locked.screenLocked = true
         var sharing = chat
         sharing.screenSharing = true
-        var fullscreen = chat
+        var fullscreen = ProactivitySampleContext(bundleId: "com.apple.QuickTimePlayerX")
         fullscreen.windowFullscreen = true
         for (context, veto) in [
             (builtIn, ProactivitySensorVeto.blockedApp), (configured, .blockedApp), (locked, .screenLocked),
@@ -548,32 +548,36 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         #expect(ProactivitySensorWire.decode(Data(#"{"type":"untrack_window"}"#.utf8)) == .untrackWindow)
     }
 
-    /// Main's own configure line (`configureMessage` in proactivity-service.ts asserts it equals this file): with it, a
-    /// GitHub issue page in Safari or Chrome names its anchor, and a text area on that page is never read.
-    @Test func mainsConfigureNamesAnchorsInBrowsersAndReadsNoValueThere() throws {
+    /// Main's own configure line (`configureMessage` in proactivity-service.ts asserts it equals this file): with it,
+    /// non-blocked apps and multiline browser `AXTextArea` composers are read, while browser `AXWebArea`/single-line
+    /// fields and blocked/own apps are never read.
+    @Test func mainsConfigureAllowsNonBlockedAppsAndBrowserTextAreas() throws {
         var root = URL(fileURLWithPath: #filePath)
         for _ in 0..<9 { root.deleteLastPathComponent() }
         let line = try Data(contentsOf: root.appendingPathComponent(
             "clients/apps/electron/src/main/proactivity/test/fixtures/sensor-configure.json"
         ))
-        guard case let .configure(_, allowed, browsers, hosts, patterns, webAreas)? = ProactivitySensorWire.decode(line)
+        guard case let .configure(_, allowed, browsers, hosts, patterns, webAreas, allowAllApps)? = ProactivitySensorWire.decode(line)
         else {
             Issue.record("Main's configure line did not decode")
             return
         }
+        #expect(allowAllApps == true)
         let policy = ProactivityComposerPolicy(
             configured: true, allowedBundleIds: Set(allowed), browserBundleIds: Set(browsers),
             allowedBrowserOriginHosts: hosts, blockedWindowPatterns: patterns,
-            webAreaComposerBundleIds: Set(webAreas)
+            webAreaComposerBundleIds: Set(webAreas), allowAllApps: allowAllApps
         )
-        // Apple Mail's body is read as a composer; a browser's web area under the same configure never is.
+        // Apple Mail's and Apple Notes' bodies are read as web area composers; a browser's web area never is.
         let webArea = ProactivityAXRead<ProactivityRoleRead>.value(.init(role: "AXWebArea", subrole: nil))
-        var mail = FakeElement(roles: webArea)
-        #expect(ProactivitySafeReadOrder.sample(
-            context: ProactivitySampleContext(bundleId: "com.apple.mail"), policy: policy, windowTitle: "New Message",
-            pageOrigin: nil, reader: &mail
-        ).veto == nil)
-        #expect(mail.asked.contains("webAreaValues"))
+        for bundleId in ["com.apple.mail", "com.apple.Notes"] {
+            var editor = FakeElement(roles: webArea)
+            #expect(ProactivitySafeReadOrder.sample(
+                context: ProactivitySampleContext(bundleId: bundleId), policy: policy, windowTitle: "New Message",
+                pageOrigin: nil, reader: &editor
+            ).veto == nil)
+            #expect(editor.asked.contains("webAreaValues"))
+        }
         // A message being read (its web area cannot be edited) is never read, nor one whose editability is unknown.
         for editable in [ProactivityAXRead<Bool>.value(false), .failed, .denied, .missing] {
             var reading = FakeElement(roles: webArea, webAreaEditable: editable)
@@ -587,32 +591,41 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         }
         for browser in ["com.apple.Safari", "com.google.Chrome"] {
             var page = FakeElement(roles: webArea)
-            _ = ProactivitySafeReadOrder.sample(
+            let pageRead = ProactivitySafeReadOrder.sample(
                 context: ProactivitySampleContext(bundleId: browser), policy: policy, windowTitle: "Issue #7",
                 pageOrigin: "https://github.com", reader: &page
             )
-            #expect(page.asked.isEmpty, "\(browser)")
+            #expect(pageRead.veto == .notAllowlisted)
+            #expect(!page.asked.contains("values") && !page.asked.contains("webAreaValues"))
         }
         let issue = "https://github.com/acme/api/issues/7"
         for browser in ["com.apple.Safari", "com.google.Chrome"] {
             let document = ProactivityWindowDocument.read(issue, isBrowser: policy.isBrowser(browser))
             #expect(document.anchorUrl == issue, "\(browser)")
             #expect(document.pageOrigin == "https://github.com")
-            // The page's comment box: vetoed before anything of it is read.
-            var element = FakeElement()
-            let result = ProactivitySafeReadOrder.sample(
+            // A multiline comment box in a browser is read; a single-line input is vetoed before reading its value.
+            var textArea = FakeElement()
+            let areaResult = ProactivitySafeReadOrder.sample(
                 context: ProactivitySampleContext(bundleId: browser), policy: policy, windowTitle: "Issue #7",
-                pageOrigin: document.pageOrigin, reader: &element
+                pageOrigin: document.pageOrigin, reader: &textArea
             )
-            #expect(result.veto == .notAllowlisted)
-            #expect(element.asked.isEmpty)
+            #expect(areaResult.veto == nil)
+            #expect(areaResult.element?.value == "send the PDF")
+
+            var singleLine = FakeElement(roles: .value(.init(role: "AXTextField", subrole: nil)))
+            let lineResult = ProactivitySafeReadOrder.sample(
+                context: ProactivitySampleContext(bundleId: browser), policy: policy, windowTitle: "Issue #7",
+                pageOrigin: document.pageOrigin, reader: &singleLine
+            )
+            #expect(lineResult.veto == .notAllowlisted)
+            #expect(!singleLine.asked.contains("values"))
             let focus = ProactivityFocus(
                 seq: 1, app: .init(bundleId: browser, name: "Browser", pid: 7),
                 window: .init(
                     windowId: 4, title: "Issue #7", frame: nil, documentPath: nil, pageOrigin: document.pageOrigin,
                     anchorUrl: document.anchorUrl, fullscreen: false
                 ),
-                element: result.element, cjkInputSource: false, focusChangeEpoch: 1, elementHash: nil, veto: result.veto
+                element: lineResult.element, cjkInputSource: false, focusChangeEpoch: 1, elementHash: nil, veto: lineResult.veto
             )
             let object = try #require(
                 JSONSerialization.jsonObject(with: ProactivitySensorWire.encode(.focus(focus))) as? [String: Any]
@@ -878,6 +891,98 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         #expect(ProactivityMailText.markedText(rangePresent: true, length: -1) == .unknown)
     }
 
+    @Test func allowAllAppsModeAllowsGeneralAppsAndBrowserTextAreasWhileKeepingAllSafetyBlocks() {
+        let blacklistPolicy = ProactivityComposerPolicy(
+            configured: true,
+            allowedBundleIds: [],
+            browserBundleIds: ["com.google.Chrome", "com.apple.Safari"],
+            allowedBrowserOriginHosts: [],
+            blockedWindowPatterns: ["payroll", "secret.example"],
+            webAreaComposerBundleIds: ["com.apple.mail", "com.apple.Notes"],
+            allowAllApps: true
+        )
+
+        // General apps (Apple Notes, Obsidian) and browser multiline AXTextArea are allowed.
+        for (bundleId, origin) in [
+            ("com.apple.Notes", nil as String?),
+            ("md.obsidian", nil),
+            ("com.google.Chrome", "https://docs.google.com"),
+        ] {
+            var element = FakeElement()
+            let read = sample(
+                &element, ProactivitySampleContext(bundleId: bundleId), policy: blacklistPolicy,
+                title: "Q4 Notes", origin: origin
+            )
+            #expect(read.veto == nil, "\(bundleId)")
+            #expect(read.element?.value == "send the PDF", "\(bundleId)")
+        }
+
+        // Built-in blocked apps, Comma's own surf.comma.* apps, and user-blocked apps cost 0 AX calls.
+        for blockedId in [
+            "com.1password.1password", "com.apple.Passwords", "com.apple.Settings",
+            "surf.comma.desktop", "surf.comma.app",
+        ] {
+            var element = FakeElement()
+            let read = sample(&element, ProactivitySampleContext(bundleId: blockedId), policy: blacklistPolicy)
+            #expect(read.veto == .blockedApp, "\(blockedId)")
+            #expect(read.axCalls == 0, "\(blockedId)")
+            #expect(element.asked.isEmpty, "\(blockedId)")
+            #expect(blacklistPolicy.preElementVeto(bundleId: blockedId, windowTitle: "Main", pageOrigin: nil) == .blockedApp)
+        }
+        var userBlocked = FakeElement()
+        let userBlockedRead = sample(
+            &userBlocked,
+            ProactivitySampleContext(bundleId: "md.obsidian", blockedBundleIds: ["md.obsidian"]),
+            policy: blacklistPolicy
+        )
+        #expect(userBlockedRead.veto == .blockedApp)
+        #expect(userBlocked.asked.isEmpty)
+
+        // Private windows (including Japanese Chrome) and user-excluded windows/sites cost 0 AX calls.
+        for privateTitle in ["Incognito", "シークレット ウィンドウ"] {
+            var priv = FakeElement()
+            #expect(sample(&priv, ProactivitySampleContext(bundleId: "com.google.Chrome"), policy: blacklistPolicy, title: privateTitle).veto == .unknownPrivacy)
+            #expect(priv.asked.isEmpty)
+        }
+        var excludedWin = FakeElement()
+        #expect(sample(&excludedWin, ProactivitySampleContext(bundleId: "md.obsidian"), policy: blacklistPolicy, title: "Payroll 2026").veto == .blockedWindow)
+        #expect(excludedWin.asked.isEmpty)
+        var excludedOrigin = FakeElement()
+        #expect(sample(&excludedOrigin, ProactivitySampleContext(bundleId: "com.google.Chrome"), policy: blacklistPolicy, title: "Docs", origin: "https://sub.secret.example").veto == .blockedWindow)
+        #expect(excludedOrigin.asked.isEmpty)
+
+        // Password fields, search fields, and browser single-line AXTextField never have their value read.
+        var pw = FakeElement(roles: .value(.init(role: "AXSecureTextField", subrole: nil)))
+        #expect(sample(&pw, ProactivitySampleContext(bundleId: "md.obsidian"), policy: blacklistPolicy).veto == .secureField)
+        #expect(!pw.asked.contains("values"))
+        var search = FakeElement(roles: .value(.init(role: "AXTextField", subrole: "AXSearchField")))
+        #expect(sample(&search, ProactivitySampleContext(bundleId: "md.obsidian"), policy: blacklistPolicy).veto == .notAllowlisted)
+        #expect(!search.asked.contains("values"))
+        var browserSingle = FakeElement(roles: .value(.init(role: "AXTextField", subrole: nil)))
+        #expect(sample(&browserSingle, ProactivitySampleContext(bundleId: "com.google.Chrome"), policy: blacklistPolicy, origin: "https://github.com").veto == .notAllowlisted)
+        #expect(!browserSingle.asked.contains("values"))
+
+        // Wire compatibility: missing allowAllApps defaults to false (legacy allowlist mode); true enables blacklist mode.
+        #expect(ProactivitySensorWire.decode(Data(
+            #"{"type":"configure","blockedBundleIds":[],"allowedBundleIds":["com.tinyspeck.slackmacgap"],"browserBundleIds":[],"allowedBrowserOriginHosts":[],"blockedWindowPatterns":[]}"#
+                .utf8
+        )) == .configure(
+            blockedBundleIds: [], allowedBundleIds: ["com.tinyspeck.slackmacgap"], browserBundleIds: [],
+            allowedBrowserOriginHosts: [], blockedWindowPatterns: [], webAreaComposerBundleIds: [], allowAllApps: false
+        ))
+        #expect(ProactivitySensorWire.decode(Data(
+            #"{"type":"configure","blockedBundleIds":[],"allowedBundleIds":[],"browserBundleIds":["com.google.Chrome"],"allowedBrowserOriginHosts":[],"blockedWindowPatterns":[],"webAreaComposerBundleIds":["com.apple.Notes"],"allowAllApps":true}"#
+                .utf8
+        )) == .configure(
+            blockedBundleIds: [], allowedBundleIds: [], browserBundleIds: ["com.google.Chrome"],
+            allowedBrowserOriginHosts: [], blockedWindowPatterns: [], webAreaComposerBundleIds: ["com.apple.Notes"], allowAllApps: true
+        ))
+        // Default allowAllApps == false still rejects unlisted apps like Notes/Obsidian.
+        var legacyNotes = FakeElement()
+        #expect(sample(&legacyNotes, ProactivitySampleContext(bundleId: "com.apple.Notes"), policy: composerPolicy).veto == .notAllowlisted)
+        #expect(legacyNotes.asked.isEmpty)
+    }
+
     @Test func anExclusionListOverItsLimitIsRefusedNotCut() {
         let tooMany = (0...ProactivityComposerPolicy.maxPatterns).map { "\"p\($0)\"" }.joined(separator: ",")
         let line = #"{"type":"configure","blockedBundleIds":[],"allowedBundleIds":["c.d"],"browserBundleIds":[],"allowedBrowserOriginHosts":[],"blockedWindowPatterns":["#
@@ -935,6 +1040,44 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         #expect(kept?.first?.first?.data == Data("hi".utf8))
         let big = [(type: "public.data", data: Data(count: 9))]
         #expect(ProactivityClipboardSnapshot.filter([big], maxBytes: 8) == nil)
+        // Retina screenshots (~10 MiB) pass the default 32 MiB snapshot cap; > 32 MiB is still refused.
+        let retina = [(type: "public.tiff", data: Data(count: 10 * 1024 * 1024))]
+        #expect(ProactivityClipboardSnapshot.filter([retina])?.count == 1)
+        let oversized = [(type: "public.tiff", data: Data(count: 32 * 1024 * 1024 + 1))]
+        #expect(ProactivityClipboardSnapshot.filter([oversized]) == nil)
+        let secretRetina = [
+            (type: "public.tiff", data: Data(count: 10 * 1024 * 1024)),
+            (type: "org.nspasteboard.TransientType", data: Data()),
+        ]
+        #expect(ProactivityClipboardSnapshot.filter([secretRetina]) == nil)
+    }
+
+    @Test func windowCachePolicySkipsIncompleteWindowsAndExpiresAfterOneSecond() {
+        let complete = ProactivityWindowInfo(
+            windowId: 42, title: "Slack", frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+            documentPath: nil, fullscreen: false
+        )
+        let noWindowId = ProactivityWindowInfo(
+            windowId: nil, title: "Slack", frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+            documentPath: nil, fullscreen: false
+        )
+        let noFrame = ProactivityWindowInfo(
+            windowId: 42, title: "Slack", frame: nil, documentPath: nil, fullscreen: false
+        )
+        #expect(ProactivityWindowCachePolicy.shouldCache(complete))
+        #expect(!ProactivityWindowCachePolicy.shouldCache(noWindowId))
+        #expect(!ProactivityWindowCachePolicy.shouldCache(noFrame))
+
+        let t0: UInt64 = 10_000_000_000
+        #expect(ProactivityWindowCachePolicy.shouldReuse(
+            cachedPid: 100, requestPid: 100, cachedAtUptimeNs: t0, nowUptimeNs: t0 + 999_999_999
+        ))
+        #expect(!ProactivityWindowCachePolicy.shouldReuse(
+            cachedPid: 100, requestPid: 100, cachedAtUptimeNs: t0, nowUptimeNs: t0 + 1_000_000_000
+        ))
+        #expect(!ProactivityWindowCachePolicy.shouldReuse(
+            cachedPid: 100, requestPid: 101, cachedAtUptimeNs: t0, nowUptimeNs: t0 + 100_000_000
+        ))
     }
 
     @Test func sharingIsSeenFromWindowOwnersAlone() {
@@ -957,5 +1100,288 @@ private struct FakePasteTarget: ProactivityPasteTarget {
             computerUseActive: true
         )), as: UTF8.self)
         #expect(line.contains("\"computerUseActive\":true"))
+    }
+
+    @Test func clipboardScreenshotPrivacyGatesAndPrivateStorage() throws {
+        func ok(
+            bundle: String? = "com.apple.Terminal", title: String? = "zsh",
+            policy: ProactivityComposerPolicy = composerPolicy, secure: Bool = false
+        ) -> Bool {
+            ProactivityClipboardScreenshot.canCapture(
+                bundleId: bundle, windowTitle: title, policy: policy, blockedBundleIds: [],
+                locked: false, sessionActive: true, screenSharing: false, secureEventInput: secure
+            )
+        }
+        #expect(ok())
+        #expect(!ok(bundle: "surf.comma.desktop"))
+        #expect(!ok(bundle: "com.apple.Passwords"))
+        #expect(!ok(policy: ProactivityComposerPolicy()))
+        #expect(!ok(secure: true))
+        #expect(!ok(title: "Chrome - シークレット"))
+        #expect(!ok(title: "payroll 2026"))
+
+        let clipLine = try #require(JSONSerialization.jsonObject(with: ProactivitySensorWire.encode(
+            .clipboardScreenshot(
+                path: "/var/folders/x/clip-1.png", changeCount: 7,
+                bundleId: "com.apple.Terminal", appName: "Terminal", windowTitle: "zsh"
+            )
+        )) as? [String: Any])
+        #expect(clipLine["type"] as? String == "clipboard_screenshot")
+        #expect(clipLine["bundleId"] as? String == "com.apple.Terminal")
+
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("clip-test-\(UUID().uuidString)")
+        try fm.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+        let symDir = base.appendingPathComponent("sym-dir").path
+        try fm.createSymbolicLink(atPath: symDir, withDestinationPath: "/tmp")
+        #expect(ProactivityClipboardScreenshot.writePrivatePNG(Data([1, 2, 3]), toDir: symDir, fileName: "a.png") == nil)
+
+        let realDir = base.appendingPathComponent("real-dir").path
+        let saved = try #require(ProactivityClipboardScreenshot.writePrivatePNG(Data([1, 2, 3]), toDir: realDir, fileName: "a.png"))
+        let dirMode = (try fm.attributesOfItem(atPath: realDir)[.posixPermissions] as? NSNumber)?.intValue
+        let fileMode = (try fm.attributesOfItem(atPath: saved)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(dirMode == 0o700)
+        #expect(fileMode == 0o600)
+
+        var shots = [(url: URL(fileURLWithPath: saved), createdAt: Date(timeIntervalSince1970: 1000))]
+        ProactivityClipboardScreenshot.evictExpired(&shots, now: Date(timeIntervalSince1970: 1000 + 31 * 60))
+        #expect(shots.isEmpty)
+        #expect(!fm.fileExists(atPath: saved))
+    }
+
+    @Test func clipboardImageCaptureHandlesEphemeralAndRealFileURLs() {
+        // Pure image clipboard without file URLs captures; non-image clipboard never captures.
+        #expect(ProactivityClipboardScreenshot.shouldCaptureClipboardImage(filePaths: [], hasImageType: true))
+        #expect(!ProactivityClipboardScreenshot.shouldCaptureClipboardImage(filePaths: [], hasImageType: false))
+
+        // Screenshot tools writing ephemeral temp/cache/container-temp image file URLs alongside PNG/TIFF still capture.
+        let ephemeralImages = [
+            "/var/folders/ab/cd/T/clip.png",
+            "/private/var/folders/ab/cd/T/clip.png",
+            "/tmp/shot.png",
+            "/private/tmp/shot.png",
+            "/Users/alice/Library/Caches/com.cleanshot/shot.png",
+            "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Temp/shot.png",
+            "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/tmp/shot.tiff",
+            "/Users/alice/Library/Containers/com.tencent.xinWeChat/Data/Library/Caches/shot.webp",
+        ]
+        for path in ephemeralImages {
+            #expect(ProactivityClipboardScreenshot.isEphemeralPath(path), "\(path)")
+            #expect(ProactivityClipboardScreenshot.shouldCaptureClipboardImage(filePaths: [path], hasImageType: true), "\(path)")
+            #expect(!ProactivityClipboardScreenshot.shouldCaptureClipboardImage(filePaths: [path], hasImageType: false), "\(path)")
+        }
+
+        // Non-image files in temp dirs (e.g. Finder copying /tmp/report.pdf with a TIFF icon) never trigger screenshot capture.
+        #expect(ProactivityClipboardScreenshot.isEphemeralPath("/tmp/report.pdf"))
+        #expect(!ProactivityClipboardScreenshot.shouldCaptureClipboardImage(filePaths: ["/tmp/report.pdf"], hasImageType: true))
+
+        // Real user files inside sandboxed app containers (e.g. Mail Downloads) are not ephemeral and never duplicate-capture.
+        let mailAttachment = "/Users/alice/Library/Containers/com.apple.mail/Data/Library/Mail Downloads/report.pdf"
+        #expect(!ProactivityClipboardScreenshot.isEphemeralPath(mailAttachment))
+        #expect(!ProactivityClipboardScreenshot.shouldCaptureClipboardImage(filePaths: [mailAttachment], hasImageType: true))
+
+        // User-visible file URLs (e.g. Finder copy of Desktop image) skip duplicate capture, even when mixed with temp paths.
+        let realPath = "/Users/alice/Desktop/real.png"
+        #expect(!ProactivityClipboardScreenshot.isEphemeralPath(realPath))
+        #expect(!ProactivityClipboardScreenshot.shouldCaptureClipboardImage(filePaths: [realPath], hasImageType: true))
+        #expect(!ProactivityClipboardScreenshot.shouldCaptureClipboardImage(
+            filePaths: ["/var/folders/ab/cd/T/clip.png", realPath], hasImageType: true
+        ))
+    }
+
+    @Test func axBatchAllowsNotImplementedAsAbsentAndFailsClosedOnFatalErrors() {
+        // Optional-attribute absences (attributeUnsupported -25205, notImplemented -25208, noValue -25212) stay trustworthy.
+        for code: Int32 in [-25205, -25208, -25212] {
+            let status = ProactivityAXBatch.attribute(forAXError: code)
+            #expect(status == .absent, "expected absent for \(code)")
+            #expect(ProactivityAXBatch.trustworthy([.value, status]))
+        }
+        // Fatal errors (failure -25200, invalidUIElement -25202, cannotComplete -25204, apiDisabled -25211) fail closed.
+        for code: Int32 in [-25200, -25202, -25204, -25211] {
+            let status = ProactivityAXBatch.attribute(forAXError: code)
+            #expect(status == .error, "expected error for \(code)")
+            #expect(!ProactivityAXBatch.trustworthy([.value, status]))
+        }
+    }
+
+    @Test func axActivationPolicyEnforcesPrivacyBrowserAndFallbackGates() {
+        var allAppsPolicy = composerPolicy
+        allAppsPolicy.allowAllApps = true
+        allAppsPolicy.allowedBundleIds.insert("com.tencent.xinWeChat")
+        func allow(
+            _ context: ProactivitySampleContext = chat,
+            policy: ProactivityComposerPolicy = allAppsPolicy,
+            bundleId: String? = "com.tencent.xinWeChat",
+            title: String? = "General",
+            origin: String? = nil
+        ) -> Bool {
+            ProactivityAXActivationPolicy.shouldActivate(
+                context: context, policy: policy, bundleId: bundleId, windowTitle: title, pageOrigin: origin
+            )
+        }
+        // Allowlisted communication/mail/issue apps and contracted Electron writing apps (when allowAllApps=true) may activate.
+        #expect(allow(bundleId: "com.tinyspeck.slackmacgap"))
+        #expect(allow(bundleId: "com.tencent.xinWeChat"))
+        for writing in ["notion.id", "md.obsidian"] {
+            #expect(allow(bundleId: writing), "\(writing)")
+            #expect(!allow(policy: composerPolicy, bundleId: writing), "\(writing) requires allowAllApps")
+        }
+        for excluded in [
+            "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92", "com.apple.dt.Xcode",
+            "com.apple.finder", "com.apple.Notes",
+        ] {
+            #expect(!allow(bundleId: excluded), "\(excluded)")
+        }
+
+        // Unconfigured, browser, built-in blocked, self-app, user-blocked, private/excluded windows never activate.
+        #expect(!allow(policy: ProactivityComposerPolicy()))
+        #expect(!allow(bundleId: "com.google.Chrome"))
+        #expect(!allow(bundleId: "com.1password.1password"))
+        #expect(!allow(bundleId: "surf.comma.desktop"))
+        var blockedCtx = chat
+        blockedCtx.blockedBundleIds = ["com.tencent.xinWeChat"]
+        #expect(!allow(blockedCtx, bundleId: "com.tencent.xinWeChat"))
+        #expect(!allow(title: "Private Window"))
+        #expect(!allow(title: "2026 payroll sheet"))
+
+        // Fullscreen allowlisted chat may activate, while Electron writing, non-allowlisted, browser, and blocked fullscreen never activate.
+        var fullscreenChat = chat
+        fullscreenChat.windowFullscreen = true
+        #expect(allow(fullscreenChat, bundleId: "com.tinyspeck.slackmacgap"))
+        #expect(!allow(fullscreenChat, bundleId: "notion.id"))
+        #expect(!allow(fullscreenChat, bundleId: "md.obsidian"))
+        #expect(!allow(fullscreenChat, bundleId: "com.apple.QuickTimePlayerX"))
+        #expect(!allow(fullscreenChat, bundleId: "com.google.Chrome"))
+
+        // Untrusted window metadata, locked/inactive/shared screen, untrusted AX, and secure input never activate even for allowlisted apps.
+        for mutate: (inout ProactivitySampleContext) -> Void in [
+            { $0.windowMetadataTrusted = false },
+            { $0.screenLocked = true },
+            { $0.sessionActive = false },
+            { $0.screenSharing = true },
+            { $0.accessibilityTrusted = false },
+            { $0.secureEventInput = true },
+        ] {
+            var ctx = chat
+            mutate(&ctx)
+            #expect(!allow(ctx))
+        }
+
+        // Phase B fallback triggers only for known Qt chat apps (WeChat) on missing focus or non-editable focus without a privacy veto.
+        let noFocus = ProactivitySampleResult(element: nil, veto: .noFocus, axCalls: 1)
+        let nonEditable = ProactivitySampleResult(
+            element: ProactivityElementSample(role: "AXGroup", editable: false), veto: nil, axCalls: 2
+        )
+        #expect(ProactivityAXActivationPolicy.needsEnhancedUIFallback(for: noFocus, bundleId: "com.tencent.xinWeChat"))
+        #expect(ProactivityAXActivationPolicy.needsEnhancedUIFallback(for: nonEditable, bundleId: "com.tencent.xinWeChat"))
+        for nonQt in [
+            "com.tinyspeck.slackmacgap", "com.apple.mail", "com.apple.Notes",
+            "com.microsoft.VSCode", "notion.id", "md.obsidian",
+        ] {
+            #expect(!ProactivityAXActivationPolicy.needsEnhancedUIFallback(for: noFocus, bundleId: nonQt), "\(nonQt)")
+        }
+        #expect(!ProactivityAXActivationPolicy.needsEnhancedUIFallback(
+            for: ProactivitySampleResult(element: ProactivityElementSample(role: "AXTextArea", editable: true), veto: nil, axCalls: 3),
+            bundleId: "com.tencent.xinWeChat"
+        ))
+        for veto: ProactivitySensorVeto in [.secureField, .unknownPrivacy, .notAllowlisted, .blockedWindow, .axTimeout] {
+            #expect(!ProactivityAXActivationPolicy.needsEnhancedUIFallback(
+                for: ProactivitySampleResult(element: nil, veto: veto, axCalls: 1),
+                bundleId: "com.tencent.xinWeChat"
+            ))
+        }
+    }
+
+    @Test func fullscreenPolicyAllowsOnlyConfiguredNonBlockedChatComposers() {
+        var policy = composerPolicy
+        policy.allowAllApps = true
+
+        // Allowlisted chat/composer passes fullscreen in both policy and sample.
+        #expect(policy.allowsFullscreen("com.tinyspeck.slackmacgap"))
+        var fullscreenChat = chat
+        fullscreenChat.windowFullscreen = true
+        var chatElement = FakeElement()
+        let chatResult = sample(&chatElement, fullscreenChat, policy: policy)
+        #expect(chatResult.veto == nil)
+        #expect(chatResult.element?.value == "send the PDF")
+
+        // Unconfigured policy, video players, unknown apps, browsers, password managers and user-blocked apps stay vetoed.
+        #expect(!ProactivityComposerPolicy(allowedBundleIds: ["com.tinyspeck.slackmacgap"]).allowsFullscreen("com.tinyspeck.slackmacgap"))
+        for bundleId in [
+            "com.apple.QuickTimePlayerX", "com.example.UnknownApp", "com.google.Chrome",
+            "com.1password.1password", "surf.comma.desktop",
+        ] {
+            #expect(!policy.allowsFullscreen(bundleId), "\(bundleId)")
+            let ctx = ProactivitySampleContext(bundleId: bundleId, windowFullscreen: true)
+            var el = FakeElement()
+            let res = sample(&el, ctx, policy: policy)
+            let expected: ProactivitySensorVeto = ProactivitySensor.isBuiltInBlocked(bundleId) ? .blockedApp : .fullscreen
+            #expect(res.veto == expected, "\(bundleId)")
+            #expect(el.asked.isEmpty, "\(bundleId)")
+        }
+        var userBlocked = fullscreenChat
+        userBlocked.blockedBundleIds = ["com.tinyspeck.slackmacgap"]
+        var blockedEl = FakeElement()
+        #expect(sample(&blockedEl, userBlocked, policy: policy).veto == .blockedApp)
+        #expect(blockedEl.asked.isEmpty)
+        // Legacy contextVeto without policy still vetoes fullscreen.
+        #expect(ProactivitySafeReadOrder.contextVeto(fullscreenChat) == .fullscreen)
+    }
+
+    @Test func focusedInputFallbackPollingCoversAllVetoBranches() {
+        // Active composer or IME composition keeps polling so CJK commits are never missed.
+        for veto: ProactivitySensorVeto? in [nil, .imeComposing] {
+            #expect(ProactivityAXActivationPolicy.shouldPollFocusedInput(veto: veto, editable: true, axEnabled: false))
+            #expect(ProactivityAXActivationPolicy.shouldPollFocusedInput(veto: veto, editable: false, axEnabled: true))
+            #expect(!ProactivityAXActivationPolicy.shouldPollFocusedInput(veto: veto, editable: false, axEnabled: false))
+        }
+        // `.noFocus` polls only right after AX activation while focus settles.
+        #expect(ProactivityAXActivationPolicy.shouldPollFocusedInput(veto: .noFocus, editable: false, axEnabled: true))
+        #expect(!ProactivityAXActivationPolicy.shouldPollFocusedInput(veto: .noFocus, editable: true, axEnabled: false))
+        // All privacy, policy, and AX error vetoes never poll.
+        for veto: ProactivitySensorVeto in [
+            .secureField, .unknownPrivacy, .blockedApp, .fullscreen, .screenLocked, .screenSharing,
+            .axTimeout, .axDenied, .notAllowlisted, .blockedWindow,
+        ] {
+            #expect(!ProactivityAXActivationPolicy.shouldPollFocusedInput(veto: veto, editable: true, axEnabled: true), "\(veto)")
+        }
+    }
+
+    @Test func readPrivatePNGEnforcesDirectoryNoFollowAndSizeLimit() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("clip-read-\(UUID().uuidString)")
+        let clipDir = base.appendingPathComponent("clips")
+        let outside = base.appendingPathComponent("outside.png")
+        try fm.createDirectory(at: clipDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: outside)
+
+        let payload = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let saved = try #require(ProactivityClipboardScreenshot.writePrivatePNG(payload, toDir: clipDir.path, fileName: "shot.png"))
+        #expect(ProactivityClipboardScreenshot.readPrivatePNG(atPath: saved, inDir: clipDir.path) == payload)
+        #expect(ProactivityClipboardScreenshot.readPrivatePNG(atPath: saved, inDir: clipDir.path, maxBytes: 4) == nil)
+        #expect(ProactivityClipboardScreenshot.readPrivatePNG(atPath: outside.path, inDir: clipDir.path) == nil)
+        #expect(ProactivityClipboardScreenshot.readPrivatePNG(atPath: clipDir.path + "/../outside.png", inDir: clipDir.path) == nil)
+
+        let symFile = clipDir.appendingPathComponent("link.png").path
+        try fm.createSymbolicLink(atPath: symFile, withDestinationPath: outside.path)
+        #expect(ProactivityClipboardScreenshot.readPrivatePNG(atPath: symFile, inDir: clipDir.path) == nil)
+
+        let symDir = base.appendingPathComponent("sym-clips").path
+        try fm.createSymbolicLink(atPath: symDir, withDestinationPath: clipDir.path)
+        #expect(ProactivityClipboardScreenshot.readPrivatePNG(atPath: saved, inDir: symDir) == nil)
+
+        let nonPng = try #require(ProactivityClipboardScreenshot.writePrivatePNG(Data([1, 2, 3, 4, 5, 6, 7, 8]), toDir: clipDir.path, fileName: "bad.png"))
+        #expect(ProactivityClipboardScreenshot.readPrivatePNG(atPath: nonPng, inDir: clipDir.path) == nil)
+
+        let pasteJson = try #require(JSONSerialization.jsonObject(with: ProactivitySensorWire.encode(
+            .pasteResult(requestId: "p1", posted: false, reason: .writeFailed, snapshotId: nil, writtenChangeCount: nil, changeCount: 8)
+        )) as? [String: Any])
+        #expect(pasteJson["changeCount"] as? Int == 8)
+        let restoreJson = try #require(JSONSerialization.jsonObject(with: ProactivitySensorWire.encode(
+            .restoreResult(requestId: "r1", restored: true, changeCount: 9)
+        )) as? [String: Any])
+        #expect(restoreJson["changeCount"] as? Int == 9)
     }
 }

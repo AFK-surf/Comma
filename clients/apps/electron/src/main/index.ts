@@ -7,7 +7,11 @@ import { applicationMenuProvider } from "./application-menu-provider";
 import { applicationMenuCommandEvent } from "@comma/native-bridge";
 import { OpenCommaShortcut } from "./open-comma-shortcut";
 import { loadScreenPointerAddon } from "../../native/macos/ScreenPointer";
-import { computeAnchoredBounds, type PointToAskWindow } from "./point-to-ask";
+import {
+  computeAnchoredBounds,
+  createPickerFocusGuard,
+  type PointToAskWindow,
+} from "./point-to-ask";
 import { sitePermissionMenuChangedEvent } from "@comma/native-bridge";
 import { SitePermissionMenuWindow } from "./site-permission-menu-window";
 import { createSitePermissionPlatform } from "./modules/browser-sidebar/site-permissions-platform";
@@ -1336,6 +1340,7 @@ function startPointToAsk() {
 }
 let pickerWindow: BrowserWindow | undefined;
 let cancelPicker: (() => void) | undefined;
+let pickerFocusGuard: ReturnType<typeof createPickerFocusGuard> | undefined;
 function ensurePickerWindow() {
   if (pickerWindow) return pickerWindow;
   const { surfaces, webContentsRegistry } = appContext!;
@@ -1368,21 +1373,24 @@ function ensurePickerWindow() {
     visibleOnFullScreen: true,
   });
   pickerWindow = win;
+  const focusGuard = (pickerFocusGuard = createPickerFocusGuard(win));
   const lock = () => cancelPicker?.();
   powerMonitor.on("lock-screen", lock);
   const dispose = () => {
     if (pickerWindow !== win) return;
     powerMonitor.removeListener("lock-screen", lock);
-    pickerWindow = undefined;
+    pickerWindow = pickerFocusGuard = undefined;
+    focusGuard.end();
     cancelPicker?.();
     if (!win.isDestroyed()) win.destroy();
   };
   win.once("closed", dispose);
   win.webContents.once("render-process-gone", dispose);
   win.once("unresponsive", dispose);
-  win.webContents.on("before-input-event", (_, key) => {
-    if (key.key === "Escape") cancelPicker?.();
-  });
+  win.on("focus", focusGuard.onFocus);
+  win.webContents.on("focus", focusGuard.onFocus);
+  win.on("blur", focusGuard.onBlur);
+  win.webContents.on("blur", focusGuard.onBlur);
   void configureManagedWindow({
     browserWindow: win,
     id,
@@ -1405,15 +1413,25 @@ function ensurePickerWindow() {
   return win;
 }
 
-function openPointToAskWindow(cancel: () => void): PointToAskWindow {
+function openPointToAskWindow(
+  cancel: () => void,
+  onBlur?: () => void
+): PointToAskWindow {
   const win = ensurePickerWindow();
-  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const cursor = screen.getCursorScreenPoint();
+  const display = screen.getDisplayNearestPoint(cursor);
   cancelPicker = cancel;
+  pickerFocusGuard?.begin(onBlur);
   win.setBounds(display.bounds);
   win.setIgnoreMouseEvents(false);
   const origin = win.getBounds();
   const stop = mainClock.setTimer(15000, cancel);
   let escape = false;
+  let anchored = false;
+  const focus = () => {
+    win.focus();
+    pickerFocusGuard?.markFocused();
+  };
   const releaseEscape = () => {
     if (escape) globalShortcut.unregister("Escape");
     escape = false;
@@ -1421,6 +1439,7 @@ function openPointToAskWindow(cancel: () => void): PointToAskWindow {
   return {
     originX: origin.x,
     originY: origin.y,
+    cursor: { x: cursor.x, y: cursor.y },
     anchor(target) {
       // Reserve space for four lines plus the same shadow as the expanded panel.
       const yOffset = target.y - origin.y < 40 ? 0 : 38;
@@ -1432,11 +1451,14 @@ function openPointToAskWindow(cancel: () => void): PointToAskWindow {
       win.showInactive();
       // An inactive selection panel receives no key events until the first click.
       escape = globalShortcut.register("Escape", cancel);
-      if (!escape) win.focus();
+      if (!escape) focus();
     },
     setInteractive(value) {
       stop();
-      if (escape) win.focus();
+      if ((!anchored && !value) || escape) {
+        if (!value) anchored = true;
+        focus();
+      }
       releaseEscape();
       win.setIgnoreMouseEvents(!value, { forward: true });
     },
@@ -1448,6 +1470,7 @@ function openPointToAskWindow(cancel: () => void): PointToAskWindow {
     },
     close() {
       cancelPicker = undefined;
+      pickerFocusGuard?.end();
       releaseEscape();
       stop();
       if (!win.isDestroyed()) win.hide();

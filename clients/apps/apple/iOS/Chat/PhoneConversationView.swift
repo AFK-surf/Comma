@@ -165,21 +165,29 @@ struct PhoneConversationView: View {
         }
     }
 
-    private var emptyState: some View {
+    @ViewBuilder private var emptyState: some View {
         // The pane knows it is a Task before its conversation loads, and even if loading fails.
-        let isTask = pane.isTask
-        // Where the message does not fit (an iPhone in landscape with the keyboard up), it gives way rather than
-        // overflow the conversation under its header.
-        return ViewThatFits(in: .vertical) {
-            EmptyState(Text(isTask ? "No updates yet" : "What would you like to do?"),
-                       description: Text(isTask ? "Comma posts its progress here as it works. Reply to add details or change the plan."
-                                                : "Ask a question or give Comma a task. You can follow each task on Home.")) {
-                CommaMark(size: CommaTheme.emptyStateIcon)
+        if pane.isTask {
+            // Where the message does not fit (an iPhone in landscape with the keyboard up), it gives way rather than
+            // overflow the conversation under its header.
+            ViewThatFits(in: .vertical) {
+                EmptyState(Text("No updates yet"),
+                           description: Text("Comma posts its progress here as it works. Reply to add details or change the plan.")) {
+                    CommaMark(size: CommaTheme.emptyStateIcon)
+                }
+                Color.clear
             }
-            Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture { focus.wrappedValue = false }
+        } else {
+            RouterOnboardingView(
+                store: store,
+                workspace: pane.workspace,
+                startTask: { prompt in Task { await pane.sendPrompt(prompt) } },
+                dismissKeyboard: { focus.wrappedValue = false }
+            )
+            .id(pane.workspace.id)
         }
-        .contentShape(Rectangle())
-        .onTapGesture { focus.wrappedValue = false }
     }
 }
 

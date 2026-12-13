@@ -577,6 +577,37 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
   let deleting : signals::Signal[Bool] = signals::signal(false)
   let delete_of : signals::Ref[String] = signals::ref_new("")
   let archived_tasks : signals::Signal[Array[String]] = signals::signal([])
+  let leaving_collabs : signals::Signal[Array[String]] = signals::signal([])
+  let leave_of : signals::Ref[(String, String)] = signals::ref_new(("", ""))
+  let leaving : signals::Signal[Bool] = signals::signal(false)
+  parent.reacts(fn() { m.more.changes.get() }, fn(changes : Array[(String, String)]) {
+    let cur = signals::untracked(fn() { leaving_collabs.get() })
+    if cur.length() == 0 {
+      return
+    }
+    let kept : Array[String] = []
+    let mut changed = false
+    for cid in cur {
+      let k = "answer:" + cid
+      let mut st = ""
+      for c in changes {
+        if c.0 == k {
+          st = c.1
+        }
+      }
+      if st == "sending" {
+        kept.push(cid)
+      } else if st != "" {
+        // Settled (either ok or failed): clear optimistic filter so failure restores row and same-id re-invite works (#7080).
+        changed = true
+      } else {
+        kept.push(cid)
+      }
+    }
+    if changed {
+      comma_ui::cause(fn() { leaving_collabs.set(kept) })
+    }
+  })
   parent.reacts(fn() { m.settings_feed.get().failed }, fn(failed : Option[(String, String)]) {
     match failed {
       Some((key, _)) =>
@@ -597,20 +628,22 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
   let rows_now = fn() {
     let sf = m.settings_feed.get()
     let hidden = archived_tasks.get()
+    let leaving_now = leaving_collabs.get()
     let all = comma_app_state::person_task_rows(id, m.tasks.get(), m.more.task_meta.get(), sf.collabs.unwrap_or([]), sf.incoming_requests.unwrap_or([]), sf.sent_requests.unwrap_or([]))
-    if hidden.length() == 0 {
+    if hidden.length() == 0 && leaving_now.length() == 0 {
       return all
     }
     let keep : Array[comma_app_state::PersonTaskRow] = []
     for r in all {
-      if r.task_id == "" || !hidden.contains(r.task_id) {
+      let hidden_task = r.task_id != "" && hidden.contains(r.task_id)
+      let hidden_collab = r.key.starts_with("member:") && r.request != "" && leaving_now.contains(r.request)
+      if !hidden_task && !hidden_collab {
         keep.push(r)
       }
     }
     keep
   }
-  parent.switch_by(fn() { (rows_now(), filter.get(), folds.get()) }, fn(sec : view::View, k : (Array[comma_app_state::PersonTaskRow], Int, Array[(String, Bool)])) -> Unit {
-    let (rows, chosen, folded) = k
+  parent.switch_by(fn() { rows_now() }, fn(sec : view::View, rows : Array[comma_app_state::PersonTaskRow]) -> Unit {
     if rows.length() == 0 {
       return
     }
@@ -620,13 +653,6 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
       if r.together { together = true } else { asks = true }
     }
     let both = together && asks
-    // (with one kind only the filter is hidden: it shows everything, whatever was chosen before)
-    let shown : Array[comma_app_state::PersonTaskRow] = []
-    for r in rows {
-      if !both || chosen == person_filter_all || (chosen == person_filter_together) == r.together {
-        shown.push(r)
-      }
-    }
     let role = inbox_role()
     let _ = sec.gap(view::Live::Is(comma_tokens::space_sm)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("people_detail_tasks")))))
     let _ = sec.box(fn(h : view::View) -> Unit {
@@ -640,34 +666,57 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
         let _ = h.box(fn(seg : view::View) -> Unit {
           let _ = seg.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).radius(view::Live::Is(comma_tokens::radius_lg)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).shrink(view::Live::Is(0.0))
           .ground(view::Live::By(fn() { let c = comma_ui::colors(); if comma_ui::is_dark() { c.bg_secondary } else { c.bg_quaternary } })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("people_detail_tasks")))))
+          let ind = comma_ui::segmented_indicator_node(
+            seg,
+            fn() { filter.get().to_string() },
+            fn() { comma_tokens::radius_md },
+            fn() { let c = comma_ui::colors(); if comma_ui::is_dark() { c.bg_quaternary } else { c.bg_primary } },
+            shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+          )
           for x in [(person_filter_all, "people_tasks_all"), (person_filter_together, "people_task_together"), (person_filter_requests, "people_tasks_requests")] {
             let (which, key) = x
-            let on = which == chosen
-            let _ = plain_button(seg, fn() { msg(key) }, fn() { comma_ui::cause(fn() { filter.set(which) }) }, fn(b : view::View) {
+            let on = fn() { filter.get() == which }
+            let btn = plain_button(seg, fn() { msg(key) }, fn() { comma_ui::cause(fn() { filter.set(which) }) }, fn(b : view::View) {
               let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
               let _ = b.radius(view::Live::Is(comma_tokens::radius_md)).padding(view::Live::Is((comma_ui::tw(3.0), comma_ui::tw(1.0), comma_ui::tw(3.0), comma_ui::tw(1.0)))).min_height(view::Live::Is(Some(comma_ui::tw(7.0)))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-              if on {
-                comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { let c = comma_ui::colors(); if comma_ui::is_dark() { c.bg_quaternary } else { c.bg_primary } }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-              }
-              let _ = words_node(b, fn() { msg(key) }, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if on { c.text_primary } else { comma_ui::mix(c.text_tertiary, hand.shown(b), c.text_primary) } }, weight=comma_tokens::weight_medium, max_lines=1)
-              let _ = b.says(view::Live::Is(Some(view::said(view::Role::Button, label=msg(key), pressed=on))))
+              .ground(view::Live::By(fn() {
+                if on() && !ind.is_ready() {
+                  let c = comma_ui::colors()
+                  if comma_ui::is_dark() { c.bg_quaternary } else { c.bg_primary }
+                } else {
+                  0L
+                }
+              }))
+              let _ = words_node(b, fn() { msg(key) }, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { comma_ui::mix(c.text_tertiary, hand.shown(b), c.text_primary) } }, weight=comma_tokens::weight_medium, max_lines=1)
+              let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg(key), pressed=on())) }))
             })
+            ind.register(which.to_string(), btn)
           }
         })
       }
     })
-    for g in comma_app_state::person_task_groups(shown) {
-      let (bucket, grows) = g
-      let gid = match bucket { Some(st) => st.id(); None => "waiting" }
-      let label = match bucket { Some(st) => status_of(st).label(locale()); None => msg("people_tasks_waiting") }
-      let mut open = !((gid == "done" || gid == "cancelled") && grows.length() > 5)
-      for x in folded {
-        if x.0 == gid {
-          open = x.1
+    sec.switch_by(fn() { (filter.get(), folds.get()) }, fn(list_box : view::View, lk : (Int, Array[(String, Bool)])) -> Unit {
+      let (chosen, folded) = lk
+      // (with one kind only the filter is hidden: it shows everything, whatever was chosen before)
+      let shown : Array[comma_app_state::PersonTaskRow] = []
+      for r in rows {
+        if !both || chosen == person_filter_all || (chosen == person_filter_together) == r.together {
+          shown.push(r)
         }
       }
-      let is_open = open
-      let _ = sec.box(fn(gb : view::View) -> Unit {
+      let _ = list_box.gap(view::Live::Is(comma_tokens::space_sm))
+      for g in comma_app_state::person_task_groups(shown) {
+        let (bucket, grows) = g
+        let gid = match bucket { Some(st) => st.id(); None => "waiting" }
+        let label = match bucket { Some(st) => status_of(st).label(locale()); None => msg("people_tasks_waiting") }
+        let mut open = !((gid == "done" || gid == "cancelled") && grows.length() > 5)
+        for x in folded {
+          if x.0 == gid {
+            open = x.1
+          }
+        }
+        let is_open = open
+        let _ = list_box.box(fn(gb : view::View) -> Unit {
         let _ = person_task_row(gb, fn() { label }, fn(slot : view::View) {
           match bucket {
             Some(st) => { let _ = status_glyph_node(slot, st, 18.0) }
@@ -751,6 +800,11 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
                     items.push(comma_ui::menu_item(msg("task_requests_archive"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "archive")) }, icon=ic("ArchiveIcon")))
                   } else if action == "delete" {
                     items.push(comma_ui::menu_item(msg("task_requests_delete"), fn() { delete_of.v = rid; comma_ui::cause(fn() { deleting.set(true) }) }, icon=ic("TrashCanIcon"), danger=true))
+                  } else if action == "leave" {
+                    items.push(comma_ui::menu_item(msg("people_member_leave"), fn() {
+                      leave_of.v = (rid, tid)
+                      comma_ui::cause(fn() { leaving.set(true) })
+                    }, icon=ic("CircleMinusOutlineIcon"), danger=true))
                   }
                 }
                 items
@@ -778,6 +832,7 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
         }
       })
     }
+    })
   })
   // (a decided request the account sent, deleted: asked again first)
   comma_ui::dialog_node(f.layer, deleting, fn() { msg("task_requests_delete_title") }, description=fn() { msg("task_requests_delete_description") }, actions=fn(a : view::View) {
@@ -785,6 +840,24 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
     let _ = comma_ui::dialog_action_node(a, fn() { msg("task_requests_delete") }, fn() {
       comma_ui::cause(fn() { deleting.set(false) })
       act_do(m, comma_app_state::SettingsCmd::HideSentRequest(delete_of.v))
+    }, hierarchy=comma_ui::Hierarchy::Destructive)
+  })
+  // (leaving an active member collaboration: asked again first, PersonTasks.tsx #7080)
+  comma_ui::dialog_node(f.layer, leaving, fn() { msg("people_member_leave_title") }, description=fn() { msg("people_member_leave_description") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { leaving.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_member_leave_confirm") }, fn() {
+      comma_ui::cause(fn() { leaving.set(false) })
+      let (cid, ctid) = leave_of.v
+      if cid != "" {
+        let next : Array[String] = []
+        for x in signals::untracked(fn() { leaving_collabs.get() }) { next.push(x) }
+        if !next.contains(cid) { next.push(cid) }
+        comma_ui::cause(fn() { leaving_collabs.set(next) })
+        more_do(m, comma_app_state::MoreCmd::AnswerCollaboration(cid, "leave"))
+        if ctid != "" {
+          m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("task:" + ctid)))
+        }
+      }
     }, hierarchy=comma_ui::Hierarchy::Destructive)
   })
 }

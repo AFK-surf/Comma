@@ -415,9 +415,9 @@ defmodule CommaWeb.IMGuestIntegration do
 
   def guest_welcome_message(_provider, lang) do
     if lang == "zh" do
-      "嗨，我是 Comma，有什么可以帮你的？"
+      "嗨，我是 Comma。我可以帮你调研信息、起草回复，并在后台持续跟进任务——直接告诉我你想处理什么就行。\n\n随时连接你的邮箱和日历后，我就能帮你主动跟进收件箱和日程。"
     else
-      "Hey, I'm Comma — what can I help with?"
+      "Hey, I'm Comma — I can research topics, draft replies, and handle tasks in the background. Just tell me what's on your plate.\n\nConnect your email and calendar anytime so I can stay ahead of your inbox and schedule."
     end
   end
 

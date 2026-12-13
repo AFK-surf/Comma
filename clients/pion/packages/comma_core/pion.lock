@@ -32,8 +32,8 @@ subdir = "packages/ordered_collections"
 [[package]]
 name = "signals"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:ffde2117c2fecd58f44080fa75b7a1c052c05ef1"
-rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1"
+ref = "rev:f98dfa603deeb409d91abf9878ac17daa14cfe27"
+rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27"
 subdir = "packages/signals"
 
 [[package]]
@@ -53,8 +53,8 @@ subdir = "packages/url"
 [[package]]
 name = "utf16"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:ffde2117c2fecd58f44080fa75b7a1c052c05ef1"
-rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1"
+ref = "rev:f98dfa603deeb409d91abf9878ac17daa14cfe27"
+rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27"
 subdir = "packages/utf16"
 
 [[package]]

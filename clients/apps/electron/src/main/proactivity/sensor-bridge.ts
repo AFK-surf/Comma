@@ -31,6 +31,9 @@ export interface SensorEvents {
   environment(message: Extract<SensorToMain, { type: "environment" }>): void;
   focusMoved?(message: Extract<SensorToMain, { type: "focus_moved" }>): void;
   windowGeometry?(message: Extract<SensorToMain, { type: "window_geometry" }>): void;
+  clipboardScreenshot?(
+    message: Extract<SensorToMain, { type: "clipboard_screenshot" }>
+  ): void;
   closed(): void;
 }
 
@@ -148,6 +151,9 @@ export class SensorSession {
         return;
       case "window_geometry":
         this.#events.windowGeometry?.(message);
+        return;
+      case "clipboard_screenshot":
+        this.#events.clipboardScreenshot?.(message);
         return;
       default:
         return;

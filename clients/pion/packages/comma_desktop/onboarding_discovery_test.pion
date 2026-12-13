@@ -1,0 +1,192 @@
+// This computer's onboarding clues (#7511, onboarding-discovery.test.ts): apps and active repositories found with no
+// permission, remote hosts only (never a URL's credentials or path), the TCC-protected Desktop and Downloads never
+// scanned by default, sensitive names left out, 200 entries a directory at most, host names cleaned, and the discovery
+// put once per workspace every 30 minutes, on a scan of its own.
+
+import "comma_protocol"
+
+// (a made-up file system: directories with their names, files with their text, each path's change time)
+struct FakeFs {
+  dirs : Map[String, Array[String]]
+  files : Map[String, String]
+  times : Map[String, Int64]
+  listed : Array[String]
+}
+
+fn FakeFs::new() -> FakeFs {
+  FakeFs::{ dirs: Map::new(), files: Map::new(), times: Map::new(), listed: [] }
+}
+
+fn FakeFs::dir(self : FakeFs, path : String, names : Array[String], at~ : Int64 = 0L) -> Unit {
+  self.dirs.set(path, names)
+  self.times.set(path, at)
+}
+
+fn FakeFs::file(self : FakeFs, path : String, text : String, at~ : Int64 = 0L) -> Unit {
+  self.files.set(path, text)
+  self.times.set(path, at)
+}
+
+fn FakeFs::ports(self : FakeFs) -> DiscoveryFs {
+  DiscoveryFs::{
+    list_dir: fn(p : String) {
+      self.listed.push(p)
+      self.dirs.get(p).unwrap_or([])
+    },
+    kind: fn(p : String) { if self.dirs.get(p).is_some() { "dir" } else if self.files.get(p).is_some() { "file" } else { "none" } },
+    mtime_ms: fn(p : String) { self.times.get(p).unwrap_or(-1L) },
+    read_text: fn(p : String) { self.files.get(p) },
+  }
+}
+
+fn repo(fs : FakeFs, path : String, branch : String, url : String, at : Int64) -> Unit {
+  fs.dir(path, [".git"], at~)
+  fs.dir(path + "/.git", ["HEAD", "config"], at~)
+  fs.file(path + "/.git/HEAD", "ref: refs/heads/" + branch + "\n", at~)
+  fs.file(path + "/.git/config", "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = " + url + "\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n", at~)
+}
+
+test "discovery: remote hosts only, never credentials, tokens or paths" {
+  debug_assert(extract_remote_host("git@github.com:afk/comma.git") == Some("github.com"), "ssh")
+  debug_assert(extract_remote_host("https://lin:ghp_secrettoken@GitHub.com/afk/comma.git") == Some("github.com"), "https with a token")
+  debug_assert(extract_remote_host("ssh://git@gitlab.example.com:2222/team/repo.git") == Some("gitlab.example.com"), "ssh URL with a port")
+  debug_assert(extract_remote_host("https://oauth2:abc@[::1]:8443/x") == Some("[::1]"), "an IPv6 host")
+  debug_assert(extract_remote_host("gitea.internal:org/repo") == Some("gitea.internal"), "scp-like without a user")
+  debug_assert(extract_remote_host("/srv/git/repo.git") == None && extract_remote_host("") == None && extract_remote_host("file:///srv/git/repo") == None, "a path names no host")
+  match extract_remote_host("https://user:p%40ss@host.example.com/a/b?token=xyz#frag") {
+    Some(h) => debug_assert(h == "host.example.com" && !h.contains("xyz") && !h.contains("user"), "nothing but the host: " + h)
+    None => debug_assert(false, "no host")
+  }
+}
+
+test "discovery: sensitive names and host names" {
+  for n in ["passwords.md", "Bank statement.pdf", "my_api_key.txt", ".env", "prod.env.md", "env.local.txt", "id_rsa.pub.txt", "server.pem.txt", "密码.txt", "taxes-2026.pdf"] {
+    debug_assert(sensitive_filename(n), "sensitive: " + n)
+  }
+  for n in ["plan.md", "environment-notes.md", "roadmap.pptx", "keynote.pdf", "invoice.csv"] {
+    debug_assert(!sensitive_filename(n), "not sensitive: " + n)
+  }
+  debug_assert(clean_hostname("Lins-MacBook-Pro.local") == "Lins-MacBook-Pro", ".local dropped")
+  debug_assert(clean_hostname("desk.lan") == "desk" && clean_hostname("  ") == "My Computer", ".lan dropped; nothing: My Computer")
+  let sb = StringBuilder::new()
+  for _ in 0..<100 {
+    sb.write_string("a")
+  }
+  let long = sb.to_string()
+  debug_assert(clean_hostname(long).length() == 80, "at most 80")
+}
+
+test "discovery: apps and active repos found; Desktop and Downloads never read by default; 200 entries a directory" {
+  let fs = FakeFs::new()
+  fs.dir("/Applications", ["Slack.app", "Linear.app", "Visual Studio Code.app", "zoom.us.app", "Spark Desktop.app", "Calculator.app", "Notes.app"])
+  fs.dir("/Users/lin/Applications", ["Cursor.app", "Slack.app"])
+  fs.dir("/Users/lin/Projects", ["comma", "notes", ".hidden", "plain-dir"])
+  repo(fs, "/Users/lin/Projects/comma", "main", "https://lin:ghp_tok@github.com/afk/comma.git", 1796000000000L)
+  repo(fs, "/Users/lin/Projects/notes", "draft/one", "git@gitlab.com:lin/notes.git", 1796000100000L)
+  fs.dir("/Users/lin/Projects/plain-dir", ["README.md"])
+  repo(fs, "/Users/lin/Projects/.hidden", "main", "git@github.com:x/y.git", 1796000200000L)
+  // (an older checkout of the same name under Code: the newer kept)
+  fs.dir("/Users/lin/Code", ["comma"])
+  repo(fs, "/Users/lin/Code/comma", "old", "git@github.com:afk/comma.git", 1700000000000L)
+  fs.dir("/Users/lin/Desktop", ["taxes.pdf", "plan.md"])
+  fs.dir("/Users/lin/Downloads", ["report.pdf"])
+  let o = default_discovery_scan("/Users/lin", "macos", "Lins-MacBook-Pro.local", 1796000300000L)
+  let c = scan_computer_context(fs.ports(), o)
+  debug_assert(c.device_name == Some("Lins-MacBook-Pro") && c.platform == Some("macos"), "the device")
+  debug_assert(c.installed_apps.to_array() == ["slack", "linear", "vscode", "zoom", "spark", "cursor"], "the apps, once each, in order")
+  let repos = c.active_repos.to_array()
+  debug_assert(repos.length() == 2, "two repos (hidden and non-git left out): " + repos.length().to_string())
+  debug_assert(repos[0].name == "notes" && repos[0].branch == Some("draft/one") && repos[0].remote_host == Some("gitlab.com") && repos[0].updated_at == Some(1796000100L), "newest first")
+  debug_assert(repos[1].name == "comma" && repos[1].branch == Some("main") && repos[1].remote_host == Some("github.com"), "the newer comma kept, host only")
+  let body = comma_protocol::encode(comma_protocol::computer_context_body(c))
+  debug_assert(!body.contains("ghp_tok") && !body.contains("afk/comma") && !body.contains("/Users/lin"), "no token, path or home in what is put: " + body)
+  debug_assert(c.recent_docs.to_array().length() == 0, "no documents by default")
+  debug_assert(!fs.listed.contains("/Users/lin/Desktop") && !fs.listed.contains("/Users/lin/Downloads"), "Desktop and Downloads never read")
+  // (off macOS: no apps' directories)
+  let linux = scan_computer_context(fs.ports(), default_discovery_scan("/Users/lin", "linux", "box", 0L))
+  debug_assert(linux.installed_apps.to_array().length() == 0 && linux.platform == Some("linux"), "linux: no apps scanned")
+  // (a root of 250 folders: only the first 200 looked at)
+  let big = FakeFs::new()
+  let names : Array[String] = []
+  for i in 0..<250 {
+    names.push("r" + (1000 + i).to_string())
+  }
+  big.dir("/h/Projects", names)
+  for i in 0..<250 {
+    repo(big, "/h/Projects/r" + (1000 + i).to_string(), "main", "git@github.com:a/b.git", (i + 1).to_int64() * 1000L)
+  }
+  let bc = scan_computer_context(big.ports(), default_discovery_scan("/h", "linux", "h", 0L))
+  let br = bc.active_repos.to_array()
+  debug_assert(br.length() == 6 && br[0].name == "r1199" && br[5].name == "r1194", "200 read, 6 newest kept: " + br[0].name)
+}
+
+test "discovery: opt-in documents: recent, document types, sensitive names left out, 5 newest" {
+  let fs = FakeFs::new()
+  let now = 1796000000000L
+  let day = 24L * 3600L * 1000L
+  fs.dir("/docs", ["plan.md", "old.pdf", "passwords.txt", "image.png", ".secret.md", "a.docx", "b.pptx", "c.xlsx", "d.csv", "e.txt"])
+  fs.file("/docs/plan.md", "", at=now - day)
+  fs.file("/docs/old.pdf", "", at=now - 8L * day)
+  fs.file("/docs/passwords.txt", "", at=now)
+  fs.file("/docs/image.png", "", at=now)
+  fs.file("/docs/.secret.md", "", at=now)
+  fs.file("/docs/a.docx", "", at=now - 2L * day)
+  fs.file("/docs/b.pptx", "", at=now - 3L * day)
+  fs.file("/docs/c.xlsx", "", at=now - 4L * day)
+  fs.file("/docs/d.csv", "", at=now - 5L * day)
+  fs.file("/docs/e.txt", "", at=now - 6L * day)
+  let o = DiscoveryScan::{ ..default_discovery_scan("/h", "linux", "h", now), doc_dirs: ["/docs"] }
+  let docs = scan_computer_context(fs.ports(), o).recent_docs.to_array()
+  debug_assert(docs.length() == 5, "five kept")
+  debug_assert(docs[0].name == "plan.md" && docs[0].ext == Some("md") && docs[4].name == "d.csv", "newest first")
+  for d in docs {
+    debug_assert(d.name != "passwords.txt" && d.name != "old.pdf" && d.name != "image.png" && d.name != ".secret.md", "left out: " + d.name)
+  }
+}
+
+test "discovery: put once per workspace every 30 minutes, on its own scan; another workspace at once" {
+  let now = signals_ref_new_int(0L)
+  let ws = ["ws_1"]
+  let scans : Array[String] = []
+  let reports : Array[(String, String)] = []
+  let d = OnboardingDiscovery::new(
+    fn() { ws[0] },
+    fn() { now[0] },
+    fn(w : String) {
+      scans.push(w)
+      true
+    },
+    fn(w : String, c : comma_protocol::ComputerContext) { reports.push((w, c.device_name.unwrap_or(""))) },
+  )
+  let ctx = comma_protocol::ComputerContext::{ device_name: Some("Lin-Mac"), platform: Some("macos"), installed_apps: [].to_imm(), active_repos: [].to_imm(), recent_docs: [].to_imm() }
+  d.tick()
+  d.tick()
+  debug_assert(scans == ["ws_1"], "one scan in flight per workspace")
+  d.scanned("ws_1", ctx)
+  debug_assert(reports == [("ws_1", "Lin-Mac")], "put for its workspace")
+  now[0] = 29L * 60L * 1000L
+  d.tick()
+  debug_assert(scans.length() == 1, "not again within 30 minutes")
+  // (another workspace opened: scanned at once; its answer put for it even after a switch back)
+  ws[0] = "ws_2"
+  d.tick()
+  debug_assert(scans == ["ws_1", "ws_2"], "the new workspace scanned")
+  ws[0] = "ws_1"
+  d.scanned("ws_2", ctx)
+  debug_assert(reports.length() == 2 && reports[1].0 == "ws_2", "put for the workspace it was scanned for")
+  now[0] = 31L * 60L * 1000L
+  d.tick()
+  debug_assert(scans.length() == 3 && scans[2] == "ws_1", "again after 30 minutes")
+  // (no workspace, or stopped: nothing)
+  ws[0] = ""
+  d.tick()
+  d.stop()
+  ws[0] = "ws_3"
+  d.tick()
+  d.scanned("ws_1", ctx)
+  debug_assert(scans.length() == 3 && reports.length() == 2, "stopped: nothing scanned or put")
+}
+
+fn signals_ref_new_int(v : Int64) -> Array[Int64] {
+  [v]
+}

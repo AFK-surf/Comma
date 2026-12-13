@@ -150,6 +150,7 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::MoreArchived => send(extra(comma_core::ExtraCmd::MoreArchived))
     comma_app_state::SettingsCmd::StopSharing(id) => send(extra(comma_core::ExtraCmd::StopSharing(id)))
     comma_app_state::SettingsCmd::MoreShared => send(extra(comma_core::ExtraCmd::MoreShared))
+    comma_app_state::SettingsCmd::MoreProfiles => send(extra(comma_core::ExtraCmd::MoreProfiles))
     comma_app_state::SettingsCmd::SetBriefing(w, v) => send(extra(comma_core::ExtraCmd::SetBriefing(w, v)))
     comma_app_state::SettingsCmd::SetProactive(on) => send(extra(comma_core::ExtraCmd::SetProactive(on)))
     comma_app_state::SettingsCmd::RemoveVoiceNumber(n) => send(extra(comma_core::ExtraCmd::RemoveVoiceNumber(n)))
@@ -531,7 +532,7 @@ fn models_view_of(mm : comma_protocol::AgentModels, v : comma_core::ExtraView) -
     }
     None => ()
   }
-  comma_app_state::ModelsView::{ router, task, place: mm.place, sandboxes: mm.sandboxes, reply_style: mm.reply_style, profiles, models, listed: v.profiles_read && v.catalog is Some(_) }
+  comma_app_state::ModelsView::{ router, task, place: mm.place, sandboxes: mm.sandboxes, reply_style: mm.reply_style, profiles, models, listed: v.profiles_read && v.catalog is Some(_), more_profiles: v.profiles_more }
 }
 
 ///|
@@ -686,7 +687,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
     channel: v.channel,
     models: match v.models {
       Some(mm) => Some(models_view_of(mm, v))
-      None => if v.profiles_read { Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, profiles: profile_rows_of(v), listed: false }) } else { None }
+      None => if v.profiles_read { Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, profiles: profile_rows_of(v), listed: false, more_profiles: v.profiles_more }) } else { None }
     },
     models_failed: v.models_error.unwrap_or(""),
     catalog: match v.catalog {

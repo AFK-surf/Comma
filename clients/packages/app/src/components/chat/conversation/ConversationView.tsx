@@ -40,6 +40,7 @@ import {
 import { noteDocSnapshotChange } from "../tasks/docSnapshotChanges";
 import { publishCodingTaskFacts } from "../tasks/CodingSession";
 import { useRouter } from "@tanstack/react-router";
+import { useCommaSettingsOverlay } from "../../settingsOverlay";
 import { acceptedSendPromise } from "./sendAcceptance";
 import type {
   ChatConversationFile,
@@ -387,6 +388,7 @@ export const ConversationView = memo(function ConversationView({
   // Its actions only: the view does not show the sidebar, so the sidebar's own changes do not render it.
   const sidebar = useOptionalChatSidebarActions();
   const router = useRouter({ warn: false });
+  const { openSettings } = useCommaSettingsOverlay();
   const routeRef = useRef<HTMLElement | null>(null);
   const [chatPane, setChatPane] = useState<HTMLDivElement | null>(null);
   const messages = useCommaMessages();
@@ -2211,6 +2213,22 @@ export const ConversationView = memo(function ConversationView({
     isTask && state.taskRun?.place.kind === "station" && threadWorkspaceId
       ? state.taskRun.place.deviceId
       : undefined;
+  const routerOnboardingConfig = useMemo(
+    () =>
+      !isTask && workspaceId
+        ? {
+            onOpenPlugins: () => {
+              openSettings("plugins");
+            },
+            onSendPrompt: (prompt: string) => {
+              handleSend(prompt, { skills: [] });
+            },
+            workspaceId,
+          }
+        : undefined,
+    [handleSend, isTask, openSettings, workspaceId]
+  );
+
   const taskTurnFailure = useMemo(
     () =>
       isTask && (state.taskTurnFailed?.messageId || openRunSwitch)
@@ -2934,6 +2952,7 @@ export const ConversationView = memo(function ConversationView({
                                           >
                                             <ConversationThread
                                               live={live}
+                                              routerOnboarding={routerOnboardingConfig}
                                               assistantDraft={state.assistantDraft}
                                               assistantResponseSlotId={
                                                 state.conversation?.id ?? "conversation"

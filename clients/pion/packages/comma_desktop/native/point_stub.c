@@ -8,6 +8,23 @@ void comma_point_generation(int gen) { (void)gen; }
 int comma_point_cursor(double *x, double *y) { *x = *y = 0; return 0; }
 char *comma_point_read(int gen, double x, double y, int mode, int pid, unsigned int wid,
                        double bx, double by, double bw, double bh, long long *len) {
+  (void)gen; (void)x; (void)y; (void)mode; (void)pid; (void)wid;
+  (void)bx; (void)by; (void)bw; (void)bh;
+  *len = 0; return NULL;
+}
+char *comma_point_read_region(int gen, double rx, double ry, double rw, double rh, long long *len) {
+  (void)gen; (void)rx; (void)ry; (void)rw; (void)rh;
+  *len = 0; return NULL;
+}
+char *comma_point_fill_back(int gen, int pid, unsigned int wid,
+                            double bx, double by, double bw, double bh,
+                            const char *text, long long text_len, long long *len) {
+  (void)gen; (void)pid; (void)wid; (void)bx; (void)by; (void)bw; (void)bh;
+  (void)text; (void)text_len;
+  *len = 0; return NULL;
+}
+char *comma_point_app_icon(const char *bundle_id, long long *len) {
+  (void)bundle_id;
   *len = 0; return NULL;
 }
 void comma_point_free(void *p) { free(p); }

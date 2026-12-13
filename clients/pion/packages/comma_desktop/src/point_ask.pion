@@ -23,6 +23,10 @@ extern "C" fn comma_point_end_session() -> Unit
 extern "C" fn comma_point_generation(gen : Int) -> Unit
 extern "C" fn comma_point_read(gen : Int, x : Double, y : Double, mode : Int, pid : Int, wid : Int,
   bx : Double, by : Double, bw : Double, bh : Double, len : Ptr) -> Ptr
+extern "C" fn comma_point_read_region(gen : Int, rx : Double, ry : Double, rw : Double, rh : Double, len : Ptr) -> Ptr
+extern "C" fn comma_point_fill_back(gen : Int, pid : Int, wid : Int, bx : Double, by : Double, bw : Double, bh : Double,
+  text : Ptr, text_len : Int64, len : Ptr) -> Ptr
+extern "C" fn comma_point_app_icon(bundle_id : Ptr, len : Ptr) -> Ptr
 extern "C" fn comma_point_free(p : Ptr) -> Unit
 
 pub let point_ask_hotkey : String = "point-ask"
@@ -35,12 +39,15 @@ pub fn read_screen_cursor() -> Option[(Double, Double)] {
   if ok != 0 { Some((x, y)) } else { None }
 }
 
-// mode 0 is a hover, 1 a local AX hit and 2 a window-only selection.
+// mode 0 is a hover, 1 a local AX hit, 2 a window-only selection, 3 a drag-selected region, 4 an async bundle app-icon read, 5 a safe fill-back paste.
 pub struct PointCmd {
   gen : Int; mode : Int; x : Double; y : Double; pid : Int; wid : Int
   rect : (Double, Double, Double, Double)
+  bundle_id : String
+  text : String
+  fill_msg_id : String
 }
-pub struct PointEv { gen : Int; picking : Bool; raw : String }
+pub struct PointEv { gen : Int; picking : Bool; region : Bool; fill_back : Bool; fill_msg_id : String; icon_bundle_id : String; raw : String }
 
 fn pa_win_spec(what : String, role : String, rect : (Double, Double, Double, Double), hidden~ : Bool = false) -> String {
   let (x, y, w, h) = rect; let n = fn(d : Double) { d.to_string() }
@@ -79,16 +86,75 @@ fn point_context(v : json::Json) -> Option[comma_protocol::ScreenContext] {
   if sc.validate() { Some(sc) } else { None }
 }
 
+fn read_native_app_icon_b64(bundle_id : String) -> String {
+  if bundle_id == "" || bundle_id.length() > 128 { return "" }
+  let bs = bundle_id.to_bytes()
+  let buf = ptr_alloc((bs.length() + 1).to_int64())
+  for i in 0..<bs.length() { ptr_write_u8(buf, i.to_int64(), bs[i].to_int()) }
+  ptr_write_u8(buf, bs.length().to_int64(), 0)
+  let len = ptr_alloc(8L)
+  let p = comma_point_app_icon(buf, len)
+  ptr_free(buf)
+  let b64 = if ptr_is_null(p) { "" } else { bytes_from_ptr(p, ptr_read_i64(len, 0L).to_int()).to_string() }
+  ptr_free(len); comma_point_free(p)
+  b64
+}
+
+fn run_native_fill_back(gen : Int, pid : Int, wid : Int, rect : (Double, Double, Double, Double), text : String) -> String {
+  let (x, y, w, h) = rect
+  let bs = text.to_bytes()
+  let buf = ptr_alloc((bs.length() + 1).to_int64())
+  for i in 0..<bs.length() { ptr_write_u8(buf, i.to_int64(), bs[i].to_int()) }
+  ptr_write_u8(buf, bs.length().to_int64(), 0)
+  let len = ptr_alloc(8L)
+  let p = comma_point_fill_back(gen, pid, wid, x, y, w, h, buf, bs.length().to_int64(), len)
+  ptr_free(buf)
+  let raw = if ptr_is_null(p) { "" } else { bytes_from_ptr(p, ptr_read_i64(len, 0L).to_int()).to_string() }
+  ptr_free(len); comma_point_free(p)
+  raw
+}
+
 pub fn run_point_worker(ctx : ui::WorkerCtx[PointCmd, PointEv], latest : AtomicInt) -> Unit {
   ctx.run_loop(fn(cmd : PointCmd, emit : (PointEv) -> Unit) {
+    // Background OS app-icon reads never touch or interrupt active hover/pick/region generation.
+    if cmd.mode == 4 {
+      let b64 = read_native_app_icon_b64(cmd.bundle_id)
+      emit(PointEv::{ gen: 0, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: cmd.bundle_id, raw: b64 })
+      ui::wake_now()
+      return
+    }
     if latest.load() != cmd.gen { return }
+    if cmd.mode == 5 {
+      let raw = run_native_fill_back(cmd.gen, cmd.pid, cmd.wid, cmd.rect, cmd.text)
+      if latest.load() == cmd.gen {
+        emit(PointEv::{ gen: cmd.gen, picking: false, region: false, fill_back: true, fill_msg_id: cmd.fill_msg_id, icon_bundle_id: "", raw })
+        ui::wake_now()
+      }
+      return
+    }
     let (x,y,w,h) = cmd.rect
     let len = ptr_alloc(8L)
-    let p = comma_point_read(cmd.gen, cmd.x, cmd.y, cmd.mode, cmd.pid, cmd.wid, x, y, w, h, len)
+    let p = if cmd.mode == 3 {
+      comma_point_read_region(cmd.gen, x, y, w, h, len)
+    } else {
+      comma_point_read(cmd.gen, cmd.x, cmd.y, cmd.mode, cmd.pid, cmd.wid, x, y, w, h, len)
+    }
     let raw = if ptr_is_null(p) { "" } else { bytes_from_ptr(p, ptr_read_i64(len, 0L).to_int()).to_string() }
     ptr_free(len); comma_point_free(p)
-    if latest.load() == cmd.gen { emit(PointEv::{ gen: cmd.gen, picking: cmd.mode != 0, raw }); ui::wake_now() }
+    if latest.load() == cmd.gen { emit(PointEv::{ gen: cmd.gen, picking: cmd.mode != 0, region: cmd.mode == 3, fill_back: false, fill_msg_id: "", icon_bundle_id: "", raw }); ui::wake_now() }
   })
+}
+
+fn map_region_notice(abort_reason : String, prot : Bool) -> String {
+  if abort_reason == "no_screen_recording" {
+    "no_screen_recording"
+  } else if abort_reason == "occluded" {
+    "occluded"
+  } else if prot || abort_reason == "password_manager" || abort_reason == "ax_protected" || abort_reason == "no_accessibility" {
+    "protected"
+  } else {
+    "capture_failed"
+  }
 }
 
 pub struct PointAskHost {
@@ -97,23 +163,51 @@ pub struct PointAskHost {
   mut shortcut : String; mut active : Bool
   mut revoked : () -> Bool; mut locked : () -> Bool; mut cursor : () -> Option[(Double, Double)]
   mut full : () -> (Double, Double, Double, Double); mut work : (Double, Double, Double, Double)
+  mut now_ms : () -> Int64
+  mut on_region_abort_log : (String, String) -> Unit
+  mut on_fill_failed_log : (String, String) -> Unit
+  mut schedule_auto_close : (Int64) -> Unit
+  mut prepare_screenshot : (String, Bytes, (Result[comma_protocol::LocalFileBlock, String]) -> Unit) -> Unit
   state : signals::Signal[comma_app::PointAskUiState]
-  mut warm : Int; mut overlay : Int; mut panel : Int; mut picking : Bool; mut hit : (Int, Int)
+  mut warm : Int; mut overlay : Int; mut panel : Int; mut picking : Bool; mut selecting_region : Bool; mut hit : (Int, Int)
+  mut fill_target : Option[(Int, Int, Double, Double, Double, Double)]
+  fill : comma_core::PointFillState
+  mut answer_id : String
+  mut notice_until_ms : Int64
+  mut prev_region_bundle_id : String
   mut context : Option[comma_protocol::ScreenContext]
+  mut region_png : Option[Bytes]
+  mut region_file : Option[comma_protocol::LocalFileBlock]
+  mut region_preparing : Bool
+  mut region_required : Bool
+  mut region_gen : Int
   mut account : String; mut ws : String; mut home : String; mut request : String
   mut turn : Option[comma_core::PointTurn]; ids : Array[String]; mut parent : Option[String]
   mut seen : (Int, Int, Int)
+  icon_tried : Map[String, Bool]
 }
 
 pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core, dispatch : (comma_core::CoreCmd) -> Unit,
   worker : ui::Worker[PointCmd, PointEv], latest : AtomicInt, shortcut : String) -> PointAskHost {
   let host = PointAskHost::{ bridge, core, dispatch, worker, latest, hotkey: false, shortcut: shortcut.trim(), active: false,
     revoked: fn() { comma_point_revoked() != 0 }, locked: fn() { comma_point_is_screen_locked() != 0 }, cursor: read_screen_cursor, full: fn() { ui::screen_full_bounds_at_cursor() },
-    work: (0.0,0.0,0.0,0.0), state: signals::signal(comma_app::point_ask_closed_ui), warm: 0, overlay: 0, panel: 0,
-    picking: false, hit: (0,0), context: None, account: "", ws: "", home: "", request: "", turn: None,
-    ids: [], parent: None, seen: (-1,-1,-1) }
+    work: (0.0,0.0,0.0,0.0), now_ms: fn() { clock_monotonic_us() / 1000L },
+    on_region_abort_log: fn(reason, bundle_id) {
+      hostapi::log("point-to-ask.selectRegion.aborted reason=" + reason + " bundle_id=" + bundle_id)
+    },
+    on_fill_failed_log: fn(error, bundle_id) {
+      hostapi::log("point-to-ask.fillBack.failed error=" + error + " bundle_id=" + bundle_id)
+    },
+    schedule_auto_close: fn(delay_ms) { ui::wake_after(delay_ms.to_double()) },
+    prepare_screenshot: fn(_, _, done) { done(Err("station_unavailable")) },
+    state: signals::signal(comma_app::point_ask_closed_ui), warm: 0, overlay: 0, panel: 0,
+    picking: false, selecting_region: false, hit: (0,0), fill_target: None, fill: comma_core::PointFillState::new(), answer_id: "",
+    notice_until_ms: 0L, prev_region_bundle_id: "", context: None, region_png: None, region_file: None, region_preparing: false, region_required: false, region_gen: 0,
+    account: "", ws: "", home: "", request: "", turn: None,
+    ids: [], parent: None, seen: (-1,-1,-1), icon_tried: Map::new() }
   comma_host::window_kind("point-ask-overlay", fn(root, _, _) {
-    comma_app::point_ask_overlay_node(root, host.state, fn() { host.read(false) }, fn() { host.read(true) }, fn() { host.cancel() })
+    comma_app::point_ask_overlay_node(root, host.state, fn() { host.read(false) }, fn() { host.read(true) }, fn() { host.cancel() },
+      on_select_region=fn(rect) { host.select_region(rect) })
   })
   comma_host::window_kind("point-ask-panel", fn(root, wid, _) {
     comma_app::point_ask_panel_node(root, host.state, fn(text) { host.submit(text) }, fn() {
@@ -125,7 +219,9 @@ pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core,
         let (side,top,bottom) = comma_app::point_shadow_insets
         ui::window_set_hit_rects(wid,[(side,top,w-2.0*side,height-top-bottom)])
       }
-    })
+    }, model=Some(bridge.model), on_voice_guard=fn() {
+      host.panel > 0 && host.valid() && !(host.revoked)() && !(host.locked)()
+    }, on_fill_back=fn(msg_id) { host.fill_back(msg_id) })
   })
   ui::when_window_closed(fn(wid) {
     if wid == host.warm { host.warm = 0 }
@@ -135,6 +231,37 @@ pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core,
     }
   })
   host
+}
+
+pub fn PointAskHost::attach_station_host(self : PointAskHost, station : LocalStationHost) -> Unit {
+  self.prepare_screenshot = fn(ws, png, done) { station.register_screenshot_png(ws, png, done) }
+}
+
+fn PointAskHost::on_screenshot_prepared(self : PointAskHost, gen : Int, res : Result[comma_protocol::LocalFileBlock, String]) -> Unit {
+  if gen != self.region_gen || self.panel <= 0 || !self.valid() || (self.revoked)() { return }
+  self.region_preparing = false
+  match res {
+    Ok(block) => {
+      self.region_file = Some(block)
+      if self.state.untracked().awaiting {
+        self.seen = (-1, -1, -1)
+        self.sync_from_core()
+      }
+    }
+    Err(_) => {
+      self.region_file = None
+      if self.region_required {
+        if self.state.untracked().awaiting { self.fail() } else { self.cancel() }
+      } else {
+        // Point clicks already carry full AX ScreenContext; degrade cleanly to text-only if screenshot upload fails.
+        self.region_png = None
+        if self.state.untracked().awaiting {
+          self.seen = (-1, -1, -1)
+          self.sync_from_core()
+        }
+      }
+    }
+  }
 }
 
 fn PointAskHost::frame(self : PointAskHost, h : Double) -> (Double,Double,Double,Double) {
@@ -150,8 +277,30 @@ fn PointAskHost::advance(self : PointAskHost) -> Int {
 }
 
 fn PointAskHost::enabled(self : PointAskHost) -> Bool {
-  self.shortcut != "off" && self.shortcut != "" && self.bridge.model.platform == comma_app_state::Platform::MacOS &&
+  self.shortcut != "off" && self.bridge.model.platform == comma_app_state::Platform::MacOS &&
     self.core.point_to_ask_enabled() && self.bridge.model.route.untracked() != comma_app_state::Route::Login
+}
+
+pub fn PointAskHost::set_shortcut(self : PointAskHost, next : String) -> Bool {
+  if self.shortcut == "off" { return false }
+  let trimmed = next.trim()
+  if trimmed == self.shortcut { return !self.active || trimmed == "" || self.hotkey }
+  self.shortcut = trimmed
+  if !self.active { return true }
+  if self.hotkey { hostapi::hotkey_clear(point_ask_hotkey); self.hotkey = false }
+  if trimmed == "" { return true }
+  self.hotkey = hostapi::hotkey_set(point_ask_hotkey, trimmed)
+  if !self.hotkey {
+    hostapi::log("point_ask: the global shortcut " + trimmed + " is not this system's to give")
+  }
+  self.hotkey
+}
+
+pub fn PointAskHost::shortcut_status(self : PointAskHost) -> String {
+  if !self.active { "" }
+  else if self.shortcut == "" { "unset" }
+  else if self.hotkey { "registered" }
+  else { "unavailable" }
 }
 
 fn PointAskHost::valid(self : PointAskHost) -> Bool {
@@ -174,17 +323,7 @@ pub fn PointAskHost::enter_selection(self : PointAskHost) -> Unit {
   self.read(false)
 }
 
-fn PointAskHost::read(self : PointAskHost, pick : Bool) -> Unit {
-  if self.panel > 0 || self.overlay <= 0 || self.picking { return }
-  if !self.valid() || (self.revoked)() { self.cancel(); return }
-  let st = self.state.untracked()
-  if pick && (self.hit.0 <= 0 || st.bw <= 0.0 || st.protected_target) { return }
-  let (x,y) = match (self.cursor)() { Some(p) => p; None => { self.cancel(); return } }
-  self.picking = pick
-  let mode = if !pick { 0 } else if st.window_only { 2 } else { 1 }
-  let cmd = PointCmd::{ gen: self.advance(), mode, x, y, pid: self.hit.0, wid: self.hit.1, rect: (st.bx,st.by,st.bw,st.bh) }
-  if !self.worker.send(cmd) { self.cancel(); return }
-  if !pick { return }
+fn PointAskHost::open_panel_for(self : PointAskHost, st : comma_app::PointAskUiState) -> Unit {
   comma_point_drop_preview()
   ui::window_set_ignores_mouse(self.overlay,true)
   self.work = ui::screen_work_area_at_cursor()
@@ -205,6 +344,56 @@ fn PointAskHost::read(self : PointAskHost, pick : Bool) -> Unit {
   if self.home == "" { self.home = self.core.point_home() }
 }
 
+fn PointAskHost::read(self : PointAskHost, pick : Bool) -> Unit {
+  if self.panel > 0 || self.overlay <= 0 || self.picking || self.selecting_region { return }
+  if !self.valid() || (self.revoked)() { self.cancel(); return }
+  let st = self.state.untracked()
+  if pick && (self.hit.0 <= 0 || st.bw <= 0.0 || st.protected_target) { return }
+  let (x,y) = match (self.cursor)() { Some(p) => p; None => { self.cancel(); return } }
+  self.picking = pick
+  let mode = if !pick { 0 } else if st.window_only { 2 } else { 1 }
+  let cmd = PointCmd::{ gen: self.advance(), mode, x, y, pid: self.hit.0, wid: self.hit.1, rect: (st.bx,st.by,st.bw,st.bh), bundle_id: "", text: "", fill_msg_id: "" }
+  if !self.worker.send(cmd) { self.cancel(); return }
+  if !pick { return }
+  self.notice_until_ms = 0L
+  self.fill_target = None
+  self.fill.clear()
+  let cleared = comma_app::PointAskUiState::{ ..st, region_notice: "", editable_mode: "", fill_back_msg_id: "", fill_back_status: "", fill_back_error: "" }
+  self.state.set(cleared)
+  self.open_panel_for(cleared)
+}
+
+pub fn PointAskHost::select_region(self : PointAskHost, rect : (Double, Double, Double, Double)) -> Unit {
+  if self.panel > 0 || self.overlay <= 0 || self.picking || self.selecting_region { return }
+  if !self.valid() || (self.revoked)() { self.cancel(); return }
+  if rect.2 < 12.0 || rect.3 < 12.0 { return }
+  self.selecting_region = true
+  self.picking = true
+  self.notice_until_ms = 0L
+  let st = self.state.untracked()
+  self.prev_region_bundle_id = st.bundle_id
+  self.state.set(comma_app::PointAskUiState::{ ..st, drag_preview: Some(rect), committing_region: true, region_notice: "" })
+  let cmd = PointCmd::{ gen: self.advance(), mode: 3, x: rect.0, y: rect.1, pid: 0, wid: 0, rect, bundle_id: "", text: "", fill_msg_id: "" }
+  if !self.worker.send(cmd) { self.cancel() }
+}
+
+pub fn PointAskHost::fill_back(self : PointAskHost, msg_id : String) -> Unit {
+  if self.panel <= 0 || !self.valid() || (self.revoked)() || (self.locked)() { return }
+  let st = self.state.untracked()
+  if msg_id == "" || msg_id != self.answer_id { return }
+  let (pid, wid, bx, by, bw, bh) = match self.fill_target {
+    Some(t) => t
+    None => return
+  }
+  if !self.fill.begin(msg_id, st.answer, st.awaiting) { return }
+  self.state.set(comma_app::PointAskUiState::{ ..st, fill_back_msg_id: msg_id, fill_back_status: "filling", fill_back_error: "" })
+  let cmd = PointCmd::{ gen: self.advance(), mode: 5, x: 0.0, y: 0.0, pid, wid, rect: (bx, by, bw, bh), bundle_id: "", text: st.answer, fill_msg_id: msg_id }
+  if !self.worker.send(cmd) {
+    let _ = self.fill.finish(msg_id, false, "paste_failed", st.awaiting, (self.now_ms)())
+    self.state.set(comma_app::PointAskUiState::{ ..self.state.untracked(), fill_back_msg_id: msg_id, fill_back_status: "failed", fill_back_error: "paste_failed" })
+  }
+}
+
 fn point_icon(v : json::Json, previous : Option[(String,Bytes)]) -> Option[(String,Bytes)] {
   let key = comma_app::mac_icon_key("point/" + v.get_str("bundle_id").unwrap_or(""))
   match previous { Some((old,_)) if old == key => return previous; _ => () }
@@ -218,24 +407,151 @@ fn point_icon(v : json::Json, previous : Option[(String,Bytes)]) -> Option[(Stri
 }
 
 fn PointAskHost::accept(self : PointAskHost, ev : PointEv) -> Unit {
-  if ev.gen != self.latest.load() || ev.picking != self.picking { return }
-  if ev.picking { if self.panel <= 0 { return } } else if self.overlay <= 0 || self.panel > 0 { return }
+  if ev.icon_bundle_id != "" {
+    if ev.raw != "" {
+      match base64::decode(ev.raw) {
+        Ok(png) if png.length() > 0 =>
+          self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ScreenAppIcon(ev.icon_bundle_id, png))))
+        _ => ()
+      }
+    }
+    return
+  }
+  if ev.fill_back {
+    if ev.gen != self.latest.load() || self.panel <= 0 || !self.valid() || (self.revoked)() || (self.locked)() { return }
+    let st = self.state.untracked()
+    let v = json::parse(ev.raw).unwrap_or(json::Json::Null)
+    let ok = v.get_bool("ok").unwrap_or(false)
+    let err = v.get_str("error").unwrap_or("paste_failed")
+    if !self.fill.finish(ev.fill_msg_id, ok, err, st.awaiting, (self.now_ms)()) { return }
+    if ok {
+      self.state.set(comma_app::PointAskUiState::{ ..st, fill_back_msg_id: ev.fill_msg_id, fill_back_status: "filled", fill_back_error: "" })
+      (self.schedule_auto_close)(1200L)
+    } else {
+      let final_err = if err == "" { "paste_failed" } else { err }
+      (self.on_fill_failed_log)(final_err, st.bundle_id)
+      self.state.set(comma_app::PointAskUiState::{ ..st, fill_back_msg_id: ev.fill_msg_id, fill_back_status: "failed", fill_back_error: final_err })
+    }
+    return
+  }
+  if ev.gen != self.latest.load() || ev.picking != self.picking || ev.region != self.selecting_region { return }
+  if ev.region {
+    if self.overlay <= 0 || self.panel > 0 { return }
+  } else if ev.picking {
+    if self.panel <= 0 { return }
+  } else if self.overlay <= 0 || self.panel > 0 {
+    return
+  }
   if !self.valid() || (self.revoked)() || (ev.picking && (self.locked)()) { self.cancel(); return }
   self.picking = false
+  self.selecting_region = false
   let st = self.state.untracked()
   let v = json::parse(ev.raw).unwrap_or(json::Json::Null)
+  if ev.region {
+    let aborted = v.get_bool("aborted").unwrap_or(true)
+    let prot = v.get_bool("protected").unwrap_or(false)
+    let png_b64 = v.get_str("screenshot_png_base64").unwrap_or("")
+    let png_bytes = if png_b64 != "" { match base64::decode(png_b64) { Ok(bs) if bs.length() > 0 => Some(bs); _ => None } } else { None }
+    let sc_opt = match v.get("screen_context") { Some(scj) => point_context(scj); None => None }
+    match (aborted, prot, png_bytes, sc_opt) {
+      (false, false, Some(png), Some(sc)) => {
+        match sc.target_bounds {
+          Some(b) => {
+            self.context = Some(sc)
+            self.region_png = Some(png)
+            self.region_file = None
+            self.region_preparing = true
+            self.region_required = true
+            let prep_gen = self.latest.load()
+            self.region_gen = prep_gen
+            let region_icon = match v.get_str("icon") {
+              Some(s) if s != "" => match base64::decode(s) {
+                Ok(ib) => Some((comma_app::mac_icon_key("point/" + sc.app_bundle_id), ib))
+                Err(_) => if st.bundle_id == sc.app_bundle_id { st.app_icon } else { None }
+              }
+              _ => if st.bundle_id == sc.app_bundle_id { st.app_icon } else { None }
+            }
+            let next = comma_app::PointAskUiState::{ ..st,
+              app_icon: region_icon, bundle_id: sc.app_bundle_id, app_name: sc.app_name,
+              summary: b.w.round().to_int().to_string() + " × " + b.h.round().to_int().to_string(),
+              bx: b.x, by: b.y, bw: b.w, bh: b.h, drag_preview: None, committing_region: false,
+              window_only: false, protected_target: false,
+              editable_mode: "", fill_back_msg_id: "", fill_back_status: "", fill_back_error: "" }
+            self.fill_target = None
+            self.fill.clear()
+            self.state.set(next)
+            self.open_panel_for(next)
+            if self.panel > 0 {
+              (self.prepare_screenshot)(self.ws, png, fn(res) { self.on_screenshot_prepared(prep_gen, res) })
+            }
+            return
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+    // Fail closed on protected/aborted/empty region capture, log zero-PII diagnostics, and clear stale target state.
+    let abort_reason = v.get_str("abortReason").unwrap_or("")
+    let reason = if abort_reason != "" {
+      abort_reason
+    } else if ev.raw == "" {
+      "ipc_error"
+    } else if prot {
+      "protected"
+    } else if png_bytes.is_none() {
+      "no_screenshot"
+    } else {
+      "invalid_context"
+    }
+    (self.on_region_abort_log)(reason, self.prev_region_bundle_id)
+    let notice = map_region_notice(abort_reason, prot)
+    self.notice_until_ms = (self.now_ms)() + 3000L
+    self.hit = (0, 0); self.context = None; self.region_png = None; self.region_file = None; self.region_preparing = false; self.region_required = false
+    self.state.set(comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, ox: st.ox, oy: st.oy, protected_target: prot, region_notice: notice })
+    return
+  }
   if ev.picking {
     self.context = point_context(v)
-    if self.context.is_none() { self.cancel() }
+    if self.context.is_none() { self.cancel(); return }
+    let editable = v.get_bool("editable").unwrap_or(false)
+    let has_sel = v.get_bool("has_selection").unwrap_or(false)
+    if !st.window_only && !st.protected_target && editable && self.hit.0 > 0 && self.hit.1 != 0 {
+      self.fill_target = Some((self.hit.0, self.hit.1, st.bx, st.by, st.bw, st.bh))
+      self.fill.set_editable(true, has_sel)
+      self.state.set(comma_app::PointAskUiState::{ ..st, editable_mode: self.fill.mode_str() })
+    } else {
+      self.fill_target = None
+      self.fill.set_editable(false, false)
+      if st.editable_mode != "" {
+        self.state.set(comma_app::PointAskUiState::{ ..st, editable_mode: "" })
+      }
+    }
+    let png_b64 = v.get_str("screenshot_png_base64").unwrap_or("")
+    if png_b64 != "" {
+      match base64::decode(png_b64) {
+        Ok(png) if png.length() > 0 && self.panel > 0 => {
+          self.region_png = Some(png)
+          self.region_file = None
+          self.region_preparing = true
+          self.region_required = false
+          let prep_gen = self.latest.load()
+          self.region_gen = prep_gen
+          (self.prepare_screenshot)(self.ws, png, fn(res) { self.on_screenshot_prepared(prep_gen, res) })
+        }
+        _ => ()
+      }
+    }
     return
   }
   self.hit = (v.get_i64("pid").unwrap_or(0L).to_int(), v.get_i64("window_id").unwrap_or(0L).to_int())
+  let keep_notice = if (self.now_ms)() < self.notice_until_ms { st.region_notice } else { "" }
   let next = match point_bounds(v) {
     Some(b) if self.hit.0 > 0 && self.hit.1 != 0 => comma_app::PointAskUiState::{ ..st,
-      app_icon: point_icon(v,st.app_icon), app_name: v.get_str("app_name").unwrap_or(""), summary: v.get_str("summary").unwrap_or(""),
+      app_icon: point_icon(v,st.app_icon), bundle_id: v.get_str("bundle_id").unwrap_or(""), app_name: v.get_str("app_name").unwrap_or(""), summary: v.get_str("summary").unwrap_or(""),
       bx: b.x, by: b.y, bw: b.w, bh: b.h, window_only: v.get_bool("window_only").unwrap_or(true),
-      protected_target: v.get_bool("protected").unwrap_or(true) }
-    _ => comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, ox: st.ox, oy: st.oy }
+      protected_target: v.get_bool("protected").unwrap_or(true), region_notice: keep_notice }
+    _ => comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, ox: st.ox, oy: st.oy, region_notice: keep_notice }
   }
   if next != st { self.state.set(next) }
   // One hidden panel per selection. Never retain a field or its text across sessions.
@@ -250,15 +566,22 @@ fn PointAskHost::clear_overlay(self : PointAskHost) -> Unit {
   if old > 0 { ui::after_frame(fn() { ui::window_close_here(old) }) }
 }
 
+pub fn PointAskHost::on_blur(self : PointAskHost, wid : Int) -> Unit {
+  if wid > 0 && ((wid == self.overlay && self.panel == 0) || (wid == self.panel && self.overlay > 0)) {
+    self.cancel()
+  }
+}
+
 pub fn PointAskHost::cancel(self : PointAskHost) -> Unit {
   let _ = self.advance()
   self.clear_overlay()
   comma_point_end_session()
   let w = if self.panel > 0 { self.panel } else { self.warm }
-  self.warm = 0; self.panel = 0; self.hit = (0,0); self.picking = false
+  self.warm = 0; self.panel = 0; self.hit = (0,0); self.fill_target = None; self.fill.clear(); self.answer_id = ""; self.picking = false; self.selecting_region = false; self.notice_until_ms = 0L; self.prev_region_bundle_id = ""
   if w > 0 { ui::after_frame(fn() { ui::window_close_here(w) }) }
   if self.request != "" { self.core.drop_point_request(self.request) }
-  self.context = None; self.account = ""; self.ws = ""; self.home = ""; self.request = ""
+  self.context = None; self.region_png = None; self.region_file = None; self.region_preparing = false; self.region_required = false; self.region_gen = 0
+  self.account = ""; self.ws = ""; self.home = ""; self.request = ""
   self.seen = (-1,-1,-1); self.turn = None; self.ids.clear(); self.parent = None; self.state.set(comma_app::point_ask_closed_ui)
 }
 
@@ -277,7 +600,7 @@ fn PointAskHost::disable(self : PointAskHost) -> Unit {
 fn PointAskHost::fail(self : PointAskHost) -> Unit {
   if self.request != "" { self.core.drop_point_request(self.request) }
   self.request = ""; self.turn = None
-  self.state.set(comma_app::PointAskUiState::{ ..self.state.untracked(), awaiting: false, failed: true })
+  self.state.set(comma_app::PointAskUiState::{ ..self.state.untracked(), awaiting: false, mixed_pending: false, failed: true, draft_text: "", activity_summary: None })
 }
 
 fn PointAskHost::submit(self : PointAskHost, text : String) -> Unit {
@@ -285,9 +608,11 @@ fn PointAskHost::submit(self : PointAskHost, text : String) -> Unit {
   if st.awaiting || text.trim() == "" || self.panel <= 0 { return }
   if !self.valid() || (self.locked)() { self.cancel(); return }
   self.clear_overlay()
-  self.state.set(comma_app::PointAskUiState::{ ..st, question: text, awaiting: true, failed: false, answer: "", notice: None })
-  // The question in state is the single pending send. Only a validated pick can release it.
-  if self.picking { return }
+  self.fill.on_new_question()
+  self.answer_id = ""
+  self.state.set(comma_app::PointAskUiState::{ ..st, question: text, awaiting: true, mixed_pending: false, failed: false, answer: "", answer_id: "", draft_text: "", activity_summary: None, notice: None, fill_back_msg_id: "", fill_back_status: "", fill_back_error: "" })
+  // The question in state is the single pending send. Only a validated pick (and prepared screenshot for regions) can release it.
+  if self.picking || self.region_preparing { return }
   match self.context { Some(sc) if sc.validate() => (); _ => { self.fail(); return } }
   self.seen = (-1,-1,-1)
   if !self.core.point_ready() && (st.failed || self.core.point_home_failed()) { (self.dispatch)(comma_core::CoreCmd::OpenHomeChat) }
@@ -299,14 +624,28 @@ pub fn PointAskHost::sync_from_core(self : PointAskHost) -> Unit {
     if self.active || self.account != "" { self.disable() }
   } else if !self.active {
     self.active = true
-    self.hotkey = hostapi::hotkey_set(point_ask_hotkey, self.shortcut)
+    self.hotkey = self.shortcut != "" && hostapi::hotkey_set(point_ask_hotkey, self.shortcut)
+    if self.shortcut != "" && !self.hotkey {
+      hostapi::log("point_ask: the global shortcut " + self.shortcut + " is not this system's to give")
+    }
   }
   self.worker.drain(fn(ev) { self.accept(ev) })
+  // Non-blocking enqueue of native OS app-icon reads on the background worker (bounded to 128 bundle IDs, zero UI-thread IO).
+  if self.bridge.model.platform == comma_app_state::Platform::MacOS {
+    for src in signals::untracked(fn() { self.bridge.model.more.chat_sources.get() }) {
+      let bid = src.screen_app_bundle_id
+      if bid != "" && src.platform == "" && self.icon_tried.get(bid).is_none() && self.icon_tried.length() < 128 {
+        self.icon_tried.set(bid, true)
+        let _ = self.worker.send(PointCmd::{ gen: 0, mode: 4, x: 0.0, y: 0.0, pid: 0, wid: 0, rect: (0.0,0.0,0.0,0.0), bundle_id: bid, text: "", fill_msg_id: "" })
+      }
+    }
+  }
   if self.account == "" { return }
   if !self.valid() || (self.revoked)() { self.cancel(); return }
   let st = self.state.untracked()
+  if self.fill.should_auto_close(st.awaiting, (self.now_ms)()) { self.cancel(); return }
   if self.home == "" { self.home = self.core.point_home() }
-  if !st.awaiting || self.picking { return }
+  if !st.awaiting || self.picking || self.region_preparing { return }
   let c = self.core
   let rev = (c.version_home(), c.version_chats(), c.version_quick_chat())
   if self.seen == rev { return }
@@ -323,7 +662,15 @@ pub fn PointAskHost::sync_from_core(self : PointAskHost) -> Unit {
       if nonce.length() != 32 { self.fail(); return }
       let id = "point-ask-" + nonce
       let sc = match self.context { Some(v) => v; None => { self.fail(); return } }
-      if !c.point_ask_bind(self.account, self.ws, self.home, id, st.question, sc, self.parent) { self.fail(); return }
+      let local_files : Array[comma_protocol::LocalFileBlock] = match self.region_png {
+        Some(_) =>
+          match self.region_file {
+            Some(block) => [block]
+            None => { self.fail(); return }
+          }
+        None => []
+      }
+      if !c.point_ask_bind(self.account, self.ws, self.home, id, st.question, sc, self.parent, local_files~) { self.fail(); return }
       self.request = id; self.turn = Some(comma_core::PointTurn::new(cv.rows))
       (self.dispatch)(comma_core::CoreCmd::QuickChatSend(self.ws, id, st.question))
       return
@@ -340,12 +687,13 @@ pub fn PointAskHost::sync_from_core(self : PointAskHost) -> Unit {
       _ => { self.fail(); return }
     }
   }
-  let next = match turn.answer(cv.rows, self.ids) {
-    comma_core::PointAnswer::Waiting => comma_app::PointAskUiState::{ ..st, answer: "" }
-    comma_core::PointAnswer::Streaming(s) => comma_app::PointAskUiState::{ ..st, answer: s }
-    comma_core::PointAnswer::Answer(id, s) => { self.parent = Some(id); comma_app::PointAskUiState::{ ..st, awaiting: false, answer: s } }
-    comma_core::PointAnswer::Mixed => comma_app::PointAskUiState::{ ..st, awaiting: false, answer: "", notice: Some(true) }
-    comma_core::PointAnswer::Unknown => comma_app::PointAskUiState::{ ..st, awaiting: false, answer: "", notice: Some(false) }
+  let next = match turn.answer(cv.rows, self.ids, activity=cv.activity) {
+    comma_core::PointAnswer::Waiting => comma_app::PointAskUiState::{ ..st, mixed_pending: false, answer: "", draft_text: "", activity_summary: None }
+    comma_core::PointAnswer::MixedPending => comma_app::PointAskUiState::{ ..st, mixed_pending: true, answer: "", draft_text: "", activity_summary: None }
+    comma_core::PointAnswer::Streaming(draft, act) => comma_app::PointAskUiState::{ ..st, mixed_pending: false, answer: "", draft_text: draft, activity_summary: act }
+    comma_core::PointAnswer::Answer(id, s) => { self.parent = Some(id); self.answer_id = id; comma_app::PointAskUiState::{ ..st, awaiting: false, mixed_pending: false, answer: s, answer_id: id, draft_text: "", activity_summary: None } }
+    comma_core::PointAnswer::Mixed => comma_app::PointAskUiState::{ ..st, awaiting: false, mixed_pending: false, answer: "", draft_text: "", activity_summary: None, notice: Some(true) }
+    comma_core::PointAnswer::Unknown => comma_app::PointAskUiState::{ ..st, awaiting: false, mixed_pending: false, answer: "", draft_text: "", activity_summary: None, notice: Some(false) }
   }
   if !next.awaiting { self.turn = None }
   if next != st { self.state.set(next) }

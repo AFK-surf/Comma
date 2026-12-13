@@ -469,7 +469,7 @@ pub fn TrayMenuHost::on_activate(
     now_ms: display_now_ms,
   }
   let snap = signals::untracked(fn() { comma_app::tray_menu_snapshot(m, extras) })
-  let est_h = comma_app::tray_menu_estimated_height(snap)
+  let est_h = comma_app::tray_menu_estimated_height(snap, platform=m.platform)
   let max_card_h = if ev.work_h > 0.0 {
     let cap = ev.work_h - TRAY_SCREEN_MARGIN * 2.0
     if cap < 200.0 { 200.0 } else { cap }
@@ -491,7 +491,7 @@ pub fn TrayMenuHost::on_activate(
     // apply cleanly when reopening, while staying strictly frozen while open (`StatusMenuController.swift:101-113`).
     self.open_rev_sig.set(signals::untracked(fn() { self.open_rev_sig.get() }) + 1)
   })
-  let frame = tray_popup_frame(ev, comma_app::TRAY_MENU_WIDTH, est_h)
+  let frame = tray_popup_frame(ev, comma_app::tray_menu_width(m.platform), est_h)
   let (x, y, w, h) = frame
   let mut just_opened = false
   if self.wid <= 0 || !(self.ports.is_open)(self.wid) {

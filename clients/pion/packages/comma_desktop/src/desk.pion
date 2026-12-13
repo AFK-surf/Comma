@@ -498,6 +498,7 @@ pub struct DeskPrefs {
   pub airdrop_name : String
   pub show_in_notch : Bool
   pub show_computer_use_in_notch : Bool
+  pub notch_side_width : Int
 }
 
 ///|
@@ -510,6 +511,7 @@ pub fn default_desk_prefs() -> DeskPrefs {
     airdrop_name: "",
     show_in_notch: false,
     show_computer_use_in_notch: false,
+    notch_side_width: NOTCH_SIDE_WIDTH_DEFAULT,
   }
 }
 
@@ -522,6 +524,7 @@ pub fn DeskPrefs::to_json(self : DeskPrefs) -> String {
     ("airDropName", comma_protocol::jstr(self.airdrop_name)),
     ("showInNotch", json::Json::Bool(self.show_in_notch)),
     ("showComputerUseInNotch", json::Json::Bool(self.show_computer_use_in_notch)),
+    ("notchSideWidth", json::Json::Int(clamp_notch_side_width(self.notch_side_width).to_int64())),
   ]))
 }
 
@@ -538,6 +541,10 @@ pub fn desk_prefs_of(text : String) -> DeskPrefs {
       airdrop_name: v.get_str("airDropName").unwrap_or(""),
       show_in_notch: v.get_bool("showInNotch").unwrap_or(false),
       show_computer_use_in_notch: v.get_bool("showComputerUseInNotch").unwrap_or(false),
+      notch_side_width: match v.get_i64("notchSideWidth") {
+        Some(w) => clamp_notch_side_width(w.to_int())
+        None => NOTCH_SIDE_WIDTH_DEFAULT
+      },
     }
     Err(_) => default_desk_prefs()
   }
@@ -562,36 +569,11 @@ pub fn os_sleep_guard_ports() -> SleepGuardPorts {
   }
 }
 
-fn hex_nibble(v : Int) -> String {
-  match v & 15 {
-    0 => "0"; 1 => "1"; 2 => "2"; 3 => "3"; 4 => "4"; 5 => "5"; 6 => "6"; 7 => "7"
-    8 => "8"; 9 => "9"; 10 => "a"; 11 => "b"; 12 => "c"; 13 => "d"; 14 => "e"; _ => "f"
-  }
-}
-
-fn desk_hex_u64(v : Int64) -> String {
-  let mut out = ""
-  for i in 0..<16 {
-    let shift = (15 - i) * 4
-    out = out + hex_nibble(((v >> shift) & 15L).to_int())
-  }
-  out
-}
-
-fn fnv1a_64(s : String, seed : Int64) -> Int64 {
-  let mut h = seed
-  for i in 0..<s.length() {
-    h = (h ^ s.code_unit_at(i).to_int64()) * 1099511628211L
-  }
-  h
-}
-
 ///|
 /// Computes a short per-runtime Unix-domain socket path for NotchHost <-> ComputerUse pairing that always fits
 /// macOS's 104-byte `sun_path` limit (matching `notchBridgeSocketPathForRuntime` in `notch.ts:45-69`).
 pub fn notch_bridge_socket_path(runtime_root : String) -> String {
-  let digest = desk_hex_u64(fnv1a_64(runtime_root, -3750763034362895579L))
-  "/tmp/comma-notch/" + digest + ".sock"
+  notch_bridge_socket_path_for_runtime(runtime_root)
 }
 
 ///|
@@ -671,6 +653,8 @@ pub struct DeskHost {
   pub mut notch_active_prog : String
   mut notch_pending_prog : String
   mut notch_msg_seq : Int
+  // (who runs the NotchHost child process: NotchHost when wired; none falls back to the desk worker)
+  mut notch_to : Option[(DeskCmd) -> Unit]
   pub prefs : signals::Signal[DeskPrefs]
   // (the helpers' states and Synchronicity's, as JSON: "" not probed yet)
   pub helpers : signals::Signal[String]
@@ -719,6 +703,7 @@ pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd,
     notch_active_prog: "",
     notch_pending_prog: "",
     notch_msg_seq: 0,
+    notch_to: None,
     prefs: signals::signal(prefs),
     helpers: signals::signal(""),
     synch: signals::signal(""),
@@ -833,7 +818,7 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
         // Fail-closed: if atomic 0600 notch-bridge.json write failed, stop NotchHost and revert toggle.
         self.notch_active_prog = ""
         self.notch_pending_prog = ""
-        let _ = self.worker.send(DeskCmd::NotchStop)
+        self.notch_cmd(DeskCmd::NotchStop)
         let cur = signals::untracked(fn() { self.prefs.get() })
         if cur.show_in_notch {
           let p = DeskPrefs::{ ..cur, show_in_notch: false }
@@ -948,6 +933,7 @@ fn DeskHost::sync_general_prefs_to_model(self : DeskHost, p : DeskPrefs) -> Unit
   set_pref_str("airDropName", p.airdrop_name)
   set_pref("showInNotch", p.show_in_notch)
   set_pref("showComputerUseInNotch", p.show_computer_use_in_notch)
+  set_pref_str("notchSideWidth", clamp_notch_side_width(p.notch_side_width).to_string())
   self.refresh_sleep_guard(at_launch=true)
 }
 
@@ -1023,6 +1009,39 @@ pub fn DeskHost::set_show_computer_use_in_notch(self : DeskHost, on : Bool) -> U
 }
 
 ///|
+/// The NotchHost process run by `f` (`NotchHost` in `notch_host.pion`) from now on; what it says comes back
+/// through `notch_said` (mirroring `airdrop_to` / `airdrop_said` so only one `NotchHost` child process ever runs).
+pub fn DeskHost::notch_to(self : DeskHost, f : (DeskCmd) -> Unit) -> Unit {
+  self.notch_to = Some(f)
+  self.apply_notch_state()
+}
+
+///|
+/// The NotchHost started (`prog`: its program path) or failed (`ok` false: pairing file removed & toggle reverted).
+pub fn DeskHost::notch_said(self : DeskHost, prog : String, ok : Bool) -> Unit {
+  self.heard(DeskEv::NotchResult(prog, ok))
+}
+
+fn DeskHost::notch_cmd(self : DeskHost, cmd : DeskCmd) -> Unit {
+  match self.notch_to {
+    Some(f) => f(cmd)
+    None => { let _ = self.worker.send(cmd) }
+  }
+}
+
+///|
+/// macOS General › Notch width preference: persisted in `desktop-prefs.json` clamped to `[32, 240]`.
+pub fn DeskHost::set_notch_side_width(self : DeskHost, width : Int) -> Unit {
+  let clamped = clamp_notch_side_width(width)
+  let cur = signals::untracked(fn() { self.prefs.get() })
+  if cur.notch_side_width != clamped {
+    let p = DeskPrefs::{ ..cur, notch_side_width: clamped }
+    self.prefs.set(p)
+    self.save("desktop-prefs.json", p.to_json())
+  }
+}
+
+///|
 /// Reconciles NotchHost child process & `<dir>/computer-use/notch-bridge.json` (0600 atomic write) with current
 /// persisted preferences & probed helper path. Called on toggle AND cold-start recovery (`Loaded` / `Probed`).
 pub fn DeskHost::apply_notch_state(self : DeskHost) -> Unit {
@@ -1035,7 +1054,7 @@ pub fn DeskHost::apply_notch_state(self : DeskHost) -> Unit {
     if self.notch_active_prog != "" || self.notch_pending_prog != "" {
       self.notch_active_prog = ""
       self.notch_pending_prog = ""
-      let _ = self.worker.send(DeskCmd::NotchStop)
+      self.notch_cmd(DeskCmd::NotchStop)
     }
     return
   }
@@ -1060,7 +1079,7 @@ pub fn DeskHost::apply_notch_state(self : DeskHost) -> Unit {
     self.notch_msg_seq = self.notch_msg_seq + 1
     let msg_id = "bridge-" + self.notch_msg_seq.to_string()
     let line = notch_bridge_message_line(msg_id, socket_path, self.notch_bridge_token)
-    let _ = self.worker.send(DeskCmd::NotchBridge(prog, line))
+    self.notch_cmd(DeskCmd::NotchBridge(prog, line))
   }
 }
 
@@ -1188,8 +1207,7 @@ pub fn DeskHost::follow_work(self : DeskHost, recording : Bool) -> Unit {
 /// A file saved to Downloads as `name`: its path kept for the menu's "Show in folder" (`downloads` the folder).
 pub fn DeskHost::saved_download(self : DeskHost, downloads : String, name : String) -> Unit {
   if downloads != "" {
-    let sep = if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
-    self.last_download.set(downloads + sep + name)
+    self.last_download.set(download_path(downloads, name, desktop_os()))
   }
 }
 

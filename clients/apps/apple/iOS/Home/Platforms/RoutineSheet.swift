@@ -216,7 +216,7 @@ private struct QuietPlatforms: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     CentralIcon("central-exclamation-triangle", size: 16, relativeTo: .footnote)
                         .foregroundStyle(CommaTheme.attention)
-                    Text("Routines can’t read \(platform.name). Reconnect it in Plugins on the desktop.")
+                    Text("Routines can’t read \(platform.name). Reconnect it in Settings › Plugins.")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }

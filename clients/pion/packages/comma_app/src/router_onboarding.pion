@@ -1,0 +1,542 @@
+// The empty Router chat's task-first onboarding, 1:1 with `RouterOnboardingThread.tsx` and chat-task-dock.css
+// `.comma-router-onboarding*` (#7511): over the composer, in place of the empty thread while the workspace has
+// onboarding tasks (else the empty thread, `fallback`):
+//
+// - a warm first-meeting opening from Comma: its name, then its bubbles clustered beside its mark (the starter set's
+//   greeting, what it can do and the ask to pick; the computer's device and the ask to pick; the week's finds), each
+//   entering in turn (`130ms` apart) unless motion is reduced;
+// - while the week is being read after a platform connected, the connected platforms' marks overlapping without a
+//   border and `router_onboarding_weekly_scanning` shimmering;
+// - one elevated card of rows: the week's recommended tasks (each `Create task`), else the onboarding tasks (each
+//   with its service's mark, its reason, and `Connect <service>`, `Start` or `Try now`; a task signing in shows
+//   Cancel and the note to finish in the browser), and its footer to the apps (`Connect other apps`, `Manage apps`
+//   once one is connected).
+//
+// What the thread keeps and does is the model's (comma_app_state router_onboarding.pion): it is told what moved
+// (`RouterSync`), that it shows (`RouterShown`), and what is chosen.
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (`.comma-router-onboarding__enter`: `comma-router-onboarding-enter 340ms cubic-bezier(0.22, 1, 0.36, 1) both`, from
+// `opacity: 0; transform: translateY(8px) scale(0.985)`, after its `--comma-ob-delay`; none where motion is reduced)
+let ob_enter_ms : Double = 340.0
+
+let ob_enter_rise : Double = 8.0
+
+let ob_enter_scale : Double = 0.985
+
+// (each bubble `index * 130`ms after the first; the cards `lines * 130 + 60`)
+let ob_bubble_step_ms : Double = 130.0
+
+fn ob_enter(v : view::View, delay : Double) -> Unit {
+  let reduced = signals::untracked(fn() { ui::reduced_motion() })
+  let e = comma_ui::Eased::new(if reduced { 1.0 } else { 0.0 })
+  if !reduced {
+    signals::untracked(fn() { e.go(v, 1.0, ob_enter_ms, comma_tokens::ease_surface_smooth_out, delay~) })
+  }
+  let _ = v
+  .alpha(view::Live::By(fn() { e.shown(v) }))
+  .offset(view::Live::By(fn() { (0.0, if ui::reduced_motion() { 0.0 } else { ob_enter_rise * (1.0 - e.shown(v)) }) }))
+  .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { ob_enter_scale + (1.0 - ob_enter_scale) * e.shown(v) } }))
+}
+
+// (the bubbles' left edge: the mark's 24 (`spacing-3xl`) and the gap `md`)
+let ob_indent : Double = comma_tokens::space_3xl + comma_tokens::space_md
+
+// (a mark on its 36 tile (`.comma-router-onboarding__card-icon`): 36 square, `rounded 10px`, bg-primary under a 1px
+// border-secondary ring and `0 1px 2px rgba(16,24,40,.04)` (dark: bg-tertiary, a white 8% ring), its mark 20: the
+// Router's own for `comma`, else the brand's logo (PluginBrandArtwork: `resolveProviderBrandLogo`, else the name's
+// first letter, `text-sm font-semibold uppercase`))
+fn ob_icon_tile(parent : view::View, brand : String, name : String) -> Unit {
+  let _ = parent.box(fn(tile : view::View) -> Unit {
+    let side = 36.0 // `.comma-router-onboarding__card-icon` width/height 36px
+    let _ = tile
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .margin(view::Live::Is((0.0, 1.0, 0.0, 0.0))) // margin-top 1px
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(
+      tile,
+      fn() { comma_tokens::radius_lg },
+      fn() { if comma_ui::is_dark() { comma_ui::colors().bg_tertiary } else { comma_ui::colors().bg_primary } },
+      edge=fn() { (comma_tokens::border_width_default, if comma_ui::is_dark() { 0xFFFFFF14L } else { comma_ui::colors().border_secondary }) }, // rgba(255,255,255,0.08)
+      shadow=fn() { if comma_ui::is_dark() { [] } else { [comma_tokens::ShadowLayer::{ x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: 0x1018280AL }] } }, // 0 1px 2px rgba(16,24,40,.04)
+    )
+    let glyph = 20.0 // `.comma-router-onboarding__card-icon svg` 20px
+    if brand == "comma" {
+      let _ = comma_ui::product_mark_node(tile, side=glyph, ink=fn() { comma_ui::colors().text_primary })
+      return
+    }
+    match comma_ui::brand_logo_node(tile, brand, glyph) {
+      Some(_) => ()
+      None => {
+        let first = ob_initial(name)
+        let _ = words_node(tile, fn() { first }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
+      }
+    }
+  })
+}
+
+// (the name's first letter, upper case: `name.slice(0, 1)` under `uppercase`)
+fn ob_initial(name : String) -> String {
+  if name.length() == 0 {
+    return ""
+  }
+  let c = name.code_unit_at(0)
+  if c >= 97 && c <= 122 {
+    let sb = StringBuilder::new()
+    sb.write_byte((c - 32).to_byte())
+    return sb.to_string()
+  }
+  if c < 128 { name.slice(0, 1).to_string() } else { "" }
+}
+
+// (`.comma-router-onboarding__action` / `__cancel-button`: 30 high, `margin-top 3px`, `0 11px`, `rounded 9px`,
+// bg-primary under a 1px border-primary ring and `0 1px 2px rgba(16,24,40,.05)` (dark: bg-tertiary, a white 14% ring,
+// white 10% under the pointer), `12.5px` medium, one line)
+fn ob_pill(parent : view::View, label : () -> String, ink : () -> Int64, lit : () -> Bool) -> view::View {
+  parent.box(fn(p : view::View) -> Unit {
+    let _ = p
+    .height(view::Live::Is(Some(30.0))) // height 30px
+    .shrink(view::Live::Is(0.0))
+    .margin(view::Live::Is((0.0, 3.0, 0.0, 0.0))) // margin-top 3px
+    .padding(view::Live::Is((11.0, 0.0, 11.0, 0.0))) // padding 0 11px
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(
+      p,
+      fn() { 9.0 }, // border-radius 9px
+      fn() { if comma_ui::is_dark() { if lit() { 0xFFFFFF1AL } else { comma_ui::colors().bg_tertiary } } else { comma_ui::colors().bg_primary } },
+      edge=fn() { (comma_tokens::border_width_default, if comma_ui::is_dark() { 0xFFFFFF24L } else { comma_ui::colors().border_primary }) }, // rgba(255,255,255,0.14)
+      shadow=fn() {
+        if comma_ui::is_dark() { [] } else if lit() { [comma_tokens::ShadowLayer::{ x: 0.0, y: 2.0, blur: 4.0, spread: 0.0, color: 0x10182814L }] } else { [comma_tokens::ShadowLayer::{ x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: 0x1018280DL }] }
+      }, // 0 1px 2px rgba(16,24,40,.05); hover 0 2px 4px rgba(16,24,40,.08)
+    )
+    let _ = words_node(p, label, role_of(12.5, 12.5), ink, weight=comma_tokens::weight_medium, max_lines=1) // 12.5px, line-height 1
+  })
+}
+
+// (a row's words: `.comma-router-onboarding__card-body` (`gap 2px`, growing): the title text-sm medium primary at 1.38,
+// the reason text-xs tertiary at 1.42)
+fn ob_card_body(parent : view::View, title : String, reason : () -> String) -> Unit {
+  let _ = parent.box(fn(body : view::View) -> Unit {
+    let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+    let _ = words_node(body, fn() { title }, role_of(comma_tokens::type_small.size, comma_tokens::type_small.size * 1.38), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+    body.show(fn() { reason() != "" }, fn(r : view::View) -> Unit {
+      let _ = r.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(r, reason, role_of(comma_tokens::type_mini.size, comma_tokens::type_mini.size * 1.42), fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    }, at_once=true)
+  })
+}
+
+// (`.comma-router-onboarding__card-button` / `__card-head`: a row, `align-items: flex-start`, `gap 12px`,
+// `padding 11px 12px`)
+fn ob_row_look(r : view::View) -> Unit {
+  let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((12.0, 11.0, 12.0, 11.0))) // padding 11px 12px
+}
+
+// One row of the card (`.comma-router-onboarding__card`): `rounded 14px`, bg-secondary under the pointer (dark white
+// 4%), a hairline over it from 60 in to 12 short (border-tertiary at 70%), gone beside a row pointed at or signing in.
+struct ObRow {
+  node : view::View
+  hot : () -> Bool
+}
+
+fn ob_rows_divider(row : view::View, before : Option[ObRow], me : () -> Bool) -> Unit {
+  match before {
+    None => ()
+    Some(b) => {
+      let _ = row.box(fn(line : view::View) -> Unit {
+        let _ = line
+        .over(view::Live::Is(true), edges=(Some(60.0), Some(0.0), Some(12.0), None)) // left 60px, top 0, right 12px
+        .height(view::Live::Is(Some(comma_tokens::border_width_default)))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() { comma_ui::colors().border_tertiary }))
+        .alpha(view::Live::By(fn() { if me() || (b.hot)() { 0.0 } else { 0.7 } })) // opacity 0.7
+      })
+    }
+  }
+}
+
+fn ob_row_face(row : view::View, hot : () -> Bool, authorizing : () -> Bool) -> Unit {
+  comma_ui::face(
+    row,
+    fn() { 14.0 }, // border-radius 14px
+    fn() {
+      if authorizing() {
+        if comma_ui::is_dark() { 0xFFFFFF0BL } else { comma_ui::colors().bg_secondary } // rgba(255,255,255,0.045)
+      } else if hot() {
+        if comma_ui::is_dark() { 0xFFFFFF0AL } else { comma_ui::colors().bg_secondary } // rgba(255,255,255,0.04)
+      } else {
+        0L
+      }
+    },
+    edge=fn() { (comma_tokens::border_width_default, if !authorizing() { 0L } else if comma_ui::is_dark() { 0xFFFFFF1AL } else { comma_ui::colors().border_secondary }) },
+  )
+}
+
+fn ob_line(lines : Array[String], i : Int) -> String {
+  if i < lines.length() { lines[i] } else { "" }
+}
+
+fn ob_speaker() -> String {
+  // (ConversationView.tsx gives the thread no `assistantName`: `assistantName?.trim() || "Comma"`)
+  "Comma"
+}
+
+// The opening's lines as the thread says them (`introLines`).
+fn ob_intro_lines(m : comma_app_state::AppModel) -> Array[String] {
+  if m.router_recommended().length() > 0 {
+    return [msg("router_onboarding_weekly_found"), msg("router_onboarding_weekly_pick")]
+  }
+  match m.router_onboarding_tasks() {
+    Some(t) if t.source == "computer" =>
+      [
+        if t.device_name != "" { msg("router_onboarding_computer", args=[("device", t.device_name)]) } else { msg("router_onboarding_computer_generic") },
+        msg("router_onboarding_computer_pick"),
+      ]
+    _ => [msg("router_onboarding_greeting", args=[("assistant", ob_speaker())]), msg("router_onboarding_value"), msg("router_onboarding_pick")]
+  }
+}
+
+///|
+/// The empty Router chat in `parent`: the task-first onboarding while there are tasks to show, else `fallback` (the
+/// empty thread). It tells the model it shows while it is there, and what moved for it as the plugins, the Routines
+/// or the tasks change.
+pub fn router_onboarding_thread(parent : view::View, m : comma_app_state::AppModel, fallback : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(host : view::View) -> Unit {
+    // (it takes the room the chat's column gives, never more: what it shows never widens the column or moves Home's
+    // rails)
+    let _ = host.fill().min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+    // (mounted: it shows; let go: it no longer does)
+    // (told after the node is made: a dispatch never runs while nodes are being made)
+    let _ = ui::after(host, 0.0, fn() {
+      m.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterShown(true)))
+      m.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterSync))
+    })
+    let _ = host.owns(fn() { m.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterShown(false))) })
+    // (what the thread's effects read: told once each time it moves)
+    let inputs = host.memo_by(fn() {
+      let ps = m.connected_platforms()
+      let ids : Array[String] = []
+      for p in ps {
+        ids.push(p.id)
+      }
+      let f = m.recommendations.get()
+      let pending = m.router_onboarding.get().pending_task
+      let missing = match m.router_onboarding_tasks() {
+        Some(t) => {
+          let mut n = 0
+          for x in t.tasks {
+            if m.onboarding_missing(x).is_some() {
+              n += 1
+            }
+          }
+          n
+        }
+        None => -1
+      }
+      (m.ui.workspace_id.get(), m.onboarding_holds(), ids, f.workspace + "|" + f.state + "|" + f.discovering.to_string() + "|" + f.refreshing.to_string(), m.router_recommended().length(), pending, missing)
+    }, fn(a, b) { a == b })
+    host.reacts(inputs, fn(_) { m.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterSync)) }, at_start=false)
+    // (with the workspace's tasks read: a server that answers none (one without `onboarding/tasks`) keeps the empty
+    // thread, its week's recommendations staying on Home's deck)
+    host.switch_by(fn() { m.router_onboarding_tasks().is_some() }, fn(body : view::View, on : Bool) -> Unit {
+      let _ = body.fill().min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
+      if on {
+        router_onboarding_body(body, m)
+      } else {
+        fallback(body)
+      }
+    })
+  })
+}
+
+// (`.comma-router-onboarding`: a column, `gap md`, 100% to at most 620, centred, `padding 3xl xl`; hidden and not
+// pointable while the desktop onboarding holds the chat)
+fn router_onboarding_body(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = parent.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col
+    .width(view::Live::Is(Some(620.0))) // max-width 620px
+    .shrink(view::Live::Is(1.0))
+    .min_width(view::Live::Is(Some(0.0)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl)))
+    .alpha(view::Live::By(fn() { if m.onboarding_holds() { 0.0 } else { 1.0 } }))
+    .points(view::Live::By(fn() { !m.onboarding_holds() }))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="router-onboarding"))))
+    let lines = col.memo_by(fn() { ob_intro_lines(m) }, fn(a, b) { a == b })
+    // (`.comma-router-onboarding__thread`: a column, `gap xs`)
+    let _ = col.box(fn(thread : view::View) -> Unit {
+      let _ = thread.gap(view::Live::Is(comma_tokens::space_xs))
+      // (`__speaker`: `padding-left 3xl + md + 14px`, text-xs medium tertiary)
+      let _ = thread.box(fn(sp : view::View) -> Unit {
+        let _ = sp.padding(view::Live::Is((ob_indent + 14.0, 0.0, 0.0, 0.0))) // + 14px
+        ob_enter(sp, 0.0)
+        let _ = words_node(sp, ob_speaker, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+      })
+      // (`__bubbles`: a row, `align-items: flex-end`, `gap md`: the mark (`margin-bottom 2px`), the bubbles' column)
+      let _ = thread.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = row.box(fn(av : view::View) -> Unit {
+          let side = comma_tokens::space_3xl
+          let _ = av.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_xxs)))
+          ob_enter(av, 40.0) // enterStyle(40)
+          sender_face(av, 1, "", "")
+        })
+        // (`__bubble-stack`: a column, items at the start, `gap 4px`)
+        let _ = row.box(fn(stack : view::View) -> Unit {
+          let _ = stack.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xs))
+          stack.switch_by(fn() { lines().length() }, fn(s : view::View, n : Int) -> Unit {
+            let _ = s.lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xs))
+            for i in 0..<n {
+              let idx = i
+              let last = i == n - 1
+              let _ = s.box(fn(b : view::View) -> Unit {
+                // (`__bubble`: at most 440, `padding 9px 14px`, `rounded 18px` (the last `6px` at its bottom left),
+                // markdown-bg-message, markdown-text-primary, text-sm at 1.48)
+                let _ = b
+                .max_width(view::Live::Is(Some(440.0))) // max-width 440px
+                .shrink(view::Live::Is(1.0))
+                .padding(view::Live::Is((14.0, 9.0, 14.0, 9.0))) // padding 9px 14px
+                .corners(view::Live::Is(Some((18.0, 18.0, 18.0, if last { 6.0 } else { 18.0 })))) // 18px; last bottom-left 6px
+                .ground(view::Live::By(fn() { comma_ui::colors().markdown_bg_message }))
+                .says(view::Live::By(fn() { Some(view::said(view::Role::Text, label=ob_line(lines(), idx))) }))
+                ob_enter(b, idx.to_double() * ob_bubble_step_ms)
+                let _ = words_node(b, fn() { ob_line(lines(), idx) }, role_of(comma_tokens::type_small.size, comma_tokens::type_small.size * 1.48), fn() { comma_ui::colors().markdown_text_primary }, wrap=true)
+              })
+            }
+          })
+        })
+      })
+    })
+    let card_delay = fn() { lines().length().to_double() * ob_bubble_step_ms + 60.0 }
+    // (`__scanning`: the connected platforms' marks and the shimmering words, `xs` under the bubbles' edge)
+    col.show(fn() { m.router_scanning() }, fn(sc : view::View) -> Unit {
+      router_onboarding_scanning(sc, m)
+      let d = signals::untracked(card_delay) - 50.0
+      ob_enter(sc, if d < 180.0 { 180.0 } else { d }) // Math.max(180, cardDelayMs - 50)
+    }, at_once=true)
+    let _ = col.box(fn(group : view::View) -> Unit {
+      router_onboarding_card(group, m)
+      ob_enter(group, signals::untracked(card_delay))
+    })
+  })
+}
+
+// (`.comma-router-onboarding__scanning`: inline, `gap 8px`, `margin-left 3xl + md`, `padding 2px 0`: up to four marks,
+// 22 round, bg-primary (dark bg-tertiary) in a 1px border-primary ring with a 1.5px bg-primary halo, each `-6px` over
+// the one before, their logos 12; the words `13px/18px`, `.comma-shiny-text`: text-quaternary toward text-primary as
+// its band crosses)
+fn router_onboarding_scanning(sc : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = sc
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .gap(view::Live::Is(comma_tokens::space_md))
+  .margin(view::Live::Is((ob_indent, 0.0, 0.0, 0.0)))
+  .padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs)))
+  .says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("router_onboarding_weekly_scanning")))))
+  let _ = sc.box(fn(logos : view::View) -> Unit {
+    let _ = logos.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+    logos.switch_by(fn() { let ps = m.connected_platforms(); let out : Array[comma_app_state::ConnectedPlatform] = []; for p in ps { if out.length() < 4 { out.push(p) } }; out }, fn(row : view::View, ps : Array[comma_app_state::ConnectedPlatform]) -> Unit {
+      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      for i, p in ps {
+        let halo = 1.5 // 0 0 0 1.5px var(--color-bg-primary)
+        let side = 22.0 // width/height 22px
+        let _ = row.box(fn(ring : view::View) -> Unit {
+          let _ = ring
+          .width(view::Live::Is(Some(side + 2.0 * halo)))
+          .height(view::Live::Is(Some(side + 2.0 * halo)))
+          .shrink(view::Live::Is(0.0))
+          .margin(view::Live::Is((if i == 0 { -halo } else { -6.0 - 2.0 * halo }, -halo, 0.0, -halo))) // :not(:first-child) margin-left -6px
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          comma_ui::face(ring, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_primary })
+          let _ = ring.box(fn(dot : view::View) -> Unit {
+            let _ = dot.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            comma_ui::face(dot, fn() { comma_tokens::radius_full }, fn() { if comma_ui::is_dark() { comma_ui::colors().bg_tertiary } else { comma_ui::colors().bg_primary } }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+            match comma_ui::brand_logo_node(dot, p.brand, 12.0) { // svg 12px
+              Some(_) => ()
+              None => {
+                let first = ob_initial(p.name)
+                let _ = words_node(dot, fn() { first }, comma_tokens::type_micro, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
+              }
+            }
+          })
+        })
+      }
+    })
+  })
+  let _ = sc.box(fn(w : view::View) -> Unit {
+    let _ = w.words(view::Live::By(fn() { msg("router_onboarding_weekly_scanning") }), look=comma_ui::words_in(role_of(13.0, 18.0), max_lines=1)) // 13px / 18px
+    let _ = w.ink(view::Live::By(fn() { shine_ink(w, fn() { true }) }))
+  })
+}
+
+// (`.comma-router-onboarding__card-group`: `margin-left 3xl + md`, `rounded 20px`, bg-primary under a 1px
+// border-secondary ring, `0 1px 2px rgba(16,24,40,.04)` and `0 10px 24px -16px rgba(16,24,40,.14)` (dark:
+// bg-secondary, a white 10% ring, `0 14px 30px -18px rgba(0,0,0,.6)`), clipped)
+fn router_onboarding_card(group : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = group.margin(view::Live::Is((ob_indent, 0.0, 0.0, 0.0))).clips(view::Live::Is(true))
+  comma_ui::face(
+    group,
+    fn() { comma_tokens::radius_3xl },
+    fn() { if comma_ui::is_dark() { comma_ui::colors().bg_secondary } else { comma_ui::colors().bg_primary } },
+    edge=fn() { (comma_tokens::border_width_default, if comma_ui::is_dark() { comma_tokens::palette_alpha_white10 } else { comma_ui::colors().border_secondary }) },
+    shadow=fn() {
+      if comma_ui::is_dark() {
+        [comma_tokens::ShadowLayer::{ x: 0.0, y: 14.0, blur: 30.0, spread: -18.0, color: 0x00000099L }] // 0 14px 30px -18px rgba(0,0,0,.6)
+      } else {
+        [
+          comma_tokens::ShadowLayer::{ x: 0.0, y: 1.0, blur: 2.0, spread: 0.0, color: 0x1018280AL }, // 0 1px 2px rgba(16,24,40,.04)
+          comma_tokens::ShadowLayer::{ x: 0.0, y: 10.0, blur: 24.0, spread: -16.0, color: 0x10182824L }, // 0 10px 24px -16px rgba(16,24,40,.14)
+        ]
+      }
+    },
+  )
+  // (`.comma-router-onboarding__cards`: a column, `padding 6px`)
+  let _ = group.box(fn(list : view::View) -> Unit {
+    let _ = list.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+    // (rows made again only as what they show changes)
+    let recs = list.memo_by(fn() { m.router_recommended() }, fn(a, b) { a == b })
+    let tasks = list.memo_by(fn() { match m.router_onboarding_tasks() { Some(t) => t.tasks; None => [] } }, fn(a, b) { a == b })
+    list.switch_by(fn() { recs().length() > 0 }, fn(rows : view::View, showing_recs : Bool) -> Unit {
+      if showing_recs {
+        rows.switch_by(recs, fn(rs : view::View, items : Array[comma_app_state::RecommendedTask]) -> Unit {
+          let mut before : Option[ObRow] = None
+          for it in items {
+            before = Some(ob_recommended_row(rs, m, it, before))
+          }
+        })
+      } else {
+        rows.switch_by(tasks, fn(rs : view::View, items : Array[comma_app_state::OnboardingTask]) -> Unit {
+          let mut before : Option[ObRow] = None
+          for t in items {
+            before = Some(ob_task_row(rs, m, t, before))
+          }
+        })
+      }
+    })
+  })
+  // (`__footer`: a 1px border-tertiary rule over it; its button the full width, `padding 11px 18px`, text-secondary
+  // `13px` medium at 1.35 (text-primary on bg-secondary under the pointer; dark white 4%), the chevron 15 quaternary)
+  let _ = group.box(fn(foot : view::View) -> Unit {
+    let _ = foot.box(fn(rule : view::View) -> Unit {
+      let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_default))).ground(view::Live::By(fn() { comma_ui::colors().border_tertiary }))
+    })
+    let label = fn() { if m.connected_platforms().length() > 0 { msg("router_onboarding_manage_apps") } else { msg("router_onboarding_connect_other") } }
+    let _ = plain_button(foot, label, fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins))) }, fn(b : view::View) {
+      let lit = fn() { comma_ui::lit(b, fn() { true }) }
+      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((18.0, 11.0, 18.0, 11.0))) // padding 11px 18px
+      let _ = b.ground(view::Live::By(fn() { if !lit() { 0L } else if comma_ui::is_dark() { 0xFFFFFF0AL } else { comma_ui::colors().bg_secondary } }))
+      let _ = b.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0))
+        let _ = words_node(w, label, role_of(13.0, 13.0 * 1.35), fn() { if lit() { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary } }, weight=comma_tokens::weight_medium) // 13px, line-height 1.35
+      })
+      let _ = comma_ui::icon_node(b, comma_icons::outlined_chevron_right_small, 15.0, fn() { comma_ui::colors().text_quaternary }) // 15px
+    }, hover_ground=false)
+  })
+}
+
+fn ob_recommended_row(rs : view::View, m : comma_app_state::AppModel, it : comma_app_state::RecommendedTask, before : Option[ObRow]) -> ObRow {
+  let hot_ref : signals::Ref[() -> Bool] = signals::ref_new(fn() { false })
+  let node = rs.box(fn(row : view::View) -> Unit {
+    let _ = plain_button(row, fn() { it.title }, fn() { m.act(comma_app_state::AppAction::SendTo("home", it.prompt)) }, fn(b : view::View) {
+      let hot = fn() { comma_ui::lit(b, fn() { true }) }
+      hot_ref.v = hot
+      ob_row_face(row, hot, fn() { false })
+      ob_row_look(b)
+      ob_icon_tile(b, if it.app_id != "" { it.app_id } else { it.brand }, it.title)
+      ob_card_body(b, it.title, fn() { it.subtitle })
+      let _ = ob_pill(b, fn() { msg("router_onboarding_create_task") }, fn() { comma_ui::colors().text_primary }, hot)
+    }, hover_ground=false)
+    ob_rows_divider(row, before, fn() { (hot_ref.v)() })
+  })
+  ObRow::{ node, hot: fn() { (hot_ref.v)() } }
+}
+
+fn ob_task_row(rs : view::View, m : comma_app_state::AppModel, t : comma_app_state::OnboardingTask, before : Option[ObRow]) -> ObRow {
+  let hot_ref : signals::Ref[() -> Bool] = signals::ref_new(fn() { false })
+  let authorizing = fn() { m.router_onboarding.get().pending_task == t.id && m.onboarding_missing(t).is_some() }
+  let node = rs.box(fn(row : view::View) -> Unit {
+    ob_row_face(row, fn() { (hot_ref.v)() }, authorizing)
+    row.switch_by(authorizing, fn(r : view::View, auth : Bool) -> Unit {
+      if auth {
+        // (`__card-row`: the head with Cancel, then the note under the words' column (`padding 0 12px 12px 60px`))
+        let missing = signals::untracked(fn() { m.onboarding_missing(t) }).unwrap_or(comma_app_state::OnboardingTaskPlugin::{ id: "", name: "", brand: "", installed: false })
+        let _ = r.box(fn(head : view::View) -> Unit {
+          ob_row_look(head)
+          ob_icon_tile(head, t.brand, t.title)
+          ob_card_body(head, t.title, fn() { ob_task_subtitle(m, t) })
+          let _ = plain_button(head, fn() { msg("router_onboarding_cancel") }, fn() { m.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterCancel)) }, fn(cb : view::View) {
+            let lit = fn() { comma_ui::lit(cb, fn() { true }) }
+            let _ = ob_pill(cb, fn() { msg("router_onboarding_cancel") }, fn() { if lit() { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary } }, fn() { false })
+          }, hover_ground=false)
+        })
+        let _ = r.box(fn(bar : view::View) -> Unit {
+          let _ = bar.padding(view::Live::Is((60.0, 0.0, 12.0, 12.0))) // padding 0 12px 12px 60px
+          let _ = words_node(bar, fn() { msg("router_onboarding_authorizing", args=[("service", missing.name)]) }, role_of(comma_tokens::type_mini.size, comma_tokens::type_mini.size * 1.45), fn() { comma_ui::colors().text_secondary }, wrap=true)
+        })
+        hot_ref.v = fn() { false }
+      } else {
+        let _ = plain_button(r, fn() { t.title }, fn() { m.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterChoose(t.id))) }, fn(b : view::View) {
+          let hot = fn() { comma_ui::lit(b, fn() { true }) }
+          hot_ref.v = hot
+          ob_row_look(b)
+          ob_icon_tile(b, t.brand, t.title)
+          ob_card_body(b, t.title, fn() { ob_task_subtitle(m, t) })
+          let _ = ob_pill(b, fn() { ob_task_action(m, t) }, fn() { comma_ui::colors().text_primary }, hot)
+        }, hover_ground=false)
+      }
+    })
+    ob_rows_divider(row, before, fn() { (hot_ref.v)() || authorizing() })
+  })
+  ObRow::{ node, hot: fn() { (hot_ref.v)() || authorizing() } }
+}
+
+// (`serviceLabel`: the missing app's name, else every app's joined by ` & `)
+fn ob_service_label(m : comma_app_state::AppModel, t : comma_app_state::OnboardingTask) -> String {
+  match m.onboarding_missing(t) {
+    Some(p) => p.name
+    None => {
+      let names : Array[String] = []
+      for p in t.required {
+        names.push(p.name)
+      }
+      names.join(" & ")
+    }
+  }
+}
+
+// (`subtitle`: the reason, else the apps' names once they are all connected)
+fn ob_task_subtitle(m : comma_app_state::AppModel, t : comma_app_state::OnboardingTask) -> String {
+  if t.reason != "" {
+    t.reason
+  } else if t.required.length() > 0 && m.onboarding_missing(t).is_none() {
+    ob_service_label(m, t)
+  } else {
+    ""
+  }
+}
+
+// (`actionLabel`)
+fn ob_task_action(m : comma_app_state::AppModel, t : comma_app_state::OnboardingTask) -> String {
+  if t.required.length() == 0 {
+    msg("router_onboarding_no_app")
+  } else {
+    match m.onboarding_missing(t) {
+      Some(p) => msg("router_onboarding_requires", args=[("service", p.name)])
+      None => msg("router_onboarding_ready", args=[("service", ob_service_label(m, t))])
+    }
+  }
+}

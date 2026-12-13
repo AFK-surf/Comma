@@ -458,6 +458,7 @@ test "Home revisit e2e: Home (4 cards) -> Tasks -> Home never empties, never fir
   settle()
   t.run_shown(300.0)
   debug_assert(br_feed_items(m) == 4 && br_confetti_count(t) == 0, "4 cards updated, 0 confetti")
+  br_open_reel(t, m)
   debug_assert(r2_card_visible(t), "A card present before switching")
   // Switch WS A (4 cards) -> empty WS B: old cards cleared immediately, 0 confetti.
   b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_b")))
@@ -542,6 +543,28 @@ test "Home revisit e2e: background refresh delivering 0-card fresh snapshot in s
   ui::set_reduced_motion(None)
 }
 
+fn br_open_reel(t : ui::Tester, m : comma_app_state::AppModel) -> Unit {
+  if t.query(view::Role::Dialog, label="Decisions") is Some(_) {
+    return
+  }
+  let sub = comma_app::greeting_subtitle(m)
+  if sub != "" && t.query(view::Role::Button, label=sub) is Some(_) {
+    t.click(view::Role::Button, label=sub)
+    t.run_shown(300.0)
+    return
+  }
+  let pill = comma_app::msg("home_deck_title")
+  if t.query(view::Role::Button, label=pill) is None {
+    let collapse = comma_app::msg("home_collapse_panel", args=[("panel", comma_app::msg("home_greet_panel"))])
+    if t.query(view::Role::Button, label=collapse) is Some(_) {
+      t.click(view::Role::Button, label=collapse)
+      t.run_shown(500.0)
+    }
+  }
+  t.click(view::Role::Button, label=pill)
+  t.run_shown(300.0)
+}
+
 fn r2_card_visible(t : ui::Tester) -> Bool {
   for d in t.drawn() {
     if d.alpha > 0.0 && d.words == "Card 1" { return true }
@@ -585,6 +608,7 @@ test "R3 bridge edited card switch B item-2" {
   debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, "{\"state\":\"fresh\",\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Etc/UTC\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":1,\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[],\"summary\":[],\"cards\":[{\"id\":\"slack\",\"title\":\"Slack\",\"template\":\"text-list@1\",\"fallbackText\":\"Slack\",\"sourceIds\":[\"conn_1\"],\"items\":[{\"id\":\"item-1\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/A\",\"label\":\"Card A\",\"sourceId\":\"conn_1\",\"brief\":{\"deliveryMode\":\"send\",\"understanding\":\"Review A\",\"options\":[{\"label\":\"Reply\",\"draft\":\"Draft A\",\"effect\":\"reply\"}]}}}]}]}]}}"), "load A")
   settle()
   t.run_shown(400.0)
+  br_open_reel(t, b.model)
   let label = comma_app::msg("home_review_brief_draft_label")
   t.click(view::Role::TextField, label~)
   t.key(ui::key_code_text_end)
@@ -597,6 +621,7 @@ test "R3 bridge edited card switch B item-2" {
   debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_b/recommendations", 200, "{\"state\":\"fresh\",\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Etc/UTC\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":1,\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[],\"summary\":[],\"cards\":[{\"id\":\"slack\",\"title\":\"Slack\",\"template\":\"text-list@1\",\"fallbackText\":\"Slack\",\"sourceIds\":[\"conn_1\"],\"items\":[{\"id\":\"item-2\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/B\",\"label\":\"Card B\",\"sourceId\":\"conn_1\",\"brief\":{\"deliveryMode\":\"send\",\"understanding\":\"Review B\",\"options\":[{\"label\":\"Reply\",\"draft\":\"Draft B\",\"effect\":\"reply\"}]}}}]}]}]}}"), "load B")
   settle()
   t.run_shown(400.0)
+  br_open_reel(t, b.model)
   let shown = t.get(view::Role::TextField, label~).value
   debug_assert(shown == "Draft B", "B editor actually contains [" + shown + "]")
   t.dispose()
@@ -639,6 +664,7 @@ test "R3 bridge edited card switch B item-1" {
   debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, "{\"state\":\"fresh\",\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Etc/UTC\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":1,\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[],\"summary\":[],\"cards\":[{\"id\":\"slack\",\"title\":\"Slack\",\"template\":\"text-list@1\",\"fallbackText\":\"Slack\",\"sourceIds\":[\"conn_1\"],\"items\":[{\"id\":\"item-1\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/A\",\"label\":\"Card A\",\"sourceId\":\"conn_1\",\"brief\":{\"deliveryMode\":\"send\",\"understanding\":\"Review A\",\"options\":[{\"label\":\"Reply\",\"draft\":\"Draft A\",\"effect\":\"reply\"}]}}}]}]}]}}"), "load A")
   settle()
   t.run_shown(400.0)
+  br_open_reel(t, b.model)
   let label = comma_app::msg("home_review_brief_draft_label")
   t.click(view::Role::TextField, label~)
   t.key(ui::key_code_text_end)
@@ -651,6 +677,7 @@ test "R3 bridge edited card switch B item-1" {
   debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_b/recommendations", 200, "{\"state\":\"fresh\",\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Etc/UTC\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":1,\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[],\"summary\":[],\"cards\":[{\"id\":\"slack\",\"title\":\"Slack\",\"template\":\"text-list@1\",\"fallbackText\":\"Slack\",\"sourceIds\":[\"conn_1\"],\"items\":[{\"id\":\"item-1\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/B\",\"label\":\"Card B\",\"sourceId\":\"conn_1\",\"brief\":{\"deliveryMode\":\"send\",\"understanding\":\"Review B\",\"options\":[{\"label\":\"Reply\",\"draft\":\"Draft B\",\"effect\":\"reply\"}]}}}]}]}]}}"), "load B")
   settle()
   t.run_shown(400.0)
+  br_open_reel(t, b.model)
   let shown = t.get(view::Role::TextField, label~).value
   debug_assert(shown == "Draft B", "B editor actually contains [" + shown + "]")
   t.dispose()
@@ -694,7 +721,8 @@ test "R4 review: empty refresh through bridge does not replay completed animatio
   debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, br_rec_envelope(1, 1)), "initial one card")
   settle()
   t.run_shown(400.0)
-  let mark = t.get(view::Role::Button, label="Mark as done").rect
+  br_open_reel(t, m)
+  let mark = t.get(view::Role::Button, label=comma_app::msg("home_deck_action_done")).rect
   t.tap(mark.0 + mark.2 / 2.0, mark.1 + mark.3 / 2.0)
   settle()
   settle()
@@ -756,6 +784,7 @@ fn r8_offhome_rows(state : String) -> (Int, Int, Bool, Bool) {
   settle()
   t.run_shown(400.0)
   debug_assert(br_feed_items(m) == 4, "four shown")
+  br_open_reel(t, m)
   t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
   settle()
   debug_assert(host.has_request("POST", path + "/refresh"), "refresh dispatched by actual click")
@@ -767,6 +796,7 @@ fn r8_offhome_rows(state : String) -> (Int, Int, Bool, Bool) {
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   settle()
   t.run_shown(250.0)
+  br_open_reel(t, m)
   let core_feed = routines_feed(host.core.recommendations())
   let core = core_feed.cards[0].items.length()
   let rows = br_feed_items(m)
@@ -828,6 +858,7 @@ fn r9_return_screen(refused : Bool, retry~ : Bool = false, click_before_reply~ :
   debug_assert(host.respond("GET", path, 200, initial), "initial briefing")
   settle()
   t.run_shown(400.0)
+  br_open_reel(t, m)
   t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
   settle()
   debug_assert(host.has_request("POST", path + "/refresh"), "manual refresh pending")
@@ -869,6 +900,7 @@ fn r9_return_screen(refused : Bool, retry~ : Bool = false, click_before_reply~ :
     }
     settle()
     t.run_shown(300.0)
+    br_open_reel(t, m)
     let mut said = false
     for d in t.drawn() {
       if d.alpha > 0.0 && d.words == comma_app::msg("recommendations_rate_limited") { said = true }
@@ -902,6 +934,7 @@ fn r9_return_screen(refused : Bool, retry~ : Bool = false, click_before_reply~ :
       }
       settle()
       t.run_shown(300.0)
+      br_open_reel(t, m)
       let mut said = false
       for d in t.drawn() {
         if d.alpha > 0.0 && d.words == comma_app::msg("recommendations_rate_limited") { said = true }
@@ -912,6 +945,7 @@ fn r9_return_screen(refused : Bool, retry~ : Bool = false, click_before_reply~ :
     }
     settle()
     t.run_shown(300.0)
+    br_open_reel(t, m)
     let core_busy = host.core.recommendations().refreshing
     let model_busy = m.recommendations.get().refreshing
     t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
@@ -925,6 +959,7 @@ fn r9_return_screen(refused : Bool, retry~ : Bool = false, click_before_reply~ :
     debug_assert(host.respond("GET", path, 200, initial), "current data")
     if click_before_reply {
       t.run_shown(300.0)
+      br_open_reel(t, m)
       t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
       settle()
       let mut posts = 0
@@ -937,6 +972,7 @@ fn r9_return_screen(refused : Bool, retry~ : Bool = false, click_before_reply~ :
     settle()
     if retry {
       t.run_shown(300.0)
+      br_open_reel(t, m)
       t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
       settle()
       debug_assert(host.core.recommendations().refreshing && !host.has_request("POST", path + "/refresh"), "refresh stays disabled while 429 refusal reread is in flight")
@@ -985,6 +1021,7 @@ fn r9_return_screen(refused : Bool, retry~ : Bool = false, click_before_reply~ :
   }
   settle()
   t.run_shown(500.0)
+  br_open_reel(t, m)
   let rows = br_feed_items(m)
   let mut visible = false
   for d in t.drawn() {

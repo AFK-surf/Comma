@@ -1317,6 +1317,7 @@ defmodule SalixIM.ProviderConnects do
             attrs["inbound_event_not_before_ms"]
           )
           |> put_inbound_tasks(inbound_tasks)
+          |> maybe_put_slack_auto_join(attrs["auto_join_public_channels"])
 
         with :ok <-
                ProviderIdentity.reserve_provider("slack", app_id, tenant_id, group_id, connect_id),

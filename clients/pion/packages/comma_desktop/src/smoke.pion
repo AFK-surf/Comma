@@ -597,7 +597,7 @@ pub fn smoke(w : World, url : String) -> Int {
   let quit_ms = (clock_monotonic_us() - quit_start) / 1000L
   // The desktop host's own steps (smoke_host.pion).
   let found : Array[(String, String)] = []
-  smoke_host(w, mark, failures, found)
+  smoke_host(w, mark, failures, found, resources=resources_dir(w))
   let ok_cancel = ends_within(reset_ends, reset_conns.length(), 200L)
   for d in reset_ends {
     if d > cancel_ms {

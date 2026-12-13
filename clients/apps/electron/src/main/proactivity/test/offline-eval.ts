@@ -188,7 +188,7 @@ export const replayCaseSchema = z
 export type ReplayCase = z.infer<typeof replayCaseSchema>;
 
 /** Abstentions that mean the ranker did not answer usefully in time (a timeout, a skip or a yield). */
-const TIMEOUT_REASONS = new Set(["t1_no_answer", "t1_late", "t1_budget"]);
+const TIMEOUT_REASONS = new Set(["t1_no_answer", "t1_timeout", "t1_late", "t1_budget"]);
 
 function wilson(successes: number, total: number): [number, number] | null {
   if (total === 0) return null;

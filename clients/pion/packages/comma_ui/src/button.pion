@@ -237,6 +237,7 @@ pub fn button_node(
   words? : comma_tokens::TypeRole,
   icon_side? : Double,
   words_shown? : () -> String,
+  corner? : Double,
   spins~ : Bool = false,
 ) -> view::View {
   let is_disabled = match disabled {
@@ -248,7 +249,7 @@ pub fn button_node(
   let glyph = icon_side.unwrap_or(size.icon())
   let role = words.unwrap_or(size.type_role())
   let link = is_link(hierarchy)
-  let corner = if icon_only { comma_tokens::radius_sm } else { comma_tokens::radius_md }
+  let corner = corner.unwrap_or(if icon_only { comma_tokens::radius_sm } else { comma_tokens::radius_md })
   let build_btn = fn(host : view::View) -> view::View {
     headless::button(host, label, fn(_v : view::View) { press() }, disabled=is_disabled, fn(v : view::View, _b : headless::Button) -> Unit {
       if full_width {
@@ -340,7 +341,13 @@ pub fn button_node(
         let pad = if icon_only { size.icon_only_pad() } else { size.pad() }
         // (`compact`: a caller's `h-auto px-… py-…`: as tall as its words and that padding)
         match compact {
-          Some((px, py)) => { let _ = v.padding(view::Live::Is((px, py, px, py))) }
+          Some((px, py)) => {
+            let _ = v.padding(view::Live::Is((px, py, px, py)))
+            match height {
+              Some(h) => { let _ = v.height(view::Live::Is(Some(h))) }
+              None => ()
+            }
+          }
           None => {
             let _ = v.height(view::Live::Is(Some(height.unwrap_or(size.height()))))
             let _ = v.padding(view::Live::Is((pad, 0.0, pad, 0.0)))

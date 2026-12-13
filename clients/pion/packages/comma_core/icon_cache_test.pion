@@ -1,0 +1,239 @@
+// Regression tests for Bug 2: local persistent cache for workspace icons and avatars in comma_core.
+
+import "comma_protocol"
+
+fn ic_mx(c : ChatMoreCmd) -> CoreCmd {
+  CoreCmd::ChatMore(c)
+}
+
+fn ic_count_prefix(h : FakeHost, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for s in h.sent {
+    if s.req.method == method && s.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn ic_ready(r : MediaRead) -> Option[comma_protocol::FileSpan] {
+  match r {
+    MediaRead::MediaReady(s) => Some(s)
+    _ => None
+  }
+}
+
+fn ic_clone_store(src : Map[String, String]) -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  for k in src.keys() {
+    h.store.set(k, src.get(k).unwrap_or(""))
+  }
+  h
+}
+
+fn ic_sign_in_as(h : FakeHost, user_id : String, email : String, token : String, sid : String) -> Unit {
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode(email))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(
+    h.respond(
+      "POST",
+      "/v1/comma/auth/email/verify",
+      200,
+      "{\"expires_at\":2000000000,\"session_id\":\"" + sid + "\",\"token\":\"" + token + "\",\"user\":{\"id\":\"" + user_id + "\",\"email\":\"" + email + "\",\"name\":\"Lin\"}}",
+    ),
+    "verify",
+  )
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + user_id + "\",\"email\":\"" + email + "\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\"}}")
+}
+
+fn ic_repeat_bytes(b : Int, n : Int) -> Bytes {
+  let out = Bytes::new(n)
+  let v = b.to_byte()
+  for i in 0..<n {
+    out[i] = v
+  }
+  out
+}
+
+test "icon cache: OrgIcon and Avatar persist with safe keys, survive cold start with 0 HTTP, and survive ClearMedia" {
+  let h = signed_in_host()
+  let org_src = comma_protocol::FileSource::OrgIcon("ws_1", "rev1")
+  let av_src = comma_protocol::FileSource::Avatar("av1")
+  let org_path = "/v1/comma/workspaces/ws_1/org-icon?v=rev1"
+  let av_path = "/v1/comma/me/avatar/av1"
+
+  h.cmd(ic_mx(ChatMoreCmd::LoadMedia(org_src)))
+  h.cmd(ic_mx(ChatMoreCmd::LoadMedia(av_src)))
+  debug_assert(h.respond_with("GET", org_path, 206, [("content-type", "image/png"), ("content-range", "bytes 0-3/4")], "ORG1"), "org icon answered")
+  debug_assert(h.respond_with("GET", av_path, 206, [("content-type", "image/webp"), ("content-range", "bytes 0-3/4")], "AVA1"), "avatar answered")
+
+  // Keys must be under acct:u_1:icon:* and must never contain \u{0}.
+  let org_k = "acct:u_1:icon:org:ws_1:rev1"
+  let av_k = "acct:u_1:icon:avatar:av1"
+  debug_assert(h.store.get(org_k) is Some(_), "org icon persisted in store")
+  debug_assert(h.store.get(av_k) is Some(_), "avatar persisted in store")
+  for k in h.store.keys() {
+    debug_assert(!k.contains("\u{0}"), "store key must not contain NUL: " + k)
+  }
+
+  // ClearMedia only clears in-memory cache, never deletes disk icons.
+  h.cmd(ic_mx(ChatMoreCmd::ClearMedia))
+  debug_assert(h.core.media_cache_size().0 == 0, "memory cache cleared")
+  debug_assert(h.store.get(org_k) is Some(_) && h.store.get(av_k) is Some(_), "disk icons survive ClearMedia")
+
+  // Cold start a new Core with the persisted store.
+  let h2 = ic_clone_store(h.store)
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  debug_assert(h2.core.media_cache_size().0 == 0, "lazy decode: cold start does not decode icons eagerly")
+
+  let sent_before = h2.sent.length()
+  h2.cmd(ic_mx(ChatMoreCmd::LoadMedia(org_src)))
+  h2.cmd(ic_mx(ChatMoreCmd::LoadMedia(av_src)))
+  debug_assert(h2.sent.length() == sent_before, "cold start LoadMedia must issue 0 HTTP requests")
+  match ic_ready(h2.core.media(org_src)) {
+    Some(s) => debug_assert(s.media_type == "image/png" && s.bytes == "ORG1".to_bytes(), "org icon bytes & type restored")
+    None => debug_assert(false, "org icon ready")
+  }
+  match ic_ready(h2.core.media(av_src)) {
+    Some(s) => debug_assert(s.media_type == "image/webp" && s.bytes == "AVA1".to_bytes(), "avatar bytes & type restored")
+    None => debug_assert(false, "avatar ready")
+  }
+}
+
+test "icon cache: newer revision for same owner evicts old revision from store" {
+  let h = signed_in_host()
+  let rev1 = comma_protocol::FileSource::OrgIcon("ws_1", "rev1")
+  let rev2 = comma_protocol::FileSource::OrgIcon("ws_1", "rev2")
+
+  h.cmd(ic_mx(ChatMoreCmd::LoadMedia(rev1)))
+  debug_assert(h.respond_with("GET", "/v1/comma/workspaces/ws_1/org-icon?v=rev1", 206, [("content-type", "image/png"), ("content-range", "bytes 0-3/4")], "OLD!"), "rev1")
+  debug_assert(h.store.get("acct:u_1:icon:org:ws_1:rev1") is Some(_), "rev1 stored")
+
+  h.cmd(ic_mx(ChatMoreCmd::LoadMedia(rev2)))
+  debug_assert(h.respond_with("GET", "/v1/comma/workspaces/ws_1/org-icon?v=rev2", 206, [("content-type", "image/png"), ("content-range", "bytes 0-3/4")], "NEW!"), "rev2")
+  debug_assert(h.store.get("acct:u_1:icon:org:ws_1:rev1") is None, "old rev1 evicted by StoreDelete")
+  debug_assert(h.store.get("acct:u_1:icon:org:ws_1:rev2") is Some(_), "new rev2 stored")
+}
+
+test "icon cache: logout wipes account icons and second account is completely isolated" {
+  let h = signed_in_host()
+  let org_src = comma_protocol::FileSource::OrgIcon("ws_1", "rev1")
+  h.cmd(ic_mx(ChatMoreCmd::LoadMedia(org_src)))
+  debug_assert(h.respond_with("GET", "/v1/comma/workspaces/ws_1/org-icon?v=rev1", 206, [("content-type", "image/png"), ("content-range", "bytes 0-3/4")], "U1IC"), "u1 icon")
+  debug_assert(h.store.get("acct:u_1:icon:org:ws_1:rev1") is Some(_), "u1 persisted")
+
+  // Another account starting with u_1's store must never read u_1's cached icon.
+  let h_other = ic_clone_store(h.store)
+  ic_sign_in_as(h_other, "u_2", "other@example.com", "bearer-2", "s_2")
+  let before = ic_count_prefix(h_other, "GET", "/v1/comma/workspaces/ws_1/org-icon")
+  h_other.cmd(ic_mx(ChatMoreCmd::LoadMedia(org_src)))
+  debug_assert(ic_count_prefix(h_other, "GET", "/v1/comma/workspaces/ws_1/org-icon") == before + 1, "u_2 must not hit u_1 icon cache")
+
+  // Logout wipes all acct:u_1:icon:* keys.
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  for k in h.store.keys() {
+    debug_assert(!k.starts_with("acct:u_1:icon:"), "logout must delete all u_1 icon keys, found " + k)
+  }
+}
+
+test "icon cache: Attachment and oversized (>512 KiB) icons are never persisted" {
+  let h = signed_in_host()
+  let att = comma_protocol::FileSource::Attachment("g_1", "t1", "m1", 0)
+  h.cmd(ic_mx(ChatMoreCmd::LoadMedia(att)))
+  debug_assert(h.respond_with("GET", "/v1/comma/groups/g_1/conversations/t1/messages/m1/attachments/0", 206, [("content-type", "image/png"), ("content-range", "bytes 0-3/4")], "ATT1"), "att answered")
+  for k in h.store.keys() {
+    debug_assert(!k.contains("icon:"), "attachment must not persist into icon cache")
+  }
+
+  let big_src = comma_protocol::FileSource::Avatar("huge")
+  h.cmd(ic_mx(ChatMoreCmd::LoadMedia(big_src)))
+  let big_len = PERSISTED_ICON_MAX_BYTES + 1
+  let big_bytes = ic_repeat_bytes(0x41, big_len)
+  let mut answered = false
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == "/v1/comma/me/avatar/huge" {
+      h.answer_id(r.id, 206, [("content-type", "image/png"), ("content-range", "bytes 0-" + (big_len - 1).to_string() + "/" + big_len.to_string())], big_bytes)
+      answered = true
+      break
+    }
+  }
+  debug_assert(answered, "oversized avatar answered")
+  debug_assert(ic_ready(h.core.media(big_src)) is Some(_), "oversized avatar still kept in memory cache")
+  debug_assert(h.store.get("acct:u_1:icon:avatar:huge") is None, "oversized avatar (>512 KiB) must not persist to store")
+}
+
+test "icon cache: enforces 64-entry cap and 4 MiB total encoded-byte cap by oldest sequence" {
+  let h = signed_in_host()
+  // Persist 65 distinct colleague avatars -> entry 0 (oldest seq) must be evicted, total <= 64.
+  for i in 0..<65 {
+    let col = "c_" + i.to_string()
+    let src = comma_protocol::FileSource::ColleagueAvatar("ws_1", col, "v1")
+    let path = "/v1/comma/workspaces/ws_1/team-colleagues/" + col + "/avatar/v1"
+    h.cmd(ic_mx(ChatMoreCmd::LoadMedia(src)))
+    debug_assert(h.respond_with("GET", path, 206, [("content-type", "image/png"), ("content-range", "bytes 0-3/4")], "IMG!"), "colleague " + i.to_string())
+  }
+  let mut icon_count = 0
+  for k in h.store.keys() {
+    if k.starts_with("acct:u_1:icon:") {
+      icon_count = icon_count + 1
+    }
+  }
+  debug_assert(icon_count == PERSISTED_ICON_MAX_ENTRIES, "must keep at most 64 icons, got " + icon_count.to_string())
+  debug_assert(h.store.get("acct:u_1:icon:colleague:ws_1:c_0:v1") is None, "oldest entry c_0 evicted")
+  debug_assert(h.store.get("acct:u_1:icon:colleague:ws_1:c_64:v1") is Some(_), "newest entry c_64 retained")
+
+  // 4 MiB total encoded-byte cap: persist 8 icons of 450 KiB raw (~600 KiB base64 each -> ~4.8 MiB total).
+  let h_big = signed_in_host()
+  let chunk_len = 450 * 1024
+  let chunk_bytes = ic_repeat_bytes(0x55, chunk_len)
+  for i in 0..<8 {
+    let ws = "ws_" + i.to_string()
+    let src = comma_protocol::FileSource::TeamIcon(ws, "r1")
+    let path = "/v1/comma/workspaces/" + ws + "/team-admin/icon?v=r1"
+    h_big.cmd(ic_mx(ChatMoreCmd::LoadMedia(src)))
+    let mut answered = false
+    for r in h_big.waiting() {
+      if r.req.method == "GET" && r.req.path == path {
+        h_big.answer_id(r.id, 206, [("content-type", "image/png"), ("content-range", "bytes 0-" + (chunk_len - 1).to_string() + "/" + chunk_len.to_string())], chunk_bytes)
+        answered = true
+        break
+      }
+    }
+    debug_assert(answered, "big icon " + i.to_string())
+  }
+  let mut total_bytes = 0
+  for k in h_big.store.keys() {
+    if k.starts_with("acct:u_1:icon:") {
+      total_bytes = total_bytes + h_big.store.get(k).unwrap_or("").to_bytes().length()
+    }
+  }
+  debug_assert(total_bytes <= PERSISTED_ICON_MAX_TOTAL_BYTES, "total encoded bytes must stay <= 4 MiB, got " + total_bytes.to_string())
+  debug_assert(h_big.store.get("acct:u_1:icon:team:ws_0:r1") is None, "oldest big icon ws_0 evicted under 4 MiB cap")
+  debug_assert(h_big.store.get("acct:u_1:icon:team:ws_7:r1") is Some(_), "newest big icon ws_7 retained")
+}
+
+test "icon cache: corrupt persisted JSON or base64 is deleted and falls back to HTTP" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set("acct:u_1:icon:org:ws_1:badjson", "{not-json")
+  h.store.set("acct:u_1:icon:avatar:badb64", "{\"s\":1,\"t\":\"image/png\",\"b\":\"!!!not-base64!!!\"}")
+  h.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h.start()
+
+  let bad1 = comma_protocol::FileSource::OrgIcon("ws_1", "badjson")
+  h.cmd(ic_mx(ChatMoreCmd::LoadMedia(bad1)))
+  debug_assert(h.store.get("acct:u_1:icon:org:ws_1:badjson") is None, "corrupt JSON key deleted")
+  debug_assert(ic_count_prefix(h, "GET", "/v1/comma/workspaces/ws_1/org-icon?v=badjson") == 1, "falls back to HTTP for corrupt JSON")
+  debug_assert(h.respond_with("GET", "/v1/comma/workspaces/ws_1/org-icon?v=badjson", 206, [("content-type", "image/png"), ("content-range", "bytes 0-3/4")], "GOOD"), "recovered from HTTP")
+  debug_assert(h.store.get("acct:u_1:icon:org:ws_1:badjson") is Some(_), "valid icon re-persisted")
+
+  let bad2 = comma_protocol::FileSource::Avatar("badb64")
+  h.cmd(ic_mx(ChatMoreCmd::LoadMedia(bad2)))
+  debug_assert(h.store.get("acct:u_1:icon:avatar:badb64") is None, "corrupt base64 key deleted")
+  debug_assert(ic_count_prefix(h, "GET", "/v1/comma/me/avatar/badb64") == 1, "falls back to HTTP for corrupt base64")
+}

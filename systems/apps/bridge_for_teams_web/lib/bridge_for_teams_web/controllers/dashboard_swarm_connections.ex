@@ -53,6 +53,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
 
   alias BridgeForTeams.Salix.Client
   alias BridgeForTeams.Schema.Agent
+  alias BridgeForTeamsWeb.DashboardSwarmStillfail
 
   @signal_binding_limit 100
   @app_name_limit 100
@@ -80,7 +81,8 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
        "signal" => signal(org, project),
        "accounts" => accounts(org, user, project),
        "composio" => composio(org, project),
-       "tailnet" => tailnet(org, project, role)
+       "tailnet" => tailnet(org, project, role),
+       "monoid" => DashboardSwarmStillfail.monoid_summary(org, user, project, role)
      }}
   end
 
@@ -340,6 +342,8 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
   defp slack_connect(connect, agents, models) do
     %{
       "connect_id" => connect["connect_id"],
+      "app_name" => text(connect["app_name"]),
+      "bot_username" => text(connect["bot_username"]),
       "installed" => (connect["oauth_completed_at"] || 0) > 0,
       "disabled" => not is_nil(connect["disabled_at"]),
       "workspace" => text(connect["workspace_name"]) || text(connect["workspace_id"]),
@@ -1921,7 +1925,14 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
   # ---- Helpers ----
 
   defp public_project(project, role),
-    do: %{"id" => project.id, "name" => project.name, "role" => role}
+    do: %{
+      "id" => project.id,
+      "name" => project.name,
+      "role" => role,
+      "operator" => BridgeForTeams.Operators.operator?(project),
+      "operator_paused" => not is_nil(project.operator_paused_at),
+      "operator_greeted" => not is_nil(project.operator_greeted_at)
+    }
 
   defp audit_opts(user),
     do: [

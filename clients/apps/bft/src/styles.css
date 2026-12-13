@@ -4680,6 +4680,162 @@ p.bft-health-reasons {
   font-size: 12.5px;
 }
 
+.bft-operator-start {
+  margin-bottom: var(--spacing-4xl);
+}
+
+.bft-operator-start > h2 {
+  margin: 0 0 var(--spacing-lg);
+  color: var(--bft-text);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.bft-operator-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--spacing-3xl);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bft-operator-step {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--spacing-sm);
+  border-top: 2px solid var(--bft-line);
+  padding-top: var(--spacing-lg);
+  font-size: 12.5px;
+}
+
+.bft-operator-step[data-state="done"] {
+  border-top-color: var(--bft-ok);
+}
+
+.bft-operator-step[data-state="now"] {
+  border-top-color: var(--bft-brand);
+}
+
+.bft-operator-step[data-state="paused"] {
+  border-top-color: var(--bft-warn);
+}
+
+.bft-operator-step-wide {
+  grid-column: span 2;
+}
+
+.bft-operator-step-aside {
+  color: var(--bft-text-3);
+}
+
+@media (max-width: 1099px) {
+  .bft-operator-steps {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bft-operator-step-wide {
+    grid-column: auto;
+  }
+}
+
+.bft-operator-step-title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--spacing-md);
+  margin: 0;
+  color: var(--bft-text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.bft-operator-step-index {
+  color: var(--bft-text-4);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+.bft-operator-step-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--spacing-sm);
+  margin-top: var(--spacing-xxs);
+  color: var(--bft-text-2);
+  line-height: 1.6;
+}
+
+.bft-operator-step-body p {
+  margin: 0;
+}
+
+.bft-operator-step-body .bft-btn {
+  height: auto;
+  min-height: 28px;
+  max-width: 100%;
+  margin-top: var(--spacing-xs);
+  padding-block: var(--spacing-xs);
+  text-align: left;
+  white-space: normal;
+}
+
+.bft-other-channels-note {
+  margin: 0 0 var(--spacing-md);
+}
+
+.bft-operator-command {
+  border-radius: var(--radius-xs);
+  background: var(--bft-hover);
+  padding: 1px var(--spacing-xs);
+  color: var(--bft-text);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.bft-connections-column {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-xl);
+}
+
+.bft-channel-choices {
+  border-top: 1px solid var(--bft-line);
+  padding: var(--spacing-lg) 0 var(--spacing-md);
+}
+
+.bft-channel-choices > .bft-field-label {
+  margin: 0;
+}
+
+.bft-channel-choice {
+  padding: var(--spacing-lg) 0;
+}
+
+.bft-channel-choice-name {
+  color: var(--bft-text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.bft-connect-more {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+}
+
+.bft-more-channels {
+  border-top: 1px solid var(--bft-line);
+  padding-top: 14px;
+}
+
+.bft-more-channels:not([open]) {
+  padding-bottom: 14px;
+}
+
 .bft-connections-state {
   border-top: 1px solid var(--bft-line);
   padding: 14px 0;
@@ -7399,6 +7555,10 @@ p.bft-health-reasons {
 }
 
 .bft-operator-head {
+  container-type: inline-size;
+}
+
+.bft-operator-head-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -7407,11 +7567,102 @@ p.bft-health-reasons {
   padding: var(--spacing-lg) var(--spacing-xl);
 }
 
+.bft-operator-head-row > .bft-dialog-error {
+  flex-basis: 100%;
+  margin: 0;
+}
+
 .bft-operator-head-main {
   display: flex;
   min-width: 0;
   align-items: center;
   gap: var(--spacing-lg);
+}
+
+/* Lead, mentor and technical mentor: three hairline columns under the head. */
+.bft-operator-people {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+  border-top: 1px solid var(--bft-line);
+}
+
+.bft-operator-person {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+  padding: var(--spacing-lg) var(--spacing-xl);
+}
+
+.bft-operator-person + .bft-operator-person {
+  border-left: 1px solid var(--bft-line);
+}
+
+.bft-operator-person dt {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: var(--spacing-md);
+  color: var(--bft-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.bft-operator-person-action {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.bft-operator-person dd {
+  margin: 0;
+}
+
+.bft-operator-person-value {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-md);
+  color: var(--bft-text);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--text-sm--line-height);
+}
+
+.bft-operator-person-value[data-empty] {
+  color: var(--bft-text-3);
+  font-weight: 400;
+}
+
+.bft-operator-person-value .bft-status {
+  flex: none;
+  font-size: var(--text-xs);
+  font-weight: 400;
+}
+
+.bft-operator-person-note {
+  color: var(--bft-text-3);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  text-wrap: pretty;
+}
+
+.bft-operator-head-row .bft-page-actions {
+  min-width: 0;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+}
+
+@container (max-width: 720px) {
+  .bft-operator-people {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bft-operator-person + .bft-operator-person {
+    border-top: 1px solid var(--bft-line);
+    border-left: 0;
+  }
 }
 
 .bft-operator-grid {

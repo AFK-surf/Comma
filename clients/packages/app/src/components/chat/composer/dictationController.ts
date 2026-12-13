@@ -1,6 +1,7 @@
 import {
   buildDictationSocketUrl,
   DICTATION_BATCH_MAX_DURATION_MS,
+  DICTATION_BATCH_MAX_SAMPLES,
   DICTATION_LIVE_BACKLOG_MAX_SAMPLES,
   DICTATION_LIVE_CONNECT_TIMEOUT_MS,
   DICTATION_LIVE_FINALIZE_TIMEOUT_MS,
@@ -9,6 +10,7 @@ import {
   DICTATION_STREAM_CHUNK_SAMPLES,
   DICTATION_TARGET_SAMPLE_RATE,
   DICTATION_TICKET_TIMEOUT_MS,
+  encodePcm16ToM4a,
   mergeDictationSegments,
   parseDictationSocketFrame,
   resampleTo16kPcm16,
@@ -62,6 +64,9 @@ type LiveChannelState = "waiting" | "on" | "off";
 interface ActiveDictationRun {
   audioContext: AudioContext | null;
   batchChunks: Blob[];
+  batchPcm: Int16Array[];
+  batchPcmSamples: number;
+  batchPcmTruncated: boolean;
   cancelled: boolean;
   caret: DictationCaretRange | undefined;
   connectTimer: CancelUiTimer | null;
@@ -194,6 +199,9 @@ function teardownRun(run: ActiveDictationRun | null): void {
     }
   }
   run.recorder = null;
+  run.batchPcm.length = 0;
+  run.batchPcmSamples = 0;
+  run.batchPcmTruncated = false;
   stopStreamAndContext(run);
   closeSocket(run.socket);
   run.socket = null;
@@ -214,13 +222,15 @@ function teardownRun(run: ActiveDictationRun | null): void {
  *    prompt inert so the captured caret never goes stale, Esc/hold-release active).
  * 2. The moment `getUserMedia` resolves, capture starts immediately (`ScriptProcessor`
  *    feeding the live meter + bounded 64-frame PCM backlog, plus parallel `audio/mp4`
- *    `MediaRecorder` when supported), and `pending` clears so timer ticking always
- *    implies audio is being captured for transcription.
+ *    `MediaRecorder` when supported or a 60 s capped 16 kHz PCM->M4A `sowt` buffer
+ *    otherwise), and `pending` clears so timer ticking always implies audio is being
+ *    captured for transcription.
  * 3. `fetchTicket` (2 s timeout) and `WebSocket` connect (3 s timeout) attach in
  *    parallel. Early confirmation with MP4 backup transcribes immediately via batch
  *    and never leaks a late socket; live drops fall back to batch with a remaining
- *    60 s budget (rescuing partial live segments if batch fails) or stop immediately
- *    on platforms without MP4 backup.
+ *    60 s budget (rescuing partial live segments if batch fails), or stop immediately
+ *    and insert the complete live transcript with `interrupted` when the PCM->M4A
+ *    buffer is already truncated past 60 s and live segments exist.
  */
 export class DictationController {
   #deps: DictationControllerDeps;
@@ -352,12 +362,20 @@ export class DictationController {
 
     if (run.status !== "recording") return;
 
-    if (run.recorder && run.recorder.state !== "inactive") {
-      // Seamless fallback to the parallel MP4 backup recorder, capping the
-      // remaining time to the 60 s batch dictation budget.
+    const elapsedMs = Math.max(0, uiClock.monotonic() - run.recordingStartedAt);
+    const partial = mergeDictationSegments(run.segments);
+    const pcmFallbackTruncated =
+      !run.recorder &&
+      (run.batchPcmTruncated || elapsedMs >= DICTATION_BATCH_MAX_DURATION_MS);
+    if (
+      (run.recorder && run.recorder.state !== "inactive") ||
+      (!run.recorder && run.audioContext !== null && !(pcmFallbackTruncated && partial))
+    ) {
+      // Seamless fallback to the parallel MP4 backup recorder (or capped 60 s
+      // PCM->M4A buffer when MediaRecorder lacks audio/mp4), capping remaining
+      // time to 60 s.
       run.mode = "batch";
       run.pendingPcm.length = 0;
-      const elapsedMs = Math.max(0, uiClock.monotonic() - run.recordingStartedAt);
       const remainingMs = Math.max(0, DICTATION_BATCH_MAX_DURATION_MS - elapsedMs);
       if (remainingMs === 0) {
         void this.confirm();
@@ -367,9 +385,8 @@ export class DictationController {
       return;
     }
 
-    // No MP4 backup recorder (e.g. Linux without AAC): never keep showing a
-    // recording state once the live channel dies.
-    const partial = mergeDictationSegments(run.segments);
+    // No active batch backup, or the 60 s PCM->M4A buffer is already truncated
+    // while live segments exist: stop immediately and preserve the full live text.
     const caret = run.caret;
     const kind: DictationErrorKind = partial
       ? "interrupted"
@@ -499,6 +516,9 @@ export class DictationController {
     const run: ActiveDictationRun = {
       audioContext: null,
       batchChunks: [],
+      batchPcm: [],
+      batchPcmSamples: 0,
+      batchPcmTruncated: false,
       cancelled: false,
       caret: this.#deps.readCaret(),
       connectTimer: null,
@@ -589,11 +609,6 @@ export class DictationController {
       }
 
       const mp4Mime = pickMp4MimeType();
-      if (!mp4Mime && run.liveState === "off") {
-        this.#finishToIdle(run);
-        this.#deps.onError("unavailable");
-        return;
-      }
 
       const audioContext = new AudioCtx({
         latencyHint: "interactive",
@@ -615,11 +630,7 @@ export class DictationController {
           backupRecorder.start(250);
           run.recorder = backupRecorder;
         } catch {
-          if (run.liveState === "off") {
-            this.#finishToIdle(run);
-            this.#deps.onError("unavailable");
-            return;
-          }
+          // Fall back to PCM->M4A batch capture when MediaRecorder fails to start.
         }
       }
 
@@ -631,6 +642,17 @@ export class DictationController {
           ...this.#snapshot,
           voiceLevel: level,
         });
+        if (!run.recorder && pcm.length > 0) {
+          if (run.batchPcmSamples + pcm.length > DICTATION_BATCH_MAX_SAMPLES) {
+            run.batchPcmTruncated = true;
+          }
+          if (run.batchPcmSamples < DICTATION_BATCH_MAX_SAMPLES) {
+            const remaining = DICTATION_BATCH_MAX_SAMPLES - run.batchPcmSamples;
+            const chunk = pcm.length <= remaining ? pcm : pcm.slice(0, remaining);
+            run.batchPcm.push(chunk);
+            run.batchPcmSamples += chunk.length;
+          }
+        }
         if (run.liveState === "on" || run.liveState === "waiting") {
           for (let i = 0; i < pcm.length; i += 1) {
             run.pendingPcm.push(pcm[i]!);
@@ -741,7 +763,7 @@ export class DictationController {
       return;
     }
 
-    if (run.liveFailed && run.batchChunks.length > 0) {
+    if (run.liveFailed && (run.batchChunks.length > 0 || run.batchPcmSamples > 0)) {
       await this.#confirmBatchChunks(run);
       return;
     }
@@ -800,6 +822,10 @@ export class DictationController {
             await this.#finalizeLiveOrFallback(run);
             return;
           }
+          if (run.batchPcmSamples > 0) {
+            await this.#confirmBatchChunks(run);
+            return;
+          }
           const unavailable = run.ticketUnavailable;
           this.#finishToIdle(run);
           this.#deps.onError(unavailable ? "unavailable" : "failed");
@@ -828,8 +854,21 @@ export class DictationController {
 
   async #confirmBatchChunks(run: ActiveDictationRun): Promise<void> {
     const fallbackLive = mergeDictationSegments(run.segments);
-    const blob = new Blob(run.batchChunks, { type: "audio/mp4" });
-    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let bytes: Uint8Array;
+    if (run.batchChunks.length > 0) {
+      const blob = new Blob(run.batchChunks, { type: "audio/mp4" });
+      bytes = new Uint8Array(await blob.arrayBuffer());
+    } else if (run.batchPcmSamples > 0) {
+      const merged = new Int16Array(run.batchPcmSamples);
+      let offset = 0;
+      for (const chunk of run.batchPcm) {
+        merged.set(chunk, offset);
+        offset += chunk.length;
+      }
+      bytes = encodePcm16ToM4a(merged, DICTATION_TARGET_SAMPLE_RATE);
+    } else {
+      bytes = new Uint8Array(0);
+    }
     if (!this.#isCurrent(run)) return;
     if (bytes.byteLength === 0) {
       const caret = run.caret;

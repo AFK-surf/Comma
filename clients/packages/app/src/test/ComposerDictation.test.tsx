@@ -1,5 +1,6 @@
 import {
   DICTATION_BATCH_MAX_DURATION_MS,
+  DICTATION_BATCH_MAX_SAMPLES,
   DICTATION_LIVE_BACKLOG_MAX_FRAMES,
   DICTATION_LIVE_MAX_DURATION_MS,
   DICTATION_TICKET_TIMEOUT_MS,
@@ -199,10 +200,10 @@ function installFakeAudioEnv(options?: {
 
   return {
     close,
-    emitAudio: (amplitude = 0.2) => {
+    emitAudio: (amplitude = 0.2, sampleCount = 2048) => {
       audioProcessHandler?.({
         inputBuffer: {
-          getChannelData: () => new Float32Array(2048).fill(amplitude),
+          getChannelData: () => new Float32Array(sampleCount).fill(amplitude),
         },
       });
     },
@@ -515,17 +516,89 @@ describe("Composer voice dictation", () => {
     }
   });
 
-  it("stops immediately, inserts partial text, and notifies when live socket drops with no MP4 backup (P2-B / S6)", async () => {
+  it("falls back to PCM-to-M4A batch transcription when live socket drops with no MP4 MediaRecorder", async () => {
     const audio = installFakeAudioEnv({ withMp4Recorder: false });
+    let uploadedAudio: Uint8Array | undefined;
+    const transcribe = vi.fn(async (params: unknown) => {
+      uploadedAudio = (params as { audio: Uint8Array }).audio;
+      return {
+        chunks: [],
+        duration_seconds: 1,
+        transcript: "Recovered via PCM M4A fallback",
+      };
+    });
     const core = createScriptedCore({
-      calls: (name) =>
-        name === "quickChat.dictationTicket"
-          ? {
-              expires_at: "2026-11-30T18:00:00Z",
-              ticket: "tkt_partial_drop",
-              url: "wss://api.comma.test/v1/comma/dictation",
-            }
-          : undefined,
+      calls: (name, params) => {
+        if (name === "quickChat.dictationTicket") {
+          return {
+            expires_at: "2026-11-30T18:00:00Z",
+            ticket: "tkt_pcm_fallback",
+            url: "wss://api.comma.test/v1/comma/dictation",
+          };
+        }
+        if (name === "recordings.transcribe") return transcribe(params);
+        return undefined;
+      },
+    });
+    const onDraftChange = vi.fn();
+
+    render(
+      core.wrap(
+        <Composer
+          draftSource={fixedDraftSource("")}
+          onDraftChange={onDraftChange}
+          onSend={() => {}}
+          showVoiceButton
+          submitDisabled={false}
+        />
+      )
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Voice input" }));
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0]!;
+    await act(async () => {
+      ws.open();
+      audio.emitAudio(0.25);
+      ws.readyState = FakeWebSocket.CLOSED;
+      ws.emit("close", { code: 1006 });
+    });
+
+    // Recording stays active in PCM->M4A batch mode after live drop.
+    expect(screen.getByRole("img", { name: "Voice recording" })).toBeVisible();
+    await act(async () => {
+      audio.emitAudio(0.3);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm voice recording" }));
+    await waitFor(() =>
+      expect(onDraftChange).toHaveBeenCalledWith("Recovered via PCM M4A fallback")
+    );
+    expect(transcribe).toHaveBeenCalledOnce();
+    expect(uploadedAudio).toBeInstanceOf(Uint8Array);
+    const ascii = String.fromCharCode(...uploadedAudio!.subarray(0, 600));
+    expect(ascii).toContain("ftypM4A ");
+    expect(ascii).toContain("sowt");
+    expect(ascii).toContain("mdat");
+  });
+
+  it("rescues partial live text with an interrupted toast when both live socket and PCM-to-M4A batch fail", async () => {
+    const audio = installFakeAudioEnv({ withMp4Recorder: false });
+    const transcribe = vi.fn(async () => {
+      throw new Error("batch_failed");
+    });
+    const core = createScriptedCore({
+      calls: (name) => {
+        if (name === "quickChat.dictationTicket") {
+          return {
+            expires_at: "2026-11-30T18:00:00Z",
+            ticket: "tkt_partial_drop",
+            url: "wss://api.comma.test/v1/comma/dictation",
+          };
+        }
+        if (name === "recordings.transcribe") return transcribe();
+        return undefined;
+      },
     });
     const errorToast = vi.spyOn(toast, "error");
     const onDraftChange = vi.fn();
@@ -547,21 +620,205 @@ describe("Composer voice dictation", () => {
     const ws = FakeWebSocket.instances[0]!;
     await act(async () => {
       ws.open();
+      audio.emitAudio(0.25);
       ws.emitMessage({ segment: 0, text: "first sentence", type: "partial" });
-    });
-
-    await act(async () => {
       ws.readyState = FakeWebSocket.CLOSED;
       ws.emit("close", { code: 1006 });
     });
 
+    fireEvent.click(screen.getByRole("button", { name: "Confirm voice recording" }));
+    await waitFor(() => expect(onDraftChange).toHaveBeenCalledWith("first sentence"));
+    expect(transcribe).toHaveBeenCalledOnce();
     expect(audio.stopTrack).toHaveBeenCalled();
-    expect(screen.queryByRole("img", { name: "Voice recording" })).toBeNull();
-    expect(onDraftChange).toHaveBeenCalledWith("first sentence");
     expect(errorToast).toHaveBeenCalledWith(
       "Live dictation disconnected. Partial text inserted.",
       expect.objectContaining({ testId: "chat-dictation-interrupted" })
     );
+  });
+
+  it("caps PCM-to-M4A fallback buffer at 60 seconds (DICTATION_BATCH_MAX_SAMPLES)", async () => {
+    const audio = installFakeAudioEnv({ withMp4Recorder: false });
+    let uploadedAudio: Uint8Array | undefined;
+    const transcribe = vi.fn(async (params: unknown) => {
+      uploadedAudio = (params as { audio: Uint8Array }).audio;
+      return { chunks: [], duration_seconds: 60, transcript: "Capped clip" };
+    });
+    const core = createScriptedCore({
+      calls: (name, params) => {
+        if (name === "quickChat.dictationTicket") {
+          return Promise.reject(new Error("dictation_unavailable"));
+        }
+        if (name === "recordings.transcribe") return transcribe(params);
+        return undefined;
+      },
+    });
+    const onDraftChange = vi.fn();
+
+    render(
+      core.wrap(
+        <Composer
+          draftSource={fixedDraftSource("")}
+          onDraftChange={onDraftChange}
+          onSend={() => {}}
+          showVoiceButton
+          submitDisabled={false}
+        />
+      )
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Voice input" }));
+    await waitFor(() =>
+      expect(screen.getByRole("img", { name: "Voice recording" })).toBeVisible()
+    );
+    await act(async () => {
+      // Emit 1,000,000 samples (> 960,000 max) in 10 chunks.
+      for (let i = 0; i < 10; i += 1) audio.emitAudio(0.2, 100_000);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm voice recording" }));
+    await waitFor(() => expect(onDraftChange).toHaveBeenCalledWith("Capped clip"));
+    expect(uploadedAudio).toBeInstanceOf(Uint8Array);
+    const view = new DataView(
+      uploadedAudio!.buffer,
+      uploadedAudio!.byteOffset,
+      uploadedAudio!.byteLength
+    );
+    const ftypSize = view.getUint32(0, false);
+    const moovSize = view.getUint32(ftypSize, false);
+    const mdatSize = view.getUint32(ftypSize + moovSize, false);
+    expect(mdatSize).toBe(8 + DICTATION_BATCH_MAX_SAMPLES * 2);
+  });
+
+  it("preserves full live transcript instead of overwriting with truncated 60 s PCM when live drops after 60 s", async () => {
+    const clock = createVirtualUiClock();
+    const restoreClock = installUiClock(clock);
+    const audio = installFakeAudioEnv({ withMp4Recorder: false });
+    const transcribe = vi.fn(async () => ({
+      chunks: [],
+      duration_seconds: 60,
+      transcript: "only first minute",
+    }));
+    const core = createScriptedCore({
+      calls: (name) => {
+        if (name === "quickChat.dictationTicket") {
+          return {
+            expires_at: "2026-11-30T18:00:00Z",
+            ticket: "tkt_pcm_over60",
+            url: "wss://api.comma.test/v1/comma/dictation",
+          };
+        }
+        if (name === "recordings.transcribe") return transcribe();
+        return undefined;
+      },
+    });
+    const errorToast = vi.spyOn(toast, "error");
+    const onDraftChange = vi.fn();
+
+    try {
+      render(
+        core.wrap(
+          <Composer
+            draftSource={fixedDraftSource("")}
+            onDraftChange={onDraftChange}
+            onSend={() => {}}
+            showVoiceButton
+            submitDisabled={false}
+          />
+        )
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Voice input" }));
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const ws = FakeWebSocket.instances[0]!;
+      await act(async () => {
+        ws.open();
+        for (let i = 0; i < 9; i += 1) audio.emitAudio(0.2, 100_000);
+        audio.emitAudio(0.2, 76_000); // 976,000 > DICTATION_BATCH_MAX_SAMPLES (960,000)
+        ws.emitMessage({ segment: 0, text: "first minute", type: "final" });
+        ws.emitMessage({ segment: 1, text: "after sixty", type: "partial" });
+      });
+
+      await act(async () => {
+        clock.advance(65_000);
+        ws.readyState = FakeWebSocket.CLOSED;
+        ws.emit("close", { code: 1006 });
+        await Promise.resolve();
+      });
+
+      expect(onDraftChange).toHaveBeenCalledWith("first minute after sixty");
+      expect(transcribe).not.toHaveBeenCalled();
+      expect(audio.stopTrack).toHaveBeenCalled();
+      expect(errorToast).toHaveBeenCalledWith(
+        "Live dictation disconnected. Partial text inserted.",
+        expect.objectContaining({ testId: "chat-dictation-interrupted" })
+      );
+    } finally {
+      restoreClock();
+    }
+  });
+
+  it("falls back to PCM-to-M4A batch when confirmed early while waiting for live and ticket fails", async () => {
+    const audio = installFakeAudioEnv({ withMp4Recorder: false });
+    let rejectTicket!: (error: Error) => void;
+    const ticketPromise = new Promise<never>((_resolve, reject) => {
+      rejectTicket = reject;
+    });
+    let uploadedAudio: Uint8Array | undefined;
+    const transcribe = vi.fn(async (params: unknown) => {
+      uploadedAudio = (params as { audio: Uint8Array }).audio;
+      return {
+        chunks: [],
+        duration_seconds: 1,
+        transcript: "Early confirm PCM fallback",
+      };
+    });
+    const core = createScriptedCore({
+      calls: (name, params) => {
+        if (name === "quickChat.dictationTicket") return ticketPromise;
+        if (name === "recordings.transcribe") return transcribe(params);
+        return undefined;
+      },
+    });
+    const onDraftChange = vi.fn();
+
+    render(
+      core.wrap(
+        <Composer
+          draftSource={fixedDraftSource("")}
+          onDraftChange={onDraftChange}
+          onSend={() => {}}
+          showVoiceButton
+          submitDisabled={false}
+        />
+      )
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Voice input" }));
+    await waitFor(() => expect(audio.getUserMedia).toHaveBeenCalledOnce());
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      audio.emitAudio(0.25);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm voice recording" }));
+    await waitFor(() => expect(screen.getByText("Transcribing…")).toBeVisible());
+
+    await act(async () => {
+      rejectTicket(new Error("ticket_failed"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(onDraftChange).toHaveBeenCalledWith("Early confirm PCM fallback")
+    );
+    expect(transcribe).toHaveBeenCalledOnce();
+    expect(uploadedAudio).toBeInstanceOf(Uint8Array);
+    const ascii = String.fromCharCode(...uploadedAudio!.subarray(0, 600));
+    expect(ascii).toContain("ftypM4A ");
+    expect(ascii).toContain("sowt");
+    expect(ascii).toContain("mdat");
   });
 
   it("caps batch fallback duration to the remaining 60 s budget and rescues live segments if batch fails after 60 s (P2-C)", async () => {
@@ -999,7 +1256,7 @@ describe("Composer voice dictation", () => {
     expect(transcribe).toHaveBeenCalledOnce();
   });
 
-  it("shows a failure toast and resets UI when live WebSocket fails with no batch recorder", async () => {
+  it("shows a failure toast and resets UI when live WebSocket fails and PCM batch transcription fails", async () => {
     const audio = installFakeAudioEnv({ withMp4Recorder: false });
     const core = createScriptedCore({
       calls: (name) => {
@@ -1009,6 +1266,9 @@ describe("Composer voice dictation", () => {
             ticket: "tkt_fail",
             url: "wss://api.comma.test/v1/comma/dictation",
           };
+        }
+        if (name === "recordings.transcribe") {
+          return Promise.reject(new Error("transcribe_failed"));
         }
         return undefined;
       },
@@ -1032,16 +1292,20 @@ describe("Composer voice dictation", () => {
     const ws = FakeWebSocket.instances[0]!;
 
     await act(async () => {
+      audio.emitAudio(0.2);
       ws.emit("error", {});
       ws.close();
     });
 
-    expect(audio.stopTrack).toHaveBeenCalled();
-    expect(screen.queryByRole("img", { name: "Voice recording" })).toBeNull();
-    expect(errorToast).toHaveBeenCalledWith(
-      "Your recording could not be transcribed. Try again.",
-      expect.objectContaining({ testId: "chat-dictation-error" })
+    fireEvent.click(screen.getByRole("button", { name: "Confirm voice recording" }));
+    await waitFor(() =>
+      expect(errorToast).toHaveBeenCalledWith(
+        "Your recording could not be transcribed. Try again.",
+        expect.objectContaining({ testId: "chat-dictation-error" })
+      )
     );
+    expect(screen.queryByRole("img", { name: "Voice recording" })).toBeNull();
+    expect(audio.stopTrack).toHaveBeenCalled();
   });
 
   it("automatically confirms and inserts transcript at the max duration limit", async () => {

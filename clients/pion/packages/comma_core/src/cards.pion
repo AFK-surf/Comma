@@ -527,6 +527,117 @@ fn Core::on_dynamic_ui(self : Core, key : String, attempt : Int, r : Result[Byte
 
 // --- Agent requests --------------------------------------------------------------------------------------------------
 
+// One account stream while sharing, independent of the number of open conversations.
+// At most one retry timer. A new lease or a new grant starts with an empty list.
+struct LocationFeed {
+  mut stream : Option[Int]
+  mut timer : Option[Int]
+  mut reader : comma_protocol::SseReader
+  mut retry : Int
+  mut pending : Array[comma_protocol::OwnLocationRequest]
+  mut version : Int
+}
+
+fn new_location_feed() -> LocationFeed {
+  LocationFeed::{ stream: None, timer: None, reader: comma_protocol::SseReader::new(), retry: 0, pending: [], version: 0 }
+}
+
+pub fn Core::version_location_requests(self : Core) -> Int {
+  self.live.locations.version
+}
+
+pub fn Core::pending_location_requests(self : Core) -> Array[comma_protocol::OwnLocationRequest] {
+  if self.lease().is_none() || !self.location_sharing_enabled() {
+    return []
+  }
+  let ws = match self.current_ws() {
+    Some(w) => w
+    None => return []
+  }
+  let out : Array[comma_protocol::OwnLocationRequest] = []
+  for r in self.live.locations.pending {
+    if r.group_id == ws.group_id {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn Core::observe_location_sharing(self : Core) -> Unit {
+  let f = self.live.locations
+  if !self.location_sharing_enabled() || self.lease().is_none() {
+    // This also covers workspace switches and a late cache refresh after sharing stopped.
+    self.client_location = None
+    self.close_location_feed()
+  } else if f.stream.is_none() && f.timer.is_none() {
+    f.stream = self.open_stream(comma_protocol::location_requests_events_path())
+    f.reader = comma_protocol::SseReader::new()
+  }
+}
+
+fn Core::close_location_feed(self : Core) -> Unit {
+  let f = self.live.locations
+  if f.stream.is_none() && f.timer.is_none() && f.pending.length() == 0 {
+    return
+  }
+  match f.stream {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  match f.timer {
+    Some(id) => self.cancel_timer(id)
+    None => ()
+  }
+  f.stream = None
+  f.timer = None
+  f.reader = comma_protocol::SseReader::new()
+  f.retry = 0
+  f.pending = []
+  f.version = f.version + 1
+}
+
+fn Core::location_feed_lost(self : Core, id : Int, ended : Bool) -> Unit {
+  let f = self.live.locations
+  if !ended {
+    self.emit(Effect::CloseStream(id))
+  }
+  f.stream = None
+  let delays = comma_protocol::AGENT_REQUESTS_RETRY_MS
+  f.timer = Some(self.set_timer(Timer::Live(LiveTimer::LocationReconnect), delays[f.retry]))
+  if f.retry + 1 < delays.length() {
+    f.retry = f.retry + 1
+  }
+}
+
+fn LocationFeed::receive(self : LocationFeed, e : comma_protocol::SseEvent) -> Unit {
+  self.retry = 0
+  match e.event {
+    Some("snapshot") =>
+      match comma_protocol::decode_own_location_request_snapshot(e.value) {
+        Some(rows) => self.pending = rows
+        None => return
+      }
+    Some("request") => {
+      let (request, pending) = match comma_protocol::decode_own_location_request(e.value) {
+        Some(update) => update
+        None => return
+      }
+      let next : Array[comma_protocol::OwnLocationRequest] = []
+      if pending {
+        next.push(request)
+      }
+      for r in self.pending {
+        if r.id != request.id && next.length() < comma_protocol::AGENT_REQUESTS_MAX {
+          next.push(r)
+        }
+      }
+      self.pending = next
+    }
+    _ => return
+  }
+  self.version = self.version + 1
+}
+
 fn Core::watch_requests(self : Core, group : String, conv : String) -> Unit {
   if comma_protocol::is_station_hosted_task_id(conv) {
     return
@@ -628,26 +739,42 @@ fn Core::feed_of_stream(self : Core, id : Int) -> Option[ReqFeed] {
 }
 
 fn Core::on_requests_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> Unit {
-  match self.feed_of_stream(id) {
+  if status >= 200 && status < 300 {
+    return
+  }
+  let feed = self.feed_of_stream(id)
+  if feed.is_none() && self.live.locations.stream != Some(id) {
+    return
+  }
+  let refusal = comma_protocol::session_refusal(status, comma_protocol::parse_body(body))
+  match feed {
     Some(f) =>
-    if status < 200 || status >= 300 {
-      match comma_protocol::session_refusal(status, comma_protocol::parse_body(body)) {
-        comma_protocol::SessionRefusal::Unauthorized => {
-          self.close_feed(f)
-          self.product_unauthorized()
-        }
-        comma_protocol::SessionRefusal::SessionChanged => {
-          self.close_feed(f)
-          self.product_session_changed()
-        }
+      match refusal {
         comma_protocol::SessionRefusal::NotSession => self.feed_lost(f, true)
+        _ => self.close_feed(f)
       }
-    }
-    None => ()
+    None =>
+      match refusal {
+        comma_protocol::SessionRefusal::Unauthorized => self.close_location_feed()
+        _ => self.location_feed_lost(id, false)
+      }
+  }
+  match refusal {
+    comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+    comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+    comma_protocol::SessionRefusal::NotSession => ()
   }
 }
 
 fn Core::on_requests_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
+  let locations = self.live.locations
+  if locations.stream == Some(id) {
+    match locations.reader.feed(bytes, fn(e : comma_protocol::SseEvent) { locations.receive(e) }, fn(_i : String) { () }) {
+      Ok(_) => ()
+      Err(_) => self.location_feed_lost(id, false)
+    }
+    return
+  }
   let f = match self.feed_of_stream(id) {
     Some(f) => f
     None => return
@@ -681,6 +808,9 @@ fn Core::on_requests_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit 
 }
 
 fn Core::on_requests_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit {
+  if self.live.locations.stream == Some(id) {
+    return self.location_feed_lost(id, true)
+  }
   match self.feed_of_stream(id) {
     Some(f) => {
       self.live.feed_streams.remove(id)
@@ -711,6 +841,33 @@ fn without_failure(all : Array[(String, String)], req : String) -> Array[(String
   out
 }
 
+// A background answer owns no card state. A pending manual action or a settled card takes precedence.
+fn Core::auto_share_location(self : Core, r : comma_protocol::OwnLocationRequest, pos : comma_protocol::ClientLocation) -> Unit {
+  if !self.location_sharing_enabled() || !self.is_current_workspace_group(r.group_id) {
+    return
+  }
+  let key = feed_key(r.group_id, r.conversation_id)
+  match self.live.feeds.get(key) {
+    Some(f) => if !f.can_answer(r.id) { return }
+    None => ()
+  }
+  let path = comma_protocol::agent_request_path(r.group_id, r.conversation_id, r.id, "location")
+  let body = comma_protocol::agent_location_body(pos.latitude, pos.longitude, pos.accuracy_m)
+  let _ = self.live_request("POST", path, Some(body), LiveReq::AutoLocation(key))
+}
+
+fn ReqFeed::can_answer(self : ReqFeed, req : String) -> Bool {
+  if self.busy.contains(req) {
+    return false
+  }
+  for x in self.requests {
+    if x.id == req && !x.pending() {
+      return false
+    }
+  }
+  true
+}
+
 fn Core::request_action(self : Core, group : String, conv : String, req : String, action : String, body : json::Json) -> Unit {
   let key = feed_key(group, conv)
   let f = match self.live.feeds.get(key) {
@@ -724,15 +881,8 @@ fn Core::request_action(self : Core, group : String, conv : String, req : String
       }
     }
   }
-  for b in f.busy {
-    if b == req {
-      return
-    }
-  }
-  for x in f.requests {
-    if x.id == req && !x.pending() {
-      return
-    }
+  if !f.can_answer(req) {
+    return
   }
   if self.live_request("POST", comma_protocol::agent_request_path(group, conv, req, action), Some(body), LiveReq::RequestAction(key, req)) {
     f.busy.push(req)

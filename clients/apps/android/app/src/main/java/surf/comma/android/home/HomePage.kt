@@ -66,7 +66,7 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
     private val frost = surf.comma.android.ui.widget.BackdropBlurLayout(activity)
     private val switcher = StatusSwitcher(activity).apply { id = R.id.home_switcher }
     private val greeting = Greeting()
-    private val carousel = PlatformCarousel(activity, store) { platform -> openPlatform(platform) }
+    private val carousel = PlatformCarousel(activity, store, onConnectApps = shell::openPlugins) { platform -> openPlatform(platform) }
     private val header = SectionHeader()
     private val routineActions = RoutineActions(activity, usePrompt = shell::insertIntoRouter, openTask = store::openTask)
     /** The cloud meeting bot's current meeting, shown under the greeting while there is one. */

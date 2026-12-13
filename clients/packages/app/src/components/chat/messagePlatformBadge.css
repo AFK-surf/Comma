@@ -20,6 +20,7 @@
   width: 18px;
   height: 18px;
   flex: none;
+  object-fit: contain;
   color: var(--comma-chat-platform-color);
 }
 

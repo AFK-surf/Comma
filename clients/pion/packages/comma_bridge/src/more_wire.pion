@@ -56,6 +56,7 @@ struct MoreWire {
   mut replies : Array[comma_app_state::ReplyLink]
   mut replies_for : String
   mut senders : Array[comma_app_state::ChatSender]
+  mut sources : Array[comma_app_state::ChatSource]
   // Pending chat attachment downloads waiting for `LoadMedia`: (media_key, file_name).
   pending_downloads : Array[(String, String)]
   // Chat files the host writes to Downloads as they arrive (`DownloadMedia`), until each is said done or failed.
@@ -160,6 +161,7 @@ fn MoreWire::new() -> MoreWire {
     replies: [],
     replies_for: "",
     senders: [],
+    sources: [],
     pending_downloads: [],
     streaming: [],
     targets: [],
@@ -221,6 +223,7 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.replies_for = ""
   self.replies = []
   self.senders = []
+  self.sources = []
   self.pending_downloads.clear()
   self.streaming.clear()
   self.channels = comma_app_state::channels_none
@@ -520,8 +523,17 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     comma_app_state::MoreCmd::LoadMedia(key) =>
       match self.media_source(key) {
         Some(src) => {
-          x.media_said(key, comma_app_state::MediaState::MediaAsked)
           chat(comma_core::ChatMoreCmd::LoadMedia(src))
+          match self.ports.core.media(src) {
+            comma_core::MediaRead::MediaReady(span) => {
+              let st = comma_app_state::MediaState::MediaHere(span.bytes, span.media_type)
+              if x.media_now(key) != Some(st) {
+                x.media_said(key, st)
+                self.fed(comma_app_state::MoreFeed::Media(key, st))
+              }
+            }
+            _ => x.media_said(key, comma_app_state::MediaState::MediaAsked)
+          }
         }
         None => self.fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaRefused("unknown")))
       }
@@ -2265,7 +2277,7 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
   // The files, reply links and senders of the threads shown: Home's Router chat and the open Task, each by its
   // messages, so neither takes the other's place.
   let shown = self.shown_chat_convs()
-  if shown.length() > 0 || x.files.length() > 0 || x.replies.length() > 0 || x.senders.length() > 0 {
+  if shown.length() > 0 || x.files.length() > 0 || x.replies.length() > 0 || x.senders.length() > 0 || x.sources.length() > 0 {
     let _ = self.ports.signals.chats_version.get()
     let me = match signals::untracked(fn() { self.ports.signals.session.get() }).phase {
       comma_protocol::SessionPhase::SignedIn(p, _) => p.user_id
@@ -2275,6 +2287,7 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
     let fs : Array[comma_app_state::ChatFile] = []
     let rs : Array[comma_app_state::ReplyLink] = []
     let ss : Array[comma_app_state::ChatSender] = []
+    let srcs : Array[comma_app_state::ChatSource] = []
     let bs : Array[String] = []
     for c in shown {
       let (_, cid, v, task) = c
@@ -2282,6 +2295,7 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
       fs.extend(chat_files_of_view(v))
       rs.extend(chat_replies_of_view(v))
       ss.extend(chat_senders_of(v.rows, me, task))
+      srcs.extend(chat_sources_of(v.rows))
       let b = core.history_boundary(cid)
       if b != "" {
         bs.push(b)
@@ -2309,6 +2323,10 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
     if ss != x.senders {
       x.senders = ss
       self.fed(comma_app_state::MoreFeed::ChatSenders(ss))
+    }
+    if srcs != x.sources {
+      x.sources = srcs
+      self.fed(comma_app_state::MoreFeed::ChatSources(srcs))
     }
     // Canonical participant status for the open conversation.
     let ps_feed = if self.open_conv == "" {

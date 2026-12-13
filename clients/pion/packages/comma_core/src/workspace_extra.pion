@@ -108,6 +108,8 @@ pub enum ExtraCmd {
   MoreArchived
   StopSharing(String)
   MoreShared
+  // The next page of profiles (models.ts `models.moreProfiles`): read only while a page said there is one.
+  MoreProfiles
   // A briefing setting: member, schedule, auto_sources, time (`HH:MM`), source:<connection> ("true" or "false").
   SetBriefing(String, String)
   // The owner's automatic proactive messages turned on or off (recommendations.ts `proactive.set`).
@@ -239,6 +241,7 @@ enum ExtraReq {
   VoiceKeyDeleted(String, String)
   AgentModels(String, Int, Int)
   Profiles(String, Int, Int)
+  MoreProfiles(String, Int, Int)
   Catalog(String, Int)
   ModelChange(String, Int, String)
   // (workspace, ws_epoch, profile): a profile answered, or removed
@@ -281,7 +284,7 @@ enum ExtraReq {
   OwnChange(String)
   CftUnlinked(String)
   // (workspace) the Tasks together others host.
-  Collabs(String)
+  Collabs(String, Int)
   Condensed(String)
   CondensedChange(String, String)
   EnrollDevice(String, Int)
@@ -387,6 +390,8 @@ pub struct ExtraView {
   // The catalog, and whether the profiles were read: the models page's choices wait for both.
   pub catalog : Option[comma_protocol::ModelCatalog]
   pub profiles_read : Bool
+  // Another page of profiles is there (models.ts `moreProfiles`).
+  pub profiles_more : Bool
   // A read of the models page refused (the Agents', the profiles' or the catalog's): the server's code.
   pub models_error : Option[String]
   // Active subscription OAuth sign-in attempt, its provider source, and any failure code.
@@ -531,6 +536,8 @@ struct ExtraState {
   mut profiles_gen : Int
   mut profiles_reread : Bool
   mut profiles_stale_retries : Int
+  // The last page's `next` cursor ("" none): `ExtraCmd::MoreProfiles` reads after it.
+  mut profiles_next : String
   mut catalog : Option[comma_protocol::ModelCatalog]
   mut profiles_read : Bool
   mut models_read_error : Option[String]
@@ -566,6 +573,7 @@ struct ExtraState {
   mut voice_created_key : Option[comma_protocol::VoiceKeyCreated]
   mut voice_preview : Option[comma_protocol::VoicePreview]
   mut collabs : Option[Array[comma_protocol::PersonCollab]]
+  mut collabs_epoch : Int
   mut condensed : Option[comma_protocol::CondensedWorkspace]
   mut condensed_error : Bool
   mut enrollment : Option[comma_protocol::StationEnrollment]
@@ -654,6 +662,7 @@ fn new_extra_state() -> ExtraState {
     profiles_gen: 0,
     profiles_reread: false,
     profiles_stale_retries: 0,
+    profiles_next: "",
     catalog: None,
     profiles_read: false,
     models_read_error: None,
@@ -687,6 +696,7 @@ fn new_extra_state() -> ExtraState {
     voice_created_key: None,
     voice_preview: None,
     collabs: None,
+    collabs_epoch: 0,
     condensed: None,
     condensed_error: false,
     enrollment: None,
@@ -932,6 +942,7 @@ pub fn Core::extra(self : Core) -> ExtraView {
     profiles: x.profiles,
     catalog: x.catalog,
     profiles_read: x.profiles_read,
+    profiles_more: x.profiles_next != "",
     models_error: x.models_error,
     sign_in: x.sign_in,
     sign_in_provider: x.sign_in_provider,
@@ -1866,6 +1877,10 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         Some(c) => self.extra_read("shared", comma_protocol::task_shares_path(group, Some(c)), ExtraReq::Shared(group, true))
         None => ()
       }
+    ExtraCmd::MoreProfiles =>
+      if self.extra.profiles_next != "" {
+        self.extra_read("profiles_more", comma_protocol::model_profiles_after_path(ws, self.extra.profiles_next), ExtraReq::MoreProfiles(ws, self.extra.workspace_epoch, self.extra.profiles_gen))
+      }
     ExtraCmd::SetBriefing(what, value) => {
       // (the server takes the whole settings each time: no control changes before they were read)
       let before = match self.extra.briefing {
@@ -2420,7 +2435,7 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     // (`taskRequests.refresh` and `collaborations.refresh`: the Inbox's requests and the Tasks together with them read
     // again, on return to the window too, TaskRequestInbox.tsx `useRefreshRequestsOnReturn`)
     self.requests_reread(fn() { () })
-    self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws))
+    self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws, self.extra.collabs_epoch))
   } else if area == "task_requests" {
     // (Settings › Requests' Retry: `taskRequests.refresh`; the page's own view is counted by `RequestsWatch`)
     self.requests_reread(fn() { () })
@@ -2430,12 +2445,12 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     if area == "people" {
       self.requests_reread(fn() { () })
     }
-    self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws))
+    self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws, self.extra.collabs_epoch))
     // (whether the workspace is a Team's: the billing summary's kind)
     self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
   } else if area == "inbox_page" {
     // (the Inbox shown: the Tasks together with its requests; the requests are the sidebar's page)
-    self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws))
+    self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws, self.extra.collabs_epoch))
   }
   self.bump_extra()
 }
@@ -3251,6 +3266,7 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
       match then(r, comma_protocol::decode_profile_page) {
         Ok(pg) => {
           x.profiles = pg.0
+          x.profiles_next = pg.1
           x.profiles_read = true
           x.profiles_stale_retries = 0
           x.profiles_read_error = None
@@ -3263,6 +3279,31 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
       }
       if x.profiles_reread {
         self.read_profiles(ws)
+      }
+    }
+    ExtraReq::MoreProfiles(ws, ws_epoch, gen) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch {
+        return
+      }
+      self.extra_done("profiles_more")
+      // (a profile changed since it was asked: its page could bring one removed back; asked again from the cursor kept)
+      if gen != x.profiles_gen {
+        return
+      }
+      // (models.ts `models.moreProfiles`: the page's profiles not already shown added after them, its cursor kept; a
+      // refused read changes nothing)
+      match then(r, comma_protocol::decode_profile_page) {
+        Ok(pg) => {
+          let rows = x.profiles.copy()
+          for p in pg.0 {
+            if self.extra_profile(p.id) is None {
+              rows.push(p)
+            }
+          }
+          x.profiles = rows
+          x.profiles_next = pg.1
+        }
+        Err(_) => ()
       }
     }
     ExtraReq::Catalog(ws, ws_epoch) => {
@@ -3557,9 +3598,9 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
     ExtraReq::ReqCall(_) | ExtraReq::RequestLookup(_, _, _, _, _) | ExtraReq::MoreIncomingRequests(_, _) |
     ExtraReq::TaskRequestAccepted(_, _, _) | ExtraReq::TaskRequestAction(_, _) | ExtraReq::TaskRequestAnswered(_, _, _) |
     ExtraReq::SentRequestChange(_, _) | ExtraReq::IncomingRequestArchived(_, _, _) => ()
-    ExtraReq::Collabs(ws) => {
+    ExtraReq::Collabs(ws, epoch) => {
       self.extra_done("collabs")
-      if ws != x.workspace {
+      if ws != x.workspace || epoch != x.collabs_epoch {
         return
       }
       match then(r, comma_protocol::decode_person_collabs) {

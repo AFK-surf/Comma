@@ -55,7 +55,7 @@ export interface ProactivityRuntimeSnapshot {
 export const defaultProactivitySettings: ProactivitySettingsValue = {
   sensorEnabled: false,
   fileLocalMatchEnabled: false,
-  fileCloudRankEnabled: false,
+  fileCloudRankEnabled: true,
   blockedAppBundleIds: [],
   authorizedDocRoots: [],
   blockedWindowPatterns: [],

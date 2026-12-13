@@ -1,0 +1,460 @@
+// The empty Router chat's task-first onboarding as the app's state, 1:1 with `RouterOnboardingThread.tsx` (#7511):
+//
+// - `onboarding_tasks`: the workspace's onboarding tasks the core read (`onboardingTasks` topic: from this person's
+//   computer, else the starter set), None while not read;
+// - `router_onboarding`: what the thread's hooks keep (`pendingTaskId`, `pendingPluginId`, `postAuthScanning`,
+//   `sentTaskRef`, `startedRecommendationsForRef`, `prevInstalledCountRef`), changed only through
+//   `AppAction::RouterOnboarding`:
+//   - `RouterShown(on)`: a thread shows (or one no longer does) while the chat is empty, so the host reads its tasks
+//     and the week's recommendations for it wherever it is (Home or the floating Router);
+//   - `RouterSync`: the effects of what the thread reads (the plugins, the Routines, the tasks): the first platform
+//     connected starts the week's recommendations (`recommendations.start`) and a later one refreshes them
+//     (`recommendations.refresh`), the scanning shimmer held until a snapshot or an end comes, and a task whose
+//     sign-in completes either waits for the recommendations (when they are read) or sends its prompt;
+//   - `RouterChoose(task)`: a task chosen sends its prompt when its apps are connected, else starts the first missing
+//     app's sign-in (`origin: onboarding`) and waits for it; `RouterCancel` lets that sign-in go.
+//   A workspace switch starts it all over.
+
+///|
+/// A plugin an onboarding task needs (`OnboardingTaskRequiredPlugin`): id, name, brand mark, installed when read.
+#derive(Eq)
+pub struct OnboardingTaskPlugin {
+  id : String
+  name : String
+  brand : String
+  installed : Bool
+}
+
+///|
+/// One onboarding task (`OnboardingTaskCard`): its words, why it is proposed ("" none), the prompt it sends, its brand
+/// mark (`comma`: the Router's own) and the plugins it needs.
+#derive(Eq)
+pub struct OnboardingTask {
+  id : String
+  title : String
+  reason : String
+  prompt : String
+  brand : String
+  required : Array[OnboardingTaskPlugin]
+}
+
+///|
+/// The workspace's onboarding tasks (`OnboardingTasksValue`): `computer` or `starter`, the device reported ("" none),
+/// when it was observed (seconds, 0 not said) and the tasks.
+#derive(Eq)
+pub struct OnboardingTasks {
+  workspace : String
+  source : String
+  device_name : String
+  observed_at : Int64
+  tasks : Array[OnboardingTask]
+}
+
+///|
+/// What the empty Router chat's thread keeps (its hooks' state and refs); `prev_installed` -1 before its first look.
+#derive(Eq)
+pub struct RouterOnboarding {
+  workspace : String
+  // Whether a thread shows (`shown_by`: how many do, Home's and the floating Router's each their own).
+  shown : Bool
+  shown_by : Int
+  pending_task : String
+  pending_plugin : String
+  post_auth_scanning : Bool
+  sent_task : String
+  started_for : String
+  prev_installed : Int
+}
+
+///|
+/// Nothing kept yet.
+pub let router_onboarding_none : RouterOnboarding = RouterOnboarding::{
+  workspace: "",
+  shown: false,
+  shown_by: 0,
+  pending_task: "",
+  pending_plugin: "",
+  post_auth_scanning: false,
+  sent_task: "",
+  started_for: "",
+  prev_installed: -1,
+}
+
+///|
+/// What the thread does (`AppAction::RouterOnboarding`).
+#derive(Eq)
+pub enum RouterOnboardingAct {
+  RouterShown(Bool)
+  RouterSync
+  RouterChoose(String)
+  RouterCancel
+}
+
+///|
+/// A row of the week's recommendations the thread lists (`RecommendedTaskRow`): its key (`card:item`), words, its
+/// subtitle ("" none), the prompt it sends, its source's app (`appId`, "" none: `brand` names the mark) and brand.
+#derive(Eq)
+pub struct RecommendedTask {
+  id : String
+  title : String
+  subtitle : String
+  prompt : String
+  app_id : String
+  brand : String
+}
+
+///|
+/// A connected platform as the scanning shimmer shows it: id, name, brand.
+#derive(Eq)
+pub struct ConnectedPlatform {
+  id : String
+  name : String
+  brand : String
+}
+
+fn lower_ascii_ro(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn squash_ro(s : String) -> String {
+  // (`.replace(/\s+/g, " ").trim()`)
+  let sb = StringBuilder::new()
+  let mut space = false
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      space = true
+    } else {
+      if space && sb.length() > 0 {
+        sb.write_byte(32.to_byte())
+      }
+      space = false
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// The week's recommended tasks in the Routines (`extractRecommendedTasks`): each row whose action sends to Comma or
+/// opens the task form with a prompt, its title (a media row's title; else its link's objective or label, else its
+/// words), its subtitle (the source's app name with the link's channel, subject or author when it differs from the
+/// title, else either, else the card's title), its source's app and brand (`comma` with none); one per `card:item`.
+pub fn recommended_tasks(feed : RoutinesFeed) -> Array[RecommendedTask] {
+  let out : Array[RecommendedTask] = []
+  let seen : Array[String] = []
+  for c in feed.cards {
+    for it in c.items {
+      let a = match it.action {
+        Some(a) => a
+        None => continue
+      }
+      if a.kind != "send_to_comma" && a.kind != "open_task_form" {
+        continue
+      }
+      let prompt = a.prompt.trim(" \t\r\n").to_string()
+      if prompt == "" {
+        continue
+      }
+      let d = it.detail
+      let mut title = ""
+      let mut context = ""
+      if c.template == "media-list@1" {
+        title = it.title.trim(" \t\r\n").to_string()
+        context = it.text.trim(" \t\r\n").to_string()
+      } else {
+        if d.link_href != "" || d.link_label != "" {
+          title = (if it.title != "" { it.title } else { d.link_label }).trim(" \t\r\n").to_string()
+          let o = d.origin
+          let origin_sub = if o.channel != "" { o.channel } else if o.subject != "" { o.subject } else { o.author }
+          if origin_sub != "" && lower_ascii_ro(origin_sub) != lower_ascii_ro(title) {
+            context = origin_sub
+          }
+        }
+        if title == "" {
+          title = squash_ro(it.text)
+        }
+      }
+      if title == "" {
+        continue
+      }
+      let key = c.id + ":" + it.id
+      if seen.contains(key) {
+        continue
+      }
+      seen.push(key)
+      let app = d.source_name
+      let subtitle = if app != "" && context != "" {
+        app + " — " + context
+      } else if app != "" {
+        app
+      } else if context != "" {
+        context
+      } else {
+        c.title
+      }
+      out.push(RecommendedTask::{ id: key, title, subtitle, prompt, app_id: d.app_id, brand: if d.app_id != "" { d.app_id } else { "comma" } })
+    }
+  }
+  out
+}
+
+///|
+/// The onboarding tasks the thread shows for the workspace shown: None while none are read for it (or none came).
+pub fn AppModel::router_onboarding_tasks(self : AppModel) -> Option[OnboardingTasks] {
+  let ws = self.ui.workspace_id.get()
+  match self.onboarding_tasks.get() {
+    Some(t) => if t.workspace == ws && t.tasks.length() > 0 { Some(t) } else { None }
+    None => None
+  }
+}
+
+///|
+/// Whether the plugin catalog is read (`pluginsReady`).
+pub fn AppModel::plugins_ready(self : AppModel) -> Bool {
+  self.plugins_feed.get().load == PluginsLoad::PluginsReady
+}
+
+///|
+/// Whether a task's plugin is connected (`isPluginInstalled`): installed in the live catalog, or, before the catalog
+/// is read, as the tasks said.
+pub fn AppModel::onboarding_plugin_installed(self : AppModel, req : OnboardingTaskPlugin) -> Bool {
+  if self.plugins_ready() {
+    for p in self.plugins.get() {
+      if p.id == req.id && p.installed {
+        return true
+      }
+    }
+    false
+  } else {
+    req.installed
+  }
+}
+
+///|
+/// The first plugin `task` needs that is not connected.
+pub fn AppModel::onboarding_missing(self : AppModel, task : OnboardingTask) -> Option[OnboardingTaskPlugin] {
+  for r in task.required {
+    if !self.onboarding_plugin_installed(r) {
+      return Some(r)
+    }
+  }
+  None
+}
+
+///|
+/// The connected platforms (`connectedPlugins`): the catalog's installed ones, then the tasks' installed ones not
+/// already named.
+pub fn AppModel::connected_platforms(self : AppModel) -> Array[ConnectedPlatform] {
+  let out : Array[ConnectedPlatform] = []
+  let ids : Array[String] = []
+  if self.plugins_ready() {
+    for p in self.plugins.get() {
+      if p.installed && !ids.contains(p.id) {
+        ids.push(p.id)
+        out.push(ConnectedPlatform::{ id: p.id, name: p.name, brand: p.id })
+      }
+    }
+  }
+  match self.router_onboarding_tasks() {
+    Some(t) => {
+      for task in t.tasks {
+        for r in task.required {
+          if self.onboarding_plugin_installed(r) && !ids.contains(r.id) {
+            ids.push(r.id)
+            out.push(ConnectedPlatform::{ id: r.id, name: r.name, brand: r.brand })
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+///|
+/// Whether the desktop onboarding holds the chat (`useOnboardingOpen`).
+pub fn AppModel::onboarding_holds(self : AppModel) -> Bool {
+  match self.more.onboarding.get() {
+    Some(o) => o.desktop && o.phase != OnboardingPhase::Exit
+    None => false
+  }
+}
+
+///|
+/// Whether the Routines were read for the workspace shown (`"envelope" in recommendations`).
+pub fn AppModel::recommendations_active(self : AppModel) -> Bool {
+  let f = self.recommendations.get()
+  f.workspace != "" && f.workspace == self.ui.workspace_id.get()
+}
+
+///|
+/// The week's recommended tasks of the workspace shown.
+pub fn AppModel::router_recommended(self : AppModel) -> Array[RecommendedTask] {
+  if !self.recommendations_active() {
+    return []
+  }
+  recommended_tasks(self.recommendations.get())
+}
+
+///|
+/// Whether the scanning shimmer shows (`isScanning`): a platform connected, no recommended task yet, and a scan under
+/// way (after a sign-in, the sources being found, a refresh, or the briefing refreshing).
+pub fn AppModel::router_scanning(self : AppModel) -> Bool {
+  if self.connected_platforms().length() == 0 || self.router_recommended().length() > 0 {
+    return false
+  }
+  let f = self.recommendations.get()
+  let active = self.recommendations_active()
+  self.router_onboarding.get().post_auth_scanning || (active && (f.discovering || f.refreshing || f.state == "refreshing"))
+}
+
+fn AppModel::ro_set(self : AppModel, next : RouterOnboarding) -> Unit {
+  if signals::untracked(fn() { self.router_onboarding.get() }) != next {
+    self.router_onboarding.set(next)
+  }
+}
+
+// (the per-workspace state, started over when the workspace shown changed: `useEffect([workspaceId])`)
+fn AppModel::ro_current(self : AppModel) -> RouterOnboarding {
+  let ws = signals::untracked(fn() { self.ui.workspace_id.get() })
+  let st = signals::untracked(fn() { self.router_onboarding.get() })
+  if st.workspace == ws {
+    st
+  } else {
+    RouterOnboarding::{ ..router_onboarding_none, workspace: ws, shown: st.shown, shown_by: st.shown_by }
+  }
+}
+
+fn AppModel::router_onboarding_act(self : AppModel, a : RouterOnboardingAct) -> Array[Effect] {
+  match a {
+    RouterOnboardingAct::RouterShown(on) => {
+      let st = self.ro_current()
+      let by = if on { st.shown_by + 1 } else if st.shown_by > 0 { st.shown_by - 1 } else { 0 }
+      self.ro_set(RouterOnboarding::{ ..st, shown: by > 0, shown_by: by })
+      []
+    }
+    RouterOnboardingAct::RouterSync => signals::untracked(fn() { self.router_onboarding_sync() })
+    RouterOnboardingAct::RouterChoose(id) => signals::untracked(fn() { self.router_onboarding_choose(id) })
+    RouterOnboardingAct::RouterCancel => {
+      let st = self.ro_current()
+      let ws = st.workspace
+      let fx = if st.pending_plugin != "" {
+        self.apply(AppAction::More(MoreAct::Do(MoreCmd::CancelPluginInstallIn(ws, st.pending_plugin))))
+      } else {
+        []
+      }
+      self.ro_set(RouterOnboarding::{ ..st, pending_task: "", pending_plugin: "" })
+      fx
+    }
+  }
+}
+
+fn AppModel::router_onboarding_choose(self : AppModel, id : String) -> Array[Effect] {
+  let task = match self.router_onboarding_tasks() {
+    Some(t) => {
+      let mut found : Option[OnboardingTask] = None
+      for x in t.tasks {
+        if x.id == id {
+          found = Some(x)
+        }
+      }
+      match found {
+        Some(x) => x
+        None => return []
+      }
+    }
+    None => return []
+  }
+  match self.onboarding_missing(task) {
+    None => self.apply(AppAction::SendTo("home", task.prompt))
+    Some(missing) => {
+      let st = self.ro_current()
+      self.ro_set(RouterOnboarding::{ ..st, pending_task: task.id, pending_plugin: missing.id })
+      self.apply(AppAction::InstallPlugin(missing.id, "onboarding", st.workspace))
+    }
+  }
+}
+
+// The thread's three effects, in the order React runs them.
+fn AppModel::router_onboarding_sync(self : AppModel) -> Array[Effect] {
+  let fx : Array[Effect] = []
+  let mut st = self.ro_current()
+  let ws = st.workspace
+  if ws == "" || self.onboarding_holds() {
+    self.ro_set(st)
+    return fx
+  }
+  let connected = self.connected_platforms().length()
+  let recommended = self.router_recommended().length()
+  let active = self.recommendations_active()
+  let f = self.recommendations.get()
+  // 1. The connected count, from the first look (even 0): the first platform connected starts the week's scan.
+  let prev = st.prev_installed
+  st = RouterOnboarding::{ ..st, prev_installed: connected }
+  // (a scan asked now is let go only by what the Routines say after it: the answer still shown is from before it)
+  let mut asked = false
+  if connected > 0 {
+    let newly = prev >= 0 && connected > prev
+    if st.started_for != ws {
+      st = RouterOnboarding::{ ..st, started_for: ws, post_auth_scanning: st.post_auth_scanning || newly }
+      fx.push(Effect::StartRecommendations)
+      asked = newly
+    } else if newly {
+      st = RouterOnboarding::{ ..st, post_auth_scanning: true }
+      fx.push(Effect::RefreshRecommendations)
+      asked = true
+    }
+  }
+  // 2. The scanning flag let go once a snapshot or an end came.
+  if st.post_auth_scanning && !asked {
+    if recommended > 0 {
+      st = RouterOnboarding::{ ..st, post_auth_scanning: false }
+    } else if active && !f.discovering && !f.refreshing && (f.state == "fresh" || f.state == "error") {
+      st = RouterOnboarding::{ ..st, post_auth_scanning: false }
+    }
+  }
+  // 3. A task whose sign-in completed: in the chat, the week's recommendations (when read), else its prompt sent.
+  if st.pending_task != "" {
+    match self.router_onboarding_tasks() {
+      Some(t) => {
+        for task in t.tasks {
+          if task.id != st.pending_task {
+            continue
+          }
+          if self.onboarding_missing(task).is_none() && st.sent_task != task.id {
+            st = RouterOnboarding::{ ..st, pending_task: "", pending_plugin: "" }
+            if active {
+              if recommended == 0 {
+                st = RouterOnboarding::{ ..st, post_auth_scanning: true }
+                if st.started_for != ws {
+                  st = RouterOnboarding::{ ..st, started_for: ws }
+                  fx.push(Effect::StartRecommendations)
+                }
+              }
+            } else {
+              st = RouterOnboarding::{ ..st, sent_task: task.id }
+              self.ro_set(st)
+              for e in self.apply(AppAction::SendTo("home", task.prompt)) {
+                fx.push(e)
+              }
+            }
+          }
+          break
+        }
+      }
+      None => ()
+    }
+  }
+  self.ro_set(st)
+  fx
+}

@@ -215,3 +215,151 @@ fn an_oversized_udp_datagram_does_not_hang_the_endpoint() {
     runtime.shutdown_background();
     assert!(closed.is_ok(), "endpoint.close() hung after receiving an oversized UDP datagram");
 }
+
+#[test]
+fn lookup_bind_and_teardown_close_cleanly() {
+    let answers = Answers::default();
+    let mesh = Mesh::start(complete, &answers as *const Answers as *mut c_void).unwrap();
+    let call = |id: u64, op: &str, args: Value, bytes: Option<&[u8]>| mesh.call(id, op.into(), args.to_string().as_bytes(), bytes.map(<[u8]>::to_vec));
+
+    call(1, "mesh.bind", json!({ "relayUrls": ["https://127.0.0.1:1"], "salixRelay": false, "lookup": true }), Some(&[11; 32]));
+    let (bound, error, _) = answers.to(1);
+    assert_eq!(error, "");
+    let ep1 = bound["id"].as_u64().unwrap();
+
+    call(2, "mesh.endpointClose", json!({ "id": ep1 }), None);
+    assert_eq!(answers.to(2).1, "");
+
+    // Rebind on the same mesh and stop via Drop without explicit endpointClose: must not hang.
+    call(3, "mesh.bind", json!({ "relayUrls": ["https://127.0.0.1:1"], "salixRelay": false, "lookup": true }), Some(&[12; 32]));
+    assert_eq!(answers.to(3).1, "");
+    drop(mesh);
+}
+
+#[test]
+fn comma_mesh_stop_waits_for_in_flight_callback_and_blocks_later_ones() {
+    struct Barrier {
+        entered: (Mutex<bool>, Condvar),
+        release: (Mutex<bool>, Condvar),
+        finished: AtomicBool,
+        calls: AtomicU64,
+    }
+    extern "C" fn held_complete(ctx: *mut c_void, _id: u64, _j: *const u8, _jl: usize, _e: *const u8, _el: usize, _b: *const u8, _bl: usize, _has: u8) {
+        let b = unsafe { &*(ctx as *const Barrier) };
+        b.calls.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut g = b.entered.0.lock().unwrap();
+            *g = true;
+            b.entered.1.notify_all();
+        }
+        let mut r = b.release.0.lock().unwrap();
+        while !*r {
+            r = b.release.1.wait(r).unwrap();
+        }
+        b.finished.store(true, Ordering::SeqCst);
+    }
+
+    let barrier = Arc::new(Barrier {
+        entered: (Mutex::new(false), Condvar::new()),
+        release: (Mutex::new(false), Condvar::new()),
+        finished: AtomicBool::new(false),
+        calls: AtomicU64::new(0),
+    });
+    let mesh = unsafe { comma_mesh_start(held_complete, Arc::as_ptr(&barrier) as *mut c_void) };
+    assert!(!mesh.is_null());
+
+    let args = br#"{"relayUrls":[],"salixRelay":false}"#;
+    let key = [15u8; 32];
+    let op = std::ffi::CString::new("mesh.bind").unwrap();
+    unsafe { comma_mesh_call(mesh, 1, op.as_ptr(), args.as_ptr(), args.len(), key.as_ptr(), key.len(), 1) };
+
+    // Wait for callback to enter.
+    {
+        let mut g = barrier.entered.0.lock().unwrap();
+        while !*g {
+            let (ng, res) = barrier.entered.1.wait_timeout(g, std::time::Duration::from_secs(5)).unwrap();
+            assert!(!res.timed_out(), "callback did not enter");
+            g = ng;
+        }
+    }
+
+    let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+    let mesh_addr = mesh as usize;
+    let stopper = std::thread::spawn(move || {
+        unsafe { comma_mesh_stop(mesh_addr as *mut Mesh) };
+        let _ = stopped_tx.send(());
+    });
+
+    // `comma_mesh_stop` must NOT return while the callback is still running.
+    assert!(stopped_rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "comma_mesh_stop returned while callback was held");
+    assert!(!barrier.finished.load(Ordering::SeqCst));
+
+    // Release the callback: stop must now return promptly after the callback exits.
+    {
+        let mut r = barrier.release.0.lock().unwrap();
+        *r = true;
+        barrier.release.1.notify_all();
+    }
+    stopped_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("comma_mesh_stop did not return after callback exited");
+    stopper.join().unwrap();
+    assert!(barrier.finished.load(Ordering::SeqCst));
+    assert_eq!(barrier.calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "lookup")]
+#[test]
+fn mdns_lookup_discovers_local_station_without_ips() {
+    let station_runtime = tokio::runtime::Runtime::new().unwrap();
+    let probe = station_runtime.block_on(async {
+        Endpoint::builder(Minimal)
+            .secret_key(SecretKey::from_bytes(&[13; 32]))
+            .alpns(vec![ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder().service_name(MDNS_SERVICE))
+            .bind()
+            .await
+            .ok()
+    });
+    let Some(station_ep) = probe else {
+        // Host/CI without multicast: lookup_bind_and_teardown_close_cleanly already verifies safe degradation.
+        return;
+    };
+    let station = hex::encode(station_ep.id().as_bytes());
+    station_runtime.spawn(async move {
+        while let Some(incoming) = station_ep.accept().await {
+            let Ok(conn) = incoming.await else { continue };
+            tokio::spawn(async move {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let bytes = recv.read_to_end(1 << 20).await.unwrap();
+                    send.write_all(&bytes).await.unwrap();
+                    send.finish().unwrap();
+                }
+            });
+        }
+    });
+
+    let answers = Answers::default();
+    let mesh = Mesh::start(complete, &answers as *const Answers as *mut c_void).unwrap();
+    let call = |id: u64, op: &str, args: Value, bytes: Option<&[u8]>| mesh.call(id, op.into(), args.to_string().as_bytes(), bytes.map(<[u8]>::to_vec));
+
+    call(1, "mesh.bind", json!({ "relayUrls": ["https://127.0.0.1:1"], "salixRelay": false, "lookup": true }), Some(&[14; 32]));
+    let (bound, error, _) = answers.to(1);
+    assert_eq!(error, "");
+    let ep = bound["id"].as_u64().unwrap();
+
+    // No ips, no relays, no salix: only mDNS can locate the station.
+    call(2, "mesh.connect", json!({ "id": ep, "addr": { "id": station } }), Some(ALPN));
+    let (connected, error, _) = answers.to(2);
+    assert_eq!(error, "");
+    assert_eq!(connected["remote"], json!(station));
+    let conn = connected["id"].as_u64().unwrap();
+
+    call(3, "mesh.nextVia", json!({ "id": conn, "last": null }), None);
+    assert_eq!(answers.to(3).0, json!({ "via": "direct", "closed": false }));
+
+    call(4, "mesh.close", json!({ "id": conn, "code": 0, "reason": "bye" }), None);
+    assert_eq!(answers.to(4).1, "");
+    call(5, "mesh.endpointClose", json!({ "id": ep }), None);
+    assert_eq!(answers.to(5).1, "");
+    drop(mesh);
+}

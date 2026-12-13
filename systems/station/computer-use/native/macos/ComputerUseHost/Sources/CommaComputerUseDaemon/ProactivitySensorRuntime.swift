@@ -9,9 +9,10 @@ import Foundation
 // proactive file card. Main starts it through LaunchServices as the Comma Computer Use helper, so it reads with that
 // helper's Accessibility grant, in a process apart from the Computer Use daemon: it never starts the daemon's socket
 // server, `VirtualDesktopRecovery`, `ComputerUseCore` or `SessionRegistry`, and has a 150 ms Accessibility timeout of
-// its own. It reads no file, asks for no Screen Recording, never writes `AXEnhancedUserInterface` or
-// `AXManualAccessibility`, and never activates or takes focus. Its only input event is the single ⌘V of a
-// `paste_file` Main sent after the person clicked the card; it never posts Enter or Return.
+// its own. It never reads any user file, asks for no Screen Recording, and never activates or takes focus. For non-blocked,
+// non-browser, non-private desktop apps it may opt in `AXManualAccessibility` (or fallback `AXEnhancedUserInterface`)
+// on demand and restores any attribute it enabled on blocklist update, policy rejection, or exit. Its only input event
+// is the single ⌘V of a `paste_file` Main sent after the person clicked the card; it never posts Enter or Return.
 //
 // Decisions are in CUShared `ProactivitySensorCore.swift`; this file makes the system calls.
 
@@ -88,26 +89,37 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
     private var lastSampleAt: DispatchTime = .init(uptimeNanoseconds: 0)
     private var lastFocus: ProactivityFocus?
     private var seq = 0
-    private var windowCache: (pid: pid_t, info: ProactivityWindowInfo)?
+    private var windowCache: (pid: pid_t, info: ProactivityWindowInfo, cachedAt: DispatchTime)?
     private var lastChangeCount = NSPasteboard.general.changeCount
     private var ownWrites: Set<Int> = []
     private var snapshots: [String: (items: [[(type: String, data: Data)]], written: Int, pid: pid_t)] = [:]
     private var snapshotOrder: [String] = []
     private var environment = SensorEnvironment()
     private var lastSentEnvironment: SensorEnvironment?
+    private let clipShotDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("comma-clip-shots-\(getpid())", isDirectory: true)
+    private var clipShots: [(url: URL, createdAt: Date)] = []
 
     // Read on `work`, written on main.
     private let cjkLock = NSLock()
     private var cjkInputSourceValue = false
 
+    // Shared across `work`, reader thread, and signal handlers.
+    private let axStateLock = NSLock()
+    private var exiting = false
+    private var enabledAXApps: [pid_t: (app: AXUIElement, attr: String, bundleId: String)] = [:]
+    private var observedAXPids: Set<pid_t> = []
+    private var attemptedAXPids: [pid_t: UInt8] = [:] // 1=PhaseA, 2=PhaseA unsupported, 4=PhaseB
+    private var lastReprobeAt: [pid_t: DispatchTime] = [:]
+
     // Main-thread state.
     private var observer: AXObserver?
     private var observedPid: pid_t = 0
     private var timers: [DispatchSourceTimer] = []
+    private var signalSources: [DispatchSourceSignal] = []
     /// The window lanes R and T's rows sit beside, and its frame read at the display's pace while it is tracked.
     private var geometry = ProactivityWindowGeometryTracker()
     private var geometryTimer: DispatchSourceTimer?
-    private var exiting = false
 
     struct SensorEnvironment: Equatable {
         var locked = false
@@ -166,10 +178,17 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         }
 
         observeFrontmostApp()
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let s = DispatchSource.makeSignalSource(signal: sig, queue: .global(qos: .userInitiated))
+            s.setEventHandler { [weak self] in self?.exitNow() }; s.resume(); signalSources.append(s)
+        }
         // The pasteboard has no change notification: its count is read every 250 ms (one integer read).
         timers.append(repeating(every: .milliseconds(250)) { [weak self] in self?.pollPasteboard() })
         // Sharing and the Accessibility grant are re-read every second (one window-list call).
         timers.append(repeating(every: .seconds(1)) { [weak self] in self?.pollEnvironment() })
+        // Fallback polling for focused Qt/Electron composers that do not emit app-level value-changed notifications.
+        timers.append(repeating(every: .milliseconds(350)) { [weak self] in self?.pollFocusedInputIfNeeded() })
         work.async { [weak self] in self?.pollEnvironment() }
     }
 
@@ -183,10 +202,99 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
 
     /// Ends the process at once: Main stops waiting for it within 500 ms of `shutdown` or a closed socket.
     private func exitNow() {
-        if exiting { return }
-        exiting = true
+        guard restoreAX(matching: nil, markExiting: true) else { return }
+        try? FileManager.default.removeItem(at: clipShotDir)
         if fd >= 0 { close(fd) }
         exit(0)
+    }
+
+    @discardableResult
+    private func restoreAX(matching blocked: Set<String>?, markExiting: Bool = false) -> Bool {
+        var toRestore: [(AXUIElement, String)] = []
+        axStateLock.lock()
+        if markExiting { if exiting { axStateLock.unlock(); return false }; exiting = true }
+        for (pid, e) in Array(enabledAXApps) where blocked == nil || blocked!.contains(e.bundleId) {
+            toRestore.append((e.app, e.attr)); enabledAXApps.removeValue(forKey: pid); observedAXPids.remove(pid)
+            attemptedAXPids.removeValue(forKey: pid); lastReprobeAt.removeValue(forKey: pid)
+        }
+        if blocked == nil { observedAXPids.removeAll(); attemptedAXPids.removeAll(); lastReprobeAt.removeAll() }
+        axStateLock.unlock()
+        for (app, attr) in toRestore {
+            AXUIElementSetMessagingTimeout(app, 0.05); _ = AXUIElementSetAttributeValue(app, attr as CFString, kCFBooleanFalse)
+        }
+        return true
+    }
+
+    private func hasActiveAX(pid: pid_t) -> Bool {
+        axStateLock.lock()
+        defer { axStateLock.unlock() }
+        return enabledAXApps[pid] != nil || observedAXPids.contains(pid)
+    }
+
+    private func reprobeAXIfReset(pid: pid_t, bundleId: String) {
+        let now = DispatchTime.now()
+        axStateLock.lock()
+        guard !exiting, let flags = attemptedAXPids[pid], flags != 0,
+              lastReprobeAt[pid].map({ now >= $0 + .seconds(5) }) ?? true
+        else { axStateLock.unlock(); return }
+        let useFallback = (flags & 2) != 0 && ProactivityAXActivationPolicy.enhancedUIFallbackBundleIds.contains(bundleId)
+        if (flags & 2) != 0 && !useFallback { axStateLock.unlock(); return }
+        lastReprobeAt[pid] = now
+        axStateLock.unlock()
+        let attr = useFallback ? "AXEnhancedUserInterface" : "AXManualAccessibility"
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, ProactivitySensor.axMessagingTimeout)
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, attr as CFString, &raw) == .success,
+              (raw as? Bool) == false else { return }
+        axStateLock.lock()
+        enabledAXApps.removeValue(forKey: pid); observedAXPids.remove(pid); attemptedAXPids.removeValue(forKey: pid)
+        axStateLock.unlock()
+        probeAX(pid: pid, bundleId: bundleId, fallback: false)
+        if useFallback { probeAX(pid: pid, bundleId: bundleId, fallback: true) }
+    }
+
+    private func probeAX(pid: pid_t, bundleId: String, fallback: Bool) {
+        axStateLock.lock()
+        let flags = attemptedAXPids[pid] ?? 0
+        let skip = exiting || (fallback ? ((flags & 2) == 0 || (flags & 4) != 0) : ((flags & 1) != 0))
+        if !skip { attemptedAXPids[pid] = flags | (fallback ? 4 : 1) }
+        axStateLock.unlock()
+        if skip { return }
+        let attr = fallback ? "AXEnhancedUserInterface" : "AXManualAccessibility"
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, ProactivitySensor.axMessagingTimeout)
+        var raw: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(app, attr as CFString, &raw)
+        if !fallback && (err == .attributeUnsupported || err == .notImplemented || err == .noValue) {
+            axStateLock.lock(); if !exiting { attemptedAXPids[pid] = (attemptedAXPids[pid] ?? 1) | 2 }; axStateLock.unlock()
+            return
+        }
+        if err == .success && (raw as? Bool) == true {
+            axStateLock.lock(); if !exiting { observedAXPids.insert(pid); lastReprobeAt[pid] = DispatchTime.now() }; axStateLock.unlock()
+            return
+        }
+        let canEnable = (err == .success && (raw as? Bool) == false) || (fallback && err == .noValue)
+        guard canEnable,
+              AXUIElementSetAttributeValue(app, attr as CFString, kCFBooleanTrue) == .success else { return }
+        axStateLock.lock()
+        for p in Array(attemptedAXPids.keys) where kill(p, 0) != 0 && errno == ESRCH {
+            enabledAXApps.removeValue(forKey: p); observedAXPids.remove(p)
+            attemptedAXPids.removeValue(forKey: p); lastReprobeAt.removeValue(forKey: p)
+        }
+        let undo = exiting || (enabledAXApps.count >= ProactivityAXActivationPolicy.maxTrackedApps && enabledAXApps[pid] == nil)
+        if !undo { enabledAXApps[pid] = (app, attr, bundleId); lastReprobeAt[pid] = DispatchTime.now() }
+        axStateLock.unlock()
+        if undo { AXUIElementSetMessagingTimeout(app, 0.05); _ = AXUIElementSetAttributeValue(app, attr as CFString, kCFBooleanFalse); return }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.reattachObserverIfFrontmost(pid: pid) }
+        }
+        for ms in [150, 450] {
+            work.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
+                guard let self, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                self.windowCache = nil; self.sampleNow(requestId: nil)
+            }
+        }
     }
 
     // MARK: Socket
@@ -293,18 +401,21 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             let count = pasteboard.changeCount
             noteOwnWrite(count)
             send(.copyResult(requestId: requestId, ok: ok, changeCount: count))
-        case let .configure(blocked, allowed, browsers, hosts, patterns, webAreas):
+        case let .configure(blocked, allowed, browsers, hosts, patterns, webAreas, allowAllApps):
             blockedBundleIds = Set(blocked)
+            restoreAX(matching: blockedBundleIds)
             policy = ProactivityComposerPolicy(
                 configured: true, allowedBundleIds: Set(allowed), browserBundleIds: Set(browsers),
                 allowedBrowserOriginHosts: hosts, blockedWindowPatterns: patterns,
-                webAreaComposerBundleIds: Set(webAreas)
+                webAreaComposerBundleIds: Set(webAreas),
+                allowAllApps: allowAllApps
             )
             windowCache = nil
             lastFocus = nil
             scheduleSampleOnWork()
         case .configureRejected:
             // Over the limits: unconfigured again, which reads no value anywhere.
+            restoreAX(matching: nil)
             policy = ProactivityComposerPolicy()
             lastFocus = nil
             scheduleSampleOnWork()
@@ -338,12 +449,13 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         requestId: String, path: String, expectedPid: Int32, expectedWindowId: Int, expectedElementHash: Int,
         expectedFocusChangeEpoch: Int, expectedChangeCount: Int
     ) {
+        let pasteboard = NSPasteboard.general
         func reject(_ reason: ProactivitySensorOutbound.PasteRejection) {
             send(.pasteResult(
-                requestId: requestId, posted: false, reason: reason, snapshotId: nil, writtenChangeCount: nil
+                requestId: requestId, posted: false, reason: reason, snapshotId: nil, writtenChangeCount: nil,
+                changeCount: pasteboard.changeCount
             ))
         }
-        let pasteboard = NSPasteboard.general
         guard AXIsProcessTrusted() else { return reject(.notTrusted) }
         guard pasteboard.changeCount == expectedChangeCount else { return reject(.clipboardChanged) }
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPid else {
@@ -394,7 +506,17 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
                 self.noteOwnWrite(pasteboard.changeCount)
             }
         )
-        guard pasteboard.writeObjects([URL(fileURLWithPath: path) as NSURL]) else {
+        let url = URL(fileURLWithPath: path)
+        let wrote: Bool
+        if let png = ProactivityClipboardScreenshot.readPrivatePNG(atPath: path, inDir: clipShotDir.path) {
+            let item = NSPasteboardItem()
+            item.setData(url.dataRepresentation, forType: .fileURL)
+            item.setData(png, forType: .png)
+            wrote = pasteboard.writeObjects([item])
+        } else {
+            wrote = pasteboard.writeObjects([url as NSURL])
+        }
+        guard wrote else {
             // The saved clipboard goes back only if nothing else was written since the clear.
             _ = ProactivityPaste.restoreIfStillOurs(&target, writtenChangeCount: cleared)
             return reject(.writeFailed)
@@ -417,19 +539,20 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         // A snapshot Main never settles is let go after 10 s: the sensor keeps no clipboard copy for long.
         work.asyncAfter(deadline: .now() + .seconds(10)) { [weak self] in self?.dropSnapshot(snapshotId) }
         send(.pasteResult(
-            requestId: requestId, posted: true, reason: nil, snapshotId: snapshotId, writtenChangeCount: written
+            requestId: requestId, posted: true, reason: nil, snapshotId: snapshotId, writtenChangeCount: written,
+            changeCount: written
         ))
     }
 
     private func restoreClipboard(requestId: String, snapshotId: String) {
+        let pasteboard = NSPasteboard.general
         guard let snapshot = snapshots[snapshotId] else {
-            return send(.restoreResult(requestId: requestId, restored: false))
+            return send(.restoreResult(requestId: requestId, restored: false, changeCount: pasteboard.changeCount))
         }
         dropSnapshot(snapshotId)
-        let pasteboard = NSPasteboard.general
         // Moved to another app: the clipboard stays as it is.
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.pid else {
-            return send(.restoreResult(requestId: requestId, restored: false))
+            return send(.restoreResult(requestId: requestId, restored: false, changeCount: pasteboard.changeCount))
         }
         // The person copied something after the paste: theirs stays.
         var target = LivePasteTarget(
@@ -441,7 +564,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             }
         )
         let restored = ProactivityPaste.restoreIfStillOurs(&target, writtenChangeCount: snapshot.written)
-        send(.restoreResult(requestId: requestId, restored: restored))
+        send(.restoreResult(requestId: requestId, restored: restored, changeCount: pasteboard.changeCount))
     }
 
     /// The focused element's identity in `pid`, one Accessibility call; nil when there is none.
@@ -496,7 +619,40 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             paths = urls.prefix(ProactivitySensor.maxClipboardPaths).map(\.path)
                 .filter { $0.utf8.count <= 1024 }
         }
-        send(.clipboard(changeCount: count, filePaths: paths))
+        let nonEphemeralPaths = paths.filter { !ProactivityClipboardScreenshot.isEphemeralPath($0) }
+        send(.clipboard(changeCount: count, filePaths: nonEphemeralPaths))
+        let hasImageType = types.contains(NSPasteboard.PasteboardType.png.rawValue)
+            || types.contains(NSPasteboard.PasteboardType.tiff.rawValue)
+        if ProactivityClipboardScreenshot.shouldCaptureClipboardImage(filePaths: paths, hasImageType: hasImageType) {
+            captureClipboardScreenshot(pasteboard: pasteboard, changeCount: count)
+        }
+    }
+
+    private func captureClipboardScreenshot(pasteboard: NSPasteboard, changeCount: Int) {
+        let items = pasteboard.pasteboardItems ?? []
+        guard !ProactivityClipboardSnapshot.holdsSensitive(items.map { $0.types.map(\.rawValue) }),
+              let front = NSWorkspace.shared.frontmostApplication
+        else { return }
+        let win = readWindow(pid: front.processIdentifier)
+        guard win?.metadataTrusted != false,
+              ProactivityClipboardScreenshot.canCapture(
+                bundleId: front.bundleIdentifier, windowTitle: win?.title, pageOrigin: win?.pageOrigin,
+                policy: policy, blockedBundleIds: blockedBundleIds, locked: environment.locked,
+                sessionActive: environment.sessionActive, screenSharing: environment.screenSharing,
+                secureEventInput: IsSecureEventInputEnabled()
+              )
+        else { return }
+        let png: Data? = pasteboard.data(forType: .png).flatMap { $0.count <= 15 * 1024 * 1024 ? $0 : nil }
+            ?? pasteboard.data(forType: .tiff).flatMap {
+                $0.count <= 32 * 1024 * 1024 ? NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) : nil
+            }
+        guard let png, !png.isEmpty, png.count <= 15 * 1024 * 1024 else { return }
+        let now = Date()
+        let name = "clip-\(changeCount)-\(Int(now.timeIntervalSince1970)).png"
+        guard let saved = ProactivityClipboardScreenshot.writePrivatePNG(png, toDir: clipShotDir.path, fileName: name) else { return }
+        clipShots.append((URL(fileURLWithPath: saved), now))
+        ProactivityClipboardScreenshot.evictExpired(&clipShots, now: now)
+        send(.clipboardScreenshot(path: saved, changeCount: changeCount, bundleId: front.bundleIdentifier, appName: front.localizedName, windowTitle: win?.title))
     }
 
     // MARK: Environment
@@ -512,6 +668,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
     }
 
     private func pollEnvironment() {
+        ProactivityClipboardScreenshot.evictExpired(&clipShots, now: Date())
         environment.accessibilityGranted = AXIsProcessTrusted()
         // The lock notifications say only changes; the session dictionary also covers a screen locked at start.
         let session = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
@@ -585,35 +742,46 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         let front = NSWorkspace.shared.frontmostApplication
         let pid = front?.processIdentifier ?? 0
         if pid != observedPid {
-            if let observer {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
-            }
-            observer = nil
-            observedPid = pid
-            let bundleId = front?.bundleIdentifier ?? ""
-            let blocked = ProactivitySensor.builtInBlockedBundleIds.contains(bundleId)
-            // A blocked app gets no observer: the sensor makes no Accessibility call into it.
-            if pid > 0, !blocked, AXIsProcessTrusted() {
-                var created: AXObserver?
-                if AXObserverCreate(pid, sensorAXObserverCallback, &created) == .success, let created {
-                    let app = AXUIElementCreateApplication(pid)
-                    AXUIElementSetMessagingTimeout(app, ProactivitySensor.axMessagingTimeout)
-                    for name in [
-                        kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
-                        kAXMainWindowChangedNotification, kAXValueChangedNotification, kAXSelectedTextChangedNotification,
-                        kAXWindowMovedNotification, kAXWindowResizedNotification,
-                    ] {
-                        AXObserverAddNotification(created, app, name as CFString, nil)
-                    }
-                    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
-                    observer = created
-                }
-            }
+            attachObserver(pid: pid, bundleId: front?.bundleIdentifier ?? "")
         }
         work.async { [weak self] in
             self?.windowCache = nil
             self?.scheduleSampleOnWork()
         }
+    }
+
+    @MainActor
+    private func attachObserver(pid: pid_t, bundleId: String) {
+        if let observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
+        observer = nil
+        observedPid = pid
+        let blocked = ProactivitySensor.isBuiltInBlocked(bundleId)
+        // A blocked app gets no observer: the sensor makes no Accessibility call into it.
+        if pid > 0, !blocked, AXIsProcessTrusted() {
+            var created: AXObserver?
+            if AXObserverCreate(pid, sensorAXObserverCallback, &created) == .success, let created {
+                let app = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(app, ProactivitySensor.axMessagingTimeout)
+                for name in [
+                    kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
+                    kAXMainWindowChangedNotification, kAXValueChangedNotification, kAXSelectedTextChangedNotification,
+                    kAXWindowMovedNotification, kAXWindowResizedNotification,
+                ] {
+                    AXObserverAddNotification(created, app, name as CFString, nil)
+                }
+                CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
+                observer = created
+            }
+        }
+    }
+
+    @MainActor
+    private func reattachObserverIfFrontmost(pid: pid_t) {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier == pid else { return }
+        attachObserver(pid: pid, bundleId: front.bundleIdentifier ?? "")
     }
 
     // MARK: Sampling (on `work`)
@@ -657,6 +825,24 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         }
     }
 
+    private func pollFocusedInputIfNeeded() {
+        guard policy.configured, !environment.locked, environment.sessionActive, !environment.screenSharing,
+              environment.accessibilityGranted, !IsSecureEventInputEnabled(),
+              DispatchTime.now() >= lastSampleAt + .milliseconds(250),
+              let front = NSWorkspace.shared.frontmostApplication,
+              let bundleId = front.bundleIdentifier, !bundleId.isEmpty,
+              !ProactivitySensor.isBuiltInBlocked(bundleId), !blockedBundleIds.contains(bundleId),
+              !policy.isBrowser(bundleId),
+              let last = lastFocus, last.app?.pid == front.processIdentifier
+        else { return }
+        guard ProactivityAXActivationPolicy.shouldPollFocusedInput(
+            veto: last.veto,
+            editable: last.element?.editable == true,
+            axEnabled: hasActiveAX(pid: front.processIdentifier)
+        ) else { return }
+        sampleNow(requestId: nil)
+    }
+
     private func sampleNow(requestId: String?) {
         lastSampleAt = .now()
         let front = NSWorkspace.shared.frontmostApplication
@@ -679,21 +865,31 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         var window: ProactivityWindowInfo?
         var result: ProactivitySampleResult
         var elementHash: Int?
-        if let app, ProactivitySafeReadOrder.contextVeto(context) == nil {
+        if let app, ProactivitySafeReadOrder.contextVeto(context, policy: policy) == nil {
             window = readWindow(pid: app.pid)
             context.windowFullscreen = window?.fullscreen ?? false
             context.windowMetadataTrusted = window?.metadataTrusted ?? true
+            let canActivateAX = ProactivityAXActivationPolicy.shouldActivate(
+                context: context, policy: policy, bundleId: app.bundleId, windowTitle: window?.title, pageOrigin: window?.pageOrigin
+            )
+            if canActivateAX { probeAX(pid: app.pid, bundleId: app.bundleId, fallback: false) }
             var reader = AXElementReader(app: AXUIElementCreateApplication(app.pid))
             result = ProactivitySafeReadOrder.sample(
                 context: context, policy: policy, windowTitle: window?.title, pageOrigin: window?.pageOrigin,
                 reader: &reader
             )
+            if canActivateAX, result.veto == .noFocus || (result.veto == nil && result.element?.editable == false) {
+                if ProactivityAXActivationPolicy.needsEnhancedUIFallback(for: result, bundleId: app.bundleId) {
+                    probeAX(pid: app.pid, bundleId: app.bundleId, fallback: true)
+                }
+                reprobeAXIfReset(pid: app.pid, bundleId: app.bundleId)
+            }
             elementHash = reader.element.map { ProactivityFocus.elementHash(CFHash($0)) }
             focusEpoch.settle(focused: reader.element.map { AnyHashable($0) })
         } else {
             focusEpoch.settle(focused: nil)
             result = ProactivitySampleResult(
-                element: nil, veto: app == nil ? .noFocus : ProactivitySafeReadOrder.contextVeto(context),
+                element: nil, veto: app == nil ? .noFocus : ProactivitySafeReadOrder.contextVeto(context, policy: policy),
                 axCalls: 0
             )
         }
@@ -712,9 +908,13 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
     }
 
     /// The focused window of `pid`: AX focused window (1 IPC) and its attributes (1 batched IPC), and its CGWindowID
-    /// by strict pid + bounds match. Cached until a window notification or app switch.
+    /// by strict pid + bounds match. Cached briefly (1s TTL) when windowId and frame are present, or until a window
+    /// notification or app switch.
     private func readWindow(pid: pid_t) -> ProactivityWindowInfo? {
-        if let windowCache, windowCache.pid == pid { return windowCache.info }
+        if let c = windowCache, ProactivityWindowCachePolicy.shouldReuse(
+            cachedPid: c.pid, requestPid: pid,
+            cachedAtUptimeNs: c.cachedAt.uptimeNanoseconds, nowUptimeNs: DispatchTime.now().uptimeNanoseconds
+        ) { return c.info }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, ProactivitySensor.axMessagingTimeout)
         var raw: CFTypeRef?
@@ -723,7 +923,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             windowId: nil, title: nil, frame: nil, documentPath: nil, fullscreen: false, metadataTrusted: false
         )
         // No focused window is a plain answer; any other error leaves the window unjudgeable (not cached).
-        if focused == .noValue || focused == .attributeUnsupported { return nil }
+        if focused == .noValue || focused == .attributeUnsupported || focused == .notImplemented { return nil }
         guard focused == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return untrusted }
         let window = raw as! AXUIElement
         let names = [kAXTitleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXDocumentAttribute, "AXFullScreen"]
@@ -746,12 +946,28 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
                 pid: pid, axFrame: frame, candidates: list.compactMap(ProactivityCGWindow.init(info:))
             )
         }
+        if windowId == nil, let wid = Self.axWindowId(of: window) {
+            windowId = wid
+        }
         let info = ProactivityWindowInfo(
             windowId: windowId, title: title, frame: frame, documentPath: documentPath, pageOrigin: pageOrigin,
             anchorUrl: anchorUrl, fullscreen: fullscreen
         )
-        windowCache = (pid, info)
+        windowCache = ProactivityWindowCachePolicy.shouldCache(info) ? (pid, info, DispatchTime.now()) : nil
         return info
+    }
+
+    private typealias AXUIElementGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private static let axGetWindow: AXUIElementGetWindowFn? = {
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }
+        return unsafeBitCast(sym, to: AXUIElementGetWindowFn.self)
+    }()
+
+    private static func axWindowId(of window: AXUIElement) -> Int? {
+        guard let axGetWindow else { return nil }
+        var wid: CGWindowID = 0
+        guard axGetWindow(window, &wid) == .success, wid > 0 else { return nil }
+        return Int(wid)
     }
 }
 
@@ -779,7 +995,7 @@ private struct AXElementReader: ProactivityElementReader {
             return .value(())
         case .cannotComplete: return .timedOut
         case .apiDisabled: return .denied
-        case .noValue, .attributeUnsupported: return .missing
+        case .noValue, .attributeUnsupported, .notImplemented: return .missing
         default: return .failed
         }
     }
@@ -807,8 +1023,18 @@ private struct AXElementReader: ProactivityElementReader {
             var cfRange = CFRange()
             if AXValueGetValue(range as! AXValue, .cfRange, &cfRange) { marked = max(0, cfRange.length) }
         }
+        var text = values[0] as? String
+        if (text ?? "").isEmpty {
+            var countRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
+               let count = (countRef as? NSNumber)?.intValue, count > 0 {
+                var r = CFRange(location: 0, length: min(count, ProactivitySensor.maxValueChars))
+                if let rv = AXValueCreate(.cfRange, &r),
+                   let s = parameterized(element, kAXStringForRangeParameterizedAttribute, rv) as? String, !s.isEmpty { text = s }
+            }
+        }
         return .value(ProactivityValueRead(
-            value: values[0] as? String, frame: rect(position: values[1], size: values[2]), markedTextLength: marked
+            value: text, frame: rect(position: values[1], size: values[2]), markedTextLength: marked
         ))
     }
 
@@ -903,7 +1129,7 @@ private struct AXWebAreaText: ProactivityQuotedText {
         switch AXUIElementCopyAttributeValue(raw as! AXUIElement, "AXBlockQuoteLevel" as CFString, &level) {
         case .success: return level as? Int
         // Text outside any blockquote may not carry the attribute at all.
-        case .attributeUnsupported, .noValue: return 0
+        case .attributeUnsupported, .noValue, .notImplemented: return 0
         default: return nil
         }
     }
@@ -968,7 +1194,7 @@ private func copyBatch(_ element: AXUIElement, _ names: [String]) -> AXBatch {
         {
             var code = AXError.success
             _ = AXValueGetValue(value as! AXValue, .axError, &code)
-            statuses.append(code == .attributeUnsupported || code == .noValue ? .absent : .error)
+            statuses.append(ProactivityAXBatch.attribute(forAXError: code.rawValue))
             return nil
         }
         statuses.append(.value)

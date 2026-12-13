@@ -575,6 +575,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   def connect_project_stillfail(conn, %{"org" => slug, "id" => id} = params),
     do: swarm_action(conn, slug, id, &DashboardSwarmStillfail.connect(&1, &2, &3, &4, params))
 
+  def reuse_project_stillfail(conn, %{"org" => slug, "id" => id} = params),
+    do: swarm_action(conn, slug, id, &DashboardSwarmStillfail.reuse(&1, &2, &3, &4, params))
+
   def set_project_stillfail_takeover(conn, %{"org" => slug, "id" => id} = params),
     do:
       swarm_action(conn, slug, id, &DashboardSwarmStillfail.set_takeover(&1, &2, &3, &4, params))

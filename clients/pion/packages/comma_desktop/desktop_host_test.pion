@@ -337,9 +337,10 @@ test "helpers: bundled daemons take priority over PATH across platforms and guid
   debug_assert(win_cua.contains("C:\\Comma\\resources\\native\\windows\\cua-driver.exe"), "Windows native/windows fallback included")
   comma_app::set_locale(comma_i18n::Locale::En)
   debug_assert(Helper::Synch.guide().contains("reinstall") && Helper::Synch.guide().contains("COMMA_HELPER_SYNCH"), "synch guide reflects bundled + override")
-  debug_assert(Helper::MacAppsHost.guide().contains("COMMA_HELPER_MAC_APPS") && Helper::OpenDropKit.guide().contains("COMMA_HELPER_OPENDROPKIT"), "macOS helper guides preserve overrides")
+  debug_assert(Helper::MacAppsHost.guide().contains("reinstall") && !Helper::MacAppsHost.guide().contains("COMMA_HELPER_MAC_APPS"), "a bundle-only helper's guide offers no variable")
+  debug_assert(Helper::OpenDropKit.guide().contains("COMMA_HELPER_OPENDROPKIT"), "macOS helper guides preserve overrides")
   debug_assert(Helper::ComputerUse.guide().contains("COMMA_HELPER_COMPUTER_USE"), "Windows computer-use guide preserves override")
-  debug_assert(Helper::NotchHost.guide().contains("Not bundled") && !Helper::NotchHost.guide().contains("Comes with"), "NotchHost guide does not claim it is bundled")
+  debug_assert(Helper::NotchHost.guide().contains("Comes with") && !Helper::NotchHost.guide().contains("COMMA_HELPER_NOTCH"), "NotchHost comes with the macOS package, no variable offered")
 }
 
 test "helpers: MacAppsHost requires macOS 14+ (Darwin 23+) while main app supports macOS 13" {
@@ -356,6 +357,76 @@ test "helpers: MacAppsHost requires macOS 14+ (Darwin 23+) while main app suppor
   debug_assert(probe_helper(Helper::MacAppsHost, mac, cands, present, darwin_major=Some(26)) == HelperState::Found(cands[0]), "macOS 27 finds bundled MacAppsHost")
   let said = comma_protocol::encode(json::Json::Array([helper_json(Helper::MacAppsHost, HelperState::Missing(HelperIssue::RequiresMacOS14))]))
   debug_assert(said.contains("\"status\":\"unavailable\"") && said.contains("\"reason\":\"requires-macos-14\""), "structured code on worker: \{said}")
+}
+
+// A program run as Comma's child takes Comma's macOS permissions (Accessibility, Screen Recording, Calendars): one of
+// the same name planted on PATH, or named by a variable another program of this account could set, is never run.
+test "helpers: Comma's macOS children are found in the app bundle alone, never on PATH or by a variable" {
+  let mac = DesktopOs::MacOS
+  let res = "/Applications/Comma.app/Contents/MacOS/../Resources"
+  let path = "/usr/local/bin:/Users/lin/.local/bin"
+  let planted = fn(p : String) { p.starts_with("/usr/local/bin/") || p.starts_with("/Users/lin/") || p.starts_with("/tmp/") }
+  for h in [Helper::NotchHost, Helper::MacAppsHost, Helper::ProactiveFileCardHost, Helper::ComputerUseDaemon] {
+    let c = helper_candidates(h, mac, "/tmp/planted", res, "arm64", path)
+    debug_assert(c.length() > 0, h.name() + ": looked for in the bundle")
+    for x in c {
+      debug_assert(x.starts_with(res + "/native/darwin/arm64/") || x.starts_with(res + "/native/macos/"), h.name() + ": only the bundle's native/darwin/<arch>/ and native/macos/: " + x)
+    }
+    debug_assert(probe_helper(h, mac, c, planted, darwin_major=Some(24)) == HelperState::Missing(HelperIssue::NotInstalled), h.name() + ": a planted program is not found")
+    debug_assert(probe_helper(h, mac, c, fn(p : String) { p == c[0] }, darwin_major=Some(24)) == HelperState::Found(c[0]), h.name() + ": the bundle's is")
+    // (not packed: run where it was built, the variable is how a developer points at one)
+    debug_assert(helper_candidates(h, mac, "/tmp/dev-build", "", "arm64", path) == ["/tmp/dev-build"], h.name() + ": a dev build takes its variable alone")
+    debug_assert(helper_candidates(h, mac, "", "", "arm64", path) == [], h.name() + ": a dev build without it looks nowhere")
+    // (resources that are not an app bundle's: nothing to look in)
+    debug_assert(helper_candidates(h, mac, "/tmp/planted", "/opt/comma/resources", "arm64", path) == [], h.name() + ": no bundle, no candidates")
+  }
+  let fc = helper_candidates(Helper::ProactiveFileCardHost, mac, "", "/Applications/Comma.app/Contents/Resources", "arm64", "")
+  debug_assert(fc == ["/Applications/Comma.app/Contents/Resources/native/darwin/arm64/ProactiveFileCardHost", "/Applications/Comma.app/Contents/Resources/native/macos/ProactiveFileCardHost"], "package.sh's place first, then the Electron app's: " + fc.join(","))
+  let cu = helper_candidates(Helper::ComputerUseDaemon, mac, "", "/Applications/Comma.app/Contents/Resources", "arm64", "")
+  debug_assert(cu.contains("/Applications/Comma.app/Contents/Resources/native/darwin/arm64/CommaComputerUseHelper.app/Contents/MacOS/CommaComputerUseDaemon"), "the sensor's app where package.sh puts it")
+  // (a helper that is not one of them keeps PATH; on Linux and Windows nothing changes)
+  debug_assert(helper_candidates(Helper::OpenDropKit, mac, "", res, "arm64", path).contains("/usr/local/bin/opendropkit"), "OpenDropKit still on PATH")
+  debug_assert(mac_bundle_resources("/Applications/Comma.app/Contents/Resources/") && mac_bundle_resources(res), "an app bundle's resources")
+  debug_assert(!mac_bundle_resources("/opt/comma/resources") && !mac_bundle_resources(".app/Contents/Resources") && !mac_bundle_resources("/x/Contents/Resources"), "not an app bundle's")
+}
+
+test "helpers: NotchHost and Proactivity's helpers need macOS 14 as MacAppsHost does" {
+  let mac = DesktopOs::MacOS
+  for h in [Helper::NotchHost, Helper::ProactiveFileCardHost, Helper::ComputerUseDaemon] {
+    let c = ["/Applications/Comma.app/Contents/Resources/native/darwin/arm64/x"]
+    debug_assert(probe_helper(h, mac, c, fn(_p : String) { true }, darwin_major=Some(22)) == HelperState::Missing(HelperIssue::RequiresMacOS14), h.name() + ": macOS 13 says requires-macos-14")
+    debug_assert(probe_helper(h, mac, c, fn(_p : String) { true }, darwin_major=Some(23)) == HelperState::Found(c[0]), h.name() + ": macOS 14 finds it")
+  }
+  debug_assert(probe_helper(Helper::OpenDropKit, mac, ["/x"], fn(_p : String) { true }, darwin_major=Some(22)) == HelperState::Found("/x"), "others keep macOS 13")
+}
+
+// Lane F's stat probe on the real file system: a plain file's identity, time and size; never a link, a directory or
+// nothing.
+test "proactivity: the stat probe reads the file system, links never followed" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dir = "/tmp/comma-pstat-" + os_random_hex(8)
+  let _ = fs_mkdir_private(dir)
+  let file = dir + "/report.pdf"
+  debug_assert(fs_write_atomic(file, "12345", mode_0600=false), "write the file")
+  match proactivity_stat(w, file) {
+    Some(st) => {
+      debug_assert(st.size_bytes == 5L, "its size: \{st.size_bytes}")
+      debug_assert(st.mtime_ms > 0L, "its modification time")
+      debug_assert(ls_fs_kind(file) == "file:" + st.inode_key, "its identity, volume and number: " + st.inode_key)
+    }
+    None => debug_assert(false, "a plain file is stat'ed")
+  }
+  debug_assert(proactivity_stat(w, dir) is None, "a directory is not a file")
+  debug_assert(proactivity_stat(w, dir + "/missing.pdf") is None, "nothing there")
+  debug_assert(proactivity_stat(w, "") is None, "no path")
+  let link = dir + "/link.pdf"
+  match proc_exec_capture(w, ["/bin/ln", "-s", file, link]) {
+    Ok(_) => debug_assert(proactivity_stat(w, link) is None, "a link is never followed")
+    Err(_) => ()
+  }
+  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", dir])
 }
 
 // The desk worker's probe is on a thread of its own: it reads none of the render thread's signals (the locale among
@@ -506,7 +577,7 @@ test "quick chat: ⌘C then ⌘V, each with ⌘ let go before the letter, is no 
   q.modifiers_now(0, 0.3, cmd)
   debug_assert(q.opened == 0, "two chords, not a double tap")
   let before = q.last_input
-  desktop_key_down(b, 1000 + 99, cmd, cmd, quick=q)
+  debug_assert(!desktop_key_down(b, 1000 + 99, cmd, cmd, quick=q), "non-paste key is not consumed")
   debug_assert(q.last_input != before, "a key down is told as input")
 }
 
@@ -520,14 +591,14 @@ test "paste: ⌘V alone where a message is written reads the clipboard; elsewher
   let cmd = ui::mod_cmd
   let v = 1000 + 118
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
-  desktop_key_down(b, v, cmd, cmd, clip=clip)
+  debug_assert(!desktop_key_down(b, v, cmd, cmd, clip=clip), "Drive: not consumed")
   clip.pump()
   debug_assert(clip.attached == 0, "Drive: no message is written there")
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-  desktop_key_down(b, v, cmd + ui::mod_shift_key, cmd, clip=clip)
+  debug_assert(!desktop_key_down(b, v, cmd + ui::mod_shift_key, cmd, clip=clip), "⌘⇧V: not consumed")
   clip.pump()
   debug_assert(clip.attached == 0, "⌘⇧V is not a paste of a picture")
-  desktop_key_down(b, v, cmd, cmd, clip=clip)
+  debug_assert(desktop_key_down(b, v, cmd, cmd, clip=clip), "⌘V at Home is consumed")
   clip.pump()
   debug_assert(clip.attached == 1, "⌘V at Home attaches what the clipboard holds")
   debug_assert(composes_at(comma_app_state::Route::Chat("c"), false) && !composes_at(comma_app_state::Route::Home, true) && !composes_at(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), false), "where a message is written")
@@ -709,5 +780,33 @@ test "electron handoff: the Drive node let go is told the page shown while it wa
     }
     let want = if shown { ["hold ", "configure /fake/synch", "start", "seen true"] } else { ["hold ", "configure /fake/synch", "start"] }
     debug_assert(got == want, "as a launch that was never held: " + got.join(", "))
+  }
+}
+
+test "helpers: --smoke-test probes the package's own resources (packed_resources): in an app bundle found there, unpacked unavailable" {
+  let mac = DesktopOs::MacOS
+  let exe = "/Applications/Comma.app/Contents/MacOS"
+  let res = exe + "/../Resources"
+  let bundle = [res + "/build.json", res + "/native/darwin/arm64/NotchHost", res + "/native/darwin/arm64/ProactiveFileCardHost", res + "/native/darwin/arm64/MacAppsHost", res + "/native/darwin/arm64/CommaComputerUseHelper.app/Contents/MacOS/CommaComputerUseDaemon"]
+  let in_bundle = fn(p : String) { bundle.contains(p) }
+  // Packed: the executable's bundle resources, each of Comma's macOS children found in them.
+  debug_assert(packed_resources(exe, in_bundle) == res, "the app bundle's resources resolved from the executable")
+  for h in [Helper::NotchHost, Helper::ProactiveFileCardHost, Helper::MacAppsHost, Helper::ComputerUseDaemon] {
+    let s = probe_helper(h, mac, helper_candidates(h, mac, "", packed_resources(exe, in_bundle), "", "/usr/bin"), in_bundle, darwin_major=Some(24))
+    match s {
+      HelperState::Found(p) => debug_assert(p.starts_with(res + "/native/darwin/arm64/"), h.name() + ": found in the bundle: " + p)
+      HelperState::Missing(_) => debug_assert(false, h.name() + ": expected found in the bundle")
+    }
+    debug_assert(helper_json(h, s).get_str("status") == Some("available"), h.name() + ": said available")
+  }
+  // A Linux tarball's or Windows install's `resources` beside the executable.
+  debug_assert(packed_resources("/opt/comma", fn(p : String) { p == "/opt/comma/resources/fonts/InterVariable.ttf" }) == "/opt/comma/resources", "resources beside the executable")
+  // Unpacked (run where it was built, Linux and Windows CI): no resources, each child said unavailable, never guessed.
+  let dev = packed_resources("/home/lin/Cue/clients/pion/target/release", fn(_p : String) { false })
+  debug_assert(dev == "", "unpacked: no resources")
+  for h in [Helper::NotchHost, Helper::ProactiveFileCardHost, Helper::MacAppsHost, Helper::ComputerUseDaemon] {
+    let s = probe_helper(h, mac, helper_candidates(h, mac, "", dev, "", "/usr/bin"), fn(_p : String) { true }, darwin_major=Some(24))
+    debug_assert(s == HelperState::Missing(HelperIssue::NotInstalled), h.name() + ": unpacked, unavailable")
+    debug_assert(helper_json(h, s).get_str("status") == Some("unavailable"), h.name() + ": said unavailable")
   }
 }

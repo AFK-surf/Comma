@@ -2,8 +2,9 @@
 // into the unsent draft (never upload or send it) gets the button; every other target gets drag and Copy. At the
 // click, five live checks must all pass (same window, same scope, still editable, the same file by inode and mtime,
 // nothing newly copied), or the clipboard is not touched and the button turns into Copy. The paste itself snapshots
-// the clipboard, writes the file, posts ⌘V once (never Enter or Return), and restores the clipboard only after the
-// adapter's rule confirmed the file reached the draft and nothing was copied since.
+// the clipboard, writes the file, posts ⌘V once (never Enter or Return), and restores the clipboard after the
+// adapter's rule confirms the file reached the draft (or after the 1500 ms settle window for attachment-tray chat
+// adapters with `restoreAfterSettle`) whenever nothing was copied since and the snapshot is non-sensitive.
 import type { MainClock } from "../clock";
 import { clockSleep } from "../clock";
 import type { StatProbe } from "./file-probes";
@@ -19,7 +20,8 @@ export interface PasteAdapter {
   verified: boolean;
   minVersion?: string;
   maxVersion?: string;
-  verifiedComposerRole: string;
+  verifiedComposerRole: string | readonly string[];
+  restoreAfterSettle?: boolean;
   draftConfirmed(before: SensorFocus, after: SensorFocus, fileName: string): boolean;
 }
 
@@ -47,53 +49,37 @@ export function attachmentAppeared(
   );
 }
 
+const CHAT_COMPOSER_ROLES = ["AXTextArea", "AXTextField"] as const;
+const chatAdapter = (bundleId: string, appName: string): PasteAdapter => ({
+  bundleId,
+  appName,
+  verified: true,
+  verifiedComposerRole: CHAT_COMPOSER_ROLES,
+  restoreAfterSettle: true,
+  draftConfirmed: attachmentAppeared,
+});
+
 export const DEFAULT_PASTE_ADAPTERS: readonly PasteAdapter[] = [
-  {
-    bundleId: "com.apple.MobileSMS",
-    appName: "Messages",
-    verified: false,
-    verifiedComposerRole: "AXTextArea",
-    draftConfirmed: attachmentAppeared,
-  },
+  chatAdapter("com.apple.MobileSMS", "Messages"),
   {
     // Measured on Mail 16.0 (macOS 27.0.1): ⌘V of a file in the compose body (a WebKit web area, `AXWebArea`) adds it
     // to the unsent draft as an attachment, sends and uploads nothing, and the body's text gains one U+FFFC. Not
-    // verified for Attach: before it is, the draft rule must not take a typed file name for an attachment, a ⌘V that
-    // was never generated must not be reported as posted, and a ⌘V posted to the app cannot yet be tied to the field.
+    // verified for Apply: Mail stays Copy + drag out.
     bundleId: "com.apple.mail",
     appName: "Mail",
     verified: false,
     verifiedComposerRole: "AXTextArea",
     draftConfirmed: attachmentAppeared,
   },
-  {
-    bundleId: "com.tinyspeck.slackmacgap",
-    appName: "Slack",
-    verified: false,
-    verifiedComposerRole: "AXTextArea",
-    draftConfirmed: attachmentAppeared,
-  },
-  {
-    bundleId: "com.electron.lark",
-    appName: "Feishu",
-    verified: false,
-    verifiedComposerRole: "AXTextArea",
-    draftConfirmed: attachmentAppeared,
-  },
-  {
-    bundleId: "com.tencent.xinWeChat",
-    appName: "WeChat",
-    verified: false,
-    verifiedComposerRole: "AXTextArea",
-    draftConfirmed: attachmentAppeared,
-  },
-  {
-    bundleId: "ru.keepcoder.Telegram",
-    appName: "Telegram",
-    verified: false,
-    verifiedComposerRole: "AXTextArea",
-    draftConfirmed: attachmentAppeared,
-  },
+  chatAdapter("com.tinyspeck.slackmacgap", "Slack"),
+  chatAdapter("com.electron.lark", "Feishu"),
+  chatAdapter("com.bytedance.macos.feishu", "Feishu"),
+  chatAdapter("com.larksuite.larkApp", "Lark"),
+  chatAdapter("com.larksuite.macos.lark", "Lark"),
+  chatAdapter("com.tencent.xinWeChat", "WeChat"),
+  chatAdapter("ru.keepcoder.Telegram", "Telegram"),
+  chatAdapter("com.hnc.Discord", "Discord"),
+  chatAdapter("net.whatsapp.WhatsApp", "WhatsApp"),
 ];
 
 function compareVersions(a: string, b: string) {
@@ -112,7 +98,10 @@ export function verifiedPasteAdapter(
 ): PasteAdapter | undefined {
   return adapters.find((adapter) => {
     if (!adapter.verified || adapter.bundleId !== target.bundleId) return false;
-    if (adapter.verifiedComposerRole !== target.role) return false;
+    const roles = Array.isArray(adapter.verifiedComposerRole)
+      ? adapter.verifiedComposerRole
+      : [adapter.verifiedComposerRole];
+    if (!target.role || !roles.includes(target.role)) return false;
     if (adapter.minVersion || adapter.maxVersion) {
       if (!target.version) return false;
       if (adapter.minVersion && compareVersions(target.version, adapter.minVersion) < 0)
@@ -223,7 +212,11 @@ export class SafePaster {
     this.#scopeKeyOf = scopeKeyOf;
   }
 
-  async attach(card: ShownCardBinding, adapter: PasteAdapter): Promise<AttachOutcome> {
+  async attach(
+    card: ShownCardBinding,
+    adapter: PasteAdapter,
+    hooks?: { onPosted?: () => void }
+  ): Promise<AttachOutcome> {
     const [fresh, freshStat] = await Promise.all([
       this.#sensor.sample(),
       this.#statProbe(card.path),
@@ -265,9 +258,11 @@ export class SafePaster {
     )
       return { status: "downgraded", failures: ["paste_rejected"] };
     const snapshotId = pasted.snapshotId;
+    hooks?.onPosted?.();
 
-    // Restore only after the draft shows the file: restoring before the app read the pasteboard would paste the
-    // old clipboard into the chat.
+    // Restore once the draft shows the file, or after the 1500 ms settle window for attachment-tray chat adapters
+    // (`restoreAfterSettle`) whose ⌘V does not mutate AXValue, provided no new clipboard write occurred and the
+    // original clipboard held no concealed/transient content.
     const deadline = this.#clock.now() + DRAFT_CONFIRM_WINDOW_MS;
     while (this.#clock.now() < deadline) {
       await clockSleep(this.#clock, DRAFT_CONFIRM_POLL_MS);
@@ -278,6 +273,13 @@ export class SafePaster {
         const restored = await this.#sensor.restoreClipboard(snapshotId);
         return { status: "pasted", clipboardRestored: restored };
       }
+    }
+    if (
+      adapter.restoreAfterSettle &&
+      this.#sensor.clipboardChangeCount() === pasted.writtenChangeCount
+    ) {
+      const restored = await this.#sensor.restoreClipboard(snapshotId);
+      return { status: "pasted", clipboardRestored: restored };
     }
     this.#sensor.discardClipboard(snapshotId);
     return { status: "pasted", clipboardRestored: false };

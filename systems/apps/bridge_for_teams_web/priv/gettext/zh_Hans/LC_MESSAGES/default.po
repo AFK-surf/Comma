@@ -3037,12 +3037,20 @@ msgid "Its agent is archived. Unarchive the agent to resume this schedule."
 msgstr "它的 Agent 已归档。取消归档该 Agent 后，这个计划会自动恢复。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
+msgid "This AI colleague is paused. Resume the colleague first to resume its schedules."
+msgstr "该 AI 同事已暂停。请先恢复该同事，再恢复其日程。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
 msgid "Could not change the schedule."
 msgstr "无法修改该计划任务。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
 msgid "Only Agent Swarm admins can manage Loops."
 msgstr "只有 Agent Swarm 管理员才能管理 Loop。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+msgid "This AI colleague is paused. Resume the colleague first to resume its Loops."
+msgstr "该 AI 同事已暂停。请先恢复该同事，再恢复其 Loop。"
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
 msgid "That Loop no longer exists."
@@ -3155,3 +3163,39 @@ msgstr "未能保存 AI 同事，请重试。"
 #: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
 msgid "Someone else changed this AI colleague. Reload and try again."
 msgstr "其他人刚改了这位 AI 同事，请刷新后重试。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Monoid workspace linked to this Agent Swarm."
+msgstr "已将 Monoid 工作区关联到此 Agent Swarm。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Shared Monoid stations cannot take over this Agent Swarm's Router. Connect a dedicated Monoid workspace to enable takeover."
+msgstr "共享的 Monoid 站点无法接管此 Agent Swarm 的 Router。请接入专属 Monoid 工作区后再开启接管。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "You must be an organization admin or an admin of the source Agent Swarm to reuse its Monoid workspace."
+msgstr "你必须是组织管理员或源 Agent Swarm 管理员，才能复用其 Monoid 工作区。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Choose a source Agent Swarm and Monoid station to reuse."
+msgstr "请选择要复用的源 Agent Swarm 和 Monoid 站点。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Choose a different Agent Swarm as the source."
+msgstr "请选择另一个 Agent Swarm 作为来源。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Archived Agent Swarms cannot share or link a Monoid workspace."
+msgstr "已归档的 Agent Swarm 无法共享或关联 Monoid 工作区。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Source Agent Swarm not found."
+msgstr "未找到源 Agent Swarm。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Only an Agent Swarm's own Monoid workspace can be reused."
+msgstr "只能复用 Agent Swarm 自身接入的 Monoid 工作区。"
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "This Monoid workspace is already connected to this Agent Swarm."
+msgstr "此 Monoid 工作区已连接到当前 Agent Swarm。"

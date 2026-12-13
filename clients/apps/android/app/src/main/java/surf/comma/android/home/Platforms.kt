@@ -172,6 +172,7 @@ class PlatformCard(context: Context) : FrameLayout(context) {
  * a hint to connect apps when there are no cards to show. Cards line up with the page's 20dp text margin.
  */
 class PlatformCarousel(private val activity: ComponentActivity, private val store: WorkspaceStore,
+                       private val onConnectApps: (() -> Unit)? = null,
                        private val open: (PlatformRoutine) -> Unit) : LinearLayout(activity) {
     private val strip = RecyclerView(activity).apply {
         layoutManager = LinearLayoutManager(activity, LinearLayoutManager.HORIZONTAL, false)
@@ -191,7 +192,9 @@ class PlatformCarousel(private val activity: ComponentActivity, private val stor
             setOnClickListener { store.routines.retry() }
         })
     }
-    private val connect = ConnectCard(activity)
+    private val connect = ConnectCard(activity).apply {
+        setOnClickListener { onConnectApps?.invoke() }
+    }
     private val rateLimited = activity.label(Level.MINI, R.color.token_text_quaternary, lines = 0).apply {
         setText(R.string.routines_rate_limited)
         setPadding(activity.dp(MARGIN_DP), activity.dp(8), activity.dp(MARGIN_DP), 0)
@@ -327,8 +330,12 @@ class PlatformCarousel(private val activity: ComponentActivity, private val stor
         }
     }
 
-    /** Stands in for the cards before any app is connected: the sample marks, and where to connect apps. */
+    /** Stands in for the cards before any app is connected: sample marks and a direct tap into Plugins. */
     private class ConnectCard(context: Context) : LinearLayout(context) {
+        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = context.getColor(R.color.token_bg_secondary)
+        }
         private val dash = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = context.dp(1).toFloat()
@@ -340,17 +347,36 @@ class PlatformCarousel(private val activity: ComponentActivity, private val stor
             orientation = VERTICAL
             gravity = Gravity.BOTTOM
             minimumHeight = context.dp(104)
-            setPadding(context.dp(12), context.dp(12), context.dp(12), context.dp(12))
+            setPadding(context.dp(14), context.dp(14), context.dp(14), context.dp(14))
             setWillNotDraw(false)
-            addView(LogoStack(context, ProviderMarks.samples))
-            addView(context.label(Level.SMALL, R.color.token_text_quaternary, lines = 2).apply { setText(R.string.routines_connect_apps) },
-                LayoutParams(-2, -2).apply { topMargin = context.dp(8) })
+            val topRow = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(LogoStack(context, ProviderMarks.samples), LayoutParams(0, -2, 1f))
+                addView(ImageView(context).apply {
+                    setImageResource(R.drawable.ic_settings_chevron)
+                    imageTintList = ColorStateList.valueOf(context.getColor(R.color.token_text_quaternary))
+                    importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LayoutParams(context.dp(18), context.dp(18)))
+            }
+            addView(topRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            addView(context.label(Level.REGULAR, R.color.token_text_primary, DesignFonts.semibold, lines = 1).apply {
+                setText(R.string.routines_connect_apps)
+            }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = context.dp(10) })
+            addView(context.label(Level.SMALL, R.color.token_text_tertiary, lines = 2).apply {
+                setText(R.string.routines_connect_apps_detail)
+            }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = context.dp(2) })
+            isClickable = true
+            isFocusable = true
+            tactile(0.98f)
         }
 
         override fun onDraw(canvas: Canvas) {
             val inset = dash.strokeWidth / 2
             val radius = context.dp(PlatformCard.RADIUS_DP).toFloat()
-            canvas.drawRoundRect(RectF(inset, inset, width - inset, height - inset), radius, radius, dash)
+            val rect = RectF(inset, inset, width - inset, height - inset)
+            canvas.drawRoundRect(rect, radius, radius, fill)
+            canvas.drawRoundRect(rect, radius, radius, dash)
         }
     }
 

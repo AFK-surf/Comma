@@ -113,6 +113,10 @@ test "P1-6: onboarding assistant rename sends real GET agent-models and PATCH ag
   b.sync()
   debug_assert(answer(app, "/v1/comma/workspaces/ws_1/agent-models", 200, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_router\",\"name\":\"Router\"}}}"), "the Router's name read at sign-in")
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBegin(false, true)))
+  match b.model.more.onboarding.get() {
+    Some(o) => b.model.more.onboarding.set(Some(comma_app_state::Onboarding::{ ..o, items: ["apps", "name"] }))
+    None => ()
+  }
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], false))))
   // Submit new assistant name -> triggers real GET agent-models then PATCH agents/:id

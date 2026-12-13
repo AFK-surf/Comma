@@ -1,0 +1,708 @@
+// Tests for `#7112` (`d4b3369244`): decisions open as a horizontal row of cards (`HomeReel`);
+// Home keeps its two-column layout (greeting rail + Router Chat, no permanently docked right Tasks rail).
+
+fn reel_test_row(id : String, title : String, understanding : String, body : String, url : String) -> comma_app_state::RoutineItem {
+  let detail = comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "slack",
+    source_name: "Slack",
+    link_href: url,
+    quote: body,
+    brief: Some(comma_app_state::RoutineBrief::{
+      delivery_mode: "send",
+      understanding,
+      options: [
+        comma_app_state::RoutineBriefOption::{
+          label: "Send reply",
+          effect: "reply",
+          draft: "Sounds good, will ship today.",
+        },
+        comma_app_state::RoutineBriefOption::{
+          label: "Ask Comma",
+          effect: "ask",
+          draft: "",
+        },
+      ],
+    }),
+  }
+  comma_app_state::RoutineItem::{
+    ..fr_row(id, title, url, detail),
+    text: body,
+  }
+}
+
+test "HomeReel: unit geometry and ask_about_card match Electron home-reel.css & HomeFirstPrinciples.tsx" {
+  debug_assert((reel_card_width(1440.0) - 560.0).abs() < 0.01, "1440 card_w=\{reel_card_width(1440.0)}")
+  debug_assert((reel_card_height(900.0) - 720.0).abs() < 0.01, "900 card_h=\{reel_card_height(900.0)}")
+  debug_assert((reel_card_width(1920.0) - 560.0).abs() < 0.01, "1920 caps at 560")
+  debug_assert((reel_card_width(800.0) - 560.0).abs() < 0.01, "800 caps at 560 (min(560, 800-128))")
+  debug_assert((reel_card_width(600.0) - 472.0).abs() < 0.01, "600 fits vw-128=472")
+  let dist = reel_step_distance(500.0)
+  debug_assert((dist - (500.0 * 0.95 + 64.0)).abs() < 0.01, "step distance=\{dist}")
+  let en = ask_about_card("Ship Q4", "https://example.com/q4", "Wait until Friday", false)
+  debug_assert(en == "Wait until Friday\n\n(About “Ship Q4” https://example.com/q4)", "en ask=\{en}")
+  let zh = ask_about_card("发版", "https://example.com/q4", "改到周五", true)
+  debug_assert(zh == "改到周五\n\n（关于待拍板「发版」 https://example.com/q4）", "zh ask=\{zh}")
+}
+
+// Scoped exemption for HomeReel's 1:1 Electron `0.86` scrim (`home-reel.css:17`) on unique `loc="home_reel_086_step"`.
+// Measured trigger frames (both under steady `0.86` scrim `0x08080ADBL`, NOT during reel close):
+// 1) Leaving card on forward step (`key_code_right` +133..137 ms, `g ≈ 0.45`, `holder.alpha ≈ 0.46`) sliding left
+//    across `(318..324, 228..251)` over Home's left greeting subtitle (`words_over_closing_expected`).
+// 2) Entering card on backward step (`key_code_left` +33 ms, `enter_fade ≈ 0.45`, `leaving == false`) sliding in
+//    from the left across `(116..150, 227)` (`Send reply` / `Ask Comma` chips; `words_over_known` bar = 4 on this unique `loc` only).
+// Root cause: Invar `words_over.pion:135-161` checks single-instance alpha >= 0.9 instead of cumulative Porter-Duff
+// occlusion (`1 - (1 - 0.8588) * (1 - 0.45) = 0.922 >= 0.90`). Default `loc=""` Testers are completely unaffected.
+// Remove once Invar supports cumulative alpha / modal scrim occlusion.
+let reel_scrim_leaving_registered : signals::Ref[Bool] = signals::ref_new(false)
+fn reel_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0) -> ui::Tester {
+  if !reel_scrim_leaving_registered.v {
+    reel_scrim_leaving_registered.v = true
+    ui::words_over_closing_expected([("home_reel_086_step", "Connect your calendar and work apps to s…", "")])
+    ui::words_over_known([("home_reel_086_step", 4)])
+  }
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w~, h~, theme=comma_ui::ui_theme, platform=0, loc="home_reel_086_step")
+  t.run_for(600.0)
+  t
+}
+
+test "HomeReel: Home keeps two-column layout without right Tasks rail; clicking N to decide opens row of cards with arrows, peers, full brief original, inline Tell Comma, and Escape close" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let sent : Array[(String, String)] = []
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::SendMessage(thread, text) => sent.push((thread, text))
+      _ => ()
+    }
+  })
+  let t = reel_page(m)
+  let items = [
+    reel_test_row("r-1", "Ship Q4 release", "Alice asked if the Q4 cut is ready.", "Can we cut Q4 tonight after CI turns green?", "https://example.com/q4"),
+    reel_test_row("r-2", "Approve staging budget", "Finance needs sign-off on staging GPUs.", "Please approve the staging GPU reservation.", "https://example.com/gpu"),
+    reel_test_row("r-3", "Review API deprecation", "Partner team asked for a 2-week extension.", "Can we extend v1 sunset by 14 days?", "https://example.com/api"),
+  ]
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(items)))
+  t.run_for(400.0)
+  // 1. Home has NO permanently docked right Decisions rail or right collapse handle.
+  debug_assert(t.query(view::Role::Button, label=msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))])) is None, "no right Decisions collapse handle on Home")
+  debug_assert(t.query(view::Role::Button, label=msg("home_expand_panel", args=[("panel", en_zh("Decisions", "待拍板"))])) is None, "no right Decisions expand handle on Home")
+  // 2. Greeting shows "3 items to decide" button; clicking it opens HomeReel dialog.
+  let sub = greeting_subtitle(m)
+  fr_press(t, sub)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is Some(_), "HomeReel dialog opened")
+  debug_assert(t.query(view::Role::Status, label="1 / 3") is Some(_), "counter shows 1 / 3")
+  // Brief original message is shown in full without an "Original" toggle, and no Snooze button exists.
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_brief_original_toggle")) is None, "no Original toggle on brief card")
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_snooze")) is None, "no Snooze button on card")
+  let mut saw_original = false
+  for d in t.drawn() {
+    if d.words.contains("cut Q4 tonight") {
+      saw_original = true
+      break
+    }
+  }
+  debug_assert(saw_original, "brief card shows full original message directly")
+  // Top-right Refresh and Close controls exist.
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_refresh_briefing")) is Some(_), "Refresh in top-right corner")
+  debug_assert(t.query(view::Role::Button, label=en_zh("Close", "关闭")) is Some(_), "Close in top-right corner")
+  // 3. Step next with ArrowRight -> 2 / 3, then click Next arrow -> 3 / 3, then ArrowLeft -> 2 / 3.
+  t.key(ui::key_code_right)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Status, label="2 / 3") is Some(_), "ArrowRight steps to 2 / 3")
+  fr_press(t, en_zh("Next", "下一条"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Status, label="3 / 3") is Some(_), "Next button steps to 3 / 3")
+  t.key(ui::key_code_left)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Status, label="2 / 3") is Some(_), "ArrowLeft steps back to 2 / 3")
+  // 4. Inline Tell Comma: D focuses the input, typing + Enter sends to Router Chat with card title & link while card stays.
+  t.key(1000 + 100)
+  t.run_shown(50.0)
+  t.type_text("Hold off until Monday")
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(sent.length() == 1 && sent[0].0 == "home" && sent[0].1.contains("Hold off until Monday") && sent[0].1.contains("Approve staging budget") && sent[0].1.contains("https://example.com/gpu"), "inline Tell Comma sends to Router Chat with title & link: \{sent.length()}")
+  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is Some(_), "reel stays open after Tell Comma send")
+  // 5. Escape closes the reel cleanly to 0 FPS.
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is None, "Escape closes HomeReel")
+  debug_assert(!t.wanted_after().is_finite(), "closed HomeReel settles to 0 FPS: why=\{t.wanted_why()}")
+  // 6. FocusDeckItem opens HomeReel directly to the target card ("r-3" -> 3 / 3).
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FocusDeckItem("r-3")))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is Some(_), "FocusDeckItem opens HomeReel")
+  debug_assert(t.query(view::Role::Status, label="3 / 3") is Some(_), "FocusDeckItem lands directly on 3 / 3")
+  // 7. Clicking Leave it shows the settled note + Undo on the scrim; Undo restores exact original card (3 / 3).
+  fr_press(t, msg("home_deck_action_done"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_undo")) is Some(_), "Undo shown on scrim after Leave it")
+  fr_press(t, msg("home_review_undo"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Status, label="3 / 3") is Some(_), "Undo restores exact original card 3 / 3")
+  // 8. Close button in top-right closes HomeReel cleanly.
+  fr_press(t, en_zh("Close", "关闭"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is None, "Close button closes HomeReel")
+  t.dispose()
+}
+
+test "HomeReel: Astra round-1 parity probes (middle removal advances to next, same-ID refresh uses latest context, vertical wheel on short body, E dismiss, reopen retains active card, folded greeting retains decision pill, live FocusDeckItem while open, Enter primary action)" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let t = reel_page(m)
+  let mk_feed = fn(a_title : String, a_url : String) {
+    fr_feed([
+      reel_test_row("a", a_title, "A summary", "A original", a_url),
+      reel_test_row("b", "Beta", "B summary", "B original", "https://example.com/b"),
+      reel_test_row("c", "Gamma", "C summary", "C original", "https://example.com/c"),
+    ])
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(mk_feed("Alpha", "https://example.com/a")))
+  t.run_for(400.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Status, label="1 / 3") is Some(_), "starts at 1 / 3")
+
+  // 1. Same-ID refresh updates center card & ask context (not stale Alpha)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(mk_feed("Alpha revised", "https://example.com/revised")))
+  t.run_for(400.0)
+  t.key(1100) // 'd'
+  t.run_for(50.0)
+  t.type_text("query")
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  let mut sent = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, body) => sent = body
+      _ => ()
+    }
+  }
+  debug_assert(sent.contains("Alpha revised") && sent.contains("https://example.com/revised"), "same-ID refresh sends latest context: " + sent)
+  // 1b. Same-ID refresh changing only brief option label/draft updates the card & primary button
+  let draft_refresh = mk_feed("Alpha revised", "https://example.com/revised")
+  let base_it = draft_refresh.cards[0].items[0]
+  draft_refresh.cards[0].items[0] = comma_app_state::RoutineItem::{
+    ..base_it,
+    detail: comma_app_state::RoutineDetail::{
+      ..base_it.detail,
+      brief: Some(comma_app_state::RoutineBrief::{
+        delivery_mode: "send",
+        understanding: "A summary",
+        options: [
+          comma_app_state::RoutineBriefOption::{ label: "Ship Friday", effect: "reply", draft: "Updated Friday draft." },
+        ],
+      }),
+    },
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(draft_refresh))
+  t.run_for(300.0)
+  let updated_draft = match t.query(view::Role::TextField, label=msg("home_review_brief_draft_label")) {
+    Some(n) => n.value
+    None => ""
+  }
+  debug_assert(updated_draft == "Updated Friday draft.", "same-ID option draft refresh updates card: [\{updated_draft}]")
+
+  // 2. Vertical wheel on short body steps to Beta (2 / 3)
+  t.wheel(720.0, 450.0, 120.0)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Status, label="2 / 3") is Some(_), "vertical wheel on short body steps to 2 / 3")
+
+  // 3. Reopen retains Beta (2 / 3)
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Status, label="2 / 3") is Some(_), "reopen retains Beta (2 / 3)")
+
+  // 4. Live FocusDeckItem while already open jumps to Gamma (3 / 3)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FocusDeckItem("c")))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Status, label="3 / 3") is Some(_), "live FocusDeckItem jumps to 3 / 3")
+
+  // 5. Removing middle card (Beta) via E shortcut advances to following card (Gamma = 2 / 2) and shows Undo; Undo returns to Beta (2 / 3)
+  t.key(ui::key_code_left)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Status, label="2 / 3") is Some(_), "stepped back to Beta")
+  t.key(1101) // 'e'
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_undo")) is Some(_), "E dismisses card and shows Undo")
+  debug_assert(t.query(view::Role::Status, label="2 / 2") is Some(_), "removing Beta advances to following card Gamma (2 / 2)")
+  fr_press(t, msg("home_review_undo"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Status, label="2 / 3") is Some(_), "Undo restores Beta (2 / 3)")
+
+  // 6. Manual fold of greeting rail keeps decisions pill over Router Chat and clicking it opens HomeReel
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  fr_press(t, msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))]))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("home_deck_title")) is Some(_), "folded greeting retains decision pill")
+  fr_press(t, msg("home_deck_title"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is Some(_), "clicking folded pill opens HomeReel")
+  t.dispose()
+}
+
+test "HomeReel: clearing the last card from real Home celebrates once; refreshing or reopening never replays confetti" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = fr_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    reel_test_row("only", "Final decision", "Summary", "Original", "https://example.com/only"),
+  ])))
+  t.run_shown(400.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_shown(400.0)
+  fr_press(t, msg("home_deck_action_done"))
+  t.run_shown(300.0)
+  debug_assert(fr_shows(t, msg("home_deck_cleared_title")), "real Home reel shows cleared title")
+  debug_assert(hd_confetti(t) > 10, "clearing last card in real Home reel celebrates once: \{hd_confetti(t)}")
+  t.run_shown(3200.0)
+  debug_assert(hd_confetti(t) == 0, "confetti settles")
+  // Refresh while HomeReel is STILL open: must NOT replay confetti
+  fr_press(t, msg("home_review_refresh_briefing"))
+  t.run_shown(150.0)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([])))
+  t.run_shown(300.0)
+  debug_assert(hd_confetti(t) == 0, "refreshing open empty reel does not replay confetti")
+  // Close, fold greeting so pill is available, truly reopen HomeReel on empty deck: must NOT replay confetti
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  fr_press(t, msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))]))
+  t.run_for(300.0)
+  fr_press(t, msg("home_deck_title"))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is Some(_), "reopened empty HomeReel")
+  debug_assert(hd_confetti(t) == 0, "truly reopening empty HomeReel does not replay confetti")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "HomeReel: Task card D opens Worker sidebar beside Home when workspace context exists, else navigates to Tasks" {
+  let task = comma_app_state::TaskItem::{ id: "tk-1", title: "Review deploy", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "Deploy ready." }
+  // 1. With workspace context: D closes reel, stays on Home, and opens Worker task in right sidebar
+  let m1 = comma_app_state::AppModel::new(tasks=[task])
+  m1.workspace_team.set(true)
+  m1.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "active", org_status: None }], "ws-team")))
+  let t1 = fr_page(m1)
+  fr_press(t1, greeting_subtitle(m1))
+  t1.run_for(300.0)
+  t1.key(1100) // 'd'
+  t1.run_for(300.0)
+  debug_assert(t1.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is None, "D closes reel")
+  debug_assert(m1.route.get() == comma_app_state::Route::Home, "with workspace context, stays on Home")
+  debug_assert(m1.right_sidebar_open.get(), "with workspace context, opens Worker task beside Home")
+  t1.dispose()
+
+  // 2. Without workspace context: D closes reel and navigates to Tasks
+  let m2 = comma_app_state::AppModel::new(tasks=[task])
+  m2.workspace_team.set(true)
+  let t2 = fr_page(m2)
+  fr_press(t2, greeting_subtitle(m2))
+  t2.run_for(300.0)
+  t2.key(1100) // 'd'
+  t2.run_for(300.0)
+  debug_assert(t2.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is None, "D closes reel (no ctx)")
+  debug_assert(m2.route.get() == comma_app_state::Route::Tasks(m2.tasks_view.get(), None, Some("tk-1")), "without workspace context, navigates to Tasks")
+  t2.dispose()
+}
+
+test "HomeReel: reduced-motion opens, steps, and closes cleanly" {
+  ui::set_reduced_motion(Some(true))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = reel_page(m)
+  let items = [
+    reel_test_row("r-1", "First item", "Summary 1", "Original 1", "https://example.com/1"),
+    reel_test_row("r-2", "Second item", "Summary 2", "Original 2", "https://example.com/2"),
+  ]
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(items)))
+  t.run_for(200.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Status, label="1 / 2") is Some(_), "reduced-motion opens at 1 / 2")
+  t.key(ui::key_code_right)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Status, label="2 / 2") is Some(_), "reduced-motion steps to 2 / 2")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is None, "reduced-motion closes cleanly")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "HomeReel: same-ID refresh keeps inline Tell Comma text/focus and updates option content" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let t = fr_page(m)
+  let base_items = fn() {
+    [
+      reel_test_row("r-1", "Alpha", "A summary", "A original", "https://example.com/a"),
+      reel_test_row("r-2", "Beta", "B summary", "B original", "https://example.com/b"),
+      reel_test_row("r-3", "Gamma", "C summary", "C original", "https://example.com/c"),
+    ]
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(base_items())))
+  t.run_for(400.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_for(400.0)
+  // 1. Focus Tell Comma, type text, refresh same card with new title & URL, press Enter -> sends inline text with new context, does not execute primary
+  t.key(1100) // 'd'
+  t.run_for(80.0)
+  t.type_text("Please wait until Friday")
+  t.run_for(100.0)
+  let fresh1 = fr_feed(base_items())
+  fresh1.cards[0].items[0] = reel_test_row("r-1", "Alpha revised", "A summary", "A original", "https://example.com/revised")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fresh1))
+  t.run_for(500.0)
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  let mut sent_count = 0
+  let mut last_sent = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, body) => {
+        sent_count += 1
+        last_sent = body
+      }
+      _ => ()
+    }
+  }
+  debug_assert(deck_count(m) == 3, "same-ID refresh while writing must not execute primary; count=\{deck_count(m)}")
+  debug_assert(sent_count == 1, "expected exactly 1 SendMessage, got \{sent_count}")
+  debug_assert(last_sent.contains("Please wait until Friday") && last_sent.contains("Alpha revised") && last_sent.contains("https://example.com/revised"), "expected inline text + latest title/url, got: " + last_sent)
+
+  // 2. Equal-option-count refresh changes option[0] label & draft -> blur/step-back or direct Enter executes updated draft
+  let fresh2 = fr_feed(base_items())
+  match fresh2.cards[0].items[0].detail.brief {
+    Some(b) => b.options[0] = comma_app_state::RoutineBriefOption::{ label: "Send revision", effect: "reply", draft: "Revision 98765" }
+    None => debug_assert(false, "fixture has brief")
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fresh2))
+  t.run_for(400.0)
+  debug_assert(fr_shows(t, "Send revision"), "updated primary option label must render on equal-option-count refresh")
+  // Step right and back so focus leaves Tell Comma, then press Enter
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_for(400.0)
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  let mut reply_sent = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, body) => reply_sent = body
+      _ => ()
+    }
+  }
+  debug_assert(reply_sent.contains("Revision 98765"), "Enter must execute refreshed draft, got: " + reply_sent)
+  t.dispose()
+}
+
+test "HomeReel: dismiss first, step to last, and Undo restores first card; dismiss last lifts cleanly" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = reel_page(m)
+  let items = [
+    reel_test_row("r-1", "Alpha", "A summary", "A original", "https://example.com/a"),
+    reel_test_row("r-2", "Beta", "B summary", "B original", "https://example.com/b"),
+    reel_test_row("r-3", "Gamma", "C summary", "C original", "https://example.com/c"),
+  ]
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(items)))
+  t.run_for(400.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_for(400.0)
+  t.key(1101) // 'e' dismisses Alpha
+  t.run_for(450.0)
+  t.key(ui::key_code_right) // step to Gamma (2 / 2)
+  t.run_for(450.0)
+  fr_press(t, msg("home_review_undo"))
+  t.run_for(450.0)
+  debug_assert(t.query(view::Role::Status, label="1 / 3") is Some(_), "Undo restores Alpha at 1 / 3")
+  // Dismiss all 3 cards (including last card) and verify Undo restores the last card
+  t.key(1101)
+  t.run_for(450.0)
+  t.key(1101)
+  t.run_for(450.0)
+  t.key(1101)
+  t.run_for(450.0)
+  debug_assert(deck_count(m) == 0, "all 3 cards dismissed")
+  fr_press(t, msg("home_review_undo"))
+  t.run_for(450.0)
+  debug_assert(t.query(view::Role::Status, label="1 / 1") is Some(_), "Undo restores last dismissed card at 1 / 1")
+  t.dispose()
+}
+
+test "HomeReel: same-ID refresh keeps body reply draft focus so Enter inserts newline and does not trigger primary" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let t = fr_page(m)
+  let base = [
+    reel_test_row("r-1", "Alpha", "A summary", "A original", "https://example.com/a"),
+    reel_test_row("r-2", "Beta", "B summary", "B original", "https://example.com/b"),
+    reel_test_row("r-3", "Gamma", "C summary", "C original", "https://example.com/c"),
+  ]
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(base)))
+  t.run_for(400.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_for(400.0)
+  let label = msg("home_review_brief_draft_label")
+  match t.query(view::Role::TextField, label~) {
+    Some(n) => {
+      let (x, y, w, h) = n.rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+    }
+    None => debug_assert(false, "missing body reply draft")
+  }
+  t.type_text("Friday")
+  t.run_for(100.0)
+  debug_assert(td_field(t, label).unwrap_or("").contains("Friday"), "body draft edited")
+  let fresh = fr_feed(base)
+  fresh.cards[0].items[0] = reel_test_row("r-1", "Alpha revised", "A summary", "A original", "https://example.com/revised")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fresh))
+  t.run_for(500.0)
+  debug_assert(td_field(t, label).unwrap_or("").contains("Friday"), "body draft text retained across same-ID refresh")
+  t.key(ui::key_enter)
+  t.run_for(450.0)
+  let mut sent = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, body) => sent = body
+      _ => ()
+    }
+  }
+  debug_assert(sent == "" && deck_count(m) == 3, "Enter inside refreshed body draft must not fire primary; count=\{deck_count(m)} sent=" + sent)
+  t.dispose()
+}
+
+test "HomeReel: single-card direct dismiss lifts upward immediately at 85ms" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = fr_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([reel_test_row("r-1", "Alpha", "A summary", "A original", "https://example.com/a")])))
+  t.run_shown(400.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_shown(400.0)
+  let (_, y0, _, _) = fr_at(t, "Alpha")
+  t.key(1101) // 'e' direct dismiss without stepping first
+  t.run_shown(85.0)
+  let mut y1 = -1.0
+  for d in t.drawn() {
+    if d.words == "Alpha" && d.x > 400.0 && d.y < 200.0 && d.alpha > 0.1 {
+      y1 = d.y
+    }
+  }
+  debug_assert(y1 > 0.0 && y1 < y0 - 2.0, "single-card direct dismiss must lift at 85ms: y0=\{y0} y1=\{y1}")
+  t.dispose()
+}
+
+test "HomeReel: same-ID refresh updates context menu URL (including empty to URL) and keeps draft Enter on reply->task" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let t = fr_page(m)
+  let base = fn() {
+    [
+      reel_test_row("r-1", "Alpha", "Initial summary", "A original", ""),
+      reel_test_row("r-2", "Beta", "B summary", "B original", "https://example.com/b"),
+      reel_test_row("r-3", "Gamma", "C summary", "C original", "https://example.com/c"),
+    ]
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(base())))
+  t.run_for(400.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_for(400.0)
+  // 1. URL transitions from empty "" -> https://example.com/revised; right-click Copy link copies latest URL
+  let fresh1 = fr_feed(base())
+  fresh1.cards[0].items[0] = reel_test_row("r-1", "Alpha revised", "Updated summary", "A original", "https://example.com/revised")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fresh1))
+  t.run_for(500.0)
+  let (ux, uy) = td_at(t, "Updated summary")
+  ui::clipboard_set("")
+  t.right_click(ux, uy)
+  t.run_for(200.0)
+  t.tap_text(msg("chat_copy_link"))
+  t.run_for(200.0)
+  debug_assert(t.clipboard() == "https://example.com/revised", "context menu must copy latest URL, got: " + t.clipboard())
+
+  // 2. Focus body draft, type "Friday", refresh same option from reply -> task, press Enter -> stays inside editor
+  match t.query(view::Role::TextField, label=msg("home_review_brief_draft_label")) {
+    Some(n) => {
+      let (x, y, w, h) = n.rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+    }
+    None => debug_assert(false, "missing draft editor")
+  }
+  t.type_text("Friday")
+  t.run_for(100.0)
+  let fresh2 = fr_feed(base())
+  match fresh2.cards[0].items[0].detail.brief {
+    Some(b) => {
+      b.options[0] = comma_app_state::RoutineBriefOption::{ label: "Start task", effect: "task", draft: "Review proposal" }
+      b.options[1] = comma_app_state::RoutineBriefOption::{ label: "Reply", effect: "reply", draft: "Wait" }
+    }
+    None => debug_assert(false, "fixture has brief")
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fresh2))
+  t.run_for(500.0)
+  t.key(ui::key_enter)
+  t.run_for(450.0)
+  let mut sent = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, body) => sent = body
+      _ => ()
+    }
+  }
+  debug_assert(sent == "" && deck_count(m) == 3, "reply->task refresh must keep Enter inside editor; count=\{deck_count(m)} sent=" + sent)
+  t.dispose()
+}
+
+test "HomeReel (#7402): stable card width min(560, vw - 128), zero option-row drift across draft lengths, wide 48% cap & narrow stacked Ask row" {
+  // 1. Card width formula: min(35rem, 100vw - 2 * 64px)
+  debug_assert((reel_card_width(1440.0) - 560.0).abs() < 0.01, "1440 -> 560: got \{reel_card_width(1440.0)}")
+  debug_assert((reel_card_width(960.0) - 560.0).abs() < 0.01, "960 -> 560: got \{reel_card_width(960.0)}")
+  debug_assert((reel_card_width(688.0) - 560.0).abs() < 0.01, "688 -> 560: got \{reel_card_width(688.0)}")
+  debug_assert((reel_card_width(600.0) - 472.0).abs() < 0.01, "600 -> 472: got \{reel_card_width(600.0)}")
+  debug_assert((reel_card_width(520.0) - 392.0).abs() < 0.01, "520 -> 392: got \{reel_card_width(520.0)}")
+
+  let long_draft = "Wait for the CI build to finish.\nThen double check the release notes.\nVerify macOS and Windows delta patches.\nConfirm with design before shipping."
+  let row = comma_app_state::RoutineItem::{
+    id: "r-7402",
+    title: "Approve the release",
+    text: "Approve the release",
+    action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "Approve", prompt: "Approve", href: "" }),
+    source_id: "src-7402",
+    source_url: "https://linear.app/example/issue/APP-42",
+    image_url: "",
+    detail: comma_app_state::RoutineDetail::{
+      ..comma_app_state::routine_detail_none,
+      app_id: "slack",
+      source_name: "Slack",
+      link_label: "Launch thread",
+      link_href: "https://linear.app/example/issue/APP-42",
+      quote: "The build is ready.",
+      origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, author: "Kai", channel: "#very-long-release-coordination-channel-name" },
+      brief: Some(comma_app_state::RoutineBrief::{
+        delivery_mode: "send",
+        understanding: "The build is ready for release sign-off.",
+        options: [
+          comma_app_state::RoutineBriefOption::{ label: "Approve", draft: "Go ahead.", effect: "reply" },
+          comma_app_state::RoutineBriefOption::{ label: "Wait", draft: long_draft, effect: "reply" },
+          comma_app_state::RoutineBriefOption::{ label: "Ask team", draft: "", effect: "task" },
+        ],
+      }),
+    },
+  }
+
+  // 2. Wide viewport (960x800 -> card_w = 560pt >= 496pt): options stay put when switching short -> long -> empty draft,
+  //    and Ask Comma input retains > 140pt width beside capped primary button.
+  let m = comma_app_state::AppModel::new(tasks=[], w=960.0, h=800.0)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=960.0, h=800.0, theme=comma_ui::ui_theme)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([row])))
+  t.run_shown(500.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_shown(500.0)
+
+  let wait0 = t.get(view::Role::Button, label="Wait").rect
+  t.click(view::Role::Button, label="Wait")
+  t.run_for(200.0)
+  let wait1 = t.get(view::Role::Button, label="Wait").rect
+  debug_assert((wait1.1 - wait0.1).abs() < 0.01, "Wait option Y must stay 0.0 DIP when switching short->long draft: y0=\{wait0.1}, y1=\{wait1.1}")
+
+  t.click(view::Role::Button, label="Ask team")
+  t.run_for(200.0)
+  let wait2 = t.get(view::Role::Button, label="Wait").rect
+  debug_assert((wait2.1 - wait0.1).abs() < 0.01, "Wait option Y must stay 0.0 DIP when switching long->empty draft: y0=\{wait0.1}, y2=\{wait2.1}")
+
+  t.click(view::Role::Button, label="Approve")
+  t.run_for(200.0)
+  let ask_wide = t.get(view::Role::TextField, label=en_zh("Tell Comma…", "对 Comma 说点什么…")).rect
+  debug_assert(ask_wide.2 > 140.0, "wide card Ask Comma input must have > 140pt room even with long channel name: w=\{ask_wide.2}")
+  t.dispose()
+
+  // 3. Narrow viewport (600x800 -> card_w = 472pt < 496pt): Ask Comma takes its own full top row above actions.
+  let mn = comma_app_state::AppModel::new(tasks=[], w=600.0, h=800.0)
+  let tn = ui::Tester::tree(fn(root : view::View) { app_root(root, mn) }, w=600.0, h=800.0, theme=comma_ui::ui_theme)
+  mn.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([row])))
+  tn.run_shown(500.0)
+  tn.click(view::Role::Button, label=msg("home_deck_title"))
+  tn.run_shown(500.0)
+
+  let ask_n = tn.get(view::Role::TextField, label=en_zh("Tell Comma…", "对 Comma 说点什么…")).rect
+  let done_n = tn.get(view::Role::Button, label=msg("home_deck_action_done")).rect
+  debug_assert(ask_n.1 + ask_n.3 <= done_n.1 + 1.0, "narrow card (<496pt) Ask Comma must sit on top row above action buttons: ask_bottom=\{ask_n.1 + ask_n.3}, done_y=\{done_n.1}")
+  debug_assert(ask_n.2 > 280.0, "narrow card Ask Comma spans full footer width: w=\{ask_n.2}")
+  tn.dispose()
+}
+
+test "HomeReel (#7408): Close & Refresh show white ring only on keyboard focus, zero ring on pointer, and zero hover wash when Refresh is disabled" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = fr_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([reel_test_row("r-1", "Alpha", "Summary", "Original", "https://example.com/a")])))
+  t.run_shown(500.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_shown(500.0)
+
+  let close_lbl = en_zh("Close", "关闭")
+  let refresh_lbl = msg("home_review_refresh_briefing")
+  let close_r = t.get(view::Role::Button, label=close_lbl).rect
+  let refresh_r = t.get(view::Role::Button, label=refresh_lbl).rect
+
+  let find_btn_drawn = fn(tester : ui::Tester, rect : (Double, Double, Double, Double)) -> Option[(Double, Int64, Int64)] {
+    for d in tester.drawn() {
+      if (d.x - rect.0).abs() < 1.0 && (d.y - rect.1).abs() < 1.0 && (d.w - rect.2).abs() < 1.0 && (d.h - rect.3).abs() < 1.0 {
+        return Some((d.ring.0, d.ring.2, d.ground))
+      }
+    }
+    None
+  }
+
+  // 1. After pointer open: Close has NO focus ring.
+  match find_btn_drawn(t, close_r) {
+    Some((rw, _rc, _g)) => debug_assert(rw < 0.01, "pointer-opened reel Close must have no focus ring: rw=\{rw}")
+    None => ()
+  }
+
+  // 2. Click Refresh by pointer -> no focus ring on Refresh.
+  t.click(view::Role::Button, label=refresh_lbl)
+  t.run_shown(100.0)
+  match find_btn_drawn(t, refresh_r) {
+    Some((rw, _rc, _g)) => debug_assert(rw < 0.01, "pointer-clicked Refresh must have no focus ring: rw=\{rw}")
+    None => ()
+  }
+
+  // 3. Keyboard Tab until Close has keyboard focus -> 1.5px white ring (0xFFFFFF80) + 0xFFFFFF1A wash.
+  let mut close_focused_ring = false
+  for _ in 0..<20 {
+    t.key(ui::key_tab)
+    t.run_shown(50.0)
+    match find_btn_drawn(t, close_r) {
+      Some((rw, rc, g)) => {
+        if (rw - 1.5).abs() < 0.05 && rc == 0xFFFFFF80L && g == 0xFFFFFF1AL {
+          close_focused_ring = true
+          break
+        }
+      }
+      None => ()
+    }
+  }
+  debug_assert(close_focused_ring, "keyboard-focused Close must draw 1.5px rgb(255 255 255 / 0.5) ring + 0.1 white wash")
+
+  // 4. Disabled Refresh (`refreshing = true`) hovered by pointer -> zero hover wash (`ground == 0L`).
+  let cur_rec = m.recommendations.get()
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..cur_rec, refreshing: true }))
+  t.run_shown(100.0)
+  t.move_to(refresh_r.0 + refresh_r.2 * 0.5, refresh_r.1 + refresh_r.3 * 0.5)
+  t.run_shown(150.0)
+  match find_btn_drawn(t, refresh_r) {
+    Some((rw, _rc, g)) => {
+      debug_assert(rw < 0.01, "disabled Refresh must have no ring: rw=\{rw}")
+      debug_assert(g == 0L, "disabled Refresh hover must have zero background wash: ground=\{g}")
+    }
+    None => ()
+  }
+  t.dispose()
+}

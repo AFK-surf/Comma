@@ -339,7 +339,8 @@ pub struct PickModel {
 ///|
 /// Model & API: the Router's and the Tasks' model (model "" Comma's built-in, profile "" the system's choice, effort ""
 /// its default, whether pay-per-use keys may run it), where Tasks run, how the Router writes, the provider profiles, the
-/// models to choose from, and whether the profiles and the catalog were read (`listed`).
+/// models to choose from, whether the profiles and the catalog were read (`listed`), and whether another page of profiles
+/// is there (`more_profiles`, models.ts `moreProfiles`).
 #derive(Eq)
 pub struct ModelsView {
   router : (String, String, String, Bool)
@@ -350,6 +351,7 @@ pub struct ModelsView {
   profiles : Array[ProfileRow]
   models : Array[PickModel]
   listed : Bool
+  more_profiles : Bool
 }
 
 ///|
@@ -369,7 +371,7 @@ pub let profile_row_empty : ProfileRow = ProfileRow::{ id: "", name: "", source:
 
 ///|
 /// Model & API with nothing read: Comma's built-in for both Agents, Tasks in Salix, no profiles, not listed yet.
-pub let models_view_empty : ModelsView = ModelsView::{ router: ("", "", "", false), task: ("", "", "", false), place: "salix", sandboxes: false, reply_style: "chat", profiles: [], models: [], listed: false }
+pub let models_view_empty : ModelsView = ModelsView::{ router: ("", "", "", false), task: ("", "", "", false), place: "salix", sandboxes: false, reply_style: "chat", profiles: [], models: [], listed: false, more_profiles: false }
 
 ///|
 /// One person of People: the grant they hold from this workspace and whether it auto-accepts, the grant of theirs the
@@ -809,6 +811,8 @@ pub enum SettingsCmd {
   MoreArchived
   StopSharing(String)
   MoreShared
+  // The next page of profiles (`models.moreProfiles`).
+  MoreProfiles
   SetBriefing(String, String)
   // The owner's automatic proactive messages on or off (`proactive.set`); `proactive` is busy meanwhile.
   SetProactive(Bool)
@@ -1169,6 +1173,26 @@ pub fn AppModel::pref_on(self : AppModel, key : String, default : Bool) -> Bool 
 }
 
 ///|
+/// Ranking file suggestions with Comma when this device never chose (`proactivitySettingsSchema`
+/// `fileCloudRankEnabled.default(true)`, #7536): on, still a switch of its own.
+pub let proactivity_cloud_rank_default : Bool = true
+
+///|
+/// The preferences to write when this Mac's live suggestions are turned on or off (`withSensor`,
+/// proactivitySettingsModel.ts, #7536): turning them on from off, or with no way to find a file, also turns on matching
+/// on this Mac and ranking with Comma, so suggestions work at once; either can still be turned off on its own after.
+/// The file-finding switches come first, so the sensor never starts without them.
+pub fn proactivity_with_sensor(sensor_was_on : Bool, local_on : Bool, cloud_on : Bool, enabled : Bool) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if enabled && (!sensor_was_on || !(local_on || cloud_on)) {
+    out.push(("proactivityFileLocalMatchEnabled", "true"))
+    out.push(("proactivityFileCloudRankEnabled", "true"))
+  }
+  out.push(("proactivitySensorEnabled", if enabled { "true" } else { "false" }))
+  out
+}
+
+///|
 /// Whether People is offered (activeWorkspace.ts `usePeopleEnabled`): always in a Team Workspace, elsewhere only when
 /// this device turned it on in Debug (`peopleEnabled`).
 pub fn AppModel::people_enabled(self : AppModel) -> Bool {
@@ -1349,6 +1373,10 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       let was = signals::untracked(fn() { self.settings_feed.get() })
       if was != f {
         self.settings_feed.set(f)
+      }
+      // AppSettingsRoute.tsx (#7466): return to General when Proactive suggestions becomes unavailable.
+      if !f.proactivity_enabled && signals::untracked(fn() { self.settings.get() }) == Some(SettingsTab::Proactivity) {
+        self.settings.set(Some(SettingsTab::General))
       }
       // (the system prompt's dialog closes once its save was taken; a refusal keeps it open with the text typed:
       // RouterInstructionsDialog.tsx `finish`)
@@ -1641,6 +1669,7 @@ pub fn settings_keywords(t : SettingsTab) -> Array[String] {
     SettingsTab::UsageBilling => ["billing", "credits", "subscription", "invoice", "plan", "账单", "额度", "订阅", "发票"]
     SettingsTab::Meeting => ["meeting", "recording", "transcript", "summary", "会议", "录音", "纪要"]
     SettingsTab::Briefing => ["briefing", "recommendation", "schedule", "简报", "推荐"]
+    SettingsTab::Proactivity => ["proactive", "suggestions", "files", "drafts", "sensor", "excluded", "muted", "coding", "主动推荐", "主动建议", "文件建议", "草稿"]
     SettingsTab::Channels => ["slack", "feishu", "telegram", "wechat", "signal", "channel", "频道", "微信", "飞书"]
     SettingsTab::Browser => ["browser", "cookie", "web", "浏览器"]
     SettingsTab::Labels => ["label", "tag", "标签"]
@@ -1688,9 +1717,9 @@ pub fn settings_matches(t : SettingsTab, label : String, query : String) -> Bool
 
 ///|
 /// The categories the sidebar shows for `query`, by group (a group with none is left out); `label` names each.
-pub fn settings_groups_for(query : String, label : (SettingsTab) -> String, team~ : Bool = false, platform~ : Platform = Platform::MacOS, web~ : Bool = false, condensed~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
+pub fn settings_groups_for(query : String, label : (SettingsTab) -> String, team~ : Bool = false, platform~ : Platform = Platform::MacOS, web~ : Bool = false, condensed~ : Bool = false, proactivity~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
   let out : Array[(String, Array[SettingsTab])] = []
-  for g in settings_groups(team~, platform~, web~, condensed~) {
+  for g in settings_groups(team~, platform~, web~, condensed~, proactivity~) {
     let kept : Array[SettingsTab] = []
     for t in g.1 {
       if settings_matches(t, label(t), query) {
@@ -2131,9 +2160,13 @@ pub fn AppModel::shortcut_table(self : AppModel) -> Array[(Shortcut, Binding)] {
 /// platform's own double tap).
 pub let open_comma_pref : String = "openCommaShortcut"
 
+pub let point_to_ask_pref : String = "pointToAskShortcut"
+
 pub let quick_chat_pref : String = "quickChatShortcut"
 
 pub let open_comma_default : String = "Alt+,"
+
+pub let point_to_ask_default : String = "Alt+Cmd+Space"
 
 ///|
 /// A chord as an accelerator (`Ctrl+Alt+Shift+Cmd+<key>`).
@@ -2180,9 +2213,19 @@ pub fn AppModel::quick_chat_shortcut(self : AppModel) -> String {
 }
 
 ///|
+/// Active Point to Ask global shortcut when the macOS feature is enabled ("" otherwise).
+pub fn AppModel::point_to_ask_shortcut(self : AppModel) -> String {
+  if self.platform == Platform::MacOS && self.settings_feed.get().point_to_ask_enabled {
+    self.pref(point_to_ask_pref, point_to_ask_default)
+  } else {
+    ""
+  }
+}
+
+///|
 /// A key pressed while a shortcut's keys are recorded (SettingsShortcut.tsx `onChange`): Escape stops; a chord (a
-/// letter, digit, `,`, `[` or `]` with ⌘, ⌃ or ⌥) another command does not take becomes the shortcut's keys, kept on
-/// this device; one taken says so under the row and the recording goes on.
+/// letter, digit, `,`, `[` or `]` with ⌘, ⌃ or ⌥; global commands also allow Space) another command does not take
+/// becomes the shortcut's keys, kept on this device; one taken says so under the row and the recording goes on.
 pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) -> Array[Effect] {
   let none : Array[Effect] = []
   if press.code == "Escape" {
@@ -2193,19 +2236,24 @@ pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) 
   if (press.code == "Backspace" || press.code == "Delete") && !press.meta && !press.control && !press.alt && !press.shift {
     return self.clear_shortcut(target)
   }
-  if !bindable_code(press.code) || !(press.meta || press.control || press.alt) {
+  let code_ok = bindable_code(press.code) || (!target.starts_with("app:") && press.code == "Space")
+  if !code_ok || !(press.meta || press.control || press.alt) {
     return none
   }
   let table = self.shortcut_table()
   let chord = Binding::Chord(press)
   let accel = accel_of(press)
   let refuse = fn() { self.settings_dialog.set(SettingsDialog::ShortcutError(target, "conflict")); none }
+  let active_pa = self.point_to_ask_shortcut()
   if target.starts_with("app:") {
     let slug = target.slice(4, target.length()).to_string()
     for s in shortcuts() {
       if s.slug() == slug {
         // (taken by another shortcut, or by a global one: AppSettingsRoute.tsx `conflictsWithOpenComma`)
-        if binding_conflict(table, s, chord) != None || accel == self.pref(open_comma_pref, open_comma_default) || accel == self.quick_chat_shortcut() {
+        if binding_conflict(table, s, chord) != None ||
+          accel == self.pref(open_comma_pref, open_comma_default) ||
+          accel == self.quick_chat_shortcut() ||
+          (active_pa != "" && accel == active_pa) {
           return refuse()
         }
         let next : Array[(Shortcut, Binding)] = []
@@ -2218,30 +2266,48 @@ pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) 
     }
     return none
   }
-  // (a global shortcut: not one of the app's, nor the other global one)
-  let other = if target == "open_comma" { self.quick_chat_shortcut() } else { self.pref(open_comma_pref, open_comma_default) }
+  // (a global shortcut: not one of the app's, nor another global shortcut)
   for e in table {
     if bindings_conflict(e.1, chord) {
       return refuse()
     }
   }
-  if accel == other {
+  let open_cur = self.pref(open_comma_pref, open_comma_default)
+  let quick_cur = self.quick_chat_shortcut()
+  let conflict_global = if target == "open_comma" {
+    accel == quick_cur || (active_pa != "" && accel == active_pa)
+  } else if target == "point_to_ask" {
+    (open_cur != "" && accel == open_cur) || accel == quick_cur
+  } else {
+    (open_cur != "" && accel == open_cur) || (active_pa != "" && accel == active_pa)
+  }
+  if conflict_global {
     return refuse()
   }
+  let pref_key = if target == "open_comma" {
+    open_comma_pref
+  } else if target == "point_to_ask" {
+    point_to_ask_pref
+  } else {
+    quick_chat_pref
+  }
   self.settings_dialog.set(SettingsDialog::NoDialog)
-  self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(if target == "open_comma" { open_comma_pref } else { quick_chat_pref }, accel)))
+  self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(pref_key, accel)))
 }
 
 ///|
 /// Whether a shortcut being recorded can be cleared (SettingsShortcut.tsx `showClear`: an `onClear` given and keys
 /// there): Quick Chat's only where it is not the platform's own already (AppSettingsRoute.tsx `quickChatShortcut !==
-/// null`); Open Comma's and each app shortcut's where they have keys.
+/// null`); Open Comma's, Point to Ask's, and each app shortcut's where they have keys.
 pub fn AppModel::shortcut_clearable(self : AppModel, target : String) -> Bool {
   if target == "quick_chat" {
     return self.pref(quick_chat_pref, "") != ""
   }
   if target == "open_comma" {
     return self.pref(open_comma_pref, open_comma_default) != ""
+  }
+  if target == "point_to_ask" {
+    return self.pref(point_to_ask_pref, point_to_ask_default) != ""
   }
   if target.starts_with("app:") {
     let slug = target.slice(4, target.length()).to_string()
@@ -2256,16 +2322,23 @@ pub fn AppModel::shortcut_clearable(self : AppModel, target : String) -> Bool {
 
 ///|
 /// A shortcut's Clear (AppSettingsRoute.tsx `onClear`), its recording ended: Quick Chat back to the platform's own (a
-/// double tap of ⌘, of Ctrl on Windows), Open Comma to none, an app shortcut to none. Reset all to defaults is not
-/// this: it puts back the app shortcuts alone.
+/// double tap of ⌘, of Ctrl on Windows), Open Comma / Point to Ask to none, an app shortcut to none. Reset all to
+/// defaults is not this: it puts back the app shortcuts alone.
 pub fn AppModel::clear_shortcut(self : AppModel, target : String) -> Array[Effect] {
   let none : Array[Effect] = []
   if !self.shortcut_clearable(target) {
     return none
   }
   self.settings_dialog.set(SettingsDialog::NoDialog)
-  if target == "quick_chat" || target == "open_comma" {
-    return self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(if target == "open_comma" { open_comma_pref } else { quick_chat_pref }, "")))
+  if target == "quick_chat" || target == "open_comma" || target == "point_to_ask" {
+    let pref_key = if target == "open_comma" {
+      open_comma_pref
+    } else if target == "point_to_ask" {
+      point_to_ask_pref
+    } else {
+      quick_chat_pref
+    }
+    return self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(pref_key, "")))
   }
   let slug = target.slice(4, target.length()).to_string()
   let next : Array[(Shortcut, Binding)] = []

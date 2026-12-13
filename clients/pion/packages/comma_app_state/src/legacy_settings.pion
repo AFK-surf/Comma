@@ -377,7 +377,7 @@ fn ls_client_settings(c : json::Json) -> Bool {
     "appShortcutOverrides", "appearance", "localePreference", "defaultHomeView", "sessionHistoryEnabled",
     "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled",
     "personalMeetingBotEnabled", "computerMesh", "meetingStartRecording", "meetingHideRecorder", "meetingSmartSummary",
-    "requestSound", "openCommaShortcut", "quickChatShortcut", "sidebarNavOrder", "onboardingCompletedUserIds",
+    "requestSound", "openCommaShortcut", "pointToAskShortcut", "quickChatShortcut", "sidebarNavOrder", "onboardingCompletedUserIds",
     "routerProfileNoticeSeen", "usageAnalyticsEnabled", "proactivity",
   ]
   if !ls_strict(c, allowed) {
@@ -413,6 +413,10 @@ fn ls_client_settings(c : json::Json) -> Bool {
     None | Some(json::Json::Null) => true
     Some(s) => ls_global_shortcut(s)
   }) &&
+  (match c.get("pointToAskShortcut") {
+    None | Some(json::Json::Null) => true
+    Some(s) => ls_global_shortcut(s)
+  }) &&
   (match c.get("quickChatShortcut") {
     None | Some(json::Json::Null) => true
     Some(s) =>
@@ -429,7 +433,7 @@ fn ls_app_preferences(p : json::Json) -> Bool {
   let allowed = [
     "airDropName", "clientSettings", "keepAwakeWhenLidClosed", "launchAtLogin", "notchSideWidth", "notificationSound",
     "notifyRouterMessages", "showInAirDrop", "showInDock", "showInMenuBar", "showComputerUseInNotch", "showInNotch",
-    "quickChatEnabled", "systemNotifications", "openCommaShortcutStatus", "quickChatShortcutStatus", "quickChatSupported",
+    "quickChatEnabled", "systemNotifications", "openCommaShortcutStatus", "pointToAskShortcutStatus", "quickChatShortcutStatus", "quickChatSupported",
     "computerMeshAtLaunch", "launchAtLoginStatus", "keepAwakeWhenLidClosedStatus", "revision",
     "systemNotificationsStatus", "systemLocationStatus", "systemMicrophoneStatus",
   ]
@@ -458,6 +462,7 @@ fn ls_app_preferences(p : json::Json) -> Bool {
     _ => false
   }) &&
   ls_enum(p.get("openCommaShortcutStatus"), shortcut_status) &&
+  ls_enum(p.get("pointToAskShortcutStatus"), shortcut_status) &&
   ls_enum(p.get("quickChatShortcutStatus"), shortcut_status) &&
   ls_enum(p.get("computerMeshAtLaunch"), ["off", "on", "salix"]) &&
   ls_enum(p.get("launchAtLoginStatus"), ["not-registered", "enabled", "requires-approval", "not-found"]) &&
@@ -699,6 +704,11 @@ pub fn legacy_settings(text : String) -> LegacySettings {
             prefs.push(("openCommaShortcut", ls_accelerator(s)))
           }
         }
+        None => ()
+      }
+      match c.get("pointToAskShortcut") {
+        Some(json::Json::Null) => prefs.push(("pointToAskShortcut", ""))
+        Some(s) => prefs.push(("pointToAskShortcut", ls_accelerator(s)))
         None => ()
       }
       match c.get("quickChatShortcut") {

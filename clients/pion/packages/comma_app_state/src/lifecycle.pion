@@ -620,10 +620,10 @@ fn eq_ci(a : String, b : String) -> Bool {
 }
 
 ///|
-/// The setup's items in order: the apps to connect, the assistant's name, and (where macOS reports the grants it
-/// offers) the Mac's permissions.
+/// The setup's items in order: the apps to connect and (where macOS reports the grants it
+/// offers) the Mac's permissions. Naming the assistant stays optional in Settings.
 pub fn onboarding_items(permissions : Bool) -> Array[String] {
-  if permissions { ["apps", "name", "permissions"] } else { ["apps", "name"] }
+  if permissions { ["apps", "permissions"] } else { ["apps"] }
 }
 
 ///|

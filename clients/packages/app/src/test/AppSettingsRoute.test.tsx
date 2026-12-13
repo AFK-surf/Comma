@@ -2900,6 +2900,92 @@ describe("AppSettingsRoute", () => {
     expect(screen.getByRole("button", { name: "Open Comma: Not set" })).toBeEnabled();
   });
 
+  it("shows Point to Ask shortcut when enabled on macOS, detects conflicts, and shows unavailable status", async () => {
+    const platformSpy = vi
+      .spyOn(navigator, "platform", "get")
+      .mockReturnValue("MacIntel");
+    try {
+      let currentPrefs = appPreferencesSchema.parse({
+        launchAtLogin: false,
+        pointToAskShortcutStatus: "unavailable",
+        revision: 1,
+        showInDock: true,
+        showInMenuBar: true,
+      });
+      const listeners = new Set<(snapshot: AppPreferences) => void>();
+      const get = vi.fn(async () => currentPrefs);
+      const state = Object.assign(get, {
+        get,
+        subscribe: vi.fn((listener: (snapshot: AppPreferences) => void) => {
+          listeners.add(listener);
+          void get().then(listener);
+          return () => listeners.delete(listener);
+        }),
+      }) as unknown as NativeStateBridge<AppPreferences>;
+      installNativeBridgeMock({
+        os: "macos",
+        platform: "electron",
+        appPreferences: {
+          state,
+          update: async (patch) => {
+            currentPrefs = appPreferencesSchema.parse({
+              ...currentPrefs,
+              ...patch,
+              clientSettings: {
+                ...defaultCommaClientSettings,
+                ...currentPrefs.clientSettings,
+                ...patch.clientSettings,
+              },
+              pointToAskShortcutStatus:
+                patch.clientSettings?.pointToAskShortcut === null
+                  ? "unset"
+                  : "registered",
+              revision: currentPrefs.revision + 1,
+            });
+            for (const listener of listeners) listener(currentPrefs);
+            return currentPrefs;
+          },
+        },
+      });
+      const core = createScriptedCore({
+        values: (topic) =>
+          topic.topic === "workspaces"
+            ? {
+                status: "ready",
+                workspaces: [
+                  { id: "ws_demo", name: "Demo", role: "owner", kind: "standard" },
+                ],
+                pointToAskEnabled: true,
+              }
+            : undefined,
+      });
+      renderSettings(defaultAuth(), undefined, core);
+      await user.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
+      await flush();
+
+      expect(
+        screen.getByText("Couldn’t register this shortcut. Choose another shortcut.")
+      ).toBeVisible();
+      const shortcut = screen.getByRole("button", { name: /^Point to Ask:/ });
+      expect(shortcut).toHaveAccessibleName(/Space$/);
+      await user.click(shortcut);
+      await user.keyboard("{Alt>}[Comma]{/Alt}");
+      expect(
+        screen.getByText("This shortcut is already used by another command.")
+      ).toBeVisible();
+
+      await user.click(shortcut);
+      await user.click(screen.getByRole("button", { name: "Clear shortcut" }));
+      await flush();
+      expect(readStoredClientSettings().pointToAskShortcut).toBeNull();
+      expect(
+        screen.getByRole("button", { name: "Point to Ask: Not set" })
+      ).toBeEnabled();
+    } finally {
+      platformSpy.mockRestore();
+    }
+  });
+
   it("does not reserve the native Open Comma shortcut on the web", async () => {
     installNativeBridgeMock({ platform: "web" });
     renderSettings();

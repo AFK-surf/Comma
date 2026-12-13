@@ -99,8 +99,11 @@ export const MessageRow = memo(function MessageRow({
   const parsed = message.display ?? { body: message.text, quotes: [], files: [] };
   const displayBody = parsed.command ? `/${parsed.command}` : parsed.body;
   const defaultActorRole = useContext(ThreadDefaultActorRoleContext);
-  // A chat platform, or another Comma app the person sent it from.
-  const sourceBadge = message.platformSource ?? otherClientSource(message.clientSource);
+  // A chat platform, a Point-to-Ask screen app, or another Comma app the person sent it from.
+  const screenApp = message.platformSource ? undefined : message.screenApp;
+  const sourceBadge =
+    message.platformSource ??
+    (screenApp ? undefined : otherClientSource(message.clientSource));
   const renderUserContent = useCallback(
     (body: string) =>
       message.platformSource
@@ -331,14 +334,15 @@ export const MessageRow = memo(function MessageRow({
               copyText={parsed.body}
               messageId={message.messageId}
               platform={sourceBadge}
+              screenApp={screenApp}
             >
               {forward ? <MessageForwardButton onPress={forward} /> : null}
             </MessageCopyAction>
-          ) : sourceBadge ? (
+          ) : sourceBadge || screenApp ? (
             // Read-only surfaces (previews, shares) drop Copy but
             // still name where the message came from.
             <div className="comma-chat-message-actions">
-              <MessagePlatformBadge platform={sourceBadge} />
+              <MessagePlatformBadge platform={sourceBadge} screenApp={screenApp} />
             </div>
           ) : null}
         </div>

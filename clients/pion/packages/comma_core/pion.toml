@@ -6,4 +6,4 @@ version = "0.1.0"
 comma_i18n = { path = "../comma_i18n" }
 comma_protocol = { path = "../comma_protocol" }
 json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "ffde2117c2fecd58f44080fa75b7a1c052c05ef1", subdir = "packages/signals" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/signals" }

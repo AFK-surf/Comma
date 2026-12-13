@@ -1,0 +1,150 @@
+// The empty Router chat's task-first onboarding (#7511, RouterOnboardingThread.tsx): the first platform starts the
+// week's recommendations and a later one refreshes them, the scanning shimmer's flag, a task chosen sends or signs in,
+// a completed sign-in waits for recommendations or sends, the recommended rows read from the Routines, a workspace
+// switch starts over.
+
+fn ro_model(plugins : Array[Plugin]) -> AppModel {
+  let m = AppModel::new(route=Route::Home, tasks=[], threads=[], unread=[], plugins~)
+  m.ui.workspace_id.set("ws_1")
+  m
+}
+
+fn ro_plugin(id : String, name : String, installed : Bool) -> Plugin {
+  Plugin::{
+    id,
+    name,
+    summary: "",
+    description: "",
+    icon: "",
+    kind: PluginKind::Account,
+    category: "plugins_category_integrations",
+    status: if installed { PluginStatus::Connected } else { PluginStatus::Available },
+    installed,
+    tools: [],
+    mcp_ids: [],
+    skills: [],
+    stations: false,
+    tool_groups: false,
+    locked: false,
+    credential: "",
+  }
+}
+
+fn ro_tasks(ws : String, source : String) -> OnboardingTasks {
+  OnboardingTasks::{
+    workspace: ws,
+    source,
+    device_name: if source == "computer" { "Lin-Mac" } else { "" },
+    observed_at: 0L,
+    tasks: [
+      OnboardingTask::{ id: "inbox", title: "Catch up on Gmail", reason: "", prompt: "Summarize my unread Gmail", brand: "gmail", required: [OnboardingTaskPlugin::{ id: "gmail", name: "Gmail", brand: "gmail", installed: false }] },
+      OnboardingTask::{ id: "plan", title: "Plan my week", reason: "", prompt: "Plan my week", brand: "comma", required: [] },
+    ],
+  }
+}
+
+fn ro_feed(ws : String, state : String, cards : Array[RoutineCard]) -> RoutinesFeed {
+  RoutinesFeed::{ ..routines_none, workspace: ws, state, has_snapshot: cards.length() > 0, cards }
+}
+
+fn ro_card() -> RoutineCard {
+  RoutineCard::{
+    id: "c1",
+    title: "Today",
+    template: "text-list@1",
+    fallback_text: "",
+    items: [
+      RoutineItem::{
+        id: "i1",
+        title: "Reply to Ana about the launch",
+        text: "Reply to Ana about the launch",
+        action: Some(RoutineAction::{ kind: "send_to_comma", label: "Draft", prompt: " Draft a reply to Ana ", href: "" }),
+        source_id: "s1",
+        source_url: "https://example.com/m/1",
+        image_url: "",
+        detail: RoutineDetail::{ ..routine_detail_none, app_id: "slack", source_name: "Slack", link_href: "https://example.com/m/1", link_label: "Ana", origin: RoutineOrigin::{ ..routine_origin_none, channel: "#launch" } },
+      },
+      RoutineItem::{ id: "i2", title: "Open the doc", text: "Open the doc", action: Some(RoutineAction::{ kind: "open_url", label: "Open", prompt: "", href: "https://example.com" }), source_id: "", source_url: "", image_url: "", detail: routine_detail_none },
+      RoutineItem::{ id: "i3", title: "", text: "  Plan   the\nsprint ", action: Some(RoutineAction::{ kind: "open_task_form", label: "Plan", prompt: "Plan the sprint", href: "" }), source_id: "", source_url: "", image_url: "", detail: routine_detail_none },
+    ],
+  }
+}
+
+test "router onboarding: recommended rows from the Routines: only prompts, title, subtitle, brand" {
+  let rows = recommended_tasks(ro_feed("ws_1", "fresh", [ro_card()]))
+  debug_assert(rows.length() == 2, "the open_url row is left out")
+  debug_assert(rows[0] == RecommendedTask::{ id: "c1:i1", title: "Reply to Ana about the launch", subtitle: "Slack — #launch", prompt: "Draft a reply to Ana", app_id: "slack", brand: "slack" }, "a linked row")
+  debug_assert(rows[1] == RecommendedTask::{ id: "c1:i3", title: "Plan the sprint", subtitle: "Today", prompt: "Plan the sprint", app_id: "", brand: "comma" }, "words squashed; no source: the card's title, Comma's mark: " + rows[1].title)
+}
+
+test "router onboarding: the first platform connected starts the week's scan once; a later one refreshes it" {
+  let m = ro_model([ro_plugin("gmail", "Gmail", false), ro_plugin("slack", "Slack", false)])
+  let _ = m.dispatch(AppAction::OnboardingTasksLoaded(Some(ro_tasks("ws_1", "starter"))))
+  debug_assert(m.router_onboarding_tasks() is Some(_), "the tasks for the workspace shown")
+  // (the first look, nothing connected: nothing asked)
+  debug_assert(m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync)) == [], "nothing connected")
+  debug_assert(!m.router_scanning(), "no shimmer without a platform")
+  // (Gmail connected: the week's recommendations started, the shimmer on)
+  let _ = m.dispatch(AppAction::PluginsFed([ro_plugin("gmail", "Gmail", true), ro_plugin("slack", "Slack", false)], PluginsFeed::{ load: PluginsLoad::PluginsReady, acting: [] }))
+  debug_assert(m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync)) == [Effect::StartRecommendations], "started")
+  debug_assert(m.router_scanning() && m.connected_platforms().length() == 1 && m.connected_platforms()[0].brand == "gmail", "the shimmer with Gmail's mark")
+  debug_assert(m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync)) == [], "started once")
+  // (the briefing reads fresh with nothing: the shimmer goes)
+  let _ = m.dispatch(AppAction::RecommendationsLoaded(ro_feed("ws_1", "fresh", [])))
+  let _ = m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync))
+  debug_assert(!m.router_scanning(), "a fresh briefing ends the scan")
+  // (Slack connected next: refreshed, the shimmer again until rows come)
+  let _ = m.dispatch(AppAction::PluginsFed([ro_plugin("gmail", "Gmail", true), ro_plugin("slack", "Slack", true)], PluginsFeed::{ load: PluginsLoad::PluginsReady, acting: [] }))
+  debug_assert(m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync)) == [Effect::RefreshRecommendations], "refreshed")
+  debug_assert(m.router_scanning(), "scanning again")
+  let _ = m.dispatch(AppAction::RecommendationsLoaded(ro_feed("ws_1", "refreshing", [ro_card()])))
+  let _ = m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync))
+  debug_assert(!m.router_scanning() && m.router_recommended().length() == 2, "rows came: the list, no shimmer")
+  // (the desktop onboarding holds the chat: nothing asked)
+  let held = ro_model([ro_plugin("gmail", "Gmail", true)])
+  let _ = held.dispatch(AppAction::More(MoreAct::OnboardingBeginDesktop(true, true)))
+  debug_assert(held.onboarding_holds() && held.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync)) == [], "held: nothing")
+}
+
+test "router onboarding: a task chosen sends when ready, else signs in; the sign-in's end waits for recommendations or sends" {
+  let m = ro_model([ro_plugin("gmail", "Gmail", false)])
+  let _ = m.dispatch(AppAction::OnboardingTasksLoaded(Some(ro_tasks("ws_1", "computer"))))
+  let _ = m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync))
+  // (no app needed: its prompt sent)
+  debug_assert(m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterChoose("plan"))) == [Effect::SendMessage("home", "Plan my week")], "sent at once")
+  // (Gmail missing: its sign-in from onboarding)
+  debug_assert(m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterChoose("inbox"))) == [Effect::InstallPlugin("gmail", "onboarding", "ws_1")], "signs in")
+  debug_assert(m.router_onboarding.get().pending_task == "inbox" && m.router_onboarding.get().pending_plugin == "gmail", "waits")
+  // (cancelled: the sign-in let go)
+  let fx = m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterCancel))
+  debug_assert(fx.length() > 0 && m.router_onboarding.get().pending_task == "", "let go")
+  // (signed in with no Routines read: the prompt sent once)
+  let _ = m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterChoose("inbox")))
+  let _ = m.dispatch(AppAction::PluginsFed([ro_plugin("gmail", "Gmail", true)], PluginsFeed::{ load: PluginsLoad::PluginsReady, acting: [] }))
+  let done = m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync))
+  debug_assert(done.contains(Effect::SendMessage("home", "Summarize my unread Gmail")) && done.contains(Effect::StartRecommendations), "sent once signed in: " + done.length().to_string())
+  debug_assert(!m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync)).contains(Effect::SendMessage("home", "Summarize my unread Gmail")), "never twice")
+  // (with the Routines read: the sign-in's end stays in the chat for the week's rows instead)
+  let r = ro_model([ro_plugin("gmail", "Gmail", false)])
+  let _ = r.dispatch(AppAction::OnboardingTasksLoaded(Some(ro_tasks("ws_1", "starter"))))
+  let _ = r.dispatch(AppAction::RecommendationsLoaded(ro_feed("ws_1", "empty", [])))
+  let _ = r.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync))
+  let _ = r.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterChoose("inbox")))
+  let _ = r.dispatch(AppAction::PluginsFed([ro_plugin("gmail", "Gmail", true)], PluginsFeed::{ load: PluginsLoad::PluginsReady, acting: [] }))
+  let fx2 = r.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync))
+  debug_assert(fx2 == [Effect::StartRecommendations], "no prompt: the scan")
+  debug_assert(r.router_scanning() && r.router_onboarding.get().pending_task == "", "scanning in the chat")
+}
+
+test "router onboarding: another workspace's tasks are not shown; a switch starts over" {
+  let m = ro_model([ro_plugin("gmail", "Gmail", true)])
+  let _ = m.dispatch(AppAction::OnboardingTasksLoaded(Some(ro_tasks("ws_2", "starter"))))
+  debug_assert(m.router_onboarding_tasks() is None, "another workspace's")
+  let _ = m.dispatch(AppAction::OnboardingTasksLoaded(Some(ro_tasks("ws_1", "starter"))))
+  debug_assert(m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync)) == [Effect::StartRecommendations], "started for ws_1")
+  m.ui.workspace_id.set("ws_2")
+  debug_assert(m.router_onboarding_tasks() is None, "ws_1's not shown in ws_2")
+  let _ = m.dispatch(AppAction::OnboardingTasksLoaded(Some(ro_tasks("ws_2", "starter"))))
+  debug_assert(m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync)) == [Effect::StartRecommendations], "started over for ws_2")
+  debug_assert(m.router_onboarding.get().workspace == "ws_2" && m.router_onboarding.get().started_for == "ws_2", "its own state")
+}

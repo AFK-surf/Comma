@@ -1,0 +1,182 @@
+// Invar Tester gate for `proactivity_preview_window.pion`:
+// light/dark themes, Markdown/Image/HTML Demo three-state switching, Discard -> Undo countdown,
+// "Run on this Mac" tool & folder picker interactions, and zero-clipping / zero-overlap layout audit.
+
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn sample_preview_draft(kind : ProactivePreviewKind) -> ProactivePreviewDraftModel {
+  ProactivePreviewDraftModel::{
+    draft_id: "draft-w3c-1",
+    draft_rev: 3,
+    title: "macOS Proactivity One-Click Apply & Draft Preview",
+    body_markdown: "## Summary\n- Add memory-only draft preview with lease renewal\n- Enable one-click Apply paste for verified chat composers\n![tracker](https://tracker.example.com/pixel.png)",
+    kind,
+    image_mime: "image/png",
+    image_dimensions: "1280 x 800",
+    demo_html: "<!doctype html><html><body><h1>Interactive Preview</h1><script src=\"https://cdn.example.com/app.js\"></script></body></html>",
+    demo_has_external_resources: true,
+    snapshot_time_label: "14:20",
+    stale_unverified: false,
+    discussion_updated: true,
+    sources: [
+      ProactivePreviewSourceItem::{
+        source_id: "src-1",
+        toolkit: "slack",
+        label: "#desktop-proactivity",
+        url: "https://example.com/slack/thread-1",
+        unread: false,
+      },
+      ProactivePreviewSourceItem::{
+        source_id: "src-2",
+        toolkit: "github",
+        label: "PR #7520",
+        url: "https://github.com/example/repo/pull/7520",
+        unread: true,
+      },
+    ],
+  }
+}
+
+fn sample_local_run() -> ProactivePreviewLocalRunModel {
+  ProactivePreviewLocalRunModel::{
+    user_display: "Lin Chen",
+    workspace_name: "Acme Studio",
+    device_name: "Lin's MacBook Pro",
+    runtimes: [
+      ProactiveLocalRuntimeOption::{ runtime: "claude", account_source: Some(ProactiveLocalAccountSource::LocalCli) },
+      ProactiveLocalRuntimeOption::{ runtime: "codex", account_source: Some(ProactiveLocalAccountSource::Workspace) },
+      ProactiveLocalRuntimeOption::{ runtime: "cursor", account_source: None },
+    ],
+    remembered_runtime: Some("claude"),
+    remembered_dir: "/Users/lin/workspace/acme-app",
+  }
+}
+
+fn preview_has_word(t : ui::Tester, needle : String) -> Bool {
+  for w in t.words() {
+    if w.0.contains(needle) {
+      return true
+    }
+  }
+  false
+}
+
+test "proactivity_preview_window: Markdown / Image / HTML Demo states, light & dark themes, zero clipping" {
+  set_locale(comma_i18n::Locale::En)
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    let m = ProactivePreviewWindowModel::new(
+      status=ProactivePreviewStatus::Open,
+      draft=Some(sample_preview_draft(ProactivePreviewKind::Prd)),
+      local_run=sample_local_run(),
+    )
+    let opened_urls : Array[String] = []
+    let cb = ProactivePreviewWindowCallbacks::{
+      ..ProactivePreviewWindowCallbacks::noop(),
+      on_open_source: fn(u : String) { opened_urls.push(u) },
+    }
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = proactivity_preview_window_node(root, m, cb=cb)
+    }, w=760.0, h=640.0)
+    t.run_for(64.0)
+    debug_assert(preview_has_word(t, "macOS Proactivity One-Click Apply"), "renders draft title")
+    debug_assert(preview_has_word(t, msg("ui_proactive_draft_hint_updated")), "renders updated discussion hint")
+    debug_assert(preview_has_word(t, "Remote image"), "blocks remote tracking image in markdown")
+    // Verify all visible words lie strictly inside viewport bounds
+    for w in t.words() {
+      debug_assert(w.1 >= -1.0 && w.1 + w.3 <= 761.0, "no horizontal overflow: \{w.0} x=\{w.1} w=\{w.3}")
+      debug_assert(w.2 >= -1.0 && w.2 + w.4 <= 641.0, "no vertical overflow: \{w.0} y=\{w.2} h=\{w.4}")
+    }
+    // Switch to Image kind
+    m.draft.set(Some(sample_preview_draft(ProactivePreviewKind::Image)))
+    t.run_for(32.0)
+    debug_assert(preview_has_word(t, msg("ui_proactive_draft_image_label")), "renders image preview label")
+    debug_assert(preview_has_word(t, "1280 x 800"), "renders image dimensions")
+    // Switch to HTML Demo kind
+    m.draft.set(Some(sample_preview_draft(ProactivePreviewKind::Demo)))
+    t.run_for(32.0)
+    debug_assert(preview_has_word(t, msg("ui_proactive_draft_demo_label")), "renders demo preview label")
+    debug_assert(preview_has_word(t, msg("file_preview_html_external_blocked")), "renders offline external-resource notice")
+    // Switch to PermissionUnverifiable and Unavailable
+    m.status.set(ProactivePreviewStatus::PermissionUnverifiable)
+    t.run_for(32.0)
+    debug_assert(preview_has_word(t, msg("ui_proactive_draft_permission_title")), "renders permission-unverifiable notice")
+    m.status.set(ProactivePreviewStatus::Unavailable)
+    t.run_for(32.0)
+    debug_assert(preview_has_word(t, msg("ui_proactive_draft_unavailable_title")), "renders unavailable notice")
+    t.dispose()
+  }
+  comma_ui::set_dark(None)
+}
+
+test "proactivity_preview_window: Discard -> Undo countdown and Run on this Mac tool + folder picker" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = ProactivePreviewWindowModel::new(
+    status=ProactivePreviewStatus::Open,
+    draft=Some(sample_preview_draft(ProactivePreviewKind::Prd)),
+    local_run=sample_local_run(),
+  )
+  let discards = signals::ref_new(0)
+  let undos = signals::ref_new(0)
+  let saves = signals::ref_new(0)
+  let launched : Array[(ProactiveTaskTarget, String)] = []
+  let cb = ProactivePreviewWindowCallbacks::{
+    ..ProactivePreviewWindowCallbacks::noop(),
+    on_save_local: fn() { saves.v += 1 },
+    on_discard: fn() { discards.v += 1 },
+    on_undo_discard: fn() { undos.v += 1 },
+    on_pick_directory: fn() { Some("/Users/lin/projects/comma-pion") },
+    on_convert_to_task: fn(target : ProactiveTaskTarget, dir : String) { launched.push((target, dir)) },
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = proactivity_preview_window_node(root, m, cb=cb)
+  }, w=760.0, h=640.0)
+  t.run_for(32.0)
+
+  // Save button
+  t.click(view::Role::Button, label=msg("ui_proactive_draft_save"))
+  t.run_for(16.0)
+  debug_assert(saves.v == 1, "save callback invoked")
+
+  // Discard -> Undo countdown banner
+  t.click(view::Role::Button, label=msg("ui_proactive_draft_discard"))
+  t.run_for(16.0)
+  debug_assert(discards.v == 1, "discard callback invoked")
+  debug_assert(preview_has_word(t, "10s"), "shows 10s undo countdown")
+  t.click(view::Role::Button, label=msg("home_review_undo"))
+  t.run_for(16.0)
+  debug_assert(undos.v == 1, "undo callback invoked")
+  debug_assert(m.undo_state.get() is None, "undo banner cleared after click")
+
+  // Expand "Run on this Mac" selector panel
+  t.click(view::Role::Button, label=msg("ui_proactive_draft_this_mac", args=[("runtime", "Claude Code")]))
+  t.run_for(32.0)
+  debug_assert(m.local_panel_open.get(), "local run panel opened")
+  debug_assert(preview_has_word(t, "Codex"), "shows Codex runtime option")
+  debug_assert(preview_has_word(t, "~/workspace/acme-app"), "shows shortened target folder")
+
+  // Switch runtime to Codex and pick new folder
+  t.click(view::Role::Button, label="Codex")
+  t.run_for(16.0)
+  debug_assert(m.picked_runtime.get() == "codex", "runtime switched to codex")
+  t.click(view::Role::Button, label=msg("ui_local_cli_consent_change_folder"))
+  t.run_for(16.0)
+  debug_assert(m.picked_dir.get() == "/Users/lin/projects/comma-pion", "picked new directory")
+  debug_assert(preview_has_word(t, "~/projects/comma-pion"), "updated shortened folder display")
+
+  // Click Run
+  t.click(view::Role::Button, label=msg("ui_local_cli_consent_confirm"))
+  t.run_for(16.0)
+  debug_assert(!m.local_panel_open.get(), "panel closed after Run")
+  debug_assert(launched.length() == 1, "convert callback invoked once")
+  debug_assert(launched[0].0 == ProactiveTaskTarget::Station("codex"), "launched on codex")
+  debug_assert(launched[0].1 == "/Users/lin/projects/comma-pion", "launched in picked dir")
+
+  t.dispose()
+  comma_ui::set_dark(None)
+}

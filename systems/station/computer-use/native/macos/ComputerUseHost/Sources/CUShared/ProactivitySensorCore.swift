@@ -1,8 +1,10 @@
 import CoreGraphics
+import Darwin
 import Foundation
 
 // The decisions of the proactivity sensor (`CommaComputerUseDaemon --proactivity-sensor`), apart from the AppKit and
-// Accessibility calls that feed them so they can be tested without a desktop. The runtime is
+// Accessibility calls that feed them so they can be tested without a desktop. Includes the pure policy governing
+// on-demand Accessibility activation for non-blocked desktop apps (restored on blocklist/exit). The runtime is
 // `CommaComputerUseDaemon/ProactivitySensorRuntime.swift`; the wire is
 // `clients/apps/electron/src/main/proactivity/sensor-protocol.ts`, whose field names this file writes.
 
@@ -23,9 +25,16 @@ public enum ProactivitySensor {
         "com.bitwarden.desktop",
         "org.keepassxc.keepassxc",
         "com.apple.keychainaccess",
+        "com.apple.Passwords",
         "com.apple.systempreferences",
         "com.apple.Settings",
     ]
+    /// Bundle ID prefix for Comma's own apps: the sensor never reads Comma's own windows.
+    public static let ownBundleIdPrefix = "surf.comma."
+
+    public static func isBuiltInBlocked(_ bundleId: String) -> Bool {
+        builtInBlockedBundleIds.contains(bundleId) || bundleId.hasPrefix(ownBundleIdPrefix)
+    }
 
     /// Pasteboard types (nspasteboard.org) that mark content as secret or short-lived.
     public static let concealedPasteboardTypes: Set<String> = [
@@ -35,7 +44,7 @@ public enum ProactivitySensor {
 
     /// Window titles browsers and apps give private windows: the field's privacy cannot be judged, so no value.
     public static let privateWindowTitleMarkers: [String] = [
-        "private browsing", "incognito", "inprivate", "private window", "无痕", "隐私浏览", "隱私瀏覽",
+        "private browsing", "incognito", "inprivate", "private window", "无痕", "隐私浏览", "隱私瀏覽", "シークレット",
     ]
 
     /// Roles the sensor treats as text input (never AXComboBox: address bars and autocomplete fields).
@@ -79,8 +88,10 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
     public var allowedBrowserOriginHosts: [String]
     /// The person's excluded windows and sites (lower-case), matched against the title and the page origin.
     public var blockedWindowPatterns: [String]
-    /// Allowlisted apps whose composer is a WebKit `AXWebArea` (mail apps, from Main's list).
+    /// Allowlisted apps whose composer is a WebKit `AXWebArea` (mail and notes apps, from Main's list).
     public var webAreaComposerBundleIds: Set<String>
+    /// When true, any non-blocked app (and multiline `AXTextArea` in browsers) may be read.
+    public var allowAllApps: Bool
 
     public init(
         configured: Bool = false,
@@ -88,7 +99,8 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
         browserBundleIds: Set<String> = [],
         allowedBrowserOriginHosts: [String] = [],
         blockedWindowPatterns: [String] = [],
-        webAreaComposerBundleIds: Set<String> = []
+        webAreaComposerBundleIds: Set<String> = [],
+        allowAllApps: Bool = false
     ) {
         self.configured = configured
         self.allowedBundleIds = allowedBundleIds
@@ -96,16 +108,26 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
         self.allowedBrowserOriginHosts = allowedBrowserOriginHosts
         self.blockedWindowPatterns = blockedWindowPatterns
         self.webAreaComposerBundleIds = webAreaComposerBundleIds
+        self.allowAllApps = allowAllApps
     }
 
-    /// The focused `AXWebArea` is a composer only in an allowlisted app Main named for it, never in a browser.
+    /// The focused `AXWebArea` is a composer only in a non-blocked app Main named for it, never in a browser.
     public func readsWebArea(bundleId: String?, role: String) -> Bool {
-        guard role == ProactivitySensor.webAreaRole, let bundleId, !isBrowser(bundleId) else { return false }
-        return allowedBundleIds.contains(bundleId) && webAreaComposerBundleIds.contains(bundleId)
+        guard role == ProactivitySensor.webAreaRole, let bundleId, !isBrowser(bundleId),
+              !ProactivitySensor.isBuiltInBlocked(bundleId)
+        else { return false }
+        return (allowAllApps || allowedBundleIds.contains(bundleId)) && webAreaComposerBundleIds.contains(bundleId)
     }
 
     public func isBrowser(_ bundleId: String?) -> Bool {
         bundleId.map { browserBundleIds.contains($0) } ?? false
+    }
+
+    /// Supported chat/mail/issue apps may stay active in macOS full-screen Spaces; browsers, video players,
+    /// presentations, games and unknown apps are still strictly vetoed.
+    public func allowsFullscreen(_ bundleId: String?) -> Bool {
+        guard configured, let bundleId, !ProactivitySensor.isBuiltInBlocked(bundleId) else { return false }
+        return allowedBundleIds.contains(bundleId)
     }
 
     static func host(of origin: String?) -> String? {
@@ -145,7 +167,9 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
             return .unknownPrivacy
         }
         guard configured, let bundleId else { return .notAllowlisted }
+        if ProactivitySensor.isBuiltInBlocked(bundleId) { return .blockedApp }
         if excludes(windowTitle: windowTitle, pageOrigin: pageOrigin) { return .blockedWindow }
+        if allowAllApps { return nil }
         if allowedBundleIds.contains(bundleId) { return nil }
         if browserBundleIds.contains(bundleId), let host = Self.host(of: pageOrigin),
            Self.host(host, isIn: allowedBrowserOriginHosts)
@@ -180,16 +204,63 @@ public enum ProactivityAXRead<Value: Sendable>: Sendable {
 /// What one attribute of a batched Accessibility read came back as.
 public enum ProactivityAXAttribute: Sendable, Equatable {
     case value
-    /// `kAXErrorAttributeUnsupported` or `kAXErrorNoValue`: the element has no such attribute; reading on is fine.
+    /// `kAXErrorAttributeUnsupported`, `kAXErrorNoValue`, or `kAXErrorNotImplemented`: attribute absent; safe to continue.
     case absent
     /// Any other per-attribute error: fail closed.
     case error
 }
 
 public enum ProactivityAXBatch {
+    public static func attribute(forAXError code: Int32) -> ProactivityAXAttribute {
+        // kAXErrorAttributeUnsupported (-25205), kAXErrorNotImplemented (-25208), kAXErrorNoValue (-25212).
+        (code == -25205 || code == -25208 || code == -25212) ? .absent : .error
+    }
+
     /// A batch counts only when no attribute failed for another reason than being absent.
     public static func trustworthy(_ attributes: [ProactivityAXAttribute]) -> Bool {
         !attributes.contains(.error)
+    }
+}
+
+/// Pure gating policy for per-PID on-demand AX activation (`AXManualAccessibility` / `AXEnhancedUserInterface`).
+public enum ProactivityAXActivationPolicy {
+    public static let maxTrackedApps = 64
+    /// Known Qt desktop chat apps that may need Phase B `AXEnhancedUserInterface` when `AXManualAccessibility` is unsupported.
+    public static let enhancedUIFallbackBundleIds: Set<String> = ["com.tencent.xinWeChat"]
+    /// Electron writing apps contracted for local-writing Phase A `AXManualAccessibility` when `allowAllApps` is enabled.
+    public static let electronWritingBundleIds: Set<String> = ["notion.id", "md.obsidian"]
+
+    public static func shouldActivate(
+        context: ProactivitySampleContext, policy: ProactivityComposerPolicy,
+        bundleId: String?, windowTitle: String?, pageOrigin: String? = nil
+    ) -> Bool {
+        guard policy.configured, let bundleId, !bundleId.isEmpty,
+              policy.allowedBundleIds.contains(bundleId)
+                || (policy.allowAllApps && electronWritingBundleIds.contains(bundleId)),
+              !policy.isBrowser(bundleId), !ProactivitySensor.isBuiltInBlocked(bundleId),
+              !context.blockedBundleIds.contains(bundleId), context.windowMetadataTrusted,
+              !context.windowFullscreen || policy.allowsFullscreen(bundleId),
+              ProactivitySafeReadOrder.contextVeto(context, policy: policy) == nil,
+              policy.preElementVeto(bundleId: bundleId, windowTitle: windowTitle, pageOrigin: pageOrigin) == nil
+        else { return false }
+        return true
+    }
+
+    public static func needsEnhancedUIFallback(for result: ProactivitySampleResult, bundleId: String) -> Bool {
+        enhancedUIFallbackBundleIds.contains(bundleId)
+            && (result.veto == .noFocus || (result.veto == nil && result.element?.editable == false))
+    }
+
+    public static func shouldPollFocusedInput(
+        veto: ProactivitySensorVeto?, editable: Bool, axEnabled: Bool
+    ) -> Bool {
+        switch veto {
+        case nil, .imeComposing: editable || axEnabled
+        case .noFocus: axEnabled
+        case .secureField, .unknownPrivacy, .blockedApp, .fullscreen, .screenLocked, .screenSharing,
+             .axTimeout, .axDenied, .notAllowlisted, .blockedWindow:
+            false
+        }
     }
 }
 
@@ -319,9 +390,12 @@ public struct ProactivitySampleResult: Sendable, Equatable {
 
 public enum ProactivitySafeReadOrder {
     /// Vetoes that need no Accessibility call: checked first, so a blocked app or a locked screen costs no IPC.
-    public static func contextVeto(_ context: ProactivitySampleContext) -> ProactivitySensorVeto? {
+    public static func contextVeto(
+        _ context: ProactivitySampleContext,
+        policy: ProactivityComposerPolicy? = nil
+    ) -> ProactivitySensorVeto? {
         if let bundleId = context.bundleId,
-           ProactivitySensor.builtInBlockedBundleIds.contains(bundleId)
+           ProactivitySensor.isBuiltInBlocked(bundleId)
             || context.blockedBundleIds.contains(bundleId)
         {
             return .blockedApp
@@ -330,7 +404,9 @@ public enum ProactivitySafeReadOrder {
         if context.screenSharing { return .screenSharing }
         if !context.accessibilityTrusted { return .axDenied }
         if !context.windowMetadataTrusted { return .unknownPrivacy }
-        if context.windowFullscreen { return .fullscreen }
+        if context.windowFullscreen, !(policy?.allowsFullscreen(context.bundleId) ?? false) {
+            return .fullscreen
+        }
         if context.secureEventInput { return .unknownPrivacy }
         return nil
     }
@@ -345,7 +421,7 @@ public enum ProactivitySafeReadOrder {
         pageOrigin: String? = nil,
         reader: inout Reader
     ) -> ProactivitySampleResult {
-        if let veto = contextVeto(context) {
+        if let veto = contextVeto(context, policy: policy) {
             return ProactivitySampleResult(element: nil, veto: veto, axCalls: 0)
         }
         if let veto = policy.preElementVeto(bundleId: context.bundleId, windowTitle: windowTitle, pageOrigin: pageOrigin) {
@@ -799,7 +875,7 @@ public enum ProactivityAnchorURL {
 public enum ProactivityClipboardSnapshot {
     /// The most clipboard bytes the sensor keeps in memory for one paste; a larger clipboard is not snapshotted and
     /// the paste is refused rather than lose the person's clipboard.
-    public static let maxBytes = 8 * 1024 * 1024
+    public static let maxBytes = 32 * 1024 * 1024
     /// Types whose presence makes an item secret or short-lived. The sensor never copies such an item, and so never
     /// replaces a clipboard holding one: restoring without it would lose the person's secret.
     public static let excludedTypes: Set<String> = [
@@ -831,6 +907,14 @@ public enum ProactivityClipboardSnapshot {
 }
 
 // MARK: - Wire
+
+public enum ProactivityWindowCachePolicy {
+    public static let ttlNanoseconds: UInt64 = 1_000_000_000
+    public static func shouldCache(_ info: ProactivityWindowInfo) -> Bool { info.windowId != nil && info.frame != nil }
+    public static func shouldReuse(cachedPid: pid_t, requestPid: pid_t, cachedAtUptimeNs: UInt64, nowUptimeNs: UInt64) -> Bool {
+        cachedPid == requestPid && nowUptimeNs >= cachedAtUptimeNs && (nowUptimeNs - cachedAtUptimeNs) < ttlNanoseconds
+    }
+}
 
 public struct ProactivityWindowInfo: Sendable, Equatable {
     public var windowId: Int?
@@ -1021,14 +1105,19 @@ public enum ProactivitySensorOutbound: Sendable, Equatable {
         locked: Bool, sessionActive: Bool, screenSharing: Bool, accessibilityGranted: Bool, computerUseActive: Bool
     )
     case pasteResult(
-        requestId: String, posted: Bool, reason: PasteRejection?, snapshotId: String?, writtenChangeCount: Int?
+        requestId: String, posted: Bool, reason: PasteRejection?, snapshotId: String?, writtenChangeCount: Int?,
+        changeCount: Int? = nil
     )
-    case restoreResult(requestId: String, restored: Bool)
+    case restoreResult(requestId: String, restored: Bool, changeCount: Int? = nil)
     case copyResult(requestId: String, ok: Bool, changeCount: Int)
     /// The tracked window moved or was resized (its frame), or is no longer on screen (nil).
     case windowGeometry(windowId: Int, frame: CGRect?)
     /// The focus moved to another element, seen before that element is read: Main takes the card away at once.
     case focusMoved(focusChangeEpoch: Int)
+    /// Clipboard image saved to the sensor's private temp directory as a PNG screenshot.
+    case clipboardScreenshot(
+        path: String, changeCount: Int, bundleId: String?, appName: String?, windowTitle: String?
+    )
 
     public enum PasteRejection: String, Sendable {
         case clipboardChanged = "clipboard_changed"
@@ -1051,7 +1140,8 @@ public enum ProactivitySensorCommand: Sendable, Equatable {
     case copyFile(requestId: String, path: String)
     case configure(
         blockedBundleIds: [String], allowedBundleIds: [String], browserBundleIds: [String],
-        allowedBrowserOriginHosts: [String], blockedWindowPatterns: [String], webAreaComposerBundleIds: [String] = []
+        allowedBrowserOriginHosts: [String], blockedWindowPatterns: [String], webAreaComposerBundleIds: [String] = [],
+        allowAllApps: Bool = false
     )
     /// A configure whose lists are over their limits: the sensor stops reading values until a valid one.
     case configureRejected
@@ -1118,18 +1208,29 @@ public enum ProactivitySensorWire {
                 "type": "environment", "locked": locked, "sessionActive": sessionActive,
                 "screenSharing": screenSharing, "accessibilityGranted": granted, "computerUseActive": computerUse,
             ]
-        case let .pasteResult(requestId, posted, reason, snapshotId, written):
-            object = [
+        case let .pasteResult(requestId, posted, reason, snapshotId, written, changeCount):
+            var body: [String: Any] = [
                 "type": "paste_result", "requestId": requestId, "status": posted ? "posted" : "rejected",
                 "reason": reason?.rawValue ?? NSNull(), "snapshotId": snapshotId ?? NSNull(),
                 "writtenChangeCount": written ?? NSNull(),
             ]
-        case let .restoreResult(requestId, restored):
-            object = ["type": "restore_result", "requestId": requestId, "restored": restored]
+            if let changeCount { body["changeCount"] = changeCount }
+            object = body
+        case let .restoreResult(requestId, restored, changeCount):
+            var body: [String: Any] = ["type": "restore_result", "requestId": requestId, "restored": restored]
+            if let changeCount { body["changeCount"] = changeCount }
+            object = body
         case let .copyResult(requestId, ok, changeCount):
             object = ["type": "copy_result", "requestId": requestId, "ok": ok, "changeCount": changeCount]
         case let .windowGeometry(windowId, frame):
             object = ["type": "window_geometry", "windowId": windowId, "frame": rectObject(frame)]
+        case let .clipboardScreenshot(path, changeCount, bundleId, appName, windowTitle):
+            object = [
+                "type": "clipboard_screenshot", "path": path, "changeCount": changeCount,
+                "bundleId": bundleId.map { String($0.prefix(255)) } ?? NSNull(),
+                "appName": appName.map { String($0.prefix(160)) } ?? NSNull(),
+                "windowTitle": windowTitle.map { String($0.prefix(512)) } ?? NSNull(),
+            ]
         }
         return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
     }
@@ -1240,8 +1341,10 @@ public enum ProactivitySensorWire {
                   let hosts = object["allowedBrowserOriginHosts"] as? [String],
                   let patterns = object["blockedWindowPatterns"] as? [String]
             else { return nil }
-            // Absent from an older Main: no web area composer.
-            guard let webAreas = (object["webAreaComposerBundleIds"] ?? [String]()) as? [String] else { return nil }
+            // Absent from an older Main: no web area composer, allowlist mode.
+            guard let webAreas = (object["webAreaComposerBundleIds"] ?? [String]()) as? [String],
+                  let allowAllApps = (object["allowAllApps"] ?? false) as? Bool
+            else { return nil }
             let ids = ProactivityComposerPolicy.maxBundleIds
             // A list over its limit is never cut to fit: the sensor could not apply the person's exclusions whole,
             // so it reads nothing until a configure that fits arrives.
@@ -1253,7 +1356,8 @@ public enum ProactivitySensorWire {
                 blockedBundleIds: blocked, allowedBundleIds: allowed, browserBundleIds: browsers,
                 allowedBrowserOriginHosts: hosts.map { String($0.lowercased().prefix(255)) },
                 blockedWindowPatterns: patterns.map { String($0.lowercased().prefix(255)) },
-                webAreaComposerBundleIds: webAreas
+                webAreaComposerBundleIds: webAreas,
+                allowAllApps: allowAllApps
             )
         case "track_window":
             return (object["windowId"] as? Int).flatMap { $0 > 0 ? .trackWindow(windowId: $0) : nil }
@@ -1263,6 +1367,116 @@ public enum ProactivitySensorWire {
             return .shutdown
         default:
             return nil
+        }
+    }
+}
+
+public enum ProactivityClipboardScreenshot {
+    private static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "tiff", "tif", "webp", "heic", "gif", "bmp",
+    ]
+
+    public static func isEphemeralPath(_ path: String) -> Bool {
+        let normalized = (path as NSString).standardizingPath
+        if normalized.hasPrefix("/tmp/")
+            || normalized.hasPrefix("/private/tmp/")
+            || normalized.hasPrefix("/var/folders/")
+            || normalized.hasPrefix("/private/var/folders/")
+            || normalized.contains("/Library/Caches/")
+        {
+            return true
+        }
+        return normalized.contains("/Library/Containers/")
+            && (normalized.contains("/Data/tmp/")
+                || normalized.contains("/Data/Temp/")
+                || normalized.contains("/Data/Library/Caches/"))
+    }
+
+    public static func shouldCaptureClipboardImage(filePaths: [String], hasImageType: Bool) -> Bool {
+        guard hasImageType else { return false }
+        if filePaths.isEmpty { return true }
+        return filePaths.allSatisfy {
+            isEphemeralPath($0) && imageExtensions.contains(($0 as NSString).pathExtension.lowercased())
+        }
+    }
+
+    public static func canCapture(
+        bundleId: String?, windowTitle: String?, pageOrigin: String? = nil,
+        policy: ProactivityComposerPolicy, blockedBundleIds: Set<String>,
+        locked: Bool, sessionActive: Bool, screenSharing: Bool, secureEventInput: Bool
+    ) -> Bool {
+        guard policy.configured, !locked, sessionActive, !screenSharing, !secureEventInput,
+              let bundleId, !bundleId.isEmpty, !ProactivitySensor.isBuiltInBlocked(bundleId),
+              !blockedBundleIds.contains(bundleId)
+        else { return false }
+        let lower = (windowTitle ?? "").lowercased()
+        return !ProactivitySensor.privateWindowTitleMarkers.contains(where: { lower.contains($0) })
+            && !policy.excludes(windowTitle: windowTitle, pageOrigin: pageOrigin)
+    }
+
+    public static func writePrivatePNG(_ data: Data, toDir dir: String, fileName: String) -> String? {
+        _ = mkdir(dir, 0o700)
+        var st = stat()
+        guard lstat(dir, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid(), chmod(dir, 0o700) == 0
+        else { return nil }
+        let path = (dir as NSString).appendingPathComponent(fileName)
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        let ok = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var off = 0
+            while off < raw.count {
+                let n = Darwin.write(fd, base + off, raw.count - off)
+                if n < 0 { if errno == EINTR { continue }; return false }
+                off += n
+            }
+            return true
+        }
+        if !ok { unlink(path); return nil }
+        return path
+    }
+
+    private static let pngMagic = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+    public static func readPrivatePNG(atPath path: String, inDir dir: String, maxBytes: Int = 15 * 1024 * 1024) -> Data? {
+        var dirSt = stat()
+        guard lstat(dir, &dirSt) == 0, (dirSt.st_mode & S_IFMT) == S_IFDIR, dirSt.st_uid == getuid() else {
+            return nil
+        }
+        let base = URL(fileURLWithPath: dir).resolvingSymlinksInPath().standardizedFileURL.path
+        let basePrefix = base.hasSuffix("/") ? base : base + "/"
+        let normalized = (path as NSString).standardizingPath
+        let parent = URL(fileURLWithPath: (normalized as NSString).deletingLastPathComponent)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        let candidate = (parent as NSString).appendingPathComponent((normalized as NSString).lastPathComponent)
+        guard candidate.hasPrefix(basePrefix) else { return nil }
+        let fd = open(candidate, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid(),
+              st.st_size > 0, st.st_size <= off_t(maxBytes)
+        else { return nil }
+        var data = Data()
+        data.reserveCapacity(Int(st.st_size))
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n < 0 { if errno == EINTR { continue }; return nil }
+            if n == 0 { break }
+            if data.count + n > maxBytes { return nil }
+            data.append(buf, count: n)
+        }
+        return data.starts(with: pngMagic) ? data : nil
+    }
+
+    public static func evictExpired(
+        _ shots: inout [(url: URL, createdAt: Date)], now: Date, maxCount: Int = 8, maxAge: TimeInterval = 30 * 60
+    ) {
+        let cutoff = now.addingTimeInterval(-maxAge)
+        while shots.count > maxCount || (shots.first.map { $0.createdAt < cutoff } ?? false) {
+            try? FileManager.default.removeItem(at: shots.removeFirst().url)
         }
     }
 }

@@ -2,7 +2,8 @@
 # 0/1 completeness gate for a packaged comma_desktop bundle (macOS `.app`, Windows program folder or Linux package
 # directory).
 # Checks fonts, build.json, notification/onboarding WAVs (>44B, 48 kHz stereo PCM16 for onboarding),
-# Info.plist required keys and MacAppsHost executable on macOS, and installer metadata on Linux.
+# Info.plist required keys and MacAppsHost executable on macOS (with --staging-full also NotchHost and Proactivity's
+# ProactiveFileCardHost and CommaComputerUseHelper.app, signed where the app is), and installer metadata on Linux.
 #
 # Usage:
 #   check-package-bundle.sh <bundle_dir> [--arch <arm64|x64>] [--staging-full]
@@ -133,11 +134,6 @@ if [ -d "$bundle/Contents/Resources" ]; then
     esac
   fi
   check_exec "$res/native/darwin/$arch/MacAppsHost" "MacAppsHost ($arch)"
-  # Never ship legacy Swift UI NotchHost in Comma Pion packages.
-  notch_hits="$(find "$bundle" -name 'NotchHost' 2>/dev/null || true)"
-  if [ -n "$notch_hits" ]; then
-    err "forbidden legacy Swift UI NotchHost found in bundle: $notch_hits"
-  fi
   if [ "$staging_full" -eq 1 ]; then
     check_exec "$res/mesh/target/release/comma-station" "comma-station launcher"
     check_exec "$res/node/bin/node" "comma-station bundled node"
@@ -145,6 +141,21 @@ if [ -d "$bundle/Contents/Resources" ]; then
     check_exec "$res/native/darwin/$arch/synch" "synch ($arch)"
     check_exec "$res/native/darwin/$arch/opendropkit" "opendropkit ($arch)"
     check_exec "$res/native/macos/CommaSleepGuard" "CommaSleepGuard daemon"
+    # The notch's helper and Proactivity's (src/helpers_host.pion looks for them in the package alone on macOS).
+    notch="$res/native/darwin/$arch/NotchHost"
+    file_card="$res/native/darwin/$arch/ProactiveFileCardHost"
+    computer_use="$res/native/darwin/$arch/CommaComputerUseHelper.app"
+    check_exec "$notch" "NotchHost ($arch)"
+    check_exec "$file_card" "ProactiveFileCardHost ($arch)"
+    check_exec "$computer_use/Contents/MacOS/CommaComputerUseDaemon" "CommaComputerUseDaemon in CommaComputerUseHelper.app ($arch)"
+    # (a signed app's helpers are signed too, the nested app sealed whole: package.sh signs it inside out)
+    if command -v codesign > /dev/null 2>&1 && codesign -d "$bundle" > /dev/null 2>&1; then
+      for signed in "$notch" "$file_card" "$computer_use"; do
+        if [ -e "$signed" ] && ! codesign --verify --strict "$signed" 2> /dev/null; then
+          err "not validly signed (codesign --verify --strict): $signed"
+        fi
+      done
+    fi
     # (the clients' iroh: package.sh carries it for arm64, the build that reaches stations)
     if [ "$arch" = "arm64" ]; then
       check_file_nonempty "$res/native/darwin/$arch/libcomma_mesh.dylib" "mesh library ($arch)"
@@ -176,7 +187,7 @@ elif win_exe="$(for n in Comma.exe comma.exe comma-staging.exe; do [ -f "$bundle
   if [ -z "$arch" ]; then arch="x64"; fi
   notch_hits="$(find "$bundle" -name 'NotchHost' 2>/dev/null || true)"
   if [ -n "$notch_hits" ]; then
-    err "forbidden legacy Swift UI NotchHost found in bundle: $notch_hits"
+    err "NotchHost is the macOS package's alone, found in this bundle: $notch_hits"
   fi
   # An inheriting build (build.json `identity`) takes the Electron app's place, `current\`: Windows Firewall keeps a
   # program's allow rule by its path, so each program the Electron app carried is at the Electron app's path, character
@@ -251,7 +262,7 @@ else
   fi
   notch_hits="$(find "$bundle" -name 'NotchHost' 2>/dev/null || true)"
   if [ -n "$notch_hits" ]; then
-    err "forbidden legacy Swift UI NotchHost found in bundle: $notch_hits"
+    err "NotchHost is the macOS package's alone, found in this bundle: $notch_hits"
   fi
   if [ "$staging_full" -eq 1 ]; then
     check_exec "$res/native/linux/$arch/synch" "synch ($arch)"

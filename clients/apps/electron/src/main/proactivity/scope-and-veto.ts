@@ -14,11 +14,20 @@ export const BUILT_IN_BLOCKED_BUNDLE_IDS: readonly string[] = [
   "com.bitwarden.desktop",
   "org.keepassxc.keepassxc",
   "com.apple.keychainaccess",
+  "com.apple.Passwords",
   "com.apple.systempreferences",
   "com.apple.Settings",
 ];
+export const OWN_BUNDLE_ID_PREFIX = "surf.comma.";
 
-// AXDocument is allowed for site exclusions and anchors. No browser input value is allowed.
+export function isBuiltInBlockedBundleId(bundleId: string): boolean {
+  return (
+    BUILT_IN_BLOCKED_BUNDLE_IDS.includes(bundleId) ||
+    bundleId.startsWith(OWN_BUNDLE_ID_PREFIX)
+  );
+}
+
+// Browsers allow multiline AXTextArea composers; single-line fields and web areas are vetoed.
 export const BROWSER_BUNDLE_IDS: readonly string[] = [
   "com.apple.Safari",
   "com.apple.SafariTechnologyPreview",
@@ -48,13 +57,16 @@ export const ALLOWED_COMPOSER_BUNDLE_IDS: ReadonlySet<string> = new Set([
   "com.microsoft.Outlook",
   "com.linear",
 ]);
-// Only native mail composers may use tall WebKit editing areas.
+// Native mail apps and Apple Notes may use WebKit AXWebArea editors.
 export const MAIL_BUNDLE_IDS: ReadonlySet<string> = new Set([
   "com.apple.mail",
   "com.readdle.SparkDesktop",
   "com.microsoft.Outlook",
 ]);
-export const MAX_COMPOSER_HEIGHT_PT = 320;
+export const WEB_AREA_COMPOSER_BUNDLE_IDS: ReadonlySet<string> = new Set([
+  ...MAIL_BUNDLE_IDS,
+  "com.apple.Notes",
+]);
 const NON_DRAFT_SUBROLES = new Set(["AXSearchField", "AXSecureTextField"]);
 const EDITABLE_ROLES = new Set(["AXTextArea", "AXTextField"]);
 const WEB_AREA_ROLE = "AXWebArea";
@@ -81,8 +93,6 @@ export type VetoReason =
   | "private_window"
   | "not_editable"
   | "non_chat_field"
-  | "app_not_allowlisted"
-  | "canvas_not_composer"
   | "chrome_or_tiny_field"
   | "session_inactive"
   | "sensor_off";
@@ -117,11 +127,12 @@ export function hardVeto(
   const app = focus.app;
   const element = focus.element;
   if (!app || !element) return "no_focus";
-  if (BUILT_IN_BLOCKED_BUNDLE_IDS.includes(app.bundleId)) return "blocked_app";
+  if (isBuiltInBlockedBundleId(app.bundleId)) return "blocked_app";
   if (settings.blockedAppBundleIds.includes(app.bundleId)) return "user_blocked_app";
   if (element.subrole === "AXSecureTextField" || element.role === "AXSecureTextField")
     return "secure_field";
-  if (focus.window?.fullscreen) return "fullscreen";
+  if (focus.window?.fullscreen && !ALLOWED_COMPOSER_BUNDLE_IDS.has(app.bundleId))
+    return "fullscreen";
   const title = (focus.window?.title ?? "").toLowerCase();
   if (PRIVATE_WINDOW_MARKERS.some((marker) => title.includes(marker)))
     return "private_window";
@@ -132,13 +143,13 @@ export function hardVeto(
     !element.editable ||
     !(
       EDITABLE_ROLES.has(element.role ?? "") ||
-      (element.role === WEB_AREA_ROLE && MAIL_BUNDLE_IDS.has(app.bundleId))
+      (element.role === WEB_AREA_ROLE && WEB_AREA_COMPOSER_BUNDLE_IDS.has(app.bundleId))
     )
   )
     return "not_editable";
   if (NON_DRAFT_SUBROLES.has(element.subrole ?? "")) return "non_chat_field";
-
-  if (!ALLOWED_COMPOSER_BUNDLE_IDS.has(app.bundleId)) return "app_not_allowlisted";
+  if (BROWSER_BUNDLE_IDS.includes(app.bundleId) && element.role !== "AXTextArea")
+    return "non_chat_field";
 
   const frame = element.frame;
   if (
@@ -147,10 +158,12 @@ export function hardVeto(
     frame.height < MIN_COMPOSER_HEIGHT_PT
   )
     return "chrome_or_tiny_field";
-  if (frame.height > MAX_COMPOSER_HEIGHT_PT && !MAIL_BUNDLE_IDS.has(app.bundleId))
-    return "canvas_not_composer";
   const windowFrame = focus.window?.frame;
-  if (windowFrame && frame.y - windowFrame.y < TOP_CHROME_STRIP_PT)
+  if (
+    windowFrame &&
+    frame.y - windowFrame.y < TOP_CHROME_STRIP_PT &&
+    !(element.role === "AXTextArea" && frame.height >= 100)
+  )
     return "chrome_or_tiny_field";
   return null;
 }
@@ -165,9 +178,10 @@ export function anchorVetoed(
   if (focus.veto !== null && !ANCHOR_CARRYING_VETOES.has(focus.veto)) return true;
   const app = focus.app;
   if (!app) return true;
-  if (BUILT_IN_BLOCKED_BUNDLE_IDS.includes(app.bundleId)) return true;
+  if (isBuiltInBlockedBundleId(app.bundleId)) return true;
   if (settings.blockedAppBundleIds.includes(app.bundleId)) return true;
-  if (focus.window?.fullscreen) return true;
+  if (focus.window?.fullscreen && !ALLOWED_COMPOSER_BUNDLE_IDS.has(app.bundleId))
+    return true;
   const title = (focus.window?.title ?? "").toLowerCase();
   if (PRIVATE_WINDOW_MARKERS.some((marker) => title.includes(marker))) return true;
   return settings.blockedWindowPatterns.some((pattern) =>
@@ -176,7 +190,7 @@ export function anchorVetoed(
 }
 
 export const STABLE_TEXT_MS = 250;
-export const STABLE_TEXT_CJK_MS = 600;
+export const STABLE_TEXT_CJK_MS = 350;
 export function stableTextDelayMs(focus: SensorFocus) {
   return focus.cjkInputSource && focus.element?.markedTextLength == null
     ? STABLE_TEXT_CJK_MS

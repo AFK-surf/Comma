@@ -34,6 +34,8 @@
   "webAreaComposerBundleIds": [
     "com.apple.mail",
     "com.readdle.SparkDesktop",
-    "com.microsoft.Outlook"
-  ]
+    "com.microsoft.Outlook",
+    "com.apple.Notes"
+  ],
+  "allowAllApps": true
 }

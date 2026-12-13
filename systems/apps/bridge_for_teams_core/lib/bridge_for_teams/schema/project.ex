@@ -53,6 +53,7 @@ defmodule BridgeForTeams.Schema.Project do
     field :operator_probation_days, :integer
     field :operator_probation_ends_at, :utc_datetime_usec
     belongs_to :operator_lead_user, BridgeForTeams.Schema.User
+    belongs_to :operator_mentor_user, BridgeForTeams.Schema.User
     # When Day 1 started (after the first ready chat connect); nil until
     # then. It is the start of Day 1, not a delivered message.
     field :operator_greeted_at, :utc_datetime_usec
@@ -148,7 +149,8 @@ defmodule BridgeForTeams.Schema.Project do
     :operator_charter,
     :operator_probation_days,
     :operator_probation_ends_at,
-    :operator_lead_user_id
+    :operator_lead_user_id,
+    :operator_mentor_user_id
   ]
 
   @doc """
@@ -173,6 +175,7 @@ defmodule BridgeForTeams.Schema.Project do
     |> check_constraint(:operator_role_template, name: :projects_operator_role_template_valid)
     |> check_constraint(:operator_probation_days, name: :projects_operator_probation_days_valid)
     |> foreign_key_constraint(:operator_lead_user_id)
+    |> foreign_key_constraint(:operator_mentor_user_id)
   end
 
   @doc "Changeset for CMFT execution mode and configuration on a Project."

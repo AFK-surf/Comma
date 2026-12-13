@@ -980,13 +980,23 @@ defmodule BridgeForTeamsWeb.CLIController do
           "Create or update the Slack app from the manifest.",
           "Confirm Interactivity is enabled with the manifest's request URL.",
           "Install the app into the Slack workspace.",
-          "Invite the bot to private target channels; after installation, it automatically joins newly created public channels and can join an existing public channel on request."
+          slack_channel_step(project)
         ]
       })
     else
       {:error, reason} -> send_backend_error(conn, reason, "Could not prepare Slack setup.")
       error -> send_cli_error(conn, error)
     end
+  end
+
+  # An AI coworker's new Slack connect does not auto-join public channels
+  # (`ProjectIMConnects`).
+  defp slack_channel_step(project) do
+    if BridgeForTeams.Operators.operator?(project),
+      do:
+        "Invite the bot to the target channels; new AI colleague Slack connects do not automatically join newly created public channels unless auto-join is turned on, and existing connects keep their saved auto-join setting.",
+      else:
+        "Invite the bot to private target channels; after installation, it automatically joins newly created public channels and can join an existing public channel on request."
   end
 
   def meeting_calendar_status(conn, params) do

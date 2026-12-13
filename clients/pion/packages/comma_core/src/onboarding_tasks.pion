@@ -1,0 +1,253 @@
+// Task-first onboarding cards for an empty Router chat and the desktop's computer context, 1:1 with
+// `clients/packages/core/src/onboarding-tasks.ts`:
+// - while a Router chat shows them (`ShowOnboardingTasks(workspace, locale)`) the core reads
+//   `GET …/onboarding/tasks?locale=` once (`onboardingTasks` topic: `start` reads, `compute` gives what is kept);
+// - `ReportComputerContext(workspace, context)` (`onboarding.reportComputerContext`) puts the desktop's metadata and,
+//   once the server took it, reads every shown topic of that workspace again (its kept entries not shown let go);
+// - another account (or none): nothing kept or shown is carried over; the Router chat shows its topic again.
+//
+// Bounds: one read in flight per workspace and locale; at most 8 entries kept (never one shown now).
+
+import "comma_protocol"
+import "json"
+
+pub let ONBOARDING_TASKS_KEPT_MAX : Int = 8
+
+struct ObTopic {
+  workspace : String
+  locale : String
+}
+
+fn ObTopic::key(self : ObTopic) -> String {
+  self.workspace + " " + self.locale
+}
+
+struct ObTasksState {
+  shown : Map[String, ObTopic]
+  kept : Map[String, comma_protocol::OnboardingTasksValue]
+  // Kept keys, the least recently read first.
+  mut order : Array[String]
+  // The read in flight per key: its token.
+  in_flight : Map[String, Int]
+  mut token : Int
+  // The reports put and answered (`ok`), and when the last was observed by the server (seconds; 0 none).
+  mut reports : Int
+  mut last_report_ok : Bool
+  mut last_observed_at : Int64
+  mut ver : Int
+}
+
+fn new_ob_tasks_state() -> ObTasksState {
+  ObTasksState::{
+    shown: Map::new(),
+    kept: Map::new(),
+    order: [],
+    in_flight: Map::new(),
+    token: 0,
+    reports: 0,
+    last_report_ok: false,
+    last_observed_at: 0L,
+    ver: 0,
+  }
+}
+
+fn ObTasksState::drop_kept(self : ObTasksState, key : String) -> Unit {
+  self.kept.remove(key)
+  let next : Array[String] = []
+  for k in self.order {
+    if k != key {
+      next.push(k)
+    }
+  }
+  self.order = next
+}
+
+fn ObTasksState::keep(self : ObTasksState, key : String, v : comma_protocol::OnboardingTasksValue) -> Unit {
+  // (`#kept.delete(key); #kept.set(key, value)`: the newest last)
+  self.drop_kept(key)
+  self.kept.set(key, v)
+  self.order.push(key)
+  self.evict()
+}
+
+// `#evict`: beyond 8, the oldest not shown now go.
+fn ObTasksState::evict(self : ObTasksState) -> Unit {
+  if self.kept.keys().length() <= ONBOARDING_TASKS_KEPT_MAX {
+    return
+  }
+  let order = self.order.copy()
+  for k in order {
+    if self.kept.keys().length() <= ONBOARDING_TASKS_KEPT_MAX {
+      break
+    }
+    if self.shown.get(k).is_none() {
+      self.drop_kept(k)
+    }
+  }
+}
+
+fn Core::bump_onboarding_tasks(self : Core) -> Unit {
+  self.obt.ver = self.obt.ver + 1
+}
+
+///|
+/// Moves whenever what `onboarding_tasks` gives may have changed.
+pub fn Core::version_onboarding_tasks(self : Core) -> Int {
+  self.obt.ver
+}
+
+///|
+/// The onboarding tasks kept for (workspace, locale): None while not read (or refused), else the server's answer.
+pub fn Core::onboarding_tasks(self : Core, workspace : String, locale : String) -> Option[comma_protocol::OnboardingTasksValue] {
+  self.obt.kept.get(ObTopic::{ workspace, locale }.key())
+}
+
+///|
+/// How many computer-context reports were answered, whether the last was taken (`ok`) and when the server observed
+/// it (seconds).
+pub fn Core::computer_context_reports(self : Core) -> (Int, Bool, Int64) {
+  (self.obt.reports, self.obt.last_report_ok, self.obt.last_observed_at)
+}
+
+// A Router chat shows the onboarding tasks of `workspace` in `locale` (the topic's `start`).
+fn Core::show_onboarding_tasks(self : Core, workspace : String, locale : String) -> Unit {
+  if workspace == "" {
+    return
+  }
+  let t = ObTopic::{ workspace, locale }
+  let key = t.key()
+  if self.obt.shown.get(key).is_some() {
+    return
+  }
+  // (the Router chats show one workspace's tasks in one locale at a time: another topic shown before is let go)
+  for k in self.obt.shown.keys() {
+    if k != key {
+      self.obt.shown.remove(k)
+      self.obt.in_flight.remove(k)
+    }
+  }
+  self.obt.shown.set(key, t)
+  self.read_onboarding_tasks(t)
+  self.bump_onboarding_tasks()
+}
+
+// No longer shown (the topic's `stop`): its read let go, what is kept beyond 8 evicted.
+fn Core::hide_onboarding_tasks(self : Core, workspace : String, locale : String) -> Unit {
+  let key = ObTopic::{ workspace, locale }.key()
+  if self.obt.shown.get(key).is_none() {
+    return
+  }
+  self.obt.shown.remove(key)
+  self.obt.in_flight.remove(key)
+  self.obt.evict()
+  self.bump_onboarding_tasks()
+}
+
+// `#read`: one GET per topic (a newer read replaces the one in flight).
+fn Core::read_onboarding_tasks(self : Core, t : ObTopic) -> Unit {
+  let key = t.key()
+  self.obt.token = self.obt.token + 1
+  let token = self.obt.token
+  if self.live_request("GET", comma_protocol::onboarding_tasks_path(t.workspace, t.locale), None, LiveReq::OnboardingTasks(key, token)) {
+    self.obt.in_flight.set(key, token)
+  } else {
+    // (no session: read when one opens)
+    self.obt.in_flight.remove(key)
+  }
+}
+
+fn Core::on_onboarding_tasks_http(self : Core, gen : Int, key : String, token : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  match self.obt.in_flight.get(key) {
+    Some(x) => if x != token { return }
+    None => return
+  }
+  self.obt.in_flight.remove(key)
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_onboarding_tasks(v, "$") {
+      Ok(value) => {
+        // (`Result.isSuccess(res)` only: a refusal or a malformed answer keeps what was there)
+        self.obt.keep(key, value)
+        self.bump_onboarding_tasks()
+      }
+      Err(_) => ()
+    }
+  }, fn(_e : comma_protocol::ApiError) { () })
+}
+
+// `onboarding.reportComputerContext`: nothing without a workspace or a session; once the server took it, the
+// workspace's shown topics are read again.
+fn Core::report_computer_context(self : Core, workspace : String, c : comma_protocol::ComputerContext) -> Unit {
+  if workspace == "" {
+    return
+  }
+  let _ = self.live_request("PUT", comma_protocol::onboarding_computer_context_path(workspace), Some(comma_protocol::computer_context_body(c)), LiveReq::ComputerContext(workspace))
+}
+
+fn Core::on_computer_context_http(self : Core, gen : Int, workspace : String, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_computer_context_report(v, "$") {
+      Ok((ok, at)) => {
+        self.obt.reports = self.obt.reports + 1
+        self.obt.last_report_ok = ok
+        self.obt.last_observed_at = at
+        self.refresh_onboarding_workspace(workspace)
+      }
+      Err(_) => {
+        self.obt.reports = self.obt.reports + 1
+        self.obt.last_report_ok = false
+      }
+    }
+    self.bump_onboarding_tasks()
+  }, fn(_e : comma_protocol::ApiError) {
+    self.obt.reports = self.obt.reports + 1
+    self.obt.last_report_ok = false
+    self.bump_onboarding_tasks()
+  })
+}
+
+// `#refreshWorkspace`: the workspace's kept entries not shown go; each shown one is read again.
+fn Core::refresh_onboarding_workspace(self : Core, workspace : String) -> Unit {
+  let prefix = workspace + " "
+  for k in self.obt.kept.keys() {
+    if k.starts_with(prefix) && self.obt.shown.get(k).is_none() {
+      self.obt.drop_kept(k)
+    }
+  }
+  let again : Array[ObTopic] = []
+  for k in self.obt.shown.keys() {
+    match self.obt.shown.get(k) {
+      Some(t) => if t.workspace == workspace { again.push(t) }
+      None => ()
+    }
+  }
+  for t in again {
+    self.read_onboarding_tasks(t)
+  }
+}
+
+// The lease closed: the reads in flight are let go (read again when one opens).
+fn Core::close_onboarding_tasks(self : Core) -> Unit {
+  self.obt.in_flight.clear()
+}
+
+// A lease opened: each shown topic not read yet is read.
+fn Core::reopen_onboarding_tasks(self : Core) -> Unit {
+  let again : Array[ObTopic] = []
+  for k in self.obt.shown.keys() {
+    match self.obt.shown.get(k) {
+      Some(t) => if self.obt.kept.get(k).is_none() && self.obt.in_flight.get(k).is_none() { again.push(t) }
+      None => ()
+    }
+  }
+  for t in again {
+    self.read_onboarding_tasks(t)
+  }
+}
+
+// Another account (or none, `session.onChange` with another key): nothing kept or shown for one account is another's
+// (the Router chat shows its topic again for the next).
+fn Core::forget_onboarding_tasks(self : Core) -> Unit {
+  let ver = self.obt.ver
+  self.obt = new_ob_tasks_state()
+  self.obt.ver = ver + 1
+}

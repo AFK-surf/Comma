@@ -379,10 +379,18 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
 
         viewer = WorkVisibility.viewer(org.id, user, role)
         offset = page_offset(cursor)
+        operator_paused? = not is_nil(project.operator_paused_at)
 
         items =
-          Enum.map(schedules, &{:schedule, &1, &1["next_fire_at"], &1["ifc_creator"]}) ++
-            Enum.map(loops, &{:loop, &1, loop_next_run(&1), &1["creator"]})
+          Enum.map(
+            schedules,
+            &{:schedule, &1, if(operator_paused?, do: nil, else: &1["next_fire_at"]),
+             &1["ifc_creator"]}
+          ) ++
+            Enum.map(
+              loops,
+              &{:loop, &1, if(operator_paused?, do: nil, else: loop_next_run(&1)), &1["creator"]}
+            )
 
         # Ordered before the page is cut, privacy by stable ids alone: a row
         # whose maker is known only by email reads as private here and is
@@ -551,6 +559,12 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
         {:error, :agent_archived} ->
           {:error, 409, "agent_archived",
            gettext("Its agent is archived. Unarchive the agent to resume this schedule."), %{}}
+
+        {:error, :operator_paused} ->
+          {:error, 409, "operator_paused",
+           gettext(
+             "This AI colleague is paused. Resume the colleague first to resume its schedules."
+           ), %{}}
 
         {:error, _reason} ->
           {:error, 503, "write_failed", gettext("Could not change the schedule."), %{}}
@@ -732,6 +746,8 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
   defp public_schedule(schedule, org, project, creators, titles) do
     task? = schedule["target_type"] == "task"
     source = Schedules.source(schedule)
+    raw_status = schedule_status(schedule)
+    paused_by_operator? = not is_nil(project.operator_paused_at) and raw_status == "active"
 
     %{
       "id" => schedule["id"],
@@ -750,8 +766,9 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
       "private" => false,
       "last_outcome" => schedule["last_outcome"],
       "creator" => WorkVisibility.public_creator(schedule["ifc_creator"], creators),
-      "status" => schedule_status(schedule),
-      "next_run_at" => iso_timestamp(schedule["next_fire_at"]),
+      "status" => if(paused_by_operator?, do: "paused", else: raw_status),
+      "next_run_at" =>
+        if(paused_by_operator?, do: nil, else: iso_timestamp(schedule["next_fire_at"])),
       "last_run_at" => iso_timestamp(schedule["last_run"]),
       "href" =>
         if(task?,

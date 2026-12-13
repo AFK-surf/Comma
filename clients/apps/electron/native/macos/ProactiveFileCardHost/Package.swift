@@ -23,7 +23,8 @@ let package = Package(
         ),
         .executableTarget(
             name: "ProactiveFileCardHost",
-            dependencies: ["ProactiveFileCardCore", "ProactiveFileCardUI"]
+            dependencies: ["ProactiveFileCardCore", "ProactiveFileCardUI"],
+            linkerSettings: [.linkedFramework("Vision")]
         ),
         .executableTarget(
             name: "ProactiveFileCardSnapshots",

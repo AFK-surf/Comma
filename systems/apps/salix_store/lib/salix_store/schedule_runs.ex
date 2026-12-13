@@ -83,7 +83,7 @@ defmodule SalixStore.ScheduleRuns do
 
   @doc "Durable disposition of an existing claim."
   @spec disposition(String.t(), integer()) ::
-          {:ok, :dispatch | :skipped_stale | :undeliverable}
+          {:ok, :dispatch | :skipped_stale | :skipped_paused | :undeliverable}
           | {:error, :not_found}
           | {:error, :invalid_run_claim}
           | {:error, :unavailable}
@@ -91,10 +91,7 @@ defmodule SalixStore.ScheduleRuns do
       when is_binary(schedule_id) and is_integer(scheduled_for_ms) do
     case Repo.get_by(Row, schedule_id: schedule_id, scheduled_for_ms: scheduled_for_ms) do
       nil -> {:error, :not_found}
-      %Row{disposition: d} when d in [nil, "dispatch"] -> {:ok, :dispatch}
-      %Row{disposition: "skipped_stale"} -> {:ok, :skipped_stale}
-      %Row{disposition: "undeliverable"} -> {:ok, :undeliverable}
-      %Row{} -> {:error, :invalid_run_claim}
+      %Row{disposition: disposition} -> normalize_disposition(disposition)
     end
   rescue
     _ -> {:error, :unavailable}
@@ -112,7 +109,7 @@ defmodule SalixStore.ScheduleRuns do
   @spec claim_state(String.t(), integer()) ::
           {:ok,
            %{
-             disposition: :dispatch | :skipped_stale | :undeliverable,
+             disposition: :dispatch | :skipped_stale | :skipped_paused | :undeliverable,
              target: {:session, String.t()} | :sessionless | :legacy_snapshot
            }}
           | {:error, :not_found}
@@ -135,6 +132,8 @@ defmodule SalixStore.ScheduleRuns do
 
   defp normalize_disposition(d) when d in [nil, "dispatch"], do: {:ok, :dispatch}
   defp normalize_disposition("skipped_stale"), do: {:ok, :skipped_stale}
+  # A window an AI colleague's pause skipped (`SalixCluster.Schedules`).
+  defp normalize_disposition("skipped_paused"), do: {:ok, :skipped_paused}
   defp normalize_disposition("undeliverable"), do: {:ok, :undeliverable}
   defp normalize_disposition(_), do: {:error, :invalid_run_claim}
 

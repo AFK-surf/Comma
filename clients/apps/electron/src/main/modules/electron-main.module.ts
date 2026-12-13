@@ -31,6 +31,7 @@ import {
 } from "./airdrop/reception";
 import { defaultLocalRoots } from "./synchronicity/default-root";
 import { FileMacAppsSwitches, MacAppsService } from "./mac-apps";
+import { startOnboardingDiscovery } from "./onboarding-discovery";
 import { MacAppsEngine } from "./mac-apps/engine";
 import { BlenderService, type BlenderProvider, type JpegEncoder } from "./blender";
 import {
@@ -597,6 +598,7 @@ export interface ElectronMainContext {
    */
   startQuickChat(): boolean;
   pointToAsk: PointToAskController | undefined;
+  readAppIcon: (bundleId: string) => Promise<string | undefined>;
   /** The menu-bar menu opened: its usage is read again when a minute old. */
   statusTrayUsageOpened(): void;
   /** The menu-bar menu's Refresh: its usage is read again now. */
@@ -911,7 +913,19 @@ export async function createElectronMainContext(
           .finally(() => syncLanNearby?.());
       }
     },
-    platform: deps.appPreferencesPlatform,
+    platform: {
+      ...deps.appPreferencesPlatform,
+      ...(deps.appPreferencesPlatform.setPointToAskShortcut || deps.pointToAsk
+        ? {
+            setPointToAskShortcut:
+              deps.appPreferencesPlatform.setPointToAskShortcut ??
+              ((shortcut, options) => pointToAsk?.setShortcut(shortcut, options)),
+            restorePointToAskShortcut:
+              deps.appPreferencesPlatform.restorePointToAskShortcut ??
+              ((shortcut, status) => pointToAsk?.restoreShortcut(shortcut, status)),
+          }
+        : {}),
+    },
   });
   // Before any window can write a scene, so a Notch turned off never starts.
   applyNotchPreferences(appPreferencesService.state());
@@ -1563,6 +1577,36 @@ export async function createElectronMainContext(
           )
         : () => undefined,
   });
+  const stopOnboardingDiscovery = coreHost
+    ? startOnboardingDiscovery({
+        client: {
+          subscribe: (topic, listener) =>
+            coreHost
+              .client()
+              .subscribe(
+                topic as Parameters<
+                  ReturnType<CoreHostService["client"]>["subscribe"]
+                >[0],
+                listener,
+                () => undefined
+              ),
+          call: (name, params) =>
+            coreHost
+              .client()
+              .call(
+                name as Parameters<ReturnType<CoreHostService["client"]>["call"]>[0],
+                params as never
+              ),
+        },
+        clock,
+        now: () => clock.now(),
+        onError: (error) => {
+          deps.logger?.info?.("Onboarding computer discovery skipped.", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        },
+      })
+    : () => undefined;
   if (coreHost) {
     const host = coreHost;
     statusTrayUsage = new StatusTrayUsage({
@@ -1580,6 +1624,7 @@ export async function createElectronMainContext(
     messagePortRegistered: Boolean(deps.createPeerMessageChannel),
     observabilityLocation: deps.observabilityFileLocation,
   });
+  const readAppIcon = createMeetingAppIconReader(deps.microphoneHostPath);
   const sessionAdmissionGuard = new MainNativeSessionAdmissionGuard(session.authority);
   function startPointToAskService() {
     if (!deps.pointToAsk || !coreHost) return;
@@ -1587,6 +1632,16 @@ export async function createElectronMainContext(
     pointToAsk = new PointToAskController({
       ...deps.pointToAsk,
       clock,
+      logger: deps.logger,
+      initialShortcut: (
+        appPreferencesService.state().clientSettings ?? defaultCommaClientSettings
+      ).pointToAskShortcut,
+      onShortcutStatusChanged: (status) => {
+        void appPreferencesService
+          .setPointToAskShortcutStatus(status)
+          .catch(() => undefined);
+      },
+      readAppIcon,
       currentScope: () =>
         session.state().phase === "signed_in" ? activeWorkspaceId : undefined,
       publish: (view) => nativeEventBus.emit(pointToAskChangedEvent, view),
@@ -1617,6 +1672,16 @@ export async function createElectronMainContext(
         (await sessionAdmissionGuard.runOwned(() =>
           core.call("quickChat.sendMessage", req)
         )) as QuickChatMessage,
+      dictationTicket: async () =>
+        (await sessionAdmissionGuard.runOwned(() =>
+          core.call("quickChat.dictationTicket", {})
+        )) as QuickChatDictationTicket,
+      transcribeDictation: async (audio) =>
+        (
+          (await sessionAdmissionGuard.runOwned(() =>
+            core.call("recordings.transcribe", { audio, purpose: "dictation" })
+          )) as RecordingTranscript
+        ).transcript,
       prepareScreenshotRef: async (workspace, png, check) =>
         sessionAdmissionGuard.runOwned(async () => {
           const binding = createCurrentMainSessionApiBinding({ session });
@@ -1827,7 +1892,7 @@ export async function createElectronMainContext(
           startMicrophoneWatchWorker({ logger: deps.nativeAudioLogger }),
       }),
     readBrowserMeetings: async () => browserSidebarService?.readMeetings() ?? [],
-    readAppIcon: createMeetingAppIconReader(deps.microphoneHostPath),
+    readAppIcon,
     onStateChanged: (state) => {
       nativeEventBus.emit(meetingPresenceStateChangedEvent, state);
       meetingRecorder?.presenceChanged(state);
@@ -1855,6 +1920,11 @@ export async function createElectronMainContext(
       }),
       publish: (state) => nativeEventBus.emit(proactivityStateChangedEvent, state),
       labels: () => proactivityLabels(currentMainLocale()),
+      logDiag: (event, fields) =>
+        deps.logger?.info?.(`proactivity.${event}`, {
+          source: "proactivity",
+          ...fields,
+        }),
     });
     const proposalsPlatform = proactivityDeps.proposals;
     if (proposalsPlatform) {
@@ -2398,6 +2468,7 @@ export async function createElectronMainContext(
     sessionAdmissionGuard,
     shell,
     pointToAsk,
+    readAppIcon,
     startQuickChat: () => quickChat?.listen() ?? false,
     statusTrayUsageOpened: () => statusTrayUsage?.opened(),
     refreshStatusTrayUsage: () => statusTrayUsage?.refresh(),
@@ -2447,6 +2518,7 @@ export async function createElectronMainContext(
       // The helper takes ⌘ and the microphone; it must not outlive Main.
       quickChat?.close();
       stopFollowingTaskRequests();
+      stopOnboardingDiscovery();
       stopFollowingChat();
       coreHost?.close();
       await session.close();
@@ -2535,7 +2607,16 @@ export function registerNativeBridgeHandlersFromContext(context: ElectronMainCon
     ...(context.runtimeDeps.onboardingWindow
       ? { onboardingWindow: context.runtimeDeps.onboardingWindow }
       : {}),
-    pointToAsk: context.pointToAsk,
+    pointToAsk: context.pointToAsk ?? {
+      act() {
+        throw new Error("Point & Ask unavailable");
+      },
+      async appIcon({ bundleId }) {
+        return (await context.readAppIcon(bundleId)) ?? null;
+      },
+      dictationTicket: async () => null,
+      transcribeDictation: async () => ({ transcript: "" }),
+    },
     chat: createSessionBoundChatProvider(context.chat, context.localFilePicker),
     clipboard: context.clipboard,
     core: context.core,
@@ -2707,7 +2788,13 @@ function toOriginList(url: string | undefined) {
 function grantsByRole() {
   return {
     "main-window": mainWindowNativePermissions,
-    "point-to-ask": ["point-to-ask.control", "app-preferences.read"],
+    "point-to-ask": [
+      "point-to-ask.control",
+      "app-preferences.read",
+      "shell.open-external",
+      "clipboard.read",
+      "clipboard.write",
+    ],
     "site-permission-menu": ["site-permission-menu.control", "app-preferences.read"],
     "meeting-recorder-window": [
       "core.open",

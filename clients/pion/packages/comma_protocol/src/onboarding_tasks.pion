@@ -1,0 +1,178 @@
+// Task-first onboarding for an empty Router chat, 1:1 with `clients/packages/core/src/onboarding-tasks.ts`
+// (`onboardingTasksResponseSchema`, `reportResponseSchema`) and `contract.ts` (`OnboardingTasksValue`,
+// `OnboardingComputerContextInput`):
+// - `GET /v1/comma/workspaces/:workspace/onboarding/tasks?locale=`: concrete tasks to start with, derived from this
+//   person's computer clues when a desktop reported them (`source` `computer`), else a starter set (`starter`);
+// - `PUT /v1/comma/workspaces/:workspace/onboarding/computer-context`: the desktop's privacy-safe metadata (installed
+//   productivity apps, active repositories by name, branch and remote host only, recent document names), answered
+//   `{ ok, observed_at }`.
+
+import "json"
+
+// A plugin a task needs (`required_plugins[]`): its id, name, brand mark and whether it is installed.
+#derive(Eq)
+pub struct OnboardingTaskPlugin {
+  pub id : String
+  pub name : String
+  pub brand : String
+  pub installed : Bool
+}
+
+// One task card: what it is, why it is proposed ("" none), the prompt sent when it is chosen, its brand mark
+// (`comma`: the Router's own) and the plugins it needs.
+#derive(Eq)
+pub struct OnboardingTaskCard {
+  pub id : String
+  pub title : String
+  pub reason : Option[String]
+  pub prompt : String
+  pub brand : String
+  pub required_plugins : Array[OnboardingTaskPlugin]
+}
+
+// The workspace's onboarding tasks: from this person's computer (`computer`) or the starter set (`starter`), the
+// device reported ("" none), when it was observed (seconds, None not said) and the tasks.
+#derive(Eq)
+pub struct OnboardingTasksValue {
+  pub source : String
+  pub device_name : Option[String]
+  pub observed_at : Option[Int64]
+  pub tasks : Array[OnboardingTaskCard]
+}
+
+// An active repository the desktop found: its folder's name, its checked-out branch and its remote's host only
+// (never the URL, its user or its path), and when it last changed (seconds).
+#derive(Eq)
+pub struct ComputerRepo {
+  pub name : String
+  pub branch : Option[String]
+  pub remote_host : Option[String]
+  pub updated_at : Option[Int64]
+}
+
+// A recent document by name and extension (no content), and when it changed (seconds).
+#derive(Eq)
+pub struct ComputerDoc {
+  pub name : String
+  pub ext : Option[String]
+  pub updated_at : Option[Int64]
+}
+
+// `OnboardingComputerContextInput` without its workspace: the device's name, its platform (`macos`, `windows`,
+// `linux`; None not said), the installed apps' slugs, the active repositories and the recent documents.
+#derive(Eq)
+pub struct ComputerContext {
+  pub device_name : Option[String]
+  pub platform : Option[String]
+  pub installed_apps : ImmArray[String]
+  pub active_repos : ImmArray[ComputerRepo]
+  pub recent_docs : ImmArray[ComputerDoc]
+}
+
+// `GET …/onboarding/tasks` with `?locale=` when a locale is named (`URLSearchParams({ locale })`).
+pub fn onboarding_tasks_path(workspace : String, locale : String) -> String {
+  let base = WORKSPACES_PATH + "/" + enc(workspace) + "/onboarding/tasks"
+  if locale == "" { base } else { base + "?locale=" + enc(locale) }
+}
+
+// `PUT …/onboarding/computer-context`.
+pub fn onboarding_computer_context_path(workspace : String) -> String {
+  WORKSPACES_PATH + "/" + enc(workspace) + "/onboarding/computer-context"
+}
+
+fn opt_jstr(s : Option[String]) -> json::Json {
+  match s {
+    Some(x) => json::Json::Str(x)
+    None => json::Json::Null
+  }
+}
+
+fn opt_jint(i : Option[Int64]) -> json::Json {
+  match i {
+    Some(x) => json::Json::Int(x)
+    None => json::Json::Null
+  }
+}
+
+// The PUT's body, as `onboarding.reportComputerContext` writes it (absent values `null`, absent lists `[]`).
+pub fn computer_context_body(c : ComputerContext) -> json::Json {
+  let apps : Array[json::Json] = []
+  for a in c.installed_apps {
+    apps.push(json::Json::Str(a))
+  }
+  let repos : Array[json::Json] = []
+  for r in c.active_repos {
+    repos.push(jobj([
+      ("name", json::Json::Str(r.name)),
+      ("branch", opt_jstr(r.branch)),
+      ("remote_host", opt_jstr(r.remote_host)),
+      ("updated_at", opt_jint(r.updated_at)),
+    ]))
+  }
+  let docs : Array[json::Json] = []
+  for d in c.recent_docs {
+    docs.push(jobj([
+      ("name", json::Json::Str(d.name)),
+      ("ext", opt_jstr(d.ext)),
+      ("updated_at", opt_jint(d.updated_at)),
+    ]))
+  }
+  jobj([
+    ("device_name", opt_jstr(c.device_name)),
+    ("platform", opt_jstr(c.platform)),
+    ("installed_apps", json::Json::Array(apps)),
+    ("active_repos", json::Json::Array(repos)),
+    ("recent_docs", json::Json::Array(docs)),
+  ])
+}
+
+fn num_to_int(d : Option[Double]) -> Option[Int64] {
+  match d {
+    Some(x) => Some(x.to_int64())
+    None => None
+  }
+}
+
+// `onboardingTasksResponseSchema`.
+pub fn decode_onboarding_tasks(v : json::Json, path : String) -> Result[OnboardingTasksValue, DecodeError] {
+  let _ = obj_of(v, path)?
+  let source = req_enum(v, "source", path, ["computer", "starter"])?
+  let tasks : Array[OnboardingTaskCard] = []
+  for i, t in req_array(v, "tasks", path)? {
+    let tp = path + ".tasks[" + i.to_string() + "]"
+    let _ = obj_of(t, tp)?
+    let plugins : Array[OnboardingTaskPlugin] = []
+    for j, p in req_array(t, "required_plugins", tp)? {
+      let pp = tp + ".required_plugins[" + j.to_string() + "]"
+      let _ = obj_of(p, pp)?
+      plugins.push(OnboardingTaskPlugin::{
+        id: req_str(p, "id", pp)?,
+        name: req_str(p, "name", pp)?,
+        brand: req_str(p, "brand", pp)?,
+        installed: req_bool(p, "installed", pp)?,
+      })
+    }
+    tasks.push(OnboardingTaskCard::{
+      id: req_str(t, "id", tp)?,
+      title: req_str(t, "title", tp)?,
+      reason: nullish_str(t, "reason", tp)?,
+      prompt: req_str(t, "prompt", tp)?,
+      brand: req_str(t, "brand", tp)?,
+      required_plugins: plugins,
+    })
+  }
+  Ok(OnboardingTasksValue::{
+    source,
+    device_name: nullish_str(v, "device_name", path)?,
+    observed_at: num_to_int(nullish_num(v, "observed_at", path)?),
+    tasks,
+  })
+}
+
+// `reportResponseSchema`: `{ ok, observed_at }` (both required).
+pub fn decode_computer_context_report(v : json::Json, path : String) -> Result[(Bool, Int64), DecodeError] {
+  let _ = obj_of(v, path)?
+  let ok = req_bool(v, "ok", path)?
+  let at = req_num(v, "observed_at", path)?
+  Ok((ok, at.to_int64()))
+}

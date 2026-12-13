@@ -34,6 +34,7 @@ import { TaskPreviews } from "./task-previews.ts";
 import { GroupTasks } from "./group-tasks.ts";
 import { MentionTasks } from "./mention-tasks.ts";
 import { ChatSuggestions } from "./chat-suggestions.ts";
+import { OnboardingTasks } from "./onboarding-tasks.ts";
 import { SlackChannelMembers } from "./slack-channel-members.ts";
 import { SlackDirectories } from "./slack-directory.ts";
 import { TaskWorkers } from "./task-workers.ts";
@@ -194,6 +195,7 @@ export class Core {
   readonly groupTasks: GroupTasks;
   readonly mentionTasks: MentionTasks;
   readonly chatSuggestions: ChatSuggestions;
+  readonly onboardingTasks: OnboardingTasks;
   readonly slackDirectories: SlackDirectories;
   readonly slackChannelMembers: SlackChannelMembers;
   readonly taskWorkers: TaskWorkers;
@@ -414,6 +416,7 @@ export class Core {
     this.groupTasks = new GroupTasks(ctx);
     this.mentionTasks = new MentionTasks(ctx);
     this.chatSuggestions = new ChatSuggestions(ctx);
+    this.onboardingTasks = new OnboardingTasks(ctx);
     this.slackDirectories = new SlackDirectories(ctx);
     this.slackChannelMembers = new SlackChannelMembers(ctx);
     this.taskWorkers = new TaskWorkers(ctx);

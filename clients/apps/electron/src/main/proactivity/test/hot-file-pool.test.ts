@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { HOT_POOL_MAX_AGE_MS, HotFilePool } from "../hot-file-pool";
+import {
+  HOT_POOL_MAX_AGE_MS,
+  HOT_POOL_MAX_CONTEXT_BYTES,
+  HotFilePool,
+} from "../hot-file-pool";
 import { HOME, testClock } from "./fakes";
 
 function pool(options: { maxEntries?: number; maxBytes?: number } = {}) {
@@ -88,5 +92,55 @@ describe("HotFilePool", () => {
     hot.clear();
     expect(hot.size).toBe(0);
     expect(hot.bytes).toBe(0);
+  });
+
+  it("clips context to 160 UTF-8 bytes, evicts on budget overflow, and narrows allowedTempDir", () => {
+    const { pool: hot } = pool({ maxBytes: 480 });
+    const clipDir = "/var/folders/ab/comma-clip-shots-1";
+    const clipPath = `${clipDir}/clip-1.png`;
+    expect(hot.admit({ path: clipPath, source: "screenshot" })).toBe(
+      "excluded_directory"
+    );
+    expect(
+      hot.admit({
+        path: "/tmp/other.png",
+        source: "screenshot",
+        allowedTempDir: clipDir,
+      })
+    ).toBe("excluded_directory");
+    expect(
+      hot.admit({
+        path: `${clipDir}/sub/clip-1.png`,
+        source: "screenshot",
+        allowedTempDir: clipDir,
+      })
+    ).toBe("excluded_directory");
+    const entry = hot.admit({
+      path: clipPath,
+      source: "screenshot",
+      allowedTempDir: clipDir,
+    });
+    expect(typeof entry).toBe("object");
+    const baseBytes = hot.bytes;
+    const longContext = "报错".repeat(100);
+    expect(hot.setContext(clipPath, longContext)).toBe(true);
+    const updated = hot.get(clipPath)!;
+    expect(Buffer.byteLength(updated.context!, "utf8")).toBeLessThanOrEqual(
+      HOT_POOL_MAX_CONTEXT_BYTES
+    );
+    expect(hot.bytes).toBe(baseBytes + Buffer.byteLength(updated.context!, "utf8"));
+    expect(hot.setContext(`${HOME}/missing.png`, "hello")).toBe(false);
+
+    // Tight budget: setContext evicts oldest entry when adding context pushes bytes over maxBytes.
+    const { pool: tight } = pool({ maxBytes: 560 });
+    const oldPath = `${HOME}/Downloads/old.pdf`;
+    const newPath = `${HOME}/Downloads/new.png`;
+    tight.admit({ path: oldPath, source: "download_complete" });
+    tight.admit({ path: newPath, source: "screenshot" });
+    expect(tight.size).toBe(2);
+    expect(tight.setContext(newPath, "x".repeat(160))).toBe(true);
+    expect(tight.bytes).toBeLessThanOrEqual(560);
+    expect(tight.get(oldPath)).toBeUndefined();
+    expect(tight.get(newPath)?.context).toHaveLength(160);
   });
 });

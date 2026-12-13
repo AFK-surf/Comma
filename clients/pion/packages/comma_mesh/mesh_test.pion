@@ -5,3 +5,18 @@ test "a library that is not there, or not the mesh's, loads no mesh" {
   debug_assert(!mesh_load("/nonexistent/" + mesh_library_name("linux")), "no file")
   debug_assert(mesh_library_name("macos") == "libcomma_mesh.dylib" && mesh_library_name("windows") == "comma_mesh.dll", "native.ts's names")
 }
+
+test "mesh_bind_args carries lookup only when requested" {
+  let off = mesh_bind_args(["https://relay.example/"], true, "", false)
+  debug_assert(off.get("lookup") is None, "lookup omitted when false")
+  debug_assert(off.get("salixRelay") is Some(json::Json::Bool(true)), "salixRelay kept")
+  debug_assert(off.get("routePolicy") is None, "empty routePolicy omitted")
+
+  let on = mesh_bind_args(["https://relay.example/"], true, "relay-first", true)
+  debug_assert(on.get("lookup") is Some(json::Json::Bool(true)), "lookup sent when true")
+  let policy = match on.get("routePolicy") {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+  debug_assert(policy == "relay-first", "routePolicy kept")
+}

@@ -1,0 +1,48 @@
+// Regression test for Bug 2 (bridge layer): cold-start LoadMedia for a persisted workspace icon / avatar
+// feeds MediaHere immediately with 0 HTTP requests and never flashes MediaAsked.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+
+test "bridge icon cache: cold-start LoadMedia hits disk cache, feeds MediaHere immediately without MediaAsked or HTTP" {
+  let host = comma_core::FakeHost::new(comma_core::test_host_info())
+  let img_bytes = "PNG-ICON".to_bytes()
+  let encoded = "{\"s\":1,\"t\":\"image/png\",\"b\":\"" + comma_protocol::base64_encode(img_bytes) + "\"}"
+  host.store.set("acct:u_1:icon:org:ws_1:rev1", encoded)
+  host.store.set("acct:u_1:icon:avatar:av1", encoded)
+  host.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  host.start()
+
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: comma_core::CoreSignals::new(host.core),
+    dispatch: fn(cmd : comma_core::CoreCmd) { host.cmd(cmd) },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.sync()
+
+  let org_key = comma_app::org_icon_key("ws_1", "rev1")
+  let av_key = TEAM_AVATAR_KEY + ":av1"
+  let sent_before = host.sent.length()
+
+  // Trigger MoreCmd::LoadMedia through AppModel action.
+  // Because Bridge::effect handles LoadMedia synchronously, MediaHere must be fed immediately (never MediaAsked).
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(org_key))))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(av_key))))
+
+  // Verify 0 HTTP requests were issued.
+  debug_assert(host.sent.length() == sent_before, "bridge cold-start LoadMedia must issue 0 HTTP requests")
+
+  // Verify wire state and model state are immediately MediaHere (never MediaAsked) even before b.sync().
+  let expected = comma_app_state::MediaState::MediaHere(img_bytes, "image/png")
+  debug_assert(b.wire.media_now(org_key) == Some(expected), "wire must record MediaHere directly without MediaAsked")
+  debug_assert(b.wire.media_now(av_key) == Some(expected), "wire must record avatar MediaHere directly without MediaAsked")
+  debug_assert(signals::untracked(fn() { b.model.media_of(org_key) }) == Some(expected), "model org icon must be MediaHere immediately")
+  debug_assert(signals::untracked(fn() { b.model.media_of(av_key) }) == Some(expected), "model avatar must be MediaHere immediately")
+}

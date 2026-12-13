@@ -26,7 +26,8 @@ export class CompanionHistory {
 
   // Only the strong anchor that made a breakpoint, never the observation or its URL.
   visit(anchor: StrongAnchor, at: number) {
-    if (anchor.documentEdge || !fitsAnchorKey(anchor)) return;
+    if (anchor.documentEdge || anchor.type === "desktop_note" || !fitsAnchorKey(anchor))
+      return;
     const { type, key } = anchor;
     this.#visits.delete(key);
     this.#visits.set(key, { type, at });

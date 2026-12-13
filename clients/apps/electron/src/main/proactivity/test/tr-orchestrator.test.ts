@@ -3186,4 +3186,259 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     expect(t.fake.called("claim")).toHaveLength(2);
     expect(t.service.shownProposals).toHaveLength(0);
   });
+
+  it("local writing: Apple Notes 2s pause triggers desktop_note with redacted text and claims R float", async () => {
+    const t = lanes();
+    const noteProposal = proposal({
+      key: "mail-note-1",
+      lane: "R",
+      draftId: "draft-note-1",
+      draftRev: 1,
+      sourceKind: "desktop_note",
+      title: "Checkout PRD",
+    });
+    t.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: noteProposal.rootKey, proposal: null })
+    );
+    t.fake.queue("claim", triggered({ proposal: noteProposal }));
+
+    const baseObs = {
+      windowId: 77,
+      url: null,
+      frame: { x: 10, y: 20, width: 600, height: 500 },
+      localWriting: {
+        bundleId: "com.apple.Notes",
+        appName: "Notes",
+        title: "Q3 Checkout",
+        text: "想做一个结算页 PRD 方案，先写草稿",
+        elementHash: 901,
+      },
+    };
+
+    t.service.focus(baseObs);
+    await t.clock.advanceTo(t.clock.now() + 1_500);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(0);
+
+    // Continued typing resets the 2s debounce timer; include secret token to verify redaction.
+    t.service.focus({
+      ...baseObs,
+      localWriting: {
+        ...baseObs.localWriting,
+        text: "想做一个结算页 PRD 方案，token sk-1234567890abcdefghij\u0000 走自动化",
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 1_500);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(0);
+
+    await t.clock.advanceTo(t.clock.now() + 500);
+    const triggers = t.fake.called("anchorTrigger");
+    expect(triggers).toHaveLength(1);
+    const req = triggers[0]!.args[0] as {
+      anchor_type: string;
+      anchor_key: string;
+      breakpoint_kind: string;
+      local_writing?: { app_name: string; title?: string; text: string };
+    };
+    expect(req.anchor_type).toBe("desktop_note");
+    expect(req.anchor_key).toMatch(/^desktop_note:[0-9a-f]{32}$/);
+    expect(req.breakpoint_kind).toBe("idle_pause");
+    expect(req.local_writing?.app_name).toBe("Notes");
+    expect(req.local_writing?.title).toBe("Q3 Checkout");
+    expect(req.local_writing?.text).not.toContain("sk-1234567890abcdefghij");
+    expect(req.local_writing?.text).not.toContain("\u0000");
+
+    // Same-visit follow-up claim fires at +4s and shows the proposal float.
+    await t.clock.advanceTo(t.clock.now() + 4_000);
+    expect(t.service.shownProposals).toHaveLength(1);
+    expect(t.service.shownProposals[0]?.subtitle).toBe("PRD draft from your note");
+
+    // B1: desktop_note must never enter CompanionHistory for subsequent GitHub/note triggers.
+    t.fake.queue("anchorTrigger", triggered());
+    await t.leave(ISSUE);
+    const ghReq = t.fake.called("anchorTrigger").at(-1)!.args[0] as {
+      companion_anchors?: Array<{ anchor_type: string }>;
+    };
+    expect(
+      (ghReq.companion_anchors ?? []).some((c) => c.anchor_type === "desktop_note")
+    ).toBe(false);
+  });
+
+  it("local writing: matches 想开发/开发一个/写一个 phrasing in Apple Notes", async () => {
+    const t = lanes();
+    t.fake.queue("anchorTrigger", triggered({ lane: "R", proposal: null }));
+    t.service.focus({
+      windowId: 79,
+      url: null,
+      frame: { x: 0, y: 38, width: 1000, height: 800 },
+      localWriting: {
+        bundleId: "com.apple.Notes",
+        appName: "Notes",
+        title: "App Idea",
+        text: "我想开发一个 app，这个 app 是做抽卡的。",
+        elementHash: 902,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 2_000);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(1);
+
+    // Without a domain keyword, casual "写一个" phrasing must not trigger desktop_note.
+    t.service.focus({
+      windowId: 80,
+      url: null,
+      frame: { x: 0, y: 38, width: 1000, height: 800 },
+      localWriting: {
+        bundleId: "com.apple.Notes",
+        appName: "Notes",
+        title: "Reply",
+        text: "帮我写一个回复给同事吧，谢谢啦",
+        elementHash: 903,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 2_000);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(1);
+  });
+
+  it("local writing: IME/sidebar localWriting:null in same window keeps R follow-up and shown float alive until window switch", async () => {
+    const t = lanes();
+    const noteProposal = proposal({
+      key: "mail-note-ime",
+      lane: "R",
+      draftId: "draft-note-ime",
+      draftRev: 1,
+      sourceKind: "desktop_note",
+      title: "OCR Flow PRD",
+    });
+    t.fake.queue(
+      "anchorTrigger",
+      triggered({ lane: "R", rootKey: noteProposal.rootKey, proposal: null })
+    );
+    t.fake.queue("claim", triggered({ proposal: noteProposal }));
+
+    t.service.focus({
+      windowId: 88,
+      url: null,
+      frame: { x: 10, y: 20, width: 600, height: 500 },
+      localWriting: {
+        bundleId: "com.apple.Notes",
+        appName: "Notes",
+        title: "OCR Flow",
+        text: "我想做一个支持截图 OCR 匹配的产品功能原型，支持取消订单流程",
+        elementHash: 11,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 2_000);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(1);
+
+    // Same window reports localWriting: null (e.g. IME composing or sidebar click): must not cancel claim.
+    t.service.focus({
+      windowId: 88,
+      url: null,
+      frame: { x: 10, y: 20, width: 600, height: 500 },
+      localWriting: null,
+    });
+    await t.clock.advanceTo(t.clock.now() + 4_000);
+    expect(t.service.shownProposals).toHaveLength(1);
+
+    // Another localWriting: null in the same window keeps the shown R float up.
+    t.service.focus({
+      windowId: 88,
+      url: null,
+      frame: { x: 10, y: 20, width: 600, height: 500 },
+      localWriting: null,
+    });
+    expect(t.service.shownProposals).toHaveLength(1);
+
+    // Switching to another window dismisses the R float.
+    t.service.focus({
+      windowId: 99,
+      url: null,
+      frame: { x: 10, y: 20, width: 600, height: 500 },
+      localWriting: null,
+    });
+    expect(t.service.shownProposals).toHaveLength(0);
+  });
+
+  it("local writing: excludes IDEs, terminals, chat, browsers, everyday personal notes, and writing refusals", async () => {
+    const t = lanes();
+    const cases = [
+      { bundleId: "com.microsoft.VSCode", text: "PRD: local writing draft flow" },
+      {
+        bundleId: "com.todesktop.230313mzl4w4u92",
+        text: "PRD: local writing draft flow",
+      },
+      { bundleId: "com.jetbrains.intellij", text: "PRD: local writing draft flow" },
+      { bundleId: "com.apple.Terminal", text: "PRD: local writing draft flow" },
+      { bundleId: "com.googlecode.iterm2", text: "PRD: local writing draft flow" },
+      { bundleId: "com.tencent.xinWeChat", text: "PRD: local writing draft flow" },
+      { bundleId: "com.google.Chrome", text: "PRD: local writing draft flow" },
+      { bundleId: "com.apple.Notes", text: "今天中午吃什么呀，随便聊聊" },
+      { bundleId: "com.apple.Notes", text: "I plan to call the dentist tomorrow" },
+      { bundleId: "com.apple.Notes", text: "I want to build a wooden bookshelf" },
+      {
+        bundleId: "com.apple.Notes",
+        text: "I plan to book a doctor appointment tomorrow",
+      },
+      { bundleId: "com.apple.Notes", text: "晚饭打算做红烧排骨和清炒时蔬" },
+      { bundleId: "com.apple.Notes", text: "周末去京都旅游方案和酒店预算" },
+      { bundleId: "com.apple.Notes", text: "今年个人存钱规划：每月存五千" },
+      { bundleId: "com.apple.Notes", text: "别自动起草这个 PRD 方案，先留着" },
+      { bundleId: "com.apple.Notes", text: "写个 PRD" },
+    ];
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i]!;
+      t.service.focus({
+        windowId: 200 + i,
+        url: null,
+        frame: { x: 0, y: 0, width: 500, height: 400 },
+        localWriting: {
+          bundleId: c.bundleId,
+          appName: "App",
+          title: `Win ${i}`,
+          text: c.text,
+          elementHash: i,
+        },
+      });
+      await t.clock.advanceTo(t.clock.now() + 2_500);
+    }
+    expect(t.fake.called("anchorTrigger")).toHaveLength(0);
+  });
+
+  it("local writing: enforces 5-minute per-window cooldown (even across title edits) and 6/day cap", async () => {
+    const t = lanes();
+    for (let i = 0; i < 8; i++) t.fake.queue("anchorTrigger", triggered());
+
+    // Same window second edit (even with changed title) inside 5m cooldown does not trigger again.
+    const emit = async (win: number, title: string, text: string) => {
+      t.service.focus({
+        windowId: win,
+        url: null,
+        frame: { x: 0, y: 0, width: 500, height: 400 },
+        localWriting: {
+          bundleId: "md.obsidian",
+          appName: "Obsidian",
+          title,
+          text,
+          elementHash: win,
+        },
+      });
+      await t.clock.advanceTo(t.clock.now() + 2_100);
+    };
+
+    await emit(1, "Note 1", "PRD: local writing draft flow v1");
+    expect(t.fake.called("anchorTrigger")).toHaveLength(1);
+    await emit(1, "Note 2", "PRD: local writing draft flow v2");
+    expect(t.fake.called("anchorTrigger")).toHaveLength(1);
+
+    // 5 more distinct notes reach the 6/day cap; the 7th is blocked until next day.
+    for (let i = 2; i <= 7; i++) {
+      await emit(i, `Note ${i}`, `PRD: local writing draft flow #${i}`);
+    }
+    expect(t.fake.called("anchorTrigger")).toHaveLength(6);
+
+    // Next day resets daily cap.
+    await t.clock.advanceTo(t.clock.now() + 24 * 60 * 60 * 1000);
+    await emit(8, "Note 8", "PRD: local writing draft flow #8");
+    expect(t.fake.called("anchorTrigger")).toHaveLength(7);
+  });
 });

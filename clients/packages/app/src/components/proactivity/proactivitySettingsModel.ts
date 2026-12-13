@@ -5,16 +5,18 @@ import type {
 } from "./proactivitySettingsTypes";
 
 /**
- * `value` with suggestions on or off. Suggestions with no way to find a file
- * would never show one, so turning them on with both off starts matching on
- * this Mac, which sends nothing; ranking with Comma stays the person's choice.
+ * `value` with suggestions on or off. Turning suggestions on enables both local
+ * matching and cloud ranking by default so recommendations work out of the box;
+ * the person can still toggle cloud ranking off at any time for local-only mode.
  */
 export function withSensor(value: ProactivitySettingsValue, enabled: boolean) {
   const findsFiles = value.fileLocalMatchEnabled || value.fileCloudRankEnabled;
   return {
     ...value,
     sensorEnabled: enabled,
-    ...(enabled && !findsFiles ? { fileLocalMatchEnabled: true } : {}),
+    ...(enabled && (!value.sensorEnabled || !findsFiles)
+      ? { fileLocalMatchEnabled: true, fileCloudRankEnabled: true }
+      : {}),
   };
 }
 
@@ -68,11 +70,15 @@ export function mutedAppsByReturn(runtime: ProactivityRuntimeSnapshot | undefine
   );
 }
 
-/** The apps where Attach has been checked to keep the file as an unsent draft. */
+/** The apps where Apply has been checked to keep the file as an unsent draft. */
 export function verifiedPasteApps(runtime: ProactivityRuntimeSnapshot | undefined) {
-  return (runtime?.allowlistedPasteApps ?? [])
-    .filter((app) => app.verified)
-    .map((app) => app.appName);
+  return [
+    ...new Set(
+      (runtime?.allowlistedPasteApps ?? [])
+        .filter((app) => app.verified)
+        .map((app) => app.appName)
+    ),
+  ];
 }
 
 export function withDocFolder(value: ProactivitySettingsValue, path: string) {

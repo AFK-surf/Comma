@@ -42,6 +42,22 @@ extension ConversationPane {
         await deliver(attempt)
     }
 
+    /// Sends a standalone prompt (such as an onboarding starter task) without altering the composer's draft.
+    func sendPrompt(_ raw: String) async {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let target, canSend, !text.isEmpty else { return }
+        let skills = Skill.mentionedLocations(in: text, catalog: store?.skills.catalog ?? [])
+        let attempt = PendingSend(target: target, text: text, attachments: [], skills: skills,
+                                  replyToMessageID: nil)
+        pendingSends.append(attempt)
+        awaitingReply = attempt.id
+        Task { [weak self] in
+            try? await Task.sleep(for: Self.awaitingReplyTimeout)
+            if self?.awaitingReply == attempt.id { self?.awaitingReply = nil }
+        }
+        await deliver(attempt)
+    }
+
     /// Queues the draft as a pending send without waiting for delivery, so the view can start
     /// the send motion for this exact attempt before calling `deliver(_:)`. Picked Tasks go as their links, picked
     /// agent commands as their control text, and each catalog skill the text names is tagged, as on the desktop; a

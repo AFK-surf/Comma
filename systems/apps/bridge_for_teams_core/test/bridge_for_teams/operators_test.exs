@@ -44,8 +44,14 @@ defmodule BridgeForTeams.OperatorsTest do
     def list_tenant_plugin_definitions(_tenant_id),
       do: {:ok, [%{"plugin_id" => "plg1_0000000000000000001", "name" => "Linear"}]}
 
-    def list_group_plugin_definitions(_tenant, _group_id),
-      do: list_tenant_plugin_definitions(nil)
+    def list_group_plugin_definitions(_tenant, _group_id) do
+      if :ets.lookup(@table, :fail_plugins) == [],
+        do: list_tenant_plugin_definitions(nil),
+        else: {:error, :timeout}
+    end
+
+    # As if Salix could not list the Group's plugins now.
+    def fail_plugins, do: record(:fail_plugins, true)
 
     def list_group_plugin_enablements(_tenant, group_id) do
       {:ok,
@@ -172,6 +178,22 @@ defmodule BridgeForTeams.OperatorsTest do
       end
     end
 
+    # Checked as Salix checks it, under the row lock: after the
+    # `:update_schedule_if` hook (a person's save landing just before).
+    def update_schedule_if(id, expected, changes) do
+      run_hook(:update_schedule_if)
+
+      case get_schedule(id) do
+        {:ok, schedule} ->
+          if Enum.all?(expected, fn {key, value} -> schedule[key] == value end),
+            do: update_schedule(id, changes),
+            else: {:error, :stale}
+
+        error ->
+          error
+      end
+    end
+
     def update_schedule(id, changes) do
       case get_schedule(id) do
         {:ok, schedule} ->
@@ -232,6 +254,17 @@ defmodule BridgeForTeams.OperatorsTest do
     def update_group(group_id, _tenant_id, attrs) do
       record(:update_group, {group_id, attrs})
       {:ok, attrs}
+    end
+
+    # Optional still.fail stations response for mentor workspace tests.
+    def set_stillfail_stations(reply), do: record(:stillfail_stations, reply)
+
+    def stillfail_stations(_group_id) do
+      case calls(:stillfail_stations) |> List.last() do
+        nil -> {:error, :unsupported}
+        fun when is_function(fun, 0) -> fun.()
+        reply -> reply
+      end
     end
 
     # The Group as each update merged it.
@@ -499,7 +532,7 @@ defmodule BridgeForTeams.OperatorsTest do
     assert %{"cron" => "0 9 * * 1-5", "timezone" => "UTC", "status" => "active"} =
              schedule(project, "beat")
 
-    assert %{"cron" => "0 17 * * 5"} = schedule(project, "digest")
+    assert %{"cron" => "0 20 * * 1-5"} = schedule(project, "digest")
     assert %{"run_at" => run_at} = schedule(project, "probation")
     assert run_at == DateTime.to_unix(project.operator_probation_ends_at, :millisecond)
     # Hired with no chat connect: Day 1 waits for one.
@@ -528,11 +561,8 @@ defmodule BridgeForTeams.OperatorsTest do
       for {id, %{}} <- Client.calls(:schedule), uniq: true, do: id
 
     assert length(ids) == 3
-    assert length(Client.calls(:create_schedule)) == creates_before + 2
-
-    assert Enum.all?(Client.calls(:create_schedule) |> Enum.drop(creates_before), fn id ->
-             id in ids
-           end)
+    # The schedules that exist are read, not made again.
+    assert length(Client.calls(:create_schedule)) == creates_before
   end
 
   test "probation_days 0 starts confirmed: no probation end and no review schedule",
@@ -798,6 +828,77 @@ defmodule BridgeForTeams.OperatorsTest do
     assert {:ok, _json} = Jason.encode(overview)
   end
 
+  # Each role starts from its own plan with a Watchlist; the badge shows no
+  # plan until the Router edits it, also for a plan from an earlier template.
+  test "each role's starting plan and an earlier template show no plan until edited",
+       %{org: org, owner: owner} do
+    plans =
+      for template <- Operators.role_templates() do
+        project =
+          hire!(org, owner, %{"name" => "Plan #{template}", "role_template" => template})
+          |> settle_create_rows!()
+
+        assert [{:ok, :converged}] = run_bootstrap!(project)
+        plan = file(project, "/PLAN.md")
+        assert plan =~ "## Watchlist" and plan =~ "## Open items"
+
+        assert {:ok, %{"plan" => %{"status" => "pending"}}} =
+                 Operators.overview(org, project, owner)
+
+        Client.write_agent_file(
+          router(project).salix_agent_id,
+          "/PLAN.md",
+          plan <> "\n- Lin owns refunds\n"
+        )
+
+        assert {:ok, %{"plan" => %{"status" => "ready"}}} =
+                 Operators.overview(org, project, owner)
+
+        Client.write_agent_file(router(project).salix_agent_id, "/PLAN.md", """
+        # First-month plan
+
+        This file is yours to keep current. Your direct lead reads it in the dashboard.
+
+        ## Plan
+
+        (not written yet: write 3 to 5 items after your Day 1 onboarding)
+
+        ## Open items
+
+        (none yet: one line each, with who or what you wait for, when you check again and any promised date)
+
+        ## Findings to confirm with your lead
+
+        (none yet)
+        """)
+
+        assert {:ok, %{"plan" => %{"status" => "pending"}}} =
+                 Operators.overview(org, project, owner)
+
+        plan
+      end
+
+    # Each role's Watchlist is its own.
+    assert length(Enum.uniq(plans)) == length(Operators.role_templates())
+  end
+
+  # Every earlier default of the beat and digest, not only the oldest, is
+  # brought to the current one.
+  test "a sync brings each earlier beat and digest default to the current one",
+       %{org: org, owner: owner} do
+    project = hire!(org, owner) |> settle_create_rows!()
+    run_bootstrap!(project)
+    current = Map.new(~w(beat digest), &{&1, schedule(project, &1)["prompt"]})
+
+    for kind <- ~w(beat digest), old <- Operators.legacy_prompts(kind) do
+      refute old == current[kind]
+      Client.update_schedule(Operators.schedule_id(project, kind), %{"prompt" => old})
+      assert {:ok, %{enqueued: 1}} = Operators.enqueue_prompt_refresh(org_id: org.id)
+      run_bootstrap!(project)
+      assert schedule(project, kind)["prompt"] == current[kind]
+    end
+  end
+
   # The badge's report card is the start of the Router's /REPORTS.md (newest
   # report first); before the first Friday there is none.
   test "the badge shows the newest weekly report", %{org: org, owner: owner} do
@@ -992,7 +1093,6 @@ defmodule BridgeForTeams.OperatorsTest do
     assert %{"run_at" => day1_at, "prompt" => day1} = schedule(project, "day1")
     assert %{"run_at" => report_at} = schedule(project, "day1_report")
     assert report_at - day1_at == 8 * 3_600_000
-    assert day1 =~ "private message now"
     assert %DateTime{} = Repo.get!(Project, project.id).operator_greeted_at
 
     # Day 1 fired: Salix claimed its run and deleted the one-shot. Another
@@ -1564,6 +1664,144 @@ defmodule BridgeForTeams.OperatorsTest do
     assert {length(Client.calls(:configure)), length(Client.calls(:update_group))} == writes
   end
 
+  # An existing colleague's beat and digest that still carry an earlier
+  # default are brought to the current one by a sync; what a person set stays.
+  test "a sync brings unedited beat and digest schedules to the current defaults",
+       %{org: org, owner: owner} do
+    fresh = hire!(org, owner) |> settle_create_rows!()
+    run_bootstrap!(fresh)
+    project = hire!(org, owner) |> settle_create_rows!()
+    run_bootstrap!(project)
+
+    [old_beat | _] = Operators.legacy_prompts("beat")
+    [old_digest | _] = Operators.legacy_prompts("digest")
+
+    Client.update_schedule(Operators.schedule_id(project, "beat"), %{
+      "prompt" => old_beat,
+      "timezone" => "Asia/Shanghai"
+    })
+
+    Client.update_schedule(Operators.schedule_id(project, "digest"), %{
+      "prompt" => old_digest,
+      "name" => "Weekly report to your lead",
+      "cron" => "0 17 * * 5"
+    })
+
+    assert {:ok, %{enqueued: 2}} = Operators.enqueue_prompt_refresh(org_id: org.id)
+    assert [{:ok, :converged}] = run_bootstrap!(project)
+
+    for kind <- ~w(beat digest) do
+      assert schedule(project, kind)["prompt"] == schedule(fresh, kind)["prompt"]
+      assert schedule(project, kind)["name"] == schedule(fresh, kind)["name"]
+    end
+
+    assert schedule(project, "beat")["timezone"] == "Asia/Shanghai"
+    assert schedule(project, "beat")["cron"] == "0 9 * * 1-5"
+    assert schedule(project, "digest")["cron"] == "0 20 * * 1-5"
+
+    # Run again, it changes nothing.
+    before = Client.calls(:schedule)
+    assert {:ok, %{enqueued: 2}} = Operators.enqueue_prompt_refresh(org_id: org.id)
+    run_bootstrap!(project)
+    assert Client.calls(:schedule) == before
+  end
+
+  test "a sync keeps a cron or time zone a person set, and never replaces an edited prompt",
+       %{org: org, owner: owner} do
+    project = hire!(org, owner) |> settle_create_rows!()
+    run_bootstrap!(project)
+    [old_digest | _] = Operators.legacy_prompts("digest")
+    current_beat = schedule(project, "beat")["prompt"]
+
+    # An unedited prompt with a cron and time zone a person set.
+    Client.update_schedule(Operators.schedule_id(project, "digest"), %{
+      "prompt" => old_digest,
+      "cron" => "30 16 * * 4",
+      "timezone" => "Europe/Berlin"
+    })
+
+    # An edited prompt next to the earlier default cron.
+    edited = "Every morning, read the support inbox and summarize it."
+
+    Client.update_schedule(Operators.schedule_id(project, "beat"), %{
+      "prompt" => edited,
+      "cron" => "15 8 * * *"
+    })
+
+    {:ok, %{enqueued: 1}} = Operators.enqueue_prompt_refresh(org_id: org.id)
+    run_bootstrap!(project)
+
+    digest = schedule(project, "digest")
+    refute digest["prompt"] == old_digest
+    assert %{"cron" => "30 16 * * 4", "timezone" => "Europe/Berlin"} = digest
+
+    assert %{"prompt" => ^edited, "cron" => "15 8 * * *"} = schedule(project, "beat")
+    refute edited == current_beat
+
+    # Edited digest with the earlier default cron: the cron stays too.
+    Client.update_schedule(Operators.schedule_id(project, "digest"), %{
+      "prompt" => edited,
+      "cron" => "0 17 * * 5"
+    })
+
+    # A sync does not make a schedule a person deleted.
+    Client.delete_schedule(Operators.schedule_id(project, "beat"))
+    {:ok, %{enqueued: 1}} = Operators.enqueue_prompt_refresh(org_id: org.id)
+    run_bootstrap!(project)
+
+    assert %{"prompt" => ^edited, "cron" => "0 17 * * 5"} = schedule(project, "digest")
+    assert schedule(project, "beat") == nil
+  end
+
+  # The refresh read the earlier default; a person saves their own prompt
+  # and cron before the refresh writes: the person's save stays.
+  test "a refresh does not overwrite a prompt or cron a person saved after it read the schedule",
+       %{org: org, owner: owner} do
+    project = hire!(org, owner) |> settle_create_rows!()
+    run_bootstrap!(project)
+    id = Operators.schedule_id(project, "digest")
+    [old_digest | _] = Operators.legacy_prompts("digest")
+    Client.update_schedule(id, %{"prompt" => old_digest, "cron" => "0 17 * * 5"})
+
+    own = "Every evening, list the tickets still open."
+
+    Client.on(:update_schedule_if, fn ->
+      Client.update_schedule(id, %{"prompt" => own, "cron" => "0 18 * * 1-5"})
+    end)
+
+    {:ok, %{enqueued: 1}} = Operators.enqueue_prompt_refresh(org_id: org.id)
+    assert [{:ok, :converged}] = run_bootstrap!(project)
+    assert %{"prompt" => ^own, "cron" => "0 18 * * 1-5"} = schedule(project, "digest")
+  end
+
+  test "/OPERATOR.md lists the connected chats and enabled plugins, and a failed read does not stop the row",
+       %{org: org, owner: owner} do
+    project =
+      hire!(org, owner, %{"plugin_ids" => ["plg1_0000000000000000001"]})
+      |> settle_create_rows!()
+
+    run_bootstrap!(project)
+    doc = file(project, "/OPERATOR.md")
+    assert doc =~ "Linear"
+    refute doc =~ "feishu"
+    refute doc =~ "unavailable"
+
+    Client.put_connect(%{"provider" => "feishu", "connect_id" => "imc_1"})
+    {:ok, %{enqueued: 1}} = Operators.enqueue_prompt_refresh(org_id: org.id)
+    run_bootstrap!(project)
+    assert file(project, "/OPERATOR.md") =~ "feishu"
+
+    Client.fail_connects(:timeout)
+    Client.fail_plugins()
+    {:ok, %{enqueued: 1}} = Operators.enqueue_prompt_refresh(org_id: org.id)
+    assert [_ | _] = results = run_bootstrap!(project)
+    assert Enum.all?(results, &(&1 == {:ok, :converged}))
+    doc = file(project, "/OPERATOR.md")
+    assert doc =~ "unavailable"
+    refute doc =~ "Linear"
+    refute doc =~ "feishu"
+  end
+
   test "an AI colleague of a suspended organization is not refreshed, and its sync starts no Day 1",
        %{org: org, owner: owner} do
     project = hire!(org, owner) |> settle_create_rows!()
@@ -1728,5 +1966,374 @@ defmodule BridgeForTeams.OperatorsTest do
         if absent_style, do: refute(projected =~ absent_style)
       end
     end
+  end
+
+  test "mentor guidance skips calling station.list when unavailable and keeps internal names and paths out of replies",
+       %{org: org, owner: owner} do
+    project = hire!(org, owner, %{"name" => "Ops Mentor Guard"}) |> settle_create_rows!()
+    assert [{:ok, :converged}] = run_bootstrap!(project)
+
+    {:ok, %{"system_prompt" => prompt}} = Client.get_agent(router(project).salix_agent_id, nil)
+    doc = file(project, "/OPERATOR.md")
+
+    assert prompt =~
+             "record it in /PLAN.md quietly and end with no_reply true—never post a meta-reply in the channel"
+
+    for text <- [prompt, doc] do
+      assert text =~ "your workspace files"
+
+      assert text =~
+               "never claim data is missing or ask a person what one read-only call can settle"
+
+      assert text =~
+               "only when `station.list` is available in your current session tools and its `stillfail_stations` lists a connected Monoid (still.fail) workspace"
+
+      assert text =~ "do not call `station.list`"
+
+      assert text =~
+               "never mention internal tool names, device lists, or internal file paths such as /PLAN.md to people"
+    end
+
+    day1 = Operators.day1_prompt()
+
+    assert day1 =~ "Quietly list your workspace files"
+
+    assert day1 =~
+             "Only if `station.list` is available in your current tools and lists a connected Monoid workspace"
+
+    assert day1 =~ "Otherwise skip this step and do not call `station.list`."
+  end
+
+  test "colleague mentor slot: hire, update, clear, validation, audit, no admin grant, and org departure",
+       %{org: org, owner: owner} do
+    {:ok, lead} = Accounts.create_user(%{email: "lead-m@example.com", name: "Lead M"})
+    {:ok, _} = Memberships.put_org_member(org.id, lead.id, "member")
+    {:ok, mentor1} = Accounts.create_user(%{email: "mentor1@example.com", name: "Mentor One"})
+    {:ok, _} = Memberships.put_org_member(org.id, mentor1.id, "member")
+    {:ok, mentor2} = Accounts.create_user(%{email: "mentor2@example.com", name: "Mentor Two"})
+    {:ok, _} = Memberships.put_org_member(org.id, mentor2.id, "member")
+    {:ok, outsider} = Accounts.create_user(%{email: "outsider-m@example.com", name: "Outsider"})
+
+    # Invalid UUID and cross-org user are rejected on hire.
+    assert {:error, {:invalid, "mentor_user_id"}} =
+             Operators.hire(org, owner, %{
+               "name" => "Bad Mentor UUID",
+               "role_template" => "customer_support",
+               "charter" => "Help colleagues.",
+               "mentor_user_id" => "not-a-uuid"
+             })
+
+    assert {:error, {:invalid, "mentor_user_id"}} =
+             Operators.hire(org, owner, %{
+               "name" => "Bad Mentor Org",
+               "role_template" => "customer_support",
+               "charter" => "Help colleagues.",
+               "mentor_user_id" => outsider.id
+             })
+
+    # Mentor cannot be the same person as direct lead on hire.
+    assert {:error, {:invalid, "mentor_user_id"}} =
+             Operators.hire(org, owner, %{
+               "name" => "Same Lead And Mentor",
+               "role_template" => "customer_support",
+               "charter" => "Help colleagues.",
+               "lead_user_id" => lead.id,
+               "mentor_user_id" => lead.id
+             })
+
+    # Hire without mentor leaves slot nil and adds no colleague mentor text.
+    plain_op = hire!(org, owner, %{"name" => "No Mentor Op"}) |> settle_create_rows!()
+    assert [{:ok, :converged}] = run_bootstrap!(plain_op)
+    assert plain_op.operator_mentor_user_id == nil
+    assert {:ok, %{"mentor" => %{"person" => nil}}} = Operators.overview(org, plain_op, owner)
+
+    {:ok, %{"system_prompt" => no_mentor_prompt}} =
+      Client.get_agent(router(plain_op).salix_agent_id, nil)
+
+    refute no_mentor_prompt =~ "Your colleague mentor is"
+    refute file(plain_op, "/OPERATOR.md") =~ "- Mentor:"
+
+    # Hire with mentor sets slot, injects guidance, preserves #7504 guard, and grants NO Swarm admin.
+    project =
+      hire!(org, owner, %{
+        "name" => "Mentored Op",
+        "lead_user_id" => lead.id,
+        "mentor_user_id" => mentor1.id
+      })
+      |> settle_create_rows!()
+
+    assert project.operator_mentor_user_id == mentor1.id
+    assert Memberships.project_grant(project.id, lead.id) == {:ok, "admin"}
+    assert Memberships.project_grant(project.id, mentor1.id) == {:error, :not_found}
+
+    assert {:error, :forbidden} =
+             Operators.update_operator(org, project, mentor1, %{"charter" => "Hijack."})
+
+    assert [{:ok, :converged}] = run_bootstrap!(project)
+
+    assert {:ok,
+            %{
+              "mentor" => %{
+                "person" => %{
+                  "id" => mentor1_id,
+                  "name" => "Mentor One",
+                  "email" => "mentor1@example.com"
+                }
+              }
+            }} = Operators.overview(org, project, owner)
+
+    assert mentor1_id == mentor1.id
+
+    {:ok, %{"system_prompt" => prompt}} = Client.get_agent(router(project).salix_agent_id, nil)
+    doc = file(project, "/OPERATOR.md")
+
+    for text <- [prompt, doc] do
+      assert text =~ "Mentor One <mentor1@example.com>"
+      assert text =~ "/memory/scoped/mentor.md"
+
+      assert text =~
+               "if your lead asks you to reach your mentor, reach out to your colleague mentor Mentor One <mentor1@example.com> first"
+
+      refute text =~
+               "if your lead asks you to reach your mentor, tell them briefly in plain language that no Monoid workspace is connected yet"
+
+      assert text =~
+               "only when `station.list` is available in your current session tools and its `stillfail_stations` lists a connected Monoid (still.fail) workspace"
+
+      assert text =~ "do not call `station.list`"
+
+      assert text =~
+               "never mention internal tool names, device lists, or internal file paths such as /PLAN.md to people"
+    end
+
+    assert doc =~ "- Mentor: Mentor One <mentor1@example.com>"
+
+    # Invalid mentor_user_id on update is rejected (outsider, same as current lead, or simultaneous lead==mentor).
+    assert {:error, {:invalid, "mentor_user_id"}} =
+             Operators.update_operator(org, project, owner, %{"mentor_user_id" => outsider.id})
+
+    assert {:error, {:invalid, "mentor_user_id"}} =
+             Operators.update_operator(org, project, owner, %{"mentor_user_id" => lead.id})
+
+    assert {:error, {:invalid, "mentor_user_id"}} =
+             Operators.update_operator(org, project, owner, %{
+               "lead_user_id" => mentor2.id,
+               "mentor_user_id" => mentor2.id
+             })
+
+    # Promoting the current mentor to direct lead without passing mentor_user_id auto-clears the mentor and audits both fields.
+    {:ok, promoted} =
+      Operators.update_operator(org, project, owner, %{"lead_user_id" => mentor1.id})
+
+    assert promoted.operator_lead_user_id == mentor1.id
+    assert promoted.operator_mentor_user_id == nil
+
+    promoted_audit =
+      from(a in BridgeForTeams.Schema.AuditLog,
+        where: a.resource_id == ^project.id and a.action == "project.operator_updated",
+        order_by: [desc: a.created_at],
+        limit: 1,
+        select: a.metadata
+      )
+      |> Repo.one!()
+
+    assert "operator_lead_user_id" in promoted_audit["changed_fields"]
+    assert "operator_mentor_user_id" in promoted_audit["changed_fields"]
+
+    # Restore original lead before continuing mentor switch/clear checks.
+    {:ok, project} = Operators.update_operator(org, promoted, owner, %{"lead_user_id" => lead.id})
+
+    # Defensive fallback: dirty row with mentor == lead projects mentor.person as nil.
+    dirty =
+      project
+      |> Ecto.Changeset.change(operator_mentor_user_id: lead.id)
+      |> Repo.update!()
+
+    assert {:ok, %{"mentor" => %{"person" => nil}}} = Operators.overview(org, dirty, owner)
+
+    project =
+      dirty
+      |> Ecto.Changeset.change(operator_mentor_user_id: mentor1.id)
+      |> Repo.update!()
+
+    # Switch mentor, verify audit & no admin grant, then clear with nil and "".
+    {:ok, switched} =
+      Operators.update_operator(org, project, owner, %{"mentor_user_id" => mentor2.id})
+
+    assert switched.operator_mentor_user_id == mentor2.id
+    assert Memberships.project_grant(project.id, mentor2.id) == {:error, :not_found}
+
+    changed_fields =
+      from(a in BridgeForTeams.Schema.AuditLog,
+        where: a.resource_id == ^project.id and a.action == "project.operator_updated",
+        select: a.metadata
+      )
+      |> Repo.all()
+      |> Enum.flat_map(& &1["changed_fields"])
+
+    assert "operator_mentor_user_id" in changed_fields
+
+    {:ok, cleared_nil} =
+      Operators.update_operator(org, switched, owner, %{"mentor_user_id" => nil})
+
+    assert cleared_nil.operator_mentor_user_id == nil
+
+    {:ok, restored} =
+      Operators.update_operator(org, cleared_nil, owner, %{"mentor_user_id" => mentor2.id})
+
+    {:ok, cleared_empty} =
+      Operators.update_operator(org, restored, owner, %{"mentor_user_id" => "  "})
+
+    assert cleared_empty.operator_mentor_user_id == nil
+
+    # Re-assign mentor2, then remove mentor2 from org: overview and synced prompt stop showing them.
+    {:ok, with_m2} =
+      Operators.update_operator(org, cleared_empty, owner, %{"mentor_user_id" => mentor2.id})
+
+    results = run_bootstrap!(with_m2)
+    assert results != [] and Enum.all?(results, &(&1 == {:ok, :converged}))
+
+    assert :ok =
+             Memberships.remove_org_member(org.id, mentor2.id, actor_user_id: owner.id)
+
+    assert {:ok, %{"mentor" => %{"person" => nil}}} = Operators.overview(org, with_m2, owner)
+    assert [{:ok, :converged}] = run_bootstrap!(with_m2)
+
+    {:ok, %{"system_prompt" => after_leave_prompt}} =
+      Client.get_agent(router(with_m2).salix_agent_id, nil)
+
+    refute after_leave_prompt =~ "mentor2@example.com"
+    refute file(with_m2, "/OPERATOR.md") =~ "mentor2@example.com"
+  end
+
+  test "overview mentor.workspace projects ready, offline, none, and unavailable states safely",
+       %{org: org, owner: owner} do
+    project = hire!(org, owner, %{"name" => "Workspace Mentor Op"}) |> settle_create_rows!()
+    assert [{:ok, :converged}] = run_bootstrap!(project)
+
+    # Unsupported / default -> none
+    assert {:ok,
+            %{
+              "mentor" => %{
+                "workspace" => %{
+                  "status" => "none",
+                  "name" => nil,
+                  "station_name" => nil,
+                  "connected" => false
+                }
+              }
+            }} = Operators.overview(org, project, owner)
+
+    # Empty or only unpaired placeholder -> none
+    unpaired = %{
+      "id" => "dev_unpaired",
+      "name" => "Pending",
+      "connected" => false,
+      "connected_at" => nil,
+      "workspace_id" => nil
+    }
+
+    Client.set_stillfail_stations({:ok, [unpaired]})
+
+    assert {:ok, %{"mentor" => %{"workspace" => %{"status" => "none", "connected" => false}}}} =
+             Operators.overview(org, project, owner)
+
+    # Offline paired station -> offline, splits "workspace · station"
+    offline = %{
+      "id" => "dev_off",
+      "name" => "Acme · Mac Studio",
+      "workspace_id" => "ws_off",
+      "connected" => false,
+      "connected_at" => 1_700_000_000_000
+    }
+
+    Client.set_stillfail_stations({:ok, [unpaired, offline]})
+
+    assert {:ok,
+            %{
+              "mentor" => %{
+                "workspace" => %{
+                  "status" => "offline",
+                  "name" => "Acme",
+                  "station_name" => "Mac Studio",
+                  "connected" => false
+                }
+              }
+            }} = Operators.overview(org, project, owner)
+
+    # Connected station preferred over offline station -> ready
+    ready = %{
+      "id" => "dev_on",
+      "name" => "Hypershell · Tokyo",
+      "workspace_id" => "ws_on",
+      "connected" => true,
+      "connected_at" => 1_700_000_000_001
+    }
+
+    Client.set_stillfail_stations({:ok, [offline, ready]})
+
+    assert {:ok,
+            %{
+              "mentor" => %{
+                "workspace" => %{
+                  "status" => "ready",
+                  "name" => "Hypershell",
+                  "station_name" => "Tokyo",
+                  "connected" => true
+                }
+              }
+            }} = Operators.overview(org, project, owner)
+
+    # Explicit workspace map overrides name splitting
+    nested = %{
+      "id" => "dev_nested",
+      "workspace_id" => "ws_nested",
+      "connected" => true,
+      "workspace" => %{"name" => "Core WS", "station" => "tokyo-0"}
+    }
+
+    Client.set_stillfail_stations({:ok, [nested]})
+
+    assert {:ok,
+            %{
+              "mentor" => %{
+                "workspace" => %{
+                  "status" => "ready",
+                  "name" => "Core WS",
+                  "station_name" => "tokyo-0",
+                  "connected" => true
+                }
+              }
+            }} = Operators.overview(org, project, owner)
+
+    # Error -> unavailable
+    Client.set_stillfail_stations({:error, :timeout})
+
+    assert {:ok,
+            %{
+              "mentor" => %{
+                "workspace" => %{
+                  "status" => "unavailable",
+                  "name" => nil,
+                  "station_name" => nil,
+                  "connected" => false
+                }
+              }
+            }} = Operators.overview(org, project, owner)
+
+    # Exception rescued -> unavailable, does not crash overview
+    Client.set_stillfail_stations(fn -> raise "boom" end)
+
+    assert {:ok,
+            %{
+              "mentor" => %{
+                "workspace" => %{
+                  "status" => "unavailable",
+                  "name" => nil,
+                  "station_name" => nil,
+                  "connected" => false
+                }
+              }
+            }} = Operators.overview(org, project, owner)
   end
 end

@@ -35,7 +35,7 @@ test "point_host_benchmark" {
           }
           _ => { dispatches = dispatches+1; app.host.cmd(cmd) }
         }
-      },worker,AtomicInt::new(0),"Alt+Shift+Space")
+      },worker,AtomicInt::new(0),"Alt+Super+Space")
       // Include system query time in both versions. Only simulated events see the fixed result.
       h.locked = fn() { checks = checks+1; let _ = comma_point_is_screen_locked(); false }
       h.revoked = fn() { let _ = comma_point_revoked(); false }

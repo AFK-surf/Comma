@@ -3715,12 +3715,22 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
 #, elixir-autogen
+msgid "This AI colleague is paused. Resume the colleague first to resume its schedules."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_tasks.ex
+#, elixir-autogen
 msgid "Could not change the schedule."
 msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
 #, elixir-autogen, elixir-format
 msgid "Only Agent Swarm admins can manage Loops."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
+#, elixir-autogen, elixir-format
+msgid "This AI colleague is paused. Resume the colleague first to resume its Loops."
 msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_loops.ex
@@ -3850,4 +3860,40 @@ msgstr ""
 
 #: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
 msgid "Someone else changed this AI colleague. Reload and try again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Monoid workspace linked to this Agent Swarm."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Shared Monoid stations cannot take over this Agent Swarm's Router. Connect a dedicated Monoid workspace to enable takeover."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "You must be an organization admin or an admin of the source Agent Swarm to reuse its Monoid workspace."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Choose a source Agent Swarm and Monoid station to reuse."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Choose a different Agent Swarm as the source."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Archived Agent Swarms cannot share or link a Monoid workspace."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Source Agent Swarm not found."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "Only an Agent Swarm's own Monoid workspace can be reused."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
+msgid "This Monoid workspace is already connected to this Agent Swarm."
 msgstr ""

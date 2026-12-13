@@ -1,0 +1,544 @@
+// Safe one-click Apply file/image paste (`SafePaster.attach`, 1:1 with `safe-paste-and-toctou.ts` + #7520), off the
+// render thread. The render thread checks the card's account epoch and hands a `PasteJob` to the running sensor
+// session (`ProactivityChildLink::submit_paste`). The sensor worker owns the socket and runs the job as `PasteRun`
+// (sans-IO: fresh sample, TOCTOU checks, `paste_file`, the 1.5 s draft confirmation in 250 ms polls, then restore or
+// discard), and reports `SensorWorkerEv::PastePosted` / `PasteDone` back to `ProactivityHost::drain`.
+// Reuses `DRAFT_CONFIRM_WINDOW_MS`, `DRAFT_CONFIRM_POLL_MS`, `HotFileStat`, `ShownCardBinding`, `LivenessFailure`,
+// `PasteAdapter`, `attachment_appeared` and `liveness_failures` from `proactivity_paste.pion`.
+
+///|
+pub enum AttachOutcome {
+  Downgraded(Array[LivenessFailure])
+  Pasted(Bool)
+}
+
+///|
+/// `AttachOutcome` as it crosses the worker boundary (`Send`): failures as a bit set of `LivenessFailure`.
+#derive(Eq)
+pub enum PasteVerdict {
+  Downgraded(Int)
+  Pasted(Bool)
+}
+
+fn liveness_failure_bit(f : LivenessFailure) -> Int {
+  match f {
+    LivenessFailure::NoSample => 1
+    LivenessFailure::WindowChanged => 2
+    LivenessFailure::ScopeChanged => 4
+    LivenessFailure::NotEditable => 8
+    LivenessFailure::FileChanged => 16
+    LivenessFailure::ClipboardChanged => 32
+    LivenessFailure::AuthEpochChanged => 64
+    LivenessFailure::PasteRejected => 128
+  }
+}
+
+///|
+pub fn PasteVerdict::downgraded(failures : Array[LivenessFailure]) -> PasteVerdict {
+  let mut mask = 0
+  for f in failures {
+    mask = mask | liveness_failure_bit(f)
+  }
+  PasteVerdict::Downgraded(mask)
+}
+
+///|
+pub fn PasteVerdict::outcome(self : PasteVerdict) -> AttachOutcome {
+  match self {
+    PasteVerdict::Pasted(restored) => AttachOutcome::Pasted(restored)
+    PasteVerdict::Downgraded(mask) => {
+      let out : Array[LivenessFailure] = []
+      for f in [
+        LivenessFailure::NoSample,
+        LivenessFailure::WindowChanged,
+        LivenessFailure::ScopeChanged,
+        LivenessFailure::NotEditable,
+        LivenessFailure::FileChanged,
+        LivenessFailure::ClipboardChanged,
+        LivenessFailure::AuthEpochChanged,
+        LivenessFailure::PasteRejected,
+      ] {
+        if (mask & liveness_failure_bit(f)) != 0 {
+          out.push(f)
+        }
+      }
+      AttachOutcome::Downgraded(out)
+    }
+  }
+}
+
+///|
+/// One Apply paste handed to the sensor worker (`Send`: plain data only).
+pub struct PasteJob {
+  pub id : Int
+  pub card : ShownCardBinding
+  // (`scope_key`'s context epoch the card's `scope_key` was made with; its auth epoch is `card.auth_epoch_at_show`)
+  pub context_epoch : Int
+  pub restore_after_settle : Bool
+  // (the render thread's last known pasteboard change count)
+  pub change_count : Option[Int]
+  // (`ProactivityChildLink::paste_cancel` when submitted: a later cancel ends the job)
+  pub cancel_gen : Int
+}
+
+///|
+pub enum PasteRunEffect {
+  // (a request to write to the sensor socket)
+  Send(MainToSensor)
+  // (Cmd+V is posted: hide the card now, #7520)
+  Posted
+  // (the outcome and the pasteboard change count it leaves, when known)
+  Done(PasteVerdict, Option[Int])
+}
+
+enum PastePhase {
+  // (sample request id)
+  Sampling(String)
+  // (paste request id, the fresh focus it was checked against)
+  Pasting(String, SensorFocus)
+  // (the fresh focus, snapshot id, written change count, confirm deadline, next poll at, sample request id if asked)
+  Confirming(SensorFocus, String, Int, Int64, Int64, Option[String])
+  // (restore request id)
+  Restoring(String)
+  Finished
+}
+
+///|
+/// Sans-IO run of one `PasteJob` on the sensor worker: every step is an answer, a tick or a cancel.
+pub struct PasteRun {
+  pub job : PasteJob
+  mut phase : PastePhase
+  mut live_cc : Option[Int]
+  mut deadline_ms : Int64
+  mut seq : Int
+  mut cancelled : Bool
+}
+
+fn PasteRun::request_id(self : PasteRun) -> String {
+  self.seq += 1
+  "p" + self.job.id.to_string() + "." + self.seq.to_string()
+}
+
+///|
+/// Starts the job: asks the sensor for a fresh focus sample.
+pub fn PasteRun::start(job : PasteJob, now_ms : Int64) -> (PasteRun, Array[PasteRunEffect]) {
+  let run = PasteRun::{
+    job,
+    phase: PastePhase::Finished,
+    live_cc: job.change_count,
+    deadline_ms: now_ms + SENSOR_REQUEST_TIMEOUT_MS,
+    seq: 0,
+    cancelled: false,
+  }
+  let rid = run.request_id()
+  run.phase = PastePhase::Sampling(rid)
+  (run, [PasteRunEffect::Send(MainToSensor::Sample(rid))])
+}
+
+///|
+pub fn PasteRun::finished(self : PasteRun) -> Bool {
+  self.phase is PastePhase::Finished
+}
+
+fn PasteRun::finish(self : PasteRun, verdict : PasteVerdict, cc : Option[Int], out : Array[PasteRunEffect]) -> Unit {
+  self.phase = PastePhase::Finished
+  out.push(PasteRunEffect::Done(verdict, cc))
+}
+
+// The confirm window ended (or the job was cancelled): restore if the adapter allows it and the pasteboard still
+// holds what was written, else drop the snapshot.
+fn PasteRun::settle(self : PasteRun, snapshot_id : String, written_cc : Int, now_ms : Int64, out : Array[PasteRunEffect]) -> Unit {
+  if self.job.restore_after_settle && self.live_cc == Some(written_cc) {
+    self.restore(snapshot_id, now_ms, out)
+  } else {
+    self.discard(snapshot_id, out)
+  }
+}
+
+fn PasteRun::restore(self : PasteRun, snapshot_id : String, now_ms : Int64, out : Array[PasteRunEffect]) -> Unit {
+  let rid = self.request_id()
+  self.phase = PastePhase::Restoring(rid)
+  self.deadline_ms = now_ms + SENSOR_REQUEST_TIMEOUT_MS
+  out.push(PasteRunEffect::Send(MainToSensor::RestoreClipboard(rid, snapshot_id)))
+}
+
+fn PasteRun::discard(self : PasteRun, snapshot_id : String, out : Array[PasteRunEffect]) -> Unit {
+  out.push(PasteRunEffect::Send(MainToSensor::DiscardClipboard(snapshot_id)))
+  self.finish(PasteVerdict::Pasted(false), self.live_cc, out)
+}
+
+// The pre-paste sample came back (or never did): the TOCTOU checks, then `paste_file`.
+fn PasteRun::checked(
+  self : PasteRun,
+  fresh : Option[SensorFocus],
+  stat : (String) -> Option[HotFileStat],
+  now_ms : Int64,
+  out : Array[PasteRunEffect],
+) -> Unit {
+  let card = self.job.card
+  let fresh_scope_key = match fresh {
+    Some(f) => Some(scope_key(f, card.auth_epoch_at_show, self.job.context_epoch))
+    None => None
+  }
+  let failures = liveness_failures(card, fresh, fresh_scope_key, stat(card.path), self.live_cc)
+  match (fresh, card.element_hash, card.clipboard_change_count) {
+    (Some(f), Some(element_hash), Some(expected_cc)) if failures.length() == 0 && !self.cancelled => {
+      let rid = self.request_id()
+      self.phase = PastePhase::Pasting(rid, f)
+      self.deadline_ms = now_ms + SENSOR_REQUEST_TIMEOUT_MS
+      out.push(PasteRunEffect::Send(MainToSensor::PasteFile(
+        rid,
+        card.path,
+        card.pid,
+        card.window_id,
+        element_hash,
+        card.focus_at_show.focus_change_epoch,
+        expected_cc,
+      )))
+    }
+    _ => {
+      if self.cancelled && !failures.contains(LivenessFailure::AuthEpochChanged) {
+        failures.push(LivenessFailure::AuthEpochChanged)
+      }
+      self.finish(PasteVerdict::downgraded(failures), self.live_cc, out)
+    }
+  }
+}
+
+///|
+/// The pasteboard changed (a `clipboard` or `clipboard_screenshot` line, or another request's answer).
+pub fn PasteRun::observe_change_count(self : PasteRun, cc : Int) -> Unit {
+  self.live_cc = Some(cc)
+}
+
+///|
+/// True when `msg` answers one of this run's requests (the caller then keeps it to itself).
+pub fn PasteRun::owns(self : PasteRun, msg : SensorToMain) -> Bool {
+  let rid = match msg {
+    SensorToMain::Focus(f) => match f.request_id { Some(r) => r; None => return false }
+    SensorToMain::PasteResult(r, _, _, _, _) => r
+    SensorToMain::RestoreResult(r, _) => r
+    _ => return false
+  }
+  match self.phase {
+    PastePhase::Sampling(want) | PastePhase::Pasting(want, _) | PastePhase::Restoring(want) => want == rid
+    PastePhase::Confirming(_, _, _, _, _, Some(want)) => want == rid
+    _ => false
+  }
+}
+
+///|
+/// One answer from the sensor (`owns` was true).
+pub fn PasteRun::on_answer(
+  self : PasteRun,
+  msg : SensorToMain,
+  stat : (String) -> Option[HotFileStat],
+  now_ms : Int64,
+) -> Array[PasteRunEffect] {
+  let out : Array[PasteRunEffect] = []
+  match (self.phase, msg) {
+    (PastePhase::Sampling(_), SensorToMain::Focus(f)) => self.checked(Some(f), stat, now_ms, out)
+    (PastePhase::Pasting(_, fresh), SensorToMain::PasteResult(_, status, _, snapshot, written)) => {
+      match written {
+        Some(c) => self.live_cc = Some(c)
+        None => ()
+      }
+      match (snapshot, written) {
+        (Some(snapshot_id), Some(written_cc)) if status == "posted" => {
+          out.push(PasteRunEffect::Posted)
+          if self.cancelled {
+            self.settle(snapshot_id, written_cc, now_ms, out)
+          } else {
+            let deadline = now_ms + DRAFT_CONFIRM_WINDOW_MS
+            self.phase = PastePhase::Confirming(fresh, snapshot_id, written_cc, deadline, now_ms + DRAFT_CONFIRM_POLL_MS, None)
+          }
+        }
+        _ => self.finish(PasteVerdict::downgraded([LivenessFailure::PasteRejected]), self.live_cc, out)
+      }
+    }
+    (PastePhase::Confirming(fresh, snapshot_id, written_cc, deadline, next_poll, Some(_)), SensorToMain::Focus(after)) => {
+      if self.live_cc != Some(written_cc) {
+        self.discard(snapshot_id, out)
+      } else if attachment_appeared(fresh, after, self.job.card.file_name) {
+        self.restore(snapshot_id, now_ms, out)
+      } else {
+        self.phase = PastePhase::Confirming(fresh, snapshot_id, written_cc, deadline, next_poll, None)
+        self.confirm_tick(now_ms, out)
+      }
+    }
+    (PastePhase::Restoring(_), SensorToMain::RestoreResult(_, restored)) =>
+      self.finish(PasteVerdict::Pasted(restored), None, out)
+    _ => ()
+  }
+  out
+}
+
+fn PasteRun::confirm_tick(self : PasteRun, now_ms : Int64, out : Array[PasteRunEffect]) -> Unit {
+  match self.phase {
+    PastePhase::Confirming(fresh, snapshot_id, written_cc, deadline, next_poll, asked) => {
+      if self.cancelled {
+        self.settle(snapshot_id, written_cc, now_ms, out)
+        return
+      }
+      // (an unanswered poll counts as no sample once the next poll is due; after the last poll it settles at once)
+      if now_ms < next_poll && (asked is Some(_) || next_poll <= deadline) {
+        return
+      }
+      if self.live_cc != Some(written_cc) {
+        self.discard(snapshot_id, out)
+        return
+      }
+      if next_poll > deadline {
+        self.settle(snapshot_id, written_cc, now_ms, out)
+        return
+      }
+      let rid = self.request_id()
+      self.phase = PastePhase::Confirming(fresh, snapshot_id, written_cc, deadline, next_poll + DRAFT_CONFIRM_POLL_MS, Some(rid))
+      out.push(PasteRunEffect::Send(MainToSensor::Sample(rid)))
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Time passed: request timeouts and the confirm window's polls.
+pub fn PasteRun::tick(self : PasteRun, stat : (String) -> Option[HotFileStat], now_ms : Int64) -> Array[PasteRunEffect] {
+  let out : Array[PasteRunEffect] = []
+  match self.phase {
+    PastePhase::Sampling(_) =>
+      if self.cancelled || now_ms >= self.deadline_ms {
+        self.checked(None, stat, now_ms, out)
+      }
+    PastePhase::Pasting(_, _) =>
+      if now_ms >= self.deadline_ms {
+        self.finish(PasteVerdict::downgraded([LivenessFailure::PasteRejected]), self.live_cc, out)
+      }
+    PastePhase::Confirming(_, _, _, _, _, _) => self.confirm_tick(now_ms, out)
+    PastePhase::Restoring(_) =>
+      if now_ms >= self.deadline_ms {
+        self.finish(PasteVerdict::Pasted(false), None, out)
+      }
+    PastePhase::Finished => ()
+  }
+  out
+}
+
+///|
+/// Ends the job early (account switch, sign-out, quit): no new paste is posted, and a posted one settles now.
+pub fn PasteRun::cancel(self : PasteRun, stat : (String) -> Option[HotFileStat], now_ms : Int64) -> Array[PasteRunEffect] {
+  self.cancelled = true
+  self.tick(stat, now_ms)
+}
+
+///|
+/// The sensor worker's side: the running `PasteRun`s of one sensor session.
+pub struct SensorPastes {
+  runs : Array[PasteRun]
+}
+
+///|
+pub fn SensorPastes::new() -> SensorPastes {
+  SensorPastes::{ runs: [] }
+}
+
+fn SensorPastes::apply(
+  self : SensorPastes,
+  run : PasteRun,
+  effects : Array[PasteRunEffect],
+  write : (String) -> Unit,
+  emit : (SensorWorkerEv) -> Unit,
+  gen : Int,
+) -> Unit {
+  for ef in effects {
+    match ef {
+      PasteRunEffect::Send(m) => write(encode_main_to_sensor(m) + "\n")
+      PasteRunEffect::Posted => emit(SensorWorkerEv::PastePosted(gen, run.job.id))
+      PasteRunEffect::Done(v, cc) => emit(SensorWorkerEv::PasteDone(gen, run.job.id, v, cc))
+    }
+  }
+}
+
+fn SensorPastes::prune(self : SensorPastes) -> Unit {
+  let mut i = 0
+  while i < self.runs.length() {
+    if self.runs[i].finished() {
+      let _ = self.runs.remove(i)
+    } else {
+      i += 1
+    }
+  }
+}
+
+///|
+/// One slice of the session loop: starts submitted jobs, cancels ended ones, and advances timeouts and polls.
+pub fn SensorPastes::poll(
+  self : SensorPastes,
+  link : ProactivityChildLink,
+  gen : Int,
+  now_ms : Int64,
+  stat : (String) -> Option[HotFileStat],
+  write : (String) -> Unit,
+  emit : (SensorWorkerEv) -> Unit,
+) -> Unit {
+  for job in link.take_pastes() {
+    let (run, effects) = PasteRun::start(job, now_ms)
+    self.runs.push(run)
+    self.apply(run, effects, write, emit, gen)
+  }
+  let cancel_gen = link.paste_cancel.load()
+  for run in self.runs {
+    let effects = if run.job.cancel_gen < cancel_gen && !run.cancelled {
+      run.cancel(stat, now_ms)
+    } else {
+      run.tick(stat, now_ms)
+    }
+    self.apply(run, effects, write, emit, gen)
+  }
+  self.prune()
+}
+
+///|
+/// A line from the sensor: true when it answered a paste run (not forwarded as `SensorWorkerEv::Line`).
+pub fn SensorPastes::on_line(
+  self : SensorPastes,
+  line : String,
+  gen : Int,
+  now_ms : Int64,
+  stat : (String) -> Option[HotFileStat],
+  write : (String) -> Unit,
+  emit : (SensorWorkerEv) -> Unit,
+) -> Bool {
+  let msg = match parse_sensor_line(line) {
+    Some(m) => m
+    None => return false
+  }
+  let cc = match msg {
+    SensorToMain::Clipboard(c, _) | SensorToMain::ClipboardScreenshot(_, c, _, _, _) | SensorToMain::CopyResult(_, _, c) => Some(c)
+    _ => None
+  }
+  let mut owned = false
+  for run in self.runs {
+    match cc {
+      Some(c) => run.observe_change_count(c)
+      None => ()
+    }
+    if !owned && run.owns(msg) {
+      owned = true
+      self.apply(run, run.on_answer(msg, stat, now_ms), write, emit, gen)
+    }
+  }
+  self.prune()
+  owned
+}
+
+///|
+/// The session ended: every unfinished job (and any still queued) reports `NoSample`.
+pub fn SensorPastes::close(self : SensorPastes, link : ProactivityChildLink, gen : Int, emit : (SensorWorkerEv) -> Unit) -> Unit {
+  let lost = PasteVerdict::downgraded([LivenessFailure::NoSample])
+  for run in self.runs {
+    emit(SensorWorkerEv::PasteDone(gen, run.job.id, lost, None))
+  }
+  self.runs.clear()
+  for job in link.take_pastes() {
+    emit(SensorWorkerEv::PasteDone(gen, job.id, lost, None))
+  }
+}
+
+struct PendingPaste {
+  id : Int
+  on_posted : () -> Unit
+  done : (AttachOutcome) -> Unit
+}
+
+///|
+/// The render thread's side: the pasteboard change count it last saw and the Apply pastes in flight.
+pub struct SafePaster {
+  mut tracked_change_count : Option[Int]
+  mut next_id : Int
+  pending : Array[PendingPaste]
+}
+
+///|
+pub fn SafePaster::new(initial_change_count~ : Option[Int] = None) -> SafePaster {
+  SafePaster::{ tracked_change_count: initial_change_count, next_id: 0, pending: [] }
+}
+
+///|
+pub fn SafePaster::clipboard_change_count(self : SafePaster) -> Option[Int] {
+  self.tracked_change_count
+}
+
+///|
+pub fn SafePaster::sync_change_count(self : SafePaster, count : Option[Int]) -> Unit {
+  match count {
+    Some(c) => self.tracked_change_count = Some(c)
+    None => ()
+  }
+}
+
+///|
+pub fn SafePaster::in_flight(self : SafePaster) -> Int {
+  self.pending.length()
+}
+
+///|
+/// Registers one Apply paste and makes the job to hand to the sensor worker.
+pub fn SafePaster::begin(
+  self : SafePaster,
+  card : ShownCardBinding,
+  adapter : PasteAdapter,
+  context_epoch : Int,
+  cancel_gen : Int,
+  on_posted : () -> Unit,
+  done : (AttachOutcome) -> Unit,
+) -> PasteJob {
+  self.next_id += 1
+  self.pending.push(PendingPaste::{ id: self.next_id, on_posted, done })
+  PasteJob::{
+    id: self.next_id,
+    card,
+    context_epoch,
+    restore_after_settle: adapter.restore_after_settle,
+    change_count: self.tracked_change_count,
+    cancel_gen,
+  }
+}
+
+fn SafePaster::find(self : SafePaster, id : Int) -> Int {
+  for i in 0..<self.pending.length() {
+    if self.pending[i].id == id {
+      return i
+    }
+  }
+  -1
+}
+
+///|
+/// `SensorWorkerEv::PastePosted`: hide the card now (#7520).
+pub fn SafePaster::posted(self : SafePaster, id : Int) -> Unit {
+  let i = self.find(id)
+  if i >= 0 {
+    (self.pending[i].on_posted)()
+  }
+}
+
+///|
+/// `SensorWorkerEv::PasteDone`; an answer for a paste no longer waited on only updates the change count.
+pub fn SafePaster::finished(self : SafePaster, id : Int, verdict : PasteVerdict, cc : Option[Int]) -> Unit {
+  self.sync_change_count(cc)
+  let i = self.find(id)
+  if i >= 0 {
+    let p = self.pending.remove(i)
+    (p.done)(verdict.outcome())
+  }
+}
+
+///|
+/// Ends every paste in flight at once with `failure` (the account changed, or the sensor session is gone).
+pub fn SafePaster::abandon(self : SafePaster, failure : LivenessFailure) -> Unit {
+  let gone = self.pending.copy()
+  self.pending.clear()
+  for p in gone {
+    (p.done)(AttachOutcome::Downgraded([failure]))
+  }
+}

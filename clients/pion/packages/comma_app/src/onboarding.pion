@@ -1824,7 +1824,16 @@ fn onboarding_line_text(
     OnboardingLine::Greeting(0) => voiced_msg(voice, "onboarding_greeting_value")
     OnboardingLine::Greeting(1) => voiced_msg(voice, "onboarding_greeting_no_group")
     OnboardingLine::Greeting(_) =>
-      voiced_msg(voice, if item_count == 3 { "onboarding_greeting_items_three" } else { "onboarding_greeting_items_two" })
+      voiced_msg(
+        voice,
+        if item_count >= 3 {
+          "onboarding_greeting_items_three"
+        } else if item_count == 2 {
+          "onboarding_greeting_items_two"
+        } else {
+          "onboarding_greeting_items_one"
+        },
+      )
     OnboardingLine::Question(it) => onboarding_question_text(it, voice)
     OnboardingLine::Bridge(r, idx) => {
       let lines = onboarding_bridge_lines(r, plugins, voice)

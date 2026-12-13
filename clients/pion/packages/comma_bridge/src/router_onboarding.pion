@@ -1,0 +1,87 @@
+// The empty Router chat's task-first onboarding between the model and the core (#7511, RouterOnboardingThread.tsx):
+//
+// - model → core: while the thread shows (`router_onboarding.shown`) in a workspace, its onboarding tasks are shown in
+//   the app's locale (`ShowOnboardingTasks`, the `onboardingTasks` topic), the one shown before let go; once it has
+//   tasks, the plugin catalog is read so a task's sign-in is seen as it completes (the thread's live `plugins` topic);
+// - core → model: the tasks kept for the topic shown (`OnboardingTasksLoaded`), told again only as the core's
+//   version moves; none while no workspace is open;
+// - the desktop's computer context for a workspace (`report_computer_context`, comma_desktop's discovery).
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn onboarding_tasks_of(ws : String, v : comma_protocol::OnboardingTasksValue) -> comma_app_state::OnboardingTasks {
+  let tasks : Array[comma_app_state::OnboardingTask] = []
+  for t in v.tasks {
+    let required : Array[comma_app_state::OnboardingTaskPlugin] = []
+    for p in t.required_plugins {
+      required.push(comma_app_state::OnboardingTaskPlugin::{ id: p.id, name: p.name, brand: p.brand, installed: p.installed })
+    }
+    tasks.push(comma_app_state::OnboardingTask::{ id: t.id, title: t.title, reason: t.reason.unwrap_or(""), prompt: t.prompt, brand: t.brand, required })
+  }
+  comma_app_state::OnboardingTasks::{
+    workspace: ws,
+    source: v.source,
+    device_name: v.device_name.unwrap_or(""),
+    observed_at: v.observed_at.unwrap_or(0L),
+    tasks,
+  }
+}
+
+fn Bridge::router_onboarding_follow(self : Bridge) -> Unit {
+  let f = self.follow
+  let send = self.ports.dispatch
+  let ws = self.workspace_seen
+  let shown = ws != "" && self.model.router_onboarding.get().shown
+  let want = if shown { (ws, suggestions_locale()) } else { ("", "") }
+  if want != f.obt_shown {
+    let (was_ws, was_locale) = f.obt_shown
+    if was_ws != "" {
+      send(comma_core::CoreCmd::HideOnboardingTasks(was_ws, was_locale))
+    }
+    if want.0 != "" {
+      send(comma_core::CoreCmd::ShowOnboardingTasks(want.0, want.1))
+    }
+    f.obt_shown = want
+    f.obt_ver = -1
+  }
+  // (only once it has tasks to show: an empty Router chat with none reads nothing more than before)
+  if shown && !self.plugins_opened && self.model.router_onboarding_tasks().is_some() {
+    self.plugins_opened = true
+    send(comma_core::CoreCmd::OpenPlugins)
+  }
+  let core = self.ports.core
+  let ver = core.version_onboarding_tasks()
+  if ver == f.obt_ver {
+    return
+  }
+  f.obt_ver = ver
+  // (the tasks of the workspace open, whether or not shown now: kept by the core for the topic last shown)
+  let (kws, klocale) = if f.obt_shown.0 != "" { f.obt_shown } else { (ws, suggestions_locale()) }
+  let next = if ws == "" || kws != ws {
+    None
+  } else {
+    match core.onboarding_tasks(kws, klocale) {
+      Some(v) => Some(onboarding_tasks_of(ws, v))
+      None => None
+    }
+  }
+  if next != f.obt_seen {
+    f.obt_seen = next
+    self.model_do(comma_app_state::AppAction::OnboardingTasksLoaded(next))
+  }
+}
+
+///|
+/// The desktop's computer context for `workspace` (`onboarding.reportComputerContext`): put by the core, the
+/// workspace's shown onboarding tasks read again once the server took it.
+pub fn Bridge::report_computer_context(self : Bridge, workspace : String, c : comma_protocol::ComputerContext) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::ReportComputerContext(workspace, c))
+}
+
+///|
+/// The workspace open now ("" none).
+pub fn Bridge::workspace_open(self : Bridge) -> String {
+  self.workspace_seen
+}

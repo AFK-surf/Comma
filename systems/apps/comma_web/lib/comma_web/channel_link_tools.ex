@@ -121,13 +121,31 @@ defmodule CommaWeb.ChannelLinkTools do
 
   @impl SalixIM.Ports.ChannelLinks
   def signal_bound(%{"tenant_id" => tenant_id, "group_id" => group_id} = bound) do
-    CapabilityRequests.complete_channel_link(group_id, tenant_id, "signal", %{
-      "peer" => get_in(bound, ["binding", "display_name"]) || get_in(bound, ["binding", "peer"])
-    })
+    _ =
+      CapabilityRequests.complete_channel_link(group_id, tenant_id, "signal", %{
+        "peer" => get_in(bound, ["binding", "display_name"]) || get_in(bound, ["binding", "peer"])
+      })
+
+    case signal_welcome_text(group_id, tenant_id) do
+      {:ok, text} -> {:ok, text}
+      :error -> :ok
+    end
   rescue
     error ->
       Logger.warning("channel link completion failed: #{Exception.message(error)}")
       :ok
+  end
+
+  defp signal_welcome_text(group_id, tenant_id) do
+    with {:ok, workspace} <- Workspaces.get_by_group(group_id),
+         true <- workspace["salix_tenant_id"] == tenant_id,
+         {:ok, user} <- Accounts.get_user(workspace["owner_user_id"]) do
+      {:ok, CommaWeb.IMOnboarding.signal_welcome(user, workspace)}
+    else
+      _ -> :error
+    end
+  rescue
+    _ -> :error
   end
 
   # ---- providers ----

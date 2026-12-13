@@ -5,7 +5,9 @@ import "updater"
 // A feed as scripts/gen-update-feed.mjs writes it (its test's first case), and the same with a delta from build 56.
 let made_feed : String = "{\n  \"version\": \"0.1.57\",\n  \"versionCode\": 57,\n  \"file\": \"comma-desktop-staging-57-x64-linux.tar.gz\",\n  \"sha256\": \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\n  \"size\": 3\n}\n"
 
-let made_feed_delta : String = "{\n  \"version\": \"0.1.57\",\n  \"versionCode\": 57,\n  \"file\": \"comma-desktop-staging-57-x64-linux.tar.gz\",\n  \"sha256\": \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\n  \"size\": 3,\n  \"deltas\": [\n    {\n      \"from\": 56,\n      \"file\": \"comma-desktop-staging-56-to-57-x64-linux.delta\",\n      \"sha256\": \"4f4a9410ffcdf895c4adb880659e9b5c0dd1f23a30790684340b3eaacb045398\",\n      \"size\": 5\n    }\n  ]\n}\n"
+let made_feed_delta_no_raw : String = "{\n  \"version\": \"0.1.57\",\n  \"versionCode\": 57,\n  \"file\": \"comma-desktop-staging-57-x64-linux.tar.gz\",\n  \"sha256\": \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\n  \"size\": 3,\n  \"deltas\": [\n    {\n      \"from\": 56,\n      \"file\": \"comma-desktop-staging-56-to-57-x64-linux.delta\",\n      \"sha256\": \"4f4a9410ffcdf895c4adb880659e9b5c0dd1f23a30790684340b3eaacb045398\",\n      \"size\": 5\n    }\n  ]\n}\n"
+
+let made_feed_delta : String = "{\n  \"version\": \"0.1.57\",\n  \"versionCode\": 57,\n  \"file\": \"comma-desktop-staging-57-x64-linux.tar.gz\",\n  \"sha256\": \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\n  \"size\": 3,\n  \"raw\": {\n    \"sha256\": \"4f4a9410ffcdf895c4adb880659e9b5c0dd1f23a30790684340b3eaacb045398\",\n    \"size\": 10240\n  },\n  \"deltas\": [\n    {\n      \"from\": 56,\n      \"file\": \"comma-desktop-staging-56-to-57-x64-linux.delta\",\n      \"sha256\": \"4f4a9410ffcdf895c4adb880659e9b5c0dd1f23a30790684340b3eaacb045398\",\n      \"size\": 5\n    }\n  ]\n}\n"
 
 test "release: the generator's feed is read whole by Invar's updater" {
   match updater::parse_release_feed(made_feed_delta) {
@@ -27,6 +29,10 @@ test "release: an older build downloads the newer one, a delta where one is from
   match updater::check_for_update(made_feed_delta, 56) {
     Ok(Some(a)) => debug_assert(a.is_delta && a.file == "comma-desktop-staging-56-to-57-x64-linux.delta" && a.from_version == 56, "the delta from 56")
     _ => debug_assert(false, "build 56 is offered its delta")
+  }
+  match updater::check_for_update(made_feed_delta_no_raw, 56) {
+    Ok(Some(a)) => debug_assert(!a.is_delta && a.file == "comma-desktop-staging-57-x64-linux.tar.gz", "delta without raw falls back to full release")
+    _ => debug_assert(false, "build 56 falls back to full release without raw")
   }
   match updater::check_for_update(made_feed_delta, 55) {
     Ok(Some(a)) => debug_assert(!a.is_delta && a.file == "comma-desktop-staging-57-x64-linux.tar.gz", "no delta from 55: the whole release")
@@ -115,8 +121,7 @@ test "release: About says the packed build's version" {
 
 test "release: a delta says it makes the raw artifact where the feed names one" {
   let raw_sha = "4f4a9410ffcdf895c4adb880659e9b5c0dd1f23a30790684340b3eaacb045398"
-  let with_raw = made_feed_delta.replace("  \"size\": 3,\n", "  \"size\": 3,\n  \"raw\": {\"sha256\": \"" + raw_sha + "\", \"size\": 10240},\n")
-  match (updater::parse_release_feed(with_raw), updater::check_for_update(with_raw, 56)) {
+  match (updater::parse_release_feed(made_feed_delta), updater::check_for_update(made_feed_delta, 56)) {
     (Ok(f), Ok(Some(a))) => {
       let j = delta_json("https://dl.example.com/f/", a, f)
       debug_assert(j.contains("\"url\":\"https://dl.example.com/f/comma-desktop-staging-56-to-57-x64-linux.delta\""), j)
@@ -124,7 +129,7 @@ test "release: a delta says it makes the raw artifact where the feed names one" 
     }
     _ => debug_assert(false, "the feed with raw is read")
   }
-  match (updater::parse_release_feed(made_feed_delta), updater::check_for_update(made_feed_delta, 56)) {
+  match (updater::parse_release_feed(made_feed_delta_no_raw), updater::check_for_update(made_feed_delta_no_raw, 56)) {
     (Ok(f), Ok(Some(a))) => {
       let j = delta_json("https://dl.example.com/f/", a, f)
       debug_assert(j.contains("\"makes_sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"makes_size\":3"), j)

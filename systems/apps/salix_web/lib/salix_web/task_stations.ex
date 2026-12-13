@@ -182,14 +182,17 @@ defmodule SalixWeb.TaskStations do
   end
 
   defp usable_device(scope, device_id) do
+    device_group =
+      SalixEnv.StillfailDevices.owner_group(scope.tenant_id, scope.group_id, device_id)
+
     with :ok <-
-           SalixStore.ComputeStation.admit_device(scope.tenant_id, scope.group_id, device_id),
+           SalixStore.ComputeStation.admit_device(scope.tenant_id, device_group, device_id),
          {:ok, %{"status" => "connected", "connector_run_id" => run} = device}
          when is_binary(run) and run != "" <-
-           Registry.get_device(scope.tenant_id, scope.group_id, device_id),
+           Registry.get_device(scope.tenant_id, device_group, device_id),
          {:ok, _owner} <-
            SalixEnv.StationConnection.authorize(
-             SalixStore.ComputeStation.connection(scope.tenant_id, scope.group_id, device)
+             SalixStore.ComputeStation.connection(scope.tenant_id, device_group, device)
            ),
          :ready <- SalixStore.StationReadiness.check(get_in(device, ["meta", "capabilities"])) do
       {:ok, device}

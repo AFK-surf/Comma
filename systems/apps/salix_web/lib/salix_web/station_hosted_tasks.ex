@@ -131,7 +131,9 @@ defmodule SalixWeb.StationHostedTasks do
   end
 
   defp online_run(tenant, group, device) do
-    case SalixEnv.Registry.get_device(tenant, group, device) do
+    device_group = SalixEnv.StillfailDevices.owner_group(tenant, group, device)
+
+    case SalixEnv.Registry.get_device(tenant, device_group, device) do
       {:ok, %{"status" => "connected", "connector_run_id" => run_id}}
       when is_binary(run_id) and run_id != "" ->
         run_id

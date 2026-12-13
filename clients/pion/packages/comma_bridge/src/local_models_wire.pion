@@ -320,8 +320,8 @@ fn guess_local_media_type(name : String) -> String {
   else { "application/octet-stream" }
 }
 
-fn Bridge::local_files_ready_for(self : Bridge, ws : String) -> Bool {
-  if ws == "" || self.is_team_workspace(ws) {
+pub fn Bridge::local_files_ready_for(self : Bridge, ws : String) -> Bool {
+  if ws == "" || !self.ports.core.workspace_local_computers(ws) {
     return false
   }
   match self.extra.local_models.on_local_files_ready {
@@ -453,8 +453,8 @@ pub fn Bridge::session_id(self : Bridge) -> String {
   self.ports.core.session_id()
 }
 
-pub fn Bridge::is_team_workspace(self : Bridge, ws : String) -> Bool {
-  self.ports.core.is_team_workspace(ws)
+pub fn Bridge::workspace_local_computers(self : Bridge, ws : String) -> Bool {
+  self.ports.core.workspace_local_computers(ws)
 }
 
 pub fn Bridge::local_models_loaded(self : Bridge, feed : comma_app_state::LocalModelsFeed) -> Unit {

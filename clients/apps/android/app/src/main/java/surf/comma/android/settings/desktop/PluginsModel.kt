@@ -223,11 +223,12 @@ internal class PluginsModel(val scope: WorkspaceScope, private val only: String?
         binding: String? = null,
         mode: String? = null,
         accountId: String? = null,
+        origin: String = "plugins",
     ): String? {
         if (!scope.current) return null
         val form = if (credential == null) null else configuration(plugin)
         val reauthorize = form?.reauthorize ?: (connection != null || binding != null)
-        val params = json("plugin" to plugin.id, "origin" to "plugins")
+        val params = json("plugin" to plugin.id, "origin" to origin)
         val key = form?.key ?: plugin.credentialKey
         if (key != null && credential != null) params.put("configValues", json(key to credential))
         form?.attemptId?.let { params.put("attemptId", it) }
@@ -285,6 +286,16 @@ internal class PluginsModel(val scope: WorkspaceScope, private val only: String?
 
     suspend fun checkAuthorization() {
         runCatching { scope.call("plugin.authorization.check", workspaceParameter = false) }
+    }
+
+    suspend fun cancel(plugin: Plugin) {
+        if (!scope.current) return
+        scope.perform("plugin.cancel", json("plugin" to plugin.id))
+        if (authorizationPlugin == plugin.id) {
+            authorizationUrl = null
+            authorizationPlugin = null
+            scope.changed()
+        }
     }
 
     suspend fun remove(plugin: Plugin) { scope.perform("plugin.uninstall", json("plugin" to plugin.id)) }

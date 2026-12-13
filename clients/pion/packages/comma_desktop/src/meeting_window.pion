@@ -68,7 +68,7 @@ pub struct RecorderFrame {
 /// middle, the card's middle while a menu is open, so the card stays under the pointer as the window grows for it.
 /// `clamp`: kept in the work area. The one place that says how big the window is beside its card and what of it takes
 /// the pointer.
-pub fn recorder_window_frame(center : (Double, Double), card : (Double, Double), menu : RecorderMenu, menu_laid : Option[(Double, Double)], area : (Double, Double, Double, Double), clamp : Bool) -> RecorderFrame {
+pub fn recorder_window_frame(center : (Double, Double), card : (Double, Double), menu : RecorderMenu, menu_laid : Option[(Double, Double)], area : (Double, Double, Double, Double), clamp : Bool, hit_card? : (Double, Double)) -> RecorderFrame {
   let m = comma_app::recorder_window_margin
   let (ax, ay, aw, ah) = area
   let least = fn(a : Double, b : Double) { if a < b { a } else { b } }
@@ -90,16 +90,53 @@ pub fn recorder_window_frame(center : (Double, Double), card : (Double, Double),
   let keep = fn(v : Double, lo : Double, size : Double, span : Double) {
     if !clamp || span <= 0.0 { v } else if v > lo + span - size { if lo + span - size < lo { lo } else { lo + span - size } } else if v < lo { lo } else { v }
   }
+  let inner_w = if w > m * 2.0 { w - m * 2.0 } else { 0.0 }
+  let inner_h = if h > m * 2.0 { h - m * 2.0 } else { 0.0 }
+  let hc = match hit_card {
+    Some(s) => s
+    None => card
+  }
+  let card_w = least(hc.0, inner_w)
+  let card_h = least(hc.1, inner_h)
+  let card_left = m + (inner_w - card_w) / 2.0
   let card_top = match menu {
-    RecorderMenu::Above => h - m - card.1
-    _ => m
+    RecorderMenu::Above => h - m - card_h
+    RecorderMenu::Below => m
+    RecorderMenu::Closed => m + (inner_h - card_h) / 2.0
+  }
+  let takes : Array[(Double, Double, Double, Double)] = []
+  if m > 0.0 {
+    if card_w > 0.0 && card_h > 0.0 {
+      takes.push((card_left, card_top, card_w, card_h))
+    }
+    let menu_span_w = least(if menu_w > card.0 { menu_w } else { card.0 }, inner_w)
+    let menu_left = m + (inner_w - menu_span_w) / 2.0
+    match menu {
+      RecorderMenu::Below => {
+        let menu_top = card_top + card_h
+        let menu_bottom = least(h - m, menu_top + room)
+        let menu_h = menu_bottom - menu_top
+        if menu_span_w > 0.0 && menu_h > 0.0 {
+          takes.push((menu_left, menu_top, menu_span_w, menu_h))
+        }
+      }
+      RecorderMenu::Above => {
+        let menu_bottom = card_top
+        let menu_top = if menu_bottom - room > m { menu_bottom - room } else { m }
+        let menu_h = menu_bottom - menu_top
+        if menu_span_w > 0.0 && menu_h > 0.0 {
+          takes.push((menu_left, menu_top, menu_span_w, menu_h))
+        }
+      }
+      RecorderMenu::Closed => ()
+    }
   }
   RecorderFrame::{
     x: keep(x0, ax, w, aw),
     y: keep(y0, ay, h, ah),
     w,
     h,
-    takes: if m > 0.0 { [(m, card_top, card.0, card.1)] } else { [] },
+    takes,
   }
 }
 
@@ -125,6 +162,7 @@ pub struct RecorderWindowPorts {
   pub open : (String) -> Int
   pub close : (Int) -> Unit
   pub set_frame : (Int, Double, Double, Double, Double) -> Unit
+  pub set_hit_rects : (Int, Array[(Double, Double, Double, Double)]) -> Unit
   // the work area of window `wid`'s screen, and of the screen under the pointer (x, y, w, h; 0s where unknown)
   pub work : (Int) -> (Double, Double, Double, Double)
   pub work_at_cursor : () -> (Double, Double, Double, Double)
@@ -140,6 +178,7 @@ pub fn recorder_window_ports() -> RecorderWindowPorts {
     open: fn(spec : String) { ui::window_open_here(spec) },
     close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
     set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { hostapi::window_set_frame(wid, x, y, w, h) },
+    set_hit_rects: fn(wid : Int, rects : Array[(Double, Double, Double, Double)]) { ui::window_set_hit_rects(wid, rects) },
     work: fn(wid : Int) { ui::screen_work_area(wid) },
     work_at_cursor: fn() { ui::screen_work_area_at_cursor() },
     reduced_motion: fn() { ui::reduced_motion() },
@@ -193,6 +232,9 @@ pub struct RecorderWindow {
   mut area : (Double, Double, Double, Double)
   // the state last seen (only its change puts the window back onto its screen)
   mut seen : (comma_app_state::MeetingRecorder, Bool)
+  mut hit_card : Option[(Double, Double)]
+  mut hit_rects_set : Bool
+  mut last_hit_rects : Array[(Double, Double, Double, Double)]
 }
 
 ///|
@@ -219,6 +261,9 @@ pub fn RecorderWindow::new(model : comma_app_state::AppModel, ports : RecorderWi
     stop_settle: fn() { () },
     area: (0.0, 0.0, 0.0, 0.0),
     seen: (comma_app_state::MeetingRecorder::NotRecording, false),
+    hit_card: None,
+    hit_rects_set: false,
+    last_hit_rects: [],
   }
 }
 
@@ -243,6 +288,7 @@ pub fn RecorderWindow::side(self : RecorderWindow) -> comma_app::RecorderWindowS
   comma_app::RecorderWindowSide::{
     drag: fn(kind : view::DragIs, dx : Double, dy : Double) { self.heard(n, fn() { self.dragged(kind, dx, dy) }) },
     card: fn(w : Double, h : Double, menu : Bool, menu_laid : Option[(Double, Double)]) { self.heard(n, fn() { self.card_told(w, h, menu, menu_laid) }) },
+    hit_card: fn(w : Double, h : Double) { self.heard(n, fn() { self.hit_card_told(w, h) }) },
     lies: fn() { self.lies.get() },
   }
 }
@@ -262,7 +308,35 @@ fn RecorderWindow::frame(self : RecorderWindow, clamp : Bool) -> RecorderFrame {
     Some(c) => c
     None => (0.0, 0.0)
   }
-  recorder_window_frame(center, self.fitted, self.menu, self.menu_laid, self.area, clamp)
+  match self.hit_card {
+    Some(hc) => recorder_window_frame(center, self.fitted, self.menu, self.menu_laid, self.area, clamp, hit_card=hc)
+    None => recorder_window_frame(center, self.fitted, self.menu, self.menu_laid, self.area, clamp)
+  }
+}
+
+fn RecorderWindow::sync_hit_rects(self : RecorderWindow, f : RecorderFrame) -> Unit {
+  if self.wid == 0 {
+    return
+  }
+  if !self.hit_rects_set || f.takes != self.last_hit_rects {
+    self.hit_rects_set = true
+    self.last_hit_rects = f.takes
+    (self.ports.set_hit_rects)(self.wid, f.takes)
+  }
+}
+
+fn RecorderWindow::hit_card_told(self : RecorderWindow, w : Double, h : Double) -> Unit {
+  if w <= 0.0 || h <= 0.0 {
+    return
+  }
+  let next = Some((w, h))
+  if self.hit_card == next {
+    return
+  }
+  self.hit_card = next
+  if self.wid != 0 {
+    self.sync_hit_rects(self.frame(true))
+  }
 }
 
 // (the window made as the frame says, kept on its screen if `clamp`: where it was kept to becomes its anchor)
@@ -276,6 +350,7 @@ fn RecorderWindow::apply(self : RecorderWindow, clamp : Bool) -> Unit {
   }
   let f = self.frame(clamp)
   (self.ports.set_frame)(self.wid, f.x, f.y, f.w, f.h)
+  self.sync_hit_rects(f)
   if clamp {
     let free = self.frame(false)
     match self.center {
@@ -298,6 +373,7 @@ fn RecorderWindow::open(self : RecorderWindow) -> Unit {
   self.told = false
   self.menu = RecorderMenu::Closed
   self.menu_laid = None
+  self.hit_card = None
   self.lies.set(view::Lies::Middle)
   self.fitted = self.card
   let f = self.frame(true)
@@ -324,11 +400,15 @@ fn RecorderWindow::ended(self : RecorderWindow) -> Unit {
   self.opening = 0
   self.wid = 0
   self.root = None
+  self.hit_card = None
+  self.hit_rects_set = false
+  self.last_hit_rects = []
 }
 
 // (closed: what it showed goes with it)
 fn RecorderWindow::close(self : RecorderWindow) -> Unit {
   if self.wid != 0 {
+    (self.ports.set_hit_rects)(self.wid, [])
     (self.ports.close)(self.wid)
   }
   self.ended()

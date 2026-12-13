@@ -2354,7 +2354,22 @@ pub fn person_task_rows(id : String, tasks : Array[TaskItem], metas : Array[Task
   }
   for c in collabs {
     if c.host == id || c.members.contains(id) {
-      out.push(PersonTaskRow::{ key: "member:" + c.id, together: true, title: c.title, bucket: None, waiting: c.invited, asked: false, at_ms: c.at_ms, word: "", action: "", actions: [], task_id: "", request: "", open: if c.invited { PersonOpen::PersonInbox } else { PersonOpen::PersonTask(c.task) } })
+      let can_leave = !c.invited
+      out.push(PersonTaskRow::{
+        key: "member:" + c.id,
+        together: true,
+        title: c.title,
+        bucket: None,
+        waiting: c.invited,
+        asked: false,
+        at_ms: c.at_ms,
+        word: "",
+        action: if can_leave { "leave" } else { "" },
+        actions: if can_leave { ["leave"] } else { [] },
+        task_id: if can_leave { c.task } else { "" },
+        request: c.id,
+        open: if c.invited { PersonOpen::PersonInbox } else { PersonOpen::PersonTask(c.task) },
+      })
     }
   }
   for r in incoming {

@@ -283,6 +283,31 @@ esac
     await fetchOpenDropKit(options);
     execFileSync(installed);
   }, 30_000);
+
+  it("compiles and passes macOS ScreenPointer hit-bounds regression test", () => {
+    const root = fixture();
+    const binary = join(root, "screen_pointer_bounds_test");
+    const source = resolve(
+      import.meta.dirname,
+      "../native/macos/ScreenPointer/test/screen_pointer_bounds_test.cc"
+    );
+    execFileSync("xcrun", [
+      "clang++",
+      "-std=c++20",
+      "-Wall",
+      "-Werror",
+      "-O2",
+      "-DNDEBUG",
+      "-framework",
+      "CoreGraphics",
+      source,
+      "-o",
+      binary,
+    ]);
+    expect(execFileSync(binary, { encoding: "utf8" })).toContain(
+      "screen_pointer_bounds_test: PASS"
+    );
+  });
 });
 
 describeMenuBarHost();

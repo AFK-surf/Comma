@@ -177,8 +177,7 @@ test "Edit in chat: the card's text staged as a tile, the words kept; × takes i
   t.type_text("abc")
   t.run_for(100.0)
   let edit = fn() {
-    let (ex, ey, ew, eh) = t.all(view::Role::Button, label=msg("home_review_edit_in_chat"))[0].rect
-    t.tap(ex + ew / 2.0, ey + eh / 2.0)
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageSnippet("home", "Look into it", "Linear", "linear", "https://linear.app/acme/issue/COMMA-2"))))
     t.run_for(300.0)
   }
   edit()

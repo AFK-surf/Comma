@@ -77,12 +77,14 @@ defmodule SalixEnv.StillfailDevices do
   The Group's still.fail devices: id, name (what its station called itself
   as it connected: its still.fail workspace and its own name; nil before it
   first connected), its still.fail workspace's id (nil before it first
-  connected), whether connected now, when last connected, and the models its
-  Tasks may run (`task_models`, by runtime).
+  connected), whether connected now, when last connected, whether shared from
+  another Group (`shared`, `source_group_id`), and the models its Tasks may
+  run (`task_models`, by runtime).
   """
   def list(group_id) when is_binary(group_id) do
-    with {:ok, devices} <- list_records(group_id) do
-      {:ok, Enum.map(devices, &public/1)}
+    with {:ok, entries} <- list_entries(group_id) do
+      {:ok,
+       Enum.map(entries, fn {device, source_group_id} -> public(device, source_group_id) end)}
     end
   end
 
@@ -98,25 +100,111 @@ defmodule SalixEnv.StillfailDevices do
   end
 
   @doc """
-  Exact single-device lookup for a still.fail station in `group_id`.
-  Checks the Postgres directory first, then verifies the authoritative Device
-  record with a single key read.
+  Exact single-device lookup for a still.fail station in `group_id` (owned or
+  shared). Checks the Postgres directory first, then verifies the authoritative
+  Device record under its owning Group with a single key read.
   """
   @spec get(String.t(), String.t()) :: {:ok, map()} | {:error, :not_found} | {:error, term()}
   def get(group_id, device_id) when is_binary(group_id) and is_binary(device_id) do
     with {:ok, tenant_id} <- tenant_for_group(group_id),
-         {:ok, true} <- StillfailStations.stillfail_device?(tenant_id, group_id, device_id),
-         {:ok, device} <- Registry.get_device(tenant_id, group_id, device_id),
+         {:ok, %StillfailStations.Station{source_group_id: source_group_id}} <-
+           StillfailStations.get_in_group(tenant_id, group_id, device_id),
+         owner_group = source_group_id || group_id,
+         {:ok, device} <- Registry.get_device(tenant_id, owner_group, device_id),
          true <- stillfail?(device) do
-      {:ok, public(device)}
+      {:ok, public(device, source_group_id)}
     else
-      {:ok, false} -> {:error, :not_found}
+      {:ok, nil} -> {:error, :not_found}
       false -> {:error, :not_found}
       {:error, _} = error -> error
     end
   end
 
   def get(_group_id, _device_id), do: {:error, :not_found}
+
+  @doc """
+  Resolves the owning Group of `(tenant_id, group_id, device_id)`. When
+  `group_id` holds a shared link to a still.fail station owned by another Group
+  in the same tenant, returns `source_group_id`; otherwise returns `group_id`.
+  """
+  @spec owner_group(String.t(), String.t(), String.t()) :: String.t()
+  def owner_group(tenant_id, group_id, device_id)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(device_id) do
+    case StillfailStations.owner_group(tenant_id, group_id, device_id) do
+      {:ok, owner} when is_binary(owner) and owner != "" -> owner
+      _ -> group_id
+    end
+  end
+
+  def owner_group(_tenant_id, group_id, _device_id), do: group_id
+
+  @doc """
+  Links `target_group_id` to an existing owned still.fail station `(tenant_id,
+  source_group_id, device_id)` in the same tenant, subject to the single-Swarm
+  station cap (`max: #{@swarm_stations}`).
+  """
+  @spec link_swarm_station(String.t(), String.t(), String.t(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def link_swarm_station(tenant_id, target_group_id, source_group_id, device_id)
+      when is_binary(tenant_id) and is_binary(target_group_id) and is_binary(source_group_id) and
+             is_binary(device_id) do
+    with {:ok, ^tenant_id} <- tenant_for_group(target_group_id),
+         {:ok, ^tenant_id} <- tenant_for_group(source_group_id),
+         {:ok, %StillfailStations.Station{source_group_id: nil}} <-
+           StillfailStations.get_in_group(tenant_id, source_group_id, device_id),
+         {:ok, device} <- Registry.get_device(tenant_id, source_group_id, device_id),
+         true <- stillfail?(device) || {:error, :not_found},
+         {:ok, _linked} <-
+           StillfailStations.link_shared(
+             tenant_id,
+             target_group_id,
+             source_group_id,
+             device_id,
+             get_in(device, ["meta", "stillfail_workspace"]),
+             max: @swarm_stations
+           ) do
+      {:ok, public(device, source_group_id)}
+    else
+      {:ok, %StillfailStations.Station{}} -> {:error, :source_not_owned}
+      {:ok, nil} -> {:error, :not_found}
+      {:ok, _other_tenant} -> {:error, :cross_tenant}
+      {:error, :source_not_found} -> {:error, :not_found}
+      {:error, _} = error -> error
+    end
+  end
+
+  def link_swarm_station(_tenant_id, _target_group_id, _source_group_id, _device_id),
+    do: {:error, :invalid_group_id}
+
+  @doc """
+  Bounded list of all owned (`source_group_id IS NULL`) still.fail stations
+  across `tenant_id`, hydrated with live Registry status and workspace metadata.
+  """
+  @spec list_tenant_owned(String.t(), keyword()) :: {:ok, [map()]} | {:error, term()}
+  def list_tenant_owned(tenant_id, opts \\ []) when is_binary(tenant_id) do
+    with {:ok, rows} <- StillfailStations.list_owned_by_tenant(tenant_id, opts) do
+      Enum.reduce_while(rows, {:ok, []}, fn row, {:ok, acc} ->
+        case Registry.get_device(tenant_id, row.group_id, row.device_id) do
+          {:ok, device} ->
+            if stillfail?(device) and not pending_unpaired?(row, device) do
+              {:cont, {:ok, [tenant_owned_item(row, device) | acc]}}
+            else
+              {:cont, {:ok, acc}}
+            end
+
+          {:error, :not_found} ->
+            {:cont, {:ok, acc}}
+
+          {:error, reason} ->
+            {:halt, {:error, reason}}
+        end
+      end)
+      |> case do
+        {:ok, items} -> {:ok, Enum.reverse(items)}
+        {:error, _} = error -> error
+      end
+    end
+  end
 
   @doc """
   Reads the Group's still.fail devices once and projects the metadata maps
@@ -298,32 +386,57 @@ defmodule SalixEnv.StillfailDevices do
   end
 
   @doc """
-  Removes one still.fail device of the Group, its credential and its
-  statistics: that station's connect stops, the Group's others stay.
+  Removes one still.fail station of the Group:
+    * for a shared link (`source_group_id != nil`), unlinks the row in this
+      Group only and leaves the owning Group's Device and credentials intact;
+    * for an owned station, removes its Device, credentials, index rows, and
+      cascades deletion of any shared links in other Groups.
   `{:error, :not_found}` for a device that is not one of them.
   """
   def remove(group_id, device_id) when is_binary(group_id) and is_binary(device_id) do
     with {:ok, tenant_id} <- tenant_for_group(group_id),
-         {:ok, device} <- Registry.get_device(tenant_id, group_id, device_id),
-         true <- stillfail?(device) || {:error, :not_found} do
-      ConnectorTokens.remove_device(device)
-    else
-      {:error, :not_found} -> {:error, :not_found}
-      {:error, _} = error -> error
+         {:ok, row} <- StillfailStations.get_in_group(tenant_id, group_id, device_id) do
+      case row do
+        %StillfailStations.Station{source_group_id: source} when is_binary(source) ->
+          case StillfailStations.remove_in_group(tenant_id, group_id, device_id) do
+            {:ok, _} -> :ok
+            {:error, _} = error -> error
+          end
+
+        _owned_or_unindexed ->
+          case Registry.get_device(tenant_id, group_id, device_id) do
+            {:ok, device} ->
+              if stillfail?(device) do
+                ConnectorTokens.remove_device(device)
+              else
+                {:error, :not_found}
+              end
+
+            {:error, :not_found} when not is_nil(row) ->
+              case StillfailStations.remove_in_group(tenant_id, group_id, device_id) do
+                {:ok, _} -> :ok
+                {:error, _} = error -> error
+              end
+
+            {:error, _} = error ->
+              error
+          end
+      end
     end
   end
 
   @doc """
-  Removes every still.fail device of the Group, its credentials, and its
-  statistics. Clears both PG-indexed rows (including stale PG rows whose S3
-  record is already gone) and any remaining non-sandbox still.fail devices in
-  S3 so uninstalling the plugin never leaves valid credentials behind.
+  Removes every still.fail station of the Group: shared links are only unlinked
+  (preserving their owning Group's Device), while owned stations have their
+  credentials, statistics, and any downstream shared links removed.
   """
   def remove_all(group_id) when is_binary(group_id) do
     with {:ok, tenant_id} <- tenant_for_group(group_id),
-         {:ok, pg_ids} <- StillfailStations.list_device_ids(tenant_id, group_id),
-         :ok <- remove_indexed_devices(tenant_id, group_id, pg_ids),
-         {:ok, extra_devices} <- list_unindexed_stillfail_devices(tenant_id, group_id, pg_ids) do
+         {:ok, rows} <- StillfailStations.list_stations(tenant_id, group_id),
+         :ok <- remove_indexed_stations(tenant_id, group_id, rows),
+         handled_ids = Enum.map(rows, & &1.device_id),
+         {:ok, extra_devices} <-
+           list_unindexed_stillfail_devices(tenant_id, group_id, handled_ids) do
       Enum.reduce_while(extra_devices, :ok, fn device, :ok ->
         case ConnectorTokens.remove_device(device) do
           :ok -> {:cont, :ok}
@@ -333,26 +446,37 @@ defmodule SalixEnv.StillfailDevices do
     end
   end
 
-  defp remove_indexed_devices(tenant_id, group_id, device_ids) do
-    Enum.reduce_while(device_ids, :ok, fn device_id, :ok ->
-      case Registry.get_device(tenant_id, group_id, device_id) do
-        {:ok, device} ->
-          if stillfail?(device) do
-            case ConnectorTokens.remove_device(device) do
-              :ok -> {:cont, :ok}
-              {:error, _} = error -> {:halt, error}
-            end
-          else
-            _ = StillfailStations.remove(device_id)
-            {:cont, :ok}
+  defp remove_indexed_stations(tenant_id, group_id, rows) do
+    Enum.reduce_while(rows, :ok, fn row, :ok ->
+      case row do
+        %StillfailStations.Station{source_group_id: source, device_id: device_id}
+        when is_binary(source) ->
+          case StillfailStations.remove_in_group(tenant_id, group_id, device_id) do
+            {:ok, _} -> {:cont, :ok}
+            {:error, :not_found} -> {:cont, :ok}
+            {:error, _} = error -> {:halt, error}
           end
 
-        {:error, :not_found} ->
-          _ = StillfailStations.remove(device_id)
-          {:cont, :ok}
+        %StillfailStations.Station{device_id: device_id} ->
+          case Registry.get_device(tenant_id, group_id, device_id) do
+            {:ok, device} ->
+              if stillfail?(device) do
+                case ConnectorTokens.remove_device(device) do
+                  :ok -> {:cont, :ok}
+                  {:error, _} = error -> {:halt, error}
+                end
+              else
+                _ = StillfailStations.remove_in_group(tenant_id, group_id, device_id)
+                {:cont, :ok}
+              end
 
-        {:error, _} = error ->
-          {:halt, error}
+            {:error, :not_found} ->
+              _ = StillfailStations.remove_in_group(tenant_id, group_id, device_id)
+              {:cont, :ok}
+
+            {:error, _} = error ->
+              {:halt, error}
+          end
       end
     end)
   end
@@ -434,18 +558,26 @@ defmodule SalixEnv.StillfailDevices do
   def stillfail?(device), do: get_in(device, ["meta", "device_kind"]) == "stillfail"
 
   defp list_records(group_id) do
-    with {:ok, tenant_id} <- tenant_for_group(group_id),
-         {:ok, device_ids} <- StillfailStations.list_device_ids(tenant_id, group_id) do
-      hydrate_candidates(tenant_id, group_id, device_ids)
+    with {:ok, entries} <- list_entries(group_id) do
+      {:ok, Enum.map(entries, &elem(&1, 0))}
     end
   end
 
-  defp hydrate_candidates(tenant_id, group_id, device_ids) do
-    Enum.reduce_while(device_ids, {:ok, []}, fn device_id, {:ok, acc} ->
-      case Registry.get_device(tenant_id, group_id, device_id) do
+  defp list_entries(group_id) do
+    with {:ok, tenant_id} <- tenant_for_group(group_id),
+         {:ok, rows} <- StillfailStations.list_stations(tenant_id, group_id) do
+      hydrate_candidates(tenant_id, group_id, rows)
+    end
+  end
+
+  defp hydrate_candidates(tenant_id, group_id, rows) do
+    Enum.reduce_while(rows, {:ok, []}, fn row, {:ok, acc} ->
+      owner_group = row.source_group_id || group_id
+
+      case Registry.get_device(tenant_id, owner_group, row.device_id) do
         {:ok, device} ->
           if stillfail?(device),
-            do: {:cont, {:ok, [device | acc]}},
+            do: {:cont, {:ok, [{device, row.source_group_id} | acc]}},
             else: {:cont, {:ok, acc}}
 
         {:error, :not_found} ->
@@ -488,7 +620,7 @@ defmodule SalixEnv.StillfailDevices do
     )
   end
 
-  defp public(device) do
+  defp public(device, source_group_id) do
     %{
       "id" => device["device_id"],
       "name" =>
@@ -498,11 +630,41 @@ defmodule SalixEnv.StillfailDevices do
       "workspace_id" => get_in(device, ["meta", "stillfail_workspace"]),
       "connected" => device["status"] == "connected",
       "connected_at" => device["connected_at"],
+      "shared" => is_binary(source_group_id),
+      "source_group_id" => source_group_id,
       "task_models" => task_models(get_in(device, ["meta", "capabilities", "task_models"])),
       "workspace" => workspace(get_in(device, ["meta", "capabilities", "stillfail_workspace"]))
     }
     |> maybe_put_owner_email(owner_email(device))
     |> maybe_put_owner_active_at(owner_active_at(device))
+  end
+
+  defp pending_unpaired?(row, device) do
+    device["status"] != "connected" and is_nil(device["connected_at"]) and
+      is_nil(get_in(device, ["meta", "stillfail_workspace"])) and is_nil(row.workspace_id)
+  end
+
+  defp tenant_owned_item(row, device) do
+    ws = workspace(get_in(device, ["meta", "capabilities", "stillfail_workspace"]))
+
+    station_name =
+      (ws && ws["station"]) ||
+        if(device["connected_at"],
+          do: device["display_name"] || get_in(device, ["meta", "name"])
+        )
+
+    %{
+      "group_id" => row.group_id,
+      "device_id" => device["device_id"],
+      "workspace_id" => get_in(device, ["meta", "stillfail_workspace"]) || row.workspace_id,
+      "workspace_name" => (ws && ws["name"]) || station_name,
+      "station_name" => station_name,
+      "connected" => device["status"] == "connected",
+      "connected_at" => device["connected_at"],
+      "last_seen_at" => device["last_seen_at"] || device["connected_at"],
+      "workspace" => ws,
+      "task_models" => task_models(get_in(device, ["meta", "capabilities", "task_models"]))
+    }
   end
 
   defp display_name_of(device) do

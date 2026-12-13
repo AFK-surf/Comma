@@ -185,11 +185,90 @@ pub fn is_internal_app_event(event_type : String) -> Bool {
 }
 
 ///|
+/// The desktop app targeted by Point-to-Ask (`metadata.screen_context.app`), for display only.
+#derive(Eq)
+pub struct ScreenApp {
+  pub bundle_id : String
+  pub name : String
+}
+
+///|
+/// Extracts `ScreenApp` from a `screen_context` JSON object when both `app.bundle_id` and `app.name` are non-empty strings.
+pub fn screen_app_from_json(screen_context : json::Json) -> Option[ScreenApp] {
+  match screen_context.get("app") {
+    Some(app) => {
+      let bundle_id = match app.get_str("bundle_id") {
+        Some(s) => s.trim().to_string()
+        None => ""
+      }
+      let name = match app.get_str("name") {
+        Some(s) => s.trim().to_string()
+        None => ""
+      }
+      if bundle_id != "" && name != "" {
+        Some(ScreenApp::{ bundle_id, name })
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+///|
 /// Whether a SalixMessage was relayed from a platform (`platform_message`; conversationChannel.ts `platformSource`).
 pub fn SalixMessage::from_platform(self : SalixMessage) -> Bool {
   match self.raw.get("platform_message") {
     Some(json::Json::Null) | None => false
     Some(_) => true
+  }
+}
+
+///|
+/// External chat platform name (`platform_message.provider`), when present and non-empty.
+pub fn SalixMessage::platform_source(self : SalixMessage) -> Option[String] {
+  match self.raw.get("platform_message") {
+    Some(pm) =>
+      match pm.get_str("provider") {
+        Some(s) => {
+          let t = s.trim().to_string()
+          if t != "" { Some(t) } else { None }
+        }
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+/// Comma client source (`metadata.client_source`), when present and non-empty.
+pub fn SalixMessage::client_source(self : SalixMessage) -> Option[String] {
+  match self.raw.get("metadata") {
+    Some(meta) =>
+      match meta.get_str("client_source") {
+        Some(s) => {
+          let t = s.trim().to_string()
+          if t != "" { Some(t) } else { None }
+        }
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+/// Point-to-Ask source desktop app (`metadata.screen_context.app`) for user messages not relayed from a platform.
+pub fn SalixMessage::screen_app(self : SalixMessage) -> Option[ScreenApp] {
+  if !self.is_effective_user() || self.from_platform() {
+    return None
+  }
+  match self.raw.get("metadata") {
+    Some(meta) =>
+      match meta.get("screen_context") {
+        Some(sc) => screen_app_from_json(sc)
+        None => None
+      }
+    None => None
   }
 }
 

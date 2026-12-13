@@ -88,7 +88,7 @@ test "review snapshots: unconfirmed send still retains registered window" {
   debug_assert(!ls_fs_exists(crash_cfg), "Start removes leftover ws-*.json")
   events.clear()
 
-  let _ = st.connector.admit_workspace("ws_1", false, 1000L)
+  let _ = st.connector.admit_workspace("ws_1", 1000L)
   let status_p = connector_instance_status_path(tmp + "/station", "ws_1")
   // Connecting or v1 status must NOT mark local files ready
   let _ = fs_write_atomic(

@@ -1,0 +1,1086 @@
+// In-memory metadata for Lane F's hot file pool and recent working set.
+// 1:1 with `clients/apps/electron/src/main/proactivity/hot-file-pool.ts` and `working-set.ts`.
+// T0 requires evidence of user intent; T1 may also rank passive observations.
+
+pub let HOT_POOL_MAX_AGE_MS : Int64 = 1209600000L // 14 days
+pub let HOT_POOL_MAX_ENTRIES : Int = 2000
+pub let HOT_POOL_MAX_BYTES : Int = 2097152 // 2 MiB
+pub let HOT_POOL_MAX_PATH_BYTES : Int = 512
+pub let HOT_POOL_MAX_NAME_BYTES : Int = 160
+pub let HOT_POOL_MAX_EDGES : Int = 5
+pub let HOT_POOL_MAX_EDGE_BYTES : Int = 96
+pub let HOT_POOL_MAX_CONTEXT_BYTES : Int = 160
+pub let ENTRY_OVERHEAD_BYTES : Int = 192
+
+pub let RECALL_POOL_MAX_ENTRIES : Int = 800
+pub let RECALL_POOL_MAX_BYTES : Int = 1048576 // 1 MiB
+
+pub let WORKING_SET_MAX_ENTRIES : Int = 256
+pub let WORKING_SET_MAX_KEY_BYTES : Int = 1024
+pub let WORKING_SET_RETENTION_MS : Int64 = 86400000L // 24 hours
+pub let WORKING_SET_MAX_LINKS : Int = 8
+
+#derive(Eq)
+pub enum HotFileSource {
+  Screenshot
+  ClipboardFileUrl
+  DownloadComplete
+  CommaAttachment
+  AxDocument
+  UserDirWrite
+  SpotlightRecent
+}
+
+#derive(Eq)
+pub enum HotFileTier {
+  T0
+  T1
+}
+
+pub fn hot_file_source_str(source : HotFileSource) -> String {
+  match source {
+    HotFileSource::Screenshot => "screenshot"
+    HotFileSource::ClipboardFileUrl => "clipboard_file_url"
+    HotFileSource::DownloadComplete => "download_complete"
+    HotFileSource::CommaAttachment => "comma_attachment"
+    HotFileSource::AxDocument => "ax_document"
+    HotFileSource::UserDirWrite => "user_dir_write"
+    HotFileSource::SpotlightRecent => "spotlight_recent"
+  }
+}
+
+pub fn hot_file_source_parse(s : String) -> Option[HotFileSource] {
+  match s {
+    "screenshot" => Some(HotFileSource::Screenshot)
+    "clipboard_file_url" => Some(HotFileSource::ClipboardFileUrl)
+    "download_complete" => Some(HotFileSource::DownloadComplete)
+    "comma_attachment" => Some(HotFileSource::CommaAttachment)
+    "ax_document" => Some(HotFileSource::AxDocument)
+    "user_dir_write" => Some(HotFileSource::UserDirWrite)
+    "spotlight_recent" => Some(HotFileSource::SpotlightRecent)
+    _ => None
+  }
+}
+
+pub fn t0_sources() -> Array[HotFileSource] {
+  [
+    HotFileSource::Screenshot,
+    HotFileSource::ClipboardFileUrl,
+    HotFileSource::DownloadComplete,
+    HotFileSource::CommaAttachment,
+  ]
+}
+
+pub fn t1_sources() -> Array[HotFileSource] {
+  [
+    HotFileSource::AxDocument,
+    HotFileSource::UserDirWrite,
+    HotFileSource::SpotlightRecent,
+  ]
+}
+
+pub fn tier_of_source(source : HotFileSource) -> HotFileTier {
+  match source {
+    HotFileSource::Screenshot
+    | HotFileSource::ClipboardFileUrl
+    | HotFileSource::DownloadComplete
+    | HotFileSource::CommaAttachment => HotFileTier::T0
+    HotFileSource::AxDocument
+    | HotFileSource::UserDirWrite
+    | HotFileSource::SpotlightRecent => HotFileTier::T1
+  }
+}
+
+// `HotFileStat` is defined in `proactivity_paste.pion` (`{ inode_key, mtime_ms, size_bytes }`).
+
+pub struct HotFile {
+  pub mut direct_path : Bool
+  pub path : String
+  pub file_name : String
+  pub ext : String
+  pub tier : HotFileTier
+  pub sources : Array[HotFileSource]
+  pub first_seen_ms : Int64
+  pub last_seen_ms : Int64
+  pub t0_seen_ms : Option[Int64]
+  pub source_edges : Array[String]
+  pub mut stat : Option[HotFileStat]
+  pub mut recommended : Bool
+  pub opened_at_ms : Option[Int64]
+  pub mut modified_at_ms : Option[Int64]
+  pub mut context : Option[String]
+}
+
+#derive(Eq)
+pub enum HotFileRejection {
+  NotAbsolute
+  TooLong
+  ExcludedDirectory
+  Hidden
+  PartialOrInstaller
+}
+
+pub fn hot_file_rejection_str(r : HotFileRejection) -> String {
+  match r {
+    HotFileRejection::NotAbsolute => "not_absolute"
+    HotFileRejection::TooLong => "too_long"
+    HotFileRejection::ExcludedDirectory => "excluded_directory"
+    HotFileRejection::Hidden => "hidden"
+    HotFileRejection::PartialOrInstaller => "partial_or_installer"
+  }
+}
+
+pub struct HotFileAdmission {
+  pub path : String
+  pub source : HotFileSource
+  pub source_edge : Option[String]
+  pub opened_at_ms : Option[Int64]
+  pub modified_at_ms : Option[Int64]
+  pub context : Option[String]
+  pub allowed_temp_dir : Option[String]
+}
+
+pub fn HotFileAdmission::new(
+  path : String,
+  source : HotFileSource,
+  source_edge~ : Option[String] = None,
+  opened_at_ms~ : Option[Int64] = None,
+  modified_at_ms~ : Option[Int64] = None,
+  context~ : Option[String] = None,
+  allowed_temp_dir~ : Option[String] = None,
+) -> HotFileAdmission {
+  HotFileAdmission::{
+    path,
+    source,
+    source_edge,
+    opened_at_ms,
+    modified_at_ms,
+    context,
+    allowed_temp_dir,
+  }
+}
+
+pub enum HotFileAdmitResult {
+  Admitted(HotFile)
+  Rejected(HotFileRejection)
+}
+
+pub struct HotFilePoolStats {
+  pub entries : Int
+  pub bytes : Int
+  pub t0_entries : Int
+  pub t1_entries : Int
+}
+
+// --- UTF-8 & POSIX path helpers (shared across Wave 3B proactivity modules) ---
+
+pub fn proactivity_utf8_bytes(s : String) -> Int {
+  s.to_bytes().length()
+}
+
+pub fn proactivity_ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let n = b.length()
+  let out = Bytes::new(n)
+  for i in 0..<n {
+    let c = b[i].to_int() & 0xFF
+    if c >= 65 && c <= 90 {
+      out[i] = (c + 32).to_byte()
+    } else {
+      out[i] = b[i]
+    }
+  }
+  out.to_string()
+}
+
+fn proactivity_utf8_step(b : Bytes, i : Int, n : Int) -> (Int, Int) {
+  let c0 = b[i].to_int() & 0xFF
+  if c0 < 0x80 {
+    return (c0, 1)
+  }
+  if c0 >= 0xC2 && c0 <= 0xDF && i + 1 < n {
+    let c1 = b[i + 1].to_int() & 0xFF
+    if (c1 & 0xC0) == 0x80 {
+      let cp = ((c0 & 0x1F) << 6) | (c1 & 0x3F)
+      return (cp, 2)
+    }
+  }
+  if c0 >= 0xE0 && c0 <= 0xEF && i + 2 < n {
+    let c1 = b[i + 1].to_int() & 0xFF
+    let c2 = b[i + 2].to_int() & 0xFF
+    if (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 {
+      let cp = ((c0 & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F)
+      return (cp, 3)
+    }
+  }
+  if c0 >= 0xF0 && c0 <= 0xF4 && i + 3 < n {
+    let c1 = b[i + 1].to_int() & 0xFF
+    let c2 = b[i + 2].to_int() & 0xFF
+    let c3 = b[i + 3].to_int() & 0xFF
+    if (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80 {
+      let cp = ((c0 & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F)
+      return (cp, 4)
+    }
+  }
+  (0xFFFD, 1)
+}
+
+fn proactivity_json_char_bytes(cp : Int, utf8_len : Int) -> Int {
+  if cp == 34 || cp == 92 || cp == 8 || cp == 12 || cp == 10 || cp == 13 || cp == 9 {
+    2
+  } else if cp < 32 {
+    6
+  } else {
+    utf8_len
+  }
+}
+
+/// UTF-8 codepoint-safe truncation respecting both raw UTF-8 byte budget and optional JSON-escaped wire byte budget.
+pub fn clip_bytes(text : String, max_bytes : Int, json_bytes~ : Int = -1) -> String {
+  let b = text.to_bytes()
+  let n = b.length()
+  if json_bytes < 0 && n <= max_bytes {
+    return text
+  }
+  let mut rem_bytes = max_bytes
+  let mut rem_json = json_bytes
+  let mut i = 0
+  let mut end = 0
+  while i < n {
+    let (cp, step) = proactivity_utf8_step(b, i, n)
+    rem_bytes = rem_bytes - step
+    if json_bytes >= 0 {
+      rem_json = rem_json - proactivity_json_char_bytes(cp, step)
+    }
+    if rem_bytes < 0 || (json_bytes >= 0 && rem_json < 0) {
+      break
+    }
+    i = i + step
+    end = i
+  }
+  if end == n {
+    return text
+  }
+  let out = Bytes::new(end)
+  for j in 0..<end {
+    out[j] = b[j]
+  }
+  out.to_string()
+}
+
+/// POSIX basename matching Node `path.basename` for macOS paths.
+pub fn proactivity_basename(path : String) -> String {
+  let b = path.to_bytes()
+  let mut end = b.length()
+  while end > 0 && (b[end - 1].to_int() & 0xFF) == 47 {
+    end = end - 1
+  }
+  if end == 0 {
+    return ""
+  }
+  let mut start = end
+  while start > 0 && (b[start - 1].to_int() & 0xFF) != 47 {
+    start = start - 1
+  }
+  let len = end - start
+  let out = Bytes::new(len)
+  for i in 0..<len {
+    out[i] = b[start + i]
+  }
+  out.to_string()
+}
+
+/// POSIX dirname matching Node `path.dirname` for macOS paths.
+pub fn proactivity_dirname(path : String) -> String {
+  let b = path.to_bytes()
+  let n = b.length()
+  if n == 0 {
+    return "."
+  }
+  let mut end = n
+  while end > 1 && (b[end - 1].to_int() & 0xFF) == 47 {
+    end = end - 1
+  }
+  let mut slash = end - 1
+  while slash >= 0 && (b[slash].to_int() & 0xFF) != 47 {
+    slash = slash - 1
+  }
+  if slash < 0 {
+    return "."
+  }
+  while slash > 0 && (b[slash - 1].to_int() & 0xFF) == 47 {
+    slash = slash - 1
+  }
+  if slash == 0 {
+    return "/"
+  }
+  let out = Bytes::new(slash)
+  for i in 0..<slash {
+    out[i] = b[i]
+  }
+  out.to_string()
+}
+
+/// POSIX extname matching Node `path.extname` (including leading `.`, or `""`).
+pub fn proactivity_extname(name : String) -> String {
+  let base = proactivity_basename(name)
+  let b = base.to_bytes()
+  let n = b.length()
+  if n <= 1 {
+    return ""
+  }
+  let mut dot = n - 1
+  while dot > 0 {
+    if (b[dot].to_int() & 0xFF) == 46 {
+      break
+    }
+    dot = dot - 1
+  }
+  if dot <= 0 {
+    return ""
+  }
+  let len = n - dot
+  let out = Bytes::new(len)
+  for i in 0..<len {
+    out[i] = b[dot + i]
+  }
+  out.to_string()
+}
+
+fn is_excluded_segment(seg : String) -> Bool {
+  seg == "node_modules" ||
+    seg == ".git" ||
+    seg == "target" ||
+    seg == "build" ||
+    seg == "dist" ||
+    seg == "DerivedData" ||
+    seg == ".cache"
+}
+
+fn is_excluded_download_ext(ext_lower : String) -> Bool {
+  ext_lower == ".crdownload" ||
+    ext_lower == ".part" ||
+    ext_lower == ".download" ||
+    ext_lower == ".dmg" ||
+    ext_lower == ".pkg" ||
+    ext_lower == ".tmp"
+}
+
+pub fn hot_file_rejection(
+  path : String,
+  home_directory : String,
+  tmp_directories : Array[String],
+  allowed_temp_dir~ : Option[String] = None,
+) -> Option[HotFileRejection] {
+  if !path.starts_with("/") {
+    return Some(HotFileRejection::NotAbsolute)
+  }
+  let name = proactivity_basename(path)
+  if proactivity_utf8_bytes(path) > HOT_POOL_MAX_PATH_BYTES ||
+    proactivity_utf8_bytes(name) > HOT_POOL_MAX_NAME_BYTES {
+    return Some(HotFileRejection::TooLong)
+  }
+  let caches = home_directory + "/Library/Caches"
+  let clip_ok = match allowed_temp_dir {
+    Some(dir) => proactivity_dirname(path) == dir && proactivity_ascii_lower(proactivity_extname(name)) == ".png"
+    None => false
+  }
+  let roots : Array[String] = []
+  for d in tmp_directories {
+    roots.push(d)
+  }
+  roots.push("/tmp")
+  roots.push("/private/tmp")
+  roots.push("/var/folders")
+  roots.push("/private/var/folders")
+  roots.push(caches)
+  for root in roots {
+    if clip_ok && root != caches {
+      continue
+    }
+    if path == root || path.starts_with(root + "/") {
+      return Some(HotFileRejection::ExcludedDirectory)
+    }
+  }
+  if path.contains("/Library/Caches/") ||
+    (!clip_ok &&
+      path.contains("/Library/Containers/") &&
+      (path.contains("/Data/tmp/") || path.contains("/Data/Temp/"))) {
+    return Some(HotFileRejection::ExcludedDirectory)
+  }
+  let segments : Array[String] = []
+  for part in path.split("/") {
+    let seg = part.to_string()
+    if seg != "" {
+      segments.push(seg)
+    }
+  }
+  let seg_count = segments.length()
+  if seg_count > 1 {
+    for i in 0..<(seg_count - 1) {
+      if is_excluded_segment(segments[i]) {
+        return Some(HotFileRejection::ExcludedDirectory)
+      }
+    }
+  }
+  for seg in segments {
+    if seg.starts_with(".") {
+      return Some(HotFileRejection::Hidden)
+    }
+  }
+  if is_excluded_download_ext(proactivity_ascii_lower(proactivity_extname(name))) {
+    return Some(HotFileRejection::PartialOrInstaller)
+  }
+  None
+}
+
+fn hot_file_entry_bytes(entry : HotFile) -> Int {
+  let mut total = ENTRY_OVERHEAD_BYTES +
+    proactivity_utf8_bytes(entry.path) +
+    proactivity_utf8_bytes(entry.file_name)
+  match entry.context {
+    Some(ctx) => total = total + proactivity_utf8_bytes(ctx)
+    None => ()
+  }
+  for edge in entry.source_edges {
+    total = total + proactivity_utf8_bytes(edge)
+  }
+  total
+}
+
+fn array_has_source(xs : Array[HotFileSource], target : HotFileSource) -> Bool {
+  for s in xs {
+    if s == target {
+      return true
+    }
+  }
+  false
+}
+
+fn array_has_string(xs : Array[String], target : String) -> Bool {
+  for s in xs {
+    if s == target {
+      return true
+    }
+  }
+  false
+}
+
+fn order_remove(order : Array[String], key : String) -> Unit {
+  let mut idx = -1
+  for i in 0..<order.length() {
+    if order[i] == key {
+      idx = i
+      break
+    }
+  }
+  if idx >= 0 {
+    let _ = order.remove(idx)
+  }
+}
+
+pub struct HotFilePool {
+  now_ms : () -> Int64
+  home_directory : String
+  tmp_directories : Array[String]
+  max_entries : Int
+  max_bytes : Int
+  // Least-recently-seen first; refresh by removing and re-appending.
+  order : Array[String]
+  entries_map : Map[String, HotFile]
+  mut total_bytes : Int
+}
+
+pub fn HotFilePool::new(
+  now_ms : () -> Int64,
+  home_directory : String,
+  tmp_directories~ : Array[String] = [],
+  max_entries~ : Int = HOT_POOL_MAX_ENTRIES,
+  max_bytes~ : Int = HOT_POOL_MAX_BYTES,
+) -> HotFilePool {
+  HotFilePool::{
+    now_ms,
+    home_directory,
+    tmp_directories,
+    max_entries,
+    max_bytes,
+    order: [],
+    entries_map: Map::new(),
+    total_bytes: 0,
+  }
+}
+
+pub fn HotFilePool::size(self : HotFilePool) -> Int {
+  self.order.length()
+}
+
+pub fn HotFilePool::bytes(self : HotFilePool) -> Int {
+  self.total_bytes
+}
+
+pub fn HotFilePool::stats(self : HotFilePool) -> HotFilePoolStats {
+  self.expire((self.now_ms)())
+  let mut t0 = 0
+  let mut t1 = 0
+  for p in self.order {
+    match self.entries_map.get(p) {
+      Some(e) =>
+        match e.tier {
+          HotFileTier::T0 => t0 = t0 + 1
+          HotFileTier::T1 => t1 = t1 + 1
+        }
+      None => ()
+    }
+  }
+  HotFilePoolStats::{
+    entries: self.order.length(),
+    bytes: self.total_bytes,
+    t0_entries: t0,
+    t1_entries: t1,
+  }
+}
+
+fn HotFilePool::remove_internal(self : HotFilePool, path : String) -> Unit {
+  match self.entries_map.get(path) {
+    Some(entry) => {
+      self.entries_map.remove(path)
+      order_remove(self.order, path)
+      self.total_bytes = self.total_bytes - hot_file_entry_bytes(entry)
+    }
+    None => ()
+  }
+}
+
+fn HotFilePool::evict_overflow(self : HotFilePool) -> Unit {
+  while self.order.length() > self.max_entries || self.total_bytes > self.max_bytes {
+    if self.order.length() == 0 {
+      break
+    }
+    let oldest = self.order[0]
+    self.remove_internal(oldest)
+  }
+}
+
+fn HotFilePool::expire(self : HotFilePool, now : Int64) -> Unit {
+  while self.order.length() > 0 {
+    let oldest = self.order[0]
+    match self.entries_map.get(oldest) {
+      Some(entry) => {
+        if now - entry.last_seen_ms <= HOT_POOL_MAX_AGE_MS {
+          break
+        }
+        self.remove_internal(oldest)
+      }
+      None => {
+        let _ = self.order.remove(0)
+      }
+    }
+  }
+}
+
+fn HotFilePool::insert_internal(self : HotFilePool, entry : HotFile) -> Unit {
+  self.order.push(entry.path)
+  self.entries_map.set(entry.path, entry)
+  self.total_bytes = self.total_bytes + hot_file_entry_bytes(entry)
+  self.evict_overflow()
+}
+
+pub fn HotFilePool::admit(self : HotFilePool, admission : HotFileAdmission) -> HotFileAdmitResult {
+  match hot_file_rejection(
+    admission.path,
+    self.home_directory,
+    self.tmp_directories,
+    allowed_temp_dir=admission.allowed_temp_dir,
+  ) {
+    Some(rej) => return HotFileAdmitResult::Rejected(rej)
+    None => ()
+  }
+  let now = (self.now_ms)()
+  self.expire(now)
+  let tier = tier_of_source(admission.source)
+  let existing = self.entries_map.get(admission.path)
+  let edge = match admission.source_edge {
+    Some(e) =>
+      if e != "" {
+        Some(clip_bytes(e, HOT_POOL_MAX_EDGE_BYTES))
+      } else {
+        None
+      }
+    None => None
+  }
+  let opened : Option[Int64] = match admission.source {
+    HotFileSource::AxDocument => Some(now)
+    _ =>
+      match admission.opened_at_ms {
+        Some(ms) => Some(if ms < now { ms } else { now })
+        None => None
+      }
+  }
+  if existing is Some(_) {
+    self.remove_internal(admission.path)
+  }
+  let file_name = match existing {
+    Some(e) => e.file_name
+    None => proactivity_basename(admission.path)
+  }
+  let ext = match existing {
+    Some(e) => e.ext
+    None => {
+      let raw_ext = proactivity_extname(file_name)
+      if raw_ext.starts_with(".") {
+        proactivity_ascii_lower(raw_ext.slice(1, raw_ext.length()).to_string())
+      } else {
+        ""
+      }
+    }
+  }
+  let merged_tier = match existing {
+    Some(e) => if e.tier == HotFileTier::T0 { HotFileTier::T0 } else { tier }
+    None => tier
+  }
+  let sources : Array[HotFileSource] = []
+  match existing {
+    Some(e) => {
+      for s in e.sources {
+        sources.push(s)
+      }
+    }
+    None => ()
+  }
+  if !array_has_source(sources, admission.source) {
+    sources.push(admission.source)
+  }
+  let source_edges : Array[String] = []
+  match existing {
+    Some(e) => {
+      for ed in e.source_edges {
+        source_edges.push(ed)
+      }
+    }
+    None => ()
+  }
+  match edge {
+    Some(ed) =>
+      if !array_has_string(source_edges, ed) {
+        source_edges.push(ed)
+        while source_edges.length() > HOT_POOL_MAX_EDGES {
+          let _ = source_edges.remove(0)
+        }
+      }
+    None => ()
+  }
+  let first_seen_ms = match existing {
+    Some(e) => e.first_seen_ms
+    None => now
+  }
+  let t0_seen_ms = match tier {
+    HotFileTier::T0 => Some(now)
+    HotFileTier::T1 =>
+      match existing {
+        Some(e) => e.t0_seen_ms
+        None => None
+      }
+  }
+  // A new T0 event may replace a file at the same path; probe its identity again.
+  let stat = match tier {
+    HotFileTier::T0 => None
+    HotFileTier::T1 =>
+      match existing {
+        Some(e) => e.stat
+        None => None
+      }
+  }
+  let recommended = match existing {
+    Some(e) => e.recommended
+    None => false
+  }
+  let direct_path = match existing {
+    Some(e) => e.direct_path
+    None => false
+  }
+  let prev_open = match existing {
+    Some(e) => e.opened_at_ms
+    None => None
+  }
+  let merged_open = match (prev_open, opened) {
+    (prev, None) => prev
+    (None, Some(o)) => Some(o)
+    (Some(p), Some(o)) => Some(if p > o { p } else { o })
+  }
+  let merged_modified = match admission.modified_at_ms {
+    Some(m) => Some(m)
+    None =>
+      match existing {
+        Some(e) => e.modified_at_ms
+        None => None
+      }
+  }
+  let merged_context : Option[String] = match admission.context {
+    Some(c) => {
+      let trimmed = c.trim().to_string()
+      if trimmed != "" {
+        Some(clip_bytes(trimmed, HOT_POOL_MAX_CONTEXT_BYTES))
+      } else {
+        match existing {
+          Some(e) => e.context
+          None => None
+        }
+      }
+    }
+    None =>
+      match existing {
+        Some(e) => e.context
+        None => None
+      }
+  }
+  let entry = HotFile::{
+    direct_path,
+    path: admission.path,
+    file_name,
+    ext,
+    tier: merged_tier,
+    sources,
+    first_seen_ms,
+    last_seen_ms: now,
+    t0_seen_ms,
+    source_edges,
+    stat,
+    recommended,
+    opened_at_ms: merged_open,
+    modified_at_ms: merged_modified,
+    context: merged_context,
+  }
+  self.insert_internal(entry)
+  HotFileAdmitResult::Admitted(entry)
+}
+
+pub fn HotFilePool::get(self : HotFilePool, path : String) -> Option[HotFile] {
+  match self.entries_map.get(path) {
+    Some(entry) => {
+      if (self.now_ms)() - entry.last_seen_ms > HOT_POOL_MAX_AGE_MS {
+        self.remove_internal(path)
+        return None
+      }
+      Some(entry)
+    }
+    None => None
+  }
+}
+
+/// Returns entries ordered most-recently-seen first.
+pub fn HotFilePool::entries(self : HotFilePool) -> Array[HotFile] {
+  self.expire((self.now_ms)())
+  let out : Array[HotFile] = []
+  let n = self.order.length()
+  let mut i = n - 1
+  while i >= 0 {
+    match self.entries_map.get(self.order[i]) {
+      Some(e) => out.push(e)
+      None => ()
+    }
+    i = i - 1
+  }
+  out
+}
+
+pub fn HotFilePool::set_stat(self : HotFilePool, path : String, stat : Option[HotFileStat]) -> Unit {
+  match self.entries_map.get(path) {
+    Some(entry) => {
+      entry.stat = stat
+      match stat {
+        Some(s) => entry.modified_at_ms = Some(s.mtime_ms)
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
+/// Finds an existing pool entry with the same inode key (for rename/hardlink deduplication).
+pub fn HotFilePool::find_by_inode(self : HotFilePool, inode_key : String) -> Option[HotFile] {
+  self.expire((self.now_ms)())
+  let mut i = self.order.length() - 1
+  while i >= 0 {
+    match self.entries_map.get(self.order[i]) {
+      Some(e) =>
+        match e.stat {
+          Some(s) =>
+            if s.inode_key == inode_key {
+              return Some(e)
+            }
+          None => ()
+        }
+      None => ()
+    }
+    i = i - 1
+  }
+  None
+}
+
+/// Removes stale older entries sharing the same inode key as `keep_path`.
+pub fn HotFilePool::dedup_inode(self : HotFilePool, keep_path : String, inode_key : String) -> Int {
+  let stale : Array[String] = []
+  for p in self.order {
+    if p == keep_path {
+      continue
+    }
+    match self.entries_map.get(p) {
+      Some(e) =>
+        match e.stat {
+          Some(s) =>
+            if s.inode_key == inode_key {
+              stale.push(p)
+            }
+          None => ()
+        }
+      None => ()
+    }
+  }
+  for p in stale {
+    self.remove_internal(p)
+  }
+  stale.length()
+}
+
+pub fn HotFilePool::set_context(self : HotFilePool, path : String, context : String) -> Bool {
+  match self.entries_map.get(path) {
+    Some(entry) => {
+      let clipped = clip_bytes(context.trim().to_string(), HOT_POOL_MAX_CONTEXT_BYTES)
+      if clipped == "" {
+        return false
+      }
+      let prev_bytes = match entry.context {
+        Some(c) => proactivity_utf8_bytes(c)
+        None => 0
+      }
+      self.total_bytes = self.total_bytes + proactivity_utf8_bytes(clipped) - prev_bytes
+      entry.context = Some(clipped)
+      self.evict_overflow()
+      true
+    }
+    None => false
+  }
+}
+
+pub fn HotFilePool::mark_recommended(self : HotFilePool, path : String) -> Unit {
+  match self.entries_map.get(path) {
+    Some(entry) => entry.recommended = true
+    None => ()
+  }
+}
+
+pub fn HotFilePool::remove(self : HotFilePool, path : String) -> Unit {
+  self.remove_internal(path)
+}
+
+pub fn HotFilePool::clear(self : HotFilePool) -> Unit {
+  self.order.clear()
+  self.entries_map.clear()
+  self.total_bytes = 0
+}
+
+// --- WorkingSet (1:1 with working-set.ts) ---
+
+#derive(Eq)
+pub enum WorkingSetResource {
+  File(String)
+  Anchor(String)
+}
+
+fn working_set_resource_key(res : WorkingSetResource) -> String {
+  match res {
+    WorkingSetResource::File(k) => k
+    WorkingSetResource::Anchor(k) => k
+  }
+}
+
+fn working_set_resource_id(res : WorkingSetResource) -> String {
+  match res {
+    WorkingSetResource::File(k) => "file:" + k
+    WorkingSetResource::Anchor(k) => "anchor:" + k
+  }
+}
+
+#derive(Eq)
+pub enum WorkingSetLink {
+  WeakFront
+  WeakSwitch
+  WeakClipboard
+  StrongAuthorizedThread(String)
+  StrongVerifiedAttachment(String)
+  StrongPersonSelected(String)
+}
+
+pub struct WorkingSetEntry {
+  pub resource : WorkingSetResource
+  pub app_bundle_id : Option[String]
+  pub first_front_ms : Int64
+  pub last_front_ms : Int64
+  pub switches : Int
+  pub mut links : Array[WorkingSetLink]
+}
+
+fn working_set_with_link(links : Array[WorkingSetLink], link : WorkingSetLink) -> Array[WorkingSetLink] {
+  let out : Array[WorkingSetLink] = []
+  for other in links {
+    if other != link {
+      out.push(other)
+    }
+  }
+  out.push(link)
+  while out.length() > WORKING_SET_MAX_LINKS {
+    let _ = out.remove(0)
+  }
+  out
+}
+
+pub struct WorkingSet {
+  now_ms : () -> Int64
+  order : Array[String]
+  entries_map : Map[String, WorkingSetEntry]
+  mut front : Option[String]
+}
+
+pub fn WorkingSet::new(now_ms : () -> Int64) -> WorkingSet {
+  WorkingSet::{
+    now_ms,
+    order: [],
+    entries_map: Map::new(),
+    front: None,
+  }
+}
+
+pub fn WorkingSet::size(self : WorkingSet) -> Int {
+  self.order.length()
+}
+
+pub fn WorkingSet::observe_front(
+  self : WorkingSet,
+  resource : Option[WorkingSetResource],
+  app_bundle_id~ : Option[String] = None,
+) -> Unit {
+  let now = (self.now_ms)()
+  let res = match resource {
+    Some(r) => r
+    None => {
+      self.front = None
+      return
+    }
+  }
+  if proactivity_utf8_bytes(working_set_resource_key(res)) > WORKING_SET_MAX_KEY_BYTES {
+    return
+  }
+  let id = working_set_resource_id(res)
+  let existing = self.entries_map.get(id)
+  let came_back = match (existing, self.front) {
+    (Some(_), Some(f)) => f != id
+    (Some(_), None) => true
+    (None, _) => false
+  }
+  if existing is Some(_) {
+    self.entries_map.remove(id)
+    order_remove(self.order, id)
+  }
+  let merged_bundle = match app_bundle_id {
+    Some(b) => Some(b)
+    None =>
+      match existing {
+        Some(e) => e.app_bundle_id
+        None => None
+      }
+  }
+  let first_front_ms = match existing {
+    Some(e) => e.first_front_ms
+    None => now
+  }
+  let switches = match existing {
+    Some(e) => e.switches + (if came_back { 1 } else { 0 })
+    None => 0
+  }
+  let prev_links = match existing {
+    Some(e) => e.links
+    None => []
+  }
+  let next_link = if came_back {
+    WorkingSetLink::WeakSwitch
+  } else {
+    WorkingSetLink::WeakFront
+  }
+  let entry = WorkingSetEntry::{
+    resource: res,
+    app_bundle_id: merged_bundle,
+    first_front_ms,
+    last_front_ms: now,
+    switches,
+    links: working_set_with_link(prev_links, next_link),
+  }
+  self.order.push(id)
+  self.entries_map.set(id, entry)
+  self.front = Some(id)
+  self.expire(now)
+}
+
+pub fn WorkingSet::note_clipboard(self : WorkingSet, path : String) -> Unit {
+  match self.entries_map.get("file:" + path) {
+    Some(entry) =>
+      entry.links = working_set_with_link(entry.links, WorkingSetLink::WeakClipboard)
+    None => ()
+  }
+}
+
+pub fn WorkingSet::front_ago_ms(self : WorkingSet, path : String) -> Option[Int64] {
+  match self.entries_map.get("file:" + path) {
+    Some(entry) => {
+      let ago = (self.now_ms)() - entry.last_front_ms
+      if ago > WORKING_SET_RETENTION_MS {
+        None
+      } else {
+        Some(if ago < 0L { 0L } else { ago })
+      }
+    }
+    None => None
+  }
+}
+
+/// Returns entries seen within `within_ms`, ordered most-recently-front first.
+pub fn WorkingSet::recent(self : WorkingSet, within_ms : Int64) -> Array[WorkingSetEntry] {
+  let now = (self.now_ms)()
+  let out : Array[WorkingSetEntry] = []
+  let mut i = self.order.length() - 1
+  while i >= 0 {
+    match self.entries_map.get(self.order[i]) {
+      Some(entry) =>
+        if now - entry.last_front_ms <= within_ms {
+          out.push(entry)
+        }
+      None => ()
+    }
+    i = i - 1
+  }
+  out
+}
+
+pub fn WorkingSet::clear(self : WorkingSet) -> Unit {
+  self.order.clear()
+  self.entries_map.clear()
+  self.front = None
+}
+
+fn WorkingSet::expire(self : WorkingSet, now : Int64) -> Unit {
+  while self.order.length() > 0 {
+    let oldest = self.order[0]
+    match self.entries_map.get(oldest) {
+      Some(entry) => {
+        if self.order.length() <= WORKING_SET_MAX_ENTRIES &&
+          now - entry.last_front_ms <= WORKING_SET_RETENTION_MS {
+          break
+        }
+        self.entries_map.remove(oldest)
+        let _ = self.order.remove(0)
+      }
+      None => {
+        let _ = self.order.remove(0)
+      }
+    }
+  }
+}

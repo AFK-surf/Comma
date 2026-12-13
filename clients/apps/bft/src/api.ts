@@ -1966,7 +1966,15 @@ export const connectPeopleSchema = z.object({
 
 export const swarmConnectionsSchema = z.object({
   group_coverage: connectionCoverageSchema.nullish().catch(null),
-  project: swarmPageProjectSchema,
+  /**
+   * `operator`: the Swarm is an AI coworker; `operator_paused`: its work is
+   * paused; `operator_greeted`: its Day 1 has started (it stays started).
+   */
+  project: swarmPageProjectSchema.extend({
+    operator: z.boolean().catch(false),
+    operator_paused: z.boolean().catch(false),
+    operator_greeted: z.boolean().catch(false),
+  }),
   /** Owner or admin of the organization: may open its settings. */
   org_admin: z.boolean().catch(false),
   messaging: z.object({
@@ -2024,6 +2032,10 @@ export const swarmConnectionsSchema = z.object({
         connects: z.array(
           z.object({
             connect_id: z.string(),
+            /** The Slack app's name, when Salix knows it. */
+            app_name: nullableText,
+            /** The bot's Slack handle once installed, for `/invite @…`. */
+            bot_username: nullableText,
             installed: z.boolean().catch(false),
             disabled: z.boolean().catch(false),
             workspace: nullableText,

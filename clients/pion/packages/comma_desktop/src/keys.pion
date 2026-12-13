@@ -9,6 +9,7 @@
 //
 // Then the bridge's own shortcuts, as comma_bridge `install_keys` hands them to the model.
 
+import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_host"
@@ -40,20 +41,52 @@ pub fn is_paste_key(code : Int, mods : Int, primary : Int) -> Bool {
 }
 
 ///|
-/// The desktop's key-down step: `true` where it took the key (it never takes one: what it does goes beside the
-/// field's and the bridge's own handling).
-pub fn desktop_key_down(bridge : comma_bridge::Bridge, code : Int, mods : Int, primary : Int, quick? : QuickChat, clip? : comma_host::ClipboardHost) -> Unit {
+/// The desktop's key-down step: returns `true` when it consumed the paste shortcut (starting `ClipboardHost::paste`
+/// so Invar's focused `ui::field` does not read the clipboard a second time and attach duplicate images).
+/// Secondary windows (e.g. Quick Chat), non-composer editors (search, command palette, dialogs), and overlays are
+/// never hijacked.
+pub fn desktop_key_down(
+  bridge : comma_bridge::Bridge,
+  code : Int,
+  mods : Int,
+  primary : Int,
+  root? : view::View,
+  quick? : QuickChat,
+  clip? : comma_host::ClipboardHost,
+  in_secondary_window~ : Bool = hostapi::window_current() != 0,
+) -> Bool {
   match quick {
     Some(q) => q.input_at(hostapi::now() / 1000.0)
     None => ()
   }
-  if is_paste_key(code, mods, primary) {
-    let m = bridge.model
-    let here = signals::untracked(fn() { composes_at(m.route.get(), m.settings.get() is Some(_)) })
-    match clip {
-      Some(c) => if here { let _ = c.paste() }
-      None => ()
+  if !is_paste_key(code, mods, primary) || in_secondary_window {
+    return false
+  }
+  if comma_app::focused_composer_thread() is Some(_) {
+    return match clip {
+      Some(c) => c.paste()
+      None => false
     }
+  }
+  let editor_focused = match root {
+    Some(r) => signals::untracked(fn() { ui::focused_editor_in_node(r) })
+    None => false
+  }
+  if editor_focused {
+    return false
+  }
+  let m = bridge.model
+  let here = signals::untracked(fn() {
+    composes_at(m.route.get(), m.settings.get() is Some(_)) &&
+      m.palette.get() is None &&
+      m.new_task.get() is None
+  })
+  if !here {
+    return false
+  }
+  match clip {
+    Some(c) => c.paste()
+    None => false
   }
 }
 
@@ -62,7 +95,9 @@ pub fn desktop_key_down(bridge : comma_bridge::Bridge, code : Int, mods : Int, p
 /// handler this one takes the place of with the same steps).
 pub fn install_desktop_keys(root : view::View, bridge : comma_bridge::Bridge, primary : Int, quick? : QuickChat, clip? : comma_host::ClipboardHost) -> Unit {
   ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
-    desktop_key_down(bridge, code, mods, primary, quick?=quick, clip?=clip)
+    if desktop_key_down(bridge, code, mods, primary, root~, quick?=quick, clip?=clip) {
+      return true
+    }
     comma_bridge::handle_window_key(root, bridge, code, mods)
   })
 }

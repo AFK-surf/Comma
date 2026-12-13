@@ -1,0 +1,1012 @@
+// Proactivity safe-paste TOCTOU state machine, arbiter, governance, and Slack 403 TTL cache
+// (1:1 port of Electron's `safe-paste-and-toctou.ts`, `arbiter-and-governance.ts`, and `proactivity-service.ts` Slack cache).
+//
+// Pure sans-IO, 100% cross-platform unit-testable.
+
+import "comma_protocol"
+import "json"
+
+// --- Safe Paste & TOCTOU (`safe-paste-and-toctou.ts`) -----------------------------------------------------------
+
+///|
+pub let DRAFT_CONFIRM_WINDOW_MS : Int64 = 1_500L
+
+///|
+pub let DRAFT_CONFIRM_POLL_MS : Int64 = 250L
+
+///|
+#derive(Eq)
+pub struct HotFileStat {
+  pub inode_key : String
+  pub mtime_ms : Int64
+  pub size_bytes : Int64
+}
+
+///|
+#derive(Eq)
+pub struct ShownCardBinding {
+  pub card_id : String
+  pub path : String
+  pub file_name : String
+  pub stat : HotFileStat
+  pub scope_key : String
+  pub window_id : Int
+  pub pid : Int
+  pub app_bundle_id : String
+  pub element_hash : Option[Int64]
+  pub clipboard_change_count : Option[Int]
+  pub focus_at_show : SensorFocus
+  // (`governance.auth_epoch` when the card was shown: Apply refuses with `AuthEpochChanged` once it moved)
+  pub auth_epoch_at_show : Int
+}
+
+///|
+#derive(Eq)
+pub enum LivenessFailure {
+  NoSample
+  WindowChanged
+  ScopeChanged
+  NotEditable
+  FileChanged
+  ClipboardChanged
+  AuthEpochChanged
+  PasteRejected
+}
+
+///|
+pub fn LivenessFailure::to_wire(self : LivenessFailure) -> String {
+  match self {
+    LivenessFailure::NoSample => "no_sample"
+    LivenessFailure::WindowChanged => "window_changed"
+    LivenessFailure::ScopeChanged => "scope_changed"
+    LivenessFailure::NotEditable => "not_editable"
+    LivenessFailure::FileChanged => "file_changed"
+    LivenessFailure::ClipboardChanged => "clipboard_changed"
+    LivenessFailure::AuthEpochChanged => "auth_epoch_changed"
+    LivenessFailure::PasteRejected => "paste_rejected"
+  }
+}
+
+///|
+#derive(Eq)
+pub struct PasteAdapter {
+  pub bundle_id : String
+  pub app_name : String
+  pub verified : Bool
+  pub min_version : Option[String]
+  pub max_version : Option[String]
+  pub verified_composer_roles : Array[String]
+  pub restore_after_settle : Bool
+}
+
+fn chat_paste_adapter(bundle_id : String, app_name : String) -> PasteAdapter {
+  PasteAdapter::{
+    bundle_id,
+    app_name,
+    verified: true,
+    min_version: None,
+    max_version: None,
+    verified_composer_roles: ["AXTextArea", "AXTextField"],
+    restore_after_settle: true,
+  }
+}
+
+///|
+/// 1:1 with `DEFAULT_PASTE_ADAPTERS` after #7520:
+/// Slack, WeChat, Feishu, Lark, Messages, Telegram, Discord, WhatsApp verified with
+/// `AXTextArea` + `AXTextField` and `restore_after_settle = true`; Apple Mail stays unverified.
+pub fn default_paste_adapters() -> Array[PasteAdapter] {
+  [
+    chat_paste_adapter("com.apple.MobileSMS", "Messages"),
+    PasteAdapter::{
+      bundle_id: "com.apple.mail",
+      app_name: "Mail",
+      verified: false,
+      min_version: None,
+      max_version: None,
+      verified_composer_roles: ["AXTextArea"],
+      restore_after_settle: false,
+    },
+    chat_paste_adapter("com.tinyspeck.slackmacgap", "Slack"),
+    chat_paste_adapter("com.electron.lark", "Feishu"),
+    chat_paste_adapter("com.bytedance.macos.feishu", "Feishu"),
+    chat_paste_adapter("com.larksuite.larkApp", "Lark"),
+    chat_paste_adapter("com.larksuite.macos.lark", "Lark"),
+    chat_paste_adapter("com.tencent.xinWeChat", "WeChat"),
+    chat_paste_adapter("ru.keepcoder.Telegram", "Telegram"),
+    chat_paste_adapter("com.hnc.Discord", "Discord"),
+    chat_paste_adapter("net.whatsapp.WhatsApp", "WhatsApp"),
+  ]
+}
+
+///|
+/// Deduplicated list of verified one-click Apply app names (1:1 with #7520 `verifiedPasteApps`).
+pub fn verified_paste_apps(adapters : Array[PasteAdapter]) -> Array[String] {
+  let out : Array[String] = []
+  for adapter in adapters {
+    if !adapter.verified {
+      continue
+    }
+    if !out.contains(adapter.app_name) {
+      out.push(adapter.app_name)
+    }
+  }
+  out
+}
+
+fn compare_dotted_versions(a : String, b : String) -> Int {
+  let la : Array[Int] = []
+  for p in a.split(".") {
+    la.push(p.to_int().unwrap_or(0))
+  }
+  let lb : Array[Int] = []
+  for p in b.split(".") {
+    lb.push(p.to_int().unwrap_or(0))
+  }
+  let n = if la.length() > lb.length() { la.length() } else { lb.length() }
+  for i in 0..<n {
+    let va = if i < la.length() { la[i] } else { 0 }
+    let vb = if i < lb.length() { lb[i] } else { 0 }
+    if va != vb {
+      return va - vb
+    }
+  }
+  0
+}
+
+///|
+pub fn verified_paste_adapter(
+  adapters : Array[PasteAdapter],
+  bundle_id : String,
+  role : Option[String],
+  version : Option[String],
+) -> Option[PasteAdapter] {
+  let target_role = match role {
+    Some(r) => r
+    None => return None
+  }
+  for adapter in adapters {
+    if !adapter.verified || adapter.bundle_id != bundle_id {
+      continue
+    }
+    if !adapter.verified_composer_roles.contains(target_role) {
+      continue
+    }
+    if adapter.min_version.is_some() || adapter.max_version.is_some() {
+      let ver = match version {
+        Some(v) => v
+        None => continue
+      }
+      match adapter.min_version {
+        Some(min_v) if compare_dotted_versions(ver, min_v) < 0 => continue
+        _ => ()
+      }
+      match adapter.max_version {
+        Some(max_v) if compare_dotted_versions(ver, max_v) > 0 => continue
+        _ => ()
+      }
+    }
+    return Some(adapter)
+  }
+  None
+}
+
+fn count_object_replacement(text : String) -> Int {
+  // U+FFFC in UTF-8 is 0xEF 0xBF 0xBC
+  let bytes = text.to_bytes()
+  let n = bytes.length()
+  let mut count = 0
+  let mut i = 0
+  while i + 2 < n {
+    if bytes[i].to_int() == 0xEF && bytes[i + 1].to_int() == 0xBF && bytes[i + 2].to_int() == 0xBC {
+      count = count + 1
+      i = i + 3
+    } else {
+      i = i + 1
+    }
+  }
+  count
+}
+
+///|
+/// Confirms a pasted file appeared in the same editable draft (`attachmentAppeared`).
+/// Checks U+FFFC count increase or newly appeared filename, strictly requiring same pid, window, elementHash, and focusChangeEpoch.
+pub fn attachment_appeared(before : SensorFocus, after : SensorFocus, file_name : String) -> Bool {
+  if after.veto.is_some() {
+    return false
+  }
+  let pid_before = match before.app { Some(a) => Some(a.pid); None => None }
+  let pid_after = match after.app { Some(a) => Some(a.pid); None => None }
+  if pid_after != pid_before {
+    return false
+  }
+  if after.element_hash != before.element_hash {
+    return false
+  }
+  if after.focus_change_epoch != before.focus_change_epoch {
+    return false
+  }
+  let win_before = match before.window { Some(w) => w.window_id; None => None }
+  let win_after = match after.window { Some(w) => w.window_id; None => None }
+  if win_after != win_before {
+    return false
+  }
+  let editable = match after.element { Some(el) => el.editable; None => false }
+  if !editable {
+    return false
+  }
+  let was = match before.element { Some(el) => el.value.unwrap_or(""); None => "" }
+  let now = match after.element { Some(el) => el.value.unwrap_or(""); None => "" }
+  count_object_replacement(now) > count_object_replacement(was) ||
+  (file_name != "" && !was.contains(file_name) && now.contains(file_name))
+}
+
+///|
+/// Five live TOCTOU checks (`livenessFailures` in `safe-paste-and-toctou.ts`):
+/// 1. Same window & pid (`WindowChanged`)
+/// 2. Same scope (`ScopeChanged`)
+/// 3. Still editable (`NotEditable`)
+/// 4. Same file by inode + mtime (`FileChanged`)
+/// 5. Nothing newly copied (`ClipboardChanged`)
+pub fn liveness_failures(
+  card : ShownCardBinding,
+  fresh : Option[SensorFocus],
+  fresh_scope_key : Option[String],
+  fresh_stat : Option[HotFileStat],
+  clipboard_change_count : Option[Int],
+) -> Array[LivenessFailure] {
+  let failures : Array[LivenessFailure] = []
+  let push_unique = fn(f : LivenessFailure) {
+    if !failures.contains(f) {
+      failures.push(f)
+    }
+  }
+  match fresh {
+    None => push_unique(LivenessFailure::NoSample)
+    Some(f) => if f.veto.is_some() || f.app.is_none() {
+      push_unique(LivenessFailure::NoSample)
+    }
+  }
+  let fresh_win = match fresh { Some(f) => match f.window { Some(w) => w.window_id; None => None }; None => None }
+  let fresh_pid = match fresh { Some(f) => match f.app { Some(a) => Some(a.pid); None => None }; None => None }
+  if fresh_win != Some(card.window_id) || fresh_pid != Some(card.pid) {
+    push_unique(LivenessFailure::WindowChanged)
+  }
+  if fresh_scope_key != Some(card.scope_key) {
+    push_unique(LivenessFailure::ScopeChanged)
+  }
+  let editable = match fresh { Some(f) => match f.element { Some(el) => el.editable; None => false }; None => false }
+  if !editable {
+    push_unique(LivenessFailure::NotEditable)
+  }
+  match fresh_stat {
+    Some(st) if st.inode_key == card.stat.inode_key && st.mtime_ms == card.stat.mtime_ms => ()
+    _ => push_unique(LivenessFailure::FileChanged)
+  }
+  match card.clipboard_change_count {
+    Some(cc) if clipboard_change_count == Some(cc) => ()
+    _ => push_unique(LivenessFailure::ClipboardChanged)
+  }
+  match fresh {
+    Some(f) => {
+      let hash_moved = match card.element_hash {
+        Some(h) => f.element_hash != Some(h)
+        None => false
+      }
+      if hash_moved || f.focus_change_epoch != card.focus_at_show.focus_change_epoch {
+        push_unique(LivenessFailure::ScopeChanged)
+      }
+    }
+    None => ()
+  }
+  failures
+}
+
+///|
+#derive(Eq)
+pub enum AttachDecision {
+  /// All 5 live checks passed: emit `paste_file` with exact expected coordinates.
+  PostPaste(MainToSensor)
+  /// At least one live check failed (or missing hash/clipboard count): downgrade to Copy without touching clipboard.
+  DowngradeToCopy(Array[LivenessFailure])
+}
+
+///|
+/// Evaluates pre-paste TOCTOU checks for a shown card.
+pub fn evaluate_attach_toctou(
+  request_id : String,
+  card : ShownCardBinding,
+  fresh : Option[SensorFocus],
+  fresh_scope_key : Option[String],
+  fresh_stat : Option[HotFileStat],
+  clipboard_change_count : Option[Int],
+) -> AttachDecision {
+  let failures = liveness_failures(card, fresh, fresh_scope_key, fresh_stat, clipboard_change_count)
+  if failures.length() > 0 || fresh.is_none() || card.clipboard_change_count.is_none() || card.element_hash.is_none() {
+    return AttachDecision::DowngradeToCopy(failures)
+  }
+  let elem_hash = card.element_hash.unwrap_or(0L)
+  let cc = card.clipboard_change_count.unwrap_or(0)
+  AttachDecision::PostPaste(MainToSensor::PasteFile(
+    request_id,
+    card.path,
+    card.pid,
+    card.window_id,
+    elem_hash,
+    card.focus_at_show.focus_change_epoch,
+    cc,
+  ))
+}
+
+///|
+#derive(Eq)
+pub enum PasteConfirmStep {
+  /// Keep polling (not yet confirmed and within 1500ms window).
+  KeepPolling
+  /// Draft confirmed and clipboard untouched since write: restore snapshot.
+  RestoreNow(String)
+  /// Clipboard changed externally or confirm window expired: discard snapshot without restoring.
+  DiscardNow(String)
+}
+
+///|
+/// Sans-IO post-paste draft confirmation step (`SafePaster` polling loop).
+pub struct SafePasteConfirm {
+  pub before_focus : SensorFocus
+  pub file_name : String
+  pub snapshot_id : String
+  pub written_change_count : Int
+  pub deadline_ms : Int64
+}
+
+///|
+pub fn SafePasteConfirm::new(
+  before_focus : SensorFocus,
+  file_name : String,
+  snapshot_id : String,
+  written_change_count : Int,
+  now_ms : Int64,
+) -> SafePasteConfirm {
+  SafePasteConfirm::{
+    before_focus,
+    file_name,
+    snapshot_id,
+    written_change_count,
+    deadline_ms: now_ms + DRAFT_CONFIRM_WINDOW_MS,
+  }
+}
+
+///|
+pub fn SafePasteConfirm::step(
+  self : SafePasteConfirm,
+  now_ms : Int64,
+  current_clipboard_change_count : Option[Int],
+  after_focus : Option[SensorFocus],
+) -> PasteConfirmStep {
+  if current_clipboard_change_count != Some(self.written_change_count) {
+    return PasteConfirmStep::DiscardNow(self.snapshot_id)
+  }
+  match after_focus {
+    Some(after) if attachment_appeared(self.before_focus, after, self.file_name) => {
+      return PasteConfirmStep::RestoreNow(self.snapshot_id)
+    }
+    _ => ()
+  }
+  if now_ms >= self.deadline_ms {
+    return PasteConfirmStep::DiscardNow(self.snapshot_id)
+  }
+  PasteConfirmStep::KeepPolling
+}
+
+// --- Arbiter (`ActiveProposalArbiter`) --------------------------------------------------------------------------
+
+///|
+#derive(Eq)
+pub enum ArbiterVerdict {
+  Show
+  Suppressed
+}
+
+///|
+/// REQ-GOV-01: explicit surfaces preempt file cards, which preempt proposal rows.
+pub struct ActiveProposalArbiter {
+  explicit : Array[String]
+  mut file_card_visible : Bool
+  mut proposal_float_visible : Bool
+}
+
+///|
+pub fn ActiveProposalArbiter::new() -> ActiveProposalArbiter {
+  ActiveProposalArbiter::{
+    explicit: [],
+    file_card_visible: false,
+    proposal_float_visible: false,
+  }
+}
+
+///|
+pub fn ActiveProposalArbiter::explicit_active(self : ActiveProposalArbiter) -> Bool {
+  self.explicit.length() > 0
+}
+
+///|
+/// Updates an explicit surface's active state.
+/// Returns `(hide_file_card, preempt_proposal_float)`.
+pub fn ActiveProposalArbiter::set_explicit(self : ActiveProposalArbiter, surface : String, active : Bool) -> (Bool, Bool) {
+  if active {
+    if !self.explicit.contains(surface) {
+      self.explicit.push(surface)
+    }
+    let hide_fc = self.file_card_visible
+    self.file_card_visible = false
+    let preempt_pf = self.proposal_float_visible
+    self.proposal_float_visible = false
+    (hide_fc, preempt_pf)
+  } else {
+    let mut i = 0
+    while i < self.explicit.length() {
+      if self.explicit[i] == surface {
+        let _ = self.explicit.remove(i)
+      } else {
+        i = i + 1
+      }
+    }
+    (false, false)
+  }
+}
+
+///|
+pub fn ActiveProposalArbiter::request_proposal_float(self : ActiveProposalArbiter) -> ArbiterVerdict {
+  if self.explicit.length() > 0 || self.file_card_visible {
+    ArbiterVerdict::Suppressed
+  } else {
+    ArbiterVerdict::Show
+  }
+}
+
+///|
+pub fn ActiveProposalArbiter::set_proposal_float_visible(self : ActiveProposalArbiter, visible : Bool) -> Unit {
+  self.proposal_float_visible = visible
+}
+
+///|
+/// Requests showing a file card. Returns `(verdict, preempt_proposal_float)`.
+pub fn ActiveProposalArbiter::request_file_card(self : ActiveProposalArbiter) -> (ArbiterVerdict, Bool) {
+  if self.explicit.length() > 0 {
+    return (ArbiterVerdict::Suppressed, false)
+  }
+  let preempt_pf = self.proposal_float_visible
+  self.proposal_float_visible = false
+  self.file_card_visible = true
+  (ArbiterVerdict::Show, preempt_pf)
+}
+
+///|
+pub fn ActiveProposalArbiter::file_card_hidden(self : ActiveProposalArbiter) -> Unit {
+  self.file_card_visible = false
+}
+
+// --- Governance (`ProactivityGovernance`) -----------------------------------------------------------------------
+
+///|
+pub let DISMISS_TTL_MS : Int64 = 24L * 60L * 60L * 1000L
+
+///|
+pub let APP_COOLDOWN_MS : Int64 = 30L * 60L * 1000L
+
+///|
+pub let MUTE_AFTER_REJECTIONS : Int = 3
+
+///|
+pub let MUTE_MS : Int64 = 7L * 24L * 60L * 60L * 1000L
+
+///|
+pub let DAILY_SHOW_LIMIT : Int = 8
+
+///|
+pub let DAILY_T1_LIMIT : Int = 120
+
+///|
+#derive(Eq)
+pub struct DismissKey {
+  pub auth_epoch : Int
+  pub app_bundle_id : String
+  pub peer_hash : String
+  pub canonical_path : String
+  pub window_id : Option[Int]
+}
+
+///|
+#derive(Eq)
+pub struct MutedApp {
+  pub bundle_id : String
+  pub app_name : String
+  pub muted_until_ms : Int64
+}
+
+///|
+#derive(Eq)
+pub struct PersistedMute {
+  pub bundle_id : String
+  pub muted_until_ms : Int64
+}
+
+///|
+#derive(Eq)
+pub struct PersistedGovernance {
+  pub version : Int
+  pub day : String
+  pub shown_today : Int
+  pub t1_today : Int
+  pub mutes : Array[PersistedMute]
+}
+
+///|
+#derive(Eq)
+pub enum ShowBlockReason {
+  Muted
+  Cooldown
+  DailyLimit
+}
+
+///|
+/// Formats UTC day key `YYYY-MM-DD` from epoch milliseconds (Howard Hinnant civil-from-days).
+pub fn day_key_from_ms(ms : Int64) -> String {
+  let days = if ms >= 0L { ms / 86_400_000L } else { (ms - 86_399_999L) / 86_400_000L }
+  let z = days + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let y0 = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = mp + (if mp < 10L { 3L } else { -9L })
+  let y = y0 + (if m <= 2L { 1L } else { 0L })
+  let pad2 = fn(n : Int64) -> String { if n < 10L { "0" + n.to_string() } else { n.to_string() } }
+  y.to_string() + "-" + pad2(m) + "-" + pad2(d)
+}
+
+fn dismiss_key_digest(key : DismissKey) -> String {
+  proactivity_sha256_hex(comma_protocol::encode(json::Json::Array([
+    json::Json::Int(key.auth_epoch.to_int64()),
+    comma_protocol::jstr(key.app_bundle_id),
+    comma_protocol::jstr(key.peer_hash),
+    comma_protocol::jstr(key.canonical_path),
+  ])))
+}
+
+fn taken_key_digest(key : DismissKey, win_id : Int) -> String {
+  proactivity_sha256_hex(comma_protocol::encode(json::Json::Array([
+    comma_protocol::jstr("taken"),
+    json::Json::Int(key.auth_epoch.to_int64()),
+    comma_protocol::jstr(key.app_bundle_id),
+    json::Json::Int(win_id.to_int64()),
+    comma_protocol::jstr(key.canonical_path),
+  ])))
+}
+
+///|
+pub fn encode_persisted_governance(g : PersistedGovernance) -> String {
+  let mutes_json : Array[json::Json] = []
+  for m in g.mutes {
+    mutes_json.push(comma_protocol::jobj([
+      ("bundleId", comma_protocol::jstr(m.bundle_id)),
+      ("mutedUntilMs", json::Json::Int(m.muted_until_ms)),
+    ]))
+  }
+  comma_protocol::encode(comma_protocol::jobj([
+    ("version", json::Json::Int(g.version.to_int64())),
+    ("day", comma_protocol::jstr(g.day)),
+    ("shownToday", json::Json::Int(g.shown_today.to_int64())),
+    ("t1Today", json::Json::Int(g.t1_today.to_int64())),
+    ("mutes", json::Json::Array(mutes_json)),
+  ]))
+}
+
+///|
+pub fn parse_persisted_governance(raw : String) -> Option[PersistedGovernance] {
+  let v = match json::parse(raw) {
+    Ok(x) => x
+    Err(_) => return None
+  }
+  let version = match v.get_i64("version") {
+    Some(n) if n == 1L => 1
+    Some(n) if n == 2L => 2
+    _ => return None
+  }
+  let day = match v.get_str("day") {
+    Some(d) if d.length() <= 32 => d
+    _ => return None
+  }
+  let shown_today = match v.get_i64("shownToday") {
+    Some(n) if n >= 0L => n.to_int()
+    _ => return None
+  }
+  let t1_today = match v.get_i64("t1Today") {
+    Some(n) if n >= 0L => n.to_int()
+    _ => return None
+  }
+  let mutes_arr = match v.get("mutes") {
+    Some(json::Json::Array(xs)) if xs.length() <= 256 => xs
+    _ => return None
+  }
+  let mutes : Array[PersistedMute] = []
+  for item in mutes_arr {
+    let bid = match item.get_str("bundleId") {
+      Some(s) if s.length() <= 255 => s
+      _ => return None
+    }
+    let until = match item.get_i64("mutedUntilMs") {
+      Some(n) => n
+      None => return None
+    }
+    mutes.push(PersistedMute::{ bundle_id: bid, muted_until_ms: until })
+  }
+  Some(PersistedGovernance::{ version, day, shown_today, t1_today, mutes })
+}
+
+///|
+pub struct ProactivityGovernance {
+  mut auth_epoch : Int
+  mut day : String
+  mut shown_today : Int
+  mut t1_today : Int
+  dismissals : Array[(String, Int64)]
+  cooldowns : Array[(String, Int64)]
+  rejections : Array[(String, Int)]
+  mutes : Array[MutedApp]
+}
+
+///|
+pub fn ProactivityGovernance::new(now_ms : Int64) -> ProactivityGovernance {
+  ProactivityGovernance::{
+    auth_epoch: 0,
+    day: day_key_from_ms(now_ms),
+    shown_today: 0,
+    t1_today: 0,
+    dismissals: [],
+    cooldowns: [],
+    rejections: [],
+    mutes: [],
+  }
+}
+
+fn ProactivityGovernance::roll_day(self : ProactivityGovernance, now_ms : Int64) -> Unit {
+  let today = day_key_from_ms(now_ms)
+  if today != self.day {
+    self.day = today
+    self.shown_today = 0
+    self.t1_today = 0
+  }
+}
+
+///|
+pub fn ProactivityGovernance::restore(self : ProactivityGovernance, state : PersistedGovernance, now_ms : Int64) -> Unit {
+  self.roll_day(now_ms)
+  if state.day == self.day {
+    if state.shown_today > self.shown_today {
+      self.shown_today = state.shown_today
+    }
+    if state.t1_today > self.t1_today {
+      self.t1_today = state.t1_today
+    }
+  }
+  for m in state.mutes {
+    if m.muted_until_ms > now_ms {
+      let mut found = false
+      for existing in self.mutes {
+        if existing.bundle_id == m.bundle_id {
+          found = true
+          break
+        }
+      }
+      if !found {
+        self.mutes.push(MutedApp::{ bundle_id: m.bundle_id, app_name: m.bundle_id, muted_until_ms: m.muted_until_ms })
+      }
+    }
+  }
+}
+
+///|
+pub fn ProactivityGovernance::persisted(self : ProactivityGovernance, now_ms : Int64) -> PersistedGovernance {
+  self.roll_day(now_ms)
+  let active_mutes : Array[PersistedMute] = []
+  for m in self.muted_apps(now_ms) {
+    active_mutes.push(PersistedMute::{ bundle_id: m.bundle_id, muted_until_ms: m.muted_until_ms })
+  }
+  PersistedGovernance::{
+    version: 2,
+    day: self.day,
+    shown_today: self.shown_today,
+    t1_today: self.t1_today,
+    mutes: active_mutes,
+  }
+}
+
+///|
+pub fn ProactivityGovernance::bump_auth_epoch(self : ProactivityGovernance) -> Int {
+  self.auth_epoch = self.auth_epoch + 1
+  // Dismissals name files/conversations of the old account; device counters and mutes stay.
+  self.dismissals.clear()
+  self.auth_epoch
+}
+
+///|
+pub fn ProactivityGovernance::muted_apps(self : ProactivityGovernance, now_ms : Int64) -> Array[MutedApp] {
+  let mut i = 0
+  while i < self.mutes.length() {
+    if self.mutes[i].muted_until_ms <= now_ms {
+      let _ = self.mutes.remove(i)
+    } else {
+      i = i + 1
+    }
+  }
+  self.mutes.copy()
+}
+
+///|
+pub fn ProactivityGovernance::show_blocked(self : ProactivityGovernance, app_bundle_id : String, now_ms : Int64) -> Option[ShowBlockReason] {
+  self.roll_day(now_ms)
+  for m in self.mutes {
+    if m.bundle_id == app_bundle_id && m.muted_until_ms > now_ms {
+      return Some(ShowBlockReason::Muted)
+    }
+  }
+  let cd_key = "F|" + app_bundle_id
+  for cd in self.cooldowns {
+    if cd.0 == cd_key && cd.1 > now_ms {
+      return Some(ShowBlockReason::Cooldown)
+    }
+  }
+  if self.shown_today >= DAILY_SHOW_LIMIT {
+    return Some(ShowBlockReason::DailyLimit)
+  }
+  None
+}
+
+fn ProactivityGovernance::is_quiet_digest(self : ProactivityGovernance, digest : String, now_ms : Int64) -> Bool {
+  let mut i = 0
+  while i < self.dismissals.length() {
+    if self.dismissals[i].0 == digest {
+      if self.dismissals[i].1 > now_ms {
+        return true
+      }
+      let _ = self.dismissals.remove(i)
+      return false
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn ProactivityGovernance::set_dismissal(self : ProactivityGovernance, digest : String, until_ms : Int64) -> Unit {
+  for i in 0..<self.dismissals.length() {
+    if self.dismissals[i].0 == digest {
+      self.dismissals[i] = (digest, until_ms)
+      return
+    }
+  }
+  self.dismissals.push((digest, until_ms))
+}
+
+///|
+pub fn ProactivityGovernance::is_dismissed(self : ProactivityGovernance, key : DismissKey, now_ms : Int64) -> Bool {
+  if self.is_quiet_digest(dismiss_key_digest(key), now_ms) {
+    return true
+  }
+  match key.window_id {
+    Some(wid) => self.is_quiet_digest(taken_key_digest(key, wid), now_ms)
+    None => false
+  }
+}
+
+///|
+pub fn ProactivityGovernance::record_shown(self : ProactivityGovernance, now_ms : Int64) -> Unit {
+  self.roll_day(now_ms)
+  self.shown_today = self.shown_today + 1
+}
+
+///|
+pub fn ProactivityGovernance::take_t1_call(self : ProactivityGovernance, now_ms : Int64) -> Bool {
+  self.roll_day(now_ms)
+  if self.t1_today >= DAILY_T1_LIMIT {
+    return false
+  }
+  self.t1_today = self.t1_today + 1
+  true
+}
+
+///|
+pub fn ProactivityGovernance::record_accepted(self : ProactivityGovernance, key : DismissKey, now_ms : Int64) -> Unit {
+  let mut i = 0
+  while i < self.rejections.length() {
+    if self.rejections[i].0 == key.app_bundle_id {
+      let _ = self.rejections.remove(i)
+    } else {
+      i = i + 1
+    }
+  }
+  match key.window_id {
+    Some(wid) => self.set_dismissal(taken_key_digest(key, wid), now_ms + DISMISS_TTL_MS)
+    None => ()
+  }
+}
+
+///|
+pub fn ProactivityGovernance::record_rejected(self : ProactivityGovernance, key : DismissKey, app_name : String, explicit : Bool, now_ms : Int64) -> Bool {
+  let mut i = 0
+  while i < self.dismissals.length() {
+    if self.dismissals[i].1 <= now_ms {
+      let _ = self.dismissals.remove(i)
+    } else {
+      i = i + 1
+    }
+  }
+  if explicit {
+    self.set_dismissal(dismiss_key_digest(key), now_ms + DISMISS_TTL_MS)
+  }
+  let cd_key = "F|" + key.app_bundle_id
+  let mut cd_updated = false
+  for j in 0..<self.cooldowns.length() {
+    if self.cooldowns[j].0 == cd_key {
+      self.cooldowns[j] = (cd_key, now_ms + APP_COOLDOWN_MS)
+      cd_updated = true
+      break
+    }
+  }
+  if !cd_updated {
+    self.cooldowns.push((cd_key, now_ms + APP_COOLDOWN_MS))
+  }
+  let mut count = 1
+  let mut rej_idx = -1
+  for j in 0..<self.rejections.length() {
+    if self.rejections[j].0 == key.app_bundle_id {
+      count = self.rejections[j].1 + 1
+      rej_idx = j
+      break
+    }
+  }
+  if count >= MUTE_AFTER_REJECTIONS {
+    if rej_idx >= 0 {
+      let _ = self.rejections.remove(rej_idx)
+    }
+    let mut mute_updated = false
+    for j in 0..<self.mutes.length() {
+      if self.mutes[j].bundle_id == key.app_bundle_id {
+        self.mutes[j] = MutedApp::{ bundle_id: key.app_bundle_id, app_name, muted_until_ms: now_ms + MUTE_MS }
+        mute_updated = true
+        break
+      }
+    }
+    if !mute_updated {
+      self.mutes.push(MutedApp::{ bundle_id: key.app_bundle_id, app_name, muted_until_ms: now_ms + MUTE_MS })
+    }
+    return true
+  }
+  if rej_idx >= 0 {
+    self.rejections[rej_idx] = (key.app_bundle_id, count)
+  } else {
+    self.rejections.push((key.app_bundle_id, count))
+  }
+  false
+}
+
+///|
+pub fn ProactivityGovernance::unmute(self : ProactivityGovernance, bundle_id : String) -> Bool {
+  let mut had = false
+  let mut i = 0
+  while i < self.mutes.length() {
+    if self.mutes[i].bundle_id == bundle_id {
+      let _ = self.mutes.remove(i)
+      had = true
+    } else {
+      i = i + 1
+    }
+  }
+  let mut j = 0
+  while j < self.rejections.length() {
+    if self.rejections[j].0 == bundle_id {
+      let _ = self.rejections.remove(j)
+    } else {
+      j = j + 1
+    }
+  }
+  let cd_key = "F|" + bundle_id
+  let mut k = 0
+  while k < self.cooldowns.length() {
+    if self.cooldowns[k].0 == cd_key {
+      let _ = self.cooldowns.remove(k)
+    } else {
+      k = k + 1
+    }
+  }
+  had
+}
+
+///|
+pub fn ProactivityGovernance::reset_cooldowns(self : ProactivityGovernance) -> Unit {
+  self.dismissals.clear()
+  self.cooldowns.clear()
+  self.rejections.clear()
+  self.mutes.clear()
+}
+
+// --- Slack Channel Resolve 403 / Failure TTL Cache (`proactivity-service.ts:1043-1083`) -------------------------
+
+///|
+pub let SLACK_DENIED_TTL_MS : Int64 = 60_000L
+
+///|
+pub let SLACK_FAILED_TTL_MS : Int64 = 30_000L
+
+///|
+pub let SLACK_CACHE_MAX : Int = 512
+
+///|
+#derive(Eq)
+pub enum SlackCacheEntry {
+  Pending
+  Resolved(SlackChannelInfo)
+  /// Negative cache until monotonic timestamp (ms): 60s for 403 denied, 30s for transient failure.
+  BackoffUntil(Int64)
+}
+
+///|
+pub struct SlackResolveCache {
+  entries : Array[(String, SlackCacheEntry)]
+}
+
+///|
+pub fn SlackResolveCache::new() -> SlackResolveCache {
+  SlackResolveCache::{ entries: [] }
+}
+
+///|
+pub fn SlackResolveCache::clear(self : SlackResolveCache) -> Unit {
+  self.entries.clear()
+}
+
+///|
+pub fn SlackResolveCache::lookup(self : SlackResolveCache, key : String, now_mono_ms : Int64) -> Option[SlackCacheEntry] {
+  for i in 0..<self.entries.length() {
+    if self.entries[i].0 == key {
+      let entry = self.entries[i].1
+      let _ = self.entries.remove(i)
+      match entry {
+        SlackCacheEntry::BackoffUntil(until) if now_mono_ms >= until => return None
+        _ => {
+          self.entries.push((key, entry))
+          return Some(entry)
+        }
+      }
+    }
+  }
+  None
+}
+
+///|
+pub fn SlackResolveCache::put(self : SlackResolveCache, key : String, entry : SlackCacheEntry) -> Unit {
+  let mut i = 0
+  while i < self.entries.length() {
+    if self.entries[i].0 == key {
+      let _ = self.entries.remove(i)
+    } else {
+      i = i + 1
+    }
+  }
+  while self.entries.length() >= SLACK_CACHE_MAX {
+    let _ = self.entries.remove(0)
+  }
+  self.entries.push((key, entry))
+}
+
+///|
+pub fn SlackResolveCache::record_denied_403(self : SlackResolveCache, key : String, now_mono_ms : Int64) -> Unit {
+  self.put(key, SlackCacheEntry::BackoffUntil(now_mono_ms + SLACK_DENIED_TTL_MS))
+}
+
+///|
+pub fn SlackResolveCache::record_transient_failure(self : SlackResolveCache, key : String, now_mono_ms : Int64) -> Unit {
+  self.put(key, SlackCacheEntry::BackoffUntil(now_mono_ms + SLACK_FAILED_TTL_MS))
+}

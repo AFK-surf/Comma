@@ -94,6 +94,7 @@ export type MainToFileCardHost =
       placement?: FileCardPlacement;
     }
   | { type: "hide"; cardId: string; immediate?: boolean }
+  | { type: "ocrImage"; requestId: string; path: string }
   | { type: "quit" };
 
 export const fileCardHostMessageSchema = z.union([
@@ -136,6 +137,11 @@ export const fileCardHostMessageSchema = z.union([
     type: z.enum(["skipped", "closed"]),
     cardId: z.string().min(1).max(128),
     reason: z.string().max(64),
+  }),
+  z.strictObject({
+    type: z.literal("ocrResult"),
+    requestId: z.string().min(1).max(64),
+    text: z.string().max(480).nullable(),
   }),
 ]);
 export type FileCardHostMessage = z.infer<typeof fileCardHostMessageSchema>;
@@ -216,6 +222,7 @@ export class FileCardHostBridge {
   #ready = false;
   #queue: { line: string; cardId?: string; deadlineMonoMs?: number }[] = [];
   #queuedProposals: string | undefined;
+  #queuedOcr: string[] = [];
 
   constructor({
     executablePath,
@@ -293,6 +300,17 @@ export class FileCardHostBridge {
     );
   }
 
+  ocrImage(requestId: string, path: string) {
+    const line = `${JSON.stringify({ type: "ocrImage", requestId, path } satisfies MainToFileCardHost)}\n`;
+    const process = this.#ensure();
+    if (!process) {
+      this.#onEvent({ type: "ocrResult", requestId, text: null });
+      return;
+    }
+    if (this.#ready) process.write(line);
+    else this.#queuedOcr.push(line);
+  }
+
   quit() {
     const process = this.#process;
     if (!process) return;
@@ -300,6 +318,7 @@ export class FileCardHostBridge {
     this.#ready = false;
     this.#queue = [];
     this.#queuedProposals = undefined;
+    this.#queuedOcr = [];
     process.write(`${JSON.stringify({ type: "quit" })}\n`);
   }
 
@@ -360,6 +379,7 @@ export class FileCardHostBridge {
         for (const queued of this.#queue.splice(0)) this.#writeOrSkip(process, queued);
         if (this.#queuedProposals) process.write(this.#queuedProposals);
         this.#queuedProposals = undefined;
+        for (const ocrLine of this.#queuedOcr.splice(0)) process.write(ocrLine);
         return;
       }
       this.#onEvent(parsed.data);
@@ -370,6 +390,7 @@ export class FileCardHostBridge {
       this.#ready = false;
       this.#queue = [];
       this.#queuedProposals = undefined;
+      this.#queuedOcr = [];
       this.#onEvent({ type: "exited" });
     });
     return process;

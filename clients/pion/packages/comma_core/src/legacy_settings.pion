@@ -41,7 +41,7 @@ let legacy_switches : Array[String] = [
 
 let legacy_words : Array[String] = [
   "theme", "customScheme", "fontSize", "customHue", "customChroma", "customLightness", "windowTransparency", "fontFamily",
-  "appShortcuts", "openCommaShortcut", "quickChatShortcut", "defaultHomeView", "meetingStartRecording", legacy_joined_pref,
+  "appShortcuts", "openCommaShortcut", "pointToAskShortcut", "quickChatShortcut", "defaultHomeView", "meetingStartRecording", legacy_joined_pref,
   "railOrder", "computerMesh",
 ]
 

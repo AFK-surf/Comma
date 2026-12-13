@@ -127,6 +127,7 @@ pub fn ic(export_name : String) -> comma_icons::Icon {
     "ArrowTopBottomIcon" => comma_icons::outlined_arrow_top_bottom
     "ArrowUpIcon" => comma_icons::outlined_arrow_up
     "ArrowUpRightIcon" => comma_icons::outlined_arrow_up_right
+    "ArrowsRepeatIcon" => comma_icons::outlined_arrows_repeat
     "AudioIcon" => comma_icons::outlined_audio
     "BarsThreeIcon" => comma_icons::outlined_bars_three_2
     "BellIcon" => comma_icons::outlined_bell

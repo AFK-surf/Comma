@@ -67,6 +67,61 @@ fn carry_said(hub : comma_mesh::MeshHub, id : Int, ms : Int) -> String {
   ""
 }
 
+// An endpoint bound with `lookup=true` finds an enrolled station advertising `comma-station` on the LAN by mDNS with
+// no `ips`, no relays, and no Salix; the same dial without `lookup` fails, and closing the endpoint tears down cleanly.
+fn mdns_part(world : World, c : comma_mesh::MeshCaller, key : Bytes, failures : Array[String]) -> Unit {
+  let mdns_id = env(world, "COMMA_MDNS_ID")
+  if mdns_id == "" {
+    return
+  }
+  let k_on = Bytes::new(32)
+  for i in 0..<32 {
+    k_on[i] = (if i == 0 { 210 } else { key[i].to_int() }).to_byte()
+  }
+  let ep_on = match comma_mesh::mesh_bind(c, k_on, relays=["https://127.0.0.1:1"], lookup=true) {
+    Ok(e) => e
+    Err(e) => {
+      check(world, false, "bind with mDNS lookup: " + e.message, failures)
+      return
+    }
+  }
+  let only_id = comma_mesh::MeshAddr::{ id: mdns_id, relays: [], ips: [], salix: false }
+  // Negative control: without `lookup`, the mDNS-advertising station is not discovered without ips/relays/salix.
+  let k_off = Bytes::new(32)
+  for i in 0..<32 {
+    k_off[i] = (if i == 0 { 211 } else { key[i].to_int() }).to_byte()
+  }
+  match comma_mesh::mesh_bind(c, k_off, relays=["https://127.0.0.1:1"], lookup=false) {
+    Ok(ep_off) => {
+      match comma_mesh::mesh_dial(c, ep_off, only_id, fn() { "good" }, timeout_ms=1500) {
+        Ok(st) => {
+          st.close(c, comma_mesh::MESH_CLOSE_DONE, "unexpected")
+          check(world, false, "without lookup, mDNS station without ips is not discovered", failures)
+        }
+        Err(_) => check(world, true, "without lookup, mDNS station without ips is not discovered", failures)
+      }
+      ep_off.close(c)
+    }
+    Err(e) => check(world, false, "bind without mDNS lookup: " + e.message, failures)
+  }
+  match comma_mesh::mesh_dial(c, ep_on, only_id, fn() { "good" }, timeout_ms=15000) {
+    Ok(st) => {
+      match st.next_via(c, "") {
+        Ok(via) => check(world, via == "direct", "mDNS lookup reaches a station without ips directly: " + via, failures)
+        Err(e) => check(world, false, "nextVia over mDNS: " + e.message, failures)
+      }
+      match st.request(c, "GET", "/echo", timeout_ms=10000) {
+        Ok(r) => check(world, r.status == 200 && text(field(r.body, "path")) == "/echo", "a request over mDNS-discovered direct path is answered", failures)
+        Err(e) => check(world, false, "a request over mDNS: " + e.code + " " + e.message, failures)
+      }
+      st.close(c, comma_mesh::MESH_CLOSE_DONE, "done")
+    }
+    Err(e) => check(world, false, "dial by mDNS without ips: " + e.code + " " + e.message, failures)
+  }
+  ep_on.close(c)
+  check(world, true, "endpoint with mDNS lookup closes cleanly", failures)
+}
+
 // An endpoint bound with Salix, carried on a socket of the test's Comma client relay (`COMMA_SALIX_URL`), and the
 // station carried there (`COMMA_CARRIED_ID`): reached with no other path, a ticket used once, and with a direct path
 // too, the connection moves to the direct path when Salix is the slower one and ends on a path that answers when they tie.
@@ -713,7 +768,10 @@ pub fn main(world : World) -> Int {
           via_probe(world, c, key, policy, true, n)
         }
       }
-    None => salix_part(world, c, key, failures)
+    None => {
+      salix_part(world, c, key, failures)
+      mdns_part(world, c, key, failures)
+    }
   }
 
   station.close(c, comma_mesh::MESH_CLOSE_DONE, "done")

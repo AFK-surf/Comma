@@ -28,6 +28,13 @@
 #   resources/native/<os>/<arch>/; without it, R2's prebuilt one (systems/station/scripts/native.ts fetch client-mesh)
 #   when there is one, else none, said so: that build reaches no station. With --staging-full a build with none fails.
 #   COMMA_MESH_FETCH=0: never fetch R2's (an offline test then sees only --mesh-lib / COMMA_MESH_LIB).
+# --notch-host (COMMA_NOTCH_HOST): the notch's helper made already; without it, built here
+#   (clients/apps/electron/native/macos/NotchHost, `swift build -c release`, as the Electron app's). macOS only.
+# --file-card-host (COMMA_PROACTIVE_FILE_CARD_HOST): Proactivity's file card helper made already; without it, built here
+#   (clients/apps/electron/native/macos/ProactiveFileCardHost, `swift build -c release`). macOS only.
+# --computer-use-app (COMMA_COMPUTER_USE_APP): Proactivity's sensor, CommaComputerUseHelper.app, made already; without
+#   it, made here (systems/station/computer-use/scripts/package-computer-use-helper.sh). Its bundle identifier is the
+#   app's `<bundle id>.computer-use` (as the Electron app's: macOS keeps its permissions by it). macOS only.
 #
 # The build's identity goes to `build.json` beside the fonts (src/release.pion reads it). The fonts are
 # clients/packages/ui/src/fonts' Inter and Geist Mono (WOFF2), made TrueType here (python3 with fontTools) unless
@@ -43,6 +50,9 @@ set -euo pipefail
 out=""
 prebuilt=""
 mac_apps_host="${COMMA_MAC_APPS_HOST:-}"
+notch_host="${COMMA_NOTCH_HOST:-}"
+file_card_host="${COMMA_PROACTIVE_FILE_CARD_HOST:-}"
+computer_use_app="${COMMA_COMPUTER_USE_APP:-}"
 synch_bin="${COMMA_SYNCH_BIN:-}"
 mesh_lib="${COMMA_MESH_LIB:-}"
 station_bundle_arg="${COMMA_STATION_BUNDLE:-}"
@@ -63,6 +73,9 @@ while [ $# -gt 0 ]; do
     --version-code) code="${2:?--version-code needs a number}"; shift 2 ;;
     --prebuilt) prebuilt="${2:?--prebuilt needs a file}"; shift 2 ;;
     --mac-apps-host) mac_apps_host="${2:?--mac-apps-host needs a file}"; shift 2 ;;
+    --notch-host) notch_host="${2:?--notch-host needs a file}"; shift 2 ;;
+    --file-card-host) file_card_host="${2:?--file-card-host needs a file}"; shift 2 ;;
+    --computer-use-app) computer_use_app="${2:?--computer-use-app needs an app}"; shift 2 ;;
     --synch) synch_bin="${2:?--synch needs a file}"; shift 2 ;;
     --mesh-lib) mesh_lib="${2:?--mesh-lib needs a file}"; shift 2 ;;
     --station-bundle) station_bundle_arg="${2:?--station-bundle needs a directory}"; shift 2 ;;
@@ -75,7 +88,7 @@ while [ $# -gt 0 ]; do
     *) [ -z "$out" ] || { echo "package.sh: one output directory" >&2; exit 2; }; out="$1"; shift ;;
   esac
 done
-[ -n "$out" ] || { echo "usage: package.sh <out_dir> [--channel staging|prod] [--version <v>] [--version-code <n>] [--prebuilt <exe>] [--mac-apps-host <exe>] [--synch <exe>] [--mesh-lib <lib>] [--station-bundle <dir>] [--opendropkit <exe>] [--sleep-guard <exe>] [--sleep-guard-plist <plist>] [--staging-full] [--notarize single|none]" >&2; exit 2; }
+[ -n "$out" ] || { echo "usage: package.sh <out_dir> [--channel staging|prod] [--version <v>] [--version-code <n>] [--prebuilt <exe>] [--mac-apps-host <exe>] [--notch-host <exe>] [--file-card-host <exe>] [--computer-use-app <app>] [--synch <exe>] [--mesh-lib <lib>] [--station-bundle <dir>] [--opendropkit <exe>] [--sleep-guard <exe>] [--sleep-guard-plist <plist>] [--staging-full] [--notarize single|none]" >&2; exit 2; }
 if [ "$staging_full" = "1" ]; then
   COMMA_STATION_REQUIRED=1
   COMMA_SYNCH_REQUIRED=1
@@ -308,6 +321,57 @@ case "$(uname -s)" in
     mkdir -p "$(dirname "$mac_apps_dst")"
     cp "$mac_apps_host" "$mac_apps_dst"
     chmod 755 "$mac_apps_dst"
+    # The notch's helper and Proactivity's two, where src/helpers_host.pion looks for them in the package (and only
+    # there on macOS).
+    if [ -z "$notch_host" ]; then
+      notch_src="$clients/apps/electron/native/macos/NotchHost"
+      if [ ! -f "$notch_src/Package.swift" ]; then
+        echo "package.sh: NotchHost source not found at $notch_src" >&2
+        exit 1
+      fi
+      (cd "$notch_src" && swift build -c release --product NotchHost)
+      notch_host="$notch_src/.build/release/NotchHost"
+    fi
+    if [ ! -f "$notch_host" ]; then
+      echo "package.sh: NotchHost binary not found at $notch_host" >&2
+      exit 1
+    fi
+    notch_dst="$app/Contents/Resources/native/darwin/$mac_arch/NotchHost"
+    cp "$notch_host" "$notch_dst"
+    chmod 755 "$notch_dst"
+    if [ -z "$file_card_host" ]; then
+      file_card_src="$clients/apps/electron/native/macos/ProactiveFileCardHost"
+      if [ ! -f "$file_card_src/Package.swift" ]; then
+        echo "package.sh: ProactiveFileCardHost source not found at $file_card_src" >&2
+        exit 1
+      fi
+      (cd "$file_card_src" && swift build -c release --product ProactiveFileCardHost)
+      file_card_host="$file_card_src/.build/release/ProactiveFileCardHost"
+    fi
+    if [ ! -f "$file_card_host" ]; then
+      echo "package.sh: ProactiveFileCardHost binary not found at $file_card_host" >&2
+      exit 1
+    fi
+    file_card_dst="$app/Contents/Resources/native/darwin/$mac_arch/ProactiveFileCardHost"
+    cp "$file_card_host" "$file_card_dst"
+    chmod 755 "$file_card_dst"
+    computer_use_script="$repo/systems/station/computer-use/scripts/package-computer-use-helper.sh"
+    computer_use_dst="$app/Contents/Resources/native/darwin/$mac_arch/CommaComputerUseHelper.app"
+    computer_use_bundle_id="$bundle_id.computer-use"
+    if [ -n "$computer_use_app" ]; then
+      if [ ! -x "$computer_use_app/Contents/MacOS/CommaComputerUseDaemon" ]; then
+        echo "package.sh: CommaComputerUseDaemon not found in $computer_use_app" >&2
+        exit 1
+      fi
+      cp -R "$computer_use_app" "$computer_use_dst"
+      # (the identity macOS keeps its permissions by is this app's, whoever made the helper; signed below)
+      plutil -replace CFBundleIdentifier -string "$computer_use_bundle_id" "$computer_use_dst/Contents/Info.plist"
+      plutil -replace CFBundleName -string "$app_name Computer Use" "$computer_use_dst/Contents/Info.plist"
+      plutil -replace CFBundleDisplayName -string "$app_name Computer Use" "$computer_use_dst/Contents/Info.plist"
+    else
+      bash "$computer_use_script" --configuration release --app-path "$computer_use_dst" \
+        --bundle-id "$computer_use_bundle_id" --display-name "$app_name Computer Use" --sign-identity -
+    fi
     # Bundle comma-station (complete Station runtime bundle matching `systems/station/scripts/bundle.sh`:
     # mesh/target/release/comma-station + node/bin/node + station/main.js). Fail closed on any incomplete bundle.
     comma_station_bundle="$station_bundle_arg"
@@ -357,7 +421,6 @@ case "$(uname -s)" in
       echo "package.sh: note: no Station bundle found (set --station-bundle / COMMA_STATION_BUNDLE or COMMA_STATION_REQUIRED=1 to bundle Station)" >&2
     fi
     # Bundle headless background daemons (synch, opendropkit, CommaSleepGuard + LaunchDaemon plist).
-    # Never bundle legacy Swift UI NotchHost (Notch/Dynamic Island stays pure Invar).
     synch_dst=""
     if [ -z "$synch_bin" ] && [ -f "$clients/apps/electron/dist/native/darwin/$mac_arch/synch" ]; then
       synch_bin="$clients/apps/electron/dist/native/darwin/$mac_arch/synch"
@@ -553,7 +616,8 @@ NODEENT
       case "$(file -b "$cand" 2>/dev/null || true)" in
         *Mach-O*) nested_macho+=("$cand") ;;
       esac
-    done < <(find "$app/Contents/Resources" -type f -print0 | LC_ALL=C sort -z)
+    # (a nested app is signed whole, inside out, by its own script below: none of its files here)
+    done < <(find "$app/Contents/Resources" -name '*.app' -prune -o -type f -print0 | LC_ALL=C sort -z)
     sign_macho() {
       local target="$1" ent="${2:-}"
       if [ -n "$ident" ]; then
@@ -571,10 +635,20 @@ NODEENT
       fi
       codesign --verify --strict --verbose=2 "$target"
     }
+    # CommaComputerUseHelper.app first, its executables then the app (package-computer-use-helper.sh --sign-only, as the
+    # Electron app's sign-macos-app.ts), before the app that holds it.
+    computer_use_sign=(--sign-only --app-path "$computer_use_dst")
+    if [ -n "$ident" ]; then
+      computer_use_sign+=(--sign-identity "$ident" --hardened-runtime --timestamp --entitlements "$here/scripts/entitlements.mac.entitlements")
+      [ -n "${COMMA_MACOS_KEYCHAIN:-}" ] && computer_use_sign+=(--keychain "$COMMA_MACOS_KEYCHAIN")
+    else
+      computer_use_sign+=(--sign-identity -)
+    fi
+    bash "$computer_use_script" "${computer_use_sign[@]}"
     if [ "${#nested_macho[@]}" -gt 0 ]; then
       for mb in "${nested_macho[@]}"; do
         case "$mb" in
-          "$mac_apps_dst") sign_macho "$mb" "$here/scripts/entitlements.mac.entitlements" ;;
+          "$mac_apps_dst" | "$notch_dst" | "$file_card_dst") sign_macho "$mb" "$here/scripts/entitlements.mac.entitlements" ;;
           */node/bin/node) sign_macho "$mb" "$node_entitlements" ;;
           *) sign_macho "$mb" "" ;;
         esac
@@ -638,6 +712,9 @@ NODEENT
     sizes
     echo "signed $signed"
     echo "mac_apps_host $(size_of "$mac_apps_dst")"
+    echo "notch_host $(size_of "$notch_dst")"
+    echo "file_card_host $(size_of "$file_card_dst")"
+    echo "computer_use_app $(du -sk "$computer_use_dst" | cut -f1)KiB"
     [ -n "$synch_dst" ] && echo "synch $(size_of "$synch_dst")"
     [ -n "$mesh_dst" ] && echo "mesh_lib $(size_of "$mesh_dst")"
     [ -n "$opendropkit_dst" ] && echo "opendropkit $(size_of "$opendropkit_dst")"

@@ -552,6 +552,9 @@ pub enum AppAction {
   ClearReplyTarget
   // Home's Routines as the core reads them; started (first GET); refreshed; a row (its id) handled or dismissed.
   RecommendationsLoaded(RoutinesFeed)
+  // The empty Router chat's onboarding tasks as the core reads them; what its thread does (router_onboarding.pion).
+  OnboardingTasksLoaded(Option[OnboardingTasks])
+  RouterOnboarding(RouterOnboardingAct)
   UpcomingMeetingsLoaded(UpcomingMeetingsFeed)
   PersonalMeetingBotsLoaded(Array[PersonalMeetingBot])
   // The failed meeting the recorder shows (personal-meetings.ts `failedMeeting`), whether the meetings' last read failed
@@ -786,6 +789,9 @@ pub struct AppModel {
   composer_fill : signals::Signal[(Int, String, String)]
   reply_target : signals::Signal[Option[ReplyTarget]]
   recommendations : signals::Signal[RoutinesFeed]
+  // The empty Router chat's onboarding tasks and what its thread keeps (router_onboarding.pion).
+  onboarding_tasks : signals::Signal[Option[OnboardingTasks]]
+  router_onboarding : signals::Signal[RouterOnboarding]
   upcoming_meetings : signals::Signal[UpcomingMeetingsFeed]
   personal_meeting_bots : signals::Signal[Array[PersonalMeetingBot]]
   personal_meeting_failed : signals::Signal[Option[PersonalMeetingBot]]
@@ -1010,6 +1016,8 @@ pub fn AppModel::new(
     composer_fill: signals::signal((0, "", "")),
     reply_target: signals::signal(None),
     recommendations: signals::signal(routines_none),
+    onboarding_tasks: signals::signal(None),
+    router_onboarding: signals::signal(router_onboarding_none),
     upcoming_meetings: signals::signal(upcoming_meetings_none),
     personal_meeting_bots: signals::signal([]),
     personal_meeting_failed: signals::signal(None),
@@ -1506,6 +1514,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         resolved = SettingsTab::General
       }
       if resolved == SettingsTab::CondensedWorkspace && !signals::untracked(fn() { self.condensed_workspace_visible() }) {
+        resolved = SettingsTab::General
+      }
+      if resolved == SettingsTab::Proactivity && !signals::untracked(fn() { self.settings_feed.get().proactivity_enabled }) {
         resolved = SettingsTab::General
       }
       self.settings.set(Some(resolved))
@@ -2935,6 +2946,13 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::ChatLoading(_) | AppAction::NewTaskSetTarget(_) | AppAction::NewTaskDevicesLoaded(_) | AppAction::NewTaskPlacesKnown(_, _) |
     AppAction::NewTaskComputerRunsLoaded(_) | AppAction::NewTaskComputerRun(_) | AppAction::NewTaskComputerDevices(_) |
     AppAction::OauthHandleCaptured(_) => self.followups(a)
+    AppAction::OnboardingTasksLoaded(t) => {
+      if signals::untracked(fn() { self.onboarding_tasks.get() }) != t {
+        self.onboarding_tasks.set(t)
+      }
+      []
+    }
+    AppAction::RouterOnboarding(x) => self.router_onboarding_act(x)
     AppAction::More(x) => self.apply_more(x)
     AppAction::Rich(x) => self.apply_rich(x)
     AppAction::QuickChat(x) => self.apply_quick_chat(x)

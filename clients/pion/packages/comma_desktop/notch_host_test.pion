@@ -1,0 +1,497 @@
+// Unit tests for `notch_host.pion`: socket path bounds, strict `CommaNotchContracts.generated.swift`
+// JSONL schema validation (zero explicit `null`), event decoding, `NotchService` state machine
+// (generations, `stands_for`, dismissal runs, 60s restore throttle, non-macOS no-op), and worker wiring.
+
+import "comma_core"
+import "json"
+import "ui"
+
+fn nh_assert_no_nulls(v : json::Json, path : String) -> Unit {
+  match v {
+    json::Json::Null => debug_assert(false, "explicit null forbidden by CommaNotchContracts.generated.swift at " + path)
+    json::Json::Array(xs) => {
+      for i, x in xs {
+        nh_assert_no_nulls(x, path + "[" + i.to_string() + "]")
+      }
+    }
+    json::Json::Object(m) => {
+      for k in m.keys() {
+        match m.get(k) {
+          Some(item) => nh_assert_no_nulls(item, path + "." + k)
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn nh_validate_swift_contract_line(line : String) -> json::Json {
+  debug_assert(line.ends_with("\n"), "NDJSON command must end with newline")
+  let body = line.slice(0, line.length() - 1)
+  debug_assert(body.index_of("\n") < 0, "NDJSON command must be single-line")
+  let parsed = match json::parse(body) {
+    Ok(j) => j
+    Err(_) => {
+      debug_assert(false, "command line must be valid JSON: " + body)
+      json::Json::Null
+    }
+  }
+  nh_assert_no_nulls(parsed, "$")
+  debug_assert(parsed.get_str("method").is_some(), "HostCommand.method required")
+  match parsed.get("payload") {
+    Some(p) => {
+      match p.get("compactSideWidth") {
+        Some(json::Json::Int(w)) => debug_assert(w >= 32L && w <= 240L, "compactSideWidth in [32, 240]")
+        Some(_) => debug_assert(false, "compactSideWidth must be int")
+        None => ()
+      }
+      match p.get_str("dismissTaskLabel") {
+        Some(s) => debug_assert(comma_core::notch_scalar_count(s) <= 128, "dismissTaskLabel <= 128")
+        None => ()
+      }
+      match p.get_str("openChatLabel") {
+        Some(s) => debug_assert(comma_core::notch_scalar_count(s) <= 128, "openChatLabel <= 128")
+        None => ()
+      }
+      match p.get_str("listTitle") {
+        Some(s) => debug_assert(comma_core::notch_scalar_count(s) <= 256, "listTitle <= 256")
+        None => ()
+      }
+      match p.get_str("listSubtitle") {
+        Some(s) => debug_assert(comma_core::notch_scalar_count(s) <= 2048, "listSubtitle <= 2048")
+        None => ()
+      }
+      match p.get("tasks") {
+        Some(json::Json::Array(xs)) => {
+          debug_assert(xs.length() <= 100, "tasks <= 100")
+          for t in xs {
+            let cid = t.get_str("conversationId").unwrap_or("")
+            let gid = t.get_str("groupId").unwrap_or("")
+            let id = t.get_str("id").unwrap_or("")
+            let wid = t.get_str("workspaceId").unwrap_or("")
+            debug_assert(cid != "" && comma_core::notch_scalar_count(cid) <= 256, "conversationId 1..256")
+            debug_assert(gid != "" && comma_core::notch_scalar_count(gid) <= 256, "groupId 1..256")
+            debug_assert(id != "" && comma_core::notch_scalar_count(id) <= 256, "id 1..256")
+            debug_assert(wid != "" && comma_core::notch_scalar_count(wid) <= 256, "workspaceId 1..256")
+            let st = t.get_str("status").unwrap_or("")
+            debug_assert(st == "in_progress" || st == "failed" || st == "sent", "valid status enum")
+            match t.get("runStartedAt") {
+              Some(json::Json::Int(r)) => debug_assert(r >= 1L && r <= NOTCH_RUN_STARTED_AT_MAX, "runStartedAt bounds")
+              Some(_) => debug_assert(false, "runStartedAt must be int")
+              None => ()
+            }
+          }
+        }
+        Some(_) => debug_assert(false, "tasks must be array")
+        None => ()
+      }
+    }
+    None => ()
+  }
+  parsed
+}
+
+fn nh_task(
+  id : String,
+  updated_at : Double,
+  subtitle~ : String = "",
+  progress_text~ : Option[String] = None,
+  run_started_at~ : Option[Int64] = None,
+  workspace_id~ : String = "ws-1",
+) -> comma_core::NotchTaskItem {
+  comma_core::NotchTaskItem::{
+    id,
+    conversation_id: "conv-" + id,
+    group_id: "grp-1",
+    workspace_id,
+    title: "Task " + id,
+    subtitle,
+    progress_text,
+    status: comma_core::NotchTaskStatus::InProgress,
+    updated_at,
+    run_started_at,
+  }
+}
+
+test "notch_bridge_socket_path_for_runtime: respects 104-byte sun_path and staging reserve" {
+  let short = notch_bridge_socket_path_for_runtime("/Users/lin/Library/Application Support/Comma", temp_root="/tmp")
+  debug_assert(short.starts_with("/tmp/comma-notch/"), "uses temp_root/comma-notch when short")
+  debug_assert(short.ends_with(".sock"), "ends with .sock")
+  debug_assert(short.length() + 1 <= NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES, "fits sun_path")
+
+  // Trailing & duplicate slashes normalize identically.
+  let dup = notch_bridge_socket_path_for_runtime("/Users/lin//Library/Application Support/Comma/", temp_root="/tmp/")
+  debug_assert(short == dup, "normalized paths hash identically")
+
+  // Deep temp_root exceeding 104 bytes with staging reserve falls back to /tmp/comma-n-<12hex>/<16hex>.sock.
+  let deep_temp = "/var/folders/ab/cdefghijklmnopqrstuvwxyz0123456789/T/very-long-sandbox-container-temp-dir"
+  let fallback = notch_bridge_socket_path_for_runtime("/Users/lin/Comma", temp_root=deep_temp)
+  debug_assert(fallback.starts_with("/tmp/comma-n-"), "falls back to /tmp/comma-n-<digest>")
+  debug_assert(fallback.ends_with(".sock"), "fallback ends with .sock")
+  debug_assert(fallback.length() + 1 <= NOTCH_BRIDGE_SOCKET_PATH_MAX_BYTES, "fallback fits sun_path <= 104")
+}
+
+test "encode_notch_command_line: strict CommaNotchContracts compliance (zero explicit nulls, clamped bounds)" {
+  let task_min = nh_task("t1", 100.0)
+  let task_full = nh_task("t2", 200.0, subtitle="Running tests", progress_text=Some("Running tests"), run_started_at=Some(1700000000000L))
+  let task_bad_run = nh_task("t3", 150.0, run_started_at=Some(0L))
+  let payload = NotchScenePayload::{
+    ..NotchScenePayload::empty(),
+    compact_side_width: Some(999),
+    dismiss_task_label: Some("Dismiss"),
+    has_activity: Some(true),
+    list_title: Some("Tasks"),
+    open_chat_label: Some("Open"),
+    tasks: Some([task_min, task_full, task_bad_run]),
+  }
+  let line = encode_notch_command_line(Some("req-1"), "update", payload=Some(payload))
+  let parsed = nh_validate_swift_contract_line(line)
+  debug_assert(parsed.get("bridge").is_none(), "absent bridge omitted")
+  let p = match parsed.get("payload") {
+    Some(j) => j
+    None => {
+      debug_assert(false, "payload required")
+      json::Json::Null
+    }
+  }
+  debug_assert(p.get("airDrop").is_none() && p.get("title").is_none() && p.get("notify").is_none(), "None fields omitted")
+  debug_assert(p.get_i64("compactSideWidth") == Some(240L), "compactSideWidth clamped to 240")
+  match p.get("tasks") {
+    Some(json::Json::Array(xs)) => {
+      debug_assert(xs.length() == 3, "three valid tasks encoded")
+      debug_assert(xs[0].get("progressText").is_none() && xs[0].get("runStartedAt").is_none(), "optional task fields omitted when None")
+      debug_assert(xs[1].get_str("progressText") == Some("Running tests") && xs[1].get_i64("runStartedAt") == Some(1700000000000L), "optional task fields included when Some")
+      debug_assert(xs[2].get("runStartedAt").is_none(), "non-positive runStartedAt omitted")
+    }
+    _ => debug_assert(false, "tasks must be array")
+  }
+
+  // Invalid empty identifier rejected.
+  let empty_id = comma_core::NotchTaskItem::{ ..task_min, id: "" }
+  debug_assert(encode_notch_task_item(empty_id).is_none(), "empty id rejected")
+}
+
+test "decode_notch_event_line: accepts valid events and rejects malformed shapes" {
+  match decode_notch_event_line("{\"type\":\"action\",\"payload\":{\"action\":\"task:open\",\"value\":\"t1\"}}\n") {
+    Some(e) =>
+      match e.payload {
+        Some(pl) => debug_assert(e.kind == "action" && pl.action == Some("task:open") && pl.value == Some("t1"), "action fields")
+        None => debug_assert(false, "expected action payload")
+      }
+    None => debug_assert(false, "valid action decoded")
+  }
+
+  match decode_notch_event_line("{\"type\":\"ack\",\"id\":\"req-1\",\"payload\":{\"running\":true,\"hasActivity\":false,\"method\":\"status\"}}") {
+    Some(a) => debug_assert(a.id == Some("req-1"), "ack decoded")
+    None => debug_assert(false, "ack should decode")
+  }
+
+  debug_assert(decode_notch_event_line("not json").is_none(), "invalid JSON rejected")
+  debug_assert(decode_notch_event_line("{\"type\":123}").is_none(), "non-string type rejected")
+  debug_assert(decode_notch_event_line("{\"type\":\"ack\",\"payload\":{\"running\":\"yes\"}}").is_none(), "wrong payload field type rejected")
+}
+
+test "NotchService: non-macOS no-op, presentation lifecycle, configure + bridge ordering" {
+  // Non-macOS never spawns or sends anything.
+  let win = NotchService::new(false, binary_path="/fake/NotchHost")
+  debug_assert(win.set_presentation(NotchPresentation::{ visible: true, side_width: 180 }).length() == 0, "non-macOS no-op")
+  debug_assert(win.update(NotchScenePayload::{ ..NotchScenePayload::empty(), tasks: Some([nh_task("t1", 10.0)]) }).length() == 0, "non-macOS update no-op")
+
+  // macOS: hidden retains scene without spawning; showing spawns configure -> bridge -> update.
+  let mac = NotchService::new(true, binary_path="/app/NotchHost", presentation=NotchPresentation::{ visible: false, side_width: 170 })
+  debug_assert(mac.set_bridge_config(Some(NotchBridgeConfig::{ socket_path: "/tmp/comma-notch/a.sock", token: "tok" })).length() == 0, "hidden bridge does not spawn")
+  debug_assert(mac.update(NotchScenePayload::{ ..NotchScenePayload::empty(), tasks: Some([nh_task("t1", 10.0)]) }).length() == 0, "hidden update retains only")
+  debug_assert(!mac.is_running(), "not running while hidden")
+
+  let outs = mac.set_presentation(NotchPresentation::{ visible: true, side_width: 170 })
+  debug_assert(outs.length() == 1, "single SpawnAndSend")
+  match outs[0] {
+    NotchOut::SpawnAndSend(gen, prog, lines) => {
+      debug_assert(gen == 1 && prog == "/app/NotchHost" && lines.length() == 3, "configure, bridge, update")
+      debug_assert(nh_validate_swift_contract_line(lines[0]).get_str("method") == Some("configure"), "1st: configure")
+      debug_assert(nh_validate_swift_contract_line(lines[1]).get_str("method") == Some("bridge"), "2nd: bridge")
+      debug_assert(nh_validate_swift_contract_line(lines[2]).get_str("method") == Some("update"), "3rd: update")
+    }
+    _ => debug_assert(false, "expected SpawnAndSend")
+  }
+
+  // Changing side_width while running sends configure.
+  let resize = mac.set_presentation(NotchPresentation::{ visible: true, side_width: 200 })
+  debug_assert(resize.length() == 1, "resize sends configure")
+  match resize[0] {
+    NotchOut::SendLine(1, line) => {
+      let j = nh_validate_swift_contract_line(line)
+      let width = match j.get("payload") { Some(p) => p.get_i64("compactSideWidth"); None => None }
+      debug_assert(j.get_str("method") == Some("configure") && width == Some(200L), "configure 200")
+    }
+    _ => debug_assert(false, "expected SendLine configure")
+  }
+
+  // Turning off stops host.
+  debug_assert(mac.set_presentation(NotchPresentation::{ visible: false, side_width: 200 }) == [NotchOut::StopHost(1)], "hiding stops host")
+  debug_assert(!mac.is_running(), "stopped")
+}
+
+test "NotchService: Quick Chat standsFor in-place replacement, dismissal runs, task:open, and 60s restore throttle" {
+  let svc = NotchService::new(true, binary_path="/app/NotchHost", presentation=NotchPresentation::{ visible: true, side_width: 156 })
+  let qc_item = nh_task("qc-1", 100.0, subtitle="Sending…")
+  let _ = svc.set_main_tasks([MainNotchTaskItem::{ item: qc_item, stands_for: Some("task-real") }], notify=true)
+  debug_assert(svc.shows_main_task("qc-1"), "shows Quick Chat row before renderer lists task-real")
+
+  // Renderer now lists task-real: Notch replaces qc-1 in place (no duplicate row!).
+  let real_task = nh_task("task-real", 120.0, subtitle="Reading repo", progress_text=Some("Reading repo"), run_started_at=Some(500L))
+  let other_task = nh_task("task-2", 90.0, run_started_at=Some(100L))
+  let _ = svc.update(NotchScenePayload::{ ..NotchScenePayload::empty(), tasks: Some([real_task, other_task]) })
+  let merged = svc.current_tasks()
+  debug_assert(merged.length() == 2, "no duplicate row for stands_for")
+  debug_assert(merged[0].id == "qc-1" && merged[0].subtitle == "Reading repo" && merged[0].run_started_at.is_none(), "in-place replacement keeps Main row id")
+  debug_assert(merged[1].id == "task-2", "other task preserved")
+
+  // Clicking task-2 in Notch emits close + OpenTask(task-2).
+  let open_outs = svc.on_worker_line(svc.generation_now(), "{\"type\":\"action\",\"payload\":{\"action\":\"task:open\",\"value\":\"task-2\"}}")
+  let mut saw_close = false
+  let mut saw_open = false
+  for o in open_outs {
+    match o {
+      NotchOut::SendLine(_, l) => if nh_validate_swift_contract_line(l).get_str("method") == Some("close") { saw_close = true }
+      NotchOut::OpenTask(t) => if t.id == "task-2" { saw_open = true }
+      _ => ()
+    }
+  }
+  debug_assert(saw_close && saw_open, "task:open closes notch and emits OpenTask")
+
+  // Stale generation lines are ignored.
+  debug_assert(svc.on_worker_line(svc.generation_now() - 1, "{\"type\":\"action\",\"payload\":{\"action\":\"task:open\",\"value\":\"task-2\"}}").length() == 0, "stale generation ignored")
+
+  // Dismissing task-2 hides it for run 100, and it reappears when runStartedAt advances to 200.
+  let _ = svc.on_worker_line(svc.generation_now(), "{\"type\":\"action\",\"payload\":{\"action\":\"task:dismiss\",\"value\":\"task-2\"}}")
+  debug_assert(svc.current_tasks().length() == 1 && svc.current_tasks()[0].id == "qc-1", "dismissed task-2 hidden at run 100")
+  let rerun_task2 = nh_task("task-2", 150.0, run_started_at=Some(200L))
+  let _ = svc.update(NotchScenePayload::{ ..NotchScenePayload::empty(), tasks: Some([real_task, rerun_task2]) })
+  debug_assert(svc.current_tasks().length() == 2 && svc.current_tasks()[0].id == "task-2", "task-2 returns at new run 200")
+
+  // Unexpected exit restores once, then throttles within 60s, then restores after 60s.
+  let g1 = svc.generation_now()
+  let exit1 = svc.on_worker_exit(g1, 1, "crash", 10_000L)
+  debug_assert(exit1.length() == 2 && svc.is_running() && svc.generation_now() == g1 + 1, "first unexpected exit restores immediately")
+  let g2 = svc.generation_now()
+  let exit2 = svc.on_worker_exit(g2, 1, "crash", 20_000L)
+  debug_assert(exit2.length() == 1 && !svc.is_running(), "second exit within 60s is throttled")
+
+  // hide() keeps Main's tasks while clearing renderer tasks.
+  let _ = svc.set_presentation(NotchPresentation::{ visible: true, side_width: 156 })
+  let hide_outs = svc.hide()
+  debug_assert(hide_outs.length() == 1, "hide with main tasks sends update with airDrop:{}")
+  match hide_outs[0] {
+    NotchOut::SpawnAndSend(_, _, lines) => {
+      let last = nh_validate_swift_contract_line(lines[lines.length() - 1])
+      let has_ad = match last.get("payload") { Some(p) => p.get("airDrop").is_some(); None => false }
+      debug_assert(last.get_str("method") == Some("update") && has_ad, "clears airDrop while keeping main tasks")
+    }
+    _ => debug_assert(false, "expected SpawnAndSend")
+  }
+}
+
+test "NotchHost: non-blocking worker wiring and clean dispose" {
+  let (wk, ctx) : (ui::Worker[NotchWorkerCmd, NotchWorkerEv], ui::WorkerCtx[NotchWorkerCmd, NotchWorkerEv]) = ui::Worker::pair()
+  let host = NotchHost::new(Some(wk), supported=true)
+  let opened : Array[String] = []
+  host.on_open_task(fn(t) { opened.push(t.id) })
+  host.set_binary_path("/app/NotchHost")
+  host.set_presentation(NotchPresentation::{ visible: true, side_width: 160 })
+  host.update_tasks([nh_task("t-live", 50.0, subtitle="Building")], default_notch_labels())
+
+  let link = match ctx.recv() {
+    Some(NotchWorkerCmd::Run(1, prog, l)) => {
+      debug_assert(prog == "/app/NotchHost", "spawned NotchHost")
+      l
+    }
+    _ => {
+      debug_assert(false, "expected Run command on worker")
+      NotchChildLink::new([])
+    }
+  }
+  let initial = link.take()
+  debug_assert(initial.length() == 2, "configure + update queued on link")
+  let _ = nh_validate_swift_contract_line(initial[0])
+  let _ = nh_validate_swift_contract_line(initial[1])
+
+  // Simulate NotchHost emitting task:open on stdout.
+  ctx.emit(NotchWorkerEv::Line(1, "{\"type\":\"action\",\"payload\":{\"action\":\"task:open\",\"value\":\"t-live\"}}"))
+  let t = ui::Tester::tree(fn(_r : view::View) { () })
+  t.frame(ms=16.0)
+  debug_assert(opened == ["t-live"], "task:open callback fired on render thread")
+
+  // Clean dispose signals child stop and closes worker.
+  host.dispose()
+  debug_assert(link.stop.load() == 1, "dispose signals child stop")
+  t.dispose()
+}
+
+test "P0 regression: DeskHost::notch_to makes NotchHost the sole child process owner with fail-closed readiness" {
+  let b = signed_in_bridge()
+  let (desk_w, desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let book = script_book([], [])
+  let desk = DeskHost::new(b, desk_w, "/tmp/comma-notch-p0-owner", book)
+  let (notch_w, notch_ctx) : (ui::Worker[NotchWorkerCmd, NotchWorkerEv], ui::WorkerCtx[NotchWorkerCmd, NotchWorkerEv]) = ui::Worker::pair()
+  let nh = NotchHost::new(Some(notch_w), supported=true)
+
+  let t = ui::Tester::tree(fn(r : view::View) {
+    notch_follow(nh, b, Some(desk), r)
+  })
+  let probe = comma_protocol::encode(json::Json::Array([
+    helper_json(Helper::NotchHost, HelperState::Found("/opt/comma/NotchHost")),
+  ]))
+  desk.helpers.set(probe)
+  let _ = b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInNotch", "true"))))
+  desk.set_show_in_notch(true)
+  t.frame(ms=16.0)
+
+  // Drain desk worker: MUST see SaveSecret for notch-bridge.json, MUST NEVER see DeskCmd::NotchBridge!
+  desk_w.close()
+  let mut saw_secret = false
+  let mut saw_desk_notch_bridge = false
+  while true {
+    match desk_ctx.recv() {
+      None => break
+      Some(DeskCmd::SaveSecret(path, _)) => if path.ends_with("/computer-use/notch-bridge.json") { saw_secret = true }
+      Some(DeskCmd::NotchBridge(_, _)) => saw_desk_notch_bridge = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_secret, "DeskHost still atomically writes 0600 notch-bridge.json")
+  debug_assert(!saw_desk_notch_bridge, "DeskHost MUST NOT spawn a second NotchHost via desk worker when notch_to is wired")
+
+  // NotchHost worker is the sole spawner.
+  let link = match notch_ctx.recv() {
+    Some(NotchWorkerCmd::Run(1, prog, l)) => {
+      debug_assert(prog == "/opt/comma/NotchHost", "NotchHost owns the sole child process")
+      l
+    }
+    _ => {
+      debug_assert(false, "expected NotchHost to spawn generation 1")
+      NotchChildLink::new([])
+    }
+  }
+  let _ = link.take()
+
+  // Ready event reports back via DeskHost::notch_said(prog, true).
+  notch_ctx.emit(NotchWorkerEv::Line(1, "{\"type\":\"ready\",\"payload\":{\"running\":true}}"))
+  t.frame(ms=16.0)
+  debug_assert(desk.notch_active_prog == "/opt/comma/NotchHost", "DeskHost marks active after NotchHost ready")
+  nh.dispose()
+  t.dispose()
+
+  // Fail-closed test on a fresh NotchHost whose child exits before becoming ready.
+  let b2 = signed_in_bridge()
+  let (dw2, _dctx2) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let desk2 = DeskHost::new(b2, dw2, "/tmp/comma-notch-p0-failclosed", script_book([], []))
+  let (nw2, nctx2) : (ui::Worker[NotchWorkerCmd, NotchWorkerEv], ui::WorkerCtx[NotchWorkerCmd, NotchWorkerEv]) = ui::Worker::pair()
+  let nh2 = NotchHost::new(Some(nw2), supported=true)
+  let t2 = ui::Tester::tree(fn(r : view::View) {
+    notch_follow(nh2, b2, Some(desk2), r)
+  })
+  desk2.helpers.set(probe)
+  let _ = b2.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInNotch", "true"))))
+  desk2.set_show_in_notch(true)
+  t2.frame(ms=16.0)
+  let _ = nctx2.recv()
+  nctx2.emit(NotchWorkerEv::Exited(1, 1, "spawn failed"))
+  t2.frame(ms=16.0)
+  debug_assert(desk2.notch_active_prog == "", "early exit never marks active")
+  debug_assert(!signals::untracked(fn() { desk2.prefs.get().show_in_notch }), "early exit reverts show_in_notch fail-closed")
+
+  nh2.dispose()
+  dw2.close()
+  t2.dispose()
+}
+
+test "P1 #1 regression: Quick Chat provisional row replaces in place and disappears when real task finishes" {
+  let svc = NotchService::new(true, binary_path="/app/NotchHost", presentation=NotchPresentation::{ visible: true, side_width: 156 })
+  let tracker = QuickChatNotchTracker::new()
+
+  // 1. Quick Chat send creates provisional row.
+  debug_assert(tracker.on_send("req-42", "Summarize Q4 metrics", "ws-1", "grp-1", 100.0, []), "provisional row added")
+  let _ = svc.set_main_tasks(tracker.rows, notify=true)
+  debug_assert(svc.current_tasks().length() == 1 && svc.current_tasks()[0].id == "qc:req-42", "provisional row shown")
+
+  // 2. Real task arrives in_progress: bound via stands_for, replaced in place (still 1 row, no duplicate).
+  let real = nh_task("task-99", 120.0, subtitle="Reading spreadsheet", progress_text=Some("Reading spreadsheet"))
+  debug_assert(tracker.reconcile_tasks([real]), "bound to task-99")
+  let _ = svc.set_main_tasks(tracker.rows)
+  let _ = svc.update(NotchScenePayload::{ ..NotchScenePayload::empty(), tasks: Some([real]) })
+  let mid = svc.current_tasks()
+  debug_assert(mid.length() == 1 && mid[0].id == "qc:req-42" && mid[0].subtitle == "Reading spreadsheet", "in-place replacement without duplicate")
+
+  // 3. Real task finishes and leaves in_progress: provisional row is removed -> 0 rows (zero zombies!).
+  debug_assert(tracker.reconcile_tasks([]), "finished task clears bound provisional row")
+  debug_assert(tracker.rows.length() == 0, "tracker has 0 rows")
+  let _ = svc.set_main_tasks(tracker.rows)
+  let _ = svc.update(NotchScenePayload::{ ..NotchScenePayload::empty(), tasks: Some([]) })
+  debug_assert(svc.current_tasks().length() == 0, "Notch has 0 rows after task finishes")
+}
+
+test "P1 #2 regression: AirDrop transfer projection, accept/decline forwarding, and notchSideWidth persistence" {
+  // 1. AirDrop transfer encoding & accept/decline action forwarding.
+  let (wk, ctx) : (ui::Worker[NotchWorkerCmd, NotchWorkerEv], ui::WorkerCtx[NotchWorkerCmd, NotchWorkerEv]) = ui::Worker::pair()
+  let host = NotchHost::new(Some(wk), supported=true)
+  let acts : Array[(String, String)] = []
+  host.on_airdrop_action(fn(verb, req_id) { acts.push((verb, req_id)) })
+  host.set_binary_path("/app/NotchHost")
+  host.set_presentation(NotchPresentation::{ visible: true, side_width: 156 })
+
+  let offer = NotchAirDropTransfer::{
+    accept_label: Some("Accept"),
+    decline_label: Some("Decline"),
+    phase: NotchAirDropPhase::Offer,
+    preview: None,
+    progress: None,
+    request_id: "ad-1",
+    subtitle: Some("Lin's iPhone"),
+    title: "AirDrop offer",
+  }
+  host.update_airdrop(Some(offer))
+  let link = match ctx.recv() {
+    Some(NotchWorkerCmd::Run(1, _, l)) => l
+    _ => {
+      debug_assert(false, "expected Run")
+      NotchChildLink::new([])
+    }
+  }
+  let initial = link.take()
+  let offer_json = nh_validate_swift_contract_line(initial[initial.length() - 1])
+  let has_transfer = match offer_json.get("payload") {
+    Some(p) => match p.get("airDrop") { Some(ad) => ad.get("transfer").is_some(); None => false }
+    None => false
+  }
+  debug_assert(has_transfer, "airDrop.transfer encoded with zero nulls")
+
+  ctx.emit(NotchWorkerEv::Line(1, "{\"type\":\"action\",\"payload\":{\"action\":\"airdrop:accept\",\"value\":\"ad-1\"}}"))
+  ctx.emit(NotchWorkerEv::Line(1, "{\"type\":\"action\",\"payload\":{\"action\":\"airdrop:decline\",\"value\":\"ad-2\"}}"))
+  let t = ui::Tester::tree(fn(_r : view::View) { () })
+  t.frame(ms=16.0)
+  debug_assert(acts == [("accept", "ad-1"), ("decline", "ad-2")], "airdrop:accept and airdrop:decline forwarded")
+
+  // Clearing AirDrop sends airDrop: {} with no transfer key.
+  host.update_airdrop(None)
+  let cleared_lines = link.take()
+  debug_assert(cleared_lines.length() == 1, "clear sends single update")
+  let cleared_json = nh_validate_swift_contract_line(cleared_lines[0])
+  let cleared_ok = match cleared_json.get("payload") {
+    Some(p) => match p.get("airDrop") { Some(ad) => ad.get("transfer").is_none(); None => false }
+    None => false
+  }
+  debug_assert(cleared_ok, "clearing AirDrop sends airDrop: {}")
+
+  // 2. DeskPrefs notchSideWidth persistence & clamping.
+  let saved = DeskPrefs::{ ..default_desk_prefs(), notch_side_width: 210 }.to_json()
+  let loaded = desk_prefs_of(saved)
+  debug_assert(loaded.notch_side_width == 210, "notchSideWidth roundtrips through DeskPrefs JSON")
+  debug_assert(desk_prefs_of("{\"notchSideWidth\":999}").notch_side_width == 240, "notchSideWidth clamps upper bound")
+  debug_assert(desk_prefs_of("{\"notchSideWidth\":10}").notch_side_width == 32, "notchSideWidth clamps lower bound")
+  debug_assert(desk_prefs_of("{}").notch_side_width == 156, "notchSideWidth defaults to 156")
+
+  host.dispose()
+  t.dispose()
+}

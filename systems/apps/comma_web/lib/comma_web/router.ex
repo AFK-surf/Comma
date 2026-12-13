@@ -5355,6 +5355,44 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  put "/v1/comma/workspaces/:workspace_id/onboarding/computer-context",
+    workspace_policy: :operation do
+    with_user(conn, fn user, session ->
+      with :ok <- full_workspace_session(session),
+           {:ok, result} <-
+             Comma.OnboardingTasks.report_computer_context(
+               user,
+               session,
+               workspace_id,
+               conn.body_params || %{}
+             ) do
+        send_json(conn, 200, result)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  get "/v1/comma/workspaces/:workspace_id/onboarding/tasks",
+    workspace_policy: :operation do
+    with_user(conn, fn user, session ->
+      conn = Plug.Conn.fetch_query_params(conn)
+
+      with :ok <- full_workspace_session(session),
+           {:ok, result} <-
+             Comma.OnboardingTasks.list_tasks(
+               user,
+               session,
+               workspace_id,
+               locale: conn.query_params["locale"]
+             ) do
+        send_json(conn, 200, result)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
   get "/v1/comma/workspaces/:workspace_id/plugins/slack/channels", workspace_policy: :operation do
     with_user(conn, fn user, session ->
       conn = Plug.Conn.fetch_query_params(conn)

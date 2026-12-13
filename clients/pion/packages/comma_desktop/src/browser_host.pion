@@ -19,7 +19,7 @@
 //   go of every one of the workspace's, a Team workspace the account no longer has loses its own, and the app reset lets
 //   go of all of them, the default's too (`ui::browser_drop_partition`). What a site may use is kept by its origin (comma_host's `SitePermissions`, the
 //   desk's `site-permissions.json`), and its web view's asks are answered by it (browser_media.pion). The web view
-//   writes no download: its address is handed to the system's browser (`browser_downloads`).
+//   keeps the site's session for downloads. The desktop chooses each destination (browser_download.pion).
 //   What the page shows is grabbed as a PNG on asking (`grab_browser`: Invar's `NativeView::grab_frame`), for the
 //   Agent or a preview.
 
@@ -121,8 +121,18 @@ fn last_part(path : String) -> String {
 ///|
 /// The surfaces' host on the desktop, for `bridge`: the picker's answers each frame, saving, and the browser's web
 /// view. `waits` the picks under way; `saved` the name each file saved to Downloads has there; `keep` how a Drive file
-/// is kept there (`host_keep`).
-pub fn install_surfaces(bridge : comma_bridge::Bridge, waits : Array[comma_host::PickWait], saved~ : (String) -> Unit = fn(_n : String) { () }, keep~ : (String, Bytes) -> Option[() -> hostapi::Kept] = host_keep) -> Unit {
+/// is kept there (`host_keep`). Browser downloads also report the resolved directory, which the OS may redirect;
+/// `browser_downloads` resolves their destinations off the render thread (none: on it, as the tests do).
+pub fn install_surfaces(
+  bridge : comma_bridge::Bridge,
+  waits : Array[comma_host::PickWait],
+  saved~ : (String) -> Unit = fn(_n : String) { () },
+  keep~ : (String, Bytes) -> Option[() -> hostapi::Kept] = host_keep,
+  browser_saved? : (String, String) -> Unit,
+  download_dir~ : () -> String = canonical_downloads_dir,
+  exists~ : (String) -> Bool = download_slot_taken,
+  browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv],
+) -> Unit {
   bridge.on_save(fn(name : String, data : Bytes) -> Result[String, String] {
     if hostapi::save_file(name, data) {
       saved(name)
@@ -142,7 +152,12 @@ pub fn install_surfaces(bridge : comma_bridge::Bridge, waits : Array[comma_host:
     }, keep~)
   })
   comma_host::follow_picks(bridge, waits)
-  install_browser(bridge)
+  install_browser(bridge, download_dir~, exists~, saved=fn(dir, name) {
+    match browser_saved {
+      Some(f) => f(dir, name)
+      None => saved(name)
+    }
+  }, downloads?=browser_downloads)
 }
 
 ///|
@@ -159,6 +174,7 @@ pub fn surface_effect(bridge : comma_bridge::Bridge, waits : Array[comma_host::P
 struct BrowserView {
   tab : Int
   view : ui::NativeView
+  downloads : Map[Int, (String, String)]
   partition : String
   mut title_before : Option[String]
   mut load_seen : Bool
@@ -314,17 +330,14 @@ fn browser_leaves(bridge : comma_bridge::Bridge, url : String, gesture : Bool) -
   }
 }
 
-// (a download a page set off, cancelled by its web view: the system's browser takes it, an address it may not open said
-// in a notice. The host tells an http or https one alone: a `blob:` or `data:` one is cancelled and never told here)
-fn browser_downloads(bridge : comma_bridge::Bridge, url : String) -> Unit {
-  match comma_host::browser_url(url) {
-    Ok(safe) => (bridge.ports.open_url)(safe)
-    Err(_) => bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("This file can't be downloaded here", "无法在此下载该文件"), "", comma_app_state::NoticeTone::NoticeFailed)))
-  }
-}
-
 // (view `v` closed, what its page asked refused with it)
 fn browser_close(v : BrowserView) -> Unit {
+  for files in browser_files {
+    let _ = files.forget(v.tab)
+  }
+  for id in v.downloads.keys() {
+    let _ = release_download(v, id)
+  }
   v.view.close()
   media_closed(v.tab)
 }
@@ -367,13 +380,28 @@ pub fn browser_background() -> Int64 {
 
 // (tab `tab`'s web view, made at `url` in the partition the model names where it has none yet; None: this host has no
 // such view, or the address is refused)
-fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String) -> Option[BrowserView] {
+fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String, files : BrowserDownloads) -> Option[BrowserView] {
   match browser_view_of(tab) {
     Some(v) => return Some(v)
     None => ()
   }
   let partition = signals::untracked(fn() { bridge.model.browser_partition() })
-  let view = ui::NativeView::browser(url, leave_gesture=fn(u : String, gesture : Bool) { browser_leaves(bridge, u, gesture) }, partition~, persistent=browser_keeps_data.v, download=fn(u : String, _name : String) { browser_downloads(bridge, u) }, media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(hostapi::platform()))
+  // Invar drains page events on a frame, after this view is in browser_views.
+  let view = ui::NativeView::browser(url,
+    leave_gesture=fn(u : String, gesture : Bool) { browser_leaves(bridge, u, gesture) }, partition~, persistent=browser_keeps_data.v,
+    download_ask=fn(id, name, _scheme) {
+      match browser_view_of(tab) {
+        Some(v) => files.ask(v, id, name)
+        None => ()
+      }
+    },
+    download_event=fn(event) {
+      match browser_view_of(tab) {
+        Some(v) => files.on_event(v, event)
+        None => ()
+      }
+    },
+    media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(hostapi::platform()))
   if !view.here() {
     hostapi::log("browser: no web view (" + view.page_error() + ")")
     view.close()
@@ -397,7 +425,7 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String) -> Op
       None => ()
     }
   }
-  let made = BrowserView::{ tab, view, partition, title_before: None, load_seen: false }
+  let made = BrowserView::{ tab, view, downloads: Map::new(), partition, title_before: None, load_seen: false }
   browser_views.push(made)
   browser_views_changed()
   Some(made)
@@ -489,7 +517,12 @@ fn browser_tidy(bridge : comma_bridge::Bridge) -> Unit {
 ///|
 /// The Chat Sidebar's browser for `bridge`'s window: comma_app's port onto this host's web views. The views of an
 /// install before it are closed.
-pub fn install_browser(bridge : comma_bridge::Bridge) -> Unit {
+pub fn install_browser(bridge : comma_bridge::Bridge,
+  download_dir~ : () -> String = canonical_downloads_dir,
+  exists~ : (String) -> Bool = download_slot_taken,
+  saved~ : (String, String) -> Unit = fn(_, _) { () },
+  downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv],
+) -> Unit {
   for v in browser_views {
     browser_close(v)
   }
@@ -503,6 +536,8 @@ pub fn install_browser(bridge : comma_bridge::Bridge) -> Unit {
   }
   browser_tidy_hook.clear()
   browser_tidy_hook.push(ui::on_before_frame(fn() { browser_tidy(bridge) }))
+  // (after the tidy: a frame closes the views of closed tabs before it takes the download worker's answers)
+  let files = BrowserDownloads::new(bridge, download_dir, exists, saved, downloads)
   comma_app::set_browser_view(Some(comma_app::BrowserPort::{
     mount: fn(slot : view::View, tab : Int, url : String) -> Bool {
       let safe = match comma_host::browser_url(url) {
@@ -512,7 +547,7 @@ pub fn install_browser(bridge : comma_bridge::Bridge) -> Unit {
           return false
         }
       }
-      match browser_view_at(bridge, tab, safe) {
+      match browser_view_at(bridge, tab, safe, files) {
         Some(v) => {
           browser_front[0] = tab
           match comma_app::chat_layer() {

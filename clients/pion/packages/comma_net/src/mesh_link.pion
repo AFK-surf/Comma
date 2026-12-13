@@ -142,8 +142,8 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
             Some(b) => if b.length() == 32 { b } else { os_random(32) }
             None => os_random(32)
           }
-          // (through Salix too, the relay of last resort, as the desktop app's endpoint is: `salixRelay`)
-          match comma_mesh::mesh_bind(c, k, relays=relays.to_array(), salix_relay=true, route_policy=policy) {
+          // (through Salix too, the relay of last resort, and LAN mDNS lookup when relays are given, as the desktop app's endpoint is: `salixRelay`, `lookup`)
+          match comma_mesh::mesh_bind(c, k, relays=relays.to_array(), salix_relay=true, route_policy=policy, lookup=relays.length() > 0) {
             Ok(e) => {
               endpoint = e.id
               key_hex = hex_of(k)

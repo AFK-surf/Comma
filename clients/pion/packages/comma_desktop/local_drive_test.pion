@@ -132,15 +132,13 @@ test "local Drive: a person's own workspace, standard or of no kind, has SYNCH_D
   }
 }
 
-test "local Drive: a guest's workspace has neither, a stale synch removed; a Team Workspace and a kind not known neither" {
-  let (g, g_asked, g_said) = ld_given("guest")
-  debug_assert(g_asked && !g_said && g == ("", false, true), "guest: connected, neither")
-  // (a Team Workspace, and a kind this build does not know, which `Core::is_team_workspace` counts with them, have no
-  // connection on this computer at all: admission refuses it, as before)
-  for kind in ["team", "enterprise"] {
+test "local Drive: a guest's workspace and a Team Workspace connect without local Drive; an unknown kind does not connect" {
+  for kind in ["guest", "team"] {
     let (c, asked, said) = ld_given(kind)
-    debug_assert(!asked && !said && c.0 == "" && !c.2, "no connection, so neither: \{kind}")
+    debug_assert(asked && !said && c == ("", false, true), "connected without local Drive: \{kind}")
   }
+  let (u, u_asked, u_said) = ld_given("enterprise")
+  debug_assert(!u_asked && !u_said && u.0 == "" && !u.2, "unknown kind: no connection, so neither")
   let r = ld_rig(["standard"])
   debug_assert(!r.b.ports.core.workspace_local_drive("ws_not_listed"), "a workspace not listed: no")
   r.sw.close()
@@ -195,7 +193,7 @@ test "local Drive: a list change and a proxy rewrite meet: a write begun after t
   let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os(), synch_bin=tmp + "/synch-real", drive_grants=grants)
   let none = fn(_ : StationEv) { () }
   publish_drive_grants(grants, ["ws_p"])
-  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_p", false), none)
+  station_step_at(1000L, "", st, StationCmd::AdmitWorkspace("ws_p"), none)
   let tok = comma_protocol::ConnectorToken::{ token: "tok_p", server: "wss://example.invalid", connect_url: None, device_id: Some("dev_p"), name: None, alias: None, access_scope: None, expires_at: None, station_device_cutover: false, env: [].to_imm() }
   station_step_at(1000L, "", st, StationCmd::TokenCreated("ws_p", Ok(tok)), none)
   let cfg = connector_instance_config_path(tmp + "/station", "ws_p")
@@ -209,4 +207,183 @@ test "local Drive: a list change and a proxy rewrite meet: a write begun after t
   publish_drive_grants(grants, ["ws_p"])
   station_step_at(5000L, "", st, StationCmd::Tick, none, proxy=fn(_s : String) -> Option[String] { None })
   debug_assert(ld_synch_data_dir(ls_fs_read_text(cfg).unwrap_or("")) != "" && ls_fs_exists(bin), "granted again: both")
+}
+
+test "team workspace connector: admitted via sync_session, no local Drive, local_files_ready_for true when connected" {
+  let r = ld_rig(["team"])
+  r.host.sync_session()
+  r.events()
+  debug_assert(r.credential("ws_1"), "team workspace connector token requested")
+  r.events()
+  debug_assert(r.conn("ws_1") == ("", false, true), "team workspace instance written without SYNCH_DATA_DIR or bin/synch")
+  let status_path = connector_instance_status_path(r.tmp + "/station", "ws_1")
+  let _ = fs_write_atomic(
+    status_path,
+    "{\"connector_run_id\":\"run_team_1\",\"device_id\":\"dev_ws_1\",\"scope\":\"\",\"state\":\"connected\",\"local_file_index_version\":2,\"updated_at\":1000}",
+    mode_0600=true,
+  )
+  let _ = r.sw.send(StationCmd::Tick)
+  r.events()
+  debug_assert(r.b.local_files_ready_for("ws_1"), "team workspace local files ready once connector status acks v2")
+  r.sw.close()
+  r.aw.close()
+}
+
+test "team workspace connector: pruned on removal from GET /workspaces, revokes current and retiring tokens, blocks admit and set_scope" {
+  let r = ld_rig(["standard", "team"])
+  r.fake.cmd(comma_core::CoreCmd::SelectWorkspace("ws_2"))
+  (r.step)()
+  debug_assert(signals::untracked(fn() { r.b.model.ui.workspace_id.get() }) == "ws_2", "switched to team ws_2")
+  r.host.sync_session()
+  r.events()
+  debug_assert(r.credential("ws_2"), "ws_2 initial token requested")
+  r.events()
+  // Apply a renewed token so ws_2 holds both a current token and a retiring token
+  let renewed = comma_protocol::ConnectorToken::{
+    token: "ct_ws_2_renewed",
+    server: "wss://salix.example/ws",
+    connect_url: None,
+    device_id: Some("dev_ws_2"),
+    name: None,
+    alias: None,
+    access_scope: None,
+    expires_at: Some(2000003600L),
+    station_device_cutover: false,
+    env: [].to_imm(),
+  }
+  debug_assert(r.st.connector.apply_token("ws_2", renewed, 1500L).is_ok(), "renewed token applied for ws_2")
+  let cfg_path = connector_instance_config_path(r.tmp + "/station", "ws_2")
+  let status_path = connector_instance_status_path(r.tmp + "/station", "ws_2")
+  let _ = fs_write_atomic(
+    status_path,
+    "{\"connector_run_id\":\"run_team_2\",\"device_id\":\"dev_ws_2\",\"scope\":\"\",\"state\":\"connected\",\"local_file_index_version\":2,\"updated_at\":1500}",
+    mode_0600=true,
+  )
+  let _ = r.sw.send(StationCmd::Tick)
+  r.events()
+  debug_assert(ls_fs_exists(cfg_path) && ls_fs_exists(status_path), "ws_2 instance and status files exist before prune")
+  debug_assert(r.b.local_files_ready_for("ws_2"), "ws_2 local files ready before prune")
+
+  // Server removes ws_2 from GET /workspaces (suspended / member removed)
+  r.relist(["standard"])
+  r.events()
+  debug_assert(!ls_fs_exists(cfg_path) && !ls_fs_exists(status_path), "ws_2 instance and status files removed immediately on prune")
+  debug_assert(!r.b.local_files_ready_for("ws_2"), "ws_2 local files readiness cleared on prune")
+  debug_assert(!r.host.ready_workspaces.contains("ws_2"), "ws_2 removed from host ready_workspaces")
+
+  // Both current and retiring tokens must be revoked via DELETE /v1/comma/workspaces/ws_2/connector-token
+  let revoked_bodies : Array[String] = []
+  for req in r.fake.waiting() {
+    if req.req.method == "DELETE" && req.req.path == "/v1/comma/workspaces/ws_2/connector-token" {
+      revoked_bodies.push(req.req.body.unwrap_or(""))
+    }
+  }
+  let mut saw_current = false
+  let mut saw_retiring = false
+  for body in revoked_bodies {
+    if body.contains("ct_ws_2_renewed") {
+      saw_current = true
+    }
+    if body.contains("ct_ws_2\"") {
+      saw_retiring = true
+    }
+  }
+  debug_assert(saw_current && saw_retiring, "both current and retiring tokens revoked: " + revoked_bodies.join(" | "))
+  debug_assert(r.st.connector.admit_workspace("ws_2", 2000L) == Err("workspace_not_active"), "pruned workspace refused by admit_workspace")
+  debug_assert(r.st.connector.set_scope("ws_2", "") == Err("workspace_not_active"), "pruned workspace refused by set_scope")
+  r.sw.close()
+  r.aw.close()
+}
+
+test "LocalDeviceUpdated from a previous workspace does not overwrite current workspace local_device" {
+  let r = ld_rig(["standard", "team"])
+  r.host.on_event(StationEv::LocalDeviceUpdated("ws_1", "dev_ws_1"))
+  (r.step)()
+  debug_assert(r.b.ports.core.settings_devices().local == "dev_ws_1", "ws_1 local device set")
+
+  r.fake.cmd(comma_core::CoreCmd::SelectWorkspace("ws_2"))
+  (r.step)()
+  debug_assert(signals::untracked(fn() { r.b.model.ui.workspace_id.get() }) == "ws_2", "ws_2 active")
+  r.host.on_event(StationEv::LocalDeviceUpdated("ws_2", "dev_ws_2"))
+  (r.step)()
+  debug_assert(r.b.ports.core.settings_devices().local == "dev_ws_2", "ws_2 local device set")
+
+  // Stale LocalDeviceUpdated from ws_1 must be ignored
+  r.host.on_event(StationEv::LocalDeviceUpdated("ws_1", "dev_ws_1_stale"))
+  (r.step)()
+  debug_assert(r.b.ports.core.settings_devices().local == "dev_ws_2", "stale ws_1 LocalDeviceUpdated ignored")
+  r.sw.close()
+  r.aw.close()
+}
+
+test "cross-layer localComputers parity: core capability, desktop connector admission, and bridge local_files_ready_for match across workspace kinds" {
+  for kind in ["standard", "team", "guest", "enterprise"] {
+    let r = ld_rig([kind])
+    let cap = r.b.ports.core.workspace_local_computers("ws_1")
+    r.host.sync_session()
+    r.events()
+    let asked = r.credential("ws_1")
+    r.events()
+    let (_, _, has_instance) = r.conn("ws_1")
+    let status_path = connector_instance_status_path(r.tmp + "/station", "ws_1")
+    let _ = fs_mkdir_private(connector_instances_dir(r.tmp + "/station"))
+    let _ = fs_write_atomic(
+      status_path,
+      "{\"connector_run_id\":\"run_parity\",\"device_id\":\"dev_ws_1\",\"scope\":\"\",\"state\":\"connected\",\"local_file_index_version\":2,\"updated_at\":1000}",
+      mode_0600=true,
+    )
+    let _ = r.sw.send(StationCmd::Tick)
+    r.events()
+    let ready = r.b.local_files_ready_for("ws_1")
+    debug_assert(asked == cap && has_instance == cap && ready == cap, "cross-layer mismatch for kind=\{kind}: cap=\{cap} asked=\{asked} inst=\{has_instance} ready=\{ready}")
+    r.sw.close()
+    r.aw.close()
+  }
+}
+
+test "PruneWorkspaces failing an in-flight batch keeps dispatched next_idx draft and releases unsent drafts" {
+  let tmp = "/tmp/comma-prune-batch-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let f1 = tmp + "/a.txt"
+  let f2 = tmp + "/b.txt"
+  let _ = fs_write_atomic(f1, "alpha", mode_0600=true)
+  let _ = fs_write_atomic(f2, "beta", mode_0600=true)
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
+  let events : Array[StationEv] = []
+  let emit = fn(ev : StationEv) { events.push(ev) }
+  let _ = st.connector.admit_workspace("ws_team", 1000L)
+  let _ = fs_mkdir_private(connector_instances_dir(tmp + "/station"))
+  let _ = fs_write_atomic(
+    connector_instance_status_path(tmp + "/station", "ws_team"),
+    "{\"connector_run_id\":\"run_1\",\"device_id\":\"dev_1\",\"scope\":\"\",\"state\":\"connected\",\"local_file_index_version\":2,\"updated_at\":1000}",
+    mode_0600=true,
+  )
+  let files : Array[(String, String, String)] = [(f1, "a.txt", "text/plain"), (f2, "b.txt", "text/plain")]
+  station_step_at(1000L, "", st, StationCmd::SnapshotLocalFiles(77, "ws_team", "conv_1", "hi", "u_1", files.to_imm()), emit)
+  // Entry 0 registration is already in-flight (next_idx == 0, attempts == 0); entry 1 was never dispatched
+  let (ref0, ref1) = match st.batches.get(77) {
+    Some(batch) => {
+      debug_assert(batch.entries.length() == 2 && batch.next_idx == 0 && batch.attempts == 0, "in-flight batch with 2 entries")
+      (batch.entries[0].local_file_ref, batch.entries[1].local_file_ref)
+    }
+    None => {
+      debug_assert(false, "expected in-flight batch 77")
+      ("", "")
+    }
+  }
+  debug_assert(st.snapshots.read_entry(ref0).is_some() && st.snapshots.read_entry(ref1).is_some(), "both drafts exist before prune")
+  events.clear()
+
+  station_step_at(2000L, "", st, StationCmd::PruneWorkspaces("u_1", [].to_imm()), emit)
+  debug_assert(st.batches.get(77).is_none(), "batch removed on prune")
+  let mut saw_failed = false
+  for ev in events {
+    match ev {
+      StationEv::LocalFilesFailed(77, "conv_1", "workspace_not_active") => saw_failed = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_failed, "LocalFilesFailed emitted with workspace_not_active")
+  debug_assert(st.snapshots.read_entry(ref0).is_some(), "in-flight entry 0 kept on disk")
+  debug_assert(st.snapshots.read_entry(ref1).is_none(), "unsent entry 1 draft released on disk")
 }

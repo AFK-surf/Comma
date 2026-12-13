@@ -24139,6 +24139,470 @@
           }
         }
       }
+    },
+    "Brief me on today’s most important tech and AI news, then ask if I’d like you to create a recurring daily briefing task tailored to the topics I care about." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Brief me on today’s most important tech and AI news, then ask if I’d like you to create a recurring daily briefing task tailored to the topics I care about."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帮我整理今天最值得关注的科技与 AI 动态，挑真正重要的讲，再问我是否要创建一个按我关注方向定制的每日简报 Task。"
+          }
+        }
+      }
+    },
+    "Brief me on today’s top tech news" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Brief me on today’s top tech news"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帮我整理今天的科技与 AI 要闻"
+          }
+        }
+      }
+    },
+    "Catch me up on %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Catch me up on %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帮我看看 %@ 的动态"
+          }
+        }
+      }
+    },
+    "Catching up on your week…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Catching up on your week…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在看看你这周的近况…"
+          }
+        }
+      }
+    },
+    "Check my meetings from the past 7 days and upcoming schedule, list every meeting worth creating a prep or follow-up task for, and ask which ones I’d like you to create." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Check my meetings from the past 7 days and upcoming schedule, list every meeting worth creating a prep or follow-up task for, and ask which ones I’d like you to create."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帮我查看最近一周及即将开始的会议，把值得创建会前准备或会后跟进 Task 的事项都列出来，问我确认要创建哪些。"
+          }
+        }
+      }
+    },
+    "Connect other apps" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect other apps"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "连接其他应用"
+          }
+        }
+      }
+    },
+    "Hi %@, I’m %@." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hi %@, I’m %@."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你好 %@，我是 %@。"
+          }
+        }
+      }
+    },
+    "Hi, I’m %@." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hi, I’m %@."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你好，我是 %@。"
+          }
+        }
+      }
+    },
+    "I can take on tasks in the background and keep you ahead of your work." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "I can take on tasks in the background and keep you ahead of your work."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "我可以帮你在后台跟进工作、整理邮件和日程。"
+          }
+        }
+      }
+    },
+    "Looks like you’ve had a busy week — here are a few things I can help take off your plate:" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Looks like you’ve had a busy week — here are a few things I can help take off your plate:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这周好像挺忙的，我挑了几件能帮上忙的事："
+          }
+        }
+      }
+    },
+    "Manage apps" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Manage apps"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "管理已连接应用"
+          }
+        }
+      }
+    },
+    "Nice to meet you — here are a few things I can help you get a head start on." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nice to meet you — here are a few things I can help you get a head start on."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "很高兴认识你，我们可以先从这几件能帮你分担的事开始。"
+          }
+        }
+      }
+    },
+    "Nice to meet you — we can start with a few things from %@ if you’d like." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nice to meet you — we can start with a few things from %@ if you’d like."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "很高兴认识你，我们可以先从你在 %@ 上最近在忙的几件事开始。"
+          }
+        }
+      }
+    },
+    "Pick a task to start with, or tell me what’s on your plate." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pick a task to start with, or tell me what’s on your plate."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选一个任务开始，或者直接告诉我你想处理什么。"
+          }
+        }
+      }
+    },
+    "Pick one to try, and I’ll only ask to connect an app when we need it." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pick one to try, and I’ll only ask to connect an app when we need it."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选一个试试看就好，只有真的需要时我才会请你连接对应应用。"
+          }
+        }
+      }
+    },
+    "Prep me for upcoming meetings" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prep me for upcoming meetings"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帮我准备即将开始的会议"
+          }
+        }
+      }
+    },
+    "Requires %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Requires %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要连接 %@"
+          }
+        }
+      }
+    },
+    "Review my open PRs & issues" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Review my open PRs & issues"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查看我的待处理 PR 和 Issue"
+          }
+        }
+      }
+    },
+    "Take a look at my GitHub pull requests and issues from the past 7 days, list every item worth turning into a task, and ask which ones I’d like you to create." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Take a look at my GitHub pull requests and issues from the past 7 days, list every item worth turning into a task, and ask which ones I’d like you to create."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帮我看看 GitHub 最近一周待处理的 PR 和指派给我的 Issue，把值得创建 Task 跟进的事项都列出来，问我确认要创建哪些。"
+          }
+        }
+      }
+    },
+    "Take a look at my activity in %@ from the past 7 days, list every item worth turning into a task, and ask which ones I’d like you to create." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Take a look at my activity in %@ from the past 7 days, list every item worth turning into a task, and ask which ones I’d like you to create."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帮我看看 %@ 最近一周的动态，把值得创建 Task 跟进的事项都列出来，问我确认要创建哪些。"
+          }
+        }
+      }
+    },
+    "Take a look at my emails from the past 7 days, list every thread worth turning into a task (like drafting replies or follow-ups), and ask which ones I’d like you to create." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Take a look at my emails from the past 7 days, list every thread worth turning into a task (like drafting replies or follow-ups), and ask which ones I’d like you to create."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "帮我看看最近一周未读的重要邮件，把值得创建 Task（如起草回复或持续跟进）的事项都列出来，问我确认要创建哪些。"
+          }
+        }
+      }
+    },
+    "Tap any below to start a task, or just tell me what you’d like help with." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tap any below to start a task, or just tell me what you’d like help with."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "点下面任意一项就能直接开个 Task，或者直接跟我说你想先处理哪件。"
+          }
+        }
+      }
+    },
+    "Triage my inbox & draft replies" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Triage my inbox & draft replies"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "整理收件箱并起草回复"
+          }
+        }
+      }
+    },
+    "Try now" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Try now"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "立即体验"
+          }
+        }
+      }
+    },
+    "Connect your apps" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect your apps"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "连接你的应用"
+          }
+        }
+      }
+    },
+    "Get daily briefings from Gmail, Calendar, and GitHub" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Get daily briefings from Gmail, Calendar, and GitHub"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "获取来自 Gmail、日历与 GitHub 的每日简报"
+          }
+        }
+      }
+    },
+    "Gmail" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gmail"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gmail"
+          }
+        }
+      }
+    },
+    "Google Calendar" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Google Calendar"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Google 日历"
+          }
+        }
+      }
+    },
+    "Routines can’t read %@. Reconnect it in Settings › Plugins." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Routines can’t read %@. Reconnect it in Settings › Plugins."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "每日简报暂时无法读取 %@，请在「设置 › 插件」中重新连接。"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

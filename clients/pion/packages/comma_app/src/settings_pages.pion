@@ -419,13 +419,13 @@ fn keycap(parent : view::View, cap : String, state : Int) -> Unit {
       comma_ui::face(ridge, fn() { comma_tokens::radius_md }, fn() { looks().3 })
     })
     let _ = shell.box(fn(k : view::View) -> Unit {
-      let _ = k.over(view::Live::Is(true)).fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = k.min_width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
       if wide {
-        let _ = k.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+        let _ = k.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
       }
       comma_ui::face(k, fn() { comma_tokens::radius_md }, fn() { looks().0 }, edge=fn() { (comma_tokens::border_width_default, looks().1) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
       let size = comma_tokens::type_scale_text_md.size * 0.9
-      let _ = words_node(k, fn() { cap }, comma_tokens::TypeRole::{ ..comma_tokens::type_scale_text_md, size, line: size }, fn() { looks().2 }, weight=comma_tokens::weight_medium)
+      let _ = words_node(k, fn() { cap }, comma_tokens::TypeRole::{ ..comma_tokens::type_scale_text_md, size, line: size }, fn() { looks().2 }, weight=comma_tokens::weight_medium, max_lines=1)
     })
   })
 }
@@ -505,9 +505,12 @@ struct KeyboardNow {
   table : Array[(comma_app_state::Shortcut, comma_app_state::Binding)]
   recording : (String, Int)
   open_comma : String
+  point_to_ask_visible : Bool
+  point_to_ask : String
   quick_chat : String
   quick_on : Bool
   open_refused : Bool
+  point_to_ask_refused : Bool
   quick_refused : Bool
 }
 
@@ -523,9 +526,12 @@ fn keyboard_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
         _ => ("", 0)
       },
       open_comma: m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default),
+      point_to_ask_visible: m.platform == comma_app_state::Platform::MacOS && m.settings_feed.get().point_to_ask_enabled,
+      point_to_ask: m.pref(comma_app_state::point_to_ask_pref, comma_app_state::point_to_ask_default),
       quick_chat: m.quick_chat_shortcut(),
       quick_on: m.pref_on("quickChatEnabled", true),
       open_refused: m.pref("openCommaShortcutStatus", "") == "unavailable",
+      point_to_ask_refused: m.pref("pointToAskShortcutStatus", "") == "unavailable",
       quick_refused: m.pref("quickChatShortcutStatus", "") == "unavailable",
     }
   }, loc="keyboard:now")
@@ -544,8 +550,14 @@ fn keyboard_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
     section(page, msg("settings_commands"), fn(card : view::View) {
       row(card, msg("settings_open_comma"), msg("settings_open_comma_description"), fn(x : view::View) {
         shortcut_keys(x, m, state_of("open_comma"), "open_comma", comma_app_state::accel_caps(k.open_comma, m.platform), msg("settings_open_comma"))
-      }, last=!k.quick_on)
+      }, last=!k.point_to_ask_visible && !k.quick_on)
       shortcut_unavailable(card, k.open_refused)
+      if k.point_to_ask_visible {
+        row(card, msg("settings_debug_point_to_ask_title"), msg("settings_open_comma_description"), fn(x : view::View) {
+          shortcut_keys(x, m, state_of("point_to_ask"), "point_to_ask", comma_app_state::accel_caps(k.point_to_ask, m.platform), msg("settings_debug_point_to_ask_title"))
+        }, last=!k.quick_on)
+        shortcut_unavailable(card, k.point_to_ask_refused)
+      }
       // (Quick Chat while it is on (`quickChatEnabled`): what starts it in the description, `{trigger}` filled; a lone
       // modifier tapped while recording makes a double tap of it the shortcut)
       if k.quick_on {
@@ -1151,6 +1163,89 @@ fn briefing_category(c : view::View, f : Frame) -> Unit {
       }
     })
   })
+}
+
+// --- Proactive suggestions (useProactivitySettingsCategory.tsx, #7466) ---------------------------------------------
+// Standalone Settings page after Briefing when `proactivity_enabled` is offered by the server; local coding tool
+// switches stay in Devices > This Mac (with a shortcut here).
+
+fn proactivity_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let supported = m.platform == comma_app_state::Platform::MacOS && !m.can(comma_app_state::web_sign_in)
+  let sensor_on = fn() { supported && m.pref_on("proactivitySensorEnabled", false) }
+  section(c, msg("settings_proactivity_files"), fn(card : view::View) {
+    let sensor_desc = if supported {
+      msg("settings_proactivity_sensor_description")
+    } else {
+      msg("settings_proactivity_sensor_unsupported")
+    }
+    row(card, msg("settings_proactivity_sensor"), sensor_desc, fn(x : view::View) {
+      model_toggle(x, sensor_on, fn(on : Bool) {
+        // (`withSensor`, #7536: on, it turns matching on this Mac and ranking with Comma on with it)
+        let writes = signals::untracked(fn() {
+          comma_app_state::proactivity_with_sensor(
+            m.pref_on("proactivitySensorEnabled", false),
+            m.pref_on("proactivityFileLocalMatchEnabled", true),
+            m.pref_on("proactivityFileCloudRankEnabled", comma_app_state::proactivity_cloud_rank_default),
+            on,
+          )
+        })
+        for kv in writes {
+          act_do(m, comma_app_state::SettingsCmd::SetPref(kv.0, kv.1))
+        }
+      }, msg("settings_proactivity_sensor"), disabled=fn() { !supported })
+    })
+    row(card, msg("settings_proactivity_local"), msg("settings_proactivity_local_description"), fn(x : view::View) {
+      model_toggle(x, fn() { m.pref_on("proactivityFileLocalMatchEnabled", true) }, fn(on : Bool) {
+        act_do(m, comma_app_state::SettingsCmd::SetPref("proactivityFileLocalMatchEnabled", if on { "true" } else { "false" }))
+      }, msg("settings_proactivity_local"), disabled=fn() { !sensor_on() })
+    })
+    row(card, msg("settings_proactivity_cloud"), msg("settings_proactivity_cloud_description"), fn(x : view::View) {
+      model_toggle(x, fn() { m.pref_on("proactivityFileCloudRankEnabled", comma_app_state::proactivity_cloud_rank_default) }, fn(on : Bool) {
+        act_do(m, comma_app_state::SettingsCmd::SetPref("proactivityFileCloudRankEnabled", if on { "true" } else { "false" }))
+      }, msg("settings_proactivity_cloud"), disabled=fn() { !sensor_on() })
+    })
+    row(card, msg("settings_proactivity_attach"), msg("settings_proactivity_attach_none"), fn(_x : view::View) { () })
+    row(card, msg("settings_proactivity_screen_sharing"), msg("settings_proactivity_screen_sharing_description"), fn(x : view::View) {
+      let _ = comma_ui::badge_node(x, fn() { msg("settings_proactivity_not_needed") }, tone=comma_ui::Tone::Gray)
+    }, last=true)
+  })
+  if supported {
+    section(c, msg("settings_proactivity_permissions"), fn(card : view::View) {
+      row(card, msg("settings_proactivity_accessibility"), msg("settings_proactivity_accessibility_description"), fn(x : view::View) {
+        let _ = comma_ui::badge_node(x, fn() { msg("settings_proactivity_not_allowed") }, tone=comma_ui::Tone::Warning)
+      })
+      row(card, msg("settings_proactivity_files_folders"), msg("settings_proactivity_files_folders_description"), fn(x : view::View) {
+        let _ = comma_ui::badge_node(x, fn() { msg("settings_proactivity_not_allowed") }, tone=comma_ui::Tone::Warning)
+      })
+      row(card, msg("settings_proactivity_recent_files"), msg("settings_proactivity_recent_files_description"), fn(x : view::View) {
+        let _ = comma_ui::badge_node(x, fn() { msg("settings_proactivity_not_needed") }, tone=comma_ui::Tone::Gray)
+      })
+      row(card, msg("settings_proactivity_screen"), msg("settings_proactivity_screen_description"), fn(x : view::View) {
+        let _ = comma_ui::badge_node(x, fn() { msg("settings_proactivity_not_needed") }, tone=comma_ui::Tone::Gray)
+      }, last=true)
+    })
+    section(c, msg("settings_proactivity_doc_folders"), fn(card : view::View) {
+      note_row(card, msg("settings_proactivity_doc_folders_none"))
+    }, note=msg("settings_proactivity_doc_folders_description"))
+    section(c, msg("settings_proactivity_excluded_apps"), fn(card : view::View) {
+      note_row(card, msg("settings_proactivity_excluded_apps_none"))
+    }, note=msg("settings_proactivity_excluded_apps_always"))
+    section(c, msg("settings_proactivity_excluded_windows"), fn(card : view::View) {
+      note_row(card, msg("settings_proactivity_excluded_windows_none"))
+    }, note=msg("settings_proactivity_excluded_windows_always"))
+    section(c, msg("settings_proactivity_muted_apps"), fn(card : view::View) {
+      note_row(card, msg("settings_proactivity_muted_apps_none"))
+    }, note=msg("settings_proactivity_muted_apps_rule"))
+    // Local coding tool switches stay in Devices > This Mac (#7466); link straight there.
+    section(c, msg("settings_proactivity_local_cli"), fn(card : view::View) {
+      row(card, msg("settings_proactivity_local_cli_manage_title"), msg("settings_proactivity_local_cli_manage_description"), fn(x : view::View) {
+        row_button(x, fn() { msg("settings_proactivity_local_cli_manage_action") }, fn() {
+          m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+        })
+      }, last=true)
+    })
+  }
 }
 
 // --- Channels ------------------------------------------------------------------------------------------------------
@@ -2044,6 +2139,7 @@ pub fn category_body(c : view::View, f : Frame, t : comma_app_state::SettingsTab
     comma_app_state::SettingsTab::UsageBilling => usage_category(c, f)
     comma_app_state::SettingsTab::Meeting => meeting_category(c, f)
     comma_app_state::SettingsTab::Briefing => briefing_category(c, f)
+    comma_app_state::SettingsTab::Proactivity => proactivity_category(c, f)
     comma_app_state::SettingsTab::Channels => channels_category(c, f)
     comma_app_state::SettingsTab::Browser => browser_category(c, f)
     comma_app_state::SettingsTab::Labels => labels_category(c, f)
@@ -4163,6 +4259,7 @@ pub fn category_head(t : comma_app_state::SettingsTab) -> (String, String) {
     comma_app_state::SettingsTab::Devices => (msg("settings_devices_add"), msg("settings_devices_description"))
     comma_app_state::SettingsTab::InboundApi => ("", msg("settings_inbound_api_description"))
     comma_app_state::SettingsTab::Labels => ("", msg("settings_labels_description"))
+    comma_app_state::SettingsTab::Proactivity => ("", msg("settings_proactivity_description"))
     // (Reset all to defaults: disabled while every shortcut is its default)
     comma_app_state::SettingsTab::KeyboardShortcuts => (msg("settings_reset_shortcuts"), "")
     _ => ("", "")

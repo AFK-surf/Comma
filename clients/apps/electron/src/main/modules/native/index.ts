@@ -567,6 +567,11 @@ export function registerNativeBridgeHandlers({
         act() {
           throw new Error("Point & Ask unavailable");
         },
+        async appIcon() {
+          return null;
+        },
+        dictationTicket: async () => null,
+        transcribeDictation: async () => ({ transcript: "" }),
       },
       sitePermissionMenu,
       onboardingWindow,

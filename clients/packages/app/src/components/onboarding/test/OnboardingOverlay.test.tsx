@@ -386,8 +386,8 @@ describe("OnboardingOverlay", () => {
 
     // A click anywhere sends the rest of the greeting and the question at once.
     await hurry();
-    // The web has no macOS grants: two things to do.
-    expect(await message("First, two quick things.")).toBeInTheDocument();
+    // Off macOS without forced naming: one quick thing to do (connect apps).
+    expect(await message("First, one quick thing.")).toBeInTheDocument();
     const appsCard = await card(appsQuestion);
     expect(
       within(appsCard).getByRole("button", { name: "Skip for now" })
@@ -399,7 +399,7 @@ describe("OnboardingOverlay", () => {
     ).toEqual([
       greeting,
       "No group chats to set up, no agents to add. Just talk to me.",
-      "First, two quick things.",
+      "First, one quick thing.",
       appsQuestion,
     ]);
   });
@@ -456,8 +456,9 @@ describe("OnboardingOverlay", () => {
         "Great, GitHub, Notion and Linear connected. Each day I’ll round up GitHub issues and PRs that mention you, your Notion to-dos and drafts and Linear issues that mention you, and Workers can use them on your tasks."
       )
     ).toBeInTheDocument();
-    await hurry();
-    expect(await card(nameQuestion)).toBeInTheDocument();
+    // Without forced naming, web onboarding finishes right after apps (no name card).
+    await eventually(() => expect(button("Start chatting")).toBeInTheDocument());
+    expect(screen.queryByRole("group", { name: nameQuestion })).toBeNull();
     expect(screen.queryByRole("group", { name: appsQuestion })).toBeNull();
   });
 
@@ -634,12 +635,13 @@ describe("OnboardingOverlay", () => {
       })
     ).toBeNull();
 
-    // Return in an empty name field does nothing either.
-    await user.click(within(appsCard).getByRole("button", { name: "Skip for now" }));
-    await hurry();
+    // Return in an empty name field (when opened directly) does nothing either.
+    cleanup();
+    renderOverlay({ initialStage: "name", onSaveRouterName });
     const nameCard = await card(nameQuestion);
     const field = within(nameCard).getByRole("textbox", { name: "Assistant name" });
-    await eventually(() => expect(field).toHaveFocus());
+    await user.click(field);
+    expect(field).toHaveFocus();
     await user.keyboard("{Enter}{Enter}");
     expect(screen.getByRole("group", { name: nameQuestion })).toBeInTheDocument();
     expect(onSaveRouterName).not.toHaveBeenCalled();

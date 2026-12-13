@@ -14,6 +14,7 @@ enum LiveReq {
   InboxMore(String, String)
   // (feed key, request id)
   RequestAction(String, String)
+  AutoLocation(String)
   // (widget key, attempt)
   DynamicUi(String, Int)
   // (load epoch, cursor)
@@ -57,6 +58,9 @@ enum LiveReq {
   Dictation(String)
   // (suggestions' key, token)
   Suggestions(String, Int)
+  // (onboarding tasks' key, token); (workspace) a computer context put
+  OnboardingTasks(String, Int)
+  ComputerContext(String)
   // (workspace, epoch, mutation_seq)
   RecRead(String, Int, Int)
   RecRefresh(String, Int)
@@ -124,6 +128,7 @@ enum LiveTimer {
   UpcomingMeetingsPoll(Int)
   // (feed key, incarnation)
   RequestsReconnect(String, Int)
+  LocationReconnect
   DynamicUiRetry(String)
   PluginsRetry(String)
   // (Routines' epoch)
@@ -367,6 +372,7 @@ struct LiveState {
   mut inbox_error : Option[String]
   // A card answer's request id -> the answer it sends (chat.pion `post_send`).
   card_answers : Map[String, comma_protocol::QuestionAnswer]
+  locations : LocationFeed
   feeds : Map[String, ReqFeed]
   // Stream id -> feed key.
   feed_streams : Map[Int, String]
@@ -537,6 +543,7 @@ fn new_live_state() -> LiveState {
     inbox_more: false,
     inbox_error: None,
     card_answers: Map::new(),
+    locations: new_location_feed(),
     feeds: Map::new(),
     feed_streams: Map::new(),
     uis: Map::new(),
@@ -618,6 +625,7 @@ fn Core::forget_live(self : Core) -> Unit {
   l.inbox_error = None
   l.card_answers.clear()
   l.feeds.clear()
+  self.close_location_feed()
   l.uis.clear()
   l.ui_order.clear()
   self.fail_all_held("signed_out")
@@ -649,6 +657,7 @@ fn Core::forget_live(self : Core) -> Unit {
   self.forget_mini_apps()
   self.forget_extra()
   self.forget_suggestions()
+  self.forget_onboarding_tasks()
   self.forget_recommendations()
   self.forget_upcoming_meetings()
   self.forget_task_devices()
@@ -664,6 +673,7 @@ fn Core::forget_live(self : Core) -> Unit {
 // The lease closed: every stream of these areas closes (they open again with the next lease).
 fn Core::close_live_streams(self : Core) -> Unit {
   self.close_worker_steps()
+  self.close_location_feed()
   let l = self.live
   for id in l.feed_streams.keys() {
     self.emit(Effect::CloseStream(id))
@@ -739,6 +749,7 @@ fn Core::close_live_streams(self : Core) -> Unit {
   self.close_mini_apps()
   self.close_extra()
   self.close_suggestions()
+  self.close_onboarding_tasks()
   self.close_recommendations_reads()
   self.close_upcoming_meetings_reads()
   self.devices.loading = false
@@ -771,6 +782,7 @@ fn Core::reopen_live(self : Core) -> Unit {
   self.follow_sign_in()
   self.reopen_mini_apps()
   self.reopen_suggestions()
+  self.reopen_onboarding_tasks()
   self.reopen_recommendations()
   self.reopen_upcoming_meetings()
   self.reopen_connectors()
@@ -807,6 +819,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     self.request_action(group, conv, req, "decision", comma_protocol::agent_decision_body(approved))
     CoreCmd::ShareRequestLocation(group, conv, req, latitude, longitude, accuracy) =>
     self.request_action(group, conv, req, "location", comma_protocol::agent_location_body(latitude, longitude, accuracy))
+    CoreCmd::AutoShareRequestLocation(request, position) => self.auto_share_location(request, position)
     CoreCmd::LoadDynamicUi(group, conv, message, index) => self.load_dynamic_ui(group, conv, message, index)
     CoreCmd::OpenDrive => {
       self.live.drive.open = true
@@ -872,6 +885,9 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::MiniApp(c) => self.on_mini_cmd(c)
     CoreCmd::ShowSuggestions(group, conv, message, locale) => self.show_suggestions(group, conv, message, locale)
     CoreCmd::HideSuggestions(group, conv) => self.hide_suggestions(group, conv)
+    CoreCmd::ShowOnboardingTasks(ws, locale) => self.show_onboarding_tasks(ws, locale)
+    CoreCmd::HideOnboardingTasks(ws, locale) => self.hide_onboarding_tasks(ws, locale)
+    CoreCmd::ReportComputerContext(ws, c) => self.report_computer_context(ws, c)
     CoreCmd::OpenRecommendations(ws, tz) => self.open_recommendations(ws, tz)
     CoreCmd::CloseRecommendations => self.close_recommendations()
     CoreCmd::VisitRecommendations => self.visit_recommendations()
@@ -910,6 +926,7 @@ fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
   match t {
     LiveTimer::HomeRetry(gen, ws) => if gen == self.lease_gen() && ws == self.live.home.workspace { self.resolve_home() }
     LiveTimer::RequestsReconnect(key, inc) => self.on_feed_reconnect(key, inc)
+    LiveTimer::LocationReconnect => self.live.locations.timer = None
     LiveTimer::DynamicUiRetry(key) => self.request_dynamic_ui(key, 1)
     LiveTimer::PluginsRetry(ws) =>
     if ws == self.live.plugins.workspace && self.live.plugins.open && !self.live.plugins.loaded {
@@ -935,6 +952,15 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::RouterRead(group) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_router_unread(group, v, true) }, fn(e : comma_protocol::ApiError) { self.on_router_unread_error(group, e, true) })
     LiveReq::InboxMore(ws, cursor) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_inbox_more(ws, cursor, v) }, fn(e : comma_protocol::ApiError) { self.on_inbox_more_error(ws, cursor, e) })
     LiveReq::RequestAction(key, id) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_request_action(key, id, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_request_action(key, id, Err(e.code)) })
+    LiveReq::AutoLocation(key) => self.on_product(gen, r, timed_out, fn(v : json::Json) {
+      match (self.live.feeds.get(key), comma_protocol::decode_agent_request(v)) {
+        (Some(f), Some(receipt)) => {
+          upsert_request(f, receipt)
+          self.bump_cards()
+        }
+        _ => ()
+      }
+    }, fn(_e : comma_protocol::ApiError) { () })
     LiveReq::DynamicUi(key, attempt) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_dynamic_ui(key, attempt, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_dynamic_ui(key, attempt, Err(e)) })
     LiveReq::DriveTree(epoch, cursor) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_tree(epoch, cursor, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_drive_tree(epoch, cursor, Err(e.code)) })
     LiveReq::TaskFiles(epoch, page) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_files(epoch, page, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_task_files(epoch, page, Err(e.code)) })
@@ -962,6 +988,8 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::StartTask(key) => self.on_start_task(gen, key, r, timed_out)
     LiveReq::StartCollaboration(key) => self.on_start_collaboration(gen, key, r, timed_out)
     LiveReq::Suggestions(key, token) => self.on_suggestions_http(gen, key, token, r, timed_out)
+    LiveReq::OnboardingTasks(key, token) => self.on_onboarding_tasks_http(gen, key, token, r, timed_out)
+    LiveReq::ComputerContext(ws) => self.on_computer_context_http(gen, ws, r, timed_out)
     LiveReq::RecRead(ws, epoch, seq_before) => self.on_rec_read(gen, ws, epoch, seq_before, r, timed_out)
     LiveReq::RecRefresh(ws, epoch) => self.on_rec_refresh(gen, ws, epoch, r, timed_out)
     LiveReq::RecDismiss(ws, source_id, source_url, handled) => self.on_rec_dismiss(gen, ws, source_id, source_url, handled, r, timed_out)

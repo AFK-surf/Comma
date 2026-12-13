@@ -20,13 +20,17 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
-  alias BridgeForTeams.{Cmft, Observability}
+  alias BridgeForTeams.{Cmft, Memberships, Observability, Projects}
   alias BridgeForTeams.Salix.Client
 
   @takeover_action "project.monoid_takeover_changed"
+  @reuse_action "project.stillfail_station_reused"
+  @disconnect_action "project.stillfail_station_disconnected"
 
   @source "stillfail"
   @days 30
+  @max_swarm_stations 1
+  @max_org_projects 500
   @system_card_kinds ~w(login secret vault signin device adb rig)
   @attention_kinds ~w(need failed done)
   @active_statuses ~w(in_progress running waiting needs_review)
@@ -34,14 +38,14 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
   @max_tasks 50
 
   @doc "The page; `device_id` in `params` keeps one station's usage and tasks."
-  def page(_org, _user, project, role, params \\ %{}) do
+  def page(org, user, project, role, params \\ %{}) do
     now = SystemsClock.utc_now()
     today = DateTime.to_date(now)
     from = today |> Date.add(-(@days - 1)) |> Date.to_iso8601()
     now_ms = DateTime.to_unix(now, :millisecond)
 
     with {:ok, device} <- device_filter(params),
-         {:ok, stations} <- call(:stillfail_stations, [project.salix_group_id]),
+         {:ok, raw_stations} <- call(:stillfail_stations, [project.salix_group_id]),
          {:ok, usage} <-
            call(:station_usage, [
              project.salix_group_id,
@@ -51,6 +55,9 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
              @source,
              device
            ]) do
+      {stations, available_org_stations} =
+        decorate_and_list_available(org, user, project, role, raw_stations)
+
       tasks = load_tasks(project.salix_group_id, device, now_ms)
 
       {:ok,
@@ -58,12 +65,97 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
          "project" => %{"id" => project.id, "name" => project.name, "role" => role},
          "days" => @days,
          "stations" => stations,
+         "available_org_stations" => available_org_stations,
          "tasks" => tasks,
          "usage" => usage,
          "takeover" => takeover(project, stations)
        }}
     end
   end
+
+  @doc """
+  Compact Monoid status section for the Agent Swarm Connections page, reusing
+  the same station decoration and org-station reuse filtering as `page/5`.
+  """
+  def monoid_summary(org, user, project, role) do
+    case Client.call_optional(:stillfail_stations, [project.salix_group_id]) do
+      {:ok, raw_stations} when is_list(raw_stations) ->
+        {stations, available_org_stations} =
+          decorate_and_list_available(org, user, project, role, raw_stations)
+
+        status =
+          cond do
+            stations == [] -> "empty"
+            Enum.any?(stations, &(&1["connected"] == true)) -> "ready"
+            true -> "degraded"
+          end
+
+        %{
+          "status" => status,
+          "stations" => stations,
+          "available_org_stations" => available_org_stations,
+          "max" => @max_swarm_stations
+        }
+
+      _error ->
+        %{
+          "status" => "unavailable",
+          "stations" => [],
+          "available_org_stations" => [],
+          "max" => @max_swarm_stations
+        }
+    end
+  end
+
+  @doc """
+  Links this Agent Swarm to another active Agent Swarm's owned Monoid
+  workspace within the same organization. Requires target project admin plus
+  either organization owner/admin or source project admin.
+  """
+  def reuse(org, user, project, role, params) when is_map(params) do
+    with :ok <- reuse_admin(org, user, project, role, params),
+         :ok <- ensure_active_project(project),
+         {:ok, source_project_id, device_id} <- reuse_params(params),
+         :ok <- ensure_different_project(project, source_project_id),
+         {:ok, source_project} <- load_org_source_project(org, source_project_id),
+         :ok <- ensure_active_project(source_project),
+         :ok <- reuse_source_admin(org, user, project, source_project, device_id),
+         {:ok, station} <-
+           call_reuse(
+             org.salix_tenant_id,
+             project.salix_group_id,
+             source_project.salix_group_id,
+             device_id
+           ) do
+      enriched =
+        station
+        |> Map.put("shared", true)
+        |> Map.put("source_project", %{
+          "id" => source_project.id,
+          "name" => source_project.name
+        })
+
+      _ =
+        reuse_audit(
+          org,
+          user,
+          project,
+          "ok",
+          nil,
+          source_project.id,
+          device_id,
+          station["workspace_id"]
+        )
+
+      {:ok,
+       %{
+         "notice" => gettext("Monoid workspace linked to this Agent Swarm."),
+         "station" => enriched
+       }}
+    end
+  end
+
+  def reuse(_org, _user, _project, _role, _params), do: invalid_reuse()
 
   @doc """
   Turns the Monoid takeover on (`enabled: true` with the swarm's connected
@@ -106,8 +198,15 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
       {:ok, status} ->
         ready =
           case stations do
-            [%{"id" => id, "connected" => true}] -> Cmft.workspace_takeover_ready?(project.id, id)
-            _ -> false
+            [%{"id" => id, "connected" => true, "shared" => false}] ->
+              Cmft.workspace_takeover_ready?(project.id, id)
+
+            [%{"id" => id, "connected" => true} = station]
+            when not is_map_key(station, "shared") ->
+              Cmft.workspace_takeover_ready?(project.id, id)
+
+            _ ->
+              false
           end
 
         status |> public_takeover() |> Map.put("station_ready", ready)
@@ -168,6 +267,12 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
         {_stations, nil} ->
           {:error, 404, "not_found", gettext("This Agent Swarm has no such still.fail station."),
            %{}}
+
+        {_stations, %{"shared" => true}} ->
+          {:error, 409, "shared_stillfail_station",
+           gettext(
+             "Shared Monoid stations cannot take over this Agent Swarm's Router. Connect a dedicated Monoid workspace to enable takeover."
+           ), %{}}
 
         {[_only], %{"connected" => true}} ->
           :ok
@@ -230,19 +335,21 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
   end
 
   @doc "Removes the swarm's still.fail stations and what they sent (swarm admins only)."
-  def disconnect(_org, _user, project, role) do
+  def disconnect(org, user, project, role) do
     with :ok <- admin(role),
          :ok <- release_workspace(project, :any),
          {:ok, _removed} <- call(:remove_stillfail_stations, [project.salix_group_id]) do
+      _ = disconnect_audit(org, user, project, nil)
       {:ok, %{"notice" => gettext("This Agent Swarm no longer has still.fail stations.")}}
     end
   end
 
   @doc "Removes one still.fail station of the swarm and what it sent (swarm admins only)."
-  def disconnect_one(_org, _user, project, role, device_id) do
+  def disconnect_one(org, user, project, role, device_id) do
     with :ok <- admin(role),
          :ok <- release_workspace(project, device_id),
          {:ok, _removed} <- call(:remove_stillfail_station, [project.salix_group_id, device_id]) do
+      _ = disconnect_audit(org, user, project, device_id)
       {:ok, %{"notice" => gettext("The still.fail station was disconnected.")}}
     end
   end
@@ -283,6 +390,10 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
            "This Agent Swarm already has a Monoid station. Disconnect it before you add another."
          ), %{}}
 
+      {:error, {:workspace_held, _holder}} ->
+        {:error, 409, "workspace_already_connected",
+         gettext("This Monoid workspace is already connected to this Agent Swarm."), %{}}
+
       {:error, :unsupported} ->
         {:error, 503, "unavailable", gettext("Salix cannot answer this yet."), %{}}
 
@@ -296,6 +407,278 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
 
   defp admin(_role),
     do: {:error, 403, "forbidden", gettext("Only Agent Swarm admins can change this."), %{}}
+
+  defp decorate_and_list_available(org, user, project, role, raw_stations) do
+    stations = List.wrap(raw_stations)
+    needs_source_lookup? = Enum.any?(stations, &is_binary(&1["source_group_id"]))
+    can_manage? = role == "admin"
+
+    if not needs_source_lookup? and not can_manage? do
+      {Enum.map(stations, &decorate_station(&1, %{})), []}
+    else
+      org_role = org_role(org.id, user.id)
+      org_admin? = org_role in ~w(owner admin)
+
+      org_projects =
+        Projects.list_projects(org.id, kinds: :all, limit: @max_org_projects)
+
+      by_group =
+        Map.new(org_projects, fn p ->
+          {p.salix_group_id, p}
+        end)
+
+      decorated = Enum.map(stations, &decorate_station(&1, by_group))
+
+      available =
+        if can_manage? do
+          bound_device_ids = MapSet.new(decorated, & &1["id"])
+          list_available_org_stations(org, user, project, org_admin?, by_group, bound_device_ids)
+        else
+          []
+        end
+
+      {decorated, available}
+    end
+  end
+
+  defp decorate_station(station, by_group) when is_map(station) do
+    source_group_id = station["source_group_id"]
+    shared? = station["shared"] == true or is_binary(source_group_id)
+
+    source_project =
+      case source_group_id && Map.get(by_group, source_group_id) do
+        %{id: id, name: name} -> %{"id" => id, "name" => name}
+        _ -> nil
+      end
+
+    station
+    |> Map.put("shared", shared?)
+    |> Map.put("source_project", source_project)
+  end
+
+  defp list_available_org_stations(org, user, project, org_admin?, by_group, bound_device_ids) do
+    case Client.call_optional(:list_tenant_stillfail_stations, [org.salix_tenant_id]) do
+      {:ok, owned} when is_list(owned) ->
+        candidates =
+          for item <- owned,
+              is_map(item),
+              device_id = item["device_id"],
+              not MapSet.member?(bound_device_ids, device_id),
+              group_id = item["group_id"],
+              src_project = group_id && Map.get(by_group, group_id),
+              not is_nil(src_project),
+              src_project.id != project.id,
+              is_nil(src_project.archived_at) do
+            {src_project, item}
+          end
+
+        allowed =
+          if org_admin? do
+            candidates
+          else
+            roles =
+              candidates
+              |> Enum.map(fn {src_project, _item} -> src_project.id end)
+              |> Enum.uniq()
+              |> Memberships.project_roles(user.id)
+
+            Enum.filter(candidates, fn {src_project, _item} ->
+              Map.get(roles, src_project.id) == "admin"
+            end)
+          end
+
+        Enum.map(allowed, fn {src_project, item} ->
+          %{
+            "source_project_id" => src_project.id,
+            "source_project_name" => src_project.name,
+            "device_id" => item["device_id"],
+            "workspace_id" => item["workspace_id"],
+            "workspace_name" => item["workspace_name"],
+            "station_name" => item["station_name"],
+            "connected" => item["connected"] == true
+          }
+        end)
+
+      _other ->
+        []
+    end
+  end
+
+  defp reuse_admin(org, user, project, role, params) do
+    with {:error, 403, _code, _message, _details} = denied <- admin(role) do
+      _ =
+        reuse_audit(
+          org,
+          user,
+          project,
+          "denied",
+          :forbidden,
+          params["source_project_id"],
+          params["device_id"],
+          nil
+        )
+
+      denied
+    end
+  end
+
+  defp reuse_source_admin(org, user, project, source_project, device_id) do
+    org_admin? = org_role(org.id, user.id) in ~w(owner admin)
+
+    source_admin? =
+      org_admin? or Memberships.project_role(source_project.id, user.id) == {:ok, "admin"}
+
+    if source_admin? do
+      :ok
+    else
+      _ =
+        reuse_audit(
+          org,
+          user,
+          project,
+          "denied",
+          :forbidden,
+          source_project.id,
+          device_id,
+          nil
+        )
+
+      {:error, 403, "forbidden",
+       gettext(
+         "You must be an organization admin or an admin of the source Agent Swarm to reuse its Monoid workspace."
+       ), %{}}
+    end
+  end
+
+  defp reuse_params(%{"source_project_id" => source_id, "device_id" => device_id})
+       when is_binary(source_id) and is_binary(device_id) do
+    source_id = String.trim(source_id)
+    device_id = String.trim(device_id)
+
+    if source_id != "" and device_id != "",
+      do: {:ok, source_id, device_id},
+      else: invalid_reuse()
+  end
+
+  defp reuse_params(_params), do: invalid_reuse()
+
+  defp invalid_reuse,
+    do:
+      {:error, 422, "invalid_reuse",
+       gettext("Choose a source Agent Swarm and Monoid station to reuse."), %{}}
+
+  defp ensure_different_project(%{id: id}, id),
+    do:
+      {:error, 422, "same_project", gettext("Choose a different Agent Swarm as the source."), %{}}
+
+  defp ensure_different_project(_project, _source_id), do: :ok
+
+  defp ensure_active_project(%{archived_at: nil}), do: :ok
+
+  defp ensure_active_project(_project),
+    do:
+      {:error, 409, "project_archived",
+       gettext("Archived Agent Swarms cannot share or link a Monoid workspace."), %{}}
+
+  defp load_org_source_project(org, source_project_id) do
+    case Ecto.UUID.cast(source_project_id) do
+      {:ok, uuid} ->
+        case Projects.get_project(uuid) do
+          {:ok, %{org_id: org_id} = source_project} when org_id == org.id ->
+            {:ok, source_project}
+
+          _ ->
+            {:error, 404, "not_found", gettext("Source Agent Swarm not found."), %{}}
+        end
+
+      :error ->
+        {:error, 404, "not_found", gettext("Source Agent Swarm not found."), %{}}
+    end
+  end
+
+  defp call_reuse(tenant_id, target_group_id, source_group_id, device_id) do
+    case Client.call_optional(:link_stillfail_station, [
+           tenant_id,
+           target_group_id,
+           source_group_id,
+           device_id
+         ]) do
+      {:ok, station} ->
+        {:ok, station}
+
+      {:error, :source_not_owned} ->
+        {:error, 409, "source_not_owned",
+         gettext("Only an Agent Swarm's own Monoid workspace can be reused."), %{}}
+
+      {:error, :too_many_stillfail_stations} ->
+        {:error, 409, "too_many_stillfail_stations",
+         gettext(
+           "This Agent Swarm already has a Monoid station. Disconnect it before you add another."
+         ), %{}}
+
+      {:error, {:workspace_held, _holder}} ->
+        {:error, 409, "workspace_already_connected",
+         gettext("This Monoid workspace is already connected to this Agent Swarm."), %{}}
+
+      {:error, :not_found} ->
+        {:error, 404, "not_found", gettext("This Agent Swarm has no such still.fail station."),
+         %{}}
+
+      {:error, :unsupported} ->
+        {:error, 503, "unavailable", gettext("Salix cannot answer this yet."), %{}}
+
+      {:error, reason} ->
+        {:error, 503, "unavailable",
+         gettext("Salix did not answer: %{reason}", reason: inspect(reason)), %{}}
+    end
+  end
+
+  defp org_role(org_id, user_id) do
+    case Memberships.org_role(org_id, user_id) do
+      {:ok, role} -> role
+      _ -> nil
+    end
+  end
+
+  defp reuse_audit(org, user, project, result, reason, source_project_id, device_id, workspace_id) do
+    attrs = %{
+      org_id: org.id,
+      actor_type: "user",
+      actor_user_id: user.id,
+      actor_label: user.email || user.name || user.id,
+      action: @reuse_action,
+      resource_type: "project",
+      resource_id: project.id,
+      resource_label: project.name,
+      result: result,
+      request_id: SystemsRuntime.Proc.uuid(),
+      metadata: %{
+        "source_project_id" => source_project_id,
+        "device_id" => device_id,
+        "workspace_id" => workspace_id
+      }
+    }
+
+    if result == "ok",
+      do: Observability.record_audit(attrs),
+      else: Observability.record_write_attempt(Map.put(attrs, :reason, reason))
+  end
+
+  defp disconnect_audit(org, user, project, device_id) do
+    Observability.record_audit(%{
+      org_id: org.id,
+      actor_type: "user",
+      actor_user_id: user.id,
+      actor_label: user.email || user.name || user.id,
+      action: @disconnect_action,
+      resource_type: "project",
+      resource_id: project.id,
+      resource_label: project.name,
+      result: "ok",
+      request_id: SystemsRuntime.Proc.uuid(),
+      metadata: %{"device_id" => device_id}
+    })
+  end
 
   defp load_tasks(group_id, device, now_ms) do
     case Client.call_optional(:daily_brief_station_tasks, [group_id]) do

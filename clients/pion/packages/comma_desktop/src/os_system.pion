@@ -11,8 +11,7 @@
 // - A grant asked for (the onboarding's Allow, Settings › Permissions' Allow): the system's own prompt where it has
 //   not been asked yet (`hostapi::permission_request`, `notice_ask`), else its privacy settings pane
 //   (`permission_open_settings`, `notice_settings`); the answer is read when Comma is in front again. Computer Use is
-//   Accessibility and Screen Recording together; location has no query here, so its pane opens and its row says no
-//   grant.
+//   Accessibility and Screen Recording together. The location worker checks the grant before automatic reads.
 
 import "comma_app_state"
 import "comma_bridge"
@@ -252,10 +251,14 @@ fn OsSystem::set_pending_perm(self : OsSystem, id : String) -> Unit {
   }
 }
 
+fn OsSystem::clear_location(self : OsSystem) -> Unit {
+  self.loc_epoch = self.loc_epoch + 1
+  let (acct, ws) = self.bridge.location_context()
+  self.bridge.report_client_location(None, account_key=acct, workspace_id=ws)
+}
+
 ///|
-/// Applies a fresh OS location permission status from the background worker. When OS permission is revoked/denied/
-/// unavailable, immediately bumps `loc_epoch` and clears Core's cached coordinates (fail-closed) so no stale location
-/// can be sent on the next message or re-injected by an older in-flight `CachedResult`.
+/// On revocation, clear the cached position and invalidate reads that are still in flight.
 pub fn OsSystem::apply_location_status(self : OsSystem, st : hostapi::PermissionStatus) -> Unit {
   let b = self.bridge
   let m = b.model
@@ -268,13 +271,12 @@ pub fn OsSystem::apply_location_status(self : OsSystem, st : hostapi::Permission
       self.say_row("location", loc_perm == comma_app_state::PermStatus::PermGranted)
     }
   }
-  match st {
-    hostapi::PermissionStatus::Denied | hostapi::PermissionStatus::Restricted | hostapi::PermissionStatus::Unsupported => {
-      self.loc_epoch = self.loc_epoch + 1
-      let (acct, ws) = b.location_context()
-      b.report_client_location(None, account_key=acct, workspace_id=ws)
-    }
-    _ => ()
+  if st != hostapi::PermissionStatus::Granted &&
+    (now.location == comma_app_state::PermStatus::PermGranted || signals::untracked(fn() { m.location_sharing.get() })) {
+    self.clear_location()
+  }
+  if now.location != loc_perm {
+    b.sync()
   }
 }
 
@@ -428,6 +430,7 @@ pub enum LocCmd {
   ShareToggle(String, String)
   // Background refresh while Share location is already enabled: (account_key, workspace_id, req_epoch)
   RefreshCached(String, String, Int)
+  AnswerRequests(Int, String, String, Int)
   // Background OS location permission status check (keeps CoreLocation off the render thread)
   RefreshStatus
   // Background OS location permission request / pane open from Settings › Permissions (off the render thread)
@@ -442,6 +445,7 @@ pub enum LocEv {
   ShareResult(Bool, Bool, Option[comma_protocol::ClientLocation], String, String)
   // (coordinates or None on revocation/denial, account_key, workspace_id, req_epoch)
   CachedResult(Option[comma_protocol::ClientLocation], String, String, Int)
+  AnswerResult(Int, Option[comma_protocol::ClientLocation], Bool, String, String, Int)
   StatusResult(hostapi::PermissionStatus)
   PermissionRequested(Bool, hostapi::PermissionStatus)
   OpenPane(String)
@@ -459,6 +463,13 @@ pub fn loc_step_with(
   request_fn~ : () -> Bool = fn() { os_location_request() },
   open_url_fn~ : (String) -> Bool = fn(_u : String) { false },
 ) -> Unit {
+  let read = fn() -> Result[comma_protocol::ClientLocation, String] {
+    let (lat, lon, acc, sample_ts) = read_fn()?
+    let ts = if sample_ts > 0L { sample_ts } else { now_ms() }
+    Ok(comma_protocol::ClientLocation::{
+      latitude: lat, longitude: lon, accuracy_m: acc, read_at: comma_protocol::iso8601_utc(ts),
+    })
+  }
   match cmd {
     LocCmd::LocateCard(id, always, acct, ws) => {
       let (pos, ts) = match read_fn() {
@@ -476,44 +487,41 @@ pub fn loc_step_with(
       emit(LocEv::CardResult(id, always, pos, ts, acct, ws))
     }
     LocCmd::ShareToggle(acct, ws) =>
-      match read_fn() {
-        Ok((lat, lon, acc, sample_ts)) => {
-          let ts = if sample_ts > 0L { sample_ts } else { now_ms() }
-          emit(LocEv::ShareResult(
-            true,
-            false,
-            Some(comma_protocol::ClientLocation::{
-              latitude: lat,
-              longitude: lon,
-              accuracy_m: acc,
-              read_at: comma_protocol::iso8601_utc(ts),
-            }),
-            acct,
-            ws,
-          ))
+      match read() {
+        Ok(loc) => emit(LocEv::ShareResult(true, false, Some(loc), acct, ws))
+        Err("denied") => emit(LocEv::ShareResult(false, true, None, acct, ws))
+        Err(_) => {
+          // A timeout can leave the system prompt unanswered.
+          let grant = perm_of(status_fn())
+          emit(LocEv::ShareResult(grant == comma_app_state::PermStatus::PermGranted, grant == comma_app_state::PermStatus::PermDenied, None, acct, ws))
         }
-        Err(_) =>
-          emit(LocEv::ShareResult(false, true, None, acct, ws))
       }
     LocCmd::RefreshCached(acct, ws, req_epoch) =>
-      match read_fn() {
-        Ok((lat, lon, acc, sample_ts)) => {
-          let ts = if sample_ts > 0L { sample_ts } else { now_ms() }
-          emit(LocEv::CachedResult(
-            Some(comma_protocol::ClientLocation::{
-              latitude: lat,
-              longitude: lon,
-              accuracy_m: acc,
-              read_at: comma_protocol::iso8601_utc(ts),
-            }),
-            acct,
-            ws,
-            req_epoch,
-          ))
-        }
-        // Fail-closed on OS permission revocation/denial/unavailability: explicitly clear Core's cached coordinates.
-        Err(_) => emit(LocEv::CachedResult(None, acct, ws, req_epoch))
+      match read() {
+        Ok(loc) => emit(LocEv::CachedResult(Some(loc), acct, ws, req_epoch))
+        Err("denied") => emit(LocEv::CachedResult(None, acct, ws, req_epoch))
+        Err(_) => ()
       }
+    LocCmd::AnswerRequests(batch, acct, ws, epoch) => {
+      let status = status_fn()
+      if status != hostapi::PermissionStatus::Granted {
+        emit(LocEv::StatusResult(status))
+        emit(LocEv::AnswerResult(batch, None, false, acct, ws, epoch))
+        return
+      }
+      match read() {
+        Ok(loc) => {
+          let current = status_fn()
+          if current != hostapi::PermissionStatus::Granted {
+            emit(LocEv::StatusResult(current))
+            emit(LocEv::AnswerResult(batch, None, false, acct, ws, epoch))
+          } else {
+            emit(LocEv::AnswerResult(batch, Some(loc), false, acct, ws, epoch))
+          }
+        }
+        Err(why) => emit(LocEv::AnswerResult(batch, None, why == "denied", acct, ws, epoch))
+      }
+    }
     LocCmd::RefreshStatus => emit(LocEv::StatusResult(status_fn()))
     LocCmd::RequestPermission(target_os) => {
       let opened = match target_os {
@@ -538,10 +546,14 @@ pub fn loc_step_with(
 
 ///|
 pub fn loc_step(w : World, cmd : LocCmd, emit : (LocEv) -> Unit) -> Unit {
+  let prompt = match cmd {
+    LocCmd::LocateCard(_, _, _, _) | LocCmd::ShareToggle(_, _) => true
+    _ => false
+  }
   loc_step_with(
     cmd,
     emit,
-    fn() { os_location_read(timeout_ms=6000) },
+    fn() { os_location_read(timeout_ms=if prompt { 15000 } else { 6000 }, prompt~) },
     now_ms=fn() { clock_now_ms(w) },
     open_url_fn=fn(u : String) {
       emit(LocEv::OpenPane(u))
@@ -557,6 +569,10 @@ pub fn loc_step(w : World, cmd : LocCmd, emit : (LocEv) -> Unit) -> Unit {
 pub fn OsSystem::attach_location(self : OsSystem, worker : ui::Worker[LocCmd, LocEv]) -> Unit {
   self.loc_worker = Some(worker)
   let b = self.bridge
+  let denied_read = fn() {
+    self.clear_location()
+    let _ = worker.send(LocCmd::RefreshStatus)
+  }
   worker.bind(fn(ev : LocEv) {
     match ev {
       LocEv::CardResult(id, always, pos, sample_ts, acct, ws) => {
@@ -568,10 +584,26 @@ pub fn OsSystem::attach_location(self : OsSystem, worker : ui::Worker[LocCmd, Lo
         self.refresh()
       }
       LocEv::CachedResult(loc, acct, ws, req_epoch) => {
-        if req_epoch < self.loc_epoch {
+        if req_epoch != self.loc_epoch || (acct, ws) != b.location_context() || !signals::untracked(fn() { b.model.location_sharing.get() }) {
           return
         }
-        b.report_client_location(loc, account_key=acct, workspace_id=ws)
+        match loc {
+          Some(_) => b.report_client_location(loc, account_key=acct, workspace_id=ws)
+          None => denied_read()
+        }
+      }
+      LocEv::AnswerResult(batch, loc, denied, acct, ws, epoch) => {
+        if (acct, ws) != b.location_context() {
+          return
+        }
+        if epoch != self.loc_epoch {
+          // A different batch lost permission while this read was in flight.
+          return b.answer_location_requests(batch, None)
+        }
+        b.answer_location_requests(batch, loc)
+        if denied {
+          denied_read()
+        }
       }
       LocEv::StatusResult(st) => {
         self.apply_location_status(st)
@@ -582,6 +614,10 @@ pub fn OsSystem::attach_location(self : OsSystem, worker : ui::Worker[LocCmd, Lo
       }
       LocEv::OpenPane(u) => { let _ = hostapi::open_url(u) }
     }
+  })
+  b.on_location_requests(fn(batch : Int) {
+    let (acct, ws) = b.location_context()
+    worker.send(LocCmd::AnswerRequests(batch, acct, ws, self.loc_epoch))
   })
   b.on_locate(fn(id : String, always : Bool) {
     let (acct, ws) = b.location_context()

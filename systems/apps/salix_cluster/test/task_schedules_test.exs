@@ -316,8 +316,12 @@ defmodule SalixCluster.TaskSchedulesTest do
       task_stations: SystemsRuntime.get_env(:salix_im, :task_stations_mod),
       transfer_port: SystemsRuntime.get_env(:salix_env, :transfer_port),
       test_pid: SystemsRuntime.get_env(:salix_cluster, :task_schedule_test_pid),
-      diagnostic_sink: SystemsRuntime.get_env(:salix_cluster, :schedule_diagnostic_sink)
+      diagnostic_sink: SystemsRuntime.get_env(:salix_cluster, :schedule_diagnostic_sink),
+      group_context: SystemsRuntime.get_env(:salix_agent, :group_context_mod)
     }
+
+    # The pause gate reads each Task's Group through the bound Group port.
+    SalixAgent.TestSupport.configure_control_fixtures!()
 
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     SystemsRuntime.put_env(:salix_calendar, :task_change_feed_mod, TaskCalendarChanges)
@@ -348,6 +352,7 @@ defmodule SalixCluster.TaskSchedulesTest do
         restore(:salix_env, :transfer_port, previous.transfer_port)
         restore(:salix_cluster, :task_schedule_test_pid, previous.test_pid)
         restore(:salix_cluster, :schedule_diagnostic_sink, previous.diagnostic_sink)
+        restore(:salix_agent, :group_context_mod, previous.group_context)
       end
     end)
 
@@ -1315,6 +1320,45 @@ defmodule SalixCluster.TaskSchedulesTest do
     assert {:ok, advanced} = Schedules.get(schedule["id"])
     assert advanced["last_run"] == due
     assert {:ok, %{fired: [], already_fired: []}} = Schedules.run_once(now: due)
+  end
+
+  # An AI colleague's pause skips a Task's recurring window without
+  # changing the Task; the resume fires from the next window.
+  test "a paused AI colleague's Task window is skipped, and the next window fires once", %{
+    group_id: group_id,
+    router: router,
+    worker: worker
+  } do
+    alias SalixAgent.TestSupport.OperatorPause
+
+    {conversation_id, schedule} = create_scheduled_task(group_id, router, worker)
+    schedule_id = schedule["id"]
+    due = Schedules.next_fire_ms(schedule)
+    OperatorPause.install!()
+    SalixAgent.TestSupport.create_control_group!(group_id, %{"operator" => true})
+    OperatorPause.set(:paused)
+
+    assert {:ok, %{skipped: [^schedule_id], fired: [], paused: [], failed: []}} =
+             Schedules.run_once(now: due)
+
+    assert {:ok, %{"last_run" => ^due}} = Schedules.get(schedule_id)
+
+    assert {:ok, %{"status" => "active"}} =
+             Conversations.get_group_conversation(group_id, conversation_id)
+
+    assert {:ok, [_dry_run]} =
+             Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 10)
+
+    OperatorPause.set(:working)
+    assert {:ok, %{fired: [], skipped: []}} = Schedules.run_once(now: due)
+    next = due + 5 * 60_000
+    assert {:ok, %{fired: [^schedule_id], failed: []}} = Schedules.run_once(now: next)
+    assert {:ok, %{fired: [], already_fired: []}} = Schedules.run_once(now: next)
+
+    assert {:ok, [_dry_run, scheduled]} =
+             Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 10)
+
+    assert message_text(scheduled) == "Run this complete command on every window."
   end
 
   test "a claimed stale Task window resumes after its canonical Participant is restored", %{

@@ -20,7 +20,8 @@
 //! - With `MESH_STATION_SALIX=<url>` (a test's Comma client relay, examples/salix_relay.rs) it is reachable through
 //!   Salix too: bound with the Salix transport, its packets carried on a socket there (ticket `station.<pid>`), as a
 //!   client's are (src/carry.rs); the line it prints then waits until that socket registered. `MESH_STATION_KEY=<n>`
-//!   binds it with another key (each of its 32 bytes `n`; 42 when not given).
+//!   binds it with another key (each of its 32 bytes `n`; 42 when not given). With `MESH_STATION_MDNS=1` (built with
+//!   `--features lookup`) it advertises `comma-station` on the LAN by mDNS, as an enrolled station does.
 
 #[path = "../src/carry.rs"]
 #[allow(dead_code)]
@@ -261,10 +262,16 @@ async fn request(mut send: SendStream, mut recv: RecvStream, expired: Arc<Atomic
 fn main() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let salix_url = std::env::var("MESH_STATION_SALIX").unwrap_or_default();
+    #[cfg(feature = "lookup")]
+    let advertise_mdns = std::env::var("MESH_STATION_MDNS").as_deref() == Ok("1");
     // (a second station on the machine takes another key: `MESH_STATION_KEY`, one byte)
     let key = SecretKey::from_bytes(&[std::env::var("MESH_STATION_KEY").ok().and_then(|k| k.parse().ok()).unwrap_or(42u8); 32]);
     let (endpoint, _carried) = runtime.block_on(async {
         let mut builder = Endpoint::builder(Minimal).secret_key(key.clone()).alpns(vec![ALPN.to_vec()]).relay_mode(RelayMode::Disabled);
+        #[cfg(feature = "lookup")]
+        if advertise_mdns {
+            builder = builder.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder().service_name("comma-station"));
+        }
         let mut relay = None;
         if !salix_url.is_empty() {
             let (transport, queues) = salix::transport(key.public());

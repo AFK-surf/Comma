@@ -1,0 +1,121 @@
+// Task-first onboarding through `FakeHost` (#7511, onboarding-tasks.ts): the shown topic read once per workspace and
+// locale, kept for the account, read again after a computer context the server took, and forgotten for another
+// account. No network, no sleep.
+
+import "comma_protocol"
+
+fn ot_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}"), "bootstrap asked")
+  h
+}
+
+let OT_PATH : String = "/v1/comma/workspaces/ws_1/onboarding/tasks"
+
+fn ot_reads(h : FakeHost) -> Int {
+  let mut n = 0
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path.starts_with(OT_PATH) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn ot_ids(h : FakeHost, locale : String) -> String {
+  match h.core.onboarding_tasks("ws_1", locale) {
+    None => "none"
+    Some(v) => {
+      let sb = StringBuilder::new()
+      sb.write_string(v.source + ":")
+      for i, t in v.tasks {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        sb.write_string(t.id)
+      }
+      sb.to_string()
+    }
+  }
+}
+
+let OT_STARTER : String = "{\"source\":\"starter\",\"tasks\":[{\"id\":\"inbox\",\"title\":\"Catch up on Gmail\",\"reason\":null,\"prompt\":\"Summarize my unread Gmail\",\"brand\":\"gmail\",\"required_plugins\":[{\"id\":\"gmail\",\"name\":\"Gmail\",\"brand\":\"gmail\",\"installed\":false}]}]}"
+let OT_COMPUTER : String = "{\"source\":\"computer\",\"device_name\":\"Lin-Mac\",\"observed_at\":1796000000,\"tasks\":[{\"id\":\"repo\",\"title\":\"Review PRs in comma\",\"reason\":\"comma on main\",\"prompt\":\"Review my PRs in comma\",\"brand\":\"github\",\"required_plugins\":[]}]}"
+
+test "onboarding tasks e2e: read once per workspace and locale while shown; kept when shown again; a refusal keeps nothing" {
+  let h = ot_host()
+  h.cmd(CoreCmd::ShowOnboardingTasks("ws_1", "en"))
+  match h.find("GET", OT_PATH) {
+    Some(r) => debug_assert(r.req.path == OT_PATH + "?locale=en", "the locale in the query: " + r.req.path)
+    None => debug_assert(false, "no read")
+  }
+  debug_assert(ot_ids(h, "en") == "none", "nothing before the answer")
+  // (shown twice: one read)
+  h.cmd(CoreCmd::ShowOnboardingTasks("ws_1", "en"))
+  debug_assert(ot_reads(h) == 1, "one read in flight per topic")
+  debug_assert(h.respond("GET", OT_PATH, 200, OT_STARTER), "answered")
+  debug_assert(ot_ids(h, "en") == "starter:inbox", "kept: " + ot_ids(h, "en"))
+  // (hidden and shown again: read again, what is kept shown meanwhile)
+  h.cmd(CoreCmd::HideOnboardingTasks("ws_1", "en"))
+  h.cmd(CoreCmd::ShowOnboardingTasks("ws_1", "en"))
+  debug_assert(ot_ids(h, "en") == "starter:inbox" && ot_reads(h) == 1, "kept while read again")
+  debug_assert(h.respond("GET", OT_PATH, 500, "{\"error\":\"boom\"}"), "refused")
+  debug_assert(ot_ids(h, "en") == "starter:inbox", "a refusal keeps what was there")
+  // (another locale is its own topic)
+  h.cmd(CoreCmd::ShowOnboardingTasks("ws_1", "zh-CN"))
+  match h.find("GET", OT_PATH) {
+    Some(r) => debug_assert(r.req.path == OT_PATH + "?locale=zh-CN", "zh read")
+    None => debug_assert(false, "no zh read")
+  }
+  debug_assert(h.respond("GET", OT_PATH, 200, "{\"source\":\"starter\",\"tasks\":[]}"), "zh answered")
+  debug_assert(ot_ids(h, "zh-CN") == "starter:" && ot_ids(h, "en") == "starter:inbox", "both kept")
+  // (a malformed answer is not kept)
+  h.cmd(CoreCmd::HideOnboardingTasks("ws_1", "zh-CN"))
+  h.cmd(CoreCmd::ShowOnboardingTasks("ws_1", "zh-CN"))
+  debug_assert(h.respond("GET", OT_PATH, 200, "{\"source\":\"robot\",\"tasks\":[]}"), "malformed")
+  debug_assert(ot_ids(h, "zh-CN") == "starter:", "malformed kept nothing new")
+}
+
+test "onboarding tasks e2e: a computer context the server took reads the workspace's shown topics again; another account forgets" {
+  let h = ot_host()
+  h.cmd(CoreCmd::ShowOnboardingTasks("ws_1", "en"))
+  debug_assert(h.respond("GET", OT_PATH, 200, OT_STARTER), "starter")
+  let ctx = comma_protocol::ComputerContext::{
+    device_name: Some("Lin-Mac"),
+    platform: Some("macos"),
+    installed_apps: ["slack"].to_imm(),
+    active_repos: [comma_protocol::ComputerRepo::{ name: "comma", branch: Some("main"), remote_host: Some("github.com"), updated_at: Some(1796000000L) }].to_imm(),
+    recent_docs: [].to_imm(),
+  }
+  // (no workspace: nothing put)
+  h.cmd(CoreCmd::ReportComputerContext("", ctx))
+  debug_assert(!h.has_request("PUT", "/v1/comma/workspaces"), "nothing without a workspace")
+  h.cmd(CoreCmd::ReportComputerContext("ws_1", ctx))
+  match h.find("PUT", "/v1/comma/workspaces/ws_1/onboarding/computer-context") {
+    Some(r) => {
+      let body = r.req.body.unwrap_or("")
+      debug_assert(body.contains("\"remote_host\":\"github.com\"") && body.contains("\"device_name\":\"Lin-Mac\"") && body.contains("\"installed_apps\":[\"slack\"]"), "the body: " + body)
+    }
+    None => debug_assert(false, "no PUT")
+  }
+  debug_assert(ot_reads(h) == 0, "no read before the server took it")
+  debug_assert(h.respond("PUT", "/v1/comma/workspaces/ws_1/onboarding/computer-context", 200, "{\"ok\":true,\"observed_at\":1796000000}"), "taken")
+  debug_assert(h.core.computer_context_reports() == (1, true, 1796000000L), "the report counted")
+  debug_assert(ot_reads(h) == 1, "the shown topic read again")
+  debug_assert(h.respond("GET", OT_PATH, 200, OT_COMPUTER), "computer tasks")
+  debug_assert(ot_ids(h, "en") == "computer:repo", "computer tasks shown: " + ot_ids(h, "en"))
+  // (a refused report reads nothing again)
+  h.cmd(CoreCmd::ReportComputerContext("ws_1", ctx))
+  debug_assert(h.respond("PUT", "/v1/comma/workspaces/ws_1/onboarding/computer-context", 500, "{\"error\":\"boom\"}"), "refused")
+  debug_assert(ot_reads(h) == 0, "nothing read again after a refusal")
+  // (a sign-out: nothing kept for the next account)
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.onboarding_tasks("ws_1", "en") == None, "forgotten")
+}

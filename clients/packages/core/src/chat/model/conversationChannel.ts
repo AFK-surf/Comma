@@ -3902,6 +3902,7 @@ export function normalizeServerMessages(
       refs: blockViews.refs,
       role,
       platformSource: platformMessage?.provider,
+      ...(role === "user" && !platformMessage ? messageScreenAppField(message) : {}),
       seq: messageSeq(message),
       source: "server",
       status: "committed",
@@ -4121,6 +4122,26 @@ function messageClientSource(message: SalixMessage): ChatMessage["clientSource"]
       : undefined;
 }
 
+function messageScreenAppField(message: SalixMessage): {
+  screenApp?: ChatMessage["screenApp"];
+} {
+  const metadata = objectValue(message.metadata);
+  return metadata && Object.hasOwn(metadata, "screen_context")
+    ? screenAppField(metadata.screen_context)
+    : {};
+}
+
+function screenAppField(screenContext: unknown): {
+  screenApp?: ChatMessage["screenApp"];
+} {
+  const sc = objectValue(screenContext);
+  const app = sc && Object.hasOwn(sc, "app") ? objectValue(sc.app) : undefined;
+  const bundleId =
+    app && Object.hasOwn(app, "bundle_id") ? stringValue(app.bundle_id)?.trim() : "";
+  const name = app && Object.hasOwn(app, "name") ? stringValue(app.name)?.trim() : "";
+  return bundleId && name ? { screenApp: { bundleId, name } } : {};
+}
+
 function sameMessage(a: ChatMessage, b: ChatMessage) {
   return (
     a.actorId === b.actorId &&
@@ -4149,6 +4170,8 @@ function sameMessage(a: ChatMessage, b: ChatMessage) {
     sameReplyPreview(a.replyPreview, b.replyPreview) &&
     a.role === b.role &&
     a.platformSource === b.platformSource &&
+    a.screenApp?.bundleId === b.screenApp?.bundleId &&
+    a.screenApp?.name === b.screenApp?.name &&
     a.seq === b.seq &&
     a.source === b.source &&
     a.status === b.status &&
@@ -4642,6 +4665,7 @@ function combineMessages(
         : userParts(decodeUserMessage(item.text)),
       refs: [],
       ...(item.replyToMessageId ? { replyToMessageId: item.replyToMessageId } : {}),
+      ...screenAppField(item.screenContext),
       role: "user",
       source: "pending",
       status: item.status,

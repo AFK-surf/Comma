@@ -27,6 +27,8 @@ defmodule SalixStore.StillfailStations do
   alias SalixStore.{StationStatsIndex, StationTaskIndex}
 
   @max_stations_per_group 16
+  @max_linked_groups 500
+  @max_owned_per_tenant 500
   @workspace_uidx "salix_stillfail_stations_group_workspace_uidx"
 
   defmodule Station do
@@ -43,6 +45,7 @@ defmodule SalixStore.StillfailStations do
       field(:tenant_id, :string)
       field(:group_id, :string)
       field(:device_id, :string)
+      field(:source_group_id, :string)
       field(:workspace_id, :string)
       field(:stats_epoch, :string)
       field(:stats_through, :integer)
@@ -56,8 +59,12 @@ defmodule SalixStore.StillfailStations do
   @doc "Maximum still.fail connections a Group may mint."
   def max_stations_per_group, do: @max_stations_per_group
 
-  @doc "The `station_id` of a still.fail device's index rows."
+  @doc "The `station_id` of an owned still.fail device's index rows."
   def id(device_id) when is_binary(device_id), do: "stillfail-" <> device_id
+
+  @doc "Primary key for a shared link row in `group_id` borrowing `device_id`."
+  def link_id(group_id, device_id) when is_binary(group_id) and is_binary(device_id),
+    do: "stillfail-link:" <> group_id <> ":" <> device_id
 
   @doc "Whether `group_id` has room for another still.fail connection."
   @spec room_for(String.t(), String.t(), keyword()) ::
@@ -346,14 +353,301 @@ defmodule SalixStore.StillfailStations do
     end)
   end
 
+  @doc """
+  Lists still.fail `Station` records for `(tenant_id, group_id)` in order.
+  Pass `:limit` to cap the result.
+  """
+  @spec list_stations(String.t(), String.t(), keyword()) ::
+          {:ok, [Station.t()]} | {:error, {:stillfail_directory_unavailable, term()}}
+  def list_stations(tenant_id, group_id, opts \\ [])
+      when is_binary(tenant_id) and is_binary(group_id) do
+    limit = Keyword.get(opts, :limit)
+
+    safe_repo(fn ->
+      query =
+        from(s in Station,
+          where: s.tenant_id == ^tenant_id and s.group_id == ^group_id,
+          order_by: [asc: s.device_id]
+        )
+
+      query =
+        if is_integer(limit) and limit > 0,
+          do: from(s in query, limit: ^limit),
+          else: query
+
+      {:ok, Repo.all(query)}
+    end)
+  end
+
+  @doc """
+  Lists owned (`source_group_id IS NULL`) still.fail `Station` records for
+  `tenant_id`, bounded by `:limit` (default #{@max_owned_per_tenant}).
+  """
+  @spec list_owned_by_tenant(String.t(), keyword()) ::
+          {:ok, [Station.t()]} | {:error, {:stillfail_directory_unavailable, term()}}
+  def list_owned_by_tenant(tenant_id, opts \\ []) when is_binary(tenant_id) do
+    limit =
+      opts
+      |> Keyword.get(:limit, @max_owned_per_tenant)
+      |> min(@max_owned_per_tenant)
+      |> max(1)
+
+    safe_repo(fn ->
+      rows =
+        Repo.all(
+          from(s in Station,
+            where: s.tenant_id == ^tenant_id and is_nil(s.source_group_id),
+            order_by: [asc: s.group_id, asc: s.device_id],
+            limit: ^limit
+          )
+        )
+
+      {:ok, rows}
+    end)
+  end
+
+  @doc """
+  Links `group_id` to an existing owned still.fail station `(tenant_id,
+  source_group_id, device_id)` in the same tenant without minting a second
+  connector credential.
+
+  Rejects chained borrowing (`source_group_id` must point to an owned row with
+  `source_group_id IS NULL`), cross-tenant links, and self-links. Enforces the
+  same per-Group cap (`max`, default #{@max_stations_per_group}) and workspace
+  uniqueness; linking the same `(source_group_id, device_id)` again is
+  idempotent.
+  """
+  @spec link_shared(
+          String.t(),
+          String.t(),
+          String.t(),
+          String.t(),
+          String.t() | nil,
+          keyword()
+        ) ::
+          {:ok, Station.t()}
+          | {:error,
+             :same_group
+             | :source_not_found
+             | :source_not_owned
+             | :too_many_stillfail_stations
+             | {:workspace_held, String.t() | nil}
+             | {:stillfail_directory_unavailable, term()}}
+  def link_shared(
+        tenant_id,
+        group_id,
+        source_group_id,
+        device_id,
+        workspace_id \\ nil,
+        opts \\ []
+      )
+
+  def link_shared(tenant_id, group_id, group_id, device_id, _workspace_id, _opts)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(device_id),
+      do: {:error, :same_group}
+
+  def link_shared(tenant_id, group_id, source_group_id, device_id, workspace_id, opts)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(source_group_id) and
+             is_binary(device_id) do
+    max = Keyword.get(opts, :max, @max_stations_per_group)
+    row_id = link_id(group_id, device_id)
+
+    safe_repo(fn ->
+      case Repo.transaction(fn ->
+             Repo.query!(
+               "SELECT pg_advisory_xact_lock(hashtext('salix_stillfail_group:' || $1))",
+               [group_id]
+             )
+
+             source =
+               case Repo.one(
+                      from(s in Station,
+                        where:
+                          s.tenant_id == ^tenant_id and s.group_id == ^source_group_id and
+                            s.device_id == ^device_id,
+                        limit: 1,
+                        lock: "FOR SHARE"
+                      )
+                    ) do
+                 %Station{source_group_id: nil} = owned -> owned
+                 %Station{} -> Repo.rollback(:source_not_owned)
+                 nil -> Repo.rollback(:source_not_found)
+               end
+
+             case Repo.one(
+                    from(s in Station,
+                      where:
+                        s.tenant_id == ^tenant_id and s.group_id == ^group_id and
+                          s.device_id == ^device_id,
+                      limit: 1
+                    )
+                  ) do
+               %Station{source_group_id: ^source_group_id} = existing ->
+                 existing
+
+               %Station{} ->
+                 Repo.rollback(:too_many_stillfail_stations)
+
+               nil ->
+                 count =
+                   Repo.aggregate(
+                     from(s in Station,
+                       where: s.tenant_id == ^tenant_id and s.group_id == ^group_id
+                     ),
+                     :count
+                   )
+
+                 if count >= max do
+                   Repo.rollback(:too_many_stillfail_stations)
+                 else
+                   ws =
+                     normalize_workspace(workspace_id) || normalize_workspace(source.workspace_id)
+
+                   if is_binary(ws) do
+                     case Repo.one(
+                            from(s in Station,
+                              where:
+                                s.tenant_id == ^tenant_id and s.group_id == ^group_id and
+                                  s.workspace_id == ^ws and s.device_id != ^device_id,
+                              limit: 1,
+                              select: s.device_id
+                            )
+                          ) do
+                       nil -> :ok
+                       holder -> Repo.rollback({:workspace_held, holder})
+                     end
+                   end
+
+                   now = SystemsClock.timestamp(:utc_datetime_usec)
+
+                   Repo.insert_all(
+                     Station,
+                     [
+                       %{
+                         id: row_id,
+                         tenant_id: tenant_id,
+                         group_id: group_id,
+                         device_id: device_id,
+                         source_group_id: source_group_id,
+                         workspace_id: ws,
+                         inserted_at: now,
+                         updated_at: now
+                       }
+                     ],
+                     on_conflict: :nothing,
+                     conflict_target: [:id]
+                   )
+
+                   case Repo.get(Station, row_id) do
+                     %Station{
+                       tenant_id: ^tenant_id,
+                       group_id: ^group_id,
+                       source_group_id: ^source_group_id
+                     } = created ->
+                       created
+
+                     _ ->
+                       Repo.rollback(:too_many_stillfail_stations)
+                   end
+                 end
+             end
+           end) do
+        {:ok, %Station{} = station} -> {:ok, station}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
+  @doc """
+  Resolves the owning `group_id` for `(tenant_id, group_id, device_id)`:
+  returns `{:ok, source_group_id || group_id}` when present in the directory,
+  or `:error` when absent or unreadable.
+  """
+  @spec owner_group(String.t(), String.t(), String.t()) :: {:ok, String.t()} | :error
+  def owner_group(tenant_id, group_id, device_id)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(device_id) and
+             device_id != "" do
+    case Repo.one(
+           from(s in Station,
+             where:
+               s.tenant_id == ^tenant_id and s.group_id == ^group_id and s.device_id == ^device_id,
+             limit: 1,
+             select: {s.group_id, s.source_group_id}
+           )
+         ) do
+      {^group_id, nil} -> {:ok, group_id}
+      {^group_id, source} when is_binary(source) -> {:ok, source}
+      _ -> :error
+    end
+  rescue
+    _ -> :error
+  catch
+    :exit, _ -> :error
+  end
+
+  def owner_group(_tenant_id, _group_id, _device_id), do: :error
+
+  @doc """
+  Whether `(tenant_id, task_group_id)` holds a shared link to `device_id` owned
+  by `owner_group_id` in the same tenant.
+  """
+  @spec linked_device?(String.t(), String.t(), String.t(), String.t()) :: boolean()
+  def linked_device?(tenant_id, task_group_id, device_id, owner_group_id)
+      when is_binary(tenant_id) and is_binary(task_group_id) and is_binary(device_id) and
+             is_binary(owner_group_id) and device_id != "" and owner_group_id != "" do
+    Repo.exists?(
+      from(s in Station,
+        where:
+          s.tenant_id == ^tenant_id and s.group_id == ^task_group_id and
+            s.device_id == ^device_id and s.source_group_id == ^owner_group_id
+      )
+    )
+  rescue
+    _ -> false
+  catch
+    :exit, _ -> false
+  end
+
+  def linked_device?(_tenant_id, _task_group_id, _device_id, _owner_group_id), do: false
+
+  @doc """
+  Bounded list of borrowing `group_id`s linked to `(tenant_id, owner_group_id,
+  device_id)`.
+  """
+  @spec linked_groups(String.t(), String.t(), String.t(), keyword()) :: [String.t()]
+  def linked_groups(tenant_id, owner_group_id, device_id, opts \\ [])
+      when is_binary(tenant_id) and is_binary(owner_group_id) and is_binary(device_id) and
+             device_id != "" do
+    limit =
+      opts
+      |> Keyword.get(:limit, @max_linked_groups)
+      |> min(@max_linked_groups)
+      |> max(1)
+
+    Repo.all(
+      from(s in Station,
+        where:
+          s.tenant_id == ^tenant_id and s.source_group_id == ^owner_group_id and
+            s.device_id == ^device_id,
+        order_by: [asc: s.group_id],
+        limit: ^limit,
+        select: s.group_id
+      )
+    )
+  rescue
+    _ -> []
+  catch
+    :exit, _ -> []
+  end
+
   @doc "Locks a still.fail station's record (inside the caller's transaction)."
   def lock(id) when is_binary(id),
     do: Repo.one(from(s in Station, where: s.id == ^id, lock: "FOR UPDATE"))
 
-  @doc "Whether `device_id` is recorded as a still.fail station of `group_id`."
+  @doc "Whether `device_id` is recorded as a still.fail station (owned or linked) of `group_id`."
   def stillfail_device?(group_id, device_id)
       when is_binary(group_id) and is_binary(device_id) and device_id != "" do
-    Repo.exists?(from(s in Station, where: s.id == ^id(device_id) and s.group_id == ^group_id))
+    Repo.exists?(from(s in Station, where: s.group_id == ^group_id and s.device_id == ^device_id))
   end
 
   def stillfail_device?(_group_id, _device_id), do: false
@@ -368,7 +662,8 @@ defmodule SalixStore.StillfailStations do
       {:ok,
        Repo.exists?(
          from(s in Station,
-           where: s.id == ^id(device_id) and s.tenant_id == ^tenant_id and s.group_id == ^group_id
+           where:
+             s.tenant_id == ^tenant_id and s.group_id == ^group_id and s.device_id == ^device_id
          )
        )}
     end)
@@ -376,12 +671,102 @@ defmodule SalixStore.StillfailStations do
 
   def stillfail_device?(_tenant_id, _group_id, _device_id), do: {:ok, false}
 
-  @doc "Removes a still.fail device's record and its Stats index and Task index rows."
+  @doc """
+  Fetches the directory row for `(tenant_id, group_id, device_id)` (owned or shared).
+  """
+  @spec get_in_group(String.t(), String.t(), String.t()) ::
+          {:ok, Station.t() | nil} | {:error, {:stillfail_directory_unavailable, term()}}
+  def get_in_group(tenant_id, group_id, device_id)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(device_id) do
+    safe_repo(fn ->
+      {:ok,
+       Repo.one(
+         from(s in Station,
+           where:
+             s.tenant_id == ^tenant_id and s.group_id == ^group_id and s.device_id == ^device_id,
+           limit: 1
+         )
+       )}
+    end)
+  end
+
+  @doc """
+  Removes `(tenant_id, group_id, device_id)` from the directory:
+    * for a shared link row (`source_group_id != nil`), deletes only the link
+      row and returns `{:ok, :unlinked}` (the caller must NOT delete the owner's
+      Device);
+    * for an owned row (`source_group_id == nil`), cascades deletion of all
+      shared links pointing to `(tenant_id, group_id, device_id)` along with
+      its index rows in one transaction, returning `{:ok, :removed}`.
+  """
+  @spec remove_in_group(String.t(), String.t(), String.t()) ::
+          {:ok, :unlinked | :removed}
+          | {:error, :not_found}
+          | {:error, {:stillfail_directory_unavailable, term()}}
+  def remove_in_group(tenant_id, group_id, device_id)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(device_id) do
+    safe_repo(fn ->
+      case Repo.transaction(fn ->
+             case Repo.one(
+                    from(s in Station,
+                      where:
+                        s.tenant_id == ^tenant_id and s.group_id == ^group_id and
+                          s.device_id == ^device_id,
+                      limit: 1,
+                      lock: "FOR UPDATE"
+                    )
+                  ) do
+               nil ->
+                 Repo.rollback(:not_found)
+
+               %Station{id: row_id, source_group_id: source} when is_binary(source) ->
+                 Repo.delete_all(from(s in Station, where: s.id == ^row_id))
+                 :unlinked
+
+               %Station{id: row_id, source_group_id: nil} ->
+                 Repo.delete_all(
+                   from(s in Station,
+                     where:
+                       s.tenant_id == ^tenant_id and s.source_group_id == ^group_id and
+                         s.device_id == ^device_id
+                   )
+                 )
+
+                 Repo.delete_all(from(r in StationStatsIndex.Row, where: r.station_id == ^row_id))
+                 Repo.delete_all(from(r in StationTaskIndex.Row, where: r.station_id == ^row_id))
+                 Repo.delete_all(from(s in Station, where: s.id == ^row_id))
+                 :removed
+             end
+           end) do
+        {:ok, outcome} -> {:ok, outcome}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
+  @doc """
+  Removes an owned still.fail device's record, cascades deletion of any shared
+  links pointing to it, and clears its Stats index and Task index rows.
+  """
   def remove(device_id) when is_binary(device_id) do
     id = id(device_id)
 
     {:ok, _} =
       Repo.transaction(fn ->
+        case Repo.one(from(s in Station, where: s.id == ^id, lock: "FOR UPDATE")) do
+          %Station{tenant_id: tenant_id, group_id: owner_group, source_group_id: nil} ->
+            Repo.delete_all(
+              from(s in Station,
+                where:
+                  s.tenant_id == ^tenant_id and s.source_group_id == ^owner_group and
+                    s.device_id == ^device_id
+              )
+            )
+
+          _ ->
+            :ok
+        end
+
         Repo.delete_all(from(r in StationStatsIndex.Row, where: r.station_id == ^id))
         Repo.delete_all(from(r in StationTaskIndex.Row, where: r.station_id == ^id))
         Repo.delete_all(from(s in Station, where: s.id == ^id))

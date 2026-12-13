@@ -1,4 +1,5 @@
 """Exercise release commands with a local ASC process and no Apple credentials."""
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -17,6 +18,7 @@ APP = "6817786267"
 SHA = "a" * 40
 GROUP = {"id": "internal-group", "attributes": {"name": "Internal Testers", "isInternalGroup": True}}
 BUILD = {"id": "apple-build", "attributes": {"version": "42", "processingState": "VALID"}}
+TEST_KEY_B64 = base64.b64encode(b"test-private-key").decode("ascii")
 
 
 FAKE_ASC = r'''#!/usr/bin/env python3
@@ -25,6 +27,11 @@ import os
 from pathlib import Path
 import sys
 
+if (os.environ.get("ASC_KEY_ID"), os.environ.get("ASC_ISSUER_ID"), os.environ.get("ASC_PRIVATE_KEY_B64")) != (
+        "test-key-id", "test-issuer-id", os.environ["FAKE_ASC_KEY_B64"]):
+    raise SystemExit("Expected the split ASC credentials")
+if "ASC_PRIVATE_KEY" in os.environ or "ASC_PRIVATE_KEY_PATH" in os.environ:
+    raise SystemExit("Unexpected alternate ASC credential source")
 args = sys.argv[1:]
 with open(os.environ["FAKE_ASC_LOG"], "a") as log:
     log.write(json.dumps(args) + "\n")
@@ -100,14 +107,16 @@ class TestFlightCommands(unittest.TestCase):
         self.environment = dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             FAKE_SOURCE_SHA=SHA, FAKE_ASC_LOG=str(self.log_file),
             FAKE_ASC_SCENARIO=str(self.scenario_file), FAKE_ASC_STATE=str(self.state_file),
-            ASC_APP_ID=APP, APPLE_SOURCE_DIR=str(self.source),
+            ASC_APP_ID=APP, ASC_KEY_ID="test-key-id", ASC_ISSUER_ID="test-issuer-id",
+            ASC_PRIVATE_KEY_B64=TEST_KEY_B64, FAKE_ASC_KEY_B64=TEST_KEY_B64,
+            APPLE_SOURCE_DIR=str(self.source),
             IOS_RELEASE_DIR=str(self.artifacts), IOS_RELEASE_CONTEXT=str(self.context_file),
             IOS_SOURCE_REF="main", IOS_VERSION_BUMP="none", IOS_BACKEND="staging",
             IOS_RESUME_BUILD_ID="", IOS_TEST_NOTES="", GITHUB_RUN_ATTEMPT="1",
             IOS_DISCOVERY_TIMEOUT_SECONDS="0", GITHUB_OUTPUT=str(self.outputs_file),
             GITHUB_STEP_SUMMARY=str(self.summary_file), GITHUB_REPOSITORY="AFK-surf/Cue",
             GITHUB_API_URL=f"http://127.0.0.1:{self.github.server_port}", GITHUB_TOKEN="test-token")
-        for name in ("ASC_PRIVATE_KEY", "ASC_PRIVATE_KEY_B64", "ASC_PRIVATE_KEY_PATH", "IOS_TESTFLIGHT_GROUP"):
+        for name in ("ASC_PRIVATE_KEY", "ASC_PRIVATE_KEY_PATH", "GITHUB_ACTIONS", "IOS_TESTFLIGHT_GROUP"):
             self.environment.pop(name, None)
 
     def scenario(self, *routes):
@@ -141,16 +150,28 @@ class TestFlightCommands(unittest.TestCase):
         self.context_file.write_text(json.dumps(context))
         return context
 
+    def test_missing_split_credentials_stop_before_asc(self):
+        for name in ("ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_PRIVATE_KEY_B64"):
+            with self.subTest(name=name):
+                value = self.environment.pop(name)
+                result = self.run_command("resolve", success=False)
+                self.environment[name] = value
+                self.assertIn(name, result.stderr)
+                self.assertEqual(self.requests(), [])
+
     def test_default_keeps_numeric_latest_version_and_increments_build(self):
         self.environment.pop("IOS_VERSION_BUMP")
         self.environment.pop("IOS_BACKEND")
+        self.environment.update(GITHUB_ACTIONS="true", ASC_PRIVATE_KEY="alternate-key",
+                                ASC_PRIVATE_KEY_PATH="alternate-key-path")
         self.scenario(
             self.route("testflight groups list", {"data": [GROUP]}),
             self.route("testflight pre-release list", {"data": [
                 {"attributes": {"version": "1.9.0"}}, {"attributes": {"version": "1.10.0"}}]}),
             self.route("builds uploads list", {"data": [{"attributes": {"cfBundleShortVersionString": "1.10.2"}}]}),
             self.route("builds next-build-number", {"nextBuildNumber": "42"}))
-        self.run_command("resolve")
+        result = self.run_command("resolve")
+        self.assertIn("::add-mask::test-private-key", result.stdout)
         self.assertEqual((self.context()["version"], self.context()["build_number"]), ("1.10.2", "42"))
         self.assertEqual(self.context()["backend"], "production")
         self.assertEqual(self.context()["api_base_url"], "https://salix.comma.surf")

@@ -155,3 +155,9 @@ test "legacy settings: draft folders are optional strings" {
     Err(_) => debug_assert(false, "invalid folder fixture")
   }
 }
+
+test "legacy settings: pointToAskShortcut parses chord and null" {
+  let chord = "\"pointToAskShortcut\":{\"key\":\"p\",\"modifiers\":{\"alt\":true,\"control\":false,\"meta\":true,\"shift\":false}}"
+  debug_assert(ls_pref_of(legacy_settings(ls_client(2, "\"usageAnalyticsEnabled\": true", "\"usageAnalyticsEnabled\": true," + chord)), "pointToAskShortcut") == Some("Alt+Cmd+P"), "custom chord")
+  debug_assert(ls_pref_of(legacy_settings(ls_client(2, "\"usageAnalyticsEnabled\": true", "\"usageAnalyticsEnabled\": true,\"pointToAskShortcut\":null")), "pointToAskShortcut") == Some(""), "cleared null")
+}

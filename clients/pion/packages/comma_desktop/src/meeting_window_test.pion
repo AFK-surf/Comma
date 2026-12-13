@@ -4,12 +4,16 @@
 
 import "comma_app"
 import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
 import "view"
 
 struct RwHost {
   mut opened : Array[String]
   mut closed : Array[Int]
   mut frames : Array[(Int, Double, Double, Double, Double)]
+  mut hit_rects : Array[(Int, Array[(Double, Double, Double, Double)])]
   mut area : (Double, Double, Double, Double)
   mut gives : Int
   mut reduced : Bool
@@ -18,7 +22,7 @@ struct RwHost {
 }
 
 fn rw_host() -> RwHost {
-  RwHost::{ opened: [], closed: [], frames: [], area: (0.0, 25.0, 1920.0, 1055.0), gives: 7, reduced: true, on_closed: [] }
+  RwHost::{ opened: [], closed: [], frames: [], hit_rects: [], area: (0.0, 25.0, 1920.0, 1055.0), gives: 7, reduced: true, on_closed: [] }
 }
 
 fn rw_ports(h : RwHost) -> RecorderWindowPorts {
@@ -26,11 +30,25 @@ fn rw_ports(h : RwHost) -> RecorderWindowPorts {
     open: fn(spec : String) { h.opened.push(spec); h.gives },
     close: fn(wid : Int) { h.closed.push(wid) },
     set_frame: fn(wid : Int, x : Double, y : Double, w : Double, hh : Double) { h.frames.push((wid, x, y, w, hh)) },
+    set_hit_rects: fn(wid : Int, rects : Array[(Double, Double, Double, Double)]) { h.hit_rects.push((wid, rects)) },
     work: fn(_wid : Int) { h.area },
     work_at_cursor: fn() { h.area },
     reduced_motion: fn() { h.reduced },
     when_closed: fn(f : (Int) -> Unit) { h.on_closed.push(f) },
   }
+}
+
+fn rw_last_hit_rects(h : RwHost) -> (Int, Array[(Double, Double, Double, Double)]) {
+  if h.hit_rects.length() == 0 { (0, []) } else { h.hit_rects[h.hit_rects.length() - 1] }
+}
+
+fn rw_hit_test(rects : Array[(Double, Double, Double, Double)], px : Double, py : Double) -> Bool {
+  for r in rects {
+    if px >= r.0 && px < r.0 + r.2 && py >= r.1 && py < r.1 + r.3 {
+      return true
+    }
+  }
+  false
 }
 
 fn rw_frame(h : RwHost) -> (Int, Double, Double, Double, Double) {
@@ -57,18 +75,20 @@ fn rw_act(m : comma_app_state::AppModel, e : comma_app_state::MeetingEvent) -> U
 }
 
 test "the recorder window's frame: its card's size, room for a menu below or above with the card under the pointer, kept on its screen" {
+  let m = comma_app::recorder_window_margin
+  debug_assert(m == 24.0, "recorder window margin is 24 DIP for shadow_lg: \{m}")
   let area = (0.0, 25.0, 1920.0, 1055.0)
-  let f = recorder_window_frame((960.0, 100.0), (370.0, 112.0), RecorderMenu::Closed, None, area, true)
-  debug_assert(f.x == 775.0 && f.y == 44.0 && f.w == 370.0 && f.h == 112.0, "the card's size about its middle: \{f.x} \{f.y} \{f.w} \{f.h}")
-  debug_assert(f.takes.length() == 0, "the whole window takes the pointer")
-  let below = recorder_window_frame((960.0, 100.0), (370.0, 112.0), RecorderMenu::Below, None, area, true)
-  debug_assert(below.h == 360.0 && below.y == 44.0, "a menu below: the card where it was, the window taller below it")
+  let f = recorder_window_frame((960.0, 120.0), (370.0, 112.0), RecorderMenu::Closed, None, area, true)
+  debug_assert(f.x == 775.0 - m && f.y == 64.0 - m && f.w == 370.0 + m * 2.0 && f.h == 112.0 + m * 2.0, "the card's size plus shadow margin about its middle: \{f.x} \{f.y} \{f.w} \{f.h}")
+  debug_assert(f.takes == [(m, m, 370.0, 112.0)], "closed card hit rect excludes 24 DIP shadow margin: \{f.takes.length()}")
+  let below = recorder_window_frame((960.0, 120.0), (370.0, 112.0), RecorderMenu::Below, None, area, true)
+  debug_assert(below.h == 360.0 + m * 2.0 && below.y == 64.0 - m, "a menu below: the card where it was, the window taller below it")
   let above = recorder_window_frame((960.0, 900.0), (370.0, 112.0), RecorderMenu::Above, None, area, true)
-  debug_assert(above.h == 360.0 && above.y == 900.0 - 304.0, "a menu above: the card where it was, the window taller above it: \{above.y}")
+  debug_assert(above.h == 360.0 + m * 2.0 && above.y == 900.0 - 304.0 - m, "a menu above: the card where it was, the window taller above it: \{above.y}")
   let off = recorder_window_frame((-100.0, 2000.0), (370.0, 112.0), RecorderMenu::Closed, None, area, true)
-  debug_assert(off.x == 0.0 && off.y == 25.0 + 1055.0 - 112.0, "kept on the screen: \{off.x} \{off.y}")
+  debug_assert(off.x == 0.0 && off.y == 25.0 + 1055.0 - (112.0 + m * 2.0), "kept on the screen: \{off.x} \{off.y}")
   let free = recorder_window_frame((-100.0, 2000.0), (370.0, 112.0), RecorderMenu::Closed, None, area, false)
-  debug_assert(free.x == -285.0, "not kept while dragged: \{free.x}")
+  debug_assert(free.x == -285.0 - m, "not kept while dragged: \{free.x}")
   let big = recorder_window_frame((960.0, 500.0), (900.0, 900.0), RecorderMenu::Closed, None, area, true)
   debug_assert(big.w == 720.0 && big.h == 640.0, "at most 720 by 640")
   debug_assert(recorder_menu_side(1000.0, 112.0, area) == RecorderMenu::Above, "no room below: above")
@@ -88,17 +108,18 @@ test "the recorder window opens with an offer, on the pointer's screen, fits its
   for k in ["\"panel\":true", "\"noActivate\":true", "\"level\":\"floating\"", "\"clear\":true", "\"ignoresMouseEvents\":false", "\"minW\":1", "\"minH\":1"] {
     debug_assert(spec.contains(k), "its spec has \{k}: \{spec}")
   }
+  let mg = comma_app::recorder_window_margin
   // (first: centered on the pointer's screen, its card's top 32 below the work area's)
   let (_, x0, y0, w0, h0) = rw_frame(h)
-  debug_assert(x0 == 960.0 - 209.0 && y0 == 25.0 + 32.0 && w0 == 418.0 && h0 == 112.0, "first place: \{x0} \{y0} \{w0} \{h0}")
+  debug_assert(x0 == 960.0 - 209.0 - mg && y0 == 25.0 + 32.0 - mg && w0 == 418.0 + mg * 2.0 && h0 == 112.0 + mg * 2.0, "first place: \{x0} \{y0} \{w0} \{h0}")
   // (its card's size told: about the same middle)
   rw_card(rw, 400.0, 100.0, false)
   let (_, x1, y1, w1, h1) = rw_frame(h)
-  debug_assert(w1 == 400.0 && h1 == 100.0 && x1 == 760.0 && y1 == 63.0, "fits its card about its middle: \{x1} \{y1} \{w1} \{h1}")
+  debug_assert(w1 == 400.0 + mg * 2.0 && h1 == 100.0 + mg * 2.0 && x1 == 760.0 - mg && y1 == 63.0 - mg, "fits its card about its middle: \{x1} \{y1} \{w1} \{h1}")
   // (a menu opens below: the window taller, the card where it was)
   rw_card(rw, 400.0, 100.0, true)
   let (_, _, y2, _, h2) = rw_frame(h)
-  debug_assert(h2 == 348.0 && y2 == 63.0 && rw.menu == RecorderMenu::Below, "room for the menu below: \{y2} \{h2}")
+  debug_assert(h2 == 348.0 + mg * 2.0 && y2 == 63.0 - mg && rw.menu == RecorderMenu::Below, "room for the menu below: \{y2} \{h2}")
   rw_card(rw, 400.0, 100.0, false)
   // (nothing to show: closed)
   rw_act(m, comma_app_state::MeetingEvent::MeetingGone)
@@ -111,7 +132,7 @@ test "the recorder window opens with an offer, on the pointer's screen, fits its
   rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
   debug_assert(h.opened.length() == 2, "opened again")
   let (_, x3, y3, _, _) = rw_frame(h)
-  debug_assert(x3 + 200.0 == 960.0 && y3 + 50.0 == 113.0, "where it was: \{x3} \{y3}")
+  debug_assert(x3 + 200.0 + mg == 960.0 && y3 + 50.0 + mg == 113.0, "where it was: \{x3} \{y3}")
   comma_app::meeting_window_port.set(false)
 }
 
@@ -170,24 +191,26 @@ test "the recorder window moves with its card's drag, comes back onto its screen
 }
 
 test "the recorder window's frame for a laid menu: its height and 8 at most 256, at least its width, the card under the pointer below and above" {
+  let m = comma_app::recorder_window_margin
   let area = (0.0, 25.0, 1920.0, 1055.0)
   // (a short menu below: 80 high, so 88 more than the card, not 248)
-  let short = recorder_window_frame((960.0, 100.0), (370.0, 112.0), RecorderMenu::Below, Some((224.0, 80.0)), area, true)
-  debug_assert(short.h == 112.0 + 88.0 && short.y == 44.0 && short.w == 370.0, "a short menu below: \{short.y} \{short.w} \{short.h}")
+  let short = recorder_window_frame((960.0, 120.0), (370.0, 112.0), RecorderMenu::Below, Some((224.0, 80.0)), area, true)
+  debug_assert(short.h == 112.0 + 88.0 + m * 2.0 && short.y == 64.0 - m && short.w == 370.0 + m * 2.0, "a short menu below: \{short.y} \{short.w} \{short.h}")
   // (a long one: at most 256)
-  let long = recorder_window_frame((960.0, 100.0), (370.0, 112.0), RecorderMenu::Below, Some((224.0, 300.0)), area, true)
-  debug_assert(long.h == 112.0 + 256.0 && long.y == 44.0, "a long menu below: \{long.y} \{long.h}")
+  let long = recorder_window_frame((960.0, 120.0), (370.0, 112.0), RecorderMenu::Below, Some((224.0, 300.0)), area, true)
+  debug_assert(long.h == 112.0 + 256.0 + m * 2.0 && long.y == 64.0 - m, "a long menu below: \{long.y} \{long.h}")
   // (above: the card at the window's foot, its middle where it was)
   let up = recorder_window_frame((960.0, 900.0), (370.0, 112.0), RecorderMenu::Above, Some((224.0, 80.0)), area, true)
-  debug_assert(up.h == 200.0 && up.y + up.h - 56.0 == 900.0, "a short menu above: \{up.y} \{up.h}")
+  debug_assert(up.h == 200.0 + m * 2.0 && up.y + up.h - m - 56.0 == 900.0, "a short menu above: \{up.y} \{up.h}")
   let up_long = recorder_window_frame((960.0, 900.0), (370.0, 112.0), RecorderMenu::Above, Some((224.0, 300.0)), area, true)
-  debug_assert(up_long.h == 368.0 && up_long.y + up_long.h - 56.0 == 900.0, "a long menu above: \{up_long.y} \{up_long.h}")
+  debug_assert(up_long.h == 368.0 + m * 2.0 && up_long.y + up_long.h - m - 56.0 == 900.0, "a long menu above: \{up_long.y} \{up_long.h}")
   // (a menu wider than the card: the window as wide as the menu)
   let wide = recorder_window_frame((960.0, 100.0), (200.0, 42.0), RecorderMenu::Below, Some((240.0, 60.0)), area, true)
-  debug_assert(wide.w == 240.0 && wide.x == 840.0, "as wide as the menu: \{wide.x} \{wide.w}")
+  debug_assert(wide.w == 240.0 + m * 2.0 && wide.x == 840.0 - m, "as wide as the menu: \{wide.x} \{wide.w}")
 }
 
 test "the recorder window fits a menu once it is laid: 248 till then, then its size, closed back to the card" {
+  let mg = comma_app::recorder_window_margin
   let m = rw_model()
   let h = rw_host()
   let rw = RecorderWindow::new(m, rw_ports(h))
@@ -196,13 +219,13 @@ test "the recorder window fits a menu once it is laid: 248 till then, then its s
   rw_card(rw, 400.0, 100.0, false)
   rw_card(rw, 400.0, 100.0, true)
   let (_, _, y0, _, h0) = rw_frame(h)
-  debug_assert(h0 == 348.0, "not laid yet: 248 for it: \{h0}")
+  debug_assert(h0 == 348.0 + mg * 2.0, "not laid yet: 248 for it: \{h0}")
   rw_card(rw, 400.0, 100.0, true, laid=(224.0, 60.0))
   let (_, _, y1, _, h1) = rw_frame(h)
-  debug_assert(h1 == 168.0 && y1 == y0, "laid: its height and 8, the card where it was: \{y1} \{h1}")
+  debug_assert(h1 == 168.0 + mg * 2.0 && y1 == y0, "laid: its height and 8, the card where it was: \{y1} \{h1}")
   rw_card(rw, 400.0, 100.0, false, laid=(224.0, 60.0))
   let (_, _, _, _, h2) = rw_frame(h)
-  debug_assert(h2 == 100.0, "closed: the card's height: \{h2}")
+  debug_assert(h2 == 100.0 + mg * 2.0, "closed: the card's height: \{h2}")
   comma_app::meeting_window_port.set(false)
 }
 
@@ -222,9 +245,10 @@ test "the recorder window: what a closed opening's card says comes to nothing in
   (old.drag)(view::DragIs::Moved, 300.0, 300.0)
   debug_assert(rw_frame(h) == before && rw.menu == RecorderMenu::Closed, "the old card changed the new window")
   // (the new opening's card is heard)
+  let mg = comma_app::recorder_window_margin
   rw_card(rw, 400.0, 100.0, false)
   let (wid, _, _, w, hh) = rw_frame(h)
-  debug_assert(wid == 8 && w == 400.0 && hh == 100.0, "the new card heard: \{wid} \{w} \{hh}")
+  debug_assert(wid == 8 && w == 400.0 + mg * 2.0 && hh == 100.0 + mg * 2.0, "the new card heard: \{wid} \{w} \{hh}")
   comma_app::meeting_window_port.set(false)
 }
 
@@ -253,5 +277,128 @@ test "the recorder window closed by the system: the app's window offers the meet
   h.gives = 9
   rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
   debug_assert(h.opened.length() == 2 && rw.wid == 9, "the next offer opens it")
+  comma_app::meeting_window_port.set(false)
+}
+
+test "recorder window hit rects: card + open dropdown menu (below & above), 24 DIP shadow margin passes through" {
+  let m = comma_app::recorder_window_margin
+  debug_assert(m == 24.0, "shadow margin is 24 DIP")
+  let area = (0.0, 25.0, 1920.0, 1055.0)
+  // 1. Closed: only the card takes clicks; all 4 transparent shadow margins pass through.
+  let closed = recorder_window_frame((960.0, 100.0), (370.0, 56.0), RecorderMenu::Closed, None, area, true)
+  debug_assert(closed.takes == [(24.0, 24.0, 370.0, 56.0)], "closed card hit rect: \{closed.takes.length()}")
+  debug_assert(rw_hit_test(closed.takes, 24.0, 24.0), "card top-left hits")
+  debug_assert(rw_hit_test(closed.takes, 200.0, 50.0), "card center hits")
+  debug_assert(!rw_hit_test(closed.takes, 12.0, 50.0), "left shadow margin passes through")
+  debug_assert(!rw_hit_test(closed.takes, 405.0, 50.0), "right shadow margin passes through")
+  debug_assert(!rw_hit_test(closed.takes, 200.0, 12.0), "top shadow margin passes through")
+  debug_assert(!rw_hit_test(closed.takes, 200.0, 90.0), "bottom shadow margin passes through")
+
+  // 2. Menu open below (laid 224x80): both card and dropdown menu hit; 24 DIP shadow border still passes through.
+  let below = recorder_window_frame((960.0, 100.0), (370.0, 56.0), RecorderMenu::Below, Some((224.0, 80.0)), area, true)
+  debug_assert(below.takes == [(24.0, 24.0, 370.0, 56.0), (24.0, 80.0, 370.0, 88.0)], "below card + menu rects")
+  debug_assert(rw_hit_test(below.takes, 200.0, 50.0), "below: card hits")
+  debug_assert(rw_hit_test(below.takes, 200.0, 120.0), "below: dropdown menu hits")
+  debug_assert(!rw_hit_test(below.takes, 10.0, 120.0), "below: left shadow margin passes through")
+  debug_assert(!rw_hit_test(below.takes, below.w - 10.0, 120.0), "below: right shadow margin passes through")
+  debug_assert(!rw_hit_test(below.takes, 200.0, 10.0), "below: top shadow margin passes through")
+  debug_assert(!rw_hit_test(below.takes, 200.0, below.h - 10.0), "below: bottom shadow margin passes through")
+
+  // 3. Menu open above (laid 224x80): card at bottom, menu above card, all 4 shadow margins pass through.
+  let above = recorder_window_frame((960.0, 900.0), (370.0, 56.0), RecorderMenu::Above, Some((224.0, 80.0)), area, true)
+  debug_assert(above.takes == [(24.0, 112.0, 370.0, 56.0), (24.0, 24.0, 370.0, 88.0)], "above card + menu rects")
+  debug_assert(rw_hit_test(above.takes, 200.0, 140.0), "above: card hits")
+  debug_assert(rw_hit_test(above.takes, 200.0, 60.0), "above: dropdown menu hits")
+  debug_assert(!rw_hit_test(above.takes, 200.0, 10.0), "above: top shadow margin passes through")
+  debug_assert(!rw_hit_test(above.takes, 200.0, above.h - 10.0), "above: bottom shadow margin passes through")
+
+  // 4. Menu wider than card (240 > 200): card stays centered at (w - 200)/2 = 44, menu spans [24, 264].
+  let wide = recorder_window_frame((960.0, 100.0), (200.0, 42.0), RecorderMenu::Below, Some((240.0, 60.0)), area, true)
+  debug_assert(wide.takes == [(44.0, 24.0, 200.0, 42.0), (24.0, 66.0, 240.0, 68.0)], "wide menu centers card hit rect and spans full menu")
+  debug_assert(!rw_hit_test(wide.takes, 30.0, 40.0), "wide: transparent gutter left of centered card passes through")
+  debug_assert(rw_hit_test(wide.takes, 30.0, 90.0), "wide: wider menu edge hits")
+}
+
+test "recorder window publishes hit rects on open, menu transitions, dedupes on drag, and clears on close" {
+  let m = rw_model()
+  let h = rw_host()
+  let rw = RecorderWindow::new(m, rw_ports(h))
+  rw.follow()
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  let (w0, r0) = rw_last_hit_rects(h)
+  debug_assert(w0 == 7 && r0 == [(24.0, 24.0, 418.0, 112.0)], "open publishes initial card hit rect")
+
+  // Card measured, menu closed
+  rw_card(rw, 370.0, 56.0, false)
+  let (_, r1) = rw_last_hit_rects(h)
+  debug_assert(r1 == [(24.0, 24.0, 370.0, 56.0)], "card resize updates hit rect")
+
+  // Drag moves window without changing hit rects -> no redundant host call
+  let before_drag = h.hit_rects.length()
+  rw_drag(rw, view::DragIs::Down, 0.0, 0.0)
+  rw_drag(rw, view::DragIs::Moved, 40.0, 20.0)
+  rw_drag(rw, view::DragIs::Up, 40.0, 20.0)
+  debug_assert(h.hit_rects.length() == before_drag, "drag dedupes unchanged hit rects")
+
+  // Menu opens below (unmeasured 248 strip -> measured 60+8 strip -> closed)
+  rw_card(rw, 370.0, 56.0, true)
+  let (_, r2) = rw_last_hit_rects(h)
+  debug_assert(r2 == [(24.0, 24.0, 370.0, 56.0), (24.0, 80.0, 370.0, 248.0)], "unmeasured menu expands hit rect")
+  rw_card(rw, 370.0, 56.0, true, laid=(224.0, 60.0))
+  let (_, r3) = rw_last_hit_rects(h)
+  debug_assert(r3 == [(24.0, 24.0, 370.0, 56.0), (24.0, 80.0, 370.0, 68.0)], "measured menu tightens hit rect")
+  rw_card(rw, 370.0, 56.0, false)
+  let (_, r4) = rw_last_hit_rects(h)
+  debug_assert(r4 == [(24.0, 24.0, 370.0, 56.0)], "closing menu restores card-only hit rect")
+
+  // Close clears hit rects
+  rw_act(m, comma_app_state::MeetingEvent::MeetingGone)
+  let (wc, rc) = rw_last_hit_rects(h)
+  debug_assert(wc == 7 && rc.length() == 0, "close clears hit rects")
+  comma_app::meeting_window_port.set(false)
+}
+
+test "recorder window compact/expand keeps outer window fixed and tracks actual laid card hit rect on both sides" {
+  let m = rw_model()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let h = rw_host()
+  let rw = RecorderWindow::new(m, rw_ports(h))
+  rw.follow()
+  rw_act(m, comma_app_state::MeetingEvent::StartManual(10000L))
+  let t = ui::Tester::tree(fn(root : view::View) { rw.tree(root) }, w=466.0, h=160.0, theme=comma_ui::ui_theme, platform=3)
+  t.move_to(1.0, 1.0)
+  t.run_for(600.0)
+  let (_, _, _, w, height) = rw_frame(h)
+  t.resize(w, height)
+  t.run_for(600.0)
+  let compact_card = match t.query(view::Role::Group, label=comma_app::msg("ui_meeting_recorder_label")) { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  let (_, rs_compact) = rw_last_hit_rects(h)
+  let py = compact_card.1 + compact_card.3 / 2.0
+  let left_out = compact_card.0 - 5.0
+  let right_out = compact_card.0 + compact_card.2 + 5.0
+  debug_assert(compact_card.2 < 300.0, "card collapsed to compact: \{compact_card.2}")
+  debug_assert(rw_hit_test(rs_compact, compact_card.0 + 5.0, py) && rw_hit_test(rs_compact, compact_card.0 + compact_card.2 - 5.0, py), "inside compact card hits")
+  debug_assert(!rw_hit_test(rs_compact, left_out, py), "compact: 5 DIP left of card passes through")
+  debug_assert(!rw_hit_test(rs_compact, right_out, py), "compact: 5 DIP right of card passes through")
+
+  // Hover compact card -> expands in place without resizing outer window, hit rect expands to cover full card
+  let frames_before_hover = h.frames.length()
+  t.move_to(compact_card.0 + compact_card.2 / 2.0, py)
+  t.run_for(600.0)
+  let (_, _, _, w2, h2) = rw_frame(h)
+  debug_assert(w2 == w && h2 == height && h.frames.length() == frames_before_hover, "outer window stays fixed during expand")
+  let expanded_card = match t.query(view::Role::Group, label=comma_app::msg("ui_meeting_recorder_label")) { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  let (_, rs_expanded) = rw_last_hit_rects(h)
+  debug_assert(expanded_card.2 > 350.0, "card expanded on hover: \{expanded_card.2}")
+  debug_assert(rw_hit_test(rs_expanded, left_out, py) && rw_hit_test(rs_expanded, right_out, py), "expanded card now hits where compact was transparent")
+  debug_assert(!rw_hit_test(rs_expanded, 10.0, py) && !rw_hit_test(rs_expanded, w - 10.0, py), "24 DIP shadow margin still passes through on both sides")
+
+  // Move pointer away again -> collapses back and restores compact pass-through on both sides
+  t.move_to(1.0, 1.0)
+  t.run_for(600.0)
+  let (_, rs_recompact) = rw_last_hit_rects(h)
+  debug_assert(!rw_hit_test(rs_recompact, left_out, py) && !rw_hit_test(rs_recompact, right_out, py), "re-collapsed card restores pass-through on both sides")
+  t.dispose()
   comma_app::meeting_window_port.set(false)
 }

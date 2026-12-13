@@ -1,0 +1,2060 @@
+// Unit tests for Wave 3C macOS Proactivity:
+// - `proactivity_preview.pion` (EphemeralPreviewManager, atomic write, preview URL/partition isolation)
+// - `proactivity_local_run.pion` (LocalRunDomain, CSPRNG action generation, epoch/outcome_unknown safety)
+// - `proactivity_safe_paste.pion` (DEFAULT_PASTE_ADAPTERS #7520, the sensor worker's PasteRun, auth epoch guard, cancel)
+// Plus optional env-gated 2x lossless PNG capture (`COMMA_WAVE3C_SHOT_DIR`) for visual audit.
+
+import "base64"
+import "json"
+import "comma_app"
+import "comma_i18n"
+import "comma_ui"
+import "film"
+import "host"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+struct FakeTimer {
+  id : Int
+  fire_at : Int64
+  mut active : Bool
+  cb : () -> Unit
+}
+
+struct FakeClock {
+  mut now_ms : Int64
+  mut next_id : Int
+  timers : Array[FakeTimer]
+}
+
+fn FakeClock::new(start_ms~ : Int64 = 10000L) -> FakeClock {
+  FakeClock::{ now_ms: start_ms, next_id: 0, timers: [] }
+}
+
+fn FakeClock::preview_clock(self : FakeClock) -> PreviewClock {
+  PreviewClock::{
+    now: fn() { self.now_ms },
+    set_timer: fn(delay_ms : Int64, cb : () -> Unit) -> () -> Unit {
+      self.next_id += 1
+      let tid = self.next_id
+      let entry = FakeTimer::{ id: tid, fire_at: self.now_ms + delay_ms, active: true, cb }
+      self.timers.push(entry)
+      fn() {
+        for t in self.timers {
+          if t.id == tid {
+            t.active = false
+          }
+        }
+      }
+    },
+  }
+}
+
+fn FakeClock::advance(self : FakeClock, delta_ms : Int64) -> Unit {
+  let target = self.now_ms + delta_ms
+  while true {
+    let mut best_idx = -1
+    let mut best_at = target + 1L
+    for i in 0..<self.timers.length() {
+      let t = self.timers[i]
+      if t.active && t.fire_at <= target && t.fire_at < best_at {
+        best_at = t.fire_at
+        best_idx = i
+      }
+    }
+    if best_idx < 0 {
+      break
+    }
+    let t = self.timers[best_idx]
+    t.active = false
+    self.now_ms = t.fire_at
+    (t.cb)()
+  }
+  self.now_ms = target
+}
+
+fn make_sample_preview(
+  draft_id~ : String = "d-1",
+  draft_rev~ : Int = 2,
+  kind~ : PreviewArtifactKind = PreviewArtifactKind::Prd,
+  now_ms~ : Int64 = 10000L,
+) -> ProactiveDraftPreview {
+  let png_bytes = Bytes::new(12)
+  png_bytes[0] = 0x89.to_byte()
+  png_bytes[1] = 0x50.to_byte()
+  png_bytes[2] = 0x4E.to_byte()
+  png_bytes[3] = 0x47.to_byte()
+  png_bytes[4] = 0x0D.to_byte()
+  png_bytes[5] = 0x0A.to_byte()
+  png_bytes[6] = 0x1A.to_byte()
+  png_bytes[7] = 0x0A.to_byte()
+  ProactiveDraftPreview::{
+    draft_id,
+    draft_rev,
+    row_generation: 7,
+    mail_key: "mk-1",
+    intent_epoch: "ie-1",
+    evidence_rev: "ev-1",
+    title: "Q4 Rollout",
+    body_markdown: "# Plan\nSee https://example.com/spec",
+    artifact_kind: kind,
+    artifact_mime: match kind {
+      PreviewArtifactKind::Image => "image/png"
+      PreviewArtifactKind::Demo => "text/html"
+      PreviewArtifactKind::Prd => "text/markdown"
+    },
+    image_base64: base64::encode(png_bytes),
+    demo_html: "<!doctype html><html><body>Demo</body></html>",
+    snapshot_at_ms: now_ms - 1000L,
+    valid_until_ms: now_ms + 12000L,
+    expires_at_ms: now_ms + 60000L,
+    stale_unverified: false,
+    discussion_updated: false,
+    contributing_sources: [
+      PreviewSource::{
+        source_id: "s-1",
+        toolkit: "slack",
+        label: "#eng",
+        url: "https://example.com/thread",
+        unread: false,
+      },
+    ].to_imm(),
+  }
+}
+
+test "proactivity_preview: constants, safe_file_name, URL & partition isolation, atomic write" {
+  debug_assert(LEASE_RENEW_AHEAD_MS == 5000L, "LEASE_RENEW_AHEAD_MS")
+  debug_assert(LEASE_RENEW_MIN_MS == 1000L, "LEASE_RENEW_MIN_MS")
+  debug_assert(PREVIEW_REQUEST_TIMEOUT_MS == 10000L, "PREVIEW_REQUEST_TIMEOUT_MS")
+  debug_assert(DEFAULT_UNDO_WINDOW_MS == 10000L, "DEFAULT_UNDO_WINDOW_MS")
+  debug_assert(MAX_PENDING_DISCARDS == 16, "MAX_PENDING_DISCARDS")
+
+  debug_assert(safe_file_name("../a/b:c\\d", ext=".md") == "-a-b-c-d.md", "sanitizes slashes/colons/leading dots")
+  debug_assert(safe_file_name("...", ext=".md") == "prd.md", "empty md fallback")
+  debug_assert(safe_file_name("report.md", ext=".html") == "report.html", "replaces extension for demo")
+  debug_assert(safe_file_name("", ext=".html") == "demo.html", "empty demo fallback")
+  debug_assert(safe_file_name("shot.jpeg", ext=".png") == "shot.png", "replaces extension for image")
+  debug_assert(safe_file_name("", ext=".png") == "image.png", "empty image fallback")
+
+  debug_assert(is_openable_source_url("https://example.com/a/b"), "allows clean https")
+  debug_assert(!is_openable_source_url("http://example.com/a"), "blocks http")
+  debug_assert(!is_openable_source_url("https://user:pass@example.com/a"), "blocks credentials in URL")
+  debug_assert(!is_openable_source_url("javascript:alert(1)"), "blocks javascript scheme")
+
+  debug_assert(validate_preview_partition(preview_partition(1)) is Ok(_), "memory partition ok")
+  debug_assert(validate_preview_partition("persist:bad") is Err(_), "rejects persist partition")
+
+  let allowed = ["https://app.comma.test", "assets://."]
+  debug_assert(is_preview_request_allowed(HTML_PREVIEW_RUNTIME_URL, allowed), "allows runtime URL")
+  debug_assert(is_preview_request_allowed("data:image/png;base64,AA==", allowed), "allows data URL")
+  debug_assert(is_preview_request_allowed("blob:null/abc", allowed), "allows blob URL")
+  debug_assert(is_preview_request_allowed("assets://./index.html", allowed), "allows packaged assets")
+  debug_assert(is_preview_request_allowed("https://app.comma.test/chunk.js", allowed), "allows listed origin")
+  debug_assert(!is_preview_request_allowed("https://evil.example.com/x.js", allowed), "blocks external origin")
+  debug_assert(
+    !is_preview_subframe_request_allowed("https://app.comma.test/api", "comma-preview://runtime/index.html", [], allowed),
+    "blocks app origin from inside comma-preview iframe",
+  )
+  debug_assert(
+    is_preview_subframe_request_allowed("blob:comma-preview/1", "comma-preview://runtime/index.html", [], allowed),
+    "allows blob inside comma-preview iframe",
+  )
+
+  // Atomic write: written, expired (unlink), disk_full (ENOSPC + unlink), write_failed
+  let ops : Array[String] = []
+  let make_fs = fn(fail_stage : String, err_code : String) -> AtomicFs {
+    AtomicFs::{
+      open: fn(p : String, flags : String, _mode : Int) {
+        ops.push("open:" + flags + ":" + p)
+        if fail_stage == "open" { Err(err_code) } else { Ok(11) }
+      },
+      write: fn(_fd : Int, _d : Bytes) {
+        ops.push("write")
+        if fail_stage == "write" { Err(err_code) } else { Ok(()) }
+      },
+      fsync: fn(_fd : Int) {
+        ops.push("fsync")
+        if fail_stage == "fsync" { Err(err_code) } else { Ok(()) }
+      },
+      close: fn(_fd : Int) {
+        ops.push("close")
+        Ok(())
+      },
+      rename: fn(from : String, to : String) {
+        ops.push("rename:" + from + "->" + to)
+        if fail_stage == "rename" { Err(err_code) } else { Ok(()) }
+      },
+      unlink: fn(p : String) {
+        ops.push("unlink:" + p)
+        Ok(())
+      },
+    }
+  }
+  let ok_res = write_file_atomically(
+    make_fs("", ""),
+    "/tmp/out/prd.md",
+    "hello".to_bytes(),
+    fn() { true },
+    temp_suffix=fn() { "abc123" },
+  )
+  debug_assert(ok_res == AtomicWriteResult::Written, "atomic write succeeds")
+  debug_assert(ops.contains("rename:/tmp/out/.prd.md.abc123.tmp->/tmp/out/prd.md"), "renames temp file in same dir")
+
+  ops.clear()
+  let exp_res = write_file_atomically(
+    make_fs("", ""),
+    "/tmp/out/prd.md",
+    "hello".to_bytes(),
+    fn() { false },
+    temp_suffix=fn() { "exp1" },
+  )
+  debug_assert(exp_res == AtomicWriteResult::Expired, "returns Expired when may_commit turns false")
+  debug_assert(ops.contains("unlink:/tmp/out/.prd.md.exp1.tmp"), "unlinks temp file on Expired")
+
+  ops.clear()
+  let full_res = write_file_atomically(
+    make_fs("write", "ENOSPC"),
+    "/tmp/out/prd.md",
+    "hello".to_bytes(),
+    fn() { true },
+    temp_suffix=fn() { "full1" },
+  )
+  debug_assert(full_res == AtomicWriteResult::DiskFull, "maps ENOSPC to DiskFull")
+  debug_assert(ops.contains("unlink:/tmp/out/.prd.md.full1.tmp"), "unlinks temp file on DiskFull")
+}
+
+// Answers held back until the test lets them through: every port call below answers only on `run`, as the
+// API worker and the station do, so each step is shown not to wait on its answer.
+struct Later {
+  q : Array[() -> Unit]
+}
+
+fn Later::new() -> Later {
+  Later::{ q: [] }
+}
+
+fn Later::push(self : Later, f : () -> Unit) -> Unit {
+  self.q.push(f)
+}
+
+fn Later::run(self : Later) -> Int {
+  let mut n = 0
+  while self.q.length() > 0 {
+    let f = self.q.remove(0)
+    f()
+    n += 1
+  }
+  n
+}
+
+fn Later::run_at(self : Later, i : Int) -> Unit {
+  let f = self.q.remove(i)
+  f()
+}
+
+fn sample_lease(did : String, rev : Int, now_ms : Int64) -> ProactiveDraftPreviewLease {
+  ProactiveDraftPreviewLease::{
+    draft_id: did,
+    draft_rev: rev,
+    row_generation: 7,
+    evidence_rev: Some("ev-1"),
+    valid_until_ms: now_ms + 12000L,
+    expires_at_ms: now_ms + 60000L,
+    stale_unverified: false,
+    discussion_updated: false,
+  }
+}
+
+fn ok_fs(saved : Array[String]) -> AtomicFs {
+  AtomicFs::{
+    open: fn(_p : String, _f : String, _m : Int) { Ok(1) },
+    write: fn(_fd : Int, _d : Bytes) { Ok(()) },
+    fsync: fn(_fd : Int) { Ok(()) },
+    close: fn(_fd : Int) { Ok(()) },
+    rename: fn(_from : String, to : String) { saved.push(to); Ok(()) },
+    unlink: fn(_p : String) { Ok(()) },
+  }
+}
+
+test "proactivity_preview: async EphemeralPreviewManager lease renew, save local, discard+undo, flush, auth reset" {
+  let clock = FakeClock::new(start_ms=10000L)
+  let later = Later::new()
+  let fence = PreviewAuthFence::new()
+  let renew_calls = signals::ref_new(0)
+  let discard_fail = signals::ref_new(false)
+  let opened_ext : Array[String] = []
+  let saved_files : Array[String] = []
+
+  let api = PreviewApi::{
+    preview: fn(_ws : String, did : String, rev : Option[Int], _to : Int64, k : (Result[ProactiveDraftPreview, PreviewApiError]) -> Unit) {
+      renew_calls.v += 1
+      later.push(fn() { k(Ok(make_sample_preview(draft_id=did, draft_rev=rev.unwrap_or(2), now_ms=clock.now_ms))) })
+    },
+    preview_lease: fn(_ws : String, did : String, rev : Int, _to : Int64, k : (Result[ProactiveDraftPreviewLease, PreviewApiError]) -> Unit) {
+      renew_calls.v += 1
+      later.push(fn() { k(Ok(sample_lease(did, rev, clock.now_ms))) })
+    },
+    discard: fn(_ws : String, _did : String, _rev : Int, _to : Int64, k : (Result[DiscardAck, PreviewApiError]) -> Unit) {
+      let fail = discard_fail.v
+      later.push(fn() {
+        if fail {
+          k(Err(PreviewApiError::{ error_code: "network", retryable: true }))
+        } else {
+          k(Ok(DiscardAck::{ row_generation: 7, burn_at_ms: clock.now_ms + 10000L, undo_window_ms: 10000L }))
+        }
+      })
+    },
+    undo_discard: fn(_ws : String, _did : String, _rg : Int, _to : Int64, k : (Result[Unit, PreviewApiError]) -> Unit) {
+      later.push(fn() { k(Ok(())) })
+    },
+    apply_save_local_ack: fn(_in : SaveLocalAckInput, _to : Int64, k : (Result[Unit, PreviewApiError]) -> Unit) {
+      later.push(fn() { k(Ok(())) })
+    },
+  }
+  let mgr = EphemeralPreviewManager::new(EphemeralPreviewDeps::{
+    clock: clock.preview_clock(),
+    api,
+    fence,
+    is_current_workspace: fn(ws : String) { ws == "ws-1" },
+    publish: fn(_s : ProactiveDraftPreviewState) { () },
+    choose_save_path: fn(suggested : String, k : (Result[Option[String], String]) -> Unit) { k(Ok(Some("/tmp/" + suggested))) },
+    open_external: fn(u : String) { opened_ext.push(u); true },
+    open_window: fn() { () },
+    close_window: fn() { () },
+    undo_changed: fn() { () },
+    fs: ok_fs(saved_files),
+    temp_suffix: fn() { "t1" },
+  })
+
+  // Opening returns at once in Loading; the outcome comes with the answer.
+  let r1 : signals::Ref[Option[PreviewDraftOutcome]] = signals::ref_new(None)
+  mgr.preview_draft("ws-1", "d-1", done=fn(r) { r1.v = Some(r) })
+  debug_assert(r1.v is None && mgr.state() is ProactiveDraftPreviewState::Loading(_, _, _), "preview_draft does not wait for the server")
+  debug_assert(later.run() == 1, "one preview request")
+  match r1.v {
+    Some(r) => debug_assert(r.ok, "preview_draft succeeds once answered")
+    None => debug_assert(false, "expected a preview outcome")
+  }
+  debug_assert(mgr.shows_draft("d-1", draft_rev=Some(2)), "tracks open draft")
+  debug_assert(mgr.open_external_source("https://example.com/thread"), "opens listed contributing source")
+  debug_assert(mgr.open_external_source("https://example.com/spec"), "opens URL present in markdown")
+  debug_assert(!mgr.open_external_source("https://unlisted.example.com/x"), "blocks unlisted URL")
+
+  // Renewal is asked ahead of expiry (12000 - 5000 = 7000 ms) and shows `renewing` until its answer.
+  let before_renew = renew_calls.v
+  clock.advance(7500L)
+  debug_assert(renew_calls.v == before_renew + 1, "auto-renewal asked ahead of expiry")
+  match mgr.state() {
+    ProactiveDraftPreviewState::Open(_, _, _, _, lease) => debug_assert(lease.renewing, "renewing while the answer is out")
+    _ => debug_assert(false, "expected open while renewing")
+  }
+  let _ = later.run()
+  match mgr.state() {
+    ProactiveDraftPreviewState::Open(_, _, _, _, lease) => debug_assert(!lease.renewing && lease.valid_until_ms == clock.now_ms + 12000L, "renewed lease applied")
+    _ => debug_assert(false, "expected open after renewal")
+  }
+
+  // Save local (burn_after_save): a fresh lease, the atomic write, then the ack.
+  let saved : signals::Ref[Option[SaveDraftLocalOutcome]] = signals::ref_new(None)
+  mgr.save_draft_local("ws-1", "d-1", 2, "My PRD", true, done=fn(r) { saved.v = Some(r) })
+  debug_assert(saved.v is None, "save waits for the lease check off the render thread")
+  let _ = later.run()
+  match saved.v {
+    Some(r) => debug_assert(r.ok && r.saved_path == Some("/tmp/My PRD.md") && r.error_code is None, "saved locally and acked")
+    None => debug_assert(false, "expected save outcome")
+  }
+  debug_assert(saved_files == ["/tmp/My PRD.md"] && mgr.idle(), "burned draft closes preview")
+
+  // Discard + Undo 10s window
+  mgr.preview_draft("ws-1", "d-2")
+  let _ = later.run()
+  let disc : signals::Ref[Option[DiscardDraftOutcome]] = signals::ref_new(None)
+  mgr.discard_draft("ws-1", "d-2", 2, done=fn(r) { disc.v = Some(r) })
+  let _ = later.run()
+  debug_assert(disc.v is Some(_) && mgr.undo_banner() is Some(_), "discard succeeds with an undo banner")
+  let undo : signals::Ref[Option[UndoDiscardOutcome]] = signals::ref_new(None)
+  mgr.undo_discard_draft("ws-1", "d-2", 7, done=fn(r) { undo.v = Some(r) })
+  let _ = later.run()
+  match undo.v {
+    Some(u) => debug_assert(u.ok && mgr.undo_banner() is None, "undo clears banner")
+    None => debug_assert(false, "expected undo outcome")
+  }
+
+  // Offline pending discard queue + flush
+  discard_fail.v = true
+  mgr.discard_draft("ws-1", "d-3", 2)
+  let _ = later.run()
+  debug_assert(mgr.pending_discards().length() == 1, "queued retryable discard")
+  discard_fail.v = false
+  mgr.flush_pending_discards()
+  let _ = later.run()
+  debug_assert(mgr.pending_discards().length() == 0, "flushed pending discards")
+
+  // An answer arriving after the account switch is dropped: the preview stays destroyed.
+  mgr.preview_draft("ws-1", "d-4")
+  let _ = later.run()
+  let late : signals::Ref[Option[PreviewDraftOutcome]] = signals::ref_new(None)
+  mgr.preview_draft("ws-1", "d-5", done=fn(r) { late.v = Some(r) })
+  let _ = fence.bump()
+  mgr.reset()
+  debug_assert(mgr.idle(), "reset clears preview at once")
+  let _ = later.run()
+  match late.v {
+    Some(r) => debug_assert(!r.ok && r.error_code == Some("closed"), "stale answer after reset is refused")
+    None => debug_assert(false, "expected the stale outcome")
+  }
+  debug_assert(mgr.idle() && mgr.state() is ProactiveDraftPreviewState::None, "stale answer does not reopen the preview")
+}
+
+test "proactivity_preview: a discard flush answered after an account switch leaves the new flush alone" {
+  let clock = FakeClock::new(start_ms=10000L)
+  let later = Later::new()
+  let fence = PreviewAuthFence::new()
+  let fail = signals::ref_new(true)
+  let no_preview = fn(_ws : String, _did : String, _rev : Option[Int], _to : Int64, k : (Result[ProactiveDraftPreview, PreviewApiError]) -> Unit) {
+    k(Err(PreviewApiError::{ error_code: "unavailable", retryable: false }))
+  }
+  let mgr = EphemeralPreviewManager::new(EphemeralPreviewDeps::{
+    clock: clock.preview_clock(),
+    api: PreviewApi::{
+      preview: no_preview,
+      preview_lease: fn(_ws : String, _did : String, _rev : Int, _to : Int64, k : (Result[ProactiveDraftPreviewLease, PreviewApiError]) -> Unit) {
+        k(Err(PreviewApiError::{ error_code: "unavailable", retryable: false }))
+      },
+      discard: fn(_ws : String, _did : String, _rev : Int, _to : Int64, k : (Result[DiscardAck, PreviewApiError]) -> Unit) {
+        let failing = fail.v
+        later.push(fn() {
+          if failing {
+            k(Err(PreviewApiError::{ error_code: "network", retryable: true }))
+          } else {
+            k(Ok(DiscardAck::{ row_generation: 7, burn_at_ms: clock.now_ms, undo_window_ms: 10000L }))
+          }
+        })
+      },
+      undo_discard: fn(_ws : String, _did : String, _rg : Int, _to : Int64, k : (Result[Unit, PreviewApiError]) -> Unit) { k(Ok(())) },
+      apply_save_local_ack: fn(_in : SaveLocalAckInput, _to : Int64, k : (Result[Unit, PreviewApiError]) -> Unit) { k(Ok(())) },
+    },
+    fence,
+    is_current_workspace: fn(_ws : String) { true },
+    publish: fn(_s : ProactiveDraftPreviewState) { () },
+    choose_save_path: fn(_s : String, k : (Result[Option[String], String]) -> Unit) { k(Ok(None)) },
+    open_external: fn(_u : String) { false },
+    open_window: fn() { () },
+    close_window: fn() { () },
+    undo_changed: fn() { () },
+    fs: ok_fs([]),
+    temp_suffix: fn() { "t" },
+  })
+  // Old account: a queued discard, and its flush still out when the account switches.
+  mgr.discard_draft("ws-1", "d-old", 2)
+  let _ = later.run()
+  fail.v = false
+  mgr.flush_pending_discards()
+  let _ = fence.bump()
+  mgr.reset()
+  // New account: its own queued discard and a flush of its own in flight.
+  fail.v = true
+  mgr.discard_draft("ws-1", "d-new", 2)
+  later.run_at(1)
+  fail.v = false
+  mgr.flush_pending_discards()
+  // The old flush's answer arrives now: it must not end the new flush or touch its queue.
+  later.run_at(0)
+  debug_assert(mgr.flushing && mgr.pending_discards().length() == 1, "old answer leaves the new flush running")
+  mgr.flush_pending_discards()
+  debug_assert(later.q.length() == 1, "no second flush while the new one is out")
+  let _ = later.run()
+  debug_assert(!mgr.flushing && mgr.pending_discards().length() == 0, "new flush completes")
+}
+
+test "proactivity_local_run: async station port, queue limit, scope switch, run_on_this_mac & outcome_unknown" {
+  debug_assert(LOCAL_CLI_CONFIRMATION_MS == 900000L, "15 min confirmation window")
+  debug_assert(LOCAL_RUN_QUEUE_LIMIT == 8, "queue limit is 8")
+  let g1 = new_action_generation()
+  let g2 = new_action_generation()
+  debug_assert(g1.starts_with("lcg_") && g1.length() == 36, "lcg_ + 32 hex chars: \{g1}")
+  debug_assert(g1 != g2, "CSPRNG generations are distinct")
+
+  let later = Later::new()
+  let cur_scope : signals::Ref[Option[LocalRunScope]] = signals::ref_new(Some(LocalRunScope::{
+    user_id: "u-1",
+    user_display: "Lin",
+    workspace_id: "ws-1",
+    workspace_name: "Acme",
+    device_id: "dev-1",
+    device_name: "Lin's Mac",
+  }))
+  let cur_draft : signals::Ref[Option[LocalRunDraft]] = signals::ref_new(Some(LocalRunDraft::{
+    workspace_id: "ws-1",
+    draft_id: "d-1",
+    draft_rev: 2,
+    mail_key: "mk-1",
+    intent_epoch: "ie-1",
+  }))
+  let rev_counter = signals::ref_new(1)
+  let last_confirmed : signals::Ref[Option[LocalCliConfirmationInput]] = signals::ref_new(None)
+  let launch_mode = signals::ref_new("ok")
+  let st = fn(prefs : Array[LocalCliPreference], choice : Option[LocalCliChoice]) -> LocalCliStationState {
+    LocalCliStationState::{ preferences: prefs, choice, revision: rev_counter.v }
+  }
+
+  let station = LocalCliStationPort::{
+    state: fn(_who : LocalCliWho, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
+      later.push(fn() {
+        k(Ok(st([LocalCliPreference::{ runtime: "claude", enabled: true, available: true, account_source: Some(LocalCliAccountSource::LocalCli), updated_at_ms: 1000L }], None)))
+      })
+    },
+    set_preference: fn(in_p : LocalCliSetPrefInput, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
+      later.push(fn() {
+        rev_counter.v += 1
+        k(Ok(st([LocalCliPreference::{ runtime: in_p.runtime, enabled: in_p.enabled, available: true, account_source: Some(LocalCliAccountSource::LocalCli), updated_at_ms: 2000L }], None)))
+      })
+    },
+    set_choice: fn(in_c : LocalCliSetChoiceInput, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
+      later.push(fn() {
+        rev_counter.v += 1
+        k(Ok(st([], Some(LocalCliChoice::{ runtime: in_c.runtime, target_dir: in_c.target_dir }))))
+      })
+    },
+    clear_choice: fn(_who : LocalCliWho, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
+      later.push(fn() {
+        rev_counter.v += 1
+        k(Ok(st([], None)))
+      })
+    },
+    record_confirmation: fn(in_cf : LocalCliConfirmationInput, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
+      later.push(fn() {
+        last_confirmed.v = Some(in_cf)
+        k(Ok(st([], None)))
+      })
+    },
+  }
+  let domain_ref : signals::Ref[Option[LocalRunDomain]] = signals::ref_new(None)
+  let dom = LocalRunDomain::new(LocalRunDeps::{
+    now: fn() { 50000L },
+    station,
+    get_scope: fn() { cur_scope.v },
+    preview_draft: fn() { cur_draft.v },
+    launch: fn(_l : LocalRunLaunch, k : (LocalRunAnswer) -> Unit) {
+      let mode = launch_mode.v
+      later.push(fn() {
+        if mode == "switch_and_unknown" {
+          // Account switch while the launch is in flight: outcome_unknown must be preserved.
+          cur_scope.v = Some(LocalRunScope::{
+            user_id: "u-2",
+            user_display: "Kai",
+            workspace_id: "ws-2",
+            workspace_name: "Beta",
+            device_id: "dev-1",
+            device_name: "Lin's Mac",
+          })
+          match domain_ref.v {
+            Some(d) => d.scope_changed()
+            None => ()
+          }
+          k(LocalRunAnswer::{ ok: false, error_code: Some("outcome_unknown") })
+        } else {
+          k(LocalRunAnswer::{ ok: true, error_code: None })
+        }
+      })
+    },
+    publish: fn(_st : ProactiveLocalRunState) { () },
+    choose_directory: Some(fn() { Some("/Users/lin/repo") }),
+    new_action_generation,
+  })
+  domain_ref.v = Some(dom)
+  let answer : signals::Ref[Option[LocalRunAnswer]] = signals::ref_new(None)
+  let keep = fn(a : LocalRunAnswer) { answer.v = Some(a) }
+  let answered_ok = fn() -> Bool {
+    match answer.v {
+      Some(a) => a.ok
+      None => false
+    }
+  }
+
+  dom.scope_changed()
+  debug_assert(dom.state().status == Some(LocalRunStatus::Reading), "scope_changed reads the station without waiting")
+  let _ = later.run()
+  debug_assert(dom.state().status == Some(LocalRunStatus::Ready), "station state answered: ready")
+  let origin = LocalRunOrigin::{ workspace_id: "ws-1", device_id: "dev-1", user_id: "u-1", scope_epoch: 1 }
+
+  match dom.pick_target_directory(origin) {
+    LocalRunPicked::Picked(dir) => debug_assert(dir == "/Users/lin/repo", "picked dir")
+    LocalRunPicked::Failed(c) => debug_assert(false, "unexpected pick failure: \{c}")
+  }
+  dom.set_local_cli_preference(origin, "codex", true, revision=Some(1), done=keep)
+  debug_assert(answer.v is None, "set_local_cli_preference answers later")
+  let _ = later.run()
+  debug_assert(answered_ok(), "set_local_cli_preference succeeds")
+  answer.v = None
+  dom.save_local_cli_choice(origin, "claude", "/Users/lin/repo", 2, done=keep)
+  let _ = later.run()
+  debug_assert(answered_ok(), "save_local_cli_choice succeeds")
+
+  // Requests in flight count against the per-scope queue; the ninth is refused at once.
+  let busy : Array[String] = []
+  for _i in 0..<9 {
+    dom.refresh_local_run(origin, done=fn(a) {
+      match a.error_code {
+        Some(c) => busy.push(c)
+        None => ()
+      }
+    })
+  }
+  debug_assert(dom.queue_depth(LocalCliWho::{ user_id: "u-1", workspace_id: "ws-1", device_id: "dev-1" }) == 8 && busy == ["busy"], "queue limit holds while answers are out")
+  debug_assert(later.run() == 8, "eight station reads answered")
+  debug_assert(dom.queue_depth(LocalCliWho::{ user_id: "u-1", workspace_id: "ws-1", device_id: "dev-1" }) == 0, "queue drains as answers arrive")
+
+  // Confirmed launch without revision is rejected
+  answer.v = None
+  dom.run_on_this_mac(origin, "d-1", 2, "claude", "/Users/lin/repo", LocalRunMode::Confirmed, done=keep)
+  match answer.v {
+    Some(a) => debug_assert(!a.ok && a.error_code == Some("revision_required"), "confirmed mode requires revision")
+    None => debug_assert(false, "expected immediate refusal")
+  }
+
+  // Confirmed launch: set_choice, record_confirmation, launch, each answered off the render thread.
+  answer.v = None
+  dom.run_on_this_mac(origin, "d-1", 2, "claude", "/Users/lin/repo", LocalRunMode::Confirmed, revision=Some(3), done=keep)
+  debug_assert(answer.v is None, "run_on_this_mac does not wait")
+  debug_assert(later.run() == 3, "choice, confirmation and launch each answered once")
+  debug_assert(answered_ok(), "run_on_this_mac confirmed succeeds")
+  match last_confirmed.v {
+    Some(cf) => debug_assert(cf.expires_at_ms == 50000L + LOCAL_CLI_CONFIRMATION_MS, "records 15-min expiry")
+    None => debug_assert(false, "expected confirmation recorded")
+  }
+
+  // Cross-epoch outcome_unknown preservation
+  launch_mode.v = "switch_and_unknown"
+  answer.v = None
+  dom.run_on_this_mac(origin, "d-1", 2, "claude", "/Users/lin/repo", LocalRunMode::Remembered, done=keep)
+  let _ = later.run()
+  match answer.v {
+    Some(a) => debug_assert(!a.ok && a.error_code == Some("outcome_unknown"), "preserves outcome_unknown across scope change")
+    None => debug_assert(false, "expected launch answer")
+  }
+
+  // Old origin is now stale after scope switch
+  answer.v = None
+  dom.refresh_local_run(origin, done=keep)
+  match answer.v {
+    Some(a) => debug_assert(!a.ok && a.error_code == Some("stale_workspace"), "old origin rejected after scope switch")
+    None => debug_assert(false, "expected immediate stale refusal")
+  }
+  let _ = later.run()
+}
+
+fn w3c_sensor_focus(
+  bundle_id : String,
+  pid~ : Int = 420,
+  window_id~ : Int = 42,
+  element_hash~ : Int64 = 9001L,
+  focus_change_epoch~ : Int = 3,
+  value~ : String = "sending screenshot",
+) -> SensorFocus {
+  SensorFocus::{
+    request_id: None,
+    seq: 1,
+    app: Some(SensorApp::{ bundle_id, name: "Slack", pid, app_version: None }),
+    window: Some(SensorWindow::{
+      window_id: Some(window_id),
+      title: Some("#general"),
+      frame: None,
+      document_path: None,
+      page_origin: None,
+      fullscreen: false,
+      anchor_url: None,
+    }),
+    element: Some(SensorElement::{
+      role: Some("AXTextArea"),
+      subrole: None,
+      editable: true,
+      value: Some(value),
+      frame: None,
+      marked_text_length: None,
+      text_bounds: None,
+    }),
+    cjk_input_source: false,
+    focus_change_epoch,
+    element_hash: Some(element_hash),
+    veto: None,
+  }
+}
+
+// The same focus as `w3c_sensor_focus`, as the sensor writes it in answer to `sample`.
+fn w3c_focus_line(request_id : String, value~ : String = "sending screenshot", window_id~ : Int = 42) -> String {
+  "{\"type\":\"focus\",\"requestId\":\"" + request_id + "\",\"seq\":1," +
+  "\"app\":{\"bundleId\":\"com.tinyspeck.slackmacgap\",\"name\":\"Slack\",\"pid\":420,\"appVersion\":null}," +
+  "\"window\":{\"windowId\":" + window_id.to_string() + ",\"title\":\"#general\",\"frame\":null,\"documentPath\":null,\"pageOrigin\":null,\"fullscreen\":false,\"anchorUrl\":null}," +
+  "\"element\":{\"role\":\"AXTextArea\",\"subrole\":null,\"editable\":true,\"value\":\"" + value + "\",\"frame\":null,\"markedTextLength\":null,\"textBounds\":null}," +
+  "\"cjkInputSource\":false,\"focusChangeEpoch\":3,\"elementHash\":9001,\"veto\":null}"
+}
+
+// A scripted sensor on the far side of the socket: reads what the worker writes, answers as the Swift sensor does.
+struct FakeSensor {
+  written : Array[String]
+  mut answered : Int
+  mut cc : Int
+  mut appear_after_polls : Int
+  mut polls : Int
+  mut window_id : Int
+  mut answer_samples : Bool
+}
+
+fn FakeSensor::new(cc : Int) -> FakeSensor {
+  FakeSensor::{ written: [], answered: 0, cc, appear_after_polls: 2, polls: 0, window_id: 42, answer_samples: true }
+}
+
+fn FakeSensor::kinds(self : FakeSensor) -> Array[String] {
+  let out : Array[String] = []
+  for l in self.written {
+    match json::parse(l) {
+      Ok(v) => out.push(v.get_str("type").unwrap_or("?"))
+      Err(_) => out.push("?")
+    }
+  }
+  out
+}
+
+// Answers every request not answered yet and returns the answer lines.
+fn FakeSensor::answer(self : FakeSensor, pasted : Bool) -> Array[String] {
+  let out : Array[String] = []
+  let from = self.answered
+  self.answered = self.written.length()
+  for i in from..<self.answered {
+    let v = match json::parse(self.written[i]) { Ok(v) => v; Err(_) => continue }
+    let rid = v.get_str("requestId").unwrap_or("")
+    match v.get_str("type").unwrap_or("") {
+      "sample" =>
+        if self.answer_samples {
+          let shows = pasted && self.polls >= self.appear_after_polls
+          if pasted {
+            self.polls += 1
+          }
+          out.push(w3c_focus_line(rid, value=if shows { "sending screenshot shot.png" } else { "sending screenshot" }, window_id=self.window_id))
+        }
+      "paste_file" => {
+        self.cc += 1
+        out.push("{\"type\":\"paste_result\",\"requestId\":\"" + rid + "\",\"status\":\"posted\",\"reason\":null,\"snapshotId\":\"snap-1\",\"writtenChangeCount\":" + self.cc.to_string() + "}")
+      }
+      "restore_clipboard" => {
+        self.cc += 1
+        out.push("{\"type\":\"restore_result\",\"requestId\":\"" + rid + "\",\"restored\":true}")
+        out.push("{\"type\":\"clipboard\",\"changeCount\":" + self.cc.to_string() + ",\"filePaths\":[]}")
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn w3c_card(focus0 : SensorFocus, cc : Int, auth_epoch : Int) -> ShownCardBinding {
+  ShownCardBinding::{
+    card_id: "card-1",
+    path: "/tmp/shot.png",
+    file_name: "shot.png",
+    stat: HotFileStat::{ inode_key: "1:99", mtime_ms: 123456L, size_bytes: 1024L },
+    scope_key: scope_key(focus0, auth_epoch, 0),
+    window_id: 42,
+    pid: 420,
+    app_bundle_id: "com.tinyspeck.slackmacgap",
+    element_hash: Some(9001L),
+    clipboard_change_count: Some(cc),
+    focus_at_show: focus0,
+    auth_epoch_at_show: auth_epoch,
+  }
+}
+
+// The sensor worker's loop, one 50 ms slice at a time on a fake clock: what the worker writes goes to `sensor`,
+// its answers come back through `SensorPastes::on_line`, and the events go to `emit`.
+fn pump_sensor(
+  pastes : SensorPastes,
+  link : ProactivityChildLink,
+  sensor : FakeSensor,
+  now : signals::Ref[Int64],
+  emit : (SensorWorkerEv) -> Unit,
+  pasted : signals::Ref[Bool],
+  slices : Int,
+) -> Unit {
+  let stat = fn(_p : String) { Some(HotFileStat::{ inode_key: "1:99", mtime_ms: 123456L, size_bytes: 1024L }) }
+  let write = fn(l : String) { sensor.written.push(l.trim().to_string()) }
+  for _s in 0..<slices {
+    pastes.poll(link, 1, now.v, stat, write, emit)
+    while true {
+      let lines = sensor.answer(pasted.v)
+      if lines.length() == 0 {
+        break
+      }
+      for line in lines {
+        if line.contains("paste_result") {
+          pasted.v = true
+        }
+        // (as `sensor_run_session`: a line no paste run owns goes on to the render thread)
+        if !pastes.on_line(line, 1, now.v, stat, write, emit) {
+          emit(SensorWorkerEv::Line(1, line))
+        }
+      }
+    }
+    now.v += 50L
+  }
+}
+
+// The failures of the one `PasteDone` among `events` (empty when there is not exactly one downgrade).
+fn done_failures(events : Array[SensorWorkerEv]) -> Array[LivenessFailure] {
+  let out : Array[LivenessFailure] = []
+  let mut dones = 0
+  for ev in events {
+    match ev {
+      SensorWorkerEv::PasteDone(_, _, v, _) => {
+        dones += 1
+        match v.outcome() {
+          AttachOutcome::Downgraded(fs) => {
+            for f in fs {
+              out.push(f)
+            }
+          }
+          AttachOutcome::Pasted(_) => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  if dones == 1 { out } else { [] }
+}
+
+test "proactivity_safe_paste: #7520 adapters and the worker's PasteRun (sample, paste, 250 ms polls, restore, cancel)" {
+  debug_assert(DRAFT_CONFIRM_WINDOW_MS == 1500L, "confirm window")
+  debug_assert(DRAFT_CONFIRM_POLL_MS == 250L, "poll interval")
+  let adapters = default_paste_adapters()
+  let apps = verified_paste_apps(adapters)
+  debug_assert(apps == ["Messages", "Slack", "Feishu", "Lark", "WeChat", "Telegram", "Discord", "WhatsApp"], "verified apps deduplicated, Mail excluded")
+  debug_assert(verified_paste_adapter(adapters, "com.apple.mail", Some("AXTextArea"), None) is None, "Apple Mail remains unverified")
+  debug_assert(verified_paste_adapter(adapters, "com.tinyspeck.slackmacgap", Some("AXTextField"), None) is Some(_), "Slack verified for AXTextField")
+  debug_assert(verified_paste_adapter(adapters, "com.tencent.xinWeChat", Some("AXTextArea"), None) is Some(_), "WeChat verified for AXTextArea")
+  let slack = match verified_paste_adapter(adapters, "com.tinyspeck.slackmacgap", Some("AXTextArea"), None) {
+    Some(a) => a
+    None => {
+      debug_assert(false, "expected slack adapter")
+      return
+    }
+  }
+  let focus0 = w3c_sensor_focus("com.tinyspeck.slackmacgap")
+  let events : Array[SensorWorkerEv] = []
+  let emit = fn(ev : SensorWorkerEv) { events.push(ev) }
+
+  // 1. Happy path: sample, TOCTOU pass, paste posted, the file shows on the 3rd poll, clipboard restored.
+  let paster = SafePaster::new(initial_change_count=Some(5))
+  let outcomes : Array[String] = []
+  let link = ProactivityChildLink::new([])
+  link.submit_paste(paster.begin(w3c_card(focus0, 5, 1), slack, 0, link.paste_cancel.load(), fn() { outcomes.push("hidden") }, fn(o) {
+    match o {
+      AttachOutcome::Pasted(r) => outcomes.push("pasted:" + r.to_string())
+      AttachOutcome::Downgraded(_) => outcomes.push("downgraded")
+    }
+  }))
+  let sensor = FakeSensor::new(5)
+  let now = signals::ref_new(1000L)
+  let pasted = signals::ref_new(false)
+  let pastes = SensorPastes::new()
+  pump_sensor(pastes, link, sensor, now, emit, pasted, 40)
+  debug_assert(sensor.kinds() == ["sample", "paste_file", "sample", "sample", "sample", "restore_clipboard"], "worker round trip: \{sensor.kinds().length()}")
+  for ev in events {
+    match ev {
+      SensorWorkerEv::PastePosted(_, id) => paster.posted(id)
+      SensorWorkerEv::PasteDone(_, id, v, cc) => paster.finished(id, v, cc)
+      _ => ()
+    }
+  }
+  debug_assert(outcomes == ["hidden", "pasted:true"], "hides card on post, restores after the draft shows the file")
+  debug_assert(paster.in_flight() == 0, "the paste is no longer in flight")
+
+  // 2. Not confirmed within 1.5 s: polls every 250 ms, then restores after settle (Slack restores after settle).
+  events.clear()
+  let sensor2 = FakeSensor::new(5)
+  sensor2.appear_after_polls = 100
+  let link2 = ProactivityChildLink::new([])
+  let p2 = SafePaster::new(initial_change_count=Some(5))
+  link2.submit_paste(p2.begin(w3c_card(focus0, 5, 1), slack, 0, 0, fn() { () }, fn(_o) { () }))
+  let now2 = signals::ref_new(1000L)
+  pump_sensor(SensorPastes::new(), link2, sensor2, now2, emit, signals::ref_new(false), 60)
+  let kinds2 = sensor2.kinds()
+  let mut polls = 0
+  for k in kinds2 {
+    if k == "sample" {
+      polls += 1
+    }
+  }
+  debug_assert(polls == 7 && kinds2[kinds2.length() - 1] == "restore_clipboard", "1 pre-paste sample + 6 polls in 1.5 s, then settle restore: \{polls}")
+
+  // 3. TOCTOU: the window moved before Apply: downgraded, nothing pasted.
+  events.clear()
+  let sensor3 = FakeSensor::new(5)
+  sensor3.window_id = 99
+  let link3 = ProactivityChildLink::new([])
+  link3.submit_paste(SafePaster::new(initial_change_count=Some(5)).begin(w3c_card(focus0, 5, 1), slack, 0, 0, fn() { () }, fn(_o) { () }))
+  pump_sensor(SensorPastes::new(), link3, sensor3, signals::ref_new(1000L), emit, signals::ref_new(false), 4)
+  debug_assert(sensor3.kinds() == ["sample"], "no paste after a failed TOCTOU check")
+  debug_assert(done_failures(events).contains(LivenessFailure::WindowChanged), "window_changed")
+
+  // 4. Cancel mid-confirm (account switch): settles in the same slice, never waits out the 1.5 s window.
+  events.clear()
+  let sensor4 = FakeSensor::new(5)
+  sensor4.appear_after_polls = 100
+  let link4 = ProactivityChildLink::new([])
+  link4.submit_paste(SafePaster::new(initial_change_count=Some(5)).begin(w3c_card(focus0, 5, 1), slack, 0, 0, fn() { () }, fn(_o) { () }))
+  let now4 = signals::ref_new(1000L)
+  let pastes4 = SensorPastes::new()
+  let pasted4 = signals::ref_new(false)
+  pump_sensor(pastes4, link4, sensor4, now4, emit, pasted4, 4)
+  link4.cancel_pastes()
+  let at_cancel = now4.v
+  pump_sensor(pastes4, link4, sensor4, now4, emit, pasted4, 1)
+  let mut done_at_cancel = false
+  for ev in events {
+    match ev {
+      SensorWorkerEv::PasteDone(_, _, PasteVerdict::Pasted(true), _) => done_at_cancel = true
+      _ => ()
+    }
+  }
+  debug_assert(done_at_cancel && now4.v - at_cancel == 50L, "cancel settles (restore) in one slice")
+
+  // 5. Cancel before the sample answers: AuthEpochChanged, no paste.
+  events.clear()
+  let sensor5 = FakeSensor::new(5)
+  sensor5.answer_samples = false
+  let link5 = ProactivityChildLink::new([])
+  link5.submit_paste(SafePaster::new(initial_change_count=Some(5)).begin(w3c_card(focus0, 5, 1), slack, 0, 0, fn() { () }, fn(_o) { () }))
+  let pastes5 = SensorPastes::new()
+  pump_sensor(pastes5, link5, sensor5, signals::ref_new(1000L), emit, signals::ref_new(false), 1)
+  link5.cancel_pastes()
+  pump_sensor(pastes5, link5, sensor5, signals::ref_new(1050L), emit, signals::ref_new(false), 1)
+  debug_assert(sensor5.kinds() == ["sample"], "nothing pasted after cancel")
+  debug_assert(done_failures(events).contains(LivenessFailure::AuthEpochChanged), "cancelled job reports auth_epoch_changed")
+}
+
+test "proactivity_host E2E Wave 3C: preview over the API worker -> atomic save -> 10s discard/undo -> auth epoch switch & dispose" {
+  let clock = FakeClock::new(start_ms=20000L)
+  let saved_paths : Array[String] = []
+  let paths : Array[String] = []
+  // The API worker as the HTTP server answers it: each command is encoded, answered, and interpreted as on the
+  // worker thread; its event waits in the queue until `drain`.
+  let api = ui::Worker::inline(fn(cmd : ProactivityApiCmd, emit : (ProactivityApiEv) -> Unit) {
+    let (method, path, _) = encode_proactivity_api_request(cmd)
+    paths.push(method + " " + path)
+    let body = match cmd {
+      ProactivityApiCmd::PreviewDraft(_, _, did, rev) =>
+        "{\"draft_id\":\"" + did + "\",\"draft_rev\":" + rev.unwrap_or(2).to_string() + ",\"row_generation\":7,\"valid_until_ms\":" + (clock.now_ms + 12000L).to_string() +
+        ",\"expires_at_ms\":" + (clock.now_ms + 60000L).to_string() + ",\"stale_unverified\":false,\"discussion_updated\":false,\"root_key\":\"rk\",\"mail_key\":\"mk-1\",\"intent_epoch\":\"ie-1\"," +
+        "\"title\":\"Q4 Rollout\",\"body_markdown\":\"# Plan\",\"evidence_rev\":\"ev-1\",\"snapshot_at_ms\":1000,\"contributing_sources\":[{\"source_id\":\"s-1\",\"toolkit\":\"slack\",\"label\":\"#eng\",\"url\":\"https://example.com/thread\",\"read_status\":\"unread\"}]}"
+      ProactivityApiCmd::PreviewDiscard(_, _, _, _) => "{\"ok\":true,\"row_generation\":7,\"burn_at_ms\":" + (clock.now_ms + 10000L).to_string() + ",\"undo_window_ms\":10000}"
+      _ => "{\"ok\":true}"
+    }
+    match interpret_proactivity_api_response(cmd, 200, body) {
+      Some(ev) => emit(ev)
+      None => ()
+    }
+  })
+  let h = ProactivityHost::new(None, None, api_worker=Some(api), supported=true, now_ms=fn() { clock.now_ms })
+  h.service.cfg = ProactivityConfig::{ ..h.service.cfg, workspace_id: "ws-e2e" }
+  h.set_preview_manager(EphemeralPreviewManager::new(EphemeralPreviewDeps::{
+    clock: clock.preview_clock(),
+    api: h.preview_calls.api(),
+    fence: h.preview_auth_fence,
+    is_current_workspace: fn(ws : String) { ws == "ws-e2e" },
+    publish: fn(_st : ProactiveDraftPreviewState) { () },
+    choose_save_path: fn(name : String, k : (Result[Option[String], String]) -> Unit) { k(Ok(Some("/tmp/e2e/" + name))) },
+    open_external: fn(_u : String) { true },
+    open_window: fn() { () },
+    close_window: fn() { () },
+    undo_changed: fn() { () },
+    fs: ok_fs(saved_paths),
+    temp_suffix: fn() { "e2e1" },
+  }))
+  let scope_ref : signals::Ref[Option[LocalRunScope]] = signals::ref_new(Some(LocalRunScope::{
+    user_id: "u-1",
+    user_display: "Lin",
+    workspace_id: "ws-e2e",
+    workspace_name: "Acme",
+    device_id: "mac-1",
+    device_name: "Lin's Mac",
+  }))
+  let later = Later::new()
+  h.set_local_run(LocalRunDomain::new(LocalRunDeps::{
+    now: fn() { clock.now_ms },
+    station: LocalCliStationPort::{
+      state: fn(_who : LocalCliWho, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
+        later.push(fn() { k(Ok(LocalCliStationState::{ preferences: [], choice: None, revision: 1 })) })
+      },
+      set_preference: fn(_in : LocalCliSetPrefInput, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
+        later.push(fn() { k(Ok(LocalCliStationState::{ preferences: [], choice: None, revision: 2 })) })
+      },
+      set_choice: fn(_in : LocalCliSetChoiceInput, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
+        later.push(fn() { k(Ok(LocalCliStationState::{ preferences: [], choice: None, revision: 2 })) })
+      },
+      clear_choice: fn(_who : LocalCliWho, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
+        later.push(fn() { k(Ok(LocalCliStationState::{ preferences: [], choice: None, revision: 2 })) })
+      },
+      record_confirmation: fn(_in : LocalCliConfirmationInput, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
+        later.push(fn() { k(Ok(LocalCliStationState::{ preferences: [], choice: None, revision: 2 })) })
+      },
+    },
+    get_scope: fn() { scope_ref.v },
+    preview_draft: fn() { None },
+    launch: fn(_l : LocalRunLaunch, k : (LocalRunAnswer) -> Unit) { later.push(fn() { k(LocalRunAnswer::{ ok: true, error_code: None }) }) },
+    publish: fn(_st : ProactiveLocalRunState) { () },
+    choose_directory: None,
+    new_action_generation,
+  }))
+  h.local_run.scope_changed()
+  let _ = later.run()
+  debug_assert(h.local_run.state().status == Some(LocalRunStatus::Ready), "local run ready once the station answers")
+
+  // 1. Opening asks the API worker and shows Loading; the window fills in on the drain after the answer.
+  let opened : signals::Ref[Option[PreviewDraftOutcome]] = signals::ref_new(None)
+  h.open_draft_preview("d-e2e", Some(2), done=fn(r) { opened.v = Some(r) })
+  debug_assert(opened.v is None && h.preview_window_model.status.untracked() == comma_app::ProactivePreviewStatus::Loading, "loading until the worker answers")
+  debug_assert(paths == ["GET /v1/comma/proactive/drafts/d-e2e/preview?workspace_id=ws-e2e&expected_draft_rev=2"], "preview request path: \{paths.length()}")
+  h.drain()
+  match opened.v {
+    Some(r) => debug_assert(r.ok && h.is_preview_window_open(), "preview window opened")
+    None => debug_assert(false, "expected the preview answer on drain")
+  }
+  debug_assert(h.preview_calls.in_flight() == 0, "answered call released")
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = h.preview_window_tree(root) }, w=760.0, h=640.0)
+  t.run_for(32.0)
+  let mut saw_title = false
+  for w in t.words() {
+    if w.0.contains("Q4 Rollout") {
+      saw_title = true
+    }
+  }
+  debug_assert(saw_title, "preview_window_tree renders open draft title")
+
+  // 2. Atomic save_draft_local: lease check over the worker, then the write.
+  let saved : signals::Ref[Option[SaveDraftLocalOutcome]] = signals::ref_new(None)
+  h.preview_manager.save_draft_local("ws-e2e", "d-e2e", 2, "Rollout Spec", false, done=fn(r) { saved.v = Some(r) })
+  h.drain()
+  match saved.v {
+    Some(r) => debug_assert(r.ok && saved_paths == ["/tmp/e2e/Rollout Spec.md"], "atomic local save writes file")
+    None => debug_assert(false, "expected save outcome")
+  }
+
+  // 3. 10s discard -> undo
+  h.preview_manager.discard_draft("ws-e2e", "d-e2e", 2)
+  h.drain()
+  debug_assert(h.preview_manager.undo_banner() is Some(_), "10s undo banner active after discard")
+  h.preview_manager.undo_discard_draft("ws-e2e", "d-e2e", 7)
+  h.drain()
+  debug_assert(h.preview_manager.undo_banner() is None, "undo clears banner")
+
+  // 4. Reopen, then switch auth epoch while the answer is out: destroyed at once, the late answer is dropped.
+  h.open_draft_preview("d-e2e-2", Some(2))
+  scope_ref.v = None
+  let _ = h.service.governance.bump_auth_epoch()
+  h.sync_auth_epoch_if_changed()
+  debug_assert(!h.is_preview_window_open() && h.preview_manager.idle(), "auth epoch switch destroys preview immediately")
+  h.drain()
+  debug_assert(!h.is_preview_window_open() && h.preview_manager.idle(), "a late answer does not reopen it")
+  debug_assert(h.preview_window_model.draft.untracked() is None, "preview window model cleared on auth epoch switch")
+  debug_assert(h.local_run.state().run_scope is None, "local_run scope cleared on auth epoch switch")
+
+  // 5. Dispose closes & resets cleanly
+  h.dispose()
+  debug_assert(!h.is_preview_window_open() && h.preview_manager.idle(), "dispose keeps preview closed")
+  t.dispose()
+}
+
+test "proactivity_host E2E Wave 3C: #7520 Apply paste over the sensor worker, auth epoch guard after drain, cancel" {
+  let now_ms = signals::ref_new(5000L)
+  let (sw, sctx) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
+  let h = ProactivityHost::new(None, Some(sw), supported=true, now_ms=fn() { now_ms.v })
+  let epoch0 = h.service.governance.auth_epoch
+  // A sensor session the worker has admitted (as `StartSensor` + the hello line make it).
+  let link = ProactivityChildLink::new([])
+  let sess = SensorSessionState::new("t", now_ms.v)
+  sess.admitted = true
+  h.active_sensor = Some((1, link, sess))
+  h.safe_paster.sync_change_count(Some(10))
+  let focus0 = w3c_sensor_focus("com.tinyspeck.slackmacgap")
+  let card = w3c_card(focus0, 10, epoch0)
+  let timeline : Array[String] = []
+  let outcome : signals::Ref[Option[AttachOutcome]] = signals::ref_new(None)
+
+  h.apply_file_paste(card, "com.tinyspeck.slackmacgap", Some("AXTextArea"), on_posted=fn() { timeline.push("card_hidden") }, done=fn(o) { outcome.v = Some(o) })
+  debug_assert(outcome.v is None && h.safe_paster.in_flight() == 1, "Apply returns at once; the paste runs on the sensor worker")
+
+  // The sensor worker's side, as `sensor_run_session` runs it.
+  let sensor = FakeSensor::new(10)
+  let wnow = signals::ref_new(now_ms.v)
+  let pasted = signals::ref_new(false)
+  let pastes = SensorPastes::new()
+  pump_sensor(pastes, link, sensor, wnow, fn(ev) { sctx.emit(ev) }, pasted, 40)
+  debug_assert(outcome.v is None, "nothing reaches the render thread before drain")
+  h.drain()
+  match outcome.v {
+    Some(AttachOutcome::Pasted(restored)) => debug_assert(restored, "clipboard restored after the draft showed the file")
+    _ => debug_assert(false, "expected verified Slack paste to succeed")
+  }
+  debug_assert(timeline == ["card_hidden"] && h.safe_paster.clipboard_change_count() == Some(12), "card hidden on post; change count synced (paste 11, restore 12)")
+
+  // Apple Mail stays unverified -> downgraded without touching the pasteboard
+  outcome.v = None
+  h.apply_file_paste(card, "com.apple.mail", Some("AXTextArea"), done=fn(o) { outcome.v = Some(o) })
+  match outcome.v {
+    Some(AttachOutcome::Downgraded(fs)) => debug_assert(fs.contains(LivenessFailure::PasteRejected), "Apple Mail stays copy_or_drag")
+    _ => debug_assert(false, "Apple Mail must not auto-paste")
+  }
+
+  // P1-7: the account switched and a drain already ran (so the host's own epoch caught up): a card shown under the
+  // old epoch is still refused, and nothing reaches the sensor.
+  let _ = h.service.governance.bump_auth_epoch()
+  h.drain()
+  outcome.v = None
+  let written_before = sensor.written.length()
+  h.apply_file_paste(w3c_card(focus0, 12, epoch0), "com.tinyspeck.slackmacgap", Some("AXTextArea"), done=fn(o) { outcome.v = Some(o) })
+  match outcome.v {
+    Some(AttachOutcome::Downgraded(fs)) => debug_assert(fs == [LivenessFailure::AuthEpochChanged], "old-epoch card refused after drain")
+    _ => debug_assert(false, "expected AuthEpochChanged")
+  }
+  pump_sensor(pastes, link, sensor, wnow, fn(ev) { sctx.emit(ev) }, signals::ref_new(false), 2)
+  debug_assert(sensor.written.length() == written_before && h.safe_paster.in_flight() == 0, "refused paste never reaches the sensor")
+
+  // A switch while a paste is out: the waiter hears AuthEpochChanged at once and the worker settles the job.
+  let epoch1 = h.service.governance.auth_epoch
+  outcome.v = None
+  h.apply_file_paste(w3c_card(focus0, 12, epoch1), "com.tinyspeck.slackmacgap", Some("AXTextArea"), done=fn(o) { outcome.v = Some(o) })
+  let _ = h.service.governance.bump_auth_epoch()
+  h.sync_auth_epoch_if_changed()
+  match outcome.v {
+    Some(AttachOutcome::Downgraded(fs)) => debug_assert(fs == [LivenessFailure::AuthEpochChanged], "in-flight paste ends on the switch")
+    _ => debug_assert(false, "expected in-flight paste to end at once")
+  }
+  let before = sensor.written.length()
+  pump_sensor(pastes, link, sensor, wnow, fn(ev) { sctx.emit(ev) }, signals::ref_new(false), 2)
+  let mut posted_after_cancel = false
+  for i in before..<sensor.written.length() {
+    if sensor.written[i].contains("paste_file") {
+      posted_after_cancel = true
+    }
+  }
+  debug_assert(!posted_after_cancel, "the cancelled job never pastes")
+  h.drain()
+  h.dispose()
+  sw.close()
+}
+
+test "proactivity_preview_window: optional 2x offscreen PNG render when COMMA_WAVE3C_SHOT_DIR is set" {
+  host::install()
+  let shot_dir = ui::env("COMMA_WAVE3C_SHOT_DIR")
+  if shot_dir == "" {
+    return
+  }
+  let inter = ui::env("COMMA_FONT")
+  if inter != "" {
+    let _ = ui::face_add(hostapi::face_ui, inter, weight=0)
+  }
+  let mono = ui::env("COMMA_MONO")
+  if mono != "" {
+    let _ = ui::face_add(hostapi::face_code, mono, weight=0)
+  }
+  comma_app::set_locale(comma_i18n::Locale::En)
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    let m = comma_app::ProactivePreviewWindowModel::new(
+      status=comma_app::ProactivePreviewStatus::Open,
+      draft=Some(comma_app::ProactivePreviewDraftModel::{
+        draft_id: "draft-w3c-shot",
+        draft_rev: 3,
+        title: "macOS Proactivity One-Click Apply & Draft Preview",
+        body_markdown: "## Summary\n- Add memory-only draft preview with automatic lease renewal and 10s discard undo window\n- Enable verified one-click Apply file/image paste for Slack, WeChat, Feishu, Lark, Messages, Telegram, Discord, and WhatsApp\n- Add local coding tool selector (Claude Code, Codex, Cursor) with workspace folder binding",
+        kind: comma_app::ProactivePreviewKind::Prd,
+        image_mime: "image/png",
+        image_dimensions: "1280 x 800",
+        demo_html: "",
+        demo_has_external_resources: false,
+        snapshot_time_label: "14:20",
+        stale_unverified: false,
+        discussion_updated: true,
+        sources: [
+          comma_app::ProactivePreviewSourceItem::{
+            source_id: "s-1",
+            toolkit: "slack",
+            label: "#desktop-proactivity",
+            url: "https://example.com/slack/thread-1",
+            unread: false,
+          },
+          comma_app::ProactivePreviewSourceItem::{
+            source_id: "s-2",
+            toolkit: "github",
+            label: "PR #7520",
+            url: "https://github.com/example/repo/pull/7520",
+            unread: true,
+          },
+        ],
+      }),
+      local_run=comma_app::ProactivePreviewLocalRunModel::{
+        user_display: "Lin Chen",
+        workspace_name: "Acme Studio",
+        device_name: "Lin's MacBook Pro",
+        runtimes: [
+          comma_app::ProactiveLocalRuntimeOption::{ runtime: "claude", account_source: Some(comma_app::ProactiveLocalAccountSource::LocalCli) },
+          comma_app::ProactiveLocalRuntimeOption::{ runtime: "codex", account_source: Some(comma_app::ProactiveLocalAccountSource::Workspace) },
+          comma_app::ProactiveLocalRuntimeOption::{ runtime: "cursor", account_source: None },
+        ],
+        remembered_runtime: Some("claude"),
+        remembered_dir: "/Users/lin/workspace/acme-app",
+      },
+    )
+    m.local_panel_open.set(true)
+    let mode = if dark { "dark" } else { "light" }
+    let ok = film::picture(
+      fn(root : view::View) { let _ = comma_app::proactivity_preview_window_node(root, m) },
+      path=shot_dir + "/wave3c-preview-" + mode + ".png",
+      w=780.0,
+      h=680.0,
+      scale=2.0,
+      dark=dark,
+      at=1500.0,
+      theme=comma_ui::ui_theme,
+    )
+    debug_assert(ok, "rendered 2x PNG for \{mode}")
+  }
+  comma_ui::set_dark(None)
+}
+
+// The system's side of the preview's window as a test scripts it: windows opened, fronted and closed, the closes the
+// person makes, frames asked for, URLs opened, the folder the person picks and the save panel's asks and answer.
+struct FakePreviewSystem {
+  opened : Array[Int]
+  fronted : Array[Int]
+  closed : Array[Int]
+  mut next_wid : Int
+  live : Array[Int]
+  mut tell_closed : Option[(Int) -> Unit]
+  wakes : Array[Int64]
+  urls : Array[String]
+  // (the folder pick's answer while the person has not answered: None)
+  mut folder : Option[Option[String]]
+  mut picks : Int
+  // (the save panel: the names it was opened with, its answer (Picking while the person has not answered), the
+  // panels closed, none on this host when set, and what is at a path where a test says (else nothing))
+  save_asks : Array[String]
+  mut save_answer : hostapi::SavePathResult
+  mut save_ends : Int
+  mut no_save_panel : Bool
+  kinds : Array[(String, String)]
+}
+
+fn FakePreviewSystem::new() -> FakePreviewSystem {
+  FakePreviewSystem::{
+    opened: [], fronted: [], closed: [], next_wid: 40, live: [], tell_closed: None, wakes: [], urls: [],
+    folder: None, picks: 0, save_asks: [], save_answer: hostapi::SavePathResult::Picking, save_ends: 0,
+    no_save_panel: false, kinds: [],
+  }
+}
+
+fn FakePreviewSystem::ports(self : FakePreviewSystem, fs : AtomicFs) -> PreviewWindowPorts {
+  PreviewWindowPorts::{
+    open: fn() {
+      self.next_wid += 1
+      self.opened.push(self.next_wid)
+      self.live.push(self.next_wid)
+      self.next_wid
+    },
+    front: fn(wid : Int) {
+      self.fronted.push(wid)
+      self.live.contains(wid)
+    },
+    close: fn(wid : Int) {
+      self.closed.push(wid)
+      self.forget(wid)
+    },
+    when_closed: fn(f : (Int) -> Unit) { self.tell_closed = Some(f) },
+    wake_at: fn(at : Int64) { self.wakes.push(at) },
+    open_url: fn(u : String) { self.urls.push(u); true },
+    pick_folder: fn() {
+      self.picks += 1
+      Some(fn() { self.folder })
+    },
+    pick_save_path: fn(name : String) {
+      if self.no_save_panel {
+        return None
+      }
+      self.save_asks.push(name)
+      Some(PreviewSaveAsk::{ look: fn() { self.save_answer }, end: fn() { self.save_ends += 1 } })
+    },
+    path_kind: fn(p : String) {
+      for k in self.kinds {
+        if k.0 == p {
+          return k.1
+        }
+      }
+      "none"
+    },
+    fs,
+  }
+}
+
+fn FakePreviewSystem::forget(self : FakePreviewSystem, wid : Int) -> Unit {
+  for i in 0..<self.live.length() {
+    if self.live[i] == wid {
+      let _ = self.live.remove(i)
+      return
+    }
+  }
+}
+
+// The person closes window `wid` (its red button).
+fn FakePreviewSystem::person_closes(self : FakePreviewSystem, wid : Int) -> Unit {
+  self.forget(wid)
+  match self.tell_closed {
+    Some(f) => f(wid)
+    None => ()
+  }
+}
+
+// The API worker as the server answers it (each event waits for `drain`), the paths it was asked.
+fn preview_api(clock : FakeClock, paths : Array[String]) -> ui::Worker[ProactivityApiCmd, ProactivityApiEv] {
+  ui::Worker::inline(fn(cmd : ProactivityApiCmd, emit : (ProactivityApiEv) -> Unit) {
+    let (method, path, _) = encode_proactivity_api_request(cmd)
+    paths.push(method + " " + path)
+    let body = match cmd {
+      ProactivityApiCmd::PreviewDraft(_, _, did, rev) =>
+        "{\"draft_id\":\"" + did + "\",\"draft_rev\":" + rev.unwrap_or(2).to_string() + ",\"row_generation\":7,\"valid_until_ms\":" + (clock.now_ms + 12000L).to_string() +
+        ",\"expires_at_ms\":" + (clock.now_ms + 60000L).to_string() + ",\"stale_unverified\":false,\"discussion_updated\":false,\"root_key\":\"rk\",\"mail_key\":\"mk-1\",\"intent_epoch\":\"ie-1\"," +
+        "\"title\":\"Q4 Rollout\",\"body_markdown\":\"# Plan\\nhttps://example.com/spec\",\"evidence_rev\":\"ev-1\",\"snapshot_at_ms\":1000,\"contributing_sources\":[{\"source_id\":\"s-1\",\"toolkit\":\"slack\",\"label\":\"#eng\",\"url\":\"https://example.com/thread\",\"read_status\":\"unread\"}]}"
+      ProactivityApiCmd::PreviewDiscard(_, _, _, _) => "{\"ok\":true,\"row_generation\":7,\"burn_at_ms\":" + (clock.now_ms + 10000L).to_string() + ",\"undo_window_ms\":10000}"
+      ProactivityApiCmd::ApplyTask(_, _, _, _, _, _, _, _) => "{\"ok\":true,\"conversation_id\":\"c-9\",\"group_id\":\"g-9\",\"task_id\":\"t-9\"}"
+      _ => "{\"ok\":true}"
+    }
+    match interpret_proactivity_api_response(cmd, 200, body) {
+      Some(ev) => emit(ev)
+      None => ()
+    }
+  })
+}
+
+fn count_prefix(xs : Array[String], p : String) -> Int {
+  let mut n = 0
+  for x in xs {
+    if x.starts_with(p) {
+      n += 1
+    }
+  }
+  n
+}
+
+test "proactivity preview window (PR-D): its own window opened, fronted, closed by the app and by the person" {
+  let clock = FakeClock::new(start_ms=20000L)
+  let paths : Array[String] = []
+  let sys = FakePreviewSystem::new()
+  let h = ProactivityHost::new(None, None, api_worker=Some(preview_api(clock, paths)), supported=true, now_ms=fn() { clock.now_ms }, preview_ports=sys.ports(ok_fs([])))
+  h.service.cfg = ProactivityConfig::{ ..h.service.cfg, workspace_id: "ws-w" }
+  h.install_preview_window()
+
+  // Opening asks for the window at once (Loading), one window only.
+  h.open_draft_preview("d-1", Some(2))
+  debug_assert(sys.opened.length() == 1 && h.preview_window_id() == Some(sys.opened[0]), "one window opened for the preview")
+  h.drain()
+  debug_assert(h.is_preview_window_open() && h.preview_window_model.status.untracked() == comma_app::ProactivePreviewStatus::Open, "the draft shows once answered")
+  // The same draft asked again brings the window to the front instead of a second.
+  h.open_draft_preview("d-1", Some(2))
+  h.drain()
+  debug_assert(sys.opened.length() == 1 && sys.fronted.length() == 1, "asked again: fronted, not opened again")
+  // The window's own tree comes from its kind: the draft's title shows.
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = h.preview_window_tree(root, cb=h.preview_callbacks()) }, w=760.0, h=860.0)
+  t.run_for(32.0)
+  debug_assert(preview_has_title(t, "Q4 Rollout"), "the window shows the draft")
+  t.dispose()
+
+  // The person closes it: a close without Apply discards the draft (its undo armed), the window let go of.
+  let wid = sys.opened[0]
+  sys.person_closes(wid)
+  debug_assert(h.preview_window_id() is None && !h.is_preview_window_open(), "closed by the person: let go of")
+  debug_assert(count_prefix(paths, "POST /v1/comma/proactive/drafts/d-1/discard") == 1, "close without Apply discards")
+  h.drain()
+  debug_assert(h.preview_manager.undo_banner() is Some(_), "its undo is armed")
+  debug_assert(sys.closed.length() == 0, "the app does not close a window the person closed")
+
+  // Opened again, then ended by the app (an account switch): closed by the app, no second discard.
+  h.open_draft_preview("d-2", Some(2))
+  h.drain()
+  let wid2 = match h.preview_window_id() { Some(w) => w; None => -1 }
+  debug_assert(wid2 > wid, "a new window for the next preview")
+  let discards = count_prefix(paths, "POST /v1/comma/proactive/drafts/d-2/discard")
+  let _ = h.service.governance.bump_auth_epoch()
+  h.sync_auth_epoch_if_changed()
+  debug_assert(sys.closed == [wid2] && h.preview_window_id() is None, "the app closes its window on the switch")
+  // (its late `closed` is no person's close: nothing more is discarded)
+  sys.person_closes(wid2)
+  debug_assert(count_prefix(paths, "POST /v1/comma/proactive/drafts/d-2/discard") == discards, "a window the app closed discards nothing more")
+  h.dispose()
+}
+
+fn preview_has_title(t : ui::Tester, needle : String) -> Bool {
+  for w in t.words() {
+    if w.0.contains(needle) {
+      return true
+    }
+  }
+  false
+}
+
+test "proactivity preview timers (PR-D): the lease renews and the 10 s undo counts down on the host's own timers" {
+  let clock = FakeClock::new(start_ms=30000L)
+  let paths : Array[String] = []
+  let sys = FakePreviewSystem::new()
+  let h = ProactivityHost::new(None, None, api_worker=Some(preview_api(clock, paths)), supported=true, now_ms=fn() { clock.now_ms }, preview_ports=sys.ports(ok_fs([])))
+  h.service.cfg = ProactivityConfig::{ ..h.service.cfg, workspace_id: "ws-t" }
+  h.install_preview_window()
+  h.open_draft_preview("d-1", Some(2))
+  h.drain()
+  // Lease valid 12 s: renewal set for 7 s from now, expiry for 12 s; each asks the system for a frame at its time.
+  debug_assert(h.preview_timers.pending() == 2 && sys.wakes.contains(clock.now_ms + 7000L), "renew and expiry armed")
+  let previews = count_prefix(paths, "GET /v1/comma/proactive/drafts/d-1/preview")
+  clock.now_ms = clock.now_ms + 6999L
+  h.drain()
+  debug_assert(count_prefix(paths, "GET /v1/comma/proactive/drafts/d-1/preview") == previews, "nothing before its time")
+  clock.now_ms = clock.now_ms + 1L
+  h.drain()
+  debug_assert(count_prefix(paths, "GET /v1/comma/proactive/drafts/d-1/preview") == previews + 1, "renewed at 7 s")
+  h.drain()
+  match h.preview_manager.state() {
+    ProactiveDraftPreviewState::Open(_, _, _, _, lease) => debug_assert(!lease.renewing && lease.valid_until_ms == clock.now_ms + 12000L, "the renewed lease applied")
+    _ => debug_assert(false, "expected the preview still open after renewal")
+  }
+
+  // Discard from the window: the undo banner counts down 10, 9, ... and goes at 10 s.
+  let cb = h.preview_callbacks()
+  (cb.on_discard)()
+  h.drain()
+  match h.preview_window_model.undo_state.untracked() {
+    Some(u) => debug_assert(u.draft_id == "d-1" && u.seconds_left == 10, "undo shows 10 s: \{u.seconds_left}")
+    None => debug_assert(false, "expected the undo countdown")
+  }
+  debug_assert(h.preview_window_model.busy_action.untracked() == "", "discard no longer busy once answered")
+  clock.now_ms = clock.now_ms + 1000L
+  h.drain()
+  match h.preview_window_model.undo_state.untracked() {
+    Some(u) => debug_assert(u.seconds_left == 9, "a second later: 9 s, \{u.seconds_left}")
+    None => debug_assert(false, "expected the countdown at 9")
+  }
+  clock.now_ms = clock.now_ms + 9000L
+  h.drain()
+  debug_assert(h.preview_manager.undo_banner() is None && h.preview_window_model.undo_state.untracked() is None, "undo gone at 10 s")
+  debug_assert(h.preview_timers.pending() == 0, "no timer left behind")
+  h.dispose()
+}
+
+test "proactivity preview timers (PR-D): one cancelled by another due in the same round never runs" {
+  let mut now = 1000L
+  let wakes : Array[Int64] = []
+  let timers = PreviewTimers::new(fn() { now }, fn(at : Int64) { wakes.push(at) })
+  let ran : Array[String] = []
+  let cancel_b : Array[() -> Unit] = []
+  let _ = timers.set(100L, fn() {
+    ran.push("a")
+    for c in cancel_b {
+      c()
+    }
+  })
+  cancel_b.push(timers.set(100L, fn() { ran.push("b") }))
+  let _ = timers.set(300L, fn() { ran.push("c") })
+  debug_assert(wakes == [1100L, 1100L, 1300L], "each asks a frame at its time")
+  now = 1100L
+  debug_assert(timers.fire_due() == 1 && ran == ["a"], "b, cancelled by a in the same round, never runs")
+  debug_assert(timers.pending() == 1 && wakes[wakes.length() - 1] == 1300L, "the next one still asked for")
+  now = 1300L
+  let _ = timers.fire_due()
+  debug_assert(ran == ["a", "c"] && timers.pending() == 0, "the later one runs at its time")
+}
+
+test "proactivity preview save & sources: the system's save panel, the path checked, the atomic write; only own https links open" {
+  let clock = FakeClock::new(start_ms=40000L)
+  let paths : Array[String] = []
+  let saved : Array[String] = []
+  let sys = FakePreviewSystem::new()
+  let h = ProactivityHost::new(None, None, api_worker=Some(preview_api(clock, paths)), supported=true, now_ms=fn() { clock.now_ms }, preview_ports=sys.ports(ok_fs(saved)))
+  h.service.cfg = ProactivityConfig::{ ..h.service.cfg, workspace_id: "ws-s" }
+  h.install_preview_window()
+  h.open_draft_preview("d-1", Some(2))
+  h.drain()
+  let cb = h.preview_callbacks()
+  let failed_save = preview_action_failure("save", None, Some(PreviewArtifactKind::Prd))
+  let model = h.preview_window_model
+
+  // Save: the save panel opens with the suggested name; nothing is written while the person picks.
+  (cb.on_save_local)()
+  debug_assert(sys.save_asks == ["prd.md"] && h.save_panel_open() && model.busy_action.untracked() == "save", "the panel asked, save busy")
+  h.drain()
+  debug_assert(saved.length() == 0 && h.save_panel_open(), "nothing written before the person picks")
+  // (renamed, in a folder they made in the panel: the lease checked again over the worker, then the write)
+  sys.save_answer = hostapi::SavePathResult::Picked("/Users/lin/Docs/Rollout/plan.md")
+  h.drain()
+  h.drain()
+  debug_assert(saved == ["/Users/lin/Docs/Rollout/plan.md"], "written where the person picked")
+  debug_assert(!h.save_panel_open() && sys.save_ends == 1, "the answered panel let go of")
+  debug_assert(model.busy_action.untracked() == "" && model.action_error.untracked() == "", "saved, no failure said")
+
+  // A plain file there the person chose to replace in the panel: written over, as Electron's rename does.
+  sys.kinds.push(("/Users/lin/Docs/Rollout/plan.md", "file:1:42"))
+  sys.save_answer = hostapi::SavePathResult::Picking
+  (cb.on_save_local)()
+  sys.save_answer = hostapi::SavePathResult::Picked("/Users/lin/Docs/Rollout/plan.md")
+  h.drain()
+  h.drain()
+  debug_assert(saved.length() == 2 && saved[1] == "/Users/lin/Docs/Rollout/plan.md" && model.action_error.untracked() == "", "a plain file replaced")
+
+  // Called off in the panel: no failure said, nothing written, not busy.
+  sys.save_answer = hostapi::SavePathResult::Picking
+  (cb.on_save_local)()
+  sys.save_answer = hostapi::SavePathResult::CalledOff
+  h.drain()
+  debug_assert(saved.length() == 2 && model.action_error.untracked() == "" && model.busy_action.untracked() == "", "called off: nothing said")
+  debug_assert(sys.save_ends == 3 && !h.save_panel_open(), "the called-off panel let go of")
+
+  // The panel failed: the save's failure said, nothing written, not busy.
+  sys.save_answer = hostapi::SavePathResult::Picking
+  (cb.on_save_local)()
+  sys.save_answer = hostapi::SavePathResult::Failed
+  h.drain()
+  debug_assert(saved.length() == 2 && model.action_error.untracked() == failed_save && model.busy_action.untracked() == "", "failed: said")
+
+  // A link where the person picked (or a folder): refused before anything is written, never followed.
+  sys.kinds.push(("/Users/lin/Docs/link.md", "other"))
+  let asked_live = count_prefix(paths, "GET /v1/comma/proactive/drafts/d-1/preview")
+  sys.save_answer = hostapi::SavePathResult::Picking
+  (cb.on_save_local)()
+  sys.save_answer = hostapi::SavePathResult::Picked("/Users/lin/Docs/link.md")
+  h.drain()
+  h.drain()
+  debug_assert(saved.length() == 2 && model.action_error.untracked() == failed_save && model.busy_action.untracked() == "", "a link there: refused")
+  debug_assert(count_prefix(paths, "GET /v1/comma/proactive/drafts/d-1/preview") == asked_live, "refused before the lease is checked again")
+
+  // No save panel on this host: the failure said at once, nothing waits.
+  sys.no_save_panel = true
+  (cb.on_save_local)()
+  debug_assert(!h.save_panel_open() && model.action_error.untracked() == failed_save && model.busy_action.untracked() == "", "no panel: said, not busy")
+  sys.no_save_panel = false
+
+  // Sources: a listed or quoted https link opens; another, http, or one with a control character does not.
+  (cb.on_open_source)("https://example.com/thread")
+  (cb.on_open_source)("https://example.com/spec")
+  (cb.on_open_source)("https://unlisted.example.com/x")
+  (cb.on_open_source)("http://example.com/thread")
+  (cb.on_open_source)("https://example.com/thread\u{7}")
+  debug_assert(sys.urls == ["https://example.com/thread", "https://example.com/spec"], "only the draft's own https links")
+
+  // Convert in the sandbox: the Apply goes out, and the Task made ends the preview.
+  let opened_tasks : Array[String] = []
+  h.set_on_open_task(fn(m : MadeTask) { opened_tasks.push(m.conversation_id) })
+  (cb.on_convert_to_task)(comma_app::ProactiveTaskTarget::Sandbox, "")
+  debug_assert(paths.contains("POST /v1/comma/proactive/proposals/mk-1/apply") && h.preview_window_model.busy_action.untracked() == "convert", "the sandbox Apply sent")
+  h.drain()
+  debug_assert(opened_tasks == ["c-9"], "the Task made opens")
+  debug_assert(h.preview_manager.idle() && h.preview_window_id() is None && h.preview_window_model.busy_action.untracked() == "", "a Task made ends the preview and closes its window")
+  h.dispose()
+}
+
+test "proactivity preview native file calls: new 0600 file, fsync, a plain file replaced, a link there refused" {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dir = "/tmp/comma-preview-save-" + comma_proc_pid().to_string()
+  let _ = fs_mkdir_private(dir)
+  let fs = native_atomic_fs()
+  let path = dir + "/prd.md"
+  let _ = ls_fs_remove(path)
+  let w1 = write_file_atomically(fs, path, "# one".to_bytes(), fn() { true }, temp_suffix=fn() { "a1" })
+  debug_assert(w1 == AtomicWriteResult::Written && ls_fs_read_text(path) == Some("# one"), "written and in place")
+  // The person confirmed replacing it in the save panel: the whole new file put in place, its temporary file gone.
+  let w2 = write_file_atomically(fs, path, "# two".to_bytes(), fn() { true }, temp_suffix=fn() { "a2" })
+  debug_assert(w2 == AtomicWriteResult::Written && ls_fs_read_text(path) == Some("# two"), "a plain file replaced whole")
+  debug_assert(!ls_fs_exists(dir + "/.prd.md.a2.tmp"), "no temporary file left")
+  // A link where the person picked: refused, the file it points to untouched, the link kept, no part file left.
+  let target = dir + "/elsewhere.md"
+  let _ = write_file_atomically(fs, target, "theirs".to_bytes(), fn() { true }, temp_suffix=fn() { "a4" })
+  let link = dir + "/link.md"
+  debug_assert(al_link(target, link), "a link planted")
+  let w4 = write_file_atomically(fs, link, "# mine".to_bytes(), fn() { true }, temp_suffix=fn() { "a5" })
+  debug_assert(w4 == AtomicWriteResult::WriteFailed, "a link there: refused")
+  debug_assert(ls_fs_read_text(target) == Some("theirs") && ls_fs_kind(link) == "other", "its target untouched, the link kept")
+  debug_assert(!ls_fs_exists(dir + "/.link.md.a5.tmp"), "the refused temporary file removed")
+  debug_assert(preview_checked_save_path(link, fn(p : String) { ls_fs_kind(p) }) == Err("invalid_path"), "the panel's answer refused there before any write")
+  // A folder there: refused the same way.
+  let sub = dir + "/folder.md"
+  let _ = fs_mkdir_private(sub)
+  debug_assert(write_file_atomically(fs, sub, "x".to_bytes(), fn() { true }, temp_suffix=fn() { "a6" }) == AtomicWriteResult::WriteFailed && !ls_fs_exists(dir + "/.folder.md.a6.tmp"), "a folder there: refused")
+  // Expired before the rename: nothing put in place.
+  let path3 = dir + "/demo.html"
+  let w3 = write_file_atomically(fs, path3, "<p>x</p>".to_bytes(), fn() { false }, temp_suffix=fn() { "a3" })
+  debug_assert(w3 == AtomicWriteResult::Expired && !ls_fs_exists(path3) && !ls_fs_exists(dir + "/.demo.html.a3.tmp"), "expired: nothing left")
+  // The temporary name taken: refused, never opened again.
+  let planted = (fs.open)(dir + "/.prd.md.a1.tmp", "wx", 384)
+  match planted {
+    Ok(fd) => { let _ = (fs.close)(fd) }
+    Err(_) => debug_assert(false, "expected a fresh temporary file")
+  }
+  debug_assert((fs.open)(dir + "/.prd.md.a1.tmp", "wx", 384) is Err(_), "an existing name is never opened again")
+  for f in [dir + "/.prd.md.a1.tmp", path, target, link] {
+    let _ = ls_fs_remove(f)
+  }
+  let _ = ls_fs_rmdir_empty(sub)
+  let _ = ls_fs_rmdir_empty(dir)
+}
+
+test "proactivity preview save path: only an absolute path of a file of its own, nothing but a plain file there" {
+  let kinds = fn(p : String) { if p == "/u/link.md" { "other" } else if p == "/u/dir.md" { "dir" } else if p == "/u/odd.md" { "unknown" } else if p == "/u/old.md" { "file:1:2" } else { "none" } }
+  debug_assert(preview_checked_save_path("/u/Docs/plan.md", kinds) == Ok("/u/Docs/plan.md"), "a new file")
+  debug_assert(preview_checked_save_path("/u/old.md", kinds) == Ok("/u/old.md"), "a plain file to replace")
+  for bad in ["", "plan.md", "u/plan.md", "/u/Docs/", "/u/../etc/plan.md", "/u/./plan.md", "/u//plan.md", "/u/Docs/..", "/u/a\u{0}b.md", "/u/link.md", "/u/dir.md", "/u/odd.md"] {
+    debug_assert(preview_checked_save_path(bad, kinds) == Err("invalid_path"), "refused: \{bad}")
+  }
+}
+
+test "proactivity preview save panel: closed with the window, an account switch and dispose; its late answer never written" {
+  let clock = FakeClock::new(start_ms=50000L)
+  let paths : Array[String] = []
+  let saved : Array[String] = []
+  let sys = FakePreviewSystem::new()
+  let h = ProactivityHost::new(None, None, api_worker=Some(preview_api(clock, paths)), supported=true, now_ms=fn() { clock.now_ms }, preview_ports=sys.ports(ok_fs(saved)))
+  h.service.cfg = ProactivityConfig::{ ..h.service.cfg, workspace_id: "ws-c" }
+  h.install_preview_window()
+  let model = h.preview_window_model
+
+  // The person closes the preview's window while the panel is open: the panel closed, the save not busy.
+  h.open_draft_preview("d-1", Some(2))
+  h.drain()
+  (h.preview_callbacks().on_save_local)()
+  debug_assert(h.save_panel_open() && model.busy_action.untracked() == "save", "panel open")
+  let wid = match h.preview_window_id() { Some(w) => w; None => -1 }
+  sys.person_closes(wid)
+  debug_assert(!h.save_panel_open() && sys.save_ends == 1 && model.busy_action.untracked() == "", "closed with the window")
+  sys.save_answer = hostapi::SavePathResult::Picked("/Users/lin/late.md")
+  h.drain()
+  h.drain()
+  debug_assert(saved.length() == 0, "its late answer never written")
+
+  // The account changes while the panel is open: closed, its late answer never written.
+  sys.save_answer = hostapi::SavePathResult::Picking
+  h.open_draft_preview("d-2", Some(2))
+  h.drain()
+  (h.preview_callbacks().on_save_local)()
+  debug_assert(h.save_panel_open(), "panel open again")
+  let _ = h.service.governance.bump_auth_epoch()
+  h.sync_auth_epoch_if_changed()
+  debug_assert(!h.save_panel_open() && sys.save_ends == 2 && model.busy_action.untracked() == "", "closed on the account switch")
+  sys.save_answer = hostapi::SavePathResult::Picked("/Users/lin/late.md")
+  h.drain()
+  h.drain()
+  debug_assert(saved.length() == 0, "the old account's answer never written")
+
+  // The app ends the preview (it expires, a Task made) while the panel is open: closed the same way.
+  sys.save_answer = hostapi::SavePathResult::Picking
+  h.open_draft_preview("d-3", Some(2))
+  h.drain()
+  (h.preview_callbacks().on_save_local)()
+  h.close_preview_window()
+  debug_assert(!h.save_panel_open() && sys.save_ends == 3, "closed with the app's close")
+
+  // Dispose with the panel open: closed, nothing waits.
+  h.open_draft_preview("d-4", Some(2))
+  h.drain()
+  (h.preview_callbacks().on_save_local)()
+  debug_assert(h.save_panel_open(), "panel open before dispose")
+  h.dispose()
+  debug_assert(!h.save_panel_open() && sys.save_ends == 4 && model.busy_action.untracked() == "", "closed on dispose")
+  debug_assert(saved.length() == 0, "nothing written after dispose")
+}
+
+test "proactivity preview save panel: the app's own port asks hostapi::pick_save_path, the path picked is written" {
+  let clock = FakeClock::new(start_ms=60000L)
+  let paths : Array[String] = []
+  let saved : Array[String] = []
+  let sys = FakePreviewSystem::new()
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, platform=0)
+  let ports = PreviewWindowPorts::{ ..sys.ports(ok_fs(saved)), pick_save_path: preview_window_ports().pick_save_path }
+  let h = ProactivityHost::new(None, None, api_worker=Some(preview_api(clock, paths)), supported=true, now_ms=fn() { clock.now_ms }, preview_ports=ports)
+  h.service.cfg = ProactivityConfig::{ ..h.service.cfg, workspace_id: "ws-p" }
+  h.install_preview_window()
+  h.open_draft_preview("d-1", Some(2))
+  h.drain()
+  (h.preview_callbacks().on_save_local)()
+  debug_assert(t.save_path_asks() == ["prd.md"] && h.save_panel_open(), "the system's save panel asked with the suggested name")
+  h.drain()
+  debug_assert(saved.length() == 0, "nothing written while it asks")
+  t.save_path_answer(1, hostapi::SavePathResult::Picked("/Users/lin/Desktop/renamed.md"))
+  t.draw()
+  h.drain()
+  h.drain()
+  debug_assert(saved == ["/Users/lin/Desktop/renamed.md"] && !h.save_panel_open(), "written where the person picked")
+  debug_assert(t.kept().length() == 0, "the host itself keeps nothing")
+  // Called off in the next panel: nothing written.
+  (h.preview_callbacks().on_save_local)()
+  t.save_path_answer(2, hostapi::SavePathResult::CalledOff)
+  t.draw()
+  h.drain()
+  debug_assert(saved.length() == 1 && h.preview_window_model.action_error.untracked() == "" && h.preview_window_model.busy_action.untracked() == "", "called off")
+  h.dispose()
+  t.dispose()
+}
+
+test "proactivity preview wire (PR-D): Demo HTML checked as isValidDemoHtml, bodies capped in UTF-8 bytes" {
+  // isValidDemoHtml: not empty, well-formed UTF-16, 1..131072 UTF-8 bytes. Script is text the window never runs.
+  debug_assert(is_valid_demo_html("<!doctype html><script>alert(1)</script>"), "a script is only text here")
+  debug_assert(is_valid_demo_html("<p>😀 抽卡</p>"), "emoji and CJK are well formed")
+  debug_assert(!is_valid_demo_html(""), "empty refused")
+  debug_assert(!is_valid_demo_html("<p>\xED\xA0\x80</p>"), "a lone surrogate (encoded U+D800) refused")
+  debug_assert(!is_valid_demo_html("<p>\xE6\x8A</p>"), "a cut character refused")
+  let big = StringBuilder::new()
+  for _ in 0..<(PROACTIVE_DEMO_HTML_MAX_BYTES / 3 + 1) {
+    big.write_string("抽")
+  }
+  debug_assert(!is_valid_demo_html(big.to_string()), "over 131072 UTF-8 bytes refused (CJK: 3 each)")
+
+  let wire = fn(kind : String, extra : String, body : String) -> json::Json {
+    match json::parse(
+      "{\"draft_id\":\"d\",\"draft_rev\":1,\"row_generation\":1,\"valid_until_ms\":5,\"expires_at_ms\":9,\"stale_unverified\":false," +
+      "\"discussion_updated\":false,\"mail_key\":\"mk\",\"intent_epoch\":\"ie\",\"title\":\"T\",\"body_markdown\":" + "\"" + body + "\"" +
+      ",\"evidence_rev\":\"e\",\"snapshot_at_ms\":1,\"contributing_sources\":[]" + kind + extra + "}",
+    ) {
+      Ok(v) => v
+      Err(_) => json::Json::Null
+    }
+  }
+  let demo = ",\"artifact_kind\":\"demo\",\"artifact_mime\":\"text/html\""
+  match read_preview_wire(wire(demo, ",\"demo_html\":\"<p>hi</p>\"", "caption")) {
+    Some(p) => debug_assert(p.artifact_kind == PreviewArtifactKind::Demo && p.demo_html == "<p>hi</p>", "a Demo is read with its HTML")
+    None => debug_assert(false, "expected the Demo")
+  }
+  debug_assert(read_preview_wire(wire(demo, ",\"demo_html\":\"\"", "caption")) is None, "an empty Demo refused")
+  debug_assert(read_preview_wire(wire(",\"artifact_kind\":\"demo\",\"artifact_mime\":\"text/plain\"", ",\"demo_html\":\"<p>hi</p>\"", "c")) is None, "a Demo not text/html refused")
+  let caption_cap = StringBuilder::new()
+  for _ in 0..<(PROACTIVE_IMAGE_CAPTION_MAX_BYTES + 1) {
+    caption_cap.write_string("a")
+  }
+  debug_assert(read_preview_wire(wire(demo, ",\"demo_html\":\"<p>hi</p>\"", caption_cap.to_string())) is None, "a Demo caption over 4096 bytes refused")
+  let prd_ok = StringBuilder::new()
+  for _ in 0..<(PROACTIVE_DRAFT_MAX_BYTES / 3) {
+    prd_ok.write_string("抽")
+  }
+  debug_assert(read_preview_wire(wire("", "", prd_ok.to_string())) is Some(_), "a PRD at its byte cap read")
+  prd_ok.write_string("抽")
+  debug_assert(read_preview_wire(wire("", "", prd_ok.to_string())) is None, "a PRD over 65536 UTF-8 bytes refused")
+}
+
+test "proactivity preview file names & links (PR-D): bidi controls dropped, no character cut in two, one URL rule" {
+  // Bidi controls (U+202E and the rest) dropped: the name shows as it is.
+  debug_assert(safe_file_name("invoice\u{202E}dm.exe", ext=".md") == "invoicedm.exe.md", "U+202E dropped")
+  debug_assert(
+    safe_file_name("a\u{61C}a\u{200E}a\u{200F}a\u{202A}a\u{202B}a\u{202C}a\u{202D}a\u{202E}a\u{2066}a\u{2067}a\u{2068}a\u{2069}", ext=".md") ==
+    "aaaaaaaaaaaa.md",
+    "every bidi control dropped",
+  )
+  debug_assert(safe_file_name("\u{2069}\u{2070}", ext=".md") == "\u{2070}.md", "U+2070 next to them kept")
+  // 120 UTF-16 units at most, as the Electron app counts: a pair that would be cut in two is left out whole.
+  let a = fn(n : Int) -> String {
+    let sb = StringBuilder::new()
+    for _ in 0..<n {
+      sb.write_string("a")
+    }
+    sb.to_string()
+  }
+  debug_assert(safe_file_name(a(119) + "😀😀", ext=".md") == a(119) + ".md", "the pair at 120 left out whole")
+  debug_assert(safe_file_name(a(118) + "😀😀", ext=".md") == a(118) + "😀.md", "a whole pair at 119..120 kept")
+  let cjk = StringBuilder::new()
+  for _ in 0..<130 {
+    cjk.write_string("抽")
+  }
+  // (120 characters of 3 bytes: never cut at byte 120 inside one)
+  debug_assert(safe_file_name(cjk.to_string(), ext=".md").length() == 120 * 3 + 3, "120 CJK characters kept whole")
+  // One URL rule for the window's links and the manager's opening.
+  for u in ["https://example.com/a", "HTTPS://example.com/a?q=1#x"] {
+    debug_assert(is_openable_source_url(u) && comma_app::is_openable_source_url(u), "allowed: " + u)
+  }
+  for u in ["http://example.com", "https://user:pw@example.com/", "https://:443/x", "https://", "https:///x", " https://example.com", "https://example.com/a b", "https://example.com/\u{7}", "javascript:alert(1)"] {
+    debug_assert(!is_openable_source_url(u) && !comma_app::is_openable_source_url(u), "refused: " + u)
+  }
+}
+
+// --- PR-E: Lane F's whole file card chain through `ProactivityHost` ------------------------------------------------
+
+// The focus the sensor sends while the person types in Slack (as `w3c_focus_line`, with the field's and window's frames).
+fn pe_focus_line(value~ : String = "sending screenshot", window_id~ : String = "42", title~ : String = "#general", element_hash~ : Int = 9001) -> String {
+  "{\"type\":\"focus\",\"seq\":1," +
+  "\"app\":{\"bundleId\":\"com.tinyspeck.slackmacgap\",\"name\":\"Slack\",\"pid\":420,\"appVersion\":null}," +
+  "\"window\":{\"windowId\":" + window_id + ",\"title\":\"" + title + "\",\"frame\":{\"x\":0,\"y\":0,\"width\":1200,\"height\":800},\"documentPath\":null,\"pageOrigin\":null,\"fullscreen\":false,\"anchorUrl\":null}," +
+  "\"element\":{\"role\":\"AXTextArea\",\"subrole\":null,\"editable\":true,\"value\":\"" + value + "\",\"frame\":{\"x\":20,\"y\":600,\"width\":400,\"height\":60},\"markedTextLength\":null,\"textBounds\":null}," +
+  "\"cjkInputSource\":false,\"focusChangeEpoch\":3,\"elementHash\":" + element_hash.to_string() + ",\"veto\":null}"
+}
+
+// The lines written to the card host since the last call, by their `type`.
+fn pe_card_lines(link : ProactivityChildLink) -> Array[String] {
+  let out : Array[String] = []
+  for l in link.take() {
+    match json::parse(l.trim().to_string()) {
+      Ok(v) => out.push(v.get_str("type").unwrap_or("?") + ":" + v.get_str("cardId").unwrap_or("") + (match v.get("immediate") { Some(json::Json::Bool(true)) => ":now"; Some(json::Json::Bool(false)) => ":soft"; _ => "" }))
+      Err(_) => out.push("?")
+    }
+  }
+  out
+}
+
+test "proactivity_card E2E (PR-E): focus -> 250 ms -> async T1 -> show -> receipt -> Apply paste -> hides on timeout, switch and account" {
+  let now_ms = signals::ref_new(10_000L)
+  let (fc_w, fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let (sw, sctx) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
+  let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let stat = fn(_p : String) { Some(HotFileStat::{ inode_key: "1:99", mtime_ms: 123456L, size_bytes: 1024L }) }
+  let h = ProactivityHost::new(
+    Some(fc_w),
+    Some(sw),
+    api_worker=Some(api_w),
+    supported=true,
+    now_ms=fn() { now_ms.v },
+    home_directory="/Users/lin",
+    stat_probe=stat,
+  )
+  let diags : Array[String] = []
+  h.set_on_log_diag(fn(d : ProactivityDiag) {
+    if d.event == "evaluate" {
+      diags.push((if d.eligible { "show:" } else { "abstain:" }) + d.reason.unwrap_or(""))
+    }
+  })
+  h.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  let cfg = ProactivityConfig::{
+    ..default_proactivity_config(),
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    file_local_match_enabled: true,
+    file_cloud_rank_enabled: true,
+    workspace_id: "ws-1",
+    session_id: "sess-1",
+    device_id: "dev-1",
+  }
+  h.apply_config(cfg)
+  let (slink, token) = match sctx.recv() {
+    Some(SensorWorkerCmd::Start(1, _, tok, link)) => (link, tok)
+    _ => {
+      debug_assert(false, "sensor start expected")
+      (ProactivityChildLink::new([]), "")
+    }
+  }
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"hello\",\"token\":\"" + token + "\",\"protocol\":2,\"pid\":88,\"accessibilityGranted\":true}"))
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"environment\",\"locked\":false,\"sessionActive\":true,\"screenSharing\":false,\"accessibilityGranted\":true,\"computerUseActive\":false}"))
+  // A screenshot copied a moment ago: Lane F's T0.
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\"]}"))
+  h.drain()
+  debug_assert(h.hot_pool.entries().length() == 1, "the copied screenshot is in T0")
+
+  // 1. #7538 diagnostics: a field in a window without an id abstains as no_window_id once the text settles; a focus
+  // without the field's frame as no_frame.
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line(window_id="null")))
+  h.drain()
+  debug_assert(diags.length() == 0, "nothing judged before the text settles")
+  now_ms.v += 249L
+  h.drain()
+  debug_assert(diags.length() == 0, "249 ms: still waiting")
+  now_ms.v += 1L
+  h.drain()
+  debug_assert(diags == ["abstain:no_window_id"] && h.diagnostics().last_eval_reason == Some("no_window_id"), "no_window_id")
+  h.lane_f_evaluate(w3c_sensor_focus("com.tinyspeck.slackmacgap"), now_ms.v, None)
+  debug_assert(diags == ["abstain:no_window_id", "abstain:no_frame"], "no_frame")
+
+  // 2. The real field: 250 ms later Lane F asks the ranker on the API worker and the render thread goes on.
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line()))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  let cmd = match api_ctx.recv() {
+    Some(c) => c
+    None => {
+      debug_assert(false, "file-decide sent on the API worker")
+      ProactivityApiCmd::DismissProposal("", "", "", None)
+    }
+  }
+  let (method, path, body) = encode_proactivity_api_request(cmd)
+  debug_assert(method == "POST" && path == "/v1/comma/proactive/file-decide" && body.contains("shot.png"), "T1 request with the candidate")
+  debug_assert(h.visible_card() is None && h.lane_f.t1_in_flight() == 1, "no card yet; T1 in flight, nothing blocked")
+  // The answer comes back on a later frame: the card is shown through a cold card host, queued until `ready`.
+  match interpret_proactivity_api_response(cmd, 200, "{\"need_bp\":8200,\"pick\":\"c0\",\"top1_bp\":9100,\"margin_bp\":3400}") {
+    Some(ev) => api_ctx.emit(ev)
+    None => debug_assert(false, "file-decide answer")
+  }
+  now_ms.v += 300L
+  h.drain()
+  let card_id = match h.visible_card() {
+    Some(c) => {
+      debug_assert(c.via == LaneFVia::T1 && c.mode == FileCardActionMode::Attach && c.binding.file_name == "shot.png", "a ranked card, Apply in a verified Slack composer")
+      debug_assert(c.binding.auth_epoch_at_show == h.service.governance.auth_epoch && c.binding.window_id == 42, "bound to the account and window")
+      c.binding.card_id
+    }
+    None => {
+      debug_assert(false, "card expected")
+      ""
+    }
+  }
+  debug_assert(diags[diags.length() - 1] == "show:T1", "evaluate: show via T1")
+  let fc_link = match fc_ctx.recv() {
+    Some(FileCardWorkerCmd::Run(1, "/App/ProactiveFileCardHost", link)) => link
+    _ => {
+      debug_assert(false, "card host spawned for the show")
+      ProactivityChildLink::new([])
+    }
+  }
+  debug_assert(pe_card_lines(fc_link).length() == 0, "the show waits for the host's ready")
+  fc_ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"ready\"}"))
+  h.drain()
+  let shows = fc_link.take()
+  debug_assert(shows.length() == 1, "one show line")
+  let show = match json::parse(shows[0].trim().to_string()) { Ok(v) => v; Err(_) => json::Json::Null }
+  debug_assert(show.get_str("type") == Some("show") && show.get_str("cardId") == Some(card_id), "show for the card")
+  debug_assert(show.get_str("actionMode") == Some("attach") && show.get_str("primaryActionLabel") == Some("Apply"), "Apply")
+  debug_assert(show.get_str("reason") == Some("Suggested for this message") && show.get_str("fileKind") == Some("image"), "words")
+  debug_assert(show.get_i64("targetWindowNumber") == Some(42L) && show.get_i64("autoDismissMs") == Some(10000L), "window and auto dismiss")
+
+  // 3. The receipt charges the daily budget once; a second receipt does not.
+  let shown0 = h.service.governance.shown_today
+  fc_ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"shown\",\"cardId\":\"" + card_id + "\"}"))
+  fc_ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"shown\",\"cardId\":\"" + card_id + "\"}"))
+  h.drain()
+  debug_assert(h.service.governance.shown_today == shown0 + 1, "charged once")
+  // Spacing alone keeps a ranked card (it follows its field); nothing is sent while it stays put.
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line(value="sending  screenshot")))
+  h.drain()
+  debug_assert(h.visible_card() is Some(_) && pe_card_lines(fc_link).length() == 0, "the card stays through spacing")
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line()))
+  h.drain()
+
+  // 4. Apply: the paste runs on the sensor worker; the card hides the moment Cmd+V is posted, the clipboard restored.
+  fc_ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"action\",\"cardId\":\"" + card_id + "\",\"action\":\"attach\"}"))
+  h.drain()
+  debug_assert(h.safe_paster.in_flight() == 1 && h.visible_card() is Some(_), "Apply handed to the sensor worker")
+  let sensor = FakeSensor::new(10)
+  let wnow = signals::ref_new(now_ms.v)
+  let pasted = signals::ref_new(false)
+  let pastes = SensorPastes::new()
+  pump_sensor(pastes, slink, sensor, wnow, fn(ev) { sctx.emit(ev) }, pasted, 40)
+  h.drain()
+  let kinds = sensor.kinds()
+  debug_assert(kinds.contains("paste_file") && kinds.contains("restore_clipboard"), "paste_file, then the clipboard restored")
+  debug_assert(h.visible_card() is None && h.safe_paster.in_flight() == 0, "card gone, paste settled")
+  debug_assert(pe_card_lines(fc_link) == ["hide:" + card_id + ":now"], "hidden at once on the posted paste, once")
+  debug_assert(h.safe_paster.clipboard_change_count() == Some(12), "change count after the paste and the restore")
+
+  // 5. A card without its receipt in 1500 ms is released, uncharged. (T0-A: the name typed, no T1.)
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":13,\"filePaths\":[\"/Users/lin/Desktop/q4_budget.pdf\"]}"))
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line(value="send q4_budget.pdf")))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  let second = match h.visible_card() { Some(c) => c.binding.card_id; None => "" }
+  debug_assert(second != "" && second != card_id && diags[diags.length() - 1] == "show:T0-A", "a T0-A card for the named file")
+  debug_assert(pe_card_lines(fc_link) == ["show:" + second], "shown at once: the host is ready")
+  let shown1 = h.service.governance.shown_today
+  now_ms.v += SHOWN_RECEIPT_TIMEOUT_MS - 1L
+  h.drain()
+  debug_assert(h.visible_card() is Some(_), "1499 ms: still waiting for the receipt")
+  now_ms.v += 1L
+  h.drain()
+  debug_assert(h.visible_card() is None && pe_card_lines(fc_link) == ["hide:" + second + ":now"], "no receipt: released")
+  debug_assert(h.service.governance.shown_today == shown1, "never charged")
+  // A receipt that comes late changes nothing.
+  fc_ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"shown\",\"cardId\":\"" + second + "\"}"))
+  h.drain()
+  debug_assert(h.service.governance.shown_today == shown1, "late receipt not charged")
+
+  // 6. Another window takes the focus: the card goes at once.
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line(value="send q4_budget.pdf now")))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  let third = match h.visible_card() { Some(c) => c.binding.card_id; None => "" }
+  debug_assert(third != "" && pe_card_lines(fc_link) == ["show:" + third], "shown again for the new text")
+  fc_ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"shown\",\"cardId\":\"" + third + "\"}"))
+  h.drain()
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line(value="send q4_budget.pdf now", window_id="43", title="#random", element_hash=9002)))
+  h.drain()
+  debug_assert(h.visible_card() is None && pe_card_lines(fc_link) == ["hide:" + third + ":now"], "switched window: hidden at once")
+
+  // 7. A T1 call still out when the person types on is settled at once (no answer waited for); one never answered
+  // ends at the 4500 ms deadline.
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line(value="sending the screenshot", window_id="43", title="#random", element_hash=9002)))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  debug_assert(h.lane_f.t1_in_flight() == 1, "T1 out")
+  let _ = api_ctx.recv()
+  now_ms.v += LANE_F_T1_BUDGET_MS
+  h.drain()
+  debug_assert(h.lane_f.t1_in_flight() == 0 && diags[diags.length() - 1] == "abstain:t1_timeout" && h.visible_card() is None, "deadline: t1_timeout")
+
+  // 8. The account switches while a card is up: it hides at once, and an Apply bound to the old account is refused.
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line(value="send q4_budget.pdf please")))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  let fourth = match h.visible_card() { Some(c) => c.binding; None => w3c_card(w3c_sensor_focus("x"), 0, -1) }
+  debug_assert(fourth.auth_epoch_at_show == h.service.governance.auth_epoch && pe_card_lines(fc_link) == ["show:" + fourth.card_id], "a card up")
+  h.apply_config(ProactivityConfig::{ ..cfg, session_id: "sess-2" })
+  debug_assert(h.visible_card() is None && pe_card_lines(fc_link).contains("hide:" + fourth.card_id + ":now"), "account switch: hidden at once")
+  let refused : Array[AttachOutcome] = []
+  h.apply_file_paste(fourth, "com.tinyspeck.slackmacgap", Some("AXTextArea"), done=fn(o) { refused.push(o) })
+  debug_assert(refused.length() == 1, "answered at once")
+  match refused[0] {
+    AttachOutcome::Downgraded(fs) => debug_assert(fs == [LivenessFailure::AuthEpochChanged], "old-account card refused")
+    _ => debug_assert(false, "expected AuthEpochChanged")
+  }
+  h.dispose()
+  fc_w.close()
+  sw.close()
+  api_w.close()
+}
+
+test "proactivity_card (PR-E): file card words, placement, substance and a Dismiss that mutes the file" {
+  let en = file_card_labels("en")
+  let zh = file_card_labels("zh-CN")
+  debug_assert(en.reason(LaneFVia::T0A, Some(HotFileSource::Screenshot), 30_000L) == "Screenshot just taken", "en now")
+  debug_assert(en.reason(LaneFVia::T0A, Some(HotFileSource::DownloadComplete), 60_000L) == "Downloaded 1 minute ago", "en 1 minute")
+  debug_assert(en.reason(LaneFVia::T0A, None, 150_000L) == "Saved 3 minutes ago", "en 2.5 minutes rounds up")
+  debug_assert(zh.reason(LaneFVia::T0A, Some(HotFileSource::ClipboardFileUrl), 120_000L) == "2 分钟前复制", "zh minutes")
+  debug_assert(zh.reason(LaneFVia::T0B, None, 0L) == "匹配你输入的文件名" && zh.attach == "应用", "zh words")
+  debug_assert(en.age(59_400L) == "59s ago" && en.age(59_600L) == "1m ago" && en.age(90L * 60_000L) == "2h ago" && en.age(48L * 3_600_000L) == "2d ago", "age")
+  debug_assert(en.source(Some(HotFileSource::AxDocument)) == "Open document" && zh.source(None) == "最近的文件", "source")
+  debug_assert(lane_f_substance("发一下，  这个文件！") == lane_f_substance("发一下这个文件") && lane_f_substance("a+b") == "a+b", "substance")
+  debug_assert(card_fits_text("q4_budget.pdf", "send q4_budget.pdf") && !card_fits_text("q4_budget.pdf", "send roadmap.pdf"), "fits text")
+  let r = SensorRect::{ x: 10.0, y: 700.0, width: 400.0, height: 200.0 }
+  let w = SensorRect::{ x: 0.0, y: 0.0, width: 1200.0, height: 800.0 }
+  debug_assert(within_window(r, Some(w)) == SensorRect::{ x: 10.0, y: 700.0, width: 400.0, height: 100.0 }, "cut to the window")
+  debug_assert(readable_thread(Some("https://github.com/acme/api/issues/9")) is Some(_) && readable_thread(Some("https://notion.so/x")) is None, "readable threads")
+
+  // Dismiss: rejected (no card for this file in this window for a day), hidden softly.
+  let now_ms = signals::ref_new(10_000L)
+  let h = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now_ms.v }, home_directory="/Users/lin")
+  let focus = w3c_sensor_focus("com.tinyspeck.slackmacgap")
+  let key = DismissKey::{ auth_epoch: 0, app_bundle_id: "com.tinyspeck.slackmacgap", peer_hash: peer_hash(focus), canonical_path: "/Users/lin/Desktop/shot.png", window_id: Some(42) }
+  let card = VisibleCard::{
+    binding: w3c_card(focus, 1, 0),
+    via: LaneFVia::T0A,
+    dismiss_key: key,
+    app_name: "Slack",
+    mode: FileCardActionMode::Attach,
+    shown: true,
+    settled_at_ms: 0L,
+    last_key_at_ms: 0L,
+    anchor_rect: r,
+    placement: None,
+    cancel_timer: None,
+  }
+  h.card = Some(card)
+  h.on_card_host_event(FileCardHostMessage::Action("other-card", FileCardAction::Dismiss))
+  debug_assert(h.visible_card() is Some(_), "another card's action is ignored")
+  h.on_card_host_event(FileCardHostMessage::Action("card-1", FileCardAction::Dismiss))
+  debug_assert(h.visible_card() is None && h.service.governance.is_dismissed(key, now_ms.v), "dismissed: the file is not offered here again")
+  // A card the host closed on its timeout is let go without a rejection.
+  h.card = Some(VisibleCard::{ ..card, dismiss_key: DismissKey::{ ..key, canonical_path: "/Users/lin/Desktop/b.png" } })
+  h.on_card_host_event(FileCardHostMessage::Closed("card-1", "timeout"))
+  debug_assert(h.visible_card() is None && !h.service.governance.is_dismissed(DismissKey::{ ..key, canonical_path: "/Users/lin/Desktop/b.png" }, now_ms.v), "timeout: no rejection")
+}

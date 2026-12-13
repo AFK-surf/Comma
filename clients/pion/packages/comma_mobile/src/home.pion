@@ -74,7 +74,12 @@ pub fn home_page(parent : view::View, m : comma_app_state::AppModel, nav : Mobil
         query.set("")
       })
       list.show(fn() { searching.get() }, fn(sb : view::View) -> Unit { search_bar(sb, query) })
-      carousel(list, platforms, fn(pl : Platform) { ask_about(m, nav, pl) })
+      carousel(
+        list,
+        platforms,
+        fn(pl : Platform) { ask_about(m, nav, pl) },
+        fn() { nav.select(Tab::Plugins) },
+      )
       task_header(list, m, nav)
       list.switch_by(fn() {
         let q = query.get().trim(" ").to_string()
@@ -164,9 +169,33 @@ fn first_name(a : comma_app_state::Account) -> String {
 // 160 wide, at least 140 high, cardPrimary in a 20 rounded 1px borderPrimary outline: its account at the top in
 // `.footnote` textQuaternary, its mark 28 then its name and count in `.body` at the foot, 12 in; under the row, 16
 // below it, its scroll indicator while the cards do not all fit)
-fn carousel(parent : view::View, platforms : Array[Platform], open : (Platform) -> Unit) -> Unit {
-  // (no connected apps the host knows of: no carousel)
+fn carousel(parent : view::View, platforms : Array[Platform], open : (Platform) -> Unit, open_plugins : () -> Unit) -> Unit {
+  // (no connected apps yet: show a direct CTA card naming concrete services instead of hiding the section)
   if platforms.length() == 0 {
+    let _ = parent.box(fn(wrap : view::View) -> Unit {
+      let _ = wrap.padding(view::Live::Is((page_margin, comma_tokens::space_lg, page_margin, comma_tokens::space_md)))
+      let _ = comma_app::plain_button(
+        wrap,
+        fn() { comma_app::en_zh("Connect your apps", "连接你的应用") },
+        open_plugins,
+        fn(cd : view::View) {
+          let _ = cd
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(comma_tokens::space_lg))
+          .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
+          comma_ui::face(cd, fn() { platform_card_radius }, card, edge=fn() { (comma_tokens::border_width_default, border()) })
+          comma_ui::press_scale(cd, 0.98)
+          let _ = comma_ui::icon_node(cd, comma_icons::outlined_plus_small, 22.0, ink_primary)
+          let _ = cd.box(fn(col : view::View) -> Unit {
+            let _ = col.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+            let _ = comma_app::words_node(col, fn() { comma_app::en_zh("Connect your apps", "连接你的应用") }, type_body, ink_primary, max_lines=1)
+            let _ = comma_app::words_node(col, fn() { comma_app::en_zh("Gmail, Calendar, GitHub, Slack & more", "Gmail、日历、GitHub、Slack 等") }, type_footnote, ink_tertiary, max_lines=1)
+          })
+          let _ = comma_ui::icon_node(cd, comma_icons::outlined_chevron_right_small, 16.0, ink_quaternary)
+        },
+      )
+    })
     return
   }
   let _ = parent.box(fn(c : view::View) -> Unit {

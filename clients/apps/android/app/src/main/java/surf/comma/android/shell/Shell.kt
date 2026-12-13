@@ -42,6 +42,9 @@ interface Shell {
     /** Opens task search over the tabs. */
     fun openSearch()
 
+    /** Opens Plugins in Settings so the member can connect or manage apps directly on mobile. */
+    fun openPlugins() {}
+
     /** Turns message notifications on, when they are off and can be turned on here; null otherwise. */
     fun notificationsOff(): (() -> Unit)?
 }

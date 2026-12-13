@@ -194,10 +194,11 @@ const sharedLib = (t: Target, name: string) => (t === "darwin-arm64" ? `lib${nam
 /// built with `cargo rustc --crate-type cdylib` (Linux and Windows with cargo-zigbuild, as the station's parts): the
 /// phones' recipe, so their keys, are phoneCrate's. Windows' is MinGW's, loaded through its C ABI alone
 /// (LoadLibraryW), so the MSVC-linked app shares no C runtime with it. On a Mac, Apple's strip, as stationCrate's.
-function clientCrate(part: string, dir: string, name: string, lib: string, extra: string[] = []): Part {
+function clientCrate(part: string, dir: string, name: string, lib: string, extra: string[] = [], desktopFeatures: string[] = []): Part {
   const phone = phoneCrate(part, dir, name, extra);
   const desktop = (t: Target) => DESKTOPS.includes(t);
-  const rustc = (t: Target) => { const c = cargoCommand(t, ["--lib", "--crate-type", "cdylib"]); return [c[0] === "build" ? "rustc" : "zigbuild-rustc", ...c.slice(1)]; };
+  const feat = desktopFeatures.length > 0 ? ["--features", desktopFeatures.join(",")] : [];
+  const rustc = (t: Target) => { const c = cargoCommand(t, [...feat, "--lib", "--crate-type", "cdylib"]); return [c[0] === "build" ? "rustc" : "zigbuild-rustc", ...c.slice(1)]; };
   return {
     ...phone,
     files: (t) => (desktop(t) ? [sharedLib(t, lib)] : phone.files(t)),
@@ -306,7 +307,7 @@ const PARTS: Record<string, Part> = {
   // The clients' iroh (clients/packages/mesh/native), which the Android and iOS apps link into their core's engine
   // and the Pion desktop app loads (clients/pion/packages/comma_mesh). It takes the station's Salix transport as its
   // own source.
-  "client-mesh": clientCrate("client-mesh", "../../clients/packages/mesh/native", "libcomma_mesh.a", "comma_mesh", [...VENDORED, "native/mesh/src/salix.rs"]),
+  "client-mesh": clientCrate("client-mesh", "../../clients/packages/mesh/native", "libcomma_mesh.a", "comma_mesh", [...VENDORED, "native/mesh/src/salix.rs"], ["lookup"]),
   // The browser's iroh (clients/packages/mesh/wasm), which the web app's core worker loads.
   "web-mesh": webCrate("web-mesh", "../../clients/packages/mesh/wasm", "comma_mesh_wasm", [...VENDORED, "native/mesh/src/salix.rs"]),
 };

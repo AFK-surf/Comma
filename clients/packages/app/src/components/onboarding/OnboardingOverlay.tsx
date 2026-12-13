@@ -171,6 +171,7 @@ export const onboardingVoicedKeys = [
   "onboarding_greeting_no_group",
   "onboarding_greeting_items_three",
   "onboarding_greeting_items_two",
+  "onboarding_greeting_items_one",
   "onboarding_question_apps",
   "onboarding_question_name",
   "onboarding_question_permissions",
@@ -285,7 +286,12 @@ export function OnboardingOverlay({
     (): ReturnType<typeof initialOnboardingThread> =>
       initialOnboardingThread({
         at: uiClock.monotonic(),
-        items: onboardingItemsFor({ permissions: renderPermissions !== undefined }),
+        items:
+          initialStage === "name" || initialStage === "after-name"
+            ? renderPermissions !== undefined
+              ? ["apps", "name", "permissions"]
+              : ["apps", "name"]
+            : onboardingItemsFor({ permissions: renderPermissions !== undefined }),
         results: initialResults,
         shortcut: openShortcut !== undefined,
         speaker: storedName,
@@ -1019,7 +1025,9 @@ export function onboardingLineText(
             "onboarding_greeting_no_group",
             items === 3
               ? "onboarding_greeting_items_three"
-              : "onboarding_greeting_items_two",
+              : items === 2
+                ? "onboarding_greeting_items_two"
+                : "onboarding_greeting_items_one",
           ] as const
         )[line.index]!
       )();

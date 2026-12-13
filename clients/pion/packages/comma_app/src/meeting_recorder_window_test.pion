@@ -69,6 +69,7 @@ test "the recorder's own window: its card by the window's rule, its size told (e
   let side = RecorderWindowSide::{
     drag: fn(k : view::DragIs, dx : Double, dy : Double) { drags.push((k, dx, dy)) },
     card: fn(w : Double, h : Double, menu : Bool, laid : Option[(Double, Double)]) { told.push((w, h, menu, laid)) },
+    hit_card: fn(_w : Double, _h : Double) { () },
     lies: fn() { view::Lies::Middle },
   }
   let t = ui::Tester::tree(fn(root : view::View) { meeting_recorder_window(root, m, side) }, w=480.0, h=420.0, theme=comma_ui::ui_theme, platform=0)
@@ -161,6 +162,15 @@ test "the recorder's own window: its card by the window's rule, its size told (e
   match rw_last(told) {
     Some((_, _, true, Some((_, mh)))) => debug_assert((mh - (224.0 + comma_tokens::space_sm * 2.0)).abs() < 0.5, "a long menu held: \{mh}")
     _ => debug_assert(false, "the long menu's size told")
+  }
+  // (verify 24 DIP shadow margin inset & open menu stays inside the card's horizontal/vertical hit band)
+  match (t.query(view::Role::Group, label=msg("ui_meeting_recorder_label")), t.query(view::Role::Menu, label=msg("ui_meeting_recorder_choose_microphone"))) {
+    (Some(card_s), Some(menu_s)) => {
+      debug_assert(recorder_window_margin == 24.0, "recorder window margin is 24 DIP")
+      debug_assert(card_s.rect.0 >= recorder_window_margin - 0.5 && card_s.rect.1 >= recorder_window_margin - 0.5, "card inset by 24 DIP shadow margin: \{card_s.rect.0} \{card_s.rect.1}")
+      debug_assert(menu_s.rect.0 >= card_s.rect.0 - 0.5 && menu_s.rect.0 + menu_s.rect.2 <= card_s.rect.0 + card_s.rect.2 + 0.5, "mic menu lies inside card horizontal hit band: menu=[\{menu_s.rect.0}, \{menu_s.rect.0 + menu_s.rect.2}] card=[\{card_s.rect.0}, \{card_s.rect.0 + card_s.rect.2}]")
+    }
+    _ => debug_assert(false, "both card and mic menu are laid out")
   }
   t.dispose()
 }

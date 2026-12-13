@@ -393,6 +393,42 @@ defmodule BridgeForTeams.ProjectIMConnectsTest do
     assert listed["inbound_agent_id"] == router.salix_agent_id
   end
 
+  test "an Operator's new Slack connect does not auto-join public channels", %{
+    org: org,
+    project: project
+  } do
+    {:ok, plain} = Projects.create_project(org.id, %{name: "Plain", slug: "plain"})
+    drain_all()
+
+    operator =
+      project
+      |> Ecto.Changeset.change(operator_role_template: "customer_support")
+      |> BridgeForTeams.Repo.update!()
+
+    assert {:ok, %{"auto_join_public_channels" => true}} =
+             ProjectIMConnects.create_project_connect(
+               org.id,
+               plain.id,
+               "slack",
+               slack_creds(%{"app_id" => "A_PLAIN"})
+             )
+
+    assert {:ok, %{"connect_id" => connect_id, "auto_join_public_channels" => false}} =
+             ProjectIMConnects.create_project_connect(org.id, operator.id, "slack", slack_creds())
+
+    # The admin's later choice survives a resubmit of the same app.
+    assert {:ok, _} =
+             ProjectIMConnects.update_project_slack_auto_join(
+               org.id,
+               operator.id,
+               connect_id,
+               true
+             )
+
+    assert {:ok, %{"action" => "resynced", "auto_join_public_channels" => true}} =
+             ProjectIMConnects.create_project_connect(org.id, operator.id, "slack", slack_creds())
+  end
+
   test "rejects a Slack inbound agent outside the project", %{org: org, project: project} do
     drain_all()
 

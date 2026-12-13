@@ -176,6 +176,8 @@ export interface RowAction {
   id: string;
   label: string;
   destructive?: boolean;
+  /** Shown but not choosable, such as while the same write runs. */
+  disabled?: boolean;
   onAction: () => void;
 }
 
@@ -195,7 +197,12 @@ export function RowMenu({ name, items }: { name: string; items: RowAction[] }) {
       <MenuPopover className="bft-menu-popover" placement="bottom end">
         <Menu aria-label={t.actionsFor(name)}>
           {plain.map((item) => (
-            <MenuItem id={item.id} key={item.id} onAction={item.onAction}>
+            <MenuItem
+              id={item.id}
+              isDisabled={item.disabled === true}
+              key={item.id}
+              onAction={item.onAction}
+            >
               {item.label}
             </MenuItem>
           ))}

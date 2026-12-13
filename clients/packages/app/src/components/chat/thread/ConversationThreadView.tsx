@@ -5,6 +5,7 @@ import { hidesRouterIdentity } from "./replies/messageRelationships";
 import { MessageReplyLines } from "./replies/MessageReplyLines";
 import { ReplyThreadOverlay } from "./replies/ReplyThreadOverlay";
 import { EmptyThread } from "./EmptyThread";
+import { RouterOnboardingThread } from "./RouterOnboardingThread";
 import { normalizeMessageTimestamp } from "./layout/messageTimestamp";
 import { MessageForwarding } from "../forward/MessageForwarding";
 import { MessageRow } from "./rows/MessageRow";
@@ -40,6 +41,7 @@ export function ConversationThreadView({
   replyThread,
   resize,
   responseFeedback,
+  routerOnboarding,
   revealVideo,
   rows,
   scrollAreaEdgeMask,
@@ -170,7 +172,16 @@ export function ConversationThreadView({
                           </div>
                         </ThreadFileSourceContext.Provider>
                       ) : null}
-                      {isEmpty ? <EmptyThread /> : null}
+                      {isEmpty ? (
+                        routerOnboarding ? (
+                          <RouterOnboardingThread
+                            {...routerOnboarding}
+                            fallback={<EmptyThread />}
+                          />
+                        ) : (
+                          <EmptyThread />
+                        )
+                      ) : null}
                       {/* Clearing this surface's transcript does not stop its Participant. */}
                       {turnWindow.visibleTurns.length === 0
                         ? responseFeedback?.({ hasResponse: false })

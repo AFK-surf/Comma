@@ -662,6 +662,99 @@ defmodule SalixAgent.LoopsTest do
     end
   end
 
+  # An AI colleague's pause is read, never written onto its Loops: a paused
+  # Group adopts none, a resident one makes no outward call and is unloaded
+  # as it is, and the next adoption after the resume picks it up again.
+  describe "a paused AI colleague's Loops" do
+    alias SalixAgent.TestSupport.OperatorPause
+
+    setup %{ctx: ctx} do
+      OperatorPause.install!()
+      prev_placement = SystemsRuntime.get_env(:salix_agent, :placement)
+
+      SystemsRuntime.PersistentTerm.put(
+        {__MODULE__.PlacementProbe, :test},
+        SystemsRuntime.Proc.self()
+      )
+
+      SystemsRuntime.PersistentTerm.put({__MODULE__.PlacementProbe, :mode}, :ok)
+      SystemsRuntime.put_env(:salix_agent, :placement, __MODULE__.PlacementProbe)
+
+      on_exit(fn ->
+        restore(:salix_agent, :placement, prev_placement)
+        SystemsRuntime.PersistentTerm.erase({__MODULE__.PlacementProbe, :test})
+        SystemsRuntime.PersistentTerm.erase({__MODULE__.PlacementProbe, :mode})
+      end)
+
+      {:ok, group_id: group_id(ctx)}
+    end
+
+    test "adopt none, call out nothing, keep every row, and are adopted again after the resume",
+         %{ctx: ctx, sha: sha, group_id: group_id} do
+      SalixAgent.TestSupport.create_control_group!(group_id, %{"operator" => true})
+      agent_id = ctx.agent_id
+      id = create!(ctx, sha)["loop_id"]
+      waiting = create!(ctx, sha)["loop_id"]
+      by_user = create!(ctx, sha)["loop_id"]
+      previous_dispatch = SystemsRuntime.get_env(:salix_agent, :env_dispatch)
+      SystemsRuntime.put_env(:salix_agent, :env_dispatch, DeviceDispatch)
+      SystemsRuntime.PersistentTerm.put({DeviceDispatch, :status}, "disconnected")
+      on_exit(fn -> restore(:salix_agent, :env_dispatch, previous_dispatch) end)
+      assert {:ok, _} = Loops.pause_until_device(agent_id, waiting, "dev_mac")
+      assert {:ok, _} = Loops.pause(agent_id, by_user)
+      # Resident on a node that left: the sweep's stranded recovery owns it.
+      {:ok, _} = Loops.begin_incarnation(id, "node@gone", "s1")
+      ref = loop_ref(%{"loop_id" => id})
+      rows = fn -> for loop <- [id, waiting, by_user], do: Store.get(loop) end
+      before = rows.()
+
+      for held <- [:paused, :unreadable] do
+        OperatorPause.set(held)
+
+        assert {:error, _held} = notify(%{"loop_id" => id}, "while-#{held}")
+        assert {:error, _held} = Capabilities.call(ref, "web.search", %{"query" => "status"})
+        assert {:ok, _} = Capabilities.call(ref, "loop.state.get", %{})
+        refute_received {:loop_woke, _loop, _source}
+      end
+
+      assert rows.() == before
+
+      # The stranded sweep starts no Agent of a paused Group. A pause it
+      # cannot read starts the Agent as before: its adoption asks again.
+      OperatorPause.set(:paused)
+      sweep()
+      refute_received {:placement_ensure_started, ^agent_id, _opts}
+      OperatorPause.set(:unreadable)
+      sweep()
+      assert_received {:placement_ensure_started, ^agent_id, [create: false]}
+
+      OperatorPause.set(:working)
+      sweep()
+      assert_received {:placement_ensure_started, ^agent_id, [create: false]}
+      assert rows.() == before
+    end
+
+    test "of a Group that is not an AI colleague's never read the pause", %{ctx: ctx, sha: sha} do
+      OperatorPause.set(:paused)
+      agent_id = ctx.agent_id
+      id = create!(ctx, sha)["loop_id"]
+      {:ok, _} = Loops.begin_incarnation(id, "node@gone", "s1")
+
+      assert {:ok, %{"status" => "queued"}} = notify(%{"loop_id" => id}, "ordinary")
+      sweep()
+      assert_received {:placement_ensure_started, ^agent_id, [create: false]}
+      assert OperatorPause.calls() == 0
+
+      # Its Group record cannot be read, or the Group port is not bound yet:
+      # the outward call is refused all the same.
+      OperatorPause.set(:group_unreadable)
+      assert {:error, _unread} = notify(%{"loop_id" => id}, "group-unread")
+      SystemsRuntime.delete_env(:salix_agent, :group_context_mod)
+      assert {:error, _unbound} = notify(%{"loop_id" => id}, "unbound")
+      assert {:ok, %{"run_count" => 1}} = Store.get(id)
+    end
+  end
+
   defp stranded_on_missing_agent!(ctx, sha) do
     id = create!(in_task(ctx, "cnv_missing_agent"), sha)["loop_id"]
     missing = SalixAgent.TestSupport.new_agent_id()

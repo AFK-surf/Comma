@@ -1,0 +1,148 @@
+// Regression tests for Bug 1: desktop paste shortcut consumption & focus boundaries.
+// Ensures ⌘V / Ctrl+V with an image/file consumes the key once (no double paste into composer),
+// never hijacks non-composer editors or secondary windows (e.g. Quick Chat), and falls back cleanly when clip=None.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn png_sample() -> Bytes {
+  let hdr : Array[Int] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D]
+  let out = Bytes::new(hdr.length())
+  for i in 0..<hdr.length() {
+    out[i] = hdr[i].to_byte()
+  }
+  out
+}
+
+fn paste_clip_for(b : comma_bridge::Bridge, count : Int) -> comma_host::ClipboardHost {
+  let held : Array[comma_host::ClipSaid] = []
+  let img = png_sample()
+  for _i in 0..<count {
+    held.push(comma_host::ClipSaid::{ text: "", png: img, files: [], picture_problem: "" })
+  }
+  comma_host::install_clipboard(b, port=comma_host::fake_clip_port(held, []))
+}
+
+test "paste dedup: focused composer consumes ⌘V and attaches image exactly once; clip=None falls back" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let b = signed_in_bridge()
+  let clip = paste_clip_for(b, 4)
+  let cmd = ui::mod_cmd
+  let v = 1000 + 118
+  let roots : Array[view::View] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    roots.push(root)
+    comma_bridge::render_app(root, b)
+    install_desktop_keys(root, b, cmd, clip~)
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  let root = roots[0]
+
+  // Focus the Home composer field (registered via comma_app::register_composer_field).
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.run_shown(200.0)
+  let focused_thread = comma_app::focused_composer_thread()
+  debug_assert(focused_thread is Some(_), "Home composer field must be focused")
+  let thr = focused_thread.unwrap_or("home")
+
+  // With clip=None: returns false so tree_field can handle paste as fallback.
+  debug_assert(!desktop_key_down(b, v, cmd, cmd, root~), "clip=None must return false for fallback")
+
+  // With clip=Some: desktop_key_down consumes ⌘V (returns true) and attaches exactly once.
+  let taken = desktop_key_down(b, v, cmd, cmd, root~, clip~)
+  debug_assert(taken, "focused composer ⌘V must be consumed by desktop_key_down")
+  clip.pump()
+  t.run_shown(200.0)
+  debug_assert(clip.attached == 1, "clipboard host attached once")
+  let atts = signals::untracked(fn() { b.model.attachments_for(thr) })
+  debug_assert(atts.length() == 1, "composer must have exactly 1 attachment, got " + atts.length().to_string())
+}
+
+test "paste dedup: non-composer editor focused inside root is never hijacked" {
+  let b = signed_in_bridge()
+  let clip = paste_clip_for(b, 2)
+  let cmd = ui::mod_cmd
+  let v = 1000 + 118
+  let roots : Array[view::View] = []
+  let search_field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    roots.push(root)
+    let _ = ui::field(root, search_field, placeholder="Search box", label="Search box")
+  }, w=800.0, h=600.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(200.0)
+  let root = roots[0]
+
+  // Focus the non-composer ui::field.
+  search_field.focus()
+  t.run_shown(100.0)
+  debug_assert(comma_app::focused_composer_thread() is None, "not a composer field")
+  debug_assert(signals::untracked(fn() { ui::focused_editor_in_node(root) }), "non-composer editor is focused in root")
+
+  let taken = desktop_key_down(b, v, cmd, cmd, root~, clip~)
+  clip.pump()
+  debug_assert(!taken, "must not hijack paste in non-composer editor")
+  debug_assert(clip.attached == 0, "must not attach to chat when non-composer editor is focused")
+}
+
+test "paste dedup: unfocused at Home/Chat consumes ⌘V; blocked when palette or new_task overlay is open" {
+  let b = signed_in_bridge()
+  let clip = paste_clip_for(b, 4)
+  let cmd = ui::mod_cmd
+  let v = 1000 + 118
+  let roots : Array[view::View] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    roots.push(root)
+    let _ = root.box(fn(_) { () })
+  }, w=800.0, h=600.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(100.0)
+  let root = roots[0]
+
+  debug_assert(comma_app::focused_composer_thread() is None, "no composer focused")
+  debug_assert(!signals::untracked(fn() { ui::focused_editor_in_node(root) }), "no editor focused")
+
+  // Open command palette overlay -> must not consume paste.
+  b.act(comma_app_state::AppAction::OpenPalette)
+  debug_assert(!desktop_key_down(b, v, cmd, cmd, root~, clip~), "palette open: do not hijack paste")
+  clip.pump()
+  debug_assert(clip.attached == 0, "palette open: 0 attached")
+  b.act(comma_app_state::AppAction::ClosePalette)
+
+  // Open New Task dialog overlay -> must not consume paste when no composer focused.
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  debug_assert(!desktop_key_down(b, v, cmd, cmd, root~, clip~), "new_task open: do not hijack paste")
+  clip.pump()
+  debug_assert(clip.attached == 0, "new_task open: 0 attached")
+  b.act(comma_app_state::AppAction::CloseNewTask)
+
+  // Home with no overlay and no focused editor -> consumes paste and attaches once.
+  debug_assert(desktop_key_down(b, v, cmd, cmd, root~, clip~), "Home unfocused: consumes paste")
+  clip.pump()
+  debug_assert(clip.attached == 1, "Home unfocused: attached once")
+
+  // clip=None fallback at Home returns false.
+  debug_assert(!desktop_key_down(b, v, cmd, cmd, root~), "Home unfocused with clip=None returns false")
+}
+
+test "paste dedup: secondary window (Quick Chat) never triggers main-window clip.paste" {
+  let b = signed_in_bridge()
+  let clip = paste_clip_for(b, 2)
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let q = install_quick_chat(b, script_book(opened, closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+  let cmd = ui::mod_cmd
+  let v = 1000 + 118
+  let before = q.last_input
+
+  let taken = desktop_key_down(b, v, cmd, cmd, quick=q, clip~, in_secondary_window=true)
+  clip.pump()
+  debug_assert(!taken, "secondary window paste must not be consumed by main-window handler")
+  debug_assert(clip.attached == 0, "secondary window paste must not attach into main window")
+  debug_assert(q.last_input != before, "secondary window key down still records quick chat input")
+}

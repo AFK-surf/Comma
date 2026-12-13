@@ -106,9 +106,12 @@ export function normalizeProviderBrandName(value: string | null | undefined) {
     .replaceAll(/[^a-z0-9]/g, "");
 }
 
+const own = <T>(map: Record<string, T>, key: string) =>
+  Object.hasOwn(map, key) ? map[key] : undefined;
+
 export function resolveProviderBrandLogo(value: string | null | undefined) {
   const normalizedName = normalizeProviderBrandName(value);
-  return normalizedName ? providerBrandLogos[normalizedName] : undefined;
+  return normalizedName ? own(providerBrandLogos, normalizedName) : undefined;
 }
 
 const meetingPlatformLogos: Record<string, ProviderBrandLogoComponent> = {
@@ -131,9 +134,9 @@ const providerAppTiles = new Map<string, ProviderBrandLogoComponent>();
 export function resolveMeetingPlatformLogo(value: string | null | undefined) {
   const normalizedName = normalizeProviderBrandName(value);
   if (!normalizedName) return undefined;
-  const platform = meetingPlatformLogos[normalizedName];
+  const platform = own(meetingPlatformLogos, normalizedName);
   if (platform) return platform;
-  const provider = providerBrandLogos[normalizedName];
+  const provider = own(providerBrandLogos, normalizedName);
   if (!provider) return undefined;
   let tile = providerAppTiles.get(normalizedName);
   if (!tile) {

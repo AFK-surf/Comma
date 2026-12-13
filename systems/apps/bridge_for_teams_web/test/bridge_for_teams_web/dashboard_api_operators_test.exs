@@ -573,4 +573,80 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     assert prompt =~ "How you work and speak"
     assert prompt =~ "Acknowledge the person's concern first"
   end
+
+  test "hire and update mentor_user_id through API without granting Swarm admin", ctx do
+    %{conn: conn, org: org, lead: lead, bystander: mentor, bystander_conn: mentor_conn} = ctx
+
+    outsider = user_fixture()
+
+    assert %{"error" => %{"code" => "invalid_operator", "details" => %{"fields" => fields}}} =
+             conn
+             |> post(api(org, "/operators/hire"), %{
+               "name" => "Bad mentor",
+               "role_template" => "customer_support",
+               "charter" => "Help colleagues.",
+               "mentor_user_id" => outsider.id
+             })
+             |> json_response(422)
+
+    assert Map.has_key?(fields, "mentor_user_id")
+
+    assert %{"error" => %{"code" => "invalid_operator", "details" => %{"fields" => same_fields}}} =
+             conn
+             |> post(api(org, "/operators/hire"), %{
+               "name" => "Same lead and mentor",
+               "role_template" => "customer_support",
+               "charter" => "Help colleagues.",
+               "lead_user_id" => lead.id,
+               "mentor_user_id" => lead.id
+             })
+             |> json_response(422)
+
+    assert Map.has_key?(same_fields, "mentor_user_id")
+
+    %{"project" => %{"id" => id}} =
+      conn
+      |> post(api(org, "/operators/hire"), %{
+        "name" => "Mentored colleague",
+        "role_template" => "customer_support",
+        "charter" => "Help colleagues.",
+        "lead_user_id" => lead.id,
+        "mentor_user_id" => mentor.id
+      })
+      |> json_response(201)
+      |> data()
+
+    drain_all()
+
+    assert %{
+             "operator" => %{
+               "mentor" => %{
+                 "person" => %{"id" => mentor_id, "email" => mentor_email},
+                 "workspace" => %{"status" => "none", "connected" => false}
+               }
+             }
+           } =
+             conn
+             |> get(api(org, "/projects/#{id}/operator"))
+             |> json_response(200)
+             |> data()
+
+    assert mentor_id == mentor.id
+    assert mentor_email == mentor.email
+
+    # Mentor has no Swarm grant (not even visibility) and cannot update the Operator.
+    assert Memberships.project_grant(id, mentor.id) == {:error, :not_found}
+
+    assert %{"error" => %{"code" => "project_not_found"}} =
+             mentor_conn
+             |> patch(api(org, "/projects/#{id}/operator"), %{"charter" => "Unauthorized."})
+             |> json_response(404)
+
+    # Lead/owner can clear the mentor with empty string.
+    assert %{"operator" => %{"mentor" => %{"person" => nil}}} =
+             conn
+             |> patch(api(org, "/projects/#{id}/operator"), %{"mentor_user_id" => ""})
+             |> json_response(200)
+             |> data()
+  end
 end

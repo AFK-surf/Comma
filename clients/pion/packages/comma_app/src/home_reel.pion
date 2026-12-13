@@ -1,0 +1,1239 @@
+// Decisions open as a horizontal row of cards over the dark scrim (`#7112` `d4b3369244`):
+// 1:1 port of `HomeReel.tsx`, `home-reel.css`, `homeDeckMotion.ts`, and `HomeFirstPrinciples.tsx` `HomeCardAsk`.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+// Motion tokens (`home-reel.css:12-13,23-27,520-521,711-775`, `homeDeckMotion.ts:52-81`)
+let reel_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 }
+let reel_ease_drawer : comma_tokens::Bezier = comma_tokens::ease_drawer
+let reel_scrim_color : Int64 = 0x08080ADBL // rgb(8 8 10 / 0.86) (`home-reel.css:17`)
+let reel_scrim_ms : Double = 150.0
+let reel_open_ms : Double = 240.0
+let reel_close_ms : Double = 150.0
+let reel_peer_open_delay_ms : Double = 120.0
+let reel_peer_open_ms : Double = 180.0
+let reel_step_ms : Double = 300.0
+let reel_lift_px : Double = 56.0
+let reel_lift_scale : Double = 0.92
+let reel_lift_ms : Double = 220.0
+let reel_lift_fade_ms : Double = 150.0
+let reel_lift_opaque_share : Double = 0.7
+let reel_fill_delay_ms : Double = 100.0
+let reel_peer_alpha_ms : Double = 200.0
+let reel_card_in_ms : Double = 120.0
+let reel_peer_scale : Double = 0.9
+let reel_peer_opacity : Double = 0.4
+let reel_peer_hover_opacity : Double = 0.55
+let reel_gap : Double = 64.0
+let reel_peer_reach : Int = 2
+let reel_card_radius : Double = 20.0
+let reel_wheel_threshold : Double = 24.0
+let reel_wheel_throttle_ms : Double = 600.0
+
+let reel_card_shadow : Array[comma_tokens::ShadowLayer] = [
+  comma_tokens::ShadowLayer::{ x: 0.0, y: 32.0, blur: 80.0, spread: 0.0, color: 0x00000080L },
+]
+
+///|
+/// Card width in the reel (`home-reel.css:65,82`, `#7402` `9c8351a069`):
+/// `min(35rem, 100vw - 2 * var(--reel-gap))` capped by `100% - 2 * 2xl` (`min(560pt, vw - 128pt)`).
+pub fn reel_card_width(win_w : Double) -> Double {
+  let avail = win_w - 2.0 * reel_gap
+  let raw = if avail < 560.0 { avail } else { 560.0 }
+  let max_w = win_w - 2.0 * comma_tokens::space_2xl
+  let capped = if raw > max_w { max_w } else { raw }
+  if capped < 0.0 { 0.0 } else { capped }
+}
+
+///|
+/// Card height in the reel (`home-reel.css:66`: `min(80dvh, 880px)`).
+pub fn reel_card_height(win_h : Double) -> Double {
+  let h = win_h * 0.80
+  if h > 880.0 { 880.0 } else if h < 200.0 { 200.0 } else { h }
+}
+
+///|
+/// Horizontal distance between the center card and an adjacent peer card
+/// (`home-reel.css:511`, `homeDeckMotion.ts:88`: `card_w * (1 + 0.9) / 2 + 64`).
+pub fn reel_step_distance(card_w : Double) -> Double {
+  card_w * (1.0 + reel_peer_scale) * 0.5 + reel_gap
+}
+
+///|
+/// Formats the reader's inline words for Router Chat with the card's title and link
+/// (`HomeFirstPrinciples.tsx:318-323` `askAboutCard`).
+pub fn ask_about_card(title : String, source_url : String, text : String, is_zh : Bool) -> String {
+  let where_str = if source_url != "" { " " + source_url } else { "" }
+  if is_zh {
+    "\{text}\n\n（关于待拍板「\{title}」\{where_str}）"
+  } else {
+    "\{text}\n\n(About “\{title}”\{where_str})"
+  }
+}
+
+///|
+/// One ordered item in the decisions reel (Team NeedsReview tasks followed by briefing routines).
+#derive(Eq)
+enum ReelItem {
+  ReelTask(comma_app_state::TaskItem)
+  ReelRoutine(String, comma_app_state::RoutineItem)
+}
+
+fn ReelItem::id(self : ReelItem) -> String {
+  match self {
+    ReelItem::ReelTask(t) => "task:" + t.id
+    ReelItem::ReelRoutine(_, it) => it.id
+  }
+}
+
+fn ReelItem::title(self : ReelItem) -> String {
+  match self {
+    ReelItem::ReelTask(t) => t.title
+    ReelItem::ReelRoutine(card_title, it) => if it.title != "" { it.title } else { card_title }
+  }
+}
+
+fn ReelItem::source_name(self : ReelItem) -> String {
+  match self {
+    ReelItem::ReelTask(_) => msg("home_review_task_source")
+    ReelItem::ReelRoutine(card_title, it) => {
+      let r = comma_app_state::routine_review(card_title, it)
+      if r.source_label != "" { r.source_label } else { card_title }
+    }
+  }
+}
+
+fn ReelItem::summary(self : ReelItem) -> String {
+  match self {
+    ReelItem::ReelTask(t) => t.report
+    ReelItem::ReelRoutine(card_title, it) => {
+      let r = comma_app_state::routine_review(card_title, it)
+      match r.brief {
+        Some(b) if b.understanding != "" => b.understanding
+        _ => {
+          match r.body {
+            comma_app_state::ReviewBody::BodyTaskAction(s) => s
+            comma_app_state::ReviewBody::BodyDraftReply(dr) => dr.context_excerpt
+            _ => it.text
+          }
+        }
+      }
+    }
+  }
+}
+
+fn reel_items(m : comma_app_state::AppModel) -> Array[ReelItem] {
+  let out : Array[ReelItem] = []
+  for t in deck_team_tasks(m) {
+    out.push(ReelItem::ReelTask(t))
+  }
+  for r in deck_routines(m) {
+    out.push(ReelItem::ReelRoutine(r.0, r.1))
+  }
+  out
+}
+
+///|
+/// Inline line at a card's foot to tell Comma something about it (`HomeFirstPrinciples.tsx:329-374` `HomeCardAsk`,
+/// `home-reel.css:354-416`): `Enter` sends to Router Chat with the card's title and link while the card stays.
+fn home_card_ask_node(
+  parent : view::View,
+  on_send : (String) -> Unit,
+  field_ref? : signals::Ref[Option[ui::Field]],
+  view_ref? : signals::Ref[Option[view::View]],
+) -> view::View {
+  let field = ui::Field::new()
+  match field_ref {
+    Some(r) => r.v = Some(field)
+    None => ()
+  }
+  let text_sig = signals::signal("")
+  let sent_sig = signals::signal(false)
+  let typed_view : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let submit = fn() {
+    let words = signals::untracked(fn() { text_sig.get() }).trim(" ").to_string()
+    if words == "" {
+      return
+    }
+    on_send(words)
+    field.set("")
+    comma_ui::cause(fn() {
+      text_sig.set("")
+      sent_sig.set(true)
+    })
+  }
+  parent.box(fn(pill : view::View) -> Unit {
+    let focused = fn() {
+      match typed_view.v {
+        Some(v) => v.focused()
+        None => false
+      }
+    }
+    let _ = pill
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_xs))
+    .grow(view::Live::Is(1.0))
+    .shrink(view::Live::Is(1.0))
+    .min_width(view::Live::Is(Some(0.0)))
+    .height(view::Live::Is(Some(comma_tokens::space_5xl)))
+    .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_xs, 0.0)))
+    comma_ui::face(
+      pill,
+      fn() { comma_tokens::radius_full },
+      fn() { comma_ui::colors().bg_primary },
+      edge=fn() {
+        let c = comma_ui::colors()
+        (comma_tokens::border_width_0_5, if focused() { c.border_brand } else { c.border_primary })
+      },
+    )
+    let t = ui::field(
+      pill,
+      field,
+      label=en_zh("Tell Comma…", "对 Comma 说点什么…"),
+      placeholder_by=fn() {
+        if sent_sig.get() {
+          en_zh("Sent to Comma, reply in chat", "已发给 Comma，回复在聊天里")
+        } else {
+          en_zh("Tell Comma…", "对 Comma 说点什么…")
+        }
+      },
+      min_lines=1,
+      max_lines=1,
+      enter_sends=true,
+      edited=fn(s : String) {
+        comma_ui::cause(fn() {
+          text_sig.set(s)
+          if s != "" {
+            sent_sig.set(false)
+          }
+        })
+      },
+      submitted=fn(_s : String) { submit() },
+      size_by=fn() { comma_tokens::type_scale_text_sm.size },
+      line=comma_tokens::type_scale_text_sm.line,
+      colors_by=fn() {
+        let c = comma_ui::colors()
+        (c.text_primary, c.text_tertiary, c.fg_brand_primary)
+      },
+    )
+    let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).focusable(view::Live::Is(true), keys=0).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+    typed_view.v = Some(t)
+    match view_ref {
+      Some(r) => r.v = Some(t)
+      None => ()
+    }
+    let has_words = fn() { text_sig.get().trim(" ").to_string() != "" }
+    let _ = plain_button(pill, fn() { en_zh("Send to Comma", "发给 Comma") }, submit, fn(b : view::View) {
+      let show_k = comma_ui::eased_by(b, has_words, 150.0, reel_ease_out)
+      let _ = b
+      .width(view::Live::Is(Some(comma_tokens::space_4xl)))
+      .height(view::Live::Is(Some(comma_tokens::space_4xl)))
+      .shrink(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .points(view::Live::By(has_words))
+      .alpha(view::Live::By(fn() { show_k.shown(b) }))
+      .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 0.9 + 0.1 * show_k.shown(b) } }))
+      comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_brand_solid })
+      comma_ui::press_scale(b, 0.95)
+      let _ = comma_ui::icon_node(b, ic("ArrowUpIcon"), 16.0, fn() { 0xFFFFFFFFL })
+    })
+  })
+}
+
+///|
+/// A side peer card in the reel (`HomeReel.tsx:240-283`, `home-reel.css:489-588`):
+/// same white card at 40% opacity (55% hover) and 0.9 scale, clipped by the stage edge.
+fn reel_peer_card_node(
+  parent : view::View,
+  item_fn : () -> Option[ReelItem],
+  card_w : () -> Double,
+  card_h : () -> Double,
+  offset_fn : () -> Int,
+  opening_alpha : () -> Double,
+  on_press : () -> Unit,
+) -> view::View {
+  let step_x = fn() { offset_fn().to_double() * reel_step_distance(card_w()) }
+  let is_near = fn() { let o = offset_fn(); o == 1 || o == -1 }
+  let title_of = fn() { match item_fn() { Some(it) => it.title(); None => "" } }
+  let source_of = fn() { match item_fn() { Some(it) => it.source_name(); None => "" } }
+  let summary_of = fn() { match item_fn() { Some(it) => it.summary(); None => "" } }
+  parent.box(fn(p : view::View) -> Unit {
+    let x_eased : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(signals::untracked(step_x)))
+    p.reacts(step_x, fn(target : Double) -> Unit {
+      if ui::reduced_motion() {
+        x_eased.v = comma_ui::Eased::new(target)
+      } else {
+        x_eased.v.go(p, target, reel_step_ms, reel_ease_drawer)
+      }
+    }, at_start=false)
+    let target_alpha = fn() -> Double {
+      if !is_near() {
+        0.0
+      } else if p.pointed() && ui::pointing() == ui::Pointing::Mouse {
+        reel_peer_hover_opacity
+      } else {
+        reel_peer_opacity
+      }
+    }
+    let a_eased : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(signals::untracked(target_alpha)))
+    p.reacts(target_alpha, fn(target : Double) -> Unit {
+      a_eased.v.go(p, target, reel_peer_alpha_ms, reel_ease_out)
+    }, at_start=false)
+    let _ = p
+    .over(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .points(view::Live::Is(false))
+    let peer_k = fn() { a_eased.v.shown(p) * opening_alpha() }
+    let peer_bg = fn() { comma_ui::mix(card_bg(), peer_k(), 0x08080AFFL) }
+    let peer_ink_primary = fn() { comma_ui::mix(comma_ui::colors().text_primary, peer_k(), 0x08080AFFL) }
+    let peer_ink_secondary = fn() { comma_ui::mix(comma_ui::colors().text_secondary, peer_k(), 0x08080AFFL) }
+    let peer_badge_bg = fn() { comma_ui::mix(comma_ui::colors().bg_quaternary, peer_k(), 0x08080AFFL) }
+    // Electron `HomeReel.tsx:263` sets `tabIndex={-1}` on side peer cards so keyboard Tab never lands on off-screen peers.
+    let _ = headless::button(p, title_of, fn(_v : view::View) { on_press() }, focusable=false, fn(card : view::View, _h : headless::Button) -> Unit {
+      let _ = card
+      .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+      .width(view::Live::By(fn() { Some(card_w()) }))
+      .height(view::Live::By(fn() { Some(card_h()) }))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
+      .lies_along(view::Live::Is(view::Lies::Start))
+      .padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .clips(view::Live::Is(true))
+      .points(view::Live::By(is_near))
+      .offset(view::Live::By(fn() { (x_eased.v.shown(card), 0.0) }))
+      .scale(view::Live::Is(reel_peer_scale))
+      .alpha(view::Live::By(fn() { if is_near() && opening_alpha() > 0.01 { 1.0 } else { 0.0 } }))
+      comma_ui::face(card, fn() { reel_card_radius }, peer_bg, shadow=fn() { reel_card_shadow })
+      // Provenance row (32x32 circle glyph + source name)
+      card.show(fn() { source_of() != "" }, at_once=true, fn(prov : view::View) -> Unit {
+        let _ = prov.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = prov.box(fn(g : view::View) -> Unit {
+          let _ = g.width(view::Live::Is(Some(32.0))).height(view::Live::Is(Some(32.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          comma_ui::face(g, fn() { comma_tokens::radius_full }, peer_badge_bg)
+          let _ = comma_ui::icon_node(g, ic("BubbleAlertIcon"), 16.0, peer_ink_secondary)
+        })
+        let _ = words_node(prov, source_of, comma_tokens::type_scale_text_sm, peer_ink_primary, weight=comma_tokens::weight_semibold, max_lines=1)
+      })
+      // Title (text-md semibold, 3 lines)
+      let _ = words_node(card, title_of, comma_tokens::type_scale_text_md, peer_ink_primary, weight=comma_tokens::weight_semibold, wrap=true, max_lines=3)
+      // Summary (text-sm text-secondary)
+      card.show(fn() { summary_of() != "" }, at_once=true, fn(sum_v : view::View) -> Unit {
+        let _ = words_node(sum_v, summary_of, comma_tokens::type_scale_text_sm, peer_ink_secondary, wrap=true, max_lines=8)
+      })
+    })
+  })
+}
+
+///|
+/// The decisions reel overlay (`HomeReel.tsx`, `home-reel.css`, `homeDeckMotion.ts`):
+/// mounted on `f.layer.node()`, opened from the greeting's "N to decide" button.
+pub fn home_reel_node(
+  f : Frame,
+  open : () -> Bool,
+  close : () -> Unit,
+  origin : () -> Option[(Double, Double)],
+  drafts : () -> DeckLocal,
+  active_id~ : signals::Signal[String],
+  celebrate~ : () -> Bool = fn() { false },
+) -> Unit {
+  let m = f.model
+  let shut = fn() { comma_ui::cause(close) }
+  let _ = f.layer.node().box(fn(h : view::View) -> Unit {
+    let _ = h.over(view::Live::Is(true))
+    h.switch_by(fn() { (m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.workspace_team.get()) }, fn(ws_host : view::View, _ws : (Int, String, Bool)) -> Unit {
+      let _ = ws_host.over(view::Live::Is(true))
+      ws_host.show(open, leave=reel_close_ms, fn(s : view::View) -> Unit {
+      let step_dir : signals::Ref[Int] = signals::ref_new(0)
+      // 0 = none, 1 = step next/prev, 2 = dismiss/execute lift, 3 = undo return
+      let motion_kind : signals::Ref[Int] = signals::ref_new(0)
+      let step_turn : signals::Signal[Int] = signals::signal(0)
+      let wheel_at : signals::Ref[Double] = signals::ref_new(-1000.0)
+      let ask_field_ref : signals::Ref[Option[ui::Field]] = signals::ref_new(None)
+      let ask_view_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      let draft_view_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      let primary_ref : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+      let active_scroll_ref : signals::Ref[Option[view::Scroll]] = signals::ref_new(None)
+      // Compare full TaskItem / RoutineItem via built-in #derive(Eq) so any field change updates center card, peer cards, and actions (`HomeFirstPrinciples.tsx:699-704,1950-1953`).
+      let items_memo = s.memo_by(fn() { reel_items(m) }, fn(a, b) {
+        if a.length() != b.length() {
+          return false
+        }
+        for i in 0..<a.length() {
+          if a[i] != b[i] {
+            return false
+          }
+        }
+        true
+      })
+      let pos_of = fn() -> Int {
+        let list = items_memo()
+        if list.length() == 0 {
+          return 0
+        }
+        let want = active_id.get()
+        if want != "" {
+          for i, it in list {
+            if it.id() == want {
+              return i
+            }
+          }
+        }
+        0
+      }
+      let active_item_now = fn() -> Option[ReelItem] {
+        let list = items_memo()
+        if list.length() == 0 {
+          return None
+        }
+        Some(list[pos_of()])
+      }
+      // Track list IDs to advance to the following card on removal (or previous at end) and restore exact card on Undo (`HomeFirstPrinciples.tsx:649-726,788-800,977`).
+      let prev_ids : signals::Ref[Array[String]] = signals::ref_new({
+        let ids : Array[String] = []
+        for it in signals::untracked(items_memo) {
+          ids.push(it.id())
+        }
+        ids
+      })
+      let last_removed_id : signals::Ref[String] = signals::ref_new("")
+      s.reacts(fn() {
+        let ids : Array[String] = []
+        for it in items_memo() {
+          ids.push(it.id())
+        }
+        ids
+      }, fn(new_ids : Array[String]) -> Unit {
+        let old_ids = prev_ids.v
+        prev_ids.v = new_ids
+        if new_ids.length() == 0 {
+          if old_ids.length() > 0 {
+            let cur = signals::untracked(fn() { active_id.get() })
+            last_removed_id.v = if cur != "" { cur } else { old_ids[0] }
+            step_dir.v = 1
+            motion_kind.v = 2
+          }
+          return
+        }
+        let restored = last_removed_id.v
+        if restored != "" && new_ids.contains(restored) && !old_ids.contains(restored) {
+          last_removed_id.v = ""
+          step_dir.v = -1
+          motion_kind.v = 3
+          comma_ui::cause(fn() {
+            active_id.set(restored)
+            step_turn.set(signals::untracked(fn() { step_turn.get() }) + 1)
+          })
+          return
+        }
+        let cur = signals::untracked(fn() { active_id.get() })
+        let target_id = if cur != "" { cur } else if old_ids.length() > 0 { old_ids[0] } else { "" }
+        if target_id != "" && !new_ids.contains(target_id) {
+          let mut removed_idx = -1
+          for i, oid in old_ids {
+            if oid == target_id {
+              removed_idx = i
+              break
+            }
+          }
+          if removed_idx >= 0 {
+            let after = removed_idx < new_ids.length()
+            let next_id = if after { new_ids[removed_idx] } else { new_ids[new_ids.length() - 1] }
+            last_removed_id.v = target_id
+            step_dir.v = if after { 1 } else { -1 }
+            motion_kind.v = 2
+            comma_ui::cause(fn() {
+              active_id.set(next_id)
+              step_turn.set(signals::untracked(fn() { step_turn.get() }) + 1)
+            })
+          }
+        }
+      }, at_start=false)
+      let peer_hold_id : signals::Signal[String] = signals::signal("")
+      let peer_hold_gen : signals::Ref[Int] = signals::ref_new(0)
+      let hold_departing_peer = fn(departing_id : String) {
+        if ui::reduced_motion() || departing_id == "" {
+          return
+        }
+        peer_hold_gen.v += 1
+        let gen = peer_hold_gen.v
+        peer_hold_id.set(departing_id)
+        let _ = ui::after(s, reel_step_ms * 0.80, fn() {
+          if peer_hold_gen.v == gen && signals::untracked(open) {
+            comma_ui::cause(fn() { peer_hold_id.set("") })
+          }
+        })
+      }
+      let step_by = fn(by : Int) {
+        let list = signals::untracked(items_memo)
+        let cur = signals::untracked(pos_of)
+        let next = cur + by
+        if next < 0 || next >= list.length() {
+          return
+        }
+        let departing = list[cur].id()
+        step_dir.v = if by > 0 { 1 } else { -1 }
+        motion_kind.v = 1
+        comma_ui::cause(fn() {
+          hold_departing_peer(departing)
+          active_id.set(list[next].id())
+          step_turn.set(signals::untracked(fn() { step_turn.get() }) + 1)
+        })
+      }
+      let is_editing = fn() -> Bool {
+        let ask_foc = match ask_view_ref.v {
+          Some(v) => v.alive() && v.focused()
+          None => false
+        }
+        let draft_foc = match draft_view_ref.v {
+          Some(v) => v.alive() && v.focused()
+          None => false
+        }
+        ask_foc || draft_foc
+      }
+      // Keyboard (`HomeReel.tsx:165-190`, `HomeFirstPrinciples.tsx:2223-2279`):
+      // Escape closes; inside editable fields ignore all other shortcuts;
+      // ArrowLeft/Up & ArrowRight/Down step; Enter runs primary action;
+      // E dismisses routine card; D focuses inline Tell Comma (or opens Worker beside Home for Task cards).
+      let _ = s.on_key(fn(k : view::Key) -> Bool {
+        if !signals::untracked(open) {
+          return false
+        }
+        if k.code == ui::key_escape {
+          shut()
+          return true
+        }
+        if k.mods != 0 || is_editing() {
+          return false
+        }
+        if k.code == ui::key_code_right || k.code == ui::key_code_down {
+          step_by(1)
+          return true
+        }
+        if k.code == ui::key_code_left || k.code == ui::key_code_up {
+          step_by(-1)
+          return true
+        }
+        if k.code == ui::key_enter {
+          match primary_ref.v {
+            Some(run_primary) => {
+              run_primary()
+              return true
+            }
+            None => ()
+          }
+        }
+        if k.code == 1000 + 101 || k.code == 1000 + 69 {
+          match signals::untracked(active_item_now) {
+            Some(ReelItem::ReelRoutine(card_title, it)) => {
+              let item_title = if it.title != "" { it.title } else { card_title }
+              m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissDeck(it.id, item_title)))
+              return true
+            }
+            _ => ()
+          }
+        }
+        if k.code == 1000 + 100 || k.code == 1000 + 68 {
+          match signals::untracked(active_item_now) {
+            Some(ReelItem::ReelTask(t)) => {
+              shut()
+              // `RouteScreens.tsx:537-552`: open Worker conversation beside Home when conversation context exists, else navigate to Tasks.
+              let has_ctx = signals::untracked(fn() { m.ui.workspace_id.get() }) != ""
+              if has_ctx {
+                m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(t.id)))
+              } else {
+                m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(t.id))))
+              }
+              return true
+            }
+            Some(ReelItem::ReelRoutine(_, _)) => {
+              match ask_field_ref.v {
+                Some(fld) => {
+                  fld.focus()
+                  return true
+                }
+                None => ()
+              }
+            }
+            None => ()
+          }
+        }
+        false
+      })
+      // Horizontal or boundary-vertical wheel/swipe steps the row (`HomeReel.tsx:194-205`: threshold 24px, 600ms throttle).
+      let _ = s.on_wheel(fn(w : view::Wheel) -> Unit {
+        let sideways = w.dx.abs() > w.dy.abs()
+        let delta = if sideways { w.dx } else { w.dy }
+        if delta.abs() < reel_wheel_threshold {
+          return
+        }
+        if !sideways {
+          match active_scroll_ref.v {
+            Some(sc) => {
+              let at = sc.at(s.tree)
+              let most = sc.reach()
+              let can_scroll = (delta > 0.0 && at < most - 1.0) || (delta < 0.0 && at > 1.0)
+              if can_scroll {
+                return
+              }
+            }
+            None => ()
+          }
+        }
+        let now = s.cause_at()
+        if now - wheel_at.v < reel_wheel_throttle_ms {
+          return
+        }
+        wheel_at.v = now
+        step_by(if delta > 0.0 { 1 } else { -1 })
+      })
+
+      let scrim_e = comma_ui::opening(s, open, reel_scrim_ms, reel_scrim_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
+      let col_e = comma_ui::opening(s, open, reel_open_ms, reel_close_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
+      let peer_open_sig = signals::signal(false)
+      let _ = ui::after(s, reel_peer_open_delay_ms, fn() {
+        if signals::untracked(open) {
+          comma_ui::cause(fn() { peer_open_sig.set(true) })
+        }
+      })
+      let peer_e = comma_ui::eased_by(s, fn() { open() && peer_open_sig.get() }, reel_peer_open_ms, reel_ease_out)
+
+      let _ = s
+      .over(view::Live::Is(true))
+      .modal(view::Live::Is(true))
+      .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=en_zh("Decisions", "待拍板")))))
+      let _ = s.focus_opens_first(takes=fn(_sd : view::Said) -> Bool { false })
+
+      // Full-window dark scrim (click closes; distinct accessible name so top-right Close button stays unique)
+      let _ = headless::button(s, fn() { en_zh("Dismiss backdrop", "关闭背景") }, fn(_v : view::View) { shut() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+        let _ = c
+        .over(view::Live::Is(true))
+        .ground(view::Live::Is(reel_scrim_color))
+        .alpha(view::Live::By(fn() { scrim_e.shown(c) }))
+      })
+
+      let reel_layer = comma_ui::Layer::new()
+      let rf = Frame::{ layer: reel_layer, model: m }
+
+      let win_size = s.memo_by(fn() { m.window.get() }, fn(a, b) { a == b })
+      let card_w = fn() { reel_card_width(win_size().0) }
+      let card_h = fn() { reel_card_height(win_size().1) }
+
+      // Origin delta from button center to window center (`HomeReel.tsx:143-149`)
+      let from_delta = fn() -> (Double, Double) {
+        if ui::reduced_motion() {
+          return (0.0, 0.0)
+        }
+        match origin() {
+          Some((ox, oy)) => {
+            let (ww, wh) = win_size()
+            ((ox - ww * 0.5) * 0.25, (oy - wh * 0.5) * 0.25)
+          }
+          None => (0.0, 0.0)
+        }
+      }
+
+      // Stage: clips side cards at window edge
+      let _ = s.box(fn(stage : view::View) -> Unit {
+        let _ = stage
+        .over(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .clips(view::Live::Is(true))
+        .points(view::Live::Is(false))
+
+        // Side peer cards (`|offset| in 1..2`)
+        stage.each(
+          fn() {
+            let list = items_memo()
+            let cur = pos_of()
+            let peer_ids : Array[String] = []
+            for i, it in list {
+              let off = i - cur
+              if off != 0 && off.abs() <= reel_peer_reach {
+                peer_ids.push(it.id())
+              }
+            }
+            peer_ids
+          },
+          fn(pid : String) { pid },
+          fn(slot : view::View, id_sig : signals::Signal[String]) -> Unit {
+            let _ = slot
+            .over(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .points(view::Live::Is(false))
+            let pid = signals::untracked(fn() { id_sig.get() })
+            let item_fn = fn() -> Option[ReelItem] {
+              for cand in items_memo() {
+                if cand.id() == pid {
+                  return Some(cand)
+                }
+              }
+              None
+            }
+            let off_fn = fn() -> Int {
+              let list = items_memo()
+              let cur = pos_of()
+              for i, cand in list {
+                if cand.id() == pid {
+                  return i - cur
+                }
+              }
+              0
+            }
+            let peer_vis = comma_ui::eased_by(slot, fn() { open() && peer_open_sig.get() && peer_hold_id.get() != pid }, 120.0, reel_ease_out)
+            let _ = reel_peer_card_node(
+              slot,
+              item_fn,
+              card_w,
+              card_h,
+              off_fn,
+              fn() {
+                let b = peer_e.shown(slot)
+                let v = peer_vis.shown(slot)
+                if b < v { b } else { v }
+              },
+              fn() {
+                let off = signals::untracked(off_fn)
+                if off != 0 {
+                  step_by(if off > 0 { 1 } else { -1 })
+                }
+              },
+            )
+          },
+        )
+
+        // Center column: progress bars + active card + arrows + settled note
+        let _ = stage.box(fn(col : view::View) -> Unit {
+          let _ = col
+          .width(view::Live::By(fn() { Some(card_w()) }))
+          .height(view::Live::By(fn() { Some(card_h()) }))
+          .shrink(view::Live::Is(0.0))
+          .alpha(view::Live::By(fn() {
+            let k = col_e.shown(col)
+            if signals::untracked(open) {
+              let fast = k / 0.4
+              if fast > 1.0 { 1.0 } else { fast }
+            } else {
+              k
+            }
+          }))
+          .offset(view::Live::By(fn() {
+            if ui::reduced_motion() || !signals::untracked(open) {
+              (0.0, 0.0)
+            } else {
+              let k = 1.0 - col_e.shown(col)
+              let (fx, fy) = from_delta()
+              (fx * k, fy * k)
+            }
+          }))
+          .scale(view::Live::By(fn() {
+            if ui::reduced_motion() {
+              1.0
+            } else {
+              let k = col_e.shown(col)
+              if signals::untracked(open) {
+                0.96 + 0.04 * k
+              } else {
+                0.97 + 0.03 * k
+              }
+            }
+          }))
+
+          // Story-style progress bars above the card when total > 1 (`home-reel.css:89-121`)
+          col.show(fn() { items_memo().length() > 1 }, at_once=true, fn(bars : view::View) -> Unit {
+            let _ = bars
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(-(comma_tokens::space_md + 3.0)), Some(0.0), None))
+            .row(view::Live::Is(true))
+            .height(view::Live::Is(Some(3.0)))
+            .gap(view::Live::Is(comma_tokens::space_xs))
+            .points(view::Live::Is(false))
+            bars.switch_by(fn() { items_memo().length() }, fn(row : view::View, total : Int) -> Unit {
+              let _ = row.row(view::Live::Is(true)).fill().gap(view::Live::Is(comma_tokens::space_xs))
+              for i in 0..<total {
+                let idx = i
+                let _ = row.box(fn(seg : view::View) -> Unit {
+                  let _ = seg
+                  .grow(view::Live::Is(1.0))
+                  .height(view::Live::Is(Some(3.0)))
+                  .radius(view::Live::Is(comma_tokens::radius_full))
+                  .clips(view::Live::Is(true))
+                  .ground(view::Live::By(fn() {
+                    let cur = pos_of()
+                    if idx < cur { 0xFFFFFF99L } else { 0xFFFFFF38L }
+                  }))
+                  seg.show(fn() { pos_of() == idx }, at_once=true, fn(fill : view::View) -> Unit {
+                    let _ = fill
+                    .fill()
+                    .radius(view::Live::Is(comma_tokens::radius_full))
+                    .ground(view::Live::Is(0xFFFFFFFFL))
+                  })
+                })
+              }
+            })
+          })
+
+          // Card frame with continuous step motion (`homeDeckMotion.ts:365-392`)
+          // Keyed strictly on Card Identity `(workspace_gen, workspace_id, item_id, kind_tag)` so same-ID
+          // refreshes NEVER unmount `holder` or its inline `Tell Comma…` field; content inside reacts to full `ReelItem`.
+          let active_identity = col.memo_by(fn() -> (Int, String, String, Int) {
+            let wgen = m.ui.workspace_gen.get()
+            let wid = m.ui.workspace_id.get()
+            match active_item_now() {
+              None => (wgen, wid, "", 0)
+              Some(ReelItem::ReelTask(t)) => (wgen, wid, "task:" + t.id, 1)
+              Some(ReelItem::ReelRoutine(_, it)) => (wgen, wid, it.id, 2)
+            }
+          }, fn(a, b) { a == b })
+          let _ = col.box(fn(frame : view::View) -> Unit {
+            let _ = frame.fill()
+            frame.switch_by(
+              active_identity,
+              leave=reel_step_ms,
+              fn(holder : view::View, ident : (Int, String, String, Int)) -> Unit {
+                let (_, _, ident_id, ident_kind) = ident
+                let has_item = ident_kind != 0
+                let enter_dir = step_dir.v
+                let enter_kind = motion_kind.v
+                let red_now = signals::untracked(fn() { ui::reduced_motion() })
+                let enter_slide : signals::Ref[comma_ui::Eased] = signals::ref_new(
+                  if red_now || enter_dir == 0 || !has_item {
+                    comma_ui::Eased::new(1.0)
+                  } else if enter_kind == 2 {
+                    let e = comma_ui::Eased::new(0.0)
+                    let _ = ui::after(holder, reel_fill_delay_ms, fn() {
+                      if holder.alive() {
+                        signals::untracked(fn() { e.go(holder, 1.0, reel_step_ms, reel_ease_drawer) })
+                      }
+                    })
+                    e
+                  } else {
+                    let e = comma_ui::Eased::new(0.0)
+                    signals::untracked(fn() { e.go(holder, 1.0, reel_step_ms, reel_ease_drawer) })
+                    e
+                  }
+                )
+                let enter_fade : signals::Ref[comma_ui::Eased] = signals::ref_new(
+                  if red_now || enter_dir == 0 || !has_item || enter_kind == 3 {
+                    comma_ui::Eased::new(1.0)
+                  } else if enter_kind == 2 {
+                    let e = comma_ui::Eased::new(0.0)
+                    let _ = ui::after(holder, reel_fill_delay_ms, fn() {
+                      if holder.alive() {
+                        signals::untracked(fn() { e.go(holder, 1.0, reel_card_in_ms, comma_tokens::ease_surface_smooth_out) })
+                      }
+                    })
+                    e
+                  } else {
+                    let e = comma_ui::Eased::new(0.0)
+                    signals::untracked(fn() { e.go(holder, 1.0, reel_card_in_ms, comma_tokens::ease_surface_smooth_out) })
+                    e
+                  }
+                )
+                ask_field_ref.v = None
+                ask_view_ref.v = None
+                draft_view_ref.v = None
+                primary_ref.v = None
+                let card_scroll = view::Scroll::new()
+                active_scroll_ref.v = Some(card_scroll)
+                let drag_x : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(0.0))
+                let drag_start : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
+                let dragging : signals::Ref[Bool] = signals::ref_new(false)
+                let drag_suppressed : signals::Ref[Bool] = signals::ref_new(false)
+                // Preserve last snapshot while leaving so a dismissed card keeps its rendered content during lift-out.
+                let last_item : signals::Ref[Option[ReelItem]] = signals::ref_new(None)
+                let holder_item = holder.memo_by(fn() -> Option[ReelItem] {
+                  if ident_kind == 0 {
+                    return None
+                  }
+                  for cand in items_memo() {
+                    if cand.id() == ident_id {
+                      last_item.v = Some(cand)
+                      return Some(cand)
+                    }
+                  }
+                  last_item.v
+                }, fn(a, b) { a == b })
+                let head_drag = fn(d : view::Drag) {
+                  match d.kind {
+                    view::DragIs::Down => {
+                      drag_start.v = Some((d.wx, d.wy))
+                      dragging.v = false
+                    }
+                    view::DragIs::Moved => {
+                      match drag_start.v {
+                        Some((sx, sy)) => {
+                          let dx = d.wx - sx
+                          let dy = d.wy - sy
+                          if !dragging.v {
+                            if dy.abs() > 6.0 && dy.abs() > dx.abs() {
+                              drag_start.v = None
+                              return
+                            }
+                            if dx.abs() < 6.0 {
+                              return
+                            }
+                            dragging.v = true
+                            drag_suppressed.v = true
+                          }
+                          let dir = if dx < 0.0 { 1 } else { -1 }
+                          let cur = signals::untracked(pos_of)
+                          let total = signals::untracked(items_memo).length()
+                          let can_go = cur + dir >= 0 && cur + dir < total
+                          let shown = if can_go { dx } else { dx * 0.3 }
+                          drag_x.v = comma_ui::Eased::new(shown)
+                        }
+                        None => ()
+                      }
+                    }
+                    view::DragIs::Up | view::DragIs::Off => {
+                      if dragging.v {
+                        let dx = drag_x.v.shown(holder)
+                        let dir = if dx < 0.0 { 1 } else { -1 }
+                        let cw = signals::untracked(card_w)
+                        let thresh = if cw * 0.22 > 72.0 { cw * 0.22 } else { 72.0 }
+                        let cur = signals::untracked(pos_of)
+                        let total = signals::untracked(items_memo).length()
+                        let can_go = cur + dir >= 0 && cur + dir < total
+                        drag_start.v = None
+                        dragging.v = false
+                        if dx.abs() >= thresh && can_go {
+                          drag_x.v = comma_ui::Eased::new(0.0)
+                          step_by(dir)
+                        } else {
+                          drag_x.v.go(holder, 0.0, 220.0, reel_ease_out)
+                        }
+                      } else {
+                        drag_start.v = None
+                      }
+                    }
+                  }
+                }
+                let _ = holder
+                .width(view::Live::By(fn() { Some(card_w()) }))
+                .height(view::Live::By(fn() { Some(card_h()) }))
+                .alpha(view::Live::By(fn() {
+                  let g = holder.going()
+                  if !has_item || ui::reduced_motion() {
+                    1.0
+                  } else if g > 0.0 {
+                    if motion_kind.v == 2 {
+                      // Dismiss/execute lift (`homeDeckMotion.ts:207-215`): opaque for LIFT_OPAQUE_SHARE of LIFT_FADE_MS, then fades to 0
+                      let elapsed = g * reel_step_ms
+                      let opaque_end = reel_lift_fade_ms * reel_lift_opaque_share
+                      if elapsed <= opaque_end {
+                        1.0
+                      } else if elapsed >= reel_lift_fade_ms {
+                        0.0
+                      } else {
+                        let u = (elapsed - opaque_end) / (reel_lift_fade_ms - opaque_end)
+                        1.0 - u * u
+                      }
+                    } else {
+                      // Ordinary step (`homeDeckMotion.ts:191-197`): 1.0 -> 0.4 over [0, 0.5], 0.4 -> 0.0 over [0.5, 0.80],
+                      // reaching 0.0 right as the left peer card fades in underneath (`peer_hold_id` releases at 0.80).
+                      if g < 0.5 {
+                        1.0 - (1.0 - reel_peer_opacity) * (g / 0.5)
+                      } else if g < 0.80 {
+                        reel_peer_opacity * (1.0 - (g - 0.5) / 0.30)
+                      } else {
+                        0.0
+                      }
+                    }
+                  } else if enter_kind == 3 {
+                    1.0
+                  } else {
+                    enter_fade.v.shown(holder)
+                  }
+                }))
+                .clips(view::Live::Is(true))
+                .offset(view::Live::By(fn() {
+                  let dx_drag = drag_x.v.shown(holder)
+                  let g = holder.going()
+                  if !has_item || ui::reduced_motion() {
+                    (dx_drag, 0.0)
+                  } else if g > 0.0 {
+                    if motion_kind.v == 2 {
+                      // Dismiss/execute lift up in place (`homeDeckMotion.ts:201-206`: LIFT_PX over LIFT_MS)
+                      let t_raw = (g * reel_step_ms) / reel_lift_ms
+                      let t = if t_raw > 1.0 { 1.0 } else { t_raw }
+                      (dx_drag, -reel_lift_px * t)
+                    } else if step_dir.v != 0 {
+                      // Next/prev step slides to opposite peer slot (`homeDeckMotion.ts:182-199`)
+                      (-step_dir.v.to_double() * reel_step_distance(card_w()) * g + dx_drag, 0.0)
+                    } else {
+                      (dx_drag, 0.0)
+                    }
+                  } else {
+                    let k = 1.0 - enter_slide.v.shown(holder)
+                    if enter_kind == 3 {
+                      // Undo returns down from above (`homeDeckMotion.ts:394-403`: -56px -> 0)
+                      (dx_drag, -reel_lift_px * k)
+                    } else if enter_dir != 0 {
+                      (enter_dir.to_double() * reel_step_distance(card_w()) * k + dx_drag, 0.0)
+                    } else {
+                      (dx_drag, 0.0)
+                    }
+                  }
+                }))
+                .scale(view::Live::By(fn() {
+                  let g = holder.going()
+                  if !has_item || ui::reduced_motion() {
+                    1.0
+                  } else if g > 0.0 {
+                    if motion_kind.v == 2 {
+                      let t_raw = (g * reel_step_ms) / reel_lift_ms
+                      let t = if t_raw > 1.0 { 1.0 } else { t_raw }
+                      1.0 - (1.0 - reel_lift_scale) * t
+                    } else if step_dir.v != 0 {
+                      1.0 - (1.0 - reel_peer_scale) * g
+                    } else {
+                      1.0
+                    }
+                  } else if enter_dir != 0 {
+                    let start_s = if enter_kind == 3 { reel_lift_scale } else { reel_peer_scale }
+                    start_s + (1.0 - start_s) * enter_slide.v.shown(holder)
+                  } else {
+                    1.0
+                  }
+                }))
+                comma_ui::face(holder, fn() { reel_card_radius }, card_bg, shadow=fn() { reel_card_shadow })
+                if ident_kind == 0 {
+                  let _ = holder.box(fn(em : view::View) -> Unit {
+                    let _ = em.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                    em.switch_by(fn() { (deck_empty_state(m), celebrate()) }, fn(eb : view::View, st : (Int, Bool)) -> Unit {
+                      deck_empty_node(eb, m, st.0, celebrate=st.1)
+                    })
+                  })
+                } else if ident_kind == 1 {
+                  holder.switch_by(holder_item, fn(cv : view::View, cur_opt : Option[ReelItem]) -> Unit {
+                    let _ = cv.fill()
+                    match cur_opt {
+                      Some(ReelItem::ReelTask(t)) => {
+                        let tid = t.id
+                        primary_ref.v = Some(fn() {
+                          if !signals::untracked(fn() { m.ui.accepting.get().contains(tid) }) {
+                            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AcceptReview(tid)))
+                          }
+                        })
+                        let _ = deck_task_card(cv, rf, t, open_task=fn(id : String) {
+                          shut()
+                          m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
+                        }, in_reel=true, head_drag~, drag_suppressed~)
+                      }
+                      _ => ()
+                    }
+                  })
+                } else {
+                  let lc = signals::untracked(drafts)
+                  match signals::untracked(holder_item) {
+                    Some(ReelItem::ReelRoutine(ct0, it0)) => {
+                      // Decouple per-card fine-grained bindings from `m.recommendations` transitive fan-out via one
+                      // holder-scoped signal updated only when this card's `ReelItem` actually changes.
+                      let routine_sig : signals::Signal[(String, comma_app_state::RoutineItem)] = signals::signal((ct0, it0))
+                      holder.reacts(holder_item, fn(opt : Option[ReelItem]) -> Unit {
+                        match opt {
+                          Some(ReelItem::ReelRoutine(ct, it)) => {
+                            if signals::untracked(fn() { routine_sig.get() }) != (ct, it) {
+                              routine_sig.set((ct, it))
+                            }
+                          }
+                          _ => ()
+                        }
+                      }, at_start=false)
+                      let routine_fn = fn() -> (String, comma_app_state::RoutineItem) { routine_sig.get() }
+                      // Mount the ENTIRE routine card ONCE per `(workspace, item_id)` identity — ZERO `switch_by(holder_item)`
+                      // around any `ui::Field` (`Tell Comma…` or body reply draft); all text, options, and actions react in place.
+                      let _ = deck_routine_card_live(
+                        holder,
+                        rf,
+                        routine_fn,
+                        local=lc,
+                        on_ask=fn(words : String) {
+                          let (ct, rit) = signals::untracked(routine_fn)
+                          let latest_title = if rit.title != "" { rit.title } else { ct }
+                          let latest_url = rit.detail.link_href
+                          let zh = signals::untracked(fn() { locale() == comma_i18n::Locale::ZhCn })
+                          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract))
+                          m.act(comma_app_state::AppAction::SendTo("home", ask_about_card(latest_title, latest_url, words, zh)))
+                        },
+                        ask_field_ref~,
+                        ask_view_ref~,
+                        draft_view_ref~,
+                        body_scroll=card_scroll,
+                        primary_ref~,
+                        head_drag~,
+                        drag_suppressed~,
+                        reel_card_w=card_w,
+                      )
+                    }
+                    _ => ()
+                  }
+                }
+              },
+            )
+
+            // Prev / Next 32x32 arrows in the 64px gaps (`home-reel.css:591-636`)
+            frame.show(fn() { items_memo().length() > 1 }, at_once=true, fn(nav : view::View) -> Unit {
+              let _ = nav.over(view::Live::Is(true)).points(view::Live::Is(false))
+              let arrow_btn = fn(side : Int, label : () -> String, icon : String, can_go : () -> Bool) {
+                let left_edge = if side < 0 { Some(-48.0) } else { None }
+                let right_edge = if side > 0 { Some(-48.0) } else { None }
+                let _ = nav.box(fn(wrap : view::View) -> Unit {
+                  let _ = wrap
+                  .over(view::Live::Is(true), edges=(left_edge, Some(0.0), right_edge, Some(0.0)))
+                  .width(view::Live::Is(Some(32.0)))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .lies_along(view::Live::Is(view::Lies::Middle))
+                  .points(view::Live::Is(false))
+                  let _ = plain_button(wrap, label, fn() { if signals::untracked(can_go) { step_by(side) } }, fn(b : view::View) {
+                    let _ = b
+                    .width(view::Live::Is(Some(32.0)))
+                    .height(view::Live::Is(Some(32.0)))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .lies_along(view::Live::Is(view::Lies::Middle))
+                    .points(view::Live::By(can_go))
+                    .alpha(view::Live::By(fn() { if can_go() { 1.0 } else { 0.0 } }))
+                    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() {
+                      if comma_ui::lit(b, can_go) { 0xFFFFFF4DL } else { 0xFFFFFF2EL }
+                    })
+                    comma_ui::press_scale(b, 0.95)
+                    let _ = comma_ui::icon_node(b, ic(icon), 18.0, fn() { 0xFFFFFFFFL })
+                  })
+                })
+              }
+              arrow_btn(-1, fn() { en_zh("Previous", "上一条") }, "ChevronLeftSmallIcon", fn() { pos_of() > 0 })
+              arrow_btn(1, fn() { en_zh("Next", "下一条") }, "ChevronRightSmallIcon", fn() { pos_of() + 1 < items_memo().length() })
+            })
+          })
+
+          // Rate-limited notice on the scrim when hourly refresh budget is hit
+          col.show(fn() { m.recommendations.get().failure == "rate_limited" }, fn(rl : view::View) -> Unit {
+            let _ = rl
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(-(comma_tokens::space_xl + 26.0)), Some(0.0), None))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("recommendations_rate_limited")))))
+            let _ = words_node(rl, fn() { msg("recommendations_rate_limited") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, max_lines=1)
+          })
+
+          // Settled / Undo note under the card on the scrim (`home-reel.css:664-667`)
+          col.switch_by(fn() { m.ui.settled.get() }, fn(ns : view::View, rec : Option[comma_app_state::DeckSettled]) -> Unit {
+            match rec {
+              Some(r) => {
+                let _ = ns
+                .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(-(comma_tokens::space_xl + 40.0))))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .lies_along(view::Live::Is(view::Lies::Middle))
+                let _ = ns.box(fn(pill : view::View) -> Unit {
+                  let _ = pill
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .gap(view::Live::Is(comma_tokens::space_md))
+                  .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm)))
+                  comma_ui::face(pill, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+                  let _ = comma_ui::icon_node(pill, ic("CircleCheckIcon"), 14.0, fn() { comma_ui::colors().fg_success_primary })
+                  let _ = words_node(pill, fn() { settled_summary(r) }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_primary }, max_lines=1)
+                  if r.undoable() {
+                    let _ = plain_button(pill, fn() { msg("home_review_undo") }, fn() {
+                      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::UndoSettled))
+                    }, fn(ub : view::View) {
+                      let _ = words_node(ub, fn() { msg("home_review_undo") }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_brand_secondary }, weight=comma_tokens::weight_medium)
+                    })
+                  }
+                })
+              }
+              None => ()
+            }
+          })
+        })
+      })
+
+      // Accessible position counter (`HomeReel.tsx:343-353`)
+      s.show(fn() { items_memo().length() > 0 }, at_once=true, fn(out : view::View) -> Unit {
+        let _ = out
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .width(view::Live::Is(Some(1.0)))
+        .height(view::Live::Is(Some(1.0)))
+        .alpha(view::Live::Is(0.0))
+        .points(view::Live::Is(false))
+        .says(view::Live::By(fn() {
+          let total = items_memo().length()
+          let cur = pos_of() + 1
+          Some(view::said(view::Role::Status, label="\{cur} / \{total}"))
+        }))
+      })
+
+      // Top-right corner controls: Refresh (left of Close) + Close (`home-reel.css:466-546`, `#7408` `1eda98eda7`).
+      // Uses `headless::button` directly with `focus_ring(None)` so pointer clicks never show a system/accent ring;
+      // keyboard focus (`focus_shown()`) draws a thin white ring (`1.5px rgb(255 255 255 / 0.5)`) + `0.1` white wash.
+      let _ = s.box(fn(tools : view::View) -> Unit {
+        let _ = tools
+        .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_xl), Some(comma_tokens::space_xl), None))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_xs))
+        let refreshing = fn() {
+          let f0 = m.recommendations.get()
+          f0.refreshing || (f0.state == "refreshing" && f0.failure == "")
+        }
+        let _ = headless::button(tools, fn() { msg("home_review_refresh_briefing") }, fn(_v : view::View) {
+          if !signals::untracked(refreshing) {
+            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshHome))
+            m.act(comma_app_state::AppAction::RefreshRecommendations)
+          }
+        }, fn(b : view::View, _h : headless::Button) -> Unit {
+          let _ = b
+          .width(view::Live::Is(Some(40.0)))
+          .height(view::Live::Is(Some(40.0)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .cursor(view::Live::By(fn() { if refreshing() { None } else { comma_ui::interactive_cursor() } }))
+          .alpha(view::Live::By(fn() { if refreshing() { 0.4 } else { 1.0 } }))
+          .focus_ring(view::Live::Is(None))
+          .ring(view::Live::By(fn() {
+            if !refreshing() && b.focus_shown() { (1.5, 0.0, 0xFFFFFF80L) } else { (0.0, 0.0, 0L) }
+          }))
+          comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() {
+            if refreshing() {
+              0L
+            } else if b.focus_shown() || comma_ui::lit(b, fn() { true }) {
+              0xFFFFFF1AL
+            } else {
+              0L
+            }
+          })
+          let _ = comma_ui::icon_node(b, ic("ReloadIcon"), 20.0, fn() { 0xFFFFFFE6L })
+        })
+        let _ = headless::button(tools, fn() { en_zh("Close", "关闭") }, fn(_v : view::View) { shut() }, fn(b : view::View, _h : headless::Button) -> Unit {
+          let _ = b
+          .width(view::Live::Is(Some(40.0)))
+          .height(view::Live::Is(Some(40.0)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+          .focus_ring(view::Live::Is(None))
+          .ring(view::Live::By(fn() {
+            if b.focus_shown() { (1.5, 0.0, 0xFFFFFF80L) } else { (0.0, 0.0, 0L) }
+          }))
+          comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() {
+            if b.focus_shown() || comma_ui::lit(b, fn() { true }) { 0xFFFFFF1AL } else { 0L }
+          })
+          let _ = comma_ui::icon_node(b, ic("XIcon"), 24.0, fn() { 0xFFFFFFE6L })
+        })
+      })
+      comma_ui::layer_node(s, reel_layer)
+      })
+    })
+  })
+}

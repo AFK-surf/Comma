@@ -754,31 +754,52 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
       : m.quick_chat_trigger_press({
           shortcut: quickChatShortcutText(quickChatShortcut, quickChatPlatform),
         });
-  const [openCommaShortcutError, setOpenCommaShortcutError] = useState<
-    "conflict" | "registration"
-  >();
-  const [openCommaShortcutPending, setOpenCommaShortcutPending] = useState(false);
-  const setOpenCommaShortcut = async (shortcut: GlobalShortcut | null) => {
+  const [globalShortcutState, setGlobalShortcutState] = useState<{
+    openCommaShortcut?: { error?: "conflict" | "registration"; pending?: boolean };
+    pointToAskShortcut?: { error?: "conflict" | "registration"; pending?: boolean };
+  }>({});
+  const pointToAskShortcutVisible =
+    proactivitySupported && workspacesList?.pointToAskEnabled === true;
+  const activePointToAskShortcut = pointToAskShortcutVisible
+    ? clientSettings.settings.pointToAskShortcut
+    : null;
+  const saveGlobalShortcut = async (
+    field: "openCommaShortcut" | "pointToAskShortcut",
+    shortcut: GlobalShortcut | null,
+    otherGlobal: GlobalShortcut | null
+  ) => {
     if (
       findAppShortcutConflictForGlobalShortcut(appShortcutBindings, shortcut) ||
-      sameGlobalShortcut(shortcut, quickChatChord)
+      sameGlobalShortcut(shortcut, quickChatChord) ||
+      sameGlobalShortcut(shortcut, otherGlobal)
     ) {
-      setOpenCommaShortcutError("conflict");
+      setGlobalShortcutState((s) => ({ ...s, [field]: { error: "conflict" } }));
       return;
     }
-    setOpenCommaShortcutPending(true);
-    setOpenCommaShortcutError(undefined);
+    setGlobalShortcutState((s) => ({ ...s, [field]: { pending: true } }));
     try {
-      await clientSettings.update(
-        { openCommaShortcut: shortcut },
-        { throwOnError: true }
-      );
+      await clientSettings.update({ [field]: shortcut }, { throwOnError: true });
+      setGlobalShortcutState((s) => ({ ...s, [field]: {} }));
     } catch {
-      setOpenCommaShortcutError("registration");
-    } finally {
-      setOpenCommaShortcutPending(false);
+      setGlobalShortcutState((s) => ({ ...s, [field]: { error: "registration" } }));
     }
   };
+  const openCommaShortcutError = globalShortcutState.openCommaShortcut?.error;
+  const openCommaShortcutPending = Boolean(
+    globalShortcutState.openCommaShortcut?.pending
+  );
+  const pointToAskShortcutError = globalShortcutState.pointToAskShortcut?.error;
+  const pointToAskShortcutPending = Boolean(
+    globalShortcutState.pointToAskShortcut?.pending
+  );
+  const setOpenCommaShortcut = (shortcut: GlobalShortcut | null) =>
+    saveGlobalShortcut("openCommaShortcut", shortcut, activePointToAskShortcut);
+  const setPointToAskShortcut = (shortcut: GlobalShortcut | null) =>
+    saveGlobalShortcut(
+      "pointToAskShortcut",
+      shortcut,
+      clientSettings.settings.openCommaShortcut
+    );
   const [quickChatShortcutError, setQuickChatShortcutError] = useState<
     "conflict" | "registration"
   >();
@@ -788,7 +809,8 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
     const chord = "tap" in shortcut ? null : shortcut;
     if (
       findAppShortcutConflictForGlobalShortcut(appShortcutBindings, chord) ||
-      sameGlobalShortcut(chord, clientSettings.settings.openCommaShortcut)
+      sameGlobalShortcut(chord, clientSettings.settings.openCommaShortcut) ||
+      sameGlobalShortcut(chord, activePointToAskShortcut)
     ) {
       setQuickChatShortcutError("conflict");
       return;
@@ -2341,10 +2363,14 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                 hierarchy="secondary-gray"
                 onPress={() => {
                   const openCommaConflict = electronRuntime
-                    ? findAppShortcutConflictForGlobalShortcut(
+                    ? (findAppShortcutConflictForGlobalShortcut(
                         defaultAppShortcutBindings,
                         clientSettings.settings.openCommaShortcut
-                      )
+                      ) ??
+                      findAppShortcutConflictForGlobalShortcut(
+                        defaultAppShortcutBindings,
+                        activePointToAskShortcut
+                      ))
                     : undefined;
                   if (openCommaConflict) {
                     setShortcutConflicts({ [openCommaConflict]: true });
@@ -2392,6 +2418,10 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                             appBindingConflictsWithGlobalShortcut(
                               binding,
                               quickChatChord
+                            ) ||
+                            appBindingConflictsWithGlobalShortcut(
+                              binding,
+                              activePointToAskShortcut
                             ));
                         if (
                           conflictFor(definition.id, binding) ||
@@ -2438,6 +2468,33 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                         }
                       : {}),
                   },
+                  ...(pointToAskShortcutVisible
+                    ? [
+                        {
+                          id: "keyboard.point-to-ask",
+                          title: m.settings_debug_point_to_ask_title(),
+                          description: m.settings_open_comma_description(),
+                          keywords: ["hotkey", "shortcut", "点选", "快捷键"],
+                          control: {
+                            type: "shortcut" as const,
+                            value: clientSettings.settings.pointToAskShortcut,
+                            disabled: pointToAskShortcutPending,
+                            recordingLabel: m.settings_press_shortcut(),
+                            onClear: () => setPointToAskShortcut(null),
+                            onChange: setPointToAskShortcut,
+                            ...(pointToAskShortcutError ||
+                            appPreferences?.pointToAskShortcutStatus === "unavailable"
+                              ? {
+                                  errorMessage:
+                                    pointToAskShortcutError === "conflict"
+                                      ? m.settings_shortcut_conflict()
+                                      : m.settings_open_comma_shortcut_registration_failed(),
+                                }
+                              : {}),
+                          },
+                        },
+                      ]
+                    : []),
                   // Where Quick Chat is on: a double tap of a modifier (⌘ on macOS,
                   // Ctrl on Windows, by default) or a global shortcut. The App
                   // settings turn it off.

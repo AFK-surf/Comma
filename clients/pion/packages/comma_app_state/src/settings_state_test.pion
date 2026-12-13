@@ -176,3 +176,17 @@ test "requests: a change's refusal shows in its own workspace (or the account's)
   debug_assert(request_failed_in(rs, ["own"], "ws_1", "own") == "", "another under way: none shown")
   debug_assert(request_failed_in(rs, [], "ws_2", "invite:accept") == "gone", "the account's own in any workspace")
 }
+
+test "proactivity_with_sensor (#7536): turning suggestions on turns matching and ranking with Comma on; each stays its own" {
+  debug_assert(proactivity_cloud_rank_default, "ranking with Comma defaults on")
+  let on = [
+    ("proactivityFileLocalMatchEnabled", "true"),
+    ("proactivityFileCloudRankEnabled", "true"),
+    ("proactivitySensorEnabled", "true"),
+  ]
+  debug_assert(proactivity_with_sensor(false, false, false, true) == on, "off -> on: both finders on, the sensor last")
+  debug_assert(proactivity_with_sensor(false, true, false, true) == on, "off -> on with ranking off before: on again")
+  debug_assert(proactivity_with_sensor(true, false, false, true) == on, "on with no way to find a file: both on")
+  debug_assert(proactivity_with_sensor(true, true, false, true) == [("proactivitySensorEnabled", "true")], "already on, local only: kept")
+  debug_assert(proactivity_with_sensor(true, true, true, false) == [("proactivitySensorEnabled", "false")], "off: only the sensor")
+}

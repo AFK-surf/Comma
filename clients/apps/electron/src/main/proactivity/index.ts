@@ -68,6 +68,7 @@ export interface MacProactivityOptions {
   publish: (state: ProactivityState) => void;
   appearance?: () => FileCardShow["appearance"];
   labels?: () => ProactivityLabels;
+  logDiag?: ProactivityServiceDeps["logDiag"];
   machine?: {
     openSensorListener?: OpenSensorListener;
     launchSensor?: LaunchSensor;
@@ -187,7 +188,12 @@ export function createMacProactivityService(options: MacProactivityOptions) {
       options.machine?.watchFiles ??
       ((onFile, stamp) =>
         watchFileIntents(
-          { homeDirectory, statProbe, now: () => clock.now() },
+          {
+            homeDirectory,
+            statProbe,
+            now: () => clock.now(),
+            setTimer: (ms, fn) => clock.setTimer(ms, fn),
+          },
           onFile,
           stamp
         )),
@@ -262,5 +268,6 @@ export function createMacProactivityService(options: MacProactivityOptions) {
     ...(options.copyFileFallback ? { copyFileFallback: options.copyFileFallback } : {}),
     ...(options.appearance ? { appearance: options.appearance } : {}),
     ...(options.labels ? { labels: options.labels } : {}),
+    ...(options.logDiag ? { logDiag: options.logDiag } : {}),
   });
 }

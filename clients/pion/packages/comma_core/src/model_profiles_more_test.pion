@@ -1,0 +1,81 @@
+// The next page of profiles (models.ts `models.moreProfiles`): read after the last page's cursor, added after the
+// profiles shown without the ones already there, until a page says there is none.
+
+import "comma_protocol"
+
+fn more_page_json(items : Array[String], next : String) -> String {
+  "{\"accounts\":[" + items.join(",") + "],\"next\":\"" + next + "\"}"
+}
+
+test "more profiles: the next page is read after the cursor, added without repeats, and the last page ends it" {
+  let h = mp_host()
+  // (a page with nothing after it offers no more, and asking reads nothing)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  let a = mp_profile_json("p_a", "A", "v1")
+  let b = mp_profile_json("p_b", "B", "v1")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, mp_page_json([a])), "a single page")
+  debug_assert(!h.core.extra().profiles_more, "no more after the only page")
+  h.cmd(CoreCmd::Extra(ExtraCmd::MoreProfiles))
+  debug_assert(!h.has_request("GET", comma_protocol::model_profiles_after_path("ws_1", "")), "nothing read without a cursor")
+
+  // (a first page with a cursor: more is there; the cursor goes out encoded)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, more_page_json([a, b], "p_b/2=")), "first of two pages")
+  debug_assert(h.core.extra().profiles_more && h.core.extra().profiles.length() == 2, "more after the first page")
+  h.cmd(CoreCmd::Extra(ExtraCmd::MoreProfiles))
+  let after = "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=p_b%2F2%3D"
+  debug_assert(comma_protocol::model_profiles_after_path("ws_1", "p_b/2=") == after, "the cursor encoded")
+  // (asked twice while the read is out: one read)
+  h.cmd(CoreCmd::Extra(ExtraCmd::MoreProfiles))
+  let c = mp_profile_json("p_c", "C", "v1")
+  let b_again = mp_profile_json("p_b", "B again", "v2")
+  debug_assert(h.respond("GET", after, 200, more_page_json([b_again, c], "")), "the last page")
+  debug_assert(!h.has_request("GET", after), "one read for two asks")
+  let ids : Array[String] = []
+  for p in h.core.extra().profiles {
+    ids.push(p.id)
+  }
+  debug_assert(ids == ["p_a", "p_b", "p_c"], "added after, without repeats: " + ids.join(","))
+  match mp_find_profile(h, "p_b") {
+    Some(p) => debug_assert(p.name == "B", "a profile already shown is kept as it was")
+    None => debug_assert(false, "p_b kept")
+  }
+  debug_assert(!h.core.extra().profiles_more, "no more after the last page")
+
+  // (reading the profiles again starts from the first page)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, more_page_json([a], "p_a")), "first page again")
+  debug_assert(h.core.extra().profiles.length() == 1 && h.core.extra().profiles_more, "back to the first page")
+}
+
+test "more profiles: a refused page changes nothing and can be asked again" {
+  let h = mp_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, more_page_json([mp_profile_json("p_a", "A", "v1")], "x")), "first page")
+  h.cmd(CoreCmd::Extra(ExtraCmd::MoreProfiles))
+  let after = comma_protocol::model_profiles_after_path("ws_1", "x")
+  debug_assert(h.respond("GET", after, 500, "{\"error\":\"internal\"}"), "refused")
+  debug_assert(h.core.extra().profiles.length() == 1 && h.core.extra().profiles_more, "unchanged")
+  h.cmd(CoreCmd::Extra(ExtraCmd::MoreProfiles))
+  debug_assert(h.has_request("GET", after), "asked again")
+}
+
+test "more profiles: a page asked before a profile changed is dropped, the cursor kept" {
+  let h = mp_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("profiles")))
+  let a = mp_profile_json("p_a", "A", "v1")
+  let b = mp_profile_json("p_b", "B", "v1")
+  debug_assert(h.respond("GET", mp_profiles_path("ws_1"), 200, more_page_json([a, b], "p_b")), "first page")
+  h.cmd(CoreCmd::Extra(ExtraCmd::MoreProfiles))
+  // (p_a deleted while the next page is out)
+  h.cmd(CoreCmd::Extra(ExtraCmd::DeleteProfile("p_a")))
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/subscription-accounts/p_a", 200, "{\"ok\":true}"), "DELETE p_a ok")
+  let after = comma_protocol::model_profiles_after_path("ws_1", "p_b")
+  debug_assert(h.respond("GET", after, 200, more_page_json([a, mp_profile_json("p_c", "C", "v1")], "")), "the stale page")
+  debug_assert(mp_find_profile(h, "p_a").is_none() && mp_find_profile(h, "p_c").is_none(), "nothing added, p_a not brought back")
+  debug_assert(h.core.extra().profiles.length() == 1 && h.core.extra().profiles_more, "the cursor kept")
+  // (asked again: read after the same cursor, now added)
+  h.cmd(CoreCmd::Extra(ExtraCmd::MoreProfiles))
+  debug_assert(h.respond("GET", after, 200, more_page_json([mp_profile_json("p_c", "C", "v1")], "")), "asked again")
+  debug_assert(mp_find_profile(h, "p_c").is_some() && !h.core.extra().profiles_more, "added after the change")
+}

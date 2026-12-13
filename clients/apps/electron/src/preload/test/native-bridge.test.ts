@@ -1096,6 +1096,10 @@ function sampleCommandInput(id: string) {
       return { profiles: [{ profileDirectory: "Default", source: "arc" }] };
     case "pointToAsk.act":
       return { selection: 1, command: { action: "cancel" } };
+    case "pointToAsk.appIcon":
+      return { bundleId: "com.apple.Notes" };
+    case "pointToAsk.transcribeDictation":
+      return { audio: new Uint8Array([1]) };
     case "sitePermissionMenu.act":
       return {
         action: "change",

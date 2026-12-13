@@ -263,9 +263,10 @@ public enum CardEvent: Encodable, Equatable, Sendable {
     /// A shown card left the screen.
     case closed(cardId: String, reason: CardCloseReason)
     case action(cardId: String, action: CardAction)
+    case ocrResult(requestId: String, text: String?)
 
     private enum CodingKeys: String, CodingKey {
-        case type, cardId, action, reason
+        case type, cardId, action, reason, requestId, text
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -288,6 +289,10 @@ public enum CardEvent: Encodable, Equatable, Sendable {
             try container.encode("action", forKey: .type)
             try container.encode(cardId, forKey: .cardId)
             try container.encode(action, forKey: .action)
+        case let .ocrResult(requestId, text):
+            try container.encode("ocrResult", forKey: .type)
+            try container.encode(requestId, forKey: .requestId)
+            try container.encode(text, forKey: .text)
         }
     }
 }
@@ -299,5 +304,21 @@ public extension CardEvent {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         guard let data = try? encoder.encode(self) else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+}
+
+public enum ProactivityOcrText {
+    public static func normalize(_ lines: [String], maxChars: Int = 240) -> String {
+        guard maxChars > 0 else { return "" }
+        var seen: Set<String> = []
+        var parts: [String] = []
+        for raw in lines {
+            let cleaned = raw.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : String($0) }
+                .joined().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            if cleaned.isEmpty || (cleaned.count <= 32 && !seen.insert(cleaned.lowercased()).inserted) { continue }
+            parts.append(cleaned)
+        }
+        let joined = parts.joined(separator: " ")
+        return joined.count <= maxChars ? joined : String(joined.prefix(maxChars))
     }
 }

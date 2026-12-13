@@ -324,18 +324,25 @@ fn drive_filter_icon(k : comma_app_state::DriveFilter) -> String {
 
 ///|
 /// The list / tiles switch (AppsRoute ViewButton: `size-8 rounded-full`, the chosen one `bg-secondary text-primary`,
-/// else `text-quaternary`; LayoutGrid and ListBullets 16).
+/// else `text-quaternary`; LayoutGrid and ListBullets 16), with sliding `segmented_indicator_node` (#7086).
 pub fn view_switch(parent : view::View, is_list : () -> Bool, choose : (Bool) -> Unit) -> Unit {
   let _ = parent.box(fn(g : view::View) -> Unit {
     let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
-    for pair in [(false, "LayoutGridIcon", msg("mini_apps_view_gallery")), (true, "ListBulletsIcon", msg("mini_apps_view_list"))] {
-      let (list, icon, label) = pair
+    let seg = comma_ui::segmented_indicator_node(
+      g,
+      fn() { if is_list() { "list" } else { "gallery" } },
+      fn() { comma_tokens::radius_full },
+      fn() { comma_ui::colors().bg_secondary },
+    )
+    for pair in [(false, "gallery", "LayoutGridIcon", msg("mini_apps_view_gallery")), (true, "list", "ListBulletsIcon", msg("mini_apps_view_list"))] {
+      let (list, key, icon, label) = pair
       let on = fn() { is_list() == list }
-      let _ = plain_button(g, fn() { label }, fn() { choose(list) }, fn(b : view::View) {
+      let btn = plain_button(g, fn() { label }, fn() { choose(list) }, fn(b : view::View) {
         let _ = b.width(view::Live::Is(Some(comma_tokens::space_4xl))).height(view::Live::Is(Some(comma_tokens::space_4xl))).radius(view::Live::Is(comma_tokens::radius_full)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-        .ground(view::Live::By(fn() { if on() { comma_ui::colors().bg_secondary } else { 0L } }))
+        .ground(view::Live::By(fn() { if on() && !seg.is_ready() { comma_ui::colors().bg_secondary } else { 0L } }))
         let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { c.text_quaternary } })
       })
+      seg.register(key, btn)
     }
   })
 }
@@ -1115,7 +1122,7 @@ pub fn thumbnails_next(wanted : Array[String], asked : Array[String]) -> Array[S
 // them)
 fn thumbnails_follow(v : view::View, m : comma_app_state::AppModel, scroll : view::Scroll, area : view::View, places : Map[String, view::View], images : () -> Array[String]) -> Unit {
   let asked : Array[String] = []
-  // (asked again a frame on while the list is not laid out yet, a few times at most)
+  // (asked again a frame on while the list is not laid out yet or its rows not made, a few times at most)
   let again : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
   let tries = [0]
   let pump = fn() {
@@ -1148,17 +1155,25 @@ fn thumbnails_follow(v : view::View, m : comma_app_state::AppModel, scroll : vie
     }
     let (_, top, _, room) = area.rect()
     let wanted : Array[String] = []
+    let mut made = 0
     for id in all {
       match places.get(id) {
         Some(row) =>
-          if row.alive() && file_bytes(id) is None {
+          if row.alive() {
+            made += 1
             let (_, y, _, h) = row.rect()
-            if y + h > top && y < top + room {
+            if file_bytes(id) is None && y + h > top && y < top + room {
               wanted.push(id)
             }
           }
         None => ()
       }
+    }
+    // (the list laid out before its rows are made: asked again a frame on, as above)
+    if made == 0 && tries[0] < 8 {
+      tries[0] = tries[0] + 1
+      let _ = ui::after(v, 16.0, fn() { (again.v)() })
+      return
     }
     for id in thumbnails_next(wanted, asked) {
       asked.push(id)
@@ -3235,6 +3250,12 @@ pub fn transfers_panel(parent : view::View, m : comma_app_state::AppModel) -> Un
       let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0)).alpha(view::Live::By(words_seen))
       let _ = h.box(fn(tabs : view::View) -> Unit {
         let _ = tabs.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+        let seg = comma_ui::segmented_indicator_node(
+          tabs,
+          fn() { if uploads_tab.get() { "upload" } else { "download" } },
+          fn() { comma_tokens::radius_md },
+          fn() { comma_ui::colors().bg_quaternary },
+        )
         for up in [true, false] {
           let label = fn() {
             let ts = way_of(up)
@@ -3243,14 +3264,15 @@ pub fn transfers_panel(parent : view::View, m : comma_app_state::AppModel) -> Un
           let on = fn() { uploads_tab.get() == up }
           // (panelTabButton: `rounded-md px-md py-xs text-sm font-medium`, the chosen one `bg-quaternary text-primary`,
           // else `text-button-tertiary-fg hover:text-primary`)
-          let _ = tabs.box(fn(b : view::View) -> Unit {
+          let tab_btn = tabs.box(fn(b : view::View) -> Unit {
             let _ = b.shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md))
-            .ground(view::Live::By(fn() { if on() { comma_ui::colors().bg_quaternary } else { 0L } }))
+            .ground(view::Live::By(fn() { if on() && !seg.is_ready() { comma_ui::colors().bg_quaternary } else { 0L } }))
             .says(view::Live::By(fn() { Some(view::said(view::Role::Tab, label=label(), selected=on())) }))
             .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
             .on_press(fn() { comma_ui::cause(fn() { uploads_tab.set(up) }) })
             let _ = words_node(b, label, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if on() || comma_ui::lit(b, fn() { true }) { c.text_primary } else { c.button_tertiary_fg } }, weight=comma_tokens::weight_medium)
           })
+          seg.register(if up { "upload" } else { "download" }, tab_btn)
         }
       })
       let _ = comma_ui::shell_icon_button_node(h, ic("XIcon"), fn() { msg("drive_transfers_close") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissTransfers)) })

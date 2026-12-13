@@ -109,6 +109,7 @@ pub struct Bridge {
   // The host's way to authorize & read location when toggling Settings › Privacy › Share location (`Bridge::on_location_share`).
   mut location_share_ask : Option[(Bool) -> Unit]
   mut location_sharing_seen : Bool
+  mut location_answers : Option[LocationAnswers]
   // The security check's page shown in the app's own web view (the desktop shell), not the browser.
   pub mut captcha_in_view : Bool
   // Home's Router chat: opened this session, the thread and unread count last given, the reply marked read, where
@@ -253,6 +254,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     card_location_ts: Map::new(),
     location_share_ask: None,
     location_sharing_seen: false,
+    location_answers: None,
     captcha_in_view: false,
     home_opened: false,
     home_seen: [],
@@ -766,6 +768,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.location_sharing_seen = ls
     self.model_do(comma_app_state::AppAction::LocationSharingLoaded(ls, false))
   }
+  self.follow_location_requests()
   let guest_avail = self.ports.core.guest_available()
   let is_guest = self.ports.core.is_guest()
   let guest_handoff = match session.phase {
@@ -1692,6 +1695,38 @@ pub fn chat_senders_of(rows : Array[comma_core::ChatRow], me : String, task : Bo
         out.push(comma_app_state::ChatSender::{ message: p.client_request_id, role: "self", actor: me, participant: "", name: "", platform: false, root: p.client_request_id })
       }
       comma_core::ChatRow::Draft(_) => ()
+    }
+  }
+  out
+}
+
+///|
+/// Source metadata (`platformSource` / `screenApp` / `clientSource`) for user messages shown in the thread.
+pub fn chat_sources_of(rows : Array[comma_core::ChatRow]) -> Array[comma_app_state::ChatSource] {
+  let out : Array[comma_app_state::ChatSource] = []
+  for r in rows {
+    match r {
+      comma_core::ChatRow::Message(msg) => {
+        if msg.is_hidden_in_chat() || !msg.is_effective_user() {
+          continue
+        }
+        let platform = msg.platform_source().unwrap_or("")
+        let (bid, name) = match msg.screen_app() {
+          Some(a) => (a.bundle_id, a.name)
+          None => ("", "")
+        }
+        let client_source = msg.client_source().unwrap_or("")
+        if platform != "" || (bid != "" && name != "") || client_source != "" {
+          out.push(comma_app_state::ChatSource::{
+            message: msg.message_id,
+            platform,
+            screen_app_bundle_id: bid,
+            screen_app_name: name,
+            client_source,
+          })
+        }
+      }
+      _ => ()
     }
   }
   out

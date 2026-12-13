@@ -67,6 +67,8 @@ export const TOPICS = {
   workspaceChat: { workspace: ["string", "def"] },
   /** The onboarding's apps step: the workspace's integrations, most-connected first. */
   onboardingApps: {},
+  /** Concrete starter tasks for empty Router chat (computer-discovered when Desktop reported context, else task-first starters). */
+  onboardingTasks: { workspace: ["string", "req"], locale: ["string", "def"] },
   /** A workspace's plugin catalog: `workspace`, or with none the one `prefer` names when it can have plugins, else the first that can. */
   plugins: { workspace: ["string", "def"], prefer: ["string", "def"] },
   /** An installed plugin's connections for this person, and an account confirmation under way. */
@@ -3224,6 +3226,47 @@ export type SlackPerson = {
 
 export type SlackDirectory = { channels: SlackChannel[]; people: SlackPerson[] };
 
+export interface OnboardingTaskRequiredPlugin {
+  id: string;
+  name: string;
+  brand: string;
+  installed: boolean;
+}
+
+export interface OnboardingTaskCard {
+  id: string;
+  title: string;
+  reason: string | null;
+  prompt: string;
+  brand: string;
+  requiredPlugins: OnboardingTaskRequiredPlugin[];
+}
+
+export interface OnboardingTasksValue {
+  source: "computer" | "starter";
+  deviceName: string | null;
+  observedAt: number | null;
+  tasks: OnboardingTaskCard[];
+}
+
+export interface OnboardingComputerContextInput {
+  workspace: string;
+  deviceName?: string | null;
+  platform?: "macos" | "windows" | "linux" | null;
+  installedApps?: string[];
+  activeRepos?: Array<{
+    name: string;
+    branch?: string | null;
+    remoteHost?: string | null;
+    updatedAt?: number | null;
+  }>;
+  recentDocs?: Array<{
+    name: string;
+    ext?: string | null;
+    updatedAt?: number | null;
+  }>;
+}
+
 /** A follow-up the person can send next (`chatSuggestions`): `label` names it, `prompt` is the message itself. */
 export interface ChatSuggestion {
   id: string;
@@ -4894,6 +4937,7 @@ export interface TopicValues {
   onboardingWorkspace: OnboardingWorkspace;
   workspaceChat: WorkspaceChatValue;
   onboardingApps: OnboardingPluginList;
+  onboardingTasks: OnboardingTasksValue | null;
   plugins: PluginsValue;
   pluginSources: PluginSourcesValue;
   pluginToolGroups: PluginToolGroupsValue;
@@ -6495,6 +6539,11 @@ export interface Calls {
   "recommendations.start": {
     params: { workspace: string; timezone?: string };
     result: null;
+  };
+  /** Reports privacy-safe desktop metadata so desktop and mobile onboarding can propose real tasks. */
+  "onboarding.reportComputerContext": {
+    params: OnboardingComputerContextInput;
+    result: { ok: boolean; observedAt: number | null };
   };
   /** Asks the server to generate a briefing now; `rateLimited` when the hourly budget refused it. */
   "recommendations.refresh": {
@@ -8523,6 +8572,11 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
   },
   plugins: { fields: { plugins: byId, categories: byId } },
   onboardingApps: { fields: { rows: byId } },
+  onboardingTasks: {
+    fields: {
+      tasks: { key: ["id"], item: { fields: { requiredPlugins: byId } } },
+    },
+  },
   tasks: { fields: { items: byId, workspaces: byId } },
   taskFeed: {
     fields: {

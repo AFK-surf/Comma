@@ -345,6 +345,8 @@ pub enum CoreCmd {
   // This device's position sent once for a location request (group, conversation, request, latitude, longitude, the
   // accuracy in metres when the device gave one).
   ShareRequestLocation(String, String, String, Double, Double, Option[Double])
+  // The account stream's automatic answer leaves the card free for the person to use.
+  AutoShareRequestLocation(comma_protocol::OwnLocationRequest, comma_protocol::ClientLocation)
   // A message's generated UI: (group, conversation, message, block index).
   LoadDynamicUi(String, String, String, Int)
   // --- Drive (drive.pion) ---
@@ -449,6 +451,12 @@ pub enum CoreCmd {
   // A chat shows the follow-ups of (group, conversation) after a message ("" none) in a locale; no longer shows them.
   ShowSuggestions(String, String, String, String)
   HideSuggestions(String, String)
+  // --- Task-first onboarding (onboarding_tasks.pion) ---
+  // A Router chat shows the onboarding tasks of (workspace, locale); no longer shows them; the desktop's computer
+  // context for a workspace (`onboarding.reportComputerContext`).
+  ShowOnboardingTasks(String, String)
+  HideOnboardingTasks(String, String)
+  ReportComputerContext(String, comma_protocol::ComputerContext)
   // --- Home's Routines (recommendations.pion) ---
   // Shown for a workspace ("" the current) on a time zone ("" none); no longer shown; Home shown again; the window
   // back; a refresh; a row handled or dismissed by its source (id, URL).

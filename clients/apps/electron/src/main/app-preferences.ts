@@ -35,6 +35,14 @@ const LAUNCH_AT_LOGIN_READBACK_MAX_AGE_MS = 30_000;
 
 export interface AppPreferencesPlatform {
   setOpenCommaShortcut?(shortcut: GlobalShortcutBinding): void;
+  setPointToAskShortcut?(
+    shortcut: GlobalShortcutBinding,
+    options?: { allowUnavailable?: boolean }
+  ): AppPreferences["pointToAskShortcutStatus"] | void;
+  restorePointToAskShortcut?(
+    shortcut: GlobalShortcutBinding,
+    status: AppPreferences["pointToAskShortcutStatus"]
+  ): void;
   /**
    * Holds the global shortcut that opens Quick Chat, or none; throws when the
    * OS refuses it. A double tap is the helper's and holds nothing here.
@@ -303,6 +311,23 @@ export class AppPreferencesService {
     });
   }
 
+  async setPointToAskShortcutStatus(
+    status: AppPreferences["pointToAskShortcutStatus"]
+  ) {
+    return this.#enqueue(async () => {
+      const previous = this.#preferences;
+      const next = appPreferencesSchema.parse({
+        ...previous,
+        pointToAskShortcutStatus: status,
+      });
+      if (samePreferenceValues(next, previous)) return this.state();
+      this.#preferences = withNextRevision(next, previous);
+      const snapshot = this.state();
+      this.#onStateChanged(snapshot);
+      return snapshot;
+    });
+  }
+
   /**
    * Publishes whether this Mac can run Quick Chat, which Settings offers with
    * its switch and shortcut. Like the readbacks it is never saved.
@@ -341,7 +366,10 @@ export class AppPreferencesService {
     return this.#enqueue(async () =>
       this.#preferences.clientSettings
         ? this.state()
-        : await this.#update({ clientSettings: initialSettings })
+        : await this.#update(
+            { clientSettings: initialSettings },
+            { initializing: true }
+          )
     );
   }
 
@@ -427,7 +455,7 @@ export class AppPreferencesService {
     return true;
   }
 
-  async #update(patch: AppPreferencesPatch) {
+  async #update(patch: AppPreferencesPatch, { initializing = false } = {}) {
     const previous = this.#preferences;
     const {
       clientSettings: clientSettingsPatch,
@@ -478,6 +506,10 @@ export class AppPreferencesService {
         previous.openCommaShortcutStatus === "unavailable"
       ) &&
       !(
+        clientSettingsPatch?.pointToAskShortcut !== undefined &&
+        previous.pointToAskShortcutStatus === "unavailable"
+      ) &&
+      !(
         clientSettingsPatch?.quickChatShortcut !== undefined &&
         previous.quickChatShortcutStatus === "unavailable"
       )
@@ -495,13 +527,49 @@ export class AppPreferencesService {
           .openCommaShortcut;
         const newShortcut = (next.clientSettings ?? defaultCommaClientSettings)
           .openCommaShortcut;
-        this.#platform.setOpenCommaShortcut(newShortcut);
+        try {
+          this.#platform.setOpenCommaShortcut(newShortcut);
+          next.openCommaShortcutStatus = newShortcut === null ? "unset" : "registered";
+        } catch (error) {
+          if (!initializing) throw error;
+          next.openCommaShortcutStatus = "unavailable";
+        }
         applied.push(async () =>
           this.#platform.setOpenCommaShortcut!(
             previous.openCommaShortcutStatus === "registered" ? oldShortcut : null
           )
         );
-        next.openCommaShortcutStatus = newShortcut === null ? "unset" : "registered";
+      }
+      if (
+        clientSettingsPatch?.pointToAskShortcut !== undefined &&
+        this.#platform.setPointToAskShortcut
+      ) {
+        const oldShortcut = (previous.clientSettings ?? defaultCommaClientSettings)
+          .pointToAskShortcut;
+        const newShortcut = (next.clientSettings ?? defaultCommaClientSettings)
+          .pointToAskShortcut;
+        let status: AppPreferences["pointToAskShortcutStatus"];
+        try {
+          status =
+            this.#platform.setPointToAskShortcut(newShortcut, {
+              allowUnavailable: initializing,
+            }) ?? undefined;
+        } catch (error) {
+          if (!initializing) throw error;
+          status = "unavailable";
+        }
+        applied.push(async () => {
+          if (this.#platform.restorePointToAskShortcut)
+            this.#platform.restorePointToAskShortcut(
+              oldShortcut,
+              previous.pointToAskShortcutStatus
+            );
+          else
+            this.#platform.setPointToAskShortcut!(
+              previous.pointToAskShortcutStatus === "registered" ? oldShortcut : null
+            );
+        });
+        next.pointToAskShortcutStatus = status;
       }
       if (
         this.#platform.setQuickChatShortcut &&
@@ -509,7 +577,8 @@ export class AppPreferencesService {
           (clientSettingsPatch?.quickChatShortcut !== undefined &&
             previous.quickChatShortcutStatus === "unavailable"))
       ) {
-        const chosen = clientSettingsPatch?.quickChatShortcut !== undefined;
+        const chosen =
+          !initializing && clientSettingsPatch?.quickChatShortcut !== undefined;
         next = this.#withQuickChatShortcut(previous, next, { force: true, chosen });
         applied.push(async () => {
           this.#platform.setQuickChatShortcut!(
@@ -745,6 +814,7 @@ function samePreferenceValues(left: AppPreferences, right: AppPreferences) {
   return (
     sameClientSettings(left.clientSettings, right.clientSettings) &&
     left.openCommaShortcutStatus === right.openCommaShortcutStatus &&
+    left.pointToAskShortcutStatus === right.pointToAskShortcutStatus &&
     left.quickChatShortcutStatus === right.quickChatShortcutStatus &&
     left.quickChatSupported === right.quickChatSupported &&
     left.airDropName === right.airDropName &&

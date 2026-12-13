@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Resolve one TestFlight release and reconcile Apple's upload on retry."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -44,9 +45,12 @@ def normalize_version(value):
 
 
 def asc(*args, timeout=120):
+    asc_env = os.environ.copy()
+    asc_env.pop("ASC_PRIVATE_KEY", None)
+    asc_env.pop("ASC_PRIVATE_KEY_PATH", None)
     try:
         result = subprocess.run(["asc", *args, "--output", "json"],
-                                capture_output=True, text=True, timeout=timeout)
+                                capture_output=True, text=True, timeout=timeout, env=asc_env)
     except subprocess.TimeoutExpired as error:
         raise ReleaseError(f"asc {' '.join(args[:3])} exceeded its time budget") from error
     if result.returncode:
@@ -394,11 +398,28 @@ def summary():
         print(text)
 
 
+def prepare_asc_credentials():
+    env("ASC_KEY_ID")
+    env("ASC_ISSUER_ID")
+    try:
+        pem = base64.b64decode(env("ASC_PRIVATE_KEY_B64"), validate=True).decode("utf-8")
+    except ValueError as error:
+        raise ReleaseError("ASC_PRIVATE_KEY_B64 must contain a Base64-encoded UTF-8 private key") from error
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # Actions masks the configured Base64 secret. Mask the decoded key as well.
+        for value in dict.fromkeys([pem, *pem.splitlines()]):
+            if value:
+                escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                print(f"::add-mask::{escaped}", flush=True)
+
+
 def main():
     commands = {"source-ref": source_ref, "resolve": resolve, "prepare-publish": prepare_publish,
                 "publish": publish, "summary": summary}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         raise ReleaseError("Use source-ref, resolve, prepare-publish, publish, or summary")
+    if sys.argv[1] in ("resolve", "prepare-publish", "publish"):
+        prepare_asc_credentials()
     commands[sys.argv[1]]()
 
 

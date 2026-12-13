@@ -282,15 +282,16 @@ fn sync_history_operation_label(e : comma_app_state::DriveSyncHistoryEntry) -> S
   }
 }
 
-fn sync_tab_button(parent : view::View, label : () -> String, active : () -> Bool, press : () -> Unit) -> Unit {
-  let _ = plain_button(parent, label, press, fn(b : view::View) {
+fn sync_tab_button(parent : view::View, label : () -> String, active : () -> Bool, press : () -> Unit, seg : comma_ui::SegmentedTrack, key : String) -> Unit {
+  let btn = plain_button(parent, label, press, fn(b : view::View) {
     let _ = b.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md))
-    .ground(view::Live::By(fn() { if active() { comma_ui::colors().bg_quaternary } else { 0L } }))
+    .ground(view::Live::By(fn() { if active() && !seg.is_ready() { comma_ui::colors().bg_quaternary } else { 0L } }))
     let _ = words_node(b, label, comma_tokens::type_small, fn() {
       let c = comma_ui::colors()
       if active() { c.text_primary } else { c.text_quaternary }
     }, weight=comma_tokens::weight_medium)
   })
+  seg.register(key, btn)
 }
 
 ///|
@@ -308,8 +309,14 @@ fn drive_sync_history_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
       // Tabs row
       let _ = b.box(fn(tabs : view::View) -> Unit {
         let _ = tabs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-        sync_tab_button(tabs, fn() { msg("drive_sync_history_tab_history") }, fn() { tab.get() == 0 }, fn() { comma_ui::cause(fn() { tab.set(0) }) })
-        sync_tab_button(tabs, fn() { msg("drive_sync_history_tab_failures") }, fn() { tab.get() == 1 }, fn() { comma_ui::cause(fn() { tab.set(1) }) })
+        let seg = comma_ui::segmented_indicator_node(
+          tabs,
+          fn() { if tab.get() == 0 { "history" } else { "failures" } },
+          fn() { comma_tokens::radius_md },
+          fn() { comma_ui::colors().bg_quaternary },
+        )
+        sync_tab_button(tabs, fn() { msg("drive_sync_history_tab_history") }, fn() { tab.get() == 0 }, fn() { comma_ui::cause(fn() { tab.set(0) }) }, seg, "history")
+        sync_tab_button(tabs, fn() { msg("drive_sync_history_tab_failures") }, fn() { tab.get() == 1 }, fn() { comma_ui::cause(fn() { tab.set(1) }) }, seg, "failures")
       })
       // Fixed-height bordered frame (`h-[420px]`)
       let _ = b.box(fn(frame : view::View) -> Unit {

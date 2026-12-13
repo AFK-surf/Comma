@@ -1,5 +1,5 @@
 // In-memory metadata only. T0 requires evidence of user intent. T1 may also rank passive observations.
-import { basename, extname, isAbsolute, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, sep } from "node:path";
 
 import type { MainClock } from "../clock";
 
@@ -28,6 +28,7 @@ export const HOT_POOL_MAX_PATH_BYTES = 512;
 export const HOT_POOL_MAX_NAME_BYTES = 160;
 export const HOT_POOL_MAX_EDGES = 5;
 export const HOT_POOL_MAX_EDGE_BYTES = 96;
+export const HOT_POOL_MAX_CONTEXT_BYTES = 160;
 const ENTRY_OVERHEAD_BYTES = 192;
 
 const EXCLUDED_SEGMENTS = new Set([
@@ -51,6 +52,7 @@ const EXCLUDED_DOWNLOAD_EXTENSIONS = new Set([
 export interface HotFileStat {
   inodeKey: string;
   mtimeMs: number;
+  size?: number;
 }
 
 export interface HotFile {
@@ -69,6 +71,7 @@ export interface HotFile {
   recommended: boolean;
   openedAtMs: number | null;
   modifiedAtMs: number | null;
+  context?: string | undefined;
 }
 
 export type HotFileRejection =
@@ -84,6 +87,8 @@ export interface HotFileAdmission {
   sourceEdge?: string | undefined;
   openedAtMs?: number | undefined;
   modifiedAtMs?: number | undefined;
+  context?: string | undefined;
+  allowedTempDir?: string | undefined;
 }
 
 function utf8Bytes(value: string) {
@@ -107,7 +112,12 @@ export function hotFileRejection(
   {
     homeDirectory,
     tmpDirectories,
-  }: { homeDirectory: string; tmpDirectories: readonly string[] }
+    allowedTempDir,
+  }: {
+    homeDirectory: string;
+    tmpDirectories: readonly string[];
+    allowedTempDir?: string;
+  }
 ): HotFileRejection | null {
   if (!isAbsolute(path)) return "not_absolute";
   const name = basename(path);
@@ -116,16 +126,29 @@ export function hotFileRejection(
     utf8Bytes(name) > HOT_POOL_MAX_NAME_BYTES
   )
     return "too_long";
+  const caches = `${homeDirectory}${sep}Library${sep}Caches`;
+  const clipOk =
+    allowedTempDir !== undefined &&
+    dirname(path) === allowedTempDir &&
+    extname(name).toLowerCase() === ".png";
   for (const root of [
     ...tmpDirectories,
     "/tmp",
     "/private/tmp",
     "/var/folders",
     "/private/var/folders",
-    `${homeDirectory}${sep}Library${sep}Caches`,
+    caches,
   ]) {
+    if (clipOk && root !== caches) continue;
     if (path === root || path.startsWith(`${root}${sep}`)) return "excluded_directory";
   }
+  if (
+    path.includes("/Library/Caches/") ||
+    (!clipOk &&
+      path.includes("/Library/Containers/") &&
+      (path.includes("/Data/tmp/") || path.includes("/Data/Temp/")))
+  )
+    return "excluded_directory";
   const segments = path.split(sep).filter(Boolean);
   const directories = segments.slice(0, -1);
   if (directories.some((segment) => EXCLUDED_SEGMENTS.has(segment)))
@@ -141,6 +164,7 @@ function entryBytes(entry: HotFile) {
     ENTRY_OVERHEAD_BYTES +
     utf8Bytes(entry.path) +
     utf8Bytes(entry.fileName) +
+    (entry.context ? utf8Bytes(entry.context) : 0) +
     entry.sourceEdges.reduce((sum, edge) => sum + utf8Bytes(edge), 0)
   );
 }
@@ -189,10 +213,13 @@ export class HotFilePool {
     sourceEdge,
     openedAtMs,
     modifiedAtMs,
+    context,
+    allowedTempDir,
   }: HotFileAdmission): HotFile | HotFileRejection {
     const rejection = hotFileRejection(path, {
       homeDirectory: this.#homeDirectory,
       tmpDirectories: this.#tmpDirectories,
+      ...(allowedTempDir !== undefined ? { allowedTempDir } : {}),
     });
     if (rejection) return rejection;
     const now = this.#clock.now();
@@ -233,6 +260,11 @@ export class HotFilePool {
       openedAtMs:
         opened === null ? previousOpen : Math.max(previousOpen ?? opened, opened),
       modifiedAtMs: modifiedAtMs ?? existing?.modifiedAtMs ?? null,
+      ...(context?.trim()
+        ? { context: clipBytes(context.trim(), HOT_POOL_MAX_CONTEXT_BYTES) }
+        : existing?.context
+          ? { context: existing.context }
+          : {}),
     };
     this.#insert(entry);
     return entry;
@@ -259,6 +291,16 @@ export class HotFilePool {
     if (stat) entry.modifiedAtMs = stat.mtimeMs;
   }
 
+  setContext(path: string, context: string): boolean {
+    const entry = this.#entries.get(path);
+    const clipped = entry ? clipBytes(context.trim(), HOT_POOL_MAX_CONTEXT_BYTES) : "";
+    if (!entry || !clipped) return false;
+    this.#bytes += utf8Bytes(clipped) - (entry.context ? utf8Bytes(entry.context) : 0);
+    entry.context = clipped;
+    this.#evictOverflow();
+    return true;
+  }
+
   markRecommended(path: string) {
     const entry = this.#entries.get(path);
     if (entry) entry.recommended = true;
@@ -276,6 +318,10 @@ export class HotFilePool {
   #insert(entry: HotFile) {
     this.#entries.set(entry.path, entry);
     this.#bytes += entryBytes(entry);
+    this.#evictOverflow();
+  }
+
+  #evictOverflow() {
     while (this.#entries.size > this.#maxEntries || this.#bytes > this.#maxBytes) {
       const oldest = this.#entries.keys().next();
       if (oldest.done) break;

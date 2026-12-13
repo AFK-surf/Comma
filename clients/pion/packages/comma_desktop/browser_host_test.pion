@@ -23,7 +23,12 @@ struct BrowserRig {
   sites : comma_host::SitePermissions
 }
 
-fn browser_rig(bridge? : comma_bridge::Bridge) -> BrowserRig {
+fn browser_rig(bridge? : comma_bridge::Bridge,
+  download_dir~ : () -> String = fn() { "/output" },
+  exists? : (String) -> Bool,
+  saved~ : (String, String) -> Unit = fn(_, _) { () },
+  downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv],
+) -> BrowserRig {
   let shown = signals::signal(0)
   let b = match bridge { Some(b) => b; None => signed_in_bridge() }
   let layer = comma_ui::Layer::new()
@@ -46,7 +51,10 @@ fn browser_rig(bridge? : comma_bridge::Bridge) -> BrowserRig {
       }
     })
   }, w=900.0, h=700.0)
-  install_surfaces(b, [])
+  match exists {
+    Some(f) => install_surfaces(b, [], download_dir~, exists=f, browser_saved=saved, browser_downloads?=downloads)
+    None => install_surfaces(b, [], download_dir~, browser_saved=saved, browser_downloads?=downloads)
+  }
   let sites = comma_host::SitePermissions::new()
   follow_site_permissions(sites)
   let port = match comma_app::browser_view() {
@@ -420,19 +428,364 @@ test "browser P1-298: an open dialog stays across the page's same-document navig
   rig.done()
 }
 
-test "browser: a download is handed to the system's browser, never anything but a web address" {
+test "browser downloads: safe leaves, numbered UTF-8 names, bounded disk conflicts" {
+  debug_assert(download_leaf("") == "download" && download_leaf(" ... ") == "download", "empty")
+  debug_assert(download_leaf("release..notes.pdf") == "release.notes.pdf" && download_leaf("a.....b. . ") == "a.b", "no double dots")
+  for name in ["CON.txt", "nul", "COM1", "Lpt9.tar.gz", "prn", "AUX", "conin$", "CONOUT$.txt", "com0", "LPT²", "con .txt"] {
+    debug_assert(download_leaf(name) == "_" + name, "device \{name}")
+  }
+  debug_assert(download_leaf("contact.txt") == "contact.txt", "ordinary stem")
+  let mut stem = ""
+  for _ in 0..<83 { stem = stem + "文" }
+  let cut = download_candidate(stem + "ab.txt", 2, ui::browser_download_name_max)
+  debug_assert(cut.length() == 254 && cut.ends_with("文 (2).txt") && bytes_to_valid_utf8(cut.to_bytes()) == Some(cut), "keep extension and whole characters")
+  debug_assert(available_download("C:\\Downloads", stem + ".txt", DesktopOs::Windows, fn(_) { false }) == Some(stem + ".txt"), "Windows counts the path in UTF-16 units")
+  debug_assert(download_candidate("a😀b.txt", 1, 6) == "a.txt", "no partial surrogate pair")
+  let taken : Array[String] = []
+  for expected in ["a.txt", "a (2).txt", "a (3).txt"] {
+    let next = available_download("/out", "a.txt", DesktopOs::Linux, fn(path) { taken.contains(path) })
+    debug_assert(next == Some(expected), "first free name \{expected}")
+    taken.push("/out/" + expected)
+  }
+  debug_assert(available_download("/out", "a.txt", DesktopOs::Linux, fn(_) { true }) == None, "no slots")
+  for os in [DesktopOs::MacOS, DesktopOs::Windows] {
+    debug_assert(download_key("A.txt", os) == download_key("a.TXT", os), "case-insensitive reservation")
+  }
+  debug_assert(download_key("A.txt", DesktopOs::Linux) != download_key("a.txt", DesktopOs::Linux), "case-sensitive reservation")
+}
+
+fn download_xs(count : Int) -> String {
+  let mut text = ""
+  for _ in 0..<count { text = text + "x" }
+  text
+}
+
+test "browser downloads: an early dot cannot exhaust the Windows path budget" {
+  let dir = "C:\\Users\\Administrator\\Downloads"
+  let name = "1. " + download_xs(177)
+  debug_assert(available_download(dir, name, DesktopOs::Windows, fn(_) { false }) == Some("1. " + download_xs(176)), "use all 179 units")
+}
+
+test "browser downloads: a long extension leaves room for the counter" {
+  let name = "a." + download_xs(252)
+  debug_assert(download_candidate(name, 2, 255) == "a." + download_xs(249) + " (2)", "keep the counter within 255 bytes")
+}
+
+test "browser downloads: a long extension cannot split the first character" {
+  let name = "😀." + download_xs(248)
+  debug_assert(download_candidate(name, 2, 255) == "😀." + download_xs(246) + " (2)", "keep the whole emoji")
+}
+
+test "browser downloads: a dangling link reserves its name" {
+  if desktop_os() != DesktopOs::Windows {
+    let dir = bi_make_temp_root("download")
+    let link = join_path(dir, "report.pdf")
+    debug_assert(al_link("missing-target", link), "make dangling link")
+    let rig = browser_rig(download_dir=fn() { dir })
+    let tab = rig.open("https://example.com/")
+    let id = rig.view(tab)
+    rig.t.browser_downloads(id, "data:,report", name="report.pdf")
+    rig.t.frame(ms=16.0)
+    let numbered = rig.t.views().contains("browser \{id} download save 1\n\{dir}\nreport (2).pdf")
+    rig.done()
+    debug_assert(native_unlink_ok(link) && native_rmdir_ok(dir), "remove temporary directory")
+    debug_assert(numbered, "skip dangling link")
+  }
+}
+
+fn BrowserRig::download_notice(self : BrowserRig) -> comma_app_state::Notice {
+  match self.b.model.ui.notice.get() {
+    Some(n) => n
+    None => abort("missing download notice")
+  }
+}
+
+test "browser downloads: blob, data and HTTPS stay in the web view and report the file saved" {
   let opened : Array[String] = []
   let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
   let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { opened.push(u) }, platform_now(), false))
-  let rig = browser_rig(bridge=b)
+  let (w, _ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let desk = DeskHost::new(b, w, "", script_book([], []))
+  let saved : Array[String] = []
+  let rig = browser_rig(bridge=b, exists=fn(_) { false }, saved=fn(dir, name) {
+    saved.push(name)
+    desk.saved_download(dir, name)
+  })
   let tab = rig.open("https://example.com/")
-  rig.t.browser_downloads(rig.view(tab), "https://example.com/report.zip", name="report.zip")
-  rig.t.frame(ms=16.0)
-  debug_assert(opened == ["https://example.com/report.zip"], "the system's browser has it")
-  browser_downloads(b, "blob:https://example.com/1")
-  browser_downloads(b, "data:text/plain,hi")
-  debug_assert(opened.length() == 1 && (match b.model.ui.notice.get() { Some(n) => n.title == "This file can't be downloaded here"; None => false }), "said, never opened")
+  let id = rig.view(tab)
+  let mut ask = 0
+  for url in ["blob:https://example.com/1", "data:text/plain,hi", "https://example.com/file"] {
+    ask += 1
+    let name = "report.\{ask}.txt"
+    rig.t.browser_downloads(id, url, name="report..\{ask}.txt")
+    rig.t.frame(ms=16.0)
+    debug_assert(rig.t.views().contains("browser \{id} download save \{ask}\n/output\n\{name}"), "save in the first frame")
+    debug_assert(saved.length() == ask - 1, "no early success")
+    rig.t.browser_says(id, "{\"download_event\":\{ask},\"state\":\"completed\"}")
+    rig.t.frame(ms=16.0)
+    let n = rig.download_notice()
+    debug_assert(saved.length() == ask && saved[ask - 1] == name && desk.last_download.get() == download_path("/output", name, desktop_os()), "menu path")
+    debug_assert(n.tone == comma_app_state::NoticeTone::NoticeDone && n.detail == name && browser_reserved.length() == 0, "reported and released")
+  }
+  debug_assert(opened.is_empty(), "no external browser")
   rig.done()
+}
+
+test "browser downloads: reservations span tabs with the same request ID and end on failure, cancellation or close" {
+  let rig = browser_rig(exists=fn(path) { last_part(path) == "a.txt" })
+  let first = rig.open("https://example.com/")
+  let a = rig.view(first)
+  rig.t.browser_downloads(a, "data:,one", name="a.txt")
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.t.views().contains("browser \{a} download save 1\n/output\na (2).txt"), "skip disk file")
+  rig.t.browser_says(a, "{\"download_event\":1,\"state\":\"progress\",\"progress\":500}")
+  rig.t.frame(ms=16.0)
+  let second = rig.open("https://example.org/")
+  let b = rig.view(second)
+  rig.t.browser_downloads(b, "data:,two", name="a.txt")
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.t.views().contains("browser \{b} download save 1\n/output\na (3).txt"), "skip pending file")
+  rig.t.browser_says(b, "{\"download_event\":1,\"state\":\"failed\",\"reason\":\"destination\"}")
+  rig.t.frame(ms=16.0)
+  let failure = rig.download_notice()
+  debug_assert(failure.tone == comma_app_state::NoticeTone::NoticeFailed && failure.detail == "a (3).txt" && browser_reserved.length() == 1, "only the second request failed")
+  rig.t.browser_downloads(b, "data:,retry", name="a.txt")
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.t.views().contains("browser \{b} download save 2\n/output\na (3).txt"), "reuse after failure")
+  rig.t.browser_says(b, "{\"download_event\":2,\"state\":\"cancelled\"}")
+  rig.t.frame(ms=16.0)
+  debug_assert(browser_reserved.length() == 1 && rig.download_notice().serial == failure.serial, "silent cancellation")
+  rig.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("page:\{first}")))
+  rig.t.frame(ms=16.0)
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.view(first) == 0 && browser_reserved.length() == 0, "closing the tab frees its names")
+  rig.done()
+}
+
+test "browser downloads: no canonical directory cancels immediately and reports failure" {
+  let rig = browser_rig(download_dir=fn() { "" })
+  let tab = rig.open("https://example.com/")
+  let id = rig.view(tab)
+  rig.t.browser_downloads(id, "blob:https://example.com/1", name="a.txt")
+  rig.t.frame(ms=16.0)
+  let n = rig.download_notice()
+  debug_assert(rig.t.browser_downloads_cancelled(id) == 1 && browser_reserved.length() == 0, "cancel with no reservation")
+  debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.detail == "", "no invented file name")
+  rig.done()
+}
+
+// The download worker's thread, played by the test: every destination asked of it so far resolved in "/output" (none
+// taken on disk), its answers left for the next frame. How many it took.
+fn serve_downloads(ctx : ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) -> Int {
+  let mut n = 0
+  while true {
+    match ctx.cmds.recv_timeout(0L) {
+      Ok(Some(pair)) => {
+        n += 1
+        browser_download_step(pair.1, fn(ev) { ctx.emit(ev) }, dir=fn() { "/output" }, exists=fn(_) { false })
+      }
+      _ => break
+    }
+  }
+  n
+}
+
+fn saves(rig : BrowserRig, view : Int) -> Array[String] {
+  let out : Array[String] = []
+  for l in rig.t.views() {
+    if l.starts_with("browser \{view} download save ") {
+      out.push(l)
+    }
+  }
+  out
+}
+
+test "browser downloads: the destination is resolved on the worker, answered on the frame after it returns" {
+  let (w, ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
+  let saved : Array[String] = []
+  let rig = browser_rig(downloads=w, saved=fn(_, name) { saved.push(name) })
+  let tab = rig.open("https://example.com/")
+  let id = rig.view(tab)
+  rig.t.browser_downloads(id, "data:,report", name="report.pdf")
+  rig.t.frame(ms=16.0)
+  rig.t.frame(ms=16.0)
+  debug_assert(saves(rig, id).length() == 0 && browser_reserved.length() == 0, "no answer before the worker's")
+  debug_assert(serve_downloads(ctx) == 1, "one destination asked")
+  rig.t.frame(ms=16.0)
+  debug_assert(saves(rig, id) == ["browser \{id} download save 1\n/output\nreport.pdf"], "saved where the worker said")
+  rig.t.browser_says(id, "{\"download_event\":1,\"state\":\"completed\"}")
+  rig.t.frame(ms=16.0)
+  let n = rig.download_notice()
+  debug_assert(n.tone == comma_app_state::NoticeTone::NoticeDone && n.detail == "report.pdf" && saved == ["report.pdf"] && browser_reserved.length() == 0, "reported and released")
+  rig.done()
+  w.close()
+}
+
+test "browser downloads: two tabs asking one name in one frame are resolved in turn and never share a leaf" {
+  let (w, ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
+  let rig = browser_rig(downloads=w)
+  let a = rig.view(rig.open("https://example.com/"))
+  let b = rig.view(rig.open("https://example.org/"))
+  rig.t.browser_downloads(a, "data:,one", name="report.pdf")
+  rig.t.browser_downloads(b, "data:,two", name="report.pdf")
+  rig.t.frame(ms=16.0)
+  debug_assert(serve_downloads(ctx) == 1, "one on the worker at a time")
+  rig.t.frame(ms=16.0)
+  debug_assert(saves(rig, a) == ["browser \{a} download save 1\n/output\nreport.pdf"] && saves(rig, b).length() == 0, "the first answered")
+  debug_assert(serve_downloads(ctx) == 1, "then the second sent, with the first's name reserved")
+  rig.t.frame(ms=16.0)
+  debug_assert(saves(rig, b) == ["browser \{b} download save 1\n/output\nreport (2).pdf"] && browser_reserved.length() == 2, "the second numbered")
+  rig.done()
+  w.close()
+}
+
+test "browser downloads: a tab closed while its destination is resolved gets no answer and reserves nothing; the next tab's goes on" {
+  let (w, ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
+  let rig = browser_rig(downloads=w)
+  let first = rig.open("https://example.com/")
+  let a = rig.view(first)
+  let b = rig.view(rig.open("https://example.org/"))
+  rig.t.browser_downloads(a, "data:,one", name="report.pdf")
+  rig.t.browser_downloads(b, "data:,two", name="report.pdf")
+  rig.t.frame(ms=16.0)
+  rig.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("page:\{first}")))
+  rig.t.frame(ms=16.0)
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.view(first) == 0, "the first tab's view closed")
+  debug_assert(serve_downloads(ctx) == 1, "the closed tab's ask was out")
+  rig.t.frame(ms=16.0)
+  debug_assert(saves(rig, a).length() == 0 && browser_reserved.length() == 0, "dropped, nothing reserved")
+  debug_assert(serve_downloads(ctx) == 1, "the next sent")
+  rig.t.frame(ms=16.0)
+  debug_assert(saves(rig, b) == ["browser \{b} download save 1\n/output\nreport.pdf"] && browser_reserved.length() == 1, "the open tab saved under the free name")
+  rig.done()
+  w.close()
+}
+
+test "browser downloads: a request cancelled while out or queued is never answered and leaves nothing" {
+  let (w, ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
+  let rig = browser_rig(downloads=w)
+  let id = rig.view(rig.open("https://example.com/"))
+  rig.t.browser_downloads(id, "data:,one", name="a.txt")
+  rig.t.browser_downloads(id, "data:,two", name="b.txt")
+  rig.t.frame(ms=16.0)
+  rig.t.browser_says(id, "{\"download_event\":2,\"state\":\"cancelled\"}")
+  rig.t.browser_says(id, "{\"download_event\":1,\"state\":\"cancelled\"}")
+  rig.t.frame(ms=16.0)
+  debug_assert(serve_downloads(ctx) == 1, "the first was out")
+  rig.t.frame(ms=16.0)
+  debug_assert(serve_downloads(ctx) == 0, "the queued one never sent")
+  debug_assert(saves(rig, id).length() == 0 && browser_reserved.length() == 0 && rig.t.browser_downloads_cancelled(id) == 0, "no answer, nothing reserved")
+  rig.t.browser_downloads(id, "data:,three", name="a.txt")
+  rig.t.frame(ms=16.0)
+  debug_assert(serve_downloads(ctx) == 1, "a later one sent")
+  rig.t.frame(ms=16.0)
+  debug_assert(saves(rig, id) == ["browser \{id} download save 3\n/output\na.txt"], "and answered")
+  rig.done()
+  w.close()
+}
+
+test "browser downloads: a tab closed in the frame its destination returns is closed first, never answered, and holds no name from the next" {
+  let (w, ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
+  let rig = browser_rig(downloads=w)
+  let first = rig.open("https://example.com/")
+  let a = rig.view(first)
+  let b = rig.view(rig.open("https://example.org/"))
+  rig.t.browser_downloads(a, "data:,one", name="report.pdf")
+  rig.t.browser_downloads(b, "data:,two", name="report.pdf")
+  rig.t.frame(ms=16.0)
+  rig.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("page:\{first}")))
+  debug_assert(serve_downloads(ctx) == 1, "the closed tab's destination back before its frame")
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.view(first) == 0 && saves(rig, a).length() == 0 && browser_reserved.length() == 0, "the view closed first: no answer, nothing reserved")
+  debug_assert(serve_downloads(ctx) == 1, "the next sent")
+  rig.t.frame(ms=16.0)
+  debug_assert(saves(rig, b) == ["browser \{b} download save 1\n/output\nreport.pdf"], "the next takes the free name")
+  rig.done()
+  w.close()
+}
+
+test "browser downloads: a request that fails while out or queued is reported, never answered, and leaves nothing" {
+  let (w, ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
+  let rig = browser_rig(downloads=w)
+  let id = rig.view(rig.open("https://example.com/"))
+  rig.t.browser_downloads(id, "data:,one", name="a.txt")
+  rig.t.browser_downloads(id, "data:,two", name="b.txt")
+  rig.t.frame(ms=16.0)
+  rig.t.browser_says(id, "{\"download_event\":2,\"state\":\"failed\",\"reason\":\"transfer\"}")
+  rig.t.frame(ms=16.0)
+  let queued = rig.download_notice()
+  debug_assert(queued.tone == comma_app_state::NoticeTone::NoticeFailed && queued.detail == "", "the queued one's failure told")
+  rig.t.browser_says(id, "{\"download_event\":1,\"state\":\"failed\",\"reason\":\"transfer\"}")
+  rig.t.frame(ms=16.0)
+  let out = rig.download_notice()
+  debug_assert(out.tone == comma_app_state::NoticeTone::NoticeFailed && out.serial != queued.serial, "the one out told too")
+  debug_assert(serve_downloads(ctx) == 1, "the first was out")
+  rig.t.frame(ms=16.0)
+  debug_assert(serve_downloads(ctx) == 0, "the queued one never sent")
+  debug_assert(saves(rig, id).length() == 0 && browser_reserved.length() == 0 && rig.download_notice().serial == out.serial, "no answer, nothing reserved, told once each")
+  rig.done()
+  w.close()
+}
+
+test "browser downloads: a destination resolved for the install before is dropped" {
+  let (w, ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
+  let rig = browser_rig(downloads=w)
+  let old = rig.view(rig.open("https://example.com/"))
+  rig.t.browser_downloads(old, "data:,one", name="report.pdf")
+  rig.t.frame(ms=16.0)
+  install_browser(rig.b, download_dir=fn() { "/output" }, downloads=w)
+  let id = rig.view(rig.open("https://example.org/"))
+  rig.t.browser_downloads(id, "data:,two", name="report.pdf")
+  rig.t.frame(ms=16.0)
+  debug_assert(serve_downloads(ctx) == 2, "the old ask and the new one")
+  rig.t.frame(ms=16.0)
+  debug_assert(saves(rig, old).length() == 0, "the old view never answered")
+  debug_assert(saves(rig, id) == ["browser \{id} download save 1\n/output\nreport.pdf"] && browser_reserved.length() == 1, "the new one answered once, its name free")
+  rig.done()
+  w.close()
+}
+
+test "browser downloads: a closed worker cancels each ask at once and reports it, never waiting" {
+  let (w, _ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
+  let rig = browser_rig(downloads=w)
+  w.close()
+  let id = rig.view(rig.open("https://example.com/"))
+  rig.t.browser_downloads(id, "data:,one", name="a.txt")
+  rig.t.frame(ms=16.0)
+  let n = rig.download_notice()
+  debug_assert(rig.t.browser_downloads_cancelled(id) == 1 && n.tone == comma_app_state::NoticeTone::NoticeFailed && browser_reserved.length() == 0, "cancelled and reported")
+  rig.t.browser_downloads(id, "data:,two", name="a.txt")
+  rig.t.frame(ms=16.0)
+  debug_assert(rig.t.browser_downloads_cancelled(id) == 2 && saves(rig, id).length() == 0, "the next is not stuck behind it")
+  rig.done()
+}
+
+test "browser downloads: a file on disk takes its name (the system's check, every desktop)" {
+  let dir = bi_make_temp_root("download-taken")
+  let taken = join_path(dir, "report.pdf")
+  bi_write_text(taken, "x")
+  let (w, ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
+  let rig = browser_rig(downloads=w)
+  let id = rig.view(rig.open("https://example.com/"))
+  rig.t.browser_downloads(id, "data:,report", name="report.pdf")
+  rig.t.frame(ms=16.0)
+  let mut sent = 0
+  while true {
+    match ctx.cmds.recv_timeout(0L) {
+      Ok(Some(pair)) => {
+        sent += 1
+        browser_download_step(pair.1, fn(ev) { ctx.emit(ev) }, dir=fn() { dir })
+      }
+      _ => break
+    }
+  }
+  rig.t.frame(ms=16.0)
+  let got = saves(rig, id)
+  rig.done()
+  w.close()
+  debug_assert(native_unlink_ok(taken) && native_rmdir_ok(dir), "remove temporary directory")
+  debug_assert(sent == 1 && got == ["browser \{id} download save 1\n\{dir}\nreport (2).pdf"], "skip the file on disk: \{got.join(" | ")}")
 }
 
 test "browser W24: the app reset closes the browser's pages and lets go of every partition it kept, the shared and the default too, before their names go (index.ts resetMain)" {

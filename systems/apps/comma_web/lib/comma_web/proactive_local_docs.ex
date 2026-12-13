@@ -31,40 +31,51 @@ defmodule CommaWeb.ProactiveLocalDocs do
     {:noreply, table}
   end
 
-  def stage(args, %{"local_docs" => [_ | _] = docs}) do
+  def stage(args, %{"local_docs" => [_ | _] = d}),
+    do: put_entry(args, {args["root_key"], args["evidence_rev"]}, d)
+
+  def stage(args, _), do: args
+
+  def stage_writing(args, %{"anchor_type" => "desktop_note"} = r),
+    do: put_entry(args, {:writing, args["root_key"], args["evidence_rev"]}, r)
+
+  def stage_writing(args, _), do: args
+
+  def take(read, %{"context_token" => t}) do
+    with {:ok, docs} <- pop_entry({read["root_key"], read["evidence_rev"], t}),
+         do: Map.put(read, "local_docs", docs),
+         else: (_ -> read)
+  end
+
+  def take(read, _), do: read
+
+  def take_writing(%{"root_key" => rk, "evidence_rev" => rev, "context_token" => t})
+      when is_binary(t), do: pop_entry({:writing, rk, rev, t})
+
+  def take_writing(_), do: :error
+
+  defp put_entry(args, prefix, value) do
     token = SystemsRuntime.Proc.uuid()
-    key = {args["root_key"], args["evidence_rev"], token}
+    key = Tuple.insert_at(prefix, tuple_size(prefix), token)
     expires = SystemsClock.monotonic_time(:millisecond) + @ttl
 
-    case SystemsRuntime.Server.call(__MODULE__, {:stage, key, expires, docs}, 500) do
-      :ok -> Map.put(args, "context_token", token)
-      :full -> args
-    end
+    if SystemsRuntime.Server.call(__MODULE__, {:stage, key, expires, value}, 500) == :ok,
+      do: Map.put(args, "context_token", token),
+      else: args
   catch
     :exit, _ -> args
   end
 
-  def stage(args, _), do: args
-
-  def take(read, %{"context_token" => token}) do
-    key = {read["root_key"], read["evidence_rev"], token}
-
-    case SystemsRuntime.Server.call(__MODULE__, {:take, key}, 500) do
-      [{_, expiry, docs, timer}] ->
-        SystemsClock.cancel_timer(timer)
-
-        if expiry > SystemsClock.monotonic_time(:millisecond),
-          do: Map.put(read, "local_docs", docs),
-          else: read
-
-      _ ->
-        read
+  defp pop_entry(key) do
+    with [{_, expiry, value, timer}] <- SystemsRuntime.Server.call(__MODULE__, {:take, key}, 500) do
+      SystemsClock.cancel_timer(timer)
+      if expiry > SystemsClock.monotonic_time(:millisecond), do: {:ok, value}, else: :error
+    else
+      _ -> :error
     end
   catch
-    :exit, _ -> read
+    :exit, _ -> :error
   end
-
-  def take(read, _), do: read
 
   def check_output(draft, %{"local_docs" => [_ | _] = docs} = read) do
     html = if draft[:artifact_kind] == "demo", do: draft.artifact_bytes

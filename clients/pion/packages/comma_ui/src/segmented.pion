@@ -1,0 +1,306 @@
+// Sliding active-state pill indicator for segmented controls and pill tab rows
+// (`clients/packages/ui/src/components/Button/SegmentedIndicator.tsx`, #7086 + #7356):
+// - Measures the active item relative to its track in untransformed track-local coordinates, accounting for cumulative
+//   ancestor/container scale (including small scales like `0.99` where `|rect - layout| <= 1`) and stripping the active
+//   button's own press scale.
+// - Snaps without motion on mount, resize, sibling label growth, and when reduced motion is enabled.
+// - Glides smoothly on selection changes over `--motion-duration-spatial-move` (`ms_spatial_move`, 200ms) with
+//   `--motion-easing-drawer` (`ease_drawer`), requesting 0 frames once settled at rest.
+
+import "comma_tokens"
+import "headless"
+import "hostapi"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Track-local bounds of the active segment pill.
+#derive(Eq)
+pub struct SegmentedRect {
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+}
+
+fn seg_same_rect(a : Option[SegmentedRect], b : SegmentedRect) -> Bool {
+  match a {
+    Some(r) =>
+      (r.x - b.x).abs() < 0.5 &&
+      (r.y - b.y).abs() < 0.5 &&
+      (r.w - b.w).abs() < 0.5 &&
+      (r.h - b.h).abs() < 0.5
+    None => false
+  }
+}
+
+fn seg_ancestor_scale_fits(rect_size : Double, layout_size : Double, scale : Double) -> Bool {
+  let tol = if scale > 1.0 { scale } else { 1.0 }
+  layout_size <= 0.0 || (rect_size - layout_size * scale).abs() <= tol
+}
+
+fn seg_resolve_container_scale(rect_size : Double, layout_size : Double, ancestor_scale : Double) -> Double {
+  let fallback = if layout_size > 0.0 && (rect_size - layout_size).abs() > 1.0 {
+    rect_size / layout_size
+  } else {
+    1.0
+  }
+  if ancestor_scale > 0.0 && (ancestor_scale - 1.0).abs() > 0.0001 && seg_ancestor_scale_fits(rect_size, layout_size, ancestor_scale) {
+    ancestor_scale
+  } else {
+    fallback
+  }
+}
+
+///|
+/// Compute the untransformed track-local bounds of `item_rect` inside `track_rect` (`SegmentedIndicator.tsx`
+/// `measureActiveItem`, #7086 + #7356):
+/// - Prefers explicit `ancestor_scale` when it differs from `1.0` and fits `track_layout` (handles small dialog
+///   entrance scales like `0.99` where `|rect - layout| <= 1`), falling back to `rect / layout` ratio otherwise while
+///   ignoring sub-pixel layout rounding (`<= 1px`).
+/// - Strips `item_scale` (e.g. button press scale around center) so the pill settles on the resting layout bounds.
+pub fn measure_segmented_rect(
+  track_rect : (Double, Double, Double, Double),
+  item_rect : (Double, Double, Double, Double),
+  ancestor_scale~ : (Double, Double) = (1.0, 1.0),
+  item_scale~ : (Double, Double) = (1.0, 1.0),
+  track_layout~ : Option[(Double, Double)] = None,
+) -> Option[SegmentedRect] {
+  let (tx, ty, tw, th) = track_rect
+  let (ix, iy, iw, ih) = item_rect
+  if tw <= 0.0 || th <= 0.0 || iw <= 0.0 || ih <= 0.0 {
+    return None
+  }
+  let (lw, lh) = match track_layout {
+    Some(sz) => sz
+    None => (0.0, 0.0)
+  }
+  let sx = seg_resolve_container_scale(tw, lw, ancestor_scale.0)
+  let sy = seg_resolve_container_scale(th, lh, ancestor_scale.1)
+  let isx = if item_scale.0 > 0.0 { item_scale.0 } else { 1.0 }
+  let isy = if item_scale.1 > 0.0 { item_scale.1 } else { 1.0 }
+  let w = iw / sx / isx
+  let h = ih / sy / isy
+  let origin_x = w * 0.5
+  let origin_y = h * 0.5
+  let x = (ix - tx) / sx - origin_x * (1.0 - isx)
+  let y = (iy - ty) / sy - origin_y * (1.0 - isy)
+  Some(SegmentedRect::{ x, y, w, h })
+}
+
+///|
+/// Handle for a segmented track's sliding indicator. Call `register(key, view)` for each segment button so the
+/// indicator tracks its layout bounds; read `is_ready()` so the active button suppresses its static background while
+/// the sliding pill is active behind it.
+pub struct SegmentedTrack {
+  items : Array[(String, view::View)]
+  ready : signals::Signal[Bool]
+  indicator : view::View
+}
+
+///|
+/// Register a segment button `v` under `key`.
+pub fn SegmentedTrack::register(self : SegmentedTrack, key : String, v : view::View) -> Unit {
+  self.items.push((key, v))
+}
+
+///|
+/// Whether the indicator has measured the active segment and is painted behind the buttons.
+pub fn SegmentedTrack::is_ready(self : SegmentedTrack) -> Bool {
+  self.ready.get()
+}
+
+///|
+/// The indicator's view node (for geometry assertions in tests).
+pub fn SegmentedTrack::indicator_view(self : SegmentedTrack) -> view::View {
+  self.indicator
+}
+
+///|
+/// Mount a sliding active-state pill inside `track` (before the segment buttons so it sits behind them in z-order).
+/// Snaps without motion on mount, resize, sibling reflow, and reduced motion; glides smoothly on selection changes.
+pub fn segmented_indicator_node(
+  track : view::View,
+  active : () -> String,
+  radius : () -> Double,
+  ground : () -> Int64,
+  edge? : () -> (Double, Int64),
+  shadow? : () -> Array[comma_tokens::ShadowLayer],
+  ancestor_scale~ : () -> (Double, Double) = fn() { (1.0, 1.0) },
+) -> SegmentedTrack {
+  let items : Array[(String, view::View)] = []
+  let ready : signals::Signal[Bool] = signals::signal(false)
+  let way_x = motion::NodeWay::new(0.0)
+  let way_y = motion::NodeWay::new(0.0)
+  let way_w = motion::NodeWay::new(0.0)
+  let way_h = motion::NodeWay::new(0.0)
+  let ind = track.box(fn(v : view::View) -> Unit {
+    let _ = v
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .points(view::Live::Is(false))
+    .offset(view::Live::By(fn() { (way_x.shown(v), way_y.shown(v)) }))
+    .width(view::Live::By(fn() { Some(way_w.shown(v)) }))
+    .height(view::Live::By(fn() { Some(way_h.shown(v)) }))
+    .alpha(view::Live::By(fn() { if ready.get() { 1.0 } else { 0.0 } }))
+    face(v, radius, ground, edge?=edge, shadow?=shadow)
+  })
+  let has_measured : signals::Ref[Bool] = signals::ref_new(false)
+  let last_key : signals::Ref[String] = signals::ref_new("")
+  let last_rect : signals::Ref[Option[SegmentedRect]] = signals::ref_new(None)
+  let hook : signals::Ref[Int] = signals::ref_new(-1)
+  let sync = fn() -> Unit {
+    if !track.alive() || !ind.alive() {
+      if hook.v >= 0 {
+        ui::remove_before_frame(hook.v)
+        hook.v = -1
+      }
+      return
+    }
+    let key = signals::untracked(active)
+    let mut found : Option[view::View] = None
+    for entry in items {
+      if entry.0 == key && entry.1.alive() {
+        found = Some(entry.1)
+        break
+      }
+    }
+    match found {
+      None => {
+        if has_measured.v {
+          has_measured.v = false
+          last_rect.v = None
+          ready.set(false)
+        }
+      }
+      Some(item) => {
+        let tr = track.rect()
+        let ir = item.rect()
+        if tr.2 <= 0.0 || tr.3 <= 0.0 || ir.2 <= 0.0 || ir.3 <= 0.0 {
+          // Layout not committed yet: measure on the next frame.
+          hostapi::request_frame()
+          return
+        }
+        let scale = signals::untracked(ancestor_scale)
+        let layout_sz = track.laid_size_told()
+        match measure_segmented_rect(tr, ir, ancestor_scale=scale, track_layout=layout_sz) {
+          None => ()
+          Some(rect) => {
+            let key_changed = has_measured.v && last_key.v != key
+            if !key_changed && has_measured.v && seg_same_rect(last_rect.v, rect) {
+              return
+            }
+            let animate = key_changed && !signals::untracked(fn() { ui::reduced_motion() })
+            if animate {
+              let spec = motion::tween_to(duration=comma_tokens::ms_spatial_move, ease=curve(comma_tokens::ease_drawer))
+              way_x.go(ind, rect.x, spec)
+              way_y.go(ind, rect.y, spec)
+              way_w.go(ind, rect.w, spec)
+              way_h.go(ind, rect.h, spec)
+            } else {
+              // Snap immediately (1ms tween or instant set): zero motion on mount/resize/reflow/reduced-motion.
+              let snap = motion::tween_to(duration=0.001, ease=curve(comma_tokens::ease_drawer))
+              way_x.go(ind, rect.x, snap)
+              way_y.go(ind, rect.y, snap)
+              way_w.go(ind, rect.w, snap)
+              way_h.go(ind, rect.h, snap)
+            }
+            last_key.v = key
+            last_rect.v = Some(rect)
+            has_measured.v = true
+            if !signals::untracked(fn() { ready.get() }) {
+              ready.set(true)
+            }
+          }
+        }
+      }
+    }
+  }
+  hook.v = ui::on_before_frame(sync)
+  let _ = track.owns(fn() {
+    if hook.v >= 0 {
+      ui::remove_before_frame(hook.v)
+      hook.v = -1
+    }
+  })
+  // Trigger a frame whenever the active key changes so `sync` runs immediately even if no other reactive prop changed.
+  track.reacts(active, fn(_k : String) -> Unit { hostapi::request_frame() }, at_start=false)
+  SegmentedTrack::{ items, ready, indicator: ind }
+}
+
+///|
+/// Comma's segmented `ButtonGroup` (`ButtonGroup.tsx` `variant="segmented"`, #7086): a track (`gap-xxs rounded-lg
+/// bg-quaternary p-xxs dark:bg-secondary`) with a single sliding active pill (`rounded-md bg-primary shadow-xs
+/// dark:bg-quaternary`) gliding behind the chosen item.
+pub fn segmented_button_group_node(
+  parent : view::View,
+  labels : Array[String],
+  chosen : signals::Signal[Int],
+  label~ : String = "",
+  ancestor_scale~ : () -> (Double, Double) = fn() { (1.0, 1.0) },
+) -> SegmentedTrack {
+  let track_ref : signals::Ref[Option[SegmentedTrack]] = signals::ref_new(None)
+  let _ = parent.box(fn(outer : view::View) -> Unit {
+    let _ = outer.row(view::Live::Is(true))
+    let _ = headless::radio_group(outer, fn() { label }, fn() { chosen.get() }, fn(i : Int) { cause(fn() { chosen.set(i) }) }, fn(g : view::View, rg : headless::RadioGroup[Int]) -> Unit {
+      let _ = g
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_xxs))
+      .padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
+      .radius(view::Live::Is(comma_tokens::radius_lg))
+      .shrink(view::Live::Is(0.0))
+      .ground(view::Live::By(fn() { let c = colors(); if is_dark() { c.bg_secondary } else { c.bg_quaternary } }))
+      let seg = segmented_indicator_node(
+        g,
+        fn() { chosen.get().to_string() },
+        fn() { comma_tokens::radius_md },
+        fn() { let c = colors(); if is_dark() { c.bg_quaternary } else { c.bg_primary } },
+        shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+        ancestor_scale~,
+      )
+      track_ref.v = Some(seg)
+      let mut i = 0
+      while i < labels.length() {
+        let at = i
+        let l = labels[at]
+        let btn = rg.item(g, fn() { at }, fn() { l }, fn(b : view::View, it : headless::RadioItem) -> Unit {
+          let on = fn() { it.chosen() }
+          let hand = eased_by(b, fn() { lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+          let _ = b
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .min_height(view::Live::Is(Some(tw(7.0))))
+          .padding(view::Live::Is((tw(3.0), tw(1.0), tw(3.0), tw(1.0))))
+          .radius(view::Live::Is(comma_tokens::radius_md))
+          .cursor(view::Live::By(fn() { interactive_cursor() }))
+          .ground(view::Live::By(fn() {
+            if on() && !seg.is_ready() {
+              let c = colors()
+              if is_dark() { c.bg_quaternary } else { c.bg_primary }
+            } else {
+              0L
+            }
+          }))
+          let _ = b.box(fn(w : view::View) -> Unit {
+            let _ = w
+            .words(view::Live::Is(l), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1))
+            .ink(view::Live::By(fn() {
+              let c = colors()
+              if on() { c.text_primary } else { mix(c.text_tertiary, hand.shown(b), c.text_primary) }
+            }))
+          })
+          ring_node(b, ink=focus_ink_gray())
+        })
+        seg.register(at.to_string(), btn)
+        i += 1
+      }
+    })
+  })
+  match track_ref.v {
+    Some(seg) => seg
+    None => SegmentedTrack::{ items: [], ready: signals::signal(false), indicator: parent }
+  }
+}

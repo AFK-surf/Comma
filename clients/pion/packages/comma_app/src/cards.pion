@@ -85,7 +85,7 @@ fn choice_row(parent : view::View, label : String, detail : String, recommended 
     }
   }, fn(v : view::View, _b : headless::Button) -> Unit {
     let hand = comma_ui::eased_by(v, fn() { comma_ui::lit(v, open) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
-    let _ = v.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+    let _ = v.row(view::Live::Is(true)).lines_up_first_line(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
     comma_ui::face(v, fn() { comma_tokens::radius_lg }, fn() {
       let c = comma_ui::colors()
       if picked() { c.bg_quaternary } else { comma_ui::mix(c.bg_secondary, hand.shown(v), c.bg_popup_secondary) }
@@ -94,7 +94,7 @@ fn choice_row(parent : view::View, label : String, detail : String, recommended 
     // (keyboard focus: the gray ring round its hairline, never the brand's (`:has(input:focus-visible)`))
     let _ = v.radius(view::Live::Is(comma_tokens::radius_lg)).ring(view::Live::By(fn() { if v.focus_shown() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
     let _ = v.box(fn(ind : view::View) -> Unit {
-      let _ = ind.margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+      let _ = ind.shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
       if multi {
         comma_ui::check_look(ind, picked, fn() { false }, fn() { !open() }, comma_ui::ControlSize::ControlSm)
       } else {
@@ -2159,12 +2159,13 @@ fn mac_app_item_card(parent : view::View, m : comma_app_state::AppModel, item : 
           })
         }
         "reminders" => {
-          // List-coloured circle; when completed, filled inner dot inside a thin gap (`mac-app-item.css:112-117`) + aria label.
+          // List-coloured circle aligned to the title's first line midpoint (`lines_up_first_line`);
+          // when completed, filled inner dot inside a thin gap (`mac-app-item.css:112-117`) + aria label.
+          let _ = body.lines_up_first_line(view::Live::Is(true))
           let _ = body.box(fn(chk : view::View) -> Unit {
             let _ = chk
               .width(view::Live::Is(Some(comma_tokens::space_xl)))
               .height(view::Live::Is(Some(comma_tokens::space_xl)))
-              .margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
               .shrink(view::Live::Is(0.0))
               .radius(view::Live::Is(comma_tokens::radius_full))
               .lines_up(view::Live::Is(Some(view::Along::Middle)))

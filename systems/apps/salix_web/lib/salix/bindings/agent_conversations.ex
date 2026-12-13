@@ -374,7 +374,10 @@ defmodule Salix.Bindings.AgentConversations do
   defp not_on_station(models, false), do: {:not_on_station, models}
 
   defp station_models(scope, device_id) do
-    case SalixEnv.Registry.get_device(scope.tenant_id, scope.group_id, device_id) do
+    device_group =
+      SalixEnv.StillfailDevices.owner_group(scope.tenant_id, scope.group_id, device_id)
+
+    case SalixEnv.Registry.get_device(scope.tenant_id, device_group, device_id) do
       {:ok, device} ->
         {get_in(device, ["meta", "capabilities", "task_models"]),
          get_in(device, ["meta", "device_kind"]) == "stillfail"}
@@ -635,18 +638,21 @@ defmodule Salix.Bindings.AgentConversations do
     with {:ok, station} <- requested_station(request) do
       cond do
         device_id != SalixStore.RuntimeIds.cloud_vm_device_id(scope.group_id) ->
+          device_group =
+            SalixEnv.StillfailDevices.owner_group(scope.tenant_id, scope.group_id, device_id)
+
           with :ok <-
                  SalixStore.ComputeStation.admit_device(
                    scope.tenant_id,
-                   scope.group_id,
+                   device_group,
                    device_id
                  ),
-               {:ok, device} <- device(scope, device_id),
+               {:ok, device} <- device(scope.tenant_id, device_group, device_id),
                :ok <- station_of_stillfail(device, station),
                {:ok, _device} <- connected_station(device),
                {:ok, _owner} <-
                  SalixEnv.StationConnection.authorize(
-                   SalixStore.ComputeStation.connection(scope.tenant_id, scope.group_id, device)
+                   SalixStore.ComputeStation.connection(scope.tenant_id, device_group, device)
                  ),
                do: {:ok, station_place(device_id, station)}
 
@@ -935,8 +941,8 @@ defmodule Salix.Bindings.AgentConversations do
     end
   end
 
-  defp device(scope, device_id) do
-    case SalixEnv.Registry.get_device(scope.tenant_id, scope.group_id, device_id) do
+  defp device(tenant_id, group_id, device_id) do
+    case SalixEnv.Registry.get_device(tenant_id, group_id, device_id) do
       {:ok, device} -> {:ok, device}
       {:error, _reason} -> {:error, :device_not_found}
     end

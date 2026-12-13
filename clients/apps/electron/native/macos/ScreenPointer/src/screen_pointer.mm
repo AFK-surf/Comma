@@ -3,6 +3,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <node_api.h>
 #include <cmath>
 #include <string>
@@ -12,6 +13,8 @@
 #include <condition_variable>
 #include <thread>
 #include <memory>
+#include "screen_pointer_bounds.h"
+extern "C" AXError _AXUIElementGetWindow(AXUIElementRef, CGWindowID *) __attribute__((weak_import));
 namespace {
 std::atomic_bool g_locked{true};
 void ObserveLock() {
@@ -31,9 +34,12 @@ bool IsLocked() {
   bool l = v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)v); CFRelease(d); return l;
 }
 bool IsSelf(pid_t pid, NSString *bid) { NSString *s = [[NSBundle mainBundle] bundleIdentifier]; return pid <= 0 || pid == getpid() || (s && bid && [bid isEqualToString:s]) || (bid && [bid hasPrefix:@"surf.comma."]); }
-NSArray *Read(AXUIElementRef el, NSArray *keys) {
+NSArray *Read(AXUIElementRef el, NSArray *keys, AXError *errOut = nullptr) {
   CFArrayRef values = nullptr;
-  if (!el || g_locked || AXUIElementCopyMultipleAttributeValues(el, (__bridge CFArrayRef)keys, 0, &values) != kAXErrorSuccess) return nil;
+  if (!el || g_locked) { if (errOut) *errOut = kAXErrorFailure; return nil; }
+  AXError err = AXUIElementCopyMultipleAttributeValues(el, (__bridge CFArrayRef)keys, 0, &values);
+  if (errOut) *errOut = err;
+  if (err != kAXErrorSuccess) return nil;
   NSArray *a = CFBridgingRelease(values);
   return a.count == keys.count ? a : nil;
 }
@@ -41,18 +47,23 @@ NSString *Text(id v) { return [v isKindOfClass:NSString.class] ? v : nil; }
 AXUIElementRef Element(id v) {
   return v && CFGetTypeID((__bridge CFTypeRef)v) == AXUIElementGetTypeID() ? (__bridge AXUIElementRef)v : nullptr;
 }
+bool OptionalEmpty(id v) {
+  if (v == NSNull.null) return true;
+  AXError err;
+  auto ax = (__bridge AXValueRef)v;
+  return ax && CFGetTypeID(ax) == AXValueGetTypeID() && AXValueGetValue(ax, kAXValueTypeAXError, &err) &&
+    (err == kAXErrorNoValue || err == kAXErrorAttributeUnsupported || err == kAXErrorNotImplemented);
+}
 bool Protected(NSArray *a) {
   NSString *role = Text(a[0]), *sub = Text(a[1]);
-  if (!role.length || [role containsString:@"Secure"] || [role containsString:@"Password"]) return true;
-  if (sub) return [sub containsString:@"Secure"] || [sub containsString:@"Password"];
-  if (a[1] == NSNull.null) return false;
-  AXError err;
-  auto v = (__bridge AXValueRef)a[1];
-  return !v || CFGetTypeID(v) != AXValueGetTypeID() || !AXValueGetValue(v, kAXValueTypeAXError, &err) ||
-    (err != kAXErrorNoValue && err != kAXErrorAttributeUnsupported);
+  if (!role.length || [role localizedCaseInsensitiveContainsString:@"Secure"] || [role localizedCaseInsensitiveContainsString:@"Password"]) return true;
+  if (sub) return [sub localizedCaseInsensitiveContainsString:@"Secure"] || [sub localizedCaseInsensitiveContainsString:@"Password"];
+  return !OptionalEmpty(a[1]);
 }
 bool Rect(NSArray *a, CGRect *out) {
-  auto p = (__bridge AXValueRef)a[3], s = (__bridge AXValueRef)a[4];
+  NSUInteger n = a.count;
+  if (n < 4) return false;
+  auto p = (__bridge AXValueRef)a[n - 2], s = (__bridge AXValueRef)a[n - 1];
   CGPoint pt; CGSize sz;
   if (!p || !s || CFGetTypeID(p) != AXValueGetTypeID() || CFGetTypeID(s) != AXValueGetTypeID() ||
       !AXValueGetValue(p,kAXValueTypeCGPoint,&pt) || !AXValueGetValue(s,kAXValueTypeCGSize,&sz) ||
@@ -64,37 +75,97 @@ NSArray *Children(AXUIElementRef el) {
   CFTypeRef v = nullptr;
   if (!el || g_locked) return nil;
   AXError err = AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &v);
-  if (err == kAXErrorNoValue || err == kAXErrorAttributeUnsupported) return @[];
+  if (err == kAXErrorNoValue || err == kAXErrorAttributeUnsupported || err == kAXErrorNotImplemented) return @[];
   id children = CFBridgingRelease(v);
   return err == kAXErrorSuccess && [children isKindOfClass:NSArray.class] ? children : nil;
+}
+bool IsScrollableRole(NSString *role) {
+  return [role isEqual:@"AXScrollArea"] || [role isEqual:@"AXTable"] || [role isEqual:@"AXOutline"] ||
+         [role isEqual:@"AXList"] || [role isEqual:@"AXBrowser"] || [role isEqual:@"AXGrid"] || [role isEqual:@"AXWebArea"];
+}
+bool VerifySafeSubtree(AXUIElementRef root, CGRect clip, bool &prot, std::string *reasonOut = nullptr) {
+  if (!root || g_locked) { prot = true; if (reasonOut) *reasonOut = g_locked ? "locked" : "ax_window_missing"; return false; }
+  NSArray *geom = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXPositionAttribute, (id)kAXSizeAttribute];
+  uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 350000000ULL;
+  std::vector<id> stack = {(__bridge id)root};
+  for (size_t visited = 0; !stack.empty();) {
+    if (g_locked) { prot = true; if (reasonOut) *reasonOut = "locked"; return false; }
+    if (++visited > 4096 || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) { if (reasonOut) *reasonOut = "subtree_budget"; return false; }
+    id cur = stack.back(); stack.pop_back();
+    AXUIElementRef el = Element(cur); if (!el) continue;
+    AXError readErr = kAXErrorSuccess;
+    NSArray *a = Read(el, geom, &readErr);
+    if (!a) {
+      if (visited > 1 && readErr == kAXErrorInvalidUIElement) continue;
+      prot = true; if (reasonOut) *reasonOut = "ax_protected"; return false;
+    }
+    if (CGRect nb = CGRectZero; Rect(a, &nb)) {
+      CGRect inter = CGRectIntersection(nb, clip);
+      if (CGRectIsNull(inter) || inter.size.width <= 0 || inter.size.height <= 0) continue;
+    }
+    if (Protected(a)) { prot = true; if (reasonOut) *reasonOut = "ax_protected"; return false; }
+    NSString *role = Text(a[0]);
+    if ([role isEqual:@"AXStaticText"] || [role isEqual:@"AXImage"]) continue;
+    id kids = nil;
+    if (IsScrollableRole(role)) {
+      CFTypeRef cv = nullptr; AXError ce = AXUIElementCopyAttributeValue(el, kAXVisibleChildrenAttribute, &cv);
+      if (ce == kAXErrorSuccess) kids = CFBridgingRelease(cv);
+      else if (cv) CFRelease(cv);
+      if (![kids isKindOfClass:NSArray.class]) kids = nil;
+    }
+    if (!kids) kids = Children(el);
+    if (!kids) { prot = true; if (reasonOut) *reasonOut = "ax_protected"; return false; }
+    for (id k in (NSArray *)kids) stack.push_back(k);
+  }
+  return true;
 }
 std::string TruncUtf8(std::string s, size_t maxB) { if (s.size() <= maxB) return s; size_t n = maxB; while (n > 0 && (((unsigned char)s[n]) & 0xC0) == 0x80) --n; s.resize(n); return s; }
 std::string Clean(NSString *s, size_t maxB) { if (!s) return ""; std::string raw([s UTF8String] ?: ""), out; out.reserve(std::min(raw.size(), maxB)); for (unsigned char c : raw) if (c != 0) out.push_back((char)c); return TruncUtf8(std::move(out), maxB); }
 // Only the serial picker thread touches these. Keep the original AX handles for restore.
-thread_local std::unordered_set<pid_t> manualAXChecked;
-thread_local std::vector<id> manualAXEnabled;
-void LazyManualAX(AXUIElementRef app, pid_t pid, NSString *bid) {
-  if (!app || !bid || manualAXChecked.count(pid)) return;
-  for (NSString *k in @[@"Chrome", @"Electron", @"Slack", @"Discord", @"Arc", @"Brave", @"VSCode", @"Linear"]) {
-    if (![bid containsString:k]) continue;
-    manualAXChecked.insert(pid);
-    CFTypeRef value = nullptr;
-    auto key = CFSTR("AXManualAccessibility");
-    AXError err = AXUIElementCopyAttributeValue(app, key, &value);
-    bool off = err == kAXErrorSuccess && value == kCFBooleanFalse;
-    if (value) CFRelease(value);
-    if (off && !g_locked && AXUIElementSetAttributeValue(app, key, kCFBooleanTrue) == kAXErrorSuccess)
-      manualAXEnabled.push_back((__bridge id)app);
-    return;
+thread_local std::unordered_set<pid_t> manualAXChecked, manualAXUnsupported, enhancedAXChecked;
+thread_local std::vector<std::pair<id, CFStringRef>> manualAXEnabled;
+void TryEnableAX(AXUIElementRef app, pid_t pid, const std::string &bid, CFStringRef key, std::unordered_set<pid_t> &checked, bool recordUnsupported) {
+  if (!app || checked.count(pid) || screen_pointer::IsPasswordManagerBundle(bid)) return;
+  checked.insert(pid);
+  CFTypeRef value = nullptr;
+  AXError err = AXUIElementCopyAttributeValue(app, key, &value);
+  if (err != kAXErrorSuccess && recordUnsupported) manualAXUnsupported.insert(pid);
+  bool off = err == kAXErrorSuccess && value == kCFBooleanFalse;
+  if (value) CFRelease(value);
+  if (off && !g_locked && AXUIElementSetAttributeValue(app, key, kCFBooleanTrue) == kAXErrorSuccess)
+    manualAXEnabled.push_back({(__bridge id)app, key});
+}
+void TryEnhancedAX(pid_t pid, const std::string &bid) {
+  if (!manualAXUnsupported.count(pid) || enhancedAXChecked.count(pid)) return;
+  if (AXUIElementRef app = AXUIElementCreateApplication(pid)) {
+    AXUIElementSetMessagingTimeout(app, 0.25f);
+    TryEnableAX(app, pid, bid, CFSTR("AXEnhancedUserInterface"), enhancedAXChecked, false);
+    CFRelease(app);
   }
 }
 void RestoreManualAX() {
-  for (id app : manualAXEnabled)
-    AXUIElementSetAttributeValue((__bridge AXUIElementRef)app, CFSTR("AXManualAccessibility"), kCFBooleanFalse);
+  for (auto &[app, key] : manualAXEnabled)
+    AXUIElementSetAttributeValue((__bridge AXUIElementRef)app, key, kCFBooleanFalse);
   manualAXEnabled.clear();
   manualAXChecked.clear();
+  manualAXUnsupported.clear();
+  enhancedAXChecked.clear();
 }
-struct Hit { bool same = false, found = false, prot = false, winOnly = false, canCrop = false; pid_t pid = 0; uint32_t wid = 0; CGRect b = CGRectZero; std::string bid, app, winT, role, title, val, sel, sum; std::vector<std::string> sibs; };
+struct Hit { bool same = false, found = false, prot = false, winOnly = false, canCrop = false, editable = false, hasSelection = false; pid_t pid = 0; uint32_t wid = 0; CGRect b = CGRectZero; std::string bid, app, winT, role, title, val, sel, sum, abortReason; std::vector<std::string> sibs; };
+struct FillResult { bool ok = false, clipboardRestored = false; std::string error; };
+bool IsAttrSettable(AXUIElementRef el, CFStringRef attr) {
+  if (!el || g_locked) return false;
+  Boolean settable = false;
+  return AXUIElementIsAttributeSettable(el, attr, &settable) == kAXErrorSuccess && settable;
+}
+bool CheckElementEditable(AXUIElementRef el, NSString *role, NSString *subrole, bool prot, bool winOnly, const std::string &bid) {
+  if (!el || prot || winOnly || g_locked || screen_pointer::IsPasswordManagerBundle(bid)) return false;
+  std::string r = role ? (role.UTF8String ?: "") : "";
+  std::string sr = subrole ? (subrole.UTF8String ?: "") : "";
+  bool valSet = IsAttrSettable(el, kAXValueAttribute);
+  bool selSet = IsAttrSettable(el, kAXSelectedTextAttribute);
+  return screen_pointer::IsEditableTarget(r, sr, valSet, selSet, prot, winOnly, bid);
+}
 NSString *AppIcon(NSRunningApplication *app) {
   static NSCache<NSString *, NSString *> *cache = [NSCache new];
   NSString *key = app.bundleIdentifier;
@@ -120,21 +191,45 @@ NSString *AppIcon(NSRunningApplication *app) {
 // Only the serial worker owns the z-order table and the last hover reference.
 struct Picker {
   std::vector<Hit> windows;
+  std::vector<screen_pointer::WindowLayer> layers;
   uint64_t expires = 0;
   id last = nil;
+  id fillTarget = nil;
+  pid_t fillPid = 0;
+  uint32_t fillWid = 0;
+  bool fillHadSelection = false;
+  bool fillHasSelectionRange = false;
+  long long fillSelLocation = 0;
+  long long fillSelLength = 0;
   uint32_t wid = 0;
+  CGRect bounds = CGRectZero;
+  void clearFillTarget() {
+    fillTarget = nil;
+    fillPid = 0;
+    fillWid = 0;
+    fillHadSelection = false;
+    fillHasSelectionRange = false;
+    fillSelLocation = 0;
+    fillSelLength = 0;
+  }
   void refresh() {
-    windows.clear(); last = nil;
+    windows.clear(); layers.clear(); last = nil; clearFillTarget();
     expires = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 500000000;
     NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
     for (NSDictionary *d in list) {
       Hit h;
       h.pid = [d[(id)kCGWindowOwnerPID] intValue];
-      if ([d[(id)kCGWindowLayer] intValue] || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)d[(id)kCGWindowBounds], &h.b)) continue;
+      NSNumber *alpha = d[(id)kCGWindowAlpha];
+      double a = alpha ? [alpha doubleValue] : 1.0;
+      if (h.pid <= 0 || [d[(id)kCGWindowLayer] intValue] || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)d[(id)kCGWindowBounds], &h.b) ||
+          !screen_pointer::IsVisibleWindow(h.b, a)) continue;
       NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:h.pid];
-      if (IsSelf(h.pid, app.bundleIdentifier)) continue;
+      bool selfWin = IsSelf(h.pid, app.bundleIdentifier);
+      layers.push_back({h.b, a, selfWin});
+      if (selfWin) { Hit occ; occ.b = h.b; windows.push_back(std::move(occ)); continue; }
       h.found = h.winOnly = true; h.wid = [d[(id)kCGWindowNumber] unsignedIntValue];
       h.bid = Clean(app.bundleIdentifier ?: @"unknown", 128);
+      h.winT = Clean(d[(id)kCGWindowName], 256);
       h.sum = h.app = Clean(app.localizedName ?: d[(id)kCGWindowOwnerName] ?: @"App", 128);
       windows.push_back(std::move(h));
     }
@@ -156,51 +251,64 @@ Hit DoHit(double x, double y, const Selection *selection = nullptr) {
   Hit r, win;
   if (g_locked) { r.prot = true; return r; }
   if (selection || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= picker.expires) picker.refresh();
-  for (auto &w : picker.windows) if (CGRectContainsPoint(w.b, {x,y})) { win = w; break; }
+  int idx = screen_pointer::PickTopWindow(picker.layers.data(), picker.layers.size(), {x, y});
+  if (idx >= 0) win = picker.windows[idx];
   id previous = picker.last;
   picker.last = nil;
   if (!win.found || (selection && (selection->pid != win.pid || selection->wid != win.wid))) return r;
   AXUIElementRef app = AXUIElementCreateApplication(win.pid), raw = nullptr;
-  LazyManualAX(app, win.pid, [NSString stringWithUTF8String:win.bid.c_str()]);
+  if (app) AXUIElementSetMessagingTimeout(app, 0.25f);
+  TryEnableAX(app, win.pid, win.bid, CFSTR("AXManualAccessibility"), manualAXChecked, true);
   AXError e = app ? AXUIElementCopyElementAtPosition(app, x, y, &raw) : kAXErrorFailure;
   if (app) CFRelease(app);
   id leaf = CFBridgingRelease(raw);
-  if (e != kAXErrorSuccess || !leaf) return win;
-  if (!selection && previous && picker.wid == win.wid && CFEqual(raw, (__bridge CFTypeRef)previous)) {
+  if (e != kAXErrorSuccess || !leaf) { if (!selection) TryEnhancedAX(win.pid, win.bid); return win; }
+  if (!selection && previous && picker.wid == win.wid && CGRectContainsPoint(picker.bounds, {x, y}) && CFEqual(raw, (__bridge CFTypeRef)previous)) {
     picker.last = previous; r.same = true; return r;
   }
   // Validate the path to the application before asking for any text.
   NSArray *guard = @[(id)kAXRoleAttribute,(id)kAXSubroleAttribute,(id)kAXParentAttribute];
   NSArray *geometry = [guard arrayByAddingObjectsFromArray:@[(id)kAXPositionAttribute,(id)kAXSizeAttribute]];
-  id current = leaf, block = leaf, parent = nil, window = nil;
+  id current = leaf, block = leaf, parent = nil, window = nil, editableEl = nil;
   NSString *role = nil;
-  bool safe = false, climbing = true, hasBounds = false;
-  for (int depth = 0; depth < 12 && Element(current); ++depth) {
-    NSArray *a = Read(Element(current), climbing ? geometry : guard);
-    if (Protected(a)) { if (!depth) hasBounds = Rect(a,&r.b); break; }
+  bool safe = false;
+  screen_pointer::ClimbState climb;
+  for (int depth = 0; depth < 128 && Element(current); ++depth) {
+    NSArray *a = Read(Element(current), climb.climbing ? geometry : guard);
+    if (Protected(a)) { if (!depth) climb.hasBounds = Rect(a,&climb.bounds); break; }
     NSString *name = a[0];
     if ([name isEqual:@"AXApplication"]) { safe = true; break; }
     if ([name isEqual:@"AXWindow"]) window = current;
-    if (climbing) {
+    if (selection && !window && !editableEl) {
+      NSString *sub = Text(a[1]);
+      std::string nameStr = name.UTF8String ?: "";
+      std::string subStr = sub ? (sub.UTF8String ?: "") : "";
+      if (depth == 0 || screen_pointer::IsEditableRole(nameStr, subStr) || [name isEqual:@"AXWebArea"]) {
+        if (CheckElementEditable(Element(current), name, sub, false, false, win.bid)) editableEl = current;
+      }
+    }
+    if (climb.climbing) {
       CGRect b;
       bool bounded = Rect(a,&b);
-      if (!depth || (bounded && b.size.width <= 1200 && b.size.height <= 900 &&
-          [@[@"AXRow",@"AXCell",@"AXGroup",@"AXListItem"] containsObject:name])) {
-        role = name; block = current; parent = a[2]; hasBounds = bounded;
-        if (bounded) r.b = b;
-      } else climbing = false;
-      if (depth == 4) climbing = false;
+      if (screen_pointer::EvalClimbStep(depth, name.UTF8String ?: "", bounded, b, win.b, {x, y}, climb)) {
+        role = name; block = current; parent = a[2];
+      }
     }
+    if ([name isEqual:@"AXWindow"] && OptionalEmpty(a[2])) { safe = true; break; }
     current = a[2];
   }
   if (!safe || g_locked) {
     win.prot = true;
-    if (hasBounds) { win.b = r.b; win.winOnly = false; }
+    if (climb.hasBounds) { win.b = climb.bounds; win.winOnly = false; }
     return win;
   }
-  if (!hasBounds || [role isEqual:@"AXWindow"]) return win;
+  CGWindowID axw = 0;
+  if (_AXUIElementGetWindow && (_AXUIElementGetWindow(Element(leaf), &axw) != kAXErrorSuccess || axw != win.wid)) return win;
+  if (!climb.hasBounds || [role isEqual:@"AXWindow"]) { if (!selection) TryEnhancedAX(win.pid, win.bid); return win; }
+  r.b = climb.bounds;
   if (selection && (selection->windowOnly || !selection->matches(r.b))) return {};
   r.found = true; r.pid = win.pid; r.wid = win.wid; r.bid = win.bid; r.app = win.app;
+  r.editable = selection && editableEl != nil && !r.prot && !r.winOnly && !screen_pointer::IsPasswordManagerBundle(r.bid);
   NSArray *content = @[(id)kAXTitleAttribute,(id)kAXDescriptionAttribute,(id)kAXValueAttribute];
   NSArray *selected = @[(id)kAXSelectedTextAttribute];
   bool direct = block == leaf;
@@ -208,13 +316,42 @@ Hit DoHit(double x, double y, const Selection *selection = nullptr) {
   if (!text) return {};
   r.role = Clean(role,64); r.title = Clean(Text(text[0]) ?: Text(text[1]),512); r.val = Clean(Text(text[2]),4096);
   r.sum = !r.title.empty() ? TruncUtf8(r.title, 120) : (!r.val.empty() ? TruncUtf8(r.val, 120) : r.app);
-  if (!selection) { picker.last = leaf; picker.wid = win.wid; return r; }
+  if (!selection) {
+    picker.last = leaf; picker.wid = win.wid; picker.bounds = r.b; return r;
+  }
   r.sel = Clean(Text(direct ? text[3] : Read(raw, selected)[0]),2048);
+  if (r.sel.empty() && editableEl && Element(editableEl) != raw) {
+    NSArray *selRead = Read(Element(editableEl), selected);
+    r.sel = Clean(Text(selRead[0]), 2048);
+  }
+  r.hasSelection = r.editable && !r.sel.empty();
+  if (r.editable) {
+    picker.fillTarget = editableEl;
+    picker.fillPid = r.pid;
+    picker.fillWid = r.wid;
+    picker.fillHadSelection = r.hasSelection;
+    picker.fillHasSelectionRange = false;
+    picker.fillSelLocation = 0;
+    picker.fillSelLength = 0;
+    NSArray *rangeRead = Read(Element(editableEl), @[(id)kAXSelectedTextRangeAttribute]);
+    if (rangeRead) {
+      auto rangeVal = (__bridge AXValueRef)rangeRead[0];
+      CFRange range = CFRangeMake(0, 0);
+      if (rangeVal && CFGetTypeID(rangeVal) == AXValueGetTypeID() &&
+          AXValueGetValue(rangeVal, kAXValueTypeCFRange, &range)) {
+        picker.fillHasSelectionRange = true;
+        picker.fillSelLocation = range.location;
+        picker.fillSelLength = range.length;
+      }
+    }
+  } else {
+    picker.clearFillTarget();
+  }
   if (window) r.winT = Clean(Text(Read(Element(window), @[(id)kAXTitleAttribute])[0]),256);
-  NSArray *children = direct ? Children(raw) : nil;
-  r.canCrop = children && children.count <= 20;
-  if (r.canCrop) for (id child in children)
-    if (Protected(Read(Element(child),guard))) { r.canCrop = false; break; }
+  bool subtreeProt = false;
+  r.canCrop = !r.winOnly && !g_locked && !screen_pointer::IsPasswordManagerBundle(r.bid) &&
+              screen_pointer::RegionOccludedBy(picker.layers.data(), picker.layers.size(), (size_t)idx, r.b) < 0 &&
+              VerifySafeSubtree(Element(block), r.b, subtreeProt);
   NSArray *siblings = Children(Element(parent));
   for (NSUInteger i = 0; i < MIN(siblings.count,20); ++i) {
     auto el = Element(siblings[i]);
@@ -229,11 +366,437 @@ Hit DoHit(double x, double y, const Selection *selection = nullptr) {
   while (est() > 16384) { if (!r.sibs.empty()) r.sibs.pop_back(); else if (!r.val.empty()) r.val = TruncUtf8(r.val, r.val.size() / 2); else break; }
   return r;
 }
-std::string CropPng(uint32_t wid, CGRect b) {
-  if (!wid || !CGPreflightScreenCaptureAccess()) return "";
-  CGImageRef img = CGWindowListCreateImage(b, kCGWindowListOptionIncludingWindow, wid, kCGWindowImageBoundsIgnoreFraming); if (!img) return "";
+CGImageRef CaptureWithScreenCaptureKit(uint32_t wid, CGRect b) {
+  if (@available(macOS 14.0, *)) {
+    if (!NSClassFromString(@"SCShareableContent") || !NSClassFromString(@"SCScreenshotManager")) return nullptr;
+    struct WinState { std::mutex m; bool done = false; SCWindow *win = nil; };
+    auto ws = std::make_shared<WinState>();
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content, NSError *err) {
+      std::lock_guard lock(ws->m);
+      if (ws->done) return;
+      if (!err && content) for (SCWindow *w in content.windows) if (w.windowID == wid) { ws->win = w; break; }
+      dispatch_semaphore_signal(sem);
+    }];
+    bool timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC))) != 0;
+    SCWindow *target = nil;
+    { std::lock_guard lock(ws->m); ws->done = true; target = ws->win; ws->win = nil; }
+    if (timedOut || !target || g_locked) return nullptr;
+    CGRect wf = target.frame;
+    CGRect local = CGRectIntersection(CGRectMake(b.origin.x - wf.origin.x, b.origin.y - wf.origin.y, b.size.width, b.size.height),
+                                      CGRectMake(0, 0, wf.size.width, wf.size.height));
+    if (CGRectIsNull(local) || local.size.width < 1 || local.size.height < 1) return nullptr;
+    double scale = 1.0; CGDirectDisplayID did = 0; uint32_t dc = 0;
+    if (CGGetDisplaysWithRect(b, 1, &did, &dc) == kCGErrorSuccess && dc > 0) {
+      if (CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did)) {
+        size_t pw = CGDisplayModeGetPixelWidth(mode), lw = CGDisplayModeGetWidth(mode);
+        if (lw > 0 && pw > 0) scale = std::clamp((double)pw / (double)lw, 1.0, 2.0);
+        CGDisplayModeRelease(mode);
+      }
+    }
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+    cfg.sourceRect = local;
+    cfg.width = std::max<size_t>(1, (size_t)std::llround(local.size.width * scale));
+    cfg.height = std::max<size_t>(1, (size_t)std::llround(local.size.height * scale));
+    cfg.showsCursor = NO;
+    struct ImgState { std::mutex m; bool done = false; CGImageRef img = nullptr; };
+    auto is = std::make_shared<ImgState>();
+    dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
+    [SCScreenshotManager captureImageWithFilter:filter configuration:cfg completionHandler:^(CGImageRef img, NSError *err) {
+      std::lock_guard lock(is->m);
+      if (is->done) return;
+      if (!err && img) is->img = CGImageRetain(img);
+      dispatch_semaphore_signal(capSem);
+    }];
+    bool capTimedOut = dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC))) != 0;
+    CGImageRef captured = nullptr;
+    { std::lock_guard lock(is->m); is->done = true; captured = is->img; is->img = nullptr; }
+    if (capTimedOut || g_locked) { if (captured) CGImageRelease(captured); return nullptr; }
+    return captured;
+  }
+  return nullptr;
+}
+std::string CropPng(uint32_t wid, CGRect b, std::string *reasonOut = nullptr) {
+  if (!wid) { if (reasonOut) *reasonOut = "crop_failed"; return ""; }
+  if (!CGPreflightScreenCaptureAccess()) { if (reasonOut) *reasonOut = "no_screen_recording"; return ""; }
+  CGImageRef img = CGWindowListCreateImage(b, kCGWindowListOptionIncludingWindow, wid, kCGWindowImageBoundsIgnoreFraming);
+  if (!img) img = CaptureWithScreenCaptureKit(wid, b);
+  if (!img || g_locked) {
+    if (img) CGImageRelease(img);
+    if (reasonOut) *reasonOut = g_locked ? "locked" : "crop_failed";
+    return "";
+  }
   NSMutableData *d = [NSMutableData data]; if (CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)d, CFSTR("public.png"), 1, nullptr)) { CGImageDestinationAddImage(dst, img, nullptr); CGImageDestinationFinalize(dst); CFRelease(dst); }
-  CGImageRelease(img); return (d.length > 0 && d.length <= 4 * 1024 * 1024) ? std::string([[d base64EncodedStringWithOptions:0] UTF8String] ?: "") : "";
+  CGImageRelease(img);
+  if (d.length > 0 && d.length <= 4 * 1024 * 1024) return std::string([[d base64EncodedStringWithOptions:0] UTF8String] ?: "");
+  if (reasonOut) *reasonOut = "crop_failed";
+  return "";
+}
+bool WindowVisibleForPid(pid_t pid, uint32_t wid) {
+  NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid));
+  for (NSDictionary *d in list) {
+    if ([d[(id)kCGWindowNumber] unsignedIntValue] != wid) continue;
+    if ([d[(id)kCGWindowOwnerPID] intValue] != pid) return false;
+    NSNumber *onscreen = d[(id)kCGWindowIsOnscreen];
+    if (onscreen && ![onscreen boolValue]) return false;
+    CGRect b = CGRectZero;
+    if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)d[(id)kCGWindowBounds], &b)) return false;
+    NSNumber *alpha = d[(id)kCGWindowAlpha];
+    double a = alpha ? [alpha doubleValue] : 1.0;
+    return screen_pointer::IsVisibleWindow(b, a);
+  }
+  return false;
+}
+bool FocusedWindowMatches(AXUIElementRef appAx, uint32_t expectedWid) {
+  if (!appAx || !_AXUIElementGetWindow) return false;
+  for (CFStringRef attr : {kAXFocusedWindowAttribute, kAXMainWindowAttribute}) {
+    CFTypeRef rawWin = nullptr;
+    if (AXUIElementCopyAttributeValue(appAx, attr, &rawWin) == kAXErrorSuccess && rawWin) {
+      id winObj = CFBridgingRelease(rawWin);
+      CGWindowID axw = 0;
+      if (Element(winObj) && _AXUIElementGetWindow(Element(winObj), &axw) == kAXErrorSuccess) {
+        return axw == expectedWid;
+      }
+    }
+  }
+  return false;
+}
+bool ReadElementBounds(AXUIElementRef el, CGRect *out) {
+  if (!el || g_locked) return false;
+  NSArray *a = Read(el, @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXPositionAttribute, (id)kAXSizeAttribute]);
+  return a && Rect(a, out);
+}
+screen_pointer::EditableAxSnapshot CaptureEditableAxSnapshot(AXUIElementRef el) {
+  screen_pointer::EditableAxSnapshot snap;
+  if (!el || g_locked) return snap;
+  NSArray *a = Read(el, @[(id)kAXNumberOfCharactersAttribute, (id)kAXSelectedTextRangeAttribute, (id)kAXValueAttribute]);
+  if (!a) return snap;
+  if ([a[0] isKindOfClass:NSNumber.class]) {
+    snap.hasCharCount = true;
+    snap.charCount = [(NSNumber *)a[0] longLongValue];
+  }
+  auto rangeVal = (__bridge AXValueRef)a[1];
+  CFRange range = CFRangeMake(0, 0);
+  if (rangeVal && CFGetTypeID(rangeVal) == AXValueGetTypeID() &&
+      AXValueGetValue(rangeVal, kAXValueTypeCFRange, &range)) {
+    snap.hasSelectionRange = true;
+    snap.selLocation = range.location;
+    snap.selLength = range.length;
+  }
+  if (NSString *val = Text(a[2])) {
+    std::string utf8(val.UTF8String ?: "");
+    snap.hasValue = true;
+    snap.valueLen = utf8.size();
+    snap.valueHash = screen_pointer::Fnv1a64(utf8);
+  }
+  snap.readable = snap.hasCharCount || snap.hasSelectionRange || snap.hasValue;
+  return snap;
+}
+bool VerifyFocusedElementEditable(AXUIElementRef appAx, uint32_t expectedWid, CGRect expectedBounds,
+                                  const std::string &bid, std::string &errorOut, id *editableOut) {
+  if (editableOut) *editableOut = nil;
+  CFTypeRef rawFocused = nullptr;
+  AXError err = AXUIElementCopyAttributeValue(appAx, kAXFocusedUIElementAttribute, &rawFocused);
+  id focused = CFBridgingRelease(rawFocused);
+  if (err != kAXErrorSuccess || !Element(focused)) {
+    errorOut = "target_not_editable";
+    return false;
+  }
+  if (_AXUIElementGetWindow) {
+    CGWindowID axw = 0;
+    if (_AXUIElementGetWindow(Element(focused), &axw) == kAXErrorSuccess && axw != expectedWid) {
+      errorOut = "window_changed";
+      return false;
+    }
+  }
+  NSArray *guard = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXParentAttribute];
+  id cur = focused, editableEl = nil;
+  bool safe = false, hitWindow = false;
+  for (int depth = 0; depth < 128 && Element(cur); ++depth) {
+    NSArray *a = Read(Element(cur), guard);
+    if (!a || Protected(a)) {
+      errorOut = "protected_target";
+      return false;
+    }
+    NSString *name = a[0];
+    if ([name isEqual:@"AXApplication"]) { safe = true; break; }
+    if ([name isEqual:@"AXWindow"]) hitWindow = true;
+    if (!hitWindow && !editableEl) {
+      NSString *sub = Text(a[1]);
+      std::string nameStr = name.UTF8String ?: "";
+      std::string subStr = sub ? (sub.UTF8String ?: "") : "";
+      if (depth == 0 || screen_pointer::IsEditableRole(nameStr, subStr) || [name isEqual:@"AXWebArea"]) {
+        if (CheckElementEditable(Element(cur), name, sub, false, false, bid)) editableEl = cur;
+      }
+    }
+    if ([name isEqual:@"AXWindow"] && OptionalEmpty(a[2])) { safe = true; break; }
+    cur = a[2];
+  }
+  if (!safe || g_locked) {
+    errorOut = g_locked ? "locked" : "protected_target";
+    return false;
+  }
+  if (!editableEl) {
+    errorOut = "target_not_editable";
+    return false;
+  }
+  CGRect focusedRect = CGRectZero, editableRect = CGRectZero;
+  bool boundsMatch =
+      (ReadElementBounds(Element(focused), &focusedRect) &&
+       screen_pointer::FocusedBoundsMatchesTarget(focusedRect, expectedBounds)) ||
+      (Element(editableEl) != Element(focused) &&
+       ReadElementBounds(Element(editableEl), &editableRect) &&
+       screen_pointer::FocusedBoundsMatchesTarget(editableRect, expectedBounds));
+  if (!boundsMatch) {
+    errorOut = "target_not_editable";
+    return false;
+  }
+  if (editableOut) *editableOut = editableEl;
+  return true;
+}
+bool TryFocusPickedTarget(AXUIElementRef appAx, pid_t pid, uint32_t expectedWid, CGRect expectedBounds) {
+  id candidate = nil;
+  if (picker.fillPid == pid && picker.fillWid == expectedWid && Element(picker.fillTarget)) {
+    candidate = picker.fillTarget;
+  } else if (expectedBounds.size.width > 1.0 && expectedBounds.size.height > 1.0) {
+    AXUIElementRef raw = nullptr;
+    if (AXUIElementCopyElementAtPosition(appAx, CGRectGetMidX(expectedBounds), CGRectGetMidY(expectedBounds), &raw) == kAXErrorSuccess && raw) {
+      candidate = CFBridgingRelease(raw);
+    }
+  }
+  if (!Element(candidate)) return false;
+  if (_AXUIElementGetWindow) {
+    CGWindowID axw = 0;
+    if (_AXUIElementGetWindow(Element(candidate), &axw) != kAXErrorSuccess || axw != expectedWid) return false;
+  }
+  NSArray *a = Read(Element(candidate), @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute]);
+  if (!a || Protected(a)) return false;
+  return AXUIElementSetAttributeValue(Element(candidate), kAXFocusedAttribute, kCFBooleanTrue) == kAXErrorSuccess;
+}
+struct SavedPasteboardItem {
+  std::vector<std::pair<NSString *, NSData *>> entries;
+};
+void RestorePasteboardItems(NSPasteboard *pb, const std::vector<SavedPasteboardItem> &saved) {
+  NSMutableArray<NSPasteboardItem *> *restored = [NSMutableArray arrayWithCapacity:saved.size()];
+  for (const auto &s : saved) {
+    NSPasteboardItem *item = [NSPasteboardItem new];
+    for (const auto &[type, data] : s.entries) {
+      [item setData:data forType:type];
+    }
+    [restored addObject:item];
+  }
+  [pb clearContents];
+  if (restored.count > 0) [pb writeObjects:restored];
+}
+FillResult DoFillBack(pid_t pid, uint32_t wid, CGRect expectedBounds, const std::string &text) {
+  if (g_locked || IsLocked()) { g_locked = true; return {false, false, "locked"}; }
+  if (!AXIsProcessTrusted()) return {false, false, "no_accessibility"};
+  if (pid <= 0 || wid == 0 || text.empty()) return {false, false, "target_not_editable"};
+  NSRunningApplication *runningApp = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+  if (!runningApp || runningApp.isTerminated) return {false, false, "app_not_found"};
+  std::string bid = Clean(runningApp.bundleIdentifier ?: @"", 128);
+  if (IsSelf(pid, runningApp.bundleIdentifier) || screen_pointer::IsPasswordManagerBundle(bid)) {
+    return {false, false, "protected_target"};
+  }
+  if (!WindowVisibleForPid(pid, wid)) return {false, false, "window_changed"};
+
+  // Snapshot clipboard before touching focus or pasteboard (fail closed on sensitive/oversized content).
+  NSPasteboard *pb = [NSPasteboard generalPasteboard];
+  NSInteger initialCount = pb.changeCount;
+  NSArray<NSPasteboardItem *> *items = pb.pasteboardItems ?: @[];
+  for (NSPasteboardItem *item in items) {
+    for (NSPasteboardType type in item.types) {
+      std::string t = type.UTF8String ?: "";
+      if (screen_pointer::IsSensitivePasteboardType(t)) {
+        return {false, false, "clipboard_sensitive"};
+      }
+    }
+  }
+  std::vector<SavedPasteboardItem> saved;
+  saved.reserve(items.count);
+  size_t totalBytes = 0;
+  for (NSPasteboardItem *item in items) {
+    SavedPasteboardItem s;
+    for (NSPasteboardType type in item.types) {
+      NSData *data = [item dataForType:type];
+      if (!data) continue;
+      totalBytes += data.length;
+      if (totalBytes > screen_pointer::kMaxClipboardSnapshotBytes) {
+        return {false, false, "clipboard_too_large"};
+      }
+      s.entries.push_back({[type copy], [data copy]});
+    }
+    if (!s.entries.empty()) saved.push_back(std::move(s));
+  }
+  if (pb.changeCount != initialCount) return {false, false, "clipboard_changed"};
+
+  // Activate the original target app and wait up to 400 ms for it to become frontmost.
+  if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
+    [runningApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    for (int i = 0; i < 20; ++i) {
+      if (g_locked || IsLocked()) { g_locked = true; return {false, false, "locked"}; }
+      if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+  if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
+    return {false, false, "app_not_frontmost"};
+  }
+
+  AXUIElementRef appAx = AXUIElementCreateApplication(pid);
+  if (!appAx) return {false, false, "app_not_found"};
+  AXUIElementSetMessagingTimeout(appAx, 0.25f);
+  bool windowOk = FocusedWindowMatches(appAx, wid);
+  if (!windowOk) {
+    CFRelease(appAx);
+    return {false, false, "window_changed"};
+  }
+  std::string focusErr;
+  id verifiedEditable = nil;
+  bool refocused = false;
+  bool editableOk = VerifyFocusedElementEditable(appAx, wid, expectedBounds, bid, focusErr, &verifiedEditable);
+  if (!editableOk && focusErr == "target_not_editable" && TryFocusPickedTarget(appAx, pid, wid, expectedBounds)) {
+    refocused = true;
+    for (int i = 0; i < 6; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      if (g_locked || IsLocked()) { g_locked = true; CFRelease(appAx); return {false, false, "locked"}; }
+      editableOk = VerifyFocusedElementEditable(appAx, wid, expectedBounds, bid, focusErr, &verifiedEditable);
+      if (editableOk) break;
+    }
+  }
+  if (!editableOk || !Element(verifiedEditable)) {
+    CFRelease(appAx);
+    return {false, false, focusErr.empty() ? "target_not_editable" : focusErr};
+  }
+
+  // Capture lightweight AX snapshot before paste to verify refocus selection safety and confirm mutation after ⌘V.
+  screen_pointer::EditableAxSnapshot beforeSnap = CaptureEditableAxSnapshot(Element(verifiedEditable));
+  if (!beforeSnap.readable) {
+    CFRelease(appAx);
+    return {false, false, "target_not_editable"};
+  }
+  if (refocused) {
+    const bool hasSavedTarget = picker.fillPid == pid && picker.fillWid == wid;
+    if (!hasSavedTarget ||
+        !screen_pointer::RefocusedSelectionSafe(
+            picker.fillHadSelection,
+            picker.fillHasSelectionRange,
+            picker.fillSelLocation,
+            picker.fillSelLength,
+            beforeSnap.hasSelectionRange,
+            beforeSnap.selLocation,
+            beforeSnap.selLength)) {
+      CFRelease(appAx);
+      return {false, false, "target_not_editable"};
+    }
+  }
+
+  // Last check before writing clipboard.
+  if (g_locked || IsLocked()) {
+    g_locked = true;
+    CFRelease(appAx);
+    return {false, false, "locked"};
+  }
+  if (pb.changeCount != initialCount) {
+    CFRelease(appAx);
+    return {false, false, "clipboard_changed"};
+  }
+  if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
+    CFRelease(appAx);
+    return {false, false, "app_not_frontmost"};
+  }
+
+  NSInteger cleared = [pb clearContents];
+  if (cleared != initialCount + 1) {
+    CFRelease(appAx);
+    return {false, false, "clipboard_changed"};
+  }
+  NSString *nsText = [[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSUTF8StringEncoding];
+  BOOL wrote = NO;
+  if (nsText != nil) {
+    NSPasteboardItem *tempItem = [NSPasteboardItem new];
+    [tempItem setString:nsText forType:NSPasteboardTypeString];
+    [tempItem setData:[NSData data] forType:@"org.nspasteboard.TransientType"];
+    [tempItem setData:[NSData data] forType:@"org.nspasteboard.AutoGeneratedType"];
+    wrote = [pb writeObjects:@[tempItem]];
+  }
+  if (!wrote) {
+    if (screen_pointer::CanRestoreClipboard(cleared, pb.changeCount)) {
+      RestorePasteboardItems(pb, saved);
+    }
+    CFRelease(appAx);
+    return {false, false, "write_failed"};
+  }
+  NSInteger writtenCount = pb.changeCount;
+  if (writtenCount != cleared) {
+    CFRelease(appAx);
+    return {false, false, "clipboard_changed"};
+  }
+
+  // Final TOCTOU check immediately before posting ⌘V (never Enter/Return).
+  if (g_locked || IsLocked() ||
+      NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid ||
+      !FocusedWindowMatches(appAx, wid)) {
+    bool locked = g_locked || IsLocked();
+    if (locked) g_locked = true;
+    if (screen_pointer::CanRestoreClipboard(writtenCount, pb.changeCount)) {
+      RestorePasteboardItems(pb, saved);
+    }
+    CFRelease(appAx);
+    return {false, false, locked ? "locked" : "window_changed"};
+  }
+  if (pb.changeCount != writtenCount) {
+    CFRelease(appAx);
+    return {false, false, "clipboard_changed"};
+  }
+
+  constexpr CGKeyCode kAnsiVKeyCode = 9;
+  CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+  CGEventRef down = CGEventCreateKeyboardEvent(source, kAnsiVKeyCode, true);
+  CGEventRef up = CGEventCreateKeyboardEvent(source, kAnsiVKeyCode, false);
+  if (source) CFRelease(source);
+  if (!down || !up) {
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    if (screen_pointer::CanRestoreClipboard(writtenCount, pb.changeCount)) {
+      RestorePasteboardItems(pb, saved);
+    }
+    CFRelease(appAx);
+    return {false, false, "paste_failed"};
+  }
+  CGEventSetFlags(down, kCGEventFlagMaskCommand);
+  CGEventSetFlags(up, kCGEventFlagMaskCommand);
+  CGEventPostToPid(pid, down);
+  CGEventPostToPid(pid, up);
+  CFRelease(down);
+  CFRelease(up);
+
+  // Poll AX snapshot on the same verified element up to 1500 ms (matching safe-paste-and-toctou.ts
+  // DRAFT_CONFIRM_WINDOW_MS) to confirm the paste actually mutated the target before restoring the clipboard.
+  const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1500000000ULL;
+  bool mutated = false;
+  while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    screen_pointer::EditableAxSnapshot afterSnap = CaptureEditableAxSnapshot(Element(verifiedEditable));
+    if (screen_pointer::DidPasteMutateTarget(beforeSnap, afterSnap)) {
+      mutated = true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(45));
+      break;
+    }
+    if (pb.changeCount != writtenCount || g_locked || IsLocked()) break;
+  }
+  CFRelease(appAx);
+
+  bool restored = false;
+  if (screen_pointer::CanRestoreClipboard(writtenCount, pb.changeCount)) {
+    RestorePasteboardItems(pb, saved);
+    restored = true;
+  }
+  if (!mutated) {
+    return {false, restored, "paste_failed"};
+  }
+  return {true, restored, ""};
 }
 void SStr(napi_env e, napi_value o, const char *k, const std::string &v) { if (!v.empty()) { napi_value x; napi_create_string_utf8(e, v.c_str(), v.size(), &x); napi_set_named_property(e, o, k, x); } }
 void SNum(napi_env e, napi_value o, const char *k, double v) { napi_value x; napi_create_double(e, v, &x); napi_set_named_property(e, o, k, x); }
@@ -243,10 +806,15 @@ struct Request {
   uint64_t generation;
   napi_deferred deferred;
   double v[8] = {};
-  bool snapshot = false, windowOnly = false;
+  bool snapshot = false, region = false, windowOnly = false, fillBack = false;
   Hit result;
-  std::string icon, png;
+  FillResult fillResult;
+  std::string icon, png, fillText;
   void run() {
+    if (fillBack) {
+      fillResult = DoFillBack((pid_t)v[0], (uint32_t)v[1], CGRectMake(v[2], v[3], v[4], v[5]), fillText);
+      return;
+    }
     if (!snapshot) {
       result = DoHit(v[0],v[1]);
       if (result.found && result.bid != icon && !g_locked) {
@@ -255,21 +823,90 @@ struct Request {
       } else icon.clear();
       return;
     }
-    Selection selection{(pid_t)v[2],(uint32_t)v[3],CGRectMake(v[4],v[5],v[6],v[7]),windowOnly};
-    if (IsLocked()) { g_locked = true; return; }
+    if (IsLocked()) { g_locked = true; result.abortReason = "locked"; return; }
     auto &r = result;
+    if (region) {
+      if (!AXIsProcessTrusted()) { r.prot = true; r.abortReason = "no_accessibility"; return; }
+      picker.refresh();
+      CGRect drag = CGRectMake(v[0], v[1], v[2], v[3]), clipped = CGRectZero;
+      int idx = screen_pointer::PickTopWindow(picker.layers.data(), picker.layers.size(), {CGRectGetMidX(drag), CGRectGetMidY(drag)});
+      if (idx < 0 || !picker.windows[idx].found) { r.abortReason = "no_window"; return; }
+      Hit win = picker.windows[idx];
+      if (screen_pointer::IsPasswordManagerBundle(win.bid)) { r.prot = true; r.abortReason = "password_manager"; return; }
+      if (!screen_pointer::ClipRegionBounds(drag, win.b, &clipped)) { r.abortReason = "bounds_invalid"; return; }
+      if (int occ = screen_pointer::RegionOccludedBy(picker.layers.data(), picker.layers.size(), (size_t)idx, clipped); occ >= 0) {
+        if (!picker.layers[occ].isSelf && screen_pointer::IsPasswordManagerBundle(picker.windows[occ].bid)) { r.prot = true; r.abortReason = "password_manager"; }
+        else r.abortReason = "occluded";
+        return;
+      }
+      AXUIElementRef app = AXUIElementCreateApplication(win.pid);
+      if (!app) { r.prot = true; r.abortReason = "ax_window_missing"; return; }
+      AXUIElementSetMessagingTimeout(app, 0.25f);
+      TryEnableAX(app, win.pid, win.bid, CFSTR("AXManualAccessibility"), manualAXChecked, true);
+      NSArray *guard = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXParentAttribute];
+      double ix = std::min(4.0, clipped.size.width * 0.25), iy = std::min(4.0, clipped.size.height * 0.25);
+      CGPoint pts[5] = {{CGRectGetMidX(clipped), CGRectGetMidY(clipped)}, {CGRectGetMinX(clipped) + ix, CGRectGetMinY(clipped) + iy}, {CGRectGetMaxX(clipped) - ix, CGRectGetMinY(clipped) + iy}, {CGRectGetMinX(clipped) + ix, CGRectGetMaxY(clipped) - iy}, {CGRectGetMaxX(clipped) - ix, CGRectGetMaxY(clipped) - iy}};
+      id axWin = nil;
+      auto verifyOk = [&]() -> bool {
+        for (CGPoint pt : pts) {
+          AXUIElementRef raw = nullptr; AXError e = AXUIElementCopyElementAtPosition(app, pt.x, pt.y, &raw);
+          id leaf = CFBridgingRelease(raw);
+          if (e == kAXErrorAPIDisabled) { r.prot = true; r.abortReason = "ax_protected"; return false; }
+          if (e != kAXErrorSuccess || !leaf) continue;
+          if (CGWindowID axw = 0; _AXUIElementGetWindow && _AXUIElementGetWindow(Element(leaf), &axw) == kAXErrorSuccess && axw != win.wid) {
+            r.abortReason = "occluded"; return false;
+          }
+          id cur = leaf; bool safe = false;
+          for (int depth = 0; depth < 128 && Element(cur); ++depth) {
+            NSArray *a = Read(Element(cur), guard); if (!a || Protected(a)) { r.prot = true; r.abortReason = "ax_protected"; return false; }
+            if ([a[0] isEqual:@"AXWindow"] && !axWin) {
+              CGWindowID wId = 0;
+              if (!_AXUIElementGetWindow || (_AXUIElementGetWindow(Element(cur), &wId) == kAXErrorSuccess && wId == win.wid)) axWin = cur;
+            }
+            if ([a[0] isEqual:@"AXApplication"] || ([a[0] isEqual:@"AXWindow"] && OptionalEmpty(a[2]))) { safe = true; break; }
+            cur = a[2];
+          }
+          if (!safe || g_locked) { r.prot = true; r.abortReason = g_locked ? "locked" : "ax_protected"; return false; }
+        }
+        if (!axWin) {
+          CFTypeRef ws = nullptr;
+          if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &ws) == kAXErrorSuccess)
+            if (id list = CFBridgingRelease(ws); [list isKindOfClass:NSArray.class]) for (id w in (NSArray *)list)
+              if (CGWindowID axw = 0; _AXUIElementGetWindow && _AXUIElementGetWindow(Element(w), &axw) == kAXErrorSuccess && axw == win.wid) { axWin = w; break; }
+        }
+        if (!axWin) { r.abortReason = "ax_window_missing"; return false; }
+        return VerifySafeSubtree(Element(axWin), clipped, r.prot, &r.abortReason);
+      };
+      bool safe = verifyOk(); CFRelease(app);
+      if (!safe || IsLocked()) { if (IsLocked()) { g_locked = true; r.abortReason = "locked"; } return; }
+      r = std::move(win); r.winOnly = false; r.role = "AXRegion"; r.b = clipped; r.sibs.clear();
+      std::string cropReason;
+      png = CropPng(r.wid, clipped, &cropReason);
+      if (png.empty() || IsLocked()) {
+        if (IsLocked()) { g_locked = true; r.abortReason = "locked"; }
+        else r.abortReason = cropReason.empty() ? "crop_failed" : cropReason;
+        png.clear(); r.found = false; return;
+      }
+      icon = AppIcon([NSRunningApplication runningApplicationWithProcessIdentifier:r.pid]).UTF8String ?: "";
+      return;
+    }
+    Selection selection{(pid_t)v[2],(uint32_t)v[3],CGRectMake(v[4],v[5],v[6],v[7]),windowOnly};
     r = DoHit(v[0],v[1],&selection);
     r.found = r.found && !r.prot && r.winOnly == windowOnly && selection.matches(r.b);
-    if (r.found && r.canCrop && !g_locked) {
-      size_t len = r.title.size() + r.val.size() + r.sel.size();
-      for (auto &s : r.sibs) len += s.size();
-      if (len < 12) png = CropPng(r.wid,r.b);
-    }
+    if (r.found && !r.winOnly && r.canCrop && !g_locked && !screen_pointer::IsPasswordManagerBundle(r.bid))
+      png = CropPng(r.wid, r.b);
     if (IsLocked()) g_locked = true;
   }
   napi_value value(napi_env env, bool stale) {
-    auto &r = result;
     napi_value o; napi_create_object(env,&o);
+    if (fillBack) {
+      bool ok = !stale && fillResult.ok;
+      SBool(env, o, "ok", ok);
+      if (ok) SBool(env, o, "clipboardRestored", fillResult.clipboardRestored);
+      else SStr(env, o, "error", stale ? "window_changed" : (fillResult.error.empty() ? "paste_failed" : fillResult.error));
+      return o;
+    }
+    auto &r = result;
     SBool(env,o,"protected",r.prot || g_locked); SBool(env,o,"windowOnly",r.winOnly);
     if (!snapshot) {
       if (stale || (r.same && !g_locked)) { napi_get_null(env,&o); return o; }
@@ -277,17 +914,28 @@ struct Request {
       if (!r.found || g_locked) return o;
       SStr(env,o,"appName",r.app); SStr(env,o,"bundleId",r.bid); SStr(env,o,"appIcon",icon);
       napi_set_named_property(env,o,"bounds",BObj(env,r.b));
-      if (!r.prot) { SNum(env,o,"pid",r.pid); SNum(env,o,"windowId",r.wid); SStr(env,o,"summary",r.sum); }
+      if (!r.prot) {
+        SNum(env,o,"pid",r.pid); SNum(env,o,"windowId",r.wid); SStr(env,o,"summary",r.sum);
+        SBool(env,o,"editable",r.editable); SBool(env,o,"hasSelection",r.hasSelection);
+      }
       return o;
     }
     bool ok = !stale && r.found && !g_locked;
-    SBool(env,o,"aborted",!ok); if (!ok) return o;
+    SBool(env,o,"aborted",!ok);
+    if (!ok) {
+      if (g_locked) SStr(env, o, "abortReason", "locked");
+      else if (!r.abortReason.empty()) SStr(env, o, "abortReason", r.abortReason);
+      return o;
+    }
+    SBool(env, o, "editable", r.editable && !region);
+    SBool(env, o, "hasSelection", r.hasSelection && !region);
     napi_value app, win, tgt, sibs, ctx; napi_create_object(env, &app); SStr(env, app, "bundle_id", r.bid); SStr(env, app, "name", r.app); napi_create_object(env, &win); SStr(env, win, "title", r.winT);
     napi_create_object(env, &tgt); SStr(env, tgt, "role", r.role); SStr(env, tgt, "title", r.title); SStr(env, tgt, "value", r.val); SStr(env, tgt, "selected_text", r.sel); napi_set_named_property(env, tgt, "bounds", BObj(env, r.b));
     napi_create_array_with_length(env, r.sibs.size(), &sibs); for (size_t i = 0; i < r.sibs.size(); ++i) { napi_value s; napi_create_string_utf8(env, r.sibs[i].c_str(), r.sibs[i].size(), &s); napi_set_element(env, sibs, (uint32_t)i, s); }
     napi_create_object(env, &ctx); napi_set_named_property(env, ctx, "app", app); napi_set_named_property(env, ctx, "window", win); napi_set_named_property(env, ctx, "target", tgt); napi_set_named_property(env, ctx, "siblings", sibs); napi_set_named_property(env, o, "screenContext", ctx);
 
     SStr(env,o,"screenshotPngBase64",png);
+    SStr(env,o,"appIcon",icon);
     return o;
   }
 };
@@ -344,20 +992,30 @@ struct Worker {
     napi_release_threadsafe_function(w->done,napi_tsfn_abort);
   }
 };
-enum Operation { Begin, End, Hover, Capture };
+enum Operation { Begin, End, Hover, Capture, Region, FillBack };
 template<Operation op> napi_value Submit(napi_env env, napi_callback_info info) {
   size_t c = 9; napi_value a[9], value; void *data;
   napi_get_cb_info(env,info,&c,a,nullptr,&data);
   auto w = static_cast<Worker *>(data);
   std::unique_ptr<Request> req;
-  if constexpr (op == Hover || op == Capture) {
+  if constexpr (op == Hover || op == Capture || op == Region || op == FillBack) {
     req = std::make_unique<Request>();
-    req->snapshot = op == Capture;
-    if (c != (req->snapshot ? 9 : 3)) return nullptr;
-    for (size_t i=0;i<(req->snapshot?8:2);++i)
+    req->snapshot = op == Capture || op == Region;
+    req->region = op == Region;
+    req->fillBack = op == FillBack;
+    constexpr size_t want = op == Capture ? 9 : (op == FillBack ? 7 : (op == Region ? 4 : 3));
+    constexpr size_t nums = op == Capture ? 8 : (op == FillBack ? 6 : (op == Region ? 4 : 2));
+    if (c != want) return nullptr;
+    for (size_t i = 0; i < nums; ++i)
       if (napi_get_value_double(env,a[i],req->v+i) != napi_ok) return nullptr;
-    if (req->snapshot) napi_get_value_bool(env,a[8],&req->windowOnly);
-    else { char key[129] = {}; napi_get_value_string_utf8(env,a[2],key,sizeof key,nullptr); req->icon = key; }
+    if constexpr (op == Capture) napi_get_value_bool(env,a[8],&req->windowOnly);
+    else if constexpr (op == Hover) { char key[129] = {}; napi_get_value_string_utf8(env,a[2],key,sizeof key,nullptr); req->icon = key; }
+    else if constexpr (op == FillBack) {
+      size_t len = 0;
+      if (napi_get_value_string_utf8(env, a[6], nullptr, 0, &len) != napi_ok || len > 512 * 1024) return nullptr;
+      req->fillText.resize(len);
+      if (len > 0 && napi_get_value_string_utf8(env, a[6], req->fillText.data(), len + 1, nullptr) != napi_ok) return nullptr;
+    }
     napi_create_promise(env,&req->deferred,&value);
   } else napi_get_undefined(env,&value);
   {
@@ -385,6 +1043,7 @@ napi_value Init(napi_env env, napi_value exports) {
   };
   add("beginSession",Submit<Begin>); add("endSession",Submit<End>);
   add("hitTestAsync",Submit<Hover>); add("snapshotAsync",Submit<Capture>);
+  add("snapshotRegionAsync",Submit<Region>); add("fillBackAsync",Submit<FillBack>);
   return exports;
 }
 }

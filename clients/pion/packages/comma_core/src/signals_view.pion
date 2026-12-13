@@ -25,11 +25,14 @@ pub struct CoreSignals {
   pub cards_version : signals::Signal[Int]
   // Bumped whenever the shown chats' follow-up suggestions changed; a chat reads `Core::chat_suggestions`.
   pub suggestions_version : signals::Signal[Int]
+  // Bumped whenever the onboarding tasks kept changed; the Router chat reads `Core::onboarding_tasks`.
+  pub onboarding_tasks_version : signals::Signal[Int]
   // Home's Routines, and the devices a new Task can run on.
   pub recommendations : signals::Signal[RecommendationsView]
   pub upcoming_meetings : signals::Signal[UpcomingMeetingsView]
   pub task_devices : signals::Signal[TaskDevicesView]
   mut seen_suggestions : Int
+  mut seen_onboarding_tasks : Int
   mut seen_recommendations : Int
   mut seen_upcoming : Int
   mut seen_devices : Int
@@ -64,10 +67,12 @@ pub fn CoreSignals::new(core : Core) -> CoreSignals {
     push: signals::signal_ref(core.push()),
     cards_version: signals::signal(core.version_cards() + core.version_chats()),
     suggestions_version: signals::signal(core.version_suggestions()),
+    onboarding_tasks_version: signals::signal(core.version_onboarding_tasks()),
     recommendations: signals::signal_ref(core.recommendations()),
     upcoming_meetings: signals::signal_ref(core.upcoming_meetings()),
     task_devices: signals::signal_ref(core.task_devices()),
     seen_suggestions: core.version_suggestions(),
+    seen_onboarding_tasks: core.version_onboarding_tasks(),
     seen_recommendations: core.version_recommendations(),
     seen_upcoming: core.version_upcoming_meetings(),
     seen_devices: core.version_task_devices(),
@@ -147,6 +152,11 @@ pub fn CoreSignals::apply(self : CoreSignals, core : Core) -> Int {
     if core.version_suggestions() != self.seen_suggestions {
       self.seen_suggestions = core.version_suggestions()
       self.suggestions_version.set(self.seen_suggestions)
+      n = n + 1
+    }
+    if core.version_onboarding_tasks() != self.seen_onboarding_tasks {
+      self.seen_onboarding_tasks = core.version_onboarding_tasks()
+      self.onboarding_tasks_version.set(self.seen_onboarding_tasks)
       n = n + 1
     }
     if core.version_recommendations() != self.seen_recommendations {

@@ -1,0 +1,575 @@
+// Unit tests for Wave 3B: File intent watchers, probes, Spotlight prewarm,
+// CompanionHistory + authorized local docs, `#7498` desktop_note, and `#7496`/`#7512`
+// AdmissionEpochGate + Vision OCR coordinator.
+
+test "sensors: screenshot naming (#7512) and Downloads inode + AdmissionStamp confirmation" {
+  // Screenshot tool prefixes + localized names + custom prefix
+  debug_assert(is_screenshot_file_name("Screenshot 2026-12-13 at 10.00.png"), "macOS Screenshot")
+  debug_assert(is_screenshot_file_name("CleanShot 2026-12-13.png"), "CleanShot")
+  debug_assert(is_screenshot_file_name("PinShot_01.webp"), "PinShot")
+  debug_assert(is_screenshot_file_name("Shottr-2026.jpg"), "Shottr")
+  debug_assert(is_screenshot_file_name("Xnip2026.png"), "Xnip")
+  debug_assert(is_screenshot_file_name("Snipaste_1.png"), "Snipaste")
+  debug_assert(is_screenshot_file_name("微信截图_20261213.png"), "WeChat CN")
+  debug_assert(is_screenshot_file_name("企业微信截图_1.png"), "WXWork CN")
+  debug_assert(is_screenshot_file_name("截屏2026.png"), "CN 截屏")
+  debug_assert(is_screenshot_file_name("スクリーンショット 2026.png"), "JP screenshot")
+  debug_assert(is_screenshot_file_name("스크린샷 2026.png"), "KR screenshot")
+  debug_assert(is_screenshot_file_name("MyCap 01.png", custom_prefix=Some("MyCap")), "custom screencapture name")
+  // Non-image rejected
+  debug_assert(!is_screenshot_file_name("Screenshot notes.pdf"), "PDF is not a screenshot")
+  debug_assert(!is_screenshot_file_name(".Screenshot 1.png"), "hidden file rejected")
+
+  // Downloads inode + AdmissionStamp confirmation
+  let tracker = DownloadsIntentTracker::new()
+  let stamp1 = AdmissionStamp::{ auth_epoch: 1, admission_epoch: 1 }
+  let stamp2 = AdmissionStamp::{ auth_epoch: 1, admission_epoch: 2 }
+  let dl_dir = "/Users/lin/Downloads"
+  let stat_same = fn(_p : String) -> Option[HotFileStat] {
+    Some(HotFileStat::{ inode_key: "1:9001", mtime_ms: 1000L, size_bytes: 0L })
+  }
+  let stat_diff = fn(_p : String) -> Option[HotFileStat] {
+    Some(HotFileStat::{ inode_key: "1:9999", mtime_ms: 1000L, size_bytes: 0L })
+  }
+
+  // Case 1: partial confirmed + final same inode + same stamp => DownloadComplete
+  debug_assert(tracker.on_event(dl_dir, "report.pdf.crdownload", 1000L, Some(stamp1), stat_same) is None, "partial recorded")
+  match tracker.on_event(dl_dir, "report.pdf", 2000L, Some(stamp1), stat_same) {
+    Some((_, src, _)) => debug_assert(src == HotFileSource::DownloadComplete, "confirmed same inode promotes to T0 download_complete")
+    None => debug_assert(false, "expected download event")
+  }
+
+  // Case 2: replaced by different inode => UserDirWrite
+  let _ = tracker.on_event(dl_dir, "deck.pdf.part", 3000L, Some(stamp1), stat_same)
+  match tracker.on_event(dl_dir, "deck.pdf", 4000L, Some(stamp1), stat_diff) {
+    Some((_, src, _)) => debug_assert(src == HotFileSource::UserDirWrite, "mismatched inode downgrades to user_dir_write")
+    None => debug_assert(false, "expected user_dir_write")
+  }
+
+  // Case 3: AdmissionStamp changed between partial and finish => UserDirWrite
+  let _ = tracker.on_event(dl_dir, "memo.pdf.download", 5000L, Some(stamp1), stat_same)
+  match tracker.on_event(dl_dir, "memo.pdf", 6000L, Some(stamp2), stat_same) {
+    Some((_, src, _)) => debug_assert(src == HotFileSource::UserDirWrite, "changed stamp downgrades to user_dir_write")
+    None => debug_assert(false, "expected user_dir_write")
+  }
+}
+
+test "sensors: thumbnail cloud placeholder guard, mdfind parsing and prewarm ordering" {
+  // Cloud placeholder rejected (blocks == 0 && size > 0)
+  debug_assert(thumbnail_source_bytes(4096L, 0L) is None, "cloud placeholder rejected")
+  debug_assert(thumbnail_source_bytes(THUMBNAIL_MAX_SOURCE_BYTES + 1L, 100L) is None, ">20MiB rejected")
+  debug_assert(thumbnail_source_bytes(4096L, 8L) == Some(4096L), "local materialized image allowed")
+
+  let gate = ThumbnailGate::new()
+  debug_assert(gate.try_acquire(), "slot 1")
+  debug_assert(gate.try_acquire(), "slot 2")
+  debug_assert(!gate.try_acquire(), "slot 3 blocked at THUMBNAIL_MAX_CONCURRENT=2")
+  gate.release()
+  debug_assert(gate.try_acquire(), "slot available after release")
+
+  // mdfind line parsing
+  let attrs = ["kMDItemLastUsedDate", "kMDItemFSContentChangeDate"]
+  let line1 = "/Users/lin/Documents/Q4 Plan.pdf   kMDItemLastUsedDate = 2026-12-13 10:00:00 +0000   kMDItemFSContentChangeDate = 2026-12-12 08:30:00 +0000"
+  match parse_mdfind_line(line1, attrs) {
+    Some(f) => {
+      debug_assert(f.path == "/Users/lin/Documents/Q4 Plan.pdf", "path with spaces parsed")
+      debug_assert(f.opened_at_ms == Some(1797156000000L), "kMDItemLastUsedDate parsed to Unix ms")
+      debug_assert(f.modified_at_ms is Some(_), "kMDItemFSContentChangeDate parsed")
+    }
+    None => debug_assert(false, "mdfind line must parse")
+  }
+  debug_assert(parse_mdfind_line("relative/foo.pdf", attrs) is None, "non-absolute path rejected")
+
+  // prewarm_collect_lines filters rejected dirs and sorts oldest-first
+  let line_old = "/Users/lin/Documents/old.pdf   kMDItemLastUsedDate = 2026-12-10 10:00:00 +0000"
+  let line_new = "/Users/lin/Documents/new.pdf   kMDItemLastUsedDate = 2026-12-13 10:00:00 +0000"
+  let line_tmp = "/tmp/ignore.pdf   kMDItemLastUsedDate = 2026-12-13 10:00:00 +0000"
+  let collected = prewarm_collect_lines("/Users/lin", [], [(attrs, [line_new, line_tmp, line_old, line_new])])
+  debug_assert(collected.length() == 2, "deduped and /tmp filtered")
+  debug_assert(collected[0].path == "/Users/lin/Documents/old.pdf", "oldest first")
+  debug_assert(collected[1].path == "/Users/lin/Documents/new.pdf", "newest last")
+
+  // Cross-chunk multi-byte UTF-8 concatenation (P1 #1 regression)
+  let raw_cjk = "/Users/lin/文档/季度预算表.pdf"
+  let b = raw_cjk.to_bytes()
+  // Split right inside the 3-byte UTF-8 sequence for '文' (byte offset 11..14)
+  let split_at = 12
+  let c1 = Bytes::new(split_at)
+  for i in 0..<split_at {
+    c1[i] = b[i]
+  }
+  let c2 = Bytes::new(b.length() - split_at)
+  for i in 0..<(b.length() - split_at) {
+    c2[i] = b[split_at + i]
+  }
+  debug_assert(proactivity_concat_chunks_utf8([c1, c2]) == raw_cjk, "multi-byte UTF-8 preserved across chunk boundary")
+}
+
+test "sensors: CompanionHistory, bounded_docs and authorized local docs security guards" {
+  // fits_anchor_key
+  debug_assert(fits_anchor_key("slack", "T1/C1/1700000000.123456"), "valid slack key")
+  debug_assert(!fits_anchor_key("slack", "T1/C1/bad"), "invalid slack key")
+  debug_assert(fits_anchor_key("linear", "org/COM-123"), "valid linear key")
+  debug_assert(!fits_anchor_key("linear", "org/bad"), "invalid linear key")
+
+  // CompanionHistory: excludes document_edge & desktop_note, 10m window, max 3 returned
+  let hist = CompanionHistory::new()
+  hist.visit("slack", "T1/C1/1700000001.000001", false, 1000L)
+  hist.visit("desktop_note", "desktop_note:abc", false, 2000L)
+  hist.visit("linear", "org/COM-10", true, 3000L) // document_edge excluded
+  hist.visit("linear", "org/COM-11", false, 4000L)
+  hist.visit("github", "org/repo#1", false, 5000L)
+  hist.visit("gmail", "msg-1", false, 6000L)
+  let rec = hist.recent("gmail-primary", 10000L)
+  debug_assert(rec.length() == 3, "capped at 3 companions")
+  debug_assert(rec[0].anchor_key == "msg-1", "most recent first")
+
+  // allowed_doc_root
+  debug_assert(allowed_doc_root("/Users/lin/Notes", "/Users/lin"), "Notes allowed")
+  debug_assert(!allowed_doc_root("/Users/lin", "/Users/lin"), "home itself denied")
+  debug_assert(!allowed_doc_root("/Users/lin/Library/Docs", "/Users/lin"), "Library denied")
+  debug_assert(!allowed_doc_root("/etc/ssh", "/Users/lin"), "/etc denied")
+
+  // collect_authorized_local_docs: redaction, hardlink, cloud placeholder, sensitive CSV
+  let now = 5000000L
+  let root = "/Users/lin/Notes"
+  let make_file = fn(p : String) -> HotFile {
+    HotFile::{
+      direct_path: true,
+      path: p,
+      file_name: proactivity_basename(p),
+      ext: "md",
+      tier: HotFileTier::T1,
+      sources: [HotFileSource::AxDocument],
+      first_seen_ms: now,
+      last_seen_ms: now,
+      t0_seen_ms: None,
+      source_edges: [],
+      stat: None,
+      recommended: false,
+      opened_at_ms: Some(now),
+      modified_at_ms: Some(now),
+      context: None,
+    }
+  }
+  let good_path = root + "/design.md"
+  let hardlink_path = root + "/hardlink.md"
+  let cloud_path = root + "/cloud.md"
+  let secret_csv = root + "/export.csv"
+  let env_file = root + "/.env"
+
+  let ok_stat = LocalDocStat::{
+    is_file: true, is_dir: false, nlink: 1L, blocks: 8L, size: 200L, mtime_ms: now, dev: 1L, ino: 10L, ctime_ns: 100L,
+  }
+  let hardlink_stat = LocalDocStat::{
+    is_file: true, is_dir: false, nlink: 2L, blocks: 8L, size: 100L, mtime_ms: now, dev: 1L, ino: 11L, ctime_ns: 100L,
+  }
+  let cloud_stat = LocalDocStat::{
+    is_file: true, is_dir: false, nlink: 1L, blocks: 0L, size: 100L, mtime_ms: now, dev: 1L, ino: 12L, ctime_ns: 100L,
+  }
+  let csv_stat = LocalDocStat::{
+    is_file: true, is_dir: false, nlink: 1L, blocks: 8L, size: 50L, mtime_ms: now, dev: 1L, ino: 13L, ctime_ns: 100L,
+  }
+
+  let fs = LocalDocFsPort::{
+    realpath: fn(p) { Some(p) },
+    lstat: fn(p) {
+      if p == good_path { Some(ok_stat) }
+      else if p == hardlink_path { Some(hardlink_stat) }
+      else if p == cloud_path { Some(cloud_stat) }
+      else if p == secret_csv { Some(csv_stat) }
+      else { None }
+    },
+    read_utf8_no_follow: fn(p, _max) {
+      if p == good_path {
+        let body = "Design notes\napi_key=supersecret123\n-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\nContact lin@example.com"
+        Some((ok_stat, body))
+      } else if p == secret_csv {
+        Some((csv_stat, "user,api_key\nlin,123"))
+      } else {
+        None
+      }
+    },
+  }
+  let docs = collect_authorized_local_docs(
+    [make_file(good_path), make_file(hardlink_path), make_file(cloud_path), make_file(secret_csv), make_file(env_file)],
+    fn() { [root] },
+    now,
+    fn() { false },
+    fs,
+  )
+  debug_assert(docs.length() == 1, "only valid non-sensitive materialized doc returned")
+  debug_assert(docs[0].name == "design.md", "design.md kept")
+  debug_assert(!docs[0].excerpt.contains("supersecret123"), "api_key line redacted")
+  debug_assert(!docs[0].excerpt.contains("BEGIN RSA PRIVATE KEY"), "PEM private key redacted")
+  debug_assert(!docs[0].excerpt.contains("lin@example.com"), "email redacted")
+}
+
+test "sensors: #7498 desktop_note exclusion, refusal, 2s debounce, 5m cooldown and 6/day cap" {
+  debug_assert(is_excluded_writing_bundle("com.tinyspeck.slackmacgap"), "chat app excluded")
+  debug_assert(is_excluded_writing_bundle("com.microsoft.VSCode"), "VSCode excluded")
+  debug_assert(is_excluded_writing_bundle("com.jetbrains.intellij"), "JetBrains excluded")
+  debug_assert(!is_excluded_writing_bundle("md.obsidian"), "Obsidian allowed")
+
+  debug_assert(matches_writing_intent("这是一份技术方案，详细描述模块接口"), "strong CN intent")
+  debug_assert(matches_writing_intent("想做一个工作流插件工具"), "weak + domain intent")
+  debug_assert(!matches_writing_intent("想做一个晚饭"), "weak without domain rejected")
+  // #7538: 想开发 / 开发一个 / 写一个 are weak intent too, still with a domain word.
+  debug_assert(matches_writing_intent("我想开发一个 app，这个 app 是做抽卡的。"), "想开发一个 app")
+  debug_assert(matches_writing_intent("开发一个记账工具"), "开发一个 + 工具")
+  debug_assert(matches_writing_intent("帮我写一个 cli"), "写一个 + cli")
+  debug_assert(!matches_writing_intent("帮我写一个回复给同事吧，谢谢啦"), "写一个 without a domain word rejected")
+  debug_assert(matches_writing_refusal("这份技术方案别自动起草"), "CN refusal matched")
+  debug_assert(matches_writing_refusal("PRD notes, don't draft yet"), "EN refusal matched")
+
+  let trig = DesktopNoteTrigger::new()
+  let mut now = 1797156000000L // 2026-12-13T10:00:00Z
+
+  // Excluded app does not schedule
+  trig.observe(Some(LocalWritingObservation::{
+    has_strong_url_anchor: false,
+    window_id: Some(1L),
+    bundle_id: "com.microsoft.VSCode",
+    app_name: "VSCode",
+    title: Some("spec.md"),
+    element_hash: Some("e1"),
+    text: "技术方案：设计新的接口和模块结构",
+  }), now)
+  debug_assert(!trig.has_pending(), "IDE never schedules desktop_note")
+
+  // Refusal does not schedule
+  trig.observe(Some(LocalWritingObservation::{
+    has_strong_url_anchor: false,
+    window_id: Some(2L),
+    bundle_id: "md.obsidian",
+    app_name: "Obsidian",
+    title: Some("Plan"),
+    element_hash: Some("e2"),
+    text: "技术方案：设计新的接口，别自动起草",
+  }), now)
+  debug_assert(!trig.has_pending(), "refusal never schedules desktop_note")
+
+  // Valid note: 2s debounce & P1 #2 same-window vs cross-window non-writing focus
+  let expected_key = desktop_note_anchor_key("md.obsidian", "Q4 PRD", Some(10L))
+  trig.observe(Some(LocalWritingObservation::{
+    has_strong_url_anchor: false,
+    window_id: Some(10L),
+    bundle_id: "md.obsidian",
+    app_name: "Obsidian",
+    title: Some("Q4 PRD"),
+    element_hash: Some("e10"),
+    text: "技术方案：给 lin@example.com 设计新的接口和工作流",
+  }), now)
+  debug_assert(trig.has_pending(), "pending scheduled")
+  debug_assert(trig.in_front(expected_key), "active anchor set")
+  // Same-window non-writing focus cancels pending debounce but keeps active anchor
+  trig.observe_non_writing_focus(Some(10L))
+  debug_assert(!trig.has_pending(), "same-window non-writing focus cancels pending timer")
+  debug_assert(trig.in_front(expected_key), "same-window non-writing focus keeps active anchor")
+  // Cross-window focus clears active anchor
+  trig.observe_non_writing_focus(Some(99L))
+  debug_assert(!trig.in_front(expected_key), "cross-window focus clears active anchor")
+
+  // Re-observe and verify 2s debounce fires cleanly
+  trig.observe(Some(LocalWritingObservation::{
+    has_strong_url_anchor: false,
+    window_id: Some(10L),
+    bundle_id: "md.obsidian",
+    app_name: "Obsidian",
+    title: Some("Q4 PRD"),
+    element_hash: Some("e10"),
+    text: "技术方案：给 lin@example.com 设计新的接口和工作流",
+  }), now)
+  debug_assert(trig.has_pending(), "pending re-scheduled")
+  debug_assert(trig.poll_due(now + 1999L, true, false, true) is None, "not due before 2000ms")
+  match trig.poll_due(now + 2000L, true, false, true) {
+    Some(fired) => {
+      debug_assert(fired.anchor_key.starts_with("desktop_note:"), "desktop_note anchor key prefix")
+      debug_assert(fired.anchor_key.length() == 13 + 32, "desktop_note:<sha256[:32]>")
+      debug_assert(!fired.payload.text.contains("lin@example.com"), "email redacted in payload")
+    }
+    None => debug_assert(false, "expected fire at 2000ms")
+  }
+
+  // Daily cap = 6 across distinct windows/titles
+  now = now + 10000L
+  for i in 1..<7 {
+    let wid = 100L + i.to_int64()
+    trig.observe(Some(LocalWritingObservation::{
+      has_strong_url_anchor: false,
+      window_id: Some(wid),
+      bundle_id: "md.obsidian",
+      app_name: "Obsidian",
+      title: Some("Doc " + i.to_string()),
+      element_hash: Some("e" + i.to_string()),
+      text: "技术方案：新的系统架构设计文档 #" + i.to_string(),
+    }), now)
+    let res = trig.poll_due(now + 2000L, true, false, true)
+    if i <= 5 {
+      debug_assert(res is Some(_), "fire " + (i + 1).to_string() + " of 6 succeeds")
+    } else {
+      debug_assert(res is None, "7th fire blocked by 6/day cap")
+    }
+    now = now + 3000L
+  }
+}
+
+test "sensors: #7496 + #7512 decoupled admission_epoch and Vision OCR wire protocol + backfill" {
+  let gate = AdmissionEpochGate::new()
+  let stamp = match gate.stamp(1, true) {
+    Some(s) => s
+    None => {
+      debug_assert(false, "stamp must succeed")
+      AdmissionStamp::{ auth_epoch: 0, admission_epoch: 0 }
+    }
+  }
+  // Focus transition (wasEligible && !eligible) bumps policy_epoch ONLY -> stamp stays valid!
+  gate.invalidate_policy_only()
+  debug_assert(gate.policy_epoch() == 1, "policy_epoch bumped")
+  debug_assert(gate.admission_epoch() == 0, "admission_epoch unchanged on focus switch")
+  debug_assert(gate.is_stamp_current(stamp, 1, true), "in-flight screenshot admission survives focus switch")
+
+  // Auth/settings/pause/sensor change bumps both -> stamp invalidated!
+  gate.invalidate_all()
+  debug_assert(gate.admission_epoch() == 1, "admission_epoch bumped on invalidate_all")
+  debug_assert(!gate.is_stamp_current(stamp, 1, true), "old stamp invalidated")
+
+  // Clipboard screenshot dir & privacy checks
+  let shot_dir = "/var/folders/ab/T/comma-clip-shots-7788"
+  let shot_path = shot_dir + "/clip-1.png"
+  debug_assert(is_allowed_clip_shot_path(shot_path, Some(7788)), "matching sensor pid dir allowed")
+  debug_assert(!is_allowed_clip_shot_path(shot_path, Some(9999)), "wrong sensor pid dir rejected")
+  debug_assert(screenshot_blocked(Some("com.1password.1password"), Some("Vault"), [], []), "1Password blocked")
+  debug_assert(screenshot_blocked(Some("com.google.Chrome"), Some("Incognito Tab"), [], []), "Incognito blocked")
+  debug_assert(!screenshot_blocked(Some("com.google.Chrome"), Some("Billing Dashboard"), [], []), "Normal Chrome allowed")
+
+  // OCR wire protocol + redaction + HotFilePool backfill
+  let mut now = 900000L
+  let pool = HotFilePool::new(fn() { now }, "/Users/lin", tmp_directories=["/var/folders/ab/T"])
+  let _ = pool.admit(HotFileAdmission::new(
+    shot_path,
+    HotFileSource::Screenshot,
+    allowed_temp_dir=Some(shot_dir),
+  ))
+  let ocr = OcrCoordinator::new()
+  let (req_id, cmd_json) = match ocr.request_ocr(shot_path, 1, Some("Chrome - Billing"), now) {
+    Some(pair) => pair
+    None => {
+      debug_assert(false, "request_ocr must succeed")
+      ("", "")
+    }
+  }
+  debug_assert(cmd_json.contains("\"type\":\"ocrImage\""), "ocrImage command encoded")
+  debug_assert(cmd_json.contains(req_id), "requestId encoded")
+  // Duplicate path deduplicated while in flight
+  debug_assert(ocr.request_ocr(shot_path, 1, None, now) is None, "duplicate path OCR skipped")
+
+  // Handle ocrResult with email + newline + NUL -> redacted single-line <= 160B backfilled into pool
+  let result_line = "{\"type\":\"ocrResult\",\"requestId\":\"" + req_id + "\",\"text\":\"Invoice #42\\nContact lin@example.com\\u0000total $500\"}"
+  debug_assert(ocr.handle_ocr_result_line(result_line, 1, true, pool), "ocrResult accepted and backfilled")
+  match pool.get(shot_path) {
+    Some(entry) =>
+      match entry.context {
+        Some(ctx) => {
+          debug_assert(ctx.contains("Chrome - Billing: Invoice #42"), "label and OCR body merged")
+          debug_assert(ctx.contains("[email]"), "email redacted in OCR context")
+          debug_assert(!ctx.contains("lin@example.com"), "raw email stripped")
+          debug_assert(!ctx.contains("\n"), "single-line context")
+          debug_assert(!ctx.contains("\u{0}"), "NUL stripped")
+          debug_assert(proactivity_utf8_bytes(ctx) <= HOT_POOL_MAX_CONTEXT_BYTES, "context <= 160B")
+        }
+        None => debug_assert(false, "context must be populated")
+      }
+    None => debug_assert(false, "entry must exist")
+  }
+}
+
+test "wiring E2E 1: ProactivityHost clipboard_screenshot -> ocrImage -> ocrResult backfill + file-decide API" {
+  let mut now = 1797160000000L
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now }, home_directory="/Users/lin")
+  let cfg = ProactivityConfig::{
+    ..default_proactivity_config(),
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    file_cloud_rank_enabled: true,
+    workspace_id: "ws-1",
+    session_id: "sess-1",
+    device_id: "dev-1",
+    sole_member_personal: true,
+    automatic_messages: true,
+  }
+  host.apply_service_effects(host.service.sync_config(cfg))
+  host.handle_sensor_admitted(7788)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+
+  let shot_path = "/var/folders/ab/T/comma-clip-shots-7788/shot-e2e.png"
+  host.handle_sensor_event(
+    SensorToMain::ClipboardScreenshot(shot_path, 42, Some("com.google.Chrome"), Some("Chrome"), Some("Invoice Q4")),
+    now,
+  )
+  debug_assert(host.hot_pool.get(shot_path) is Some(_), "screenshot admitted into host.hot_pool")
+  debug_assert(host.ocr.pending_count() == 1, "OCR request tracked in host.ocr")
+  debug_assert(host.service.file_card_host.is_running(), "FileCardHostState started to send ocrImage")
+
+  // Simulate ProactiveFileCardHost stdout: ready -> flushes queued ocrImage, then ocrResult backfills HotFilePool
+  let gen = host.service.file_card_host.current_generation()
+  let ready_fx = host.service.file_card_host.on_stdout_line(gen, "{\"type\":\"ready\"}")
+  let mut saw_ocr_cmd = false
+  for ef in ready_fx {
+    match ef {
+      FileCardBridgeEffect::WriteLine(_, line) if line.contains("\"type\":\"ocrImage\"") && line.contains(shot_path) => {
+        saw_ocr_cmd = true
+      }
+      _ => ()
+    }
+  }
+  debug_assert(saw_ocr_cmd, "ready flushed queued ocrImage command to ProactiveFileCardHost")
+
+  let res_fx = host.service.file_card_host.on_stdout_line(
+    gen,
+    "{\"type\":\"ocrResult\",\"requestId\":\"ocr-1\",\"text\":\"Invoice #88\\nlin@example.com total $999\"}",
+  )
+  host.apply_file_card_effects(res_fx)
+  debug_assert(host.ocr.pending_count() == 0, "OCR pending cleared on result")
+  match host.hot_pool.get(shot_path) {
+    Some(entry) =>
+      match entry.context {
+        Some(ctx) => {
+          debug_assert(ctx.contains("Invoice #88"), "OCR text backfilled into host.hot_pool")
+          debug_assert(ctx.contains("[email]") && !ctx.contains("lin@example.com"), "OCR email redacted")
+          debug_assert(!ctx.contains("\n"), "OCR context single-line")
+        }
+        None => debug_assert(false, "host.hot_pool context must be populated after ocrResult")
+      }
+    None => debug_assert(false, "hot_pool entry must still exist")
+  }
+
+  // Verify POST /v1/comma/proactive/file-decide encoding & response decoding via ProactivityApiWorker codecs
+  let fd_cmd = ProactivityApiCmd::FileDecide("fd-1", host.service.governance.auth_epoch, "{\"input_text\":\"send invoice\"}")
+  let (method, path, body) = encode_proactivity_api_request(fd_cmd)
+  debug_assert(method == "POST", "file-decide is POST")
+  debug_assert(path == "/v1/comma/proactive/file-decide", "file-decide path matches server")
+  debug_assert(body == "{\"input_text\":\"send invoice\"}", "file-decide body passed through")
+  match interpret_proactivity_api_response(fd_cmd, 200, "{\"need_bp\":8100,\"pick\":\"c0\",\"top1_bp\":9000,\"margin_bp\":3100}") {
+    Some(ProactivityApiEv::FileDecideResult("fd-1", _, Some(resp))) => {
+      debug_assert(resp.pick == "c0" && resp.need_bp == 8100, "FileDecideResponse decoded cleanly")
+    }
+    _ => debug_assert(false, "expected FileDecideResult")
+  }
+
+  // Verify dispose clears Wave 3B state
+  host.dispose()
+  debug_assert(host.hot_pool.size() == 0, "dispose clears hot_pool")
+  debug_assert(host.ocr.pending_count() == 0, "dispose clears ocr")
+}
+
+test "wiring E2E 2: ProactivityHost desktop_note 2s pause -> DesktopNoteTrigger -> T/R proposal chain + auth reset" {
+  let mut now = 1797160000000L
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now }, home_directory="/Users/lin")
+  let cfg = ProactivityConfig::{
+    ..default_proactivity_config(),
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    workspace_id: "ws-1",
+    session_id: "sess-1",
+    device_id: "dev-1",
+    sole_member_personal: true,
+    automatic_messages: true,
+  }
+  host.apply_service_effects(host.service.sync_config(cfg))
+  host.handle_sensor_admitted(8899)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+
+  let win_rect = SensorRect::{ x: 0.0, y: 0.0, width: 1200.0, height: 800.0 }
+  let el_rect = SensorRect::{ x: 40.0, y: 120.0, width: 600.0, height: 300.0 }
+  let obsidian_focus = SensorFocus::{
+    request_id: None,
+    seq: 1,
+    app: Some(SensorApp::{ bundle_id: "md.obsidian", name: "Obsidian", pid: 500, app_version: None }),
+    window: Some(SensorWindow::{
+      window_id: Some(10),
+      title: Some("Q4 Spec"),
+      frame: Some(win_rect),
+      document_path: None,
+      page_origin: None,
+      fullscreen: false,
+      anchor_url: None,
+    }),
+    element: Some(SensorElement::{
+      role: Some("AXTextArea"),
+      subrole: None,
+      editable: true,
+      value: Some("技术方案：给 lin@example.com 设计新的接口和工作流"),
+      frame: Some(el_rect),
+      marked_text_length: None,
+      text_bounds: None,
+    }),
+    cjk_input_source: false,
+    focus_change_epoch: 1,
+    element_hash: Some(12345L),
+    veto: None,
+  }
+  host.handle_sensor_event(SensorToMain::Focus(obsidian_focus), now)
+  debug_assert(host.desktop_note.has_pending(), "desktop_note scheduled on Obsidian writing focus")
+
+  // Same-window non-writing focus (toolbar click) cancels pending debounce while keeping anchor;
+  // decoupled AdmissionEpochGate bumps policy_epoch only (admission_epoch untouched)!
+  let adm_before = host.admission_gate.admission_epoch()
+  let pol_before = host.admission_gate.policy_epoch()
+  let same_win_toolbar = SensorFocus::{
+    ..obsidian_focus,
+    seq: 2,
+    element: Some(SensorElement::{
+      role: Some("AXButton"),
+      subrole: None,
+      editable: false,
+      value: None,
+      frame: Some(el_rect),
+      marked_text_length: None,
+      text_bounds: None,
+    }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(same_win_toolbar), now + 500L)
+  debug_assert(!host.desktop_note.has_pending(), "same-window non-writing focus cancels pending debounce")
+  debug_assert(host.admission_gate.policy_epoch() == pol_before + 1, "wasEligible && !eligible bumps policy_epoch")
+  debug_assert(host.admission_gate.admission_epoch() == adm_before, "wasEligible && !eligible preserves admission_epoch")
+
+  // Re-focus editor and advance 2s -> fires DesktopNoteTrigger
+  now = now + 1000L
+  host.handle_sensor_event(SensorToMain::Focus(obsidian_focus), now)
+  debug_assert(host.tick_wave3b(now + 1999L) is None, "not due before 2s")
+  let fired = match host.tick_wave3b(now + 2000L) {
+    Some(f) => f
+    None => {
+      debug_assert(false, "expected DesktopNoteFire at 2s")
+      DesktopNoteFire::{
+        anchor_key: "",
+        payload: LocalWritingPayload::{ app_name: "", title: None, text: "" },
+      }
+    }
+  }
+  debug_assert(fired.anchor_key.starts_with("desktop_note:"), "desktop_note anchor key generated")
+  debug_assert(!fired.payload.text.contains("lin@example.com"), "email redacted in desktop_note payload")
+
+  // Feed DesktopNoteTrigger API request/response through existing T/R chain
+  let auth_ep = host.service.governance.auth_epoch
+  let dn_cmd = ProactivityApiCmd::DesktopNoteTrigger("ws-1", fired.anchor_key, "dev-1", auth_ep, now + 2000L, fired.payload)
+  let (m, p, b) = encode_proactivity_api_request(dn_cmd)
+  debug_assert(m == "POST" && p == "/v1/comma/proactive/anchor-trigger", "desktop_note posts to anchor-trigger")
+  debug_assert(b.contains("\"anchor_type\":\"desktop_note\"") && b.contains("\"local_writing\""), "local_writing encoded")
+  let resp_json = "{\"ok\":true,\"lane\":\"R\",\"root_key\":\"" + fired.anchor_key + "\",\"proposal\":{\"key\":\"mk-dn-1\",\"lane\":\"R\",\"root_key\":\"" + fired.anchor_key + "\",\"intent_epoch\":\"ie-1\",\"draft_id\":\"dr-1\",\"draft_rev\":1,\"title\":\"Draft Q4 Spec\",\"source_kind\":\"desktop_note\",\"expires_at_ms\":" + (now + 60000L).to_string() + ",\"require_at_anchor\":true}}"
+  match interpret_proactivity_api_response(dn_cmd, 200, resp_json) {
+    Some(ProactivityApiEv::TriggerResult(anchor, bp_kind, ep, ans)) => {
+      let fx = host.service.on_trigger_answer(anchor, bp_kind, ep, ans, now + 2000L)
+      host.apply_service_effects(fx)
+      debug_assert(host.service.shown_proposal_items().length() == 1, "desktop_note proposal shown via T/R chain")
+      debug_assert(host.service.shown_proposal_items()[0].mail_key == "mk-dn-1", "proposal mail_key matches")
+    }
+    _ => debug_assert(false, "expected TriggerResult for DesktopNoteTrigger")
+  }
+
+  // Auth change bumps auth_epoch and clears Wave 3B state
+  let cfg_signed_out = ProactivityConfig::{ ..cfg, session_id: "" }
+  host.apply_service_effects(host.service.sync_config(cfg_signed_out))
+  debug_assert(!host.desktop_note.in_front(fired.anchor_key), "auth change clears desktop_note state")
+}

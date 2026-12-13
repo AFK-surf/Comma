@@ -354,6 +354,46 @@ pub fn agent_requests_events_path(group : String, conversation : String) -> Stri
   conversation_path(group, conversation) + "/requests/events"
 }
 
+pub fn location_requests_events_path() -> String {
+  "/v1/comma/location-requests/events"
+}
+
+// The account feed only names the destination. A terminal update removes it by id.
+#derive(Eq)
+pub struct OwnLocationRequest {
+  pub id : String
+  pub group_id : String
+  pub conversation_id : String
+}
+
+pub fn decode_own_location_request(v : json::Json) -> Option[(OwnLocationRequest, Bool)] {
+  let id = v.get_str("id")?
+  let group_id = v.get_str("group_id")?
+  let conversation_id = v.get_str("conversation_id")?
+  let status = v.get_str("status")?
+  if !status_ok(status) {
+    return None
+  }
+  for field in [id, group_id, conversation_id] {
+    if field == "" || utf16_length(field) > 512 {
+      return None
+    }
+  }
+  Some((OwnLocationRequest::{ id, group_id, conversation_id }, status == "pending"))
+}
+
+pub fn decode_own_location_request_snapshot(v : json::Json) -> Option[Array[OwnLocationRequest]] {
+  let rows = request_rows(v)?
+  let out : Array[OwnLocationRequest] = []
+  for row in rows {
+    match decode_own_location_request(row) {
+      Some((request, true)) => out.push(request)
+      _ => ()
+    }
+  }
+  Some(out)
+}
+
 pub fn agent_request_path(group : String, conversation : String, request : String, action : String) -> String {
   conversation_path(group, conversation) + "/requests/" + enc(request) + "/" + action
 }
@@ -643,15 +683,16 @@ pub fn decode_agent_request(v : json::Json) -> Option[AgentRequest] {
   })
 }
 
+fn request_rows(v : json::Json) -> Option[Array[json::Json]] {
+  match v.get("data") {
+    Some(json::Json::Array(rows)) if rows.length() <= AGENT_REQUESTS_MAX => Some(rows)
+    _ => None
+  }
+}
+
 // A snapshot event's `{data:[...]}` (agentRequests.ts:479): the requests the app can draw, in the server's order.
 pub fn decode_agent_request_snapshot(v : json::Json) -> Option[Array[AgentRequest]] {
-  let rows = match v.get("data") {
-    Some(json::Json::Array(rows)) => rows
-    _ => return None
-  }
-  if rows.length() > AGENT_REQUESTS_MAX {
-    return None
-  }
+  let rows = request_rows(v)?
   let out : Array[AgentRequest] = []
   for r in rows {
     match decode_agent_request(r) {

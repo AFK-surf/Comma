@@ -240,6 +240,8 @@ fn Core::on_workspaces(self : Core, v : json::Json, request~ : Int = 0) -> Unit 
       self.apply_desktop_flags(request, v)
       self.put_kept("workspaces", cacheable_workspaces(v))
       self.pick_default_workspace()
+      // The account stream can deliver its snapshot before the group of the active workspace is known.
+      self.live.locations.version = self.live.locations.version + 1
       self.ver_account = self.ver_account + 1
       // (the Requests pages follow the list: `workspaces.onChange`, task-requests.ts :560-575; the reads that waited
       // for this list go on (`resolveOrRefresh` answered), and only the list's answer wakes them)

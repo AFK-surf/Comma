@@ -1,0 +1,698 @@
+// Unit & Tester parity tests for Point-to-Ask Home chat source app badges (#7495)
+// and drag-to-select region overlay interactions (#7502, #7509).
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn pa_has_word(t : ui::Tester, s : String) -> Bool {
+  for w in t.words() {
+    if w.0 == s {
+      return true
+    }
+  }
+  false
+}
+
+fn pa_contains_word(t : ui::Tester, s : String) -> Bool {
+  for w in t.words() {
+    if w.0.contains(s) {
+      return true
+    }
+  }
+  false
+}
+
+test "point_ask parity: resolve_point_to_ask_app_key, message_bubble_platform, and platform_bubble_colors (#7495)" {
+  debug_assert(resolve_point_to_ask_app_key("com.tencent.xinWeChat", "WeChat") == "wechat", "wechat bundle")
+  debug_assert(resolve_point_to_ask_app_key("org.whispersystems.signal-desktop", "Signal") == "signal", "signal bundle")
+  debug_assert(resolve_point_to_ask_app_key("com.apple.Notes", "Notes") == "notes", "notes bundle")
+  debug_assert(resolve_point_to_ask_app_key("com.apple.mail", "Mail") == "mail", "mail bundle")
+  debug_assert(resolve_point_to_ask_app_key("com.microsoft.VSCode", "Code") == "vscode", "vscode bundle")
+  debug_assert(resolve_point_to_ask_app_key("com.larksuite.suite", "Lark") == "lark", "lark prefix")
+  debug_assert(resolve_point_to_ask_app_key("com.example.custom", "  MyApp ") == "myapp", "fallback lowercase trimmed")
+
+  let src_notes = comma_app_state::ChatSource::{ message: "m1", platform: "", screen_app_bundle_id: "com.apple.Notes", screen_app_name: "Notes", client_source: "" }
+  let src_wechat = comma_app_state::ChatSource::{ message: "m2", platform: "", screen_app_bundle_id: "com.tencent.xinWeChat", screen_app_name: "WeChat", client_source: "" }
+  let src_signal = comma_app_state::ChatSource::{ message: "m3", platform: "", screen_app_bundle_id: "org.whispersystems.signal-desktop", screen_app_name: "Signal", client_source: "" }
+  debug_assert(message_bubble_platform(src_notes).is_none(), "Notes keeps default Comma blue bubble")
+  debug_assert(message_bubble_platform(src_wechat) == Some("wechat"), "WeChat maps to wechat platform")
+  debug_assert(message_bubble_platform(src_signal) == Some("signal"), "Signal maps to signal platform")
+
+  debug_assert(platform_bubble_colors("wechat", false) == Some((0x9DF29FFFL, 0x082D07FFL)), "WeChat green + dark fg")
+  debug_assert(platform_bubble_colors("signal", false) == Some((0x3B6DE3FFL, 0xFFFFFFFFL)), "Signal blue + white fg")
+  debug_assert(platform_bubble_colors("telegram", false) == Some((0xB8EAF7FFL, 0x082B3AFFL)), "Telegram light blue + dark fg")
+  debug_assert(platform_bubble_colors("imessage", false) == Some((0x4BDE70FFL, 0xFFFFFFFFL)), "iMessage light green")
+  debug_assert(platform_bubble_colors("imessage", true) == Some((0x30D65BFFL, 0xFFFFFFFFL)), "iMessage dark green")
+  debug_assert(platform_bubble_colors("discord", false) == Some((0x5865F2FFL, 0xFFFFFFFFL)), "Discord blurple")
+}
+
+test "point_ask parity: Home chat renders source app badges and platform bubble colors in light and dark modes (#7495)" {
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatSources([
+      comma_app_state::ChatSource::{ message: "pa-notes", platform: "", screen_app_bundle_id: "com.apple.Notes", screen_app_name: "Notes", client_source: "" },
+      comma_app_state::ChatSource::{ message: "pa-wechat", platform: "", screen_app_bundle_id: "com.tencent.xinWeChat", screen_app_name: "WeChat", client_source: "" },
+      comma_app_state::ChatSource::{ message: "pa-signal", platform: "", screen_app_bundle_id: "org.whispersystems.signal-desktop", screen_app_name: "Signal", client_source: "" },
+    ]))))
+    let msgs : Array[comma_app_state::Message] = [
+      comma_app_state::Message::{ id: "home-plain", from: "", at_ms: 1720000000000L, parts: [comma_app_state::Part::Said("Plain Home message.")] },
+      comma_app_state::Message::{ id: "pa-notes", from: "", at_ms: 1720000001000L, parts: [comma_app_state::Part::Said("Summarize the action items in this note.")] },
+      comma_app_state::Message::{ id: "pa-wechat", from: "", at_ms: 1720000002000L, parts: [comma_app_state::Part::Said("Schedule this WeChat meeting.")] },
+      comma_app_state::Message::{ id: "pa-signal", from: "", at_ms: 1720000003000L, parts: [comma_app_state::Part::Said("Draft a reply to this Signal thread.")] },
+    ]
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.fill()
+      let _ = thread_node(root, msgs, [], model=m, thread="home")
+    }, w=760.0, h=560.0)
+    t.run_for(120.0)
+    debug_assert(t.query(view::Role::Image, label="Notes").is_some(), "Notes badge visible")
+    debug_assert(t.query(view::Role::Image, label="WeChat").is_some(), "WeChat badge visible")
+    debug_assert(t.query(view::Role::Image, label="Signal").is_some(), "Signal badge visible")
+    t.dispose()
+  }
+  comma_ui::set_dark(None)
+}
+
+test "point_ask parity: overlay drag-to-select region (<6px click, >=6px drag, right-click cancel, <12px sliver, protected feedback) (#7502, #7509)" {
+  let state = signals::signal(PointAskUiState::{
+    ..point_ask_closed_ui,
+    bundle_id: "com.apple.Notes",
+    app_name: "Notes",
+    summary: "Canvas",
+    bx: 60.0, by: 80.0, bw: 240.0, bh: 48.0,
+  })
+  let hovers = signals::ref_new(0)
+  let picks = signals::ref_new(0)
+  let cancels = signals::ref_new(0)
+  let regions : Array[(Double, Double, Double, Double)] = []
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_overlay_node(root, state, fn() { hovers.v += 1 }, fn() { picks.v += 1 }, fn() { cancels.v += 1 },
+      on_select_region=fn(r) { regions.push(r) })
+  }, w=960.0, h=600.0)
+  t.run_for(80.0)
+
+  // 1. Click (< 6px) triggers on_pick, never on_select_region.
+  t.drag(120.0, 100.0, 123.0, 102.0)
+  t.run_for(32.0)
+  debug_assert(picks.v == 1 && regions.length() == 0, "light click picks target, not region")
+
+  // 2. Drag >= 6px commits normalized region rect and never fires point pick.
+  let h0 = hovers.v
+  t.drag(420.0, 320.0, 100.0, 140.0)
+  t.run_for(32.0)
+  debug_assert(hovers.v == h0, "hover paused during active drag")
+  debug_assert(regions.length() == 1 && regions[0] == (100.0, 140.0, 320.0, 180.0), "drag commits normalized region rect")
+  debug_assert(picks.v == 1, "drag never fires point pick")
+
+  // 2b. Active drag_preview renders live pixel dimensions (320 × 180).
+  state.set(PointAskUiState::{ ..state.untracked(), drag_preview: Some((100.0, 140.0, 320.0, 180.0)) })
+  t.run_for(32.0)
+  debug_assert(pa_has_word(t, "320 × 180"), "live pixel dimensions shown during drag")
+  state.set(PointAskUiState::{ ..state.untracked(), drag_preview: None })
+  t.run_for(16.0)
+
+  // 3. Tiny sliver (< 12px on either axis) cancels without firing pick/region and refreshes hover.
+  let h1 = hovers.v
+  t.drag(100.0, 100.0, 220.0, 106.0)
+  t.run_for(32.0)
+  debug_assert(regions.length() == 1 && picks.v == 1 && hovers.v > h1, "sliver cancels and refreshes hover")
+
+  // 4. Protected feedback when rejected region clears bounds while protected_target stays true (#7509).
+  state.set(PointAskUiState::{ ..point_ask_closed_ui, protected_target: true })
+  t.run_for(48.0)
+  debug_assert(pa_has_word(t, msg("point_to_ask_protected")), "protected warning pill shown without bounds")
+  t.dispose()
+}
+
+test "point_ask parity: pins dragged region while committing, blocks re-entrant drag/hover, and right-click cancels (#7515)" {
+  let state = signals::signal(PointAskUiState::{
+    ..point_ask_closed_ui,
+    bundle_id: "com.apple.Notes",
+    app_name: "Notes",
+    summary: "Window",
+    bx: 20.0, by: 30.0, bw: 600.0, bh: 400.0,
+  })
+  let hovers = signals::ref_new(0)
+  let cancels = signals::ref_new(0)
+  let regions : Array[(Double, Double, Double, Double)] = []
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_overlay_node(root, state, fn() { hovers.v += 1 }, fn() { () }, fn() { cancels.v += 1 },
+      on_select_region=fn(r) {
+        regions.push(r)
+        state.set(PointAskUiState::{ ..state.untracked(), drag_preview: Some(r), committing_region: true })
+      })
+  }, w=960.0, h=600.0)
+  t.run_for(48.0)
+
+  // Drag 100,120 -> 340,280 (240 x 160).
+  let h0 = hovers.v
+  t.drag(100.0, 120.0, 340.0, 280.0)
+  t.run_for(32.0)
+  debug_assert(regions.length() == 1 && regions[0] == (100.0, 120.0, 240.0, 160.0), "region emitted")
+  debug_assert(pa_has_word(t, "240 × 160"), "dragged box stays pinned while committing")
+
+  // Re-entrant drag while committing is blocked and hover stays paused.
+  t.move_to(350.0, 290.0)
+  t.drag(10.0, 10.0, 80.0, 80.0)
+  t.run_for(32.0)
+  debug_assert(hovers.v == h0, "hover blocked while committing")
+  debug_assert(regions.length() == 1 && pa_has_word(t, "240 × 160"), "re-entrant drag blocked while committing")
+
+  // Right-click while committing cancels selection.
+  t.right_click(340.0, 280.0)
+  t.run_for(32.0)
+  debug_assert(cancels.v == 1, "right-click during commit cancels selection")
+
+  // Once anchor arrives, overlay switches directly to anchored bounds.
+  state.set(PointAskUiState::{
+    ..state.untracked(),
+    bx: 100.0, by: 120.0, bw: 240.0, bh: 160.0,
+    summary: "240 × 160",
+    drag_preview: None, committing_region: false, input_top: Some(288.0),
+  })
+  t.run_for(32.0)
+  debug_assert(pa_has_word(t, "240 × 160"), "anchored bounds rendered cleanly")
+  t.dispose()
+}
+
+test "point_ask parity: thinking bubble, markdown draft yield, voice input, Escape, and alignment gate (#7515)" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let state = signals::signal(PointAskUiState::{
+    ..point_ask_closed_ui,
+    bundle_id: "com.apple.Notes",
+    app_name: "Notes",
+    summary: "Budget",
+  })
+  let interactive_log : Array[Bool] = []
+  let closes = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(q) {
+      state.set(PointAskUiState::{ ..state.untracked(), question: q, awaiting: true, failed: false, draft_text: "", activity_summary: Some("Reading Notes") })
+    }, fn() { () }, fn() { closes.v += 1 },
+      model=Some(m),
+      on_interactive=fn(on) { interactive_log.push(on) })
+  }, w=548.0, h=580.0)
+  t.run_for(80.0)
+
+  // 1. Empty compact composer exposes voice button when model is wired.
+  debug_assert(t.query(view::Role::Button, label=msg("ui_ai_voice_input")).is_some(), "voice button visible in compact pill")
+  t.click(view::Role::Button, label=msg("ui_ai_voice_input"))
+  t.run_for(48.0)
+  debug_assert(interactive_log.length() > 0 && interactive_log[interactive_log.length() - 1] == true, "dictation locks interactive=true")
+
+  // 2. Escape during dictation cancels dictation without closing the Point-to-Ask panel, and restores pass-through when pointer is outside.
+  // (the click left the pointer on the voice button, the pill's own: out of the pill first)
+  let pill = pa_face(t)
+  t.move_to(pill.0 + pill.2 * 0.5, pill.1 + pill.3 + 40.0)
+  t.run_for(32.0)
+  debug_assert(interactive_log[interactive_log.length() - 1] == true, "dictating: still interactive with the pointer out")
+  t.key(ui::key_escape)
+  t.run_for(48.0)
+  debug_assert(closes.v == 0, "Escape during dictation does not close panel")
+  debug_assert(interactive_log.length() >= 2 && interactive_log[interactive_log.length() - 1] == false, "pass-through restored after dictation ends outside")
+
+  // 3. Thinking bubble shows public activity_summary and yields to Markdown draft when draft_text arrives.
+  state.set(PointAskUiState::{
+    ..state.untracked(),
+    question: "Who approves?",
+    awaiting: true,
+    draft_text: "",
+    activity_summary: Some("Reading Notes"),
+  })
+  t.run_for(80.0)
+  debug_assert(pa_has_word(t, "Reading Notes"), "thinking bubble shows public activity_summary")
+  let gate_policy = ui::AuditPolicy::{
+    ..ui::AuditPolicy::default(),
+    room: false,
+    tree_room: false,
+    scroll: false,
+    corner: false,
+    corner_clearance: false,
+    unseen_press: false,
+    focus_visible: false,
+    shadow_clip: false,
+    first_line: true,
+    line_start: true,
+    words_over: true,
+  }
+  t.assert_audit_with(gate_policy, label="point-ask-thinking")
+
+  state.set(PointAskUiState::{
+    ..state.untracked(),
+    question: "Who approves?",
+    awaiting: true,
+    draft_text: "Checking `7e7f1f8` and **policy**.",
+    activity_summary: Some("Reading Notes"),
+  })
+  t.run_for(80.0)
+  debug_assert(!pa_has_word(t, "Reading Notes"), "thinking bubble yields to Markdown draft")
+  debug_assert(pa_contains_word(t, "7e7f1f8") && !pa_contains_word(t, "`7e7f1f8`"), "inline code rendered in draft bubble")
+  t.assert_audit_with(gate_policy, label="point-ask-streaming-markdown")
+
+  state.set(PointAskUiState::{
+    ..state.untracked(),
+    question: "Who approves?",
+    awaiting: false,
+    draft_text: "",
+    activity_summary: None,
+    answer: "Finance leads `Q4` (**final**). See [Comma](https://comma.surf/docs).",
+  })
+  t.run_for(80.0)
+  debug_assert(pa_contains_word(t, "Q4") && !pa_contains_word(t, "`Q4`"), "Markdown answer renders inline code")
+  t.assert_audit_with(gate_policy, label="point-ask-answered-markdown")
+  t.dispose()
+}
+
+test "settings parity: Keyboard shortcuts Commands shows Point to Ask shortcut, conflict, unavailable, and clear (#7514)" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    point_to_ask_enabled: true,
+  })))
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("pointToAskShortcutStatus", "unavailable"))))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  let t = page(m)
+  t.run_for(600.0)
+
+  debug_assert(pa_has_word(t, msg("settings_debug_point_to_ask_title")), "Point to Ask row visible on macOS when enabled")
+  debug_assert(pa_has_word(t, msg("settings_open_comma_shortcut_registration_failed")), "unavailable status shown under Point to Ask row")
+
+  // Conflict with Open Comma (Alt+,) is rejected.
+  let _ = m.record_key("point_to_ask", comma_app_state::KeyPress::{ code: "Comma", meta: false, control: false, alt: true, shift: false })
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::ShortcutError("point_to_ask", "conflict"), "conflict with Open Comma detected")
+
+  // Valid custom shortcut Alt+Cmd+P is accepted.
+  let _ = m.record_key("point_to_ask", comma_app_state::KeyPress::{ code: "KeyP", meta: true, control: false, alt: true, shift: false })
+  debug_assert(m.pref(comma_app_state::point_to_ask_pref, "") == "Alt+Cmd+P", "custom Point to Ask shortcut saved")
+
+  // Clearing sets empty string.
+  let _ = m.clear_shortcut("point_to_ask")
+  debug_assert(m.pref(comma_app_state::point_to_ask_pref, comma_app_state::point_to_ask_default) == "", "Point to Ask shortcut cleared")
+
+  // Re-recording Alt+Cmd+Space works (Space allowed for global shortcuts).
+  let _ = m.record_key("point_to_ask", comma_app_state::KeyPress::{ code: "Space", meta: true, control: false, alt: true, shift: false })
+  debug_assert(m.pref(comma_app_state::point_to_ask_pref, "") == "Alt+Cmd+Space", "Space chord allowed for Point to Ask")
+
+  let gate_policy = ui::AuditPolicy::{
+    ..ui::AuditPolicy::default(),
+    room: false,
+    tree_room: false,
+    scroll: false,
+    corner: false,
+    corner_clearance: false,
+    unseen_press: false,
+    focus_visible: false,
+    shadow_clip: false,
+    first_line: true,
+    line_start: true,
+    words_over: true,
+  }
+  t.run_for(120.0)
+  t.assert_audit_with(gate_policy, label="settings-keyboard-point-ask")
+  t.dispose()
+}
+
+test "point_ask parity: 3-layer floating shadow (light & dark) and overlay regionNotice warnings (#7526)" {
+  // 1. Exact 3-layer floating shadow tokens match PointToAskSurface.tsx FLOATING_SHADOW.
+  let ls = point_floating_shadow_light()
+  let ds = point_floating_shadow_dark()
+  debug_assert(ls.length() == 3 && ds.length() == 3, "3-layer floating shadow in light and dark")
+  debug_assert(ls[0].y == 12.0 && ls[0].blur == 32.0 && ls[0].spread == -4.0 && ls[0].color == 0x10182829L, "light layer 0")
+  debug_assert(ls[1].y == 4.0 && ls[1].blur == 12.0 && ls[1].spread == -2.0 && ls[1].color == 0x1018281AL, "light layer 1")
+  debug_assert(ls[2].y == 1.0 && ls[2].blur == 3.0 && ls[2].spread == 0.0 && ls[2].color == 0x10182814L, "light layer 2")
+  debug_assert(ds[0].y == 18.0 && ds[0].blur == 40.0 && ds[0].spread == -4.0 && ds[0].color == 0x0000008FL, "dark layer 0")
+  debug_assert(ds[1].y == 6.0 && ds[1].blur == 16.0 && ds[1].spread == -2.0 && ds[1].color == 0x00000066L, "dark layer 1")
+  debug_assert(ds[2].y == 1.0 && ds[2].blur == 3.0 && ds[2].spread == 0.0 && ds[2].color == 0x00000052L, "dark layer 2")
+  debug_assert(point_shadow_insets.0 >= 56.0 && point_shadow_insets.1 >= 38.0 && point_shadow_insets.2 >= 74.0, "shadow insets prevent 3-sigma clipping")
+
+  // 2. Compact pill & expanded panel render cleanly in light and dark with zero shadow clip.
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    let st = signals::signal(PointAskUiState::{
+      ..point_ask_closed_ui,
+      bundle_id: "com.apple.Notes",
+      app_name: "Notes",
+      summary: "Budget",
+    })
+    let t = ui::Tester::tree(fn(root) {
+      point_ask_panel_node(root, st, fn(_) { () }, fn() { () }, fn() { () }, auto_focus=false)
+    }, w=548.0, h=420.0)
+    t.run_for(64.0)
+    let shadow_policy = ui::AuditPolicy::{
+      ..ui::AuditPolicy::default(),
+      room: false,
+      tree_room: false,
+      scroll: false,
+      corner: false,
+      corner_clearance: false,
+      unseen_press: false,
+      focus_visible: false,
+      shadow_clip: true,
+    }
+    t.assert_audit_with(shadow_policy, label="point-ask-compact-shadow")
+    st.set(PointAskUiState::{
+      ..st.untracked(),
+      question: "Summarize Q4",
+      answer: "All milestones are on track.",
+    })
+    t.run_for(64.0)
+    t.assert_audit_with(shadow_policy, label="point-ask-expanded-shadow")
+    t.dispose()
+  }
+  comma_ui::set_dark(None)
+
+  // 3. Overlay renders all 4 regionNotice warnings cleanly even without bounds.
+  let ov_state = signals::signal(PointAskUiState::{ ..point_ask_closed_ui, region_notice: "no_screen_recording" })
+  let t2 = ui::Tester::tree(fn(root) {
+    point_ask_overlay_node(root, ov_state, fn() { () }, fn() { () }, fn() { () })
+  }, w=960.0, h=600.0)
+  t2.run_for(48.0)
+  debug_assert(pa_has_word(t2, msg("point_to_ask_region_no_screen_recording")), "no_screen_recording notice rendered")
+
+  ov_state.set(PointAskUiState::{ ..point_ask_closed_ui, region_notice: "occluded" })
+  t2.run_for(48.0)
+  debug_assert(pa_has_word(t2, msg("point_to_ask_region_occluded")), "occluded notice rendered")
+
+  ov_state.set(PointAskUiState::{ ..point_ask_closed_ui, region_notice: "protected", protected_target: true })
+  t2.run_for(48.0)
+  debug_assert(pa_has_word(t2, msg("point_to_ask_protected")), "protected notice rendered")
+
+  ov_state.set(PointAskUiState::{ ..point_ask_closed_ui, region_notice: "capture_failed" })
+  t2.run_for(48.0)
+  debug_assert(pa_has_word(t2, msg("point_to_ask_region_capture_failed")), "capture_failed notice rendered")
+  t2.dispose()
+}
+
+// (the drawn words starting with `s`: where they are and their size)
+fn pa_word_rect(t : ui::Tester, s : String) -> Option[(Double, Double, Double, Double)] {
+  for w in t.words() {
+    if w.0 == s {
+      return Some((w.1, w.2, w.3, w.4))
+    }
+  }
+  None
+}
+
+test "point_ask overlay: a regionNotice pill stays top-centered at 56, clear of the notch, without the app (#7544)" {
+  let notice = msg("point_to_ask_region_no_screen_recording")
+  let state = signals::signal(PointAskUiState::{ ..point_ask_closed_ui, region_notice: "no_screen_recording" })
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_overlay_node(root, state, fn() { () }, fn() { () }, fn() { () })
+  }, w=960.0, h=600.0)
+  t.run_for(80.0)
+
+  // 1. No bounds: the pill centered at top 56, one line wide enough for the alert icon left of the words.
+  let pill = pa_face(t)
+  debug_assert((pill.1 - 56.0).abs() < 0.5, "notice pill top at 56: \{pill.1}")
+  debug_assert((pill.0 + pill.2 * 0.5 - 480.0).abs() < 1.0, "notice pill centered: x=\{pill.0} w=\{pill.2}")
+  debug_assert(pill.2 >= 160.0 && pill.3 <= 44.0, "notice pill not squeezed: \{pill.2}×\{pill.3}")
+  let text = pa_word_rect(t, notice).unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(text.2 >= 100.0 && text.0 >= pill.0 && text.0 + text.2 <= pill.0 + pill.2 + 0.5, "notice words inside the pill: x=\{text.0} w=\{text.2}")
+  let mut icon_left = false
+  for im in t.drawn_images() {
+    let (ix, iy, iw, ih) = (im[0], im[1], im[2], im[3])
+    if ix >= pill.0 && ix + iw <= text.0 + 0.5 && iy >= pill.1 && iy + ih <= pill.1 + pill.3 {
+      icon_left = true
+    }
+  }
+  debug_assert(icon_left, "alert icon inside the pill, left of the words")
+
+  // 2. Hover bounds and an app: the notice keeps its place and leaves the app out.
+  state.set(PointAskUiState::{
+    ..state.untracked(),
+    bundle_id: "com.tinyspeck.slackmacgap", app_name: "Slack", summary: "General",
+    bx: 120.0, by: 240.0, bw: 300.0, bh: 180.0,
+  })
+  t.run_for(48.0)
+  let pinned = pa_face(t)
+  debug_assert(!pa_has_word(t, "Slack"), "notice pill leaves out the app name")
+  debug_assert(pa_has_word(t, notice), "notice still said")
+  debug_assert((pinned.1 - 56.0).abs() < 0.5, "notice pill pinned at top 56 with bounds: \{pinned.1}")
+  debug_assert((pinned.0 + pinned.2 * 0.5 - 480.0).abs() < 1.0 && pinned.2 >= 160.0, "notice pill centered, not squeezed, with bounds")
+
+  // 3. No notice: the pill follows the hover bounds again (above them) with the app's name.
+  state.set(PointAskUiState::{ ..state.untracked(), region_notice: "" })
+  t.run_for(48.0)
+  let hover = pa_face(t)
+  debug_assert(pa_has_word(t, "Slack"), "hover pill shows the app name")
+  debug_assert((hover.0 - 120.0).abs() < 0.5 && (hover.1 + hover.3 - (240.0 - comma_tokens::space_md)).abs() < 0.5,
+    "hover pill above the bounds: x=\{hover.0} y=\{hover.1} h=\{hover.3}")
+
+  // 4. No bounds, protected target: the centered pill at top 56 too.
+  state.set(PointAskUiState::{ ..point_ask_closed_ui, protected_target: true })
+  t.run_for(48.0)
+  let centered = pa_face(t)
+  debug_assert((centered.1 - 56.0).abs() < 0.5 && (centered.0 + centered.2 * 0.5 - 480.0).abs() < 1.0, "centered pill at top 56: x=\{centered.0} y=\{centered.1}")
+  t.dispose()
+}
+
+// (the card's face as drawn in the last frame: the biggest main-panel-bg rect, with its top-left corner)
+fn pa_face(t : ui::Tester) -> (Double, Double, Double, Double, Double) {
+  let bg = comma_ui::colors().main_panel_bg
+  let mut best = (0.0, 0.0, 0.0, 0.0, 0.0)
+  for r in t.drawn_rect_corners() {
+    if r.4 == bg && r.2 * r.3 > best.2 * best.3 {
+      best = (r.0, r.1, r.2, r.3, r.5.0)
+    }
+  }
+  best
+}
+
+// (the opacity of the biggest rect drawn in `color`'s RGB, 0 when none is drawn)
+fn pa_alpha_of(t : ui::Tester, color : Int64) -> Int64 {
+  let mut best = (0.0, 0L)
+  for r in t.drawn_rects() {
+    if (r.4 & 0xFFFFFF00L) == (color & 0xFFFFFF00L) && r.2 * r.3 > best.0 {
+      best = (r.2 * r.3, r.4 & 0xFFL)
+    }
+  }
+  best.1
+}
+
+fn pa_morph_panel(state : signals::Signal[PointAskUiState], fits : Array[Double]) -> ui::Tester {
+  ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(q) {
+      state.set(PointAskUiState::{ ..state.untracked(), question: q, awaiting: true, draft_text: "", activity_summary: Some("Thinking") })
+    }, fn() { () }, fn() { () }, fitted=fn(h) { fits.push(h) })
+  }, w=548.0, h=580.0)
+}
+
+fn pa_morph_state() -> signals::Signal[PointAskUiState] {
+  signals::signal(PointAskUiState::{ ..point_ask_closed_ui, bundle_id: "com.apple.Notes", app_name: "Notes", summary: "Budget" })
+}
+
+test "point_ask morph: the compact pill morphs into the card, the window fitted once, its locks let go at the end (#7532)" {
+  ui::set_reduced_motion(Some(false))
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    let state = pa_morph_state()
+    let fits : Array[Double] = []
+    let t = pa_morph_panel(state, fits)
+    t.run_for(80.0)
+    let from_h = pa_face(t).3
+    debug_assert(from_h > 0.0 && fits.length() > 0 && fits[fits.length() - 1] == from_h, "compact pill fitted at its own height")
+    let n0 = fits.length()
+    t.type_text("Who approves?")
+    t.key(ui::key_enter)
+    t.frame(ms=16.0)
+    debug_assert(fits.length() > n0, "expanded card fitted")
+    let to_h = fits[fits.length() - 1]
+    debug_assert(to_h > from_h + 4.0, "expanded card taller than the pill")
+    let first = pa_face(t)
+    debug_assert(first.3 < to_h - 1.0 && first.3 >= from_h - 0.5, "card drawn from the pill's height, laid out at its own")
+    debug_assert(first.4 > comma_tokens::radius_2xl && first.4 <= 19.0, "card corner starts from the pill's 19px")
+    debug_assert(pa_alpha_of(t, comma_ui::colors().bg_brand_solid) < 0xFFL, "question bubble still coming in (20ms delay)")
+    let mut prev_h = first.3
+    let mut ms = 16.0
+    let mut seen_mid = false
+    while ms < 400.0 {
+      t.frame(ms=16.0)
+      ms += 16.0
+      let f = pa_face(t)
+      // (the card only grows, top fixed, never past its laid out height; the window never fitted again)
+      debug_assert(f.3 >= prev_h - 0.01 && f.3 <= to_h + 0.5 && f.1 == first.1, "card grows steadily from the top at \{ms}ms")
+      debug_assert(fits[fits.length() - 1] == to_h, "window keeps its one height at \{ms}ms")
+      if ms > 80.0 && ms < 200.0 && f.3 < to_h - 1.0 && f.3 > from_h + 1.0 {
+        seen_mid = true
+      }
+      prev_h = f.3
+    }
+    for k in n0..<fits.length() {
+      debug_assert(fits[k] == to_h, "every fitted height after the turn is the card's own")
+    }
+    debug_assert(seen_mid, "card seen between the pill's height and its own")
+    let last = pa_face(t)
+    debug_assert((last.3 - to_h).abs() < 0.5 && last.4 == comma_tokens::radius_2xl, "card whole and rounded-2xl once the morph ends")
+    debug_assert(pa_alpha_of(t, comma_ui::colors().bg_brand_solid) == 0xFFL, "question bubble whole once in")
+    debug_assert(pa_alpha_of(t, comma_ui::colors().markdown_bg_message) == 0xFFL, "thinking bubble whole once in")
+    t.dispose()
+  }
+  comma_ui::set_dark(None)
+  ui::set_reduced_motion(None)
+}
+
+test "point_ask morph: a streaming answer, a direct expanded mount and reduced motion skip it (#7532)" {
+  ui::set_reduced_motion(Some(false))
+  // 1. A draft arriving mid-morph puts the card at its end at once.
+  let state = pa_morph_state()
+  let fits : Array[Double] = []
+  let t = pa_morph_panel(state, fits)
+  t.run_for(80.0)
+  t.type_text("Who approves?")
+  t.key(ui::key_enter)
+  t.frame(ms=16.0)
+  debug_assert(pa_face(t).3 < fits[fits.length() - 1] - 1.0, "morph running")
+  state.set(PointAskUiState::{ ..state.untracked(), draft_text: "Finance approves all Q4 budget changes." })
+  t.frame(ms=16.0)
+  let f = pa_face(t)
+  debug_assert((f.3 - fits[fits.length() - 1]).abs() < 0.5 && f.4 == comma_tokens::radius_2xl, "streaming draft lets the morph go at once")
+  // (back to the pill mid-morph: the pill as it was, nothing of the morph left)
+  let pill_h = fits[0]
+  state.set(PointAskUiState::{ ..pa_morph_state().untracked() })
+  t.frame(ms=16.0)
+  state.set(PointAskUiState::{ ..state.untracked(), question: "Again?", awaiting: true })
+  t.frame(ms=48.0)
+  state.set(PointAskUiState::{ ..pa_morph_state().untracked() })
+  t.frame(ms=16.0)
+  let back = pa_face(t)
+  debug_assert((back.3 - pill_h).abs() < 0.5 && fits[fits.length() - 1] == pill_h, "back to the pill mid-morph leaves no lock")
+  t.dispose()
+
+  // 2. Mounted expanded: whole from its first frame.
+  let direct = signals::signal(PointAskUiState::{ ..pa_morph_state().untracked(), question: "Who approves?", awaiting: true })
+  let fits2 : Array[Double] = []
+  let t2 = pa_morph_panel(direct, fits2)
+  t2.frame(ms=16.0)
+  t2.frame(ms=16.0)
+  let d = pa_face(t2)
+  debug_assert((d.3 - fits2[fits2.length() - 1]).abs() < 0.5 && d.4 == comma_tokens::radius_2xl, "direct expanded mount never morphs")
+  t2.dispose()
+
+  // 3. Reduced motion: the pill turns into the card at once.
+  ui::set_reduced_motion(Some(true))
+  let state3 = pa_morph_state()
+  let fits3 : Array[Double] = []
+  let t3 = pa_morph_panel(state3, fits3)
+  t3.run_for(80.0)
+  t3.type_text("Who approves?")
+  t3.key(ui::key_enter)
+  t3.frame(ms=16.0)
+  let r = pa_face(t3)
+  debug_assert((r.3 - fits3[fits3.length() - 1]).abs() < 0.5 && r.4 == comma_tokens::radius_2xl, "reduced motion skips the morph")
+  debug_assert(pa_alpha_of(t3, comma_ui::colors().bg_brand_solid) == 0xFFL, "reduced motion: question bubble there at once")
+  t3.dispose()
+  ui::set_reduced_motion(None)
+}
+
+fn pa_said(said : Array[Bool]) -> String {
+  let b = StringBuilder::new()
+  for on in said {
+    b.write_string(if on { "1" } else { "0" })
+  }
+  b.to_string()
+}
+
+test "point_ask pill: the pointer over its logo, its field and its Send keeps it interactive; out of it lets go" {
+  let state = pa_morph_state()
+  let said : Array[Bool] = []
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(_q) { () }, fn() { () }, fn() { () }, on_interactive=fn(on) { said.push(on) })
+  }, w=548.0, h=580.0)
+  t.run_for(80.0)
+  let face = pa_face(t)
+  debug_assert(face.2 > 0.0, "the pill drawn")
+  let field = t.get(view::Role::TextField, label="Question").rect
+  // (its logo's side of the bar, then the field, then Send)
+  t.move_to(face.0 + comma_tokens::space_xl + 4.0, face.1 + face.3 * 0.5)
+  t.run_for(32.0)
+  debug_assert(said.length() > 0 && said[said.length() - 1], "over the pill: interactive")
+  t.move_to(field.0 + field.2 * 0.5, field.1 + field.3 * 0.5)
+  t.run_for(32.0)
+  debug_assert(said.length() > 0 && said[said.length() - 1] && !said.contains(false), "over its field: still interactive: \{pa_said(said)}")
+  t.type_text("Who?")
+  t.run_for(32.0)
+  let send = t.get(view::Role::Button, label="Send").rect
+  t.move_to(send.0 + send.2 * 0.5, send.1 + send.3 * 0.5)
+  t.run_for(32.0)
+  debug_assert(!said.contains(false), "over Send: still interactive: \{pa_said(said)}")
+  t.move_to(face.0 + face.2 * 0.5, face.1 + face.3 + 40.0)
+  t.run_for(32.0)
+  debug_assert(said.length() > 0 && !said[said.length() - 1], "out of the pill: let go: \{pa_said(said)}")
+  t.dispose()
+}
+
+test "point_ask parity: V2 assistant bubble actions (replace/insert pill, filled receipt, failed error, and 28x28 icon-only copy)" {
+  let state = signals::signal(PointAskUiState::{
+    ..point_ask_closed_ui,
+    bundle_id: "com.apple.Notes",
+    app_name: "Notes",
+    summary: "Q4 memo",
+    question: "Tighten this paragraph",
+    answer: "Here is a tighter version of your Q4 memo.",
+    answer_id: "ans-1",
+    editable_mode: "replace",
+  })
+  let filled_ids : Array[String] = []
+  let copied_texts : Array[String] = []
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(_q) { () }, fn() { () }, fn() { () },
+      on_fill_back=fn(id) { filled_ids.push(id) },
+      on_copy=fn(txt) { copied_texts.push(txt) })
+  }, w=548.0, h=580.0)
+  t.run_for(80.0)
+
+  // 1. Replace selection pill + 28x28 icon-only Copy button on a 28px row.
+  let replace_btn = t.get(view::Role::Button, label=msg("point_to_ask_replace_selection"))
+  let copy_btn = t.get(view::Role::Button, label=msg("common_copy"))
+  debug_assert((replace_btn.rect.3 - 28.0).abs() <= 0.5, "fill-back pill height is 28px")
+  debug_assert((copy_btn.rect.2 - 28.0).abs() <= 0.5 && (copy_btn.rect.3 - 28.0).abs() <= 0.5, "copy button is 28x28")
+  debug_assert(copy_btn.rect.0 > replace_btn.rect.0 + replace_btn.rect.2, "copy button sits beside fill-back pill")
+  t.tap(replace_btn.rect.0 + replace_btn.rect.2 * 0.5, replace_btn.rect.1 + replace_btn.rect.3 * 0.5)
+  t.run_for(32.0)
+  debug_assert(filled_ids.length() == 1 && filled_ids[0] == "ans-1", "replace press invokes on_fill_back with answer_id")
+
+  // 2. Copy button flips to Copied for 800ms then reverts.
+  t.tap(copy_btn.rect.0 + copy_btn.rect.2 * 0.5, copy_btn.rect.1 + copy_btn.rect.3 * 0.5)
+  t.run_for(32.0)
+  debug_assert(copied_texts.length() == 1 && copied_texts[0] == "Here is a tighter version of your Q4 memo.", "copy invokes on_copy")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_copied")).is_some(), "copy button flips to Copied")
+  t.run_for(900.0)
+  debug_assert(t.query(view::Role::Button, label=msg("common_copy")).is_some(), "copy button reverts after 800ms")
+
+  // 3. Filling state disables pill and shows filling label.
+  state.set(PointAskUiState::{ ..state.untracked(), fill_back_msg_id: "ans-1", fill_back_status: "filling" })
+  t.run_for(32.0)
+  let filling_btn = t.get(view::Role::Button, label=msg("point_to_ask_filling"))
+  debug_assert(filling_btn.disabled, "filling button is disabled")
+
+  // 4. Filled state swaps pill to green-check receipt.
+  state.set(PointAskUiState::{ ..state.untracked(), fill_back_msg_id: "ans-1", fill_back_status: "filled" })
+  t.run_for(32.0)
+  debug_assert(pa_has_word(t, msg("point_to_ask_replaced")), "replaced receipt shown")
+  debug_assert(t.query(view::Role::Button, label=msg("point_to_ask_replace_selection")).is_none(), "pill replaced by receipt")
+
+  // 5. Failed state shows retry pill + red semantic error below, with NO duplicate text Copy button.
+  state.set(PointAskUiState::{
+    ..state.untracked(),
+    editable_mode: "insert",
+    fill_back_msg_id: "ans-1",
+    fill_back_status: "failed",
+    fill_back_error: "window_changed",
+  })
+  t.run_for(32.0)
+  let insert_label = msg("point_to_ask_fill_back_app", args=[("appName", "Notes")])
+  debug_assert(t.query(view::Role::Button, label=insert_label).is_some(), "insert into app retry pill shown")
+  debug_assert(pa_has_word(t, msg("point_to_ask_fill_failed_window")), "structured error shown below action row")
+  debug_assert(t.query(view::Role::Button, label=msg("common_copy")).is_some(), "single icon-only copy button remains")
+
+  // 6. Non-editable target hides fill-back pill, keeping only the icon-only Copy button.
+  state.set(PointAskUiState::{ ..state.untracked(), editable_mode: "", fill_back_status: "", fill_back_error: "" })
+  t.run_for(32.0)
+  debug_assert(t.query(view::Role::Button, label=insert_label).is_none(), "fill-back hidden when non-editable")
+  debug_assert(t.query(view::Role::Button, label=msg("common_copy")).is_some(), "copy button always present on final reply")
+  t.dispose()
+}

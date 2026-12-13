@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  createStatProbe,
   createThumbnailProbe,
+  STAT_PROBE_TIMEOUT_MS,
   THUMBNAIL_MAX_SOURCE_BYTES,
+  THUMBNAIL_TIMEOUT_MS,
   thumbnailSourceBytes,
 } from "../file-probes";
 import { testClock } from "./fakes";
@@ -38,18 +41,38 @@ describe("createThumbnailProbe", () => {
     expect(await probe("/c.png")).toBeNull();
     expect(await probe("/huge.png")).toBeNull();
     await clock.advanceTo(clock.now());
-    // Past the 30 ms deadline the answer is null, and the late image is not encoded.
-    await clock.advanceTo(clock.now() + 30);
+    // Past the 200 ms deadline the answer is null, and the late image is not encoded.
+    await clock.advanceTo(clock.now() + THUMBNAIL_TIMEOUT_MS);
     expect(await first).toBeNull();
     expect(await second).toBeNull();
     for (const done of finish.splice(0)) done();
     await clock.advanceTo(clock.now());
     expect(encoded).toEqual([]);
-    // Slots free again once the late work settled.
+    // Slots free again once the late work settled; a 100 ms Retina thumbnail succeeds within the 200 ms budget.
     const third = probe("/d.png");
-    await clock.advanceTo(clock.now());
+    await clock.advanceTo(clock.now() + 100);
     for (const done of finish.splice(0)) done();
     expect(await third).toBe(Buffer.from("png").toString("base64"));
+  });
+});
+
+describe("createStatProbe", () => {
+  it("preserves optional byte size and enforces the 100 ms stat deadline", async () => {
+    const clock = testClock();
+    const probe = createStatProbe(clock, {
+      readStat: (path) =>
+        path.endsWith("slow.png")
+          ? new Promise(() => undefined)
+          : Promise.resolve({ inodeKey: "1:9", mtimeMs: 42, size: 4096 }),
+    });
+    expect(await probe("/fast.png")).toEqual({
+      inodeKey: "1:9",
+      mtimeMs: 42,
+      size: 4096,
+    });
+    const slow = probe("/slow.png");
+    await clock.advanceTo(clock.now() + STAT_PROBE_TIMEOUT_MS);
+    expect(await slow).toBeNull();
   });
 });
 

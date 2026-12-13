@@ -2593,4 +2593,201 @@ defmodule CommaWeb.ProactiveTrTest do
     assert after_read.baseline_at == state.baseline_at
     assert MemberSourceItems.current(ctx.profile.id) == items
   end
+
+  test "desktop_note validates local_writing strictly and rejects non-desktop_note local_writing",
+       ctx do
+    note_key = "desktop_note:" <> String.duplicate("ab", 16)
+
+    valid_writing = %{
+      "app_name" => "Notes",
+      "title" => "Billing PRD",
+      "text" => "Plan to build a billing export spec."
+    }
+
+    base = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "desktop_note",
+      "anchor_key" => note_key,
+      "device_id" => "mac-note",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "idle_pause"
+    }
+
+    # Non-desktop_note with local_writing returns 400
+    assert %{status: 400} =
+             post(
+               ctx,
+               "/v1/comma/proactive/anchor-trigger",
+               %{
+                 base
+                 | "anchor_type" => "slack",
+                   "anchor_key" => @root_key
+               }
+               |> Map.put("local_writing", valid_writing)
+             )
+
+    # Invalid desktop_note key returns 400
+    assert %{status: 400} =
+             post(
+               ctx,
+               "/v1/comma/proactive/anchor-trigger",
+               %{base | "anchor_key" => "desktop_note:short"}
+               |> Map.put("local_writing", valid_writing)
+             )
+
+    # NUL byte, newline in app_name, too short, too long, extra key all return 400
+    for bad <- [
+          %{valid_writing | "text" => "Plan to build\0a spec"},
+          %{valid_writing | "text" => "short"},
+          %{valid_writing | "text" => String.duplicate("a", 2_001)},
+          %{valid_writing | "app_name" => "Notes\nBad"},
+          Map.put(valid_writing, "extra", "nope")
+        ] do
+      assert %{status: 400} =
+               post(
+                 ctx,
+                 "/v1/comma/proactive/anchor-trigger",
+                 Map.put(base, "local_writing", bad)
+               )
+    end
+  end
+
+  test "desktop_note runs trigger -> ETS handoff -> draft -> claim -> preview without external connectors or Oban text",
+       ctx do
+    # Disconnect all external sources on the profile
+    ctx.profile |> Ecto.Changeset.change(sources: []) |> Repo.update!()
+    Fake.put(:grants, [])
+
+    Fake.put(:prd, %{
+      "title" => "Checkout Prototype PRD",
+      "abstain" => false,
+      "verbatim_facts" => [%{"text" => "Build checkout prototype.", "cites" => ["root#note#1"]}],
+      "agreed_scope" => [%{"text" => "Ship local-note prototype.", "cites" => ["root#note#1"]}],
+      "deferred" => [],
+      "open_questions" => []
+    })
+
+    note_key = "desktop_note:" <> String.duplicate("cd", 16)
+    secret_phrase = "Plan to build a zero-connector local note PRD prototype for checkout."
+
+    req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "desktop_note",
+      "anchor_key" => note_key,
+      "device_id" => "mac-note",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "idle_pause",
+      "local_writing" => %{
+        "app_name" => "Notes",
+        "title" => "Checkout Prototype",
+        "text" => secret_phrase
+      }
+    }
+
+    assert %{status: 200, body: %{"ok" => true, "lane" => "R", "root_key" => root_key}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", req)
+
+    assert [%{args: job}] = Fake.calls(:enqueue)
+    assert is_binary(job["context_token"])
+    refute Jason.encode!(job) =~ secret_phrase
+    refute Map.has_key?(job, "local_writing")
+
+    assert {:ok, row} = CommaWeb.ProactiveTr.draft(job)
+    assert row.root_key == root_key
+    # One-time ETS take: second take returns :error
+    assert :error = CommaWeb.ProactiveLocalDocs.take_writing(job)
+
+    # Claim delivers proposal without external reread
+    assert %{status: 200, body: %{"ok" => true, "proposal" => proposal}} =
+             post(ctx, "/v1/comma/proactive/proposals/claim", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "desktop_note",
+               "anchor_key" => note_key,
+               "device_id" => "mac-note",
+               "auth_epoch" => 1,
+               "client_ts" => @t0 + 5_000
+             })
+
+    assert proposal["source_kind"] == "desktop_note"
+    assert proposal["draft_id"] == row.id
+
+    # Preview succeeds without external connectors
+    assert %{status: 200, body: preview} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{row.id}/preview?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert preview["draft_id"] == row.id
+
+    assert [%{"source_id" => "desktop_note", "toolkit" => "desktop_note"}] =
+             preview["contributing_sources"]
+
+    # Apply (lane R, mode task) succeeds end-to-end without external connectors
+    assert %{status: 200, body: %{"ok" => true, "task_id" => task_id}} =
+             post(
+               ctx,
+               "/v1/comma/proactive/proposals/#{URI.encode_www_form(proposal["key"])}/apply",
+               %{
+                 "workspace_id" => ctx.workspace.id,
+                 "lane" => "R",
+                 "draft_id" => row.id,
+                 "draft_rev" => row.draft_rev,
+                 "intent_epoch" => proposal["intent_epoch"],
+                 "mode" => "task"
+               }
+             )
+
+    assert is_binary(task_id) and task_id != ""
+  end
+
+  test "desktop_note is strictly R-only (never lane T) and handles missing ETS writing safely",
+       ctx do
+    ctx.profile |> Ecto.Changeset.change(sources: []) |> Repo.update!()
+    Fake.put(:grants, [])
+    note_key = "desktop_note:" <> String.duplicate("ef", 16)
+
+    req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "desktop_note",
+      "anchor_key" => note_key,
+      "device_id" => "mac-note",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "idle_pause",
+      "local_writing" => %{
+        "app_name" => "Notes",
+        "title" => "T-only score",
+        "text" => "PRD: checkout prototype flow for local writing test."
+      }
+    }
+
+    # High T score, low R score -> abstains (never lane T, never spends notification budget)
+    Fake.update(:decide, &%{&1 | r: 2_000, t: 9_200})
+
+    assert %{
+             status: 200,
+             body: %{"ok" => false, "skipped_reason" => "abstain", "proposal" => nil}
+           } =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", req)
+
+    assert Fake.calls(:enqueue) == []
+
+    # High R score queues job; if ETS entry is already gone/expired, draft/1 returns :ok safely
+    Fake.update(:decide, &%{&1 | r: 9_300, t: 7_000})
+
+    assert %{status: 200, body: %{"ok" => true, "lane" => "R"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               req
+               | "anchor_key" => "desktop_note:" <> String.duplicate("12", 16)
+             })
+
+    assert [%{args: job}] = Fake.calls(:enqueue)
+    # Consume the ETS entry first to simulate expiry/eviction before worker runs
+    assert {:ok, _} = CommaWeb.ProactiveLocalDocs.take_writing(job)
+    assert :ok = CommaWeb.ProactiveTr.draft(job)
+    refute ProactiveDrafts.for_root(ctx.workspace.id, ctx.user["id"], job["root_key"])
+  end
 end

@@ -48,7 +48,7 @@ function writeCommonResources(resDir) {
   writeFile(join(resDir, "sounds/onboarding-click.wav"), wav);
 }
 
-function makeMacBundle(root, { full = false, includeNotch = false, badSleepGuardProg = false } = {}) {
+function makeMacBundle(root, { full = false, badSleepGuardProg = false, helpers = true } = {}) {
   const app = join(root, "Comma Staging.app");
   const res = join(app, "Contents/Resources");
   writeFile(join(app, "Contents/MacOS/comma_desktop"), "#!/bin/sh\nexit 0\n", { exec: true });
@@ -81,6 +81,11 @@ function makeMacBundle(root, { full = false, includeNotch = false, badSleepGuard
     writeFile(join(res, "native/darwin/arm64/opendropkit"), "#!/bin/sh\n", { exec: true });
     writeFile(join(res, "native/macos/CommaSleepGuard"), "#!/bin/sh\n", { exec: true });
     writeFile(join(res, "native/darwin/arm64/libcomma_mesh.dylib"), "lib");
+    if (helpers) {
+      writeFile(join(res, "native/darwin/arm64/NotchHost"), "#!/bin/sh\n", { exec: true });
+      writeFile(join(res, "native/darwin/arm64/ProactiveFileCardHost"), "#!/bin/sh\n", { exec: true });
+      writeFile(join(res, "native/darwin/arm64/CommaComputerUseHelper.app/Contents/MacOS/CommaComputerUseDaemon"), "#!/bin/sh\n", { exec: true });
+    }
     const prog = badSleepGuardProg
       ? "Contents/Resources/native/macos/MissingDaemon"
       : "Contents/Resources/native/macos/CommaSleepGuard";
@@ -93,9 +98,6 @@ function makeMacBundle(root, { full = false, includeNotch = false, badSleepGuard
   <key>BundleProgram</key><string>${prog}</string>
 </dict></plist>\n`
     );
-  }
-  if (includeNotch) {
-    writeFile(join(res, "native/darwin/arm64/NotchHost"), "#!/bin/sh\n", { exec: true });
   }
   return app;
 }
@@ -218,7 +220,7 @@ function runCheck(args) {
   return spawnSync("bash", [checkScript, ...args], { encoding: "utf8" });
 }
 
-test("check-package-bundle: macOS default mode stays lightweight while --staging-full enforces daemons and rejects NotchHost", () => {
+test("check-package-bundle: macOS default mode stays lightweight while --staging-full enforces daemons and the notch's and Proactivity's helpers", () => {
   const root = mkdtempSync(join(tmpdir(), "comma-bundle-mac-"));
   try {
     const light = makeMacBundle(join(root, "light"));
@@ -235,15 +237,24 @@ test("check-package-bundle: macOS default mode stays lightweight while --staging
     const full = makeMacBundle(join(root, "full"), { full: true });
     assert.equal(runCheck([full, "--arch", "arm64", "--staging-full"]).status, 0);
 
-    const withNotch = makeMacBundle(join(root, "notch"), { full: true, includeNotch: true });
-    const notchRes = runCheck([withNotch, "--arch", "arm64", "--staging-full"]);
-    assert.notEqual(notchRes.status, 0);
-    assert.match(notchRes.stderr, /NotchHost/);
 
     const badSg = makeMacBundle(join(root, "badsg"), { full: true, badSleepGuardProg: true });
     const badSgRes = runCheck([badSg, "--arch", "arm64", "--staging-full"]);
     assert.notEqual(badSgRes.status, 0);
     assert.match(badSgRes.stderr, /SleepGuard BundleProgram/);
+
+    // (a Staging build without the notch's and Proactivity's helpers: no notch, and the sensor would never start)
+    const noHelpers = makeMacBundle(join(root, "no-helpers"), { full: true, helpers: false });
+    const noProactivityRes = runCheck([noHelpers, "--arch", "arm64", "--staging-full"]);
+    assert.notEqual(noProactivityRes.status, 0);
+    assert.match(noProactivityRes.stderr, /NotchHost \(arm64\)/);
+    assert.match(noProactivityRes.stderr, /ProactiveFileCardHost \(arm64\)/);
+    assert.match(noProactivityRes.stderr, /CommaComputerUseDaemon in CommaComputerUseHelper\.app \(arm64\)/);
+    const notExec = makeMacBundle(join(root, "not-exec"), { full: true });
+    chmodSync(join(notExec, "Contents/Resources/native/darwin/arm64/ProactiveFileCardHost"), 0o644);
+    const notExecRes = runCheck([notExec, "--arch", "arm64", "--staging-full"]);
+    assert.notEqual(notExecRes.status, 0);
+    assert.match(notExecRes.stderr, /ProactiveFileCardHost \(arm64\)/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -295,6 +306,26 @@ test("check-package-bundle: Linux and Windows --staging-full enforce bundled sta
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// A made helper app as package-computer-use-helper.sh lays it (its program the given executable).
+function fakeComputerUseApp(root, exe) {
+  const app = join(root, "CommaComputerUseHelper.app");
+  writeFile(
+    join(app, "Contents/Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>CommaComputerUseDaemon</string>
+  <key>CFBundleIdentifier</key><string>surf.comma.salix-connect.computer-use</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>\n`
+  );
+  const daemon = join(app, "Contents/MacOS/CommaComputerUseDaemon");
+  mkdirSync(dirname(daemon), { recursive: true });
+  copyFileSync(exe, daemon);
+  chmodSync(daemon, 0o755);
+  return app;
+}
 
 function findHostTrueBin() {
   for (const p of ["/usr/bin/true", "/bin/true"]) {
@@ -355,7 +386,10 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
       const macApps = join(root, "MacAppsHost");
       copyFileSync(hostBin, macApps);
       chmodSync(macApps, 0o755);
-      macArgs.push("--mac-apps-host", macApps, "--notarize", "none");
+      const fileCard = join(root, "ProactiveFileCardHost");
+      copyFileSync(hostBin, fileCard);
+      chmodSync(fileCard, 0o755);
+      macArgs.push("--mac-apps-host", macApps, "--notch-host", fileCard, "--file-card-host", fileCard, "--computer-use-app", fakeComputerUseApp(root, hostBin), "--notarize", "none");
     }
 
     // 1. Missing station bundle fails fast under --staging-full.
@@ -457,8 +491,18 @@ node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.argv[2
         assert.match(ok.stdout, /^sleep_guard \d+$/m);
         const appDir = join(outDir, appName);
         assert.equal(existsSync(appDir), true, `expected ${appName}`);
-        assert.equal(existsSync(join(appDir, "Contents/Resources/native/darwin/arm64/NotchHost")), false);
         assert.equal(existsSync(join(appDir, "Contents/Library/LaunchDaemons", plistName)), true, `expected ${plistName}`);
+        // Proactivity's helpers where the app looks for them, the sensor's app under this app's identity, signed whole
+        const native = join(appDir, "Contents/Resources/native/darwin/arm64");
+        assert.match(ok.stdout, /^notch_host \d+$/m);
+        assert.match(ok.stdout, /^file_card_host \d+$/m);
+        const cuApp = join(native, "CommaComputerUseHelper.app");
+        const bundleId = channel === "staging" ? "surf.comma.desktop.pion.staging" : "surf.comma.desktop.pion";
+        assert.equal(plistJson(join(cuApp, "Contents/Info.plist")).CFBundleIdentifier, `${bundleId}.computer-use`);
+        for (const signed of [join(native, "NotchHost"), join(native, "ProactiveFileCardHost"), cuApp, appDir]) {
+          const v = spawnSync("codesign", ["--verify", "--deep", "--strict", signed], { encoding: "utf8" });
+          assert.equal(v.status, 0, `${signed}: ${v.stderr}`);
+        }
       }
     }
   } finally {
@@ -556,8 +600,11 @@ test("package.sh --identity: build.json's identity is the program's, an inheriti
       COMMA_MACOS_NOTARY_PROFILE: "",
     };
     const out = join(root, "out");
+    const fileCard = join(root, "ProactiveFileCardHost");
+    copyFileSync(prebuilt, fileCard);
+    const computerUse = fakeComputerUseApp(root, prebuilt);
     const pack = (identity, program = prebuilt) =>
-      spawnSync("bash", [packageScript, out, "--identity", identity, "--prebuilt", program, "--mac-apps-host", macApps, "--notarize", "none"], { encoding: "utf8", env });
+      spawnSync("bash", [packageScript, out, "--identity", identity, "--prebuilt", program, "--mac-apps-host", macApps, "--notch-host", fileCard, "--file-card-host", fileCard, "--computer-use-app", computerUse, "--notarize", "none"], { encoding: "utf8", env });
     const app = join(out, "Comma Staging.app");
     const buildJson = () => JSON.parse(readFileSync(join(app, "Contents/Resources/build.json"), "utf8"));
     const delivered = () => readdirSync(out).filter((f) => /\.(dmg|zip|tar\.gz)$/.test(f));
@@ -573,6 +620,9 @@ test("package.sh --identity: build.json's identity is the program's, an inheriti
     assert.equal(r.status, 0, r.stderr);
     const plist = plistJson(join(app, "Contents/Info.plist"));
     assert.equal(plist.CFBundleIdentifier, "surf.comma.desktop.staging");
+    // (the sensor's app as the Electron app's, so macOS keeps the Accessibility and Screen Recording it was given)
+    const cuPlist = plistJson(join(app, "Contents/Resources/native/darwin/arm64/CommaComputerUseHelper.app/Contents/Info.plist"));
+    assert.equal(cuPlist.CFBundleIdentifier, "surf.comma.desktop.staging.computer-use");
     assert.equal(buildJson().identity, "inherit");
     assert.deepEqual(delivered(), [], "no disk image, zip or tar of this build left beside the app");
     assert.match(r.stdout, new RegExp(`^app ${app.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"), "the app's path, said last");

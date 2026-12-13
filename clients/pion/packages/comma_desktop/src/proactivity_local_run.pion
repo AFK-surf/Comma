@@ -1,0 +1,625 @@
+// REQ-GOV-05: the station owns local CLI preferences and confirmations.
+// 1:1 port of `clients/apps/electron/src/main/proactivity/local-run.ts`.
+
+pub let LOCAL_CLI_CONFIRMATION_MS : Int64 = 900000L
+pub let LOCAL_RUN_QUEUE_LIMIT : Int = 8
+
+#derive(Eq)
+pub enum LocalCliAccountSource {
+  Workspace
+  LocalCli
+  LocalModel
+  Mixed
+}
+
+#derive(Eq)
+pub enum LocalRunStatus {
+  Reading
+  Ready
+  Failed
+}
+
+#derive(Eq)
+pub enum LocalRunMode {
+  Remembered
+  Confirmed
+}
+
+pub struct LocalCliPreference {
+  runtime : String
+  enabled : Bool
+  available : Bool
+  account_source : Option[LocalCliAccountSource]
+  updated_at_ms : Int64
+}
+
+pub struct LocalCliChoice {
+  runtime : String
+  target_dir : String
+}
+
+pub struct LocalCliWho {
+  user_id : String
+  workspace_id : String
+  device_id : String
+}
+
+pub struct LocalCliStationState {
+  preferences : Array[LocalCliPreference]
+  choice : Option[LocalCliChoice]
+  revision : Int
+}
+
+pub struct LocalCliStationError {
+  code : String
+  state : Option[LocalCliStationState]
+}
+
+pub struct LocalRunScope {
+  user_id : String
+  user_display : String
+  workspace_id : String
+  workspace_name : String
+  device_id : String
+  device_name : String
+}
+
+pub struct LocalRunScopeView {
+  run_scope : LocalRunScope
+  scope_epoch : Int
+}
+
+pub struct LocalRunOrigin {
+  workspace_id : String
+  device_id : String
+  user_id : String
+  scope_epoch : Int
+}
+
+pub struct LocalRunDraft {
+  workspace_id : String
+  draft_id : String
+  draft_rev : Int
+  mail_key : String
+  intent_epoch : String
+}
+
+pub struct LocalRunLaunch {
+  draft : LocalRunDraft
+  device_id : String
+  runtime : String
+  target_dir : String
+  action_generation : String
+}
+
+pub struct LocalRunAnswer {
+  ok : Bool
+  error_code : Option[String]
+}
+
+pub enum LocalRunPicked {
+  Picked(String)
+  Failed(String)
+}
+
+pub struct LocalCliSetPrefInput {
+  who : LocalCliWho
+  runtime : String
+  enabled : Bool
+  revision : Option[Int]
+}
+
+pub struct LocalCliSetChoiceInput {
+  who : LocalCliWho
+  runtime : String
+  target_dir : String
+  revision : Int
+}
+
+pub struct LocalCliConfirmationInput {
+  action_generation : String
+  expires_at_ms : Int64
+  who : LocalCliWho
+  runtime : String
+  target_dir : String
+  remembered : Bool
+}
+
+///|
+/// The station's local CLI calls. Each runs off the render thread and answers once through its last argument;
+/// `can_send` is asked just before the request leaves.
+pub struct LocalCliStationPort {
+  state : (LocalCliWho, () -> Bool, (Result[LocalCliStationState, LocalCliStationError]) -> Unit) -> Unit
+  set_preference : (LocalCliSetPrefInput, () -> Bool, (Result[LocalCliStationState, LocalCliStationError]) -> Unit) -> Unit
+  set_choice : (LocalCliSetChoiceInput, () -> Bool, (Result[LocalCliStationState, LocalCliStationError]) -> Unit) -> Unit
+  clear_choice : (LocalCliWho, () -> Bool, (Result[LocalCliStationState, LocalCliStationError]) -> Unit) -> Unit
+  record_confirmation : (LocalCliConfirmationInput, () -> Bool, (Result[LocalCliStationState, LocalCliStationError]) -> Unit) -> Unit
+}
+
+pub struct ProactiveLocalRunState {
+  run_scope : Option[LocalRunScopeView]
+  status : Option[LocalRunStatus]
+  preferences : Array[LocalCliPreference]
+  choice : Option[LocalCliChoice]
+  revision : Option[Int]
+}
+
+pub struct LocalRunDeps {
+  now : () -> Int64
+  station : LocalCliStationPort
+  get_scope : () -> Option[LocalRunScope]
+  preview_draft : () -> Option[LocalRunDraft]
+  // (starts the Task on this computer off the render thread; answers once)
+  launch : (LocalRunLaunch, (LocalRunAnswer) -> Unit) -> Unit
+  publish : (ProactiveLocalRunState) -> Unit
+  choose_directory : Option[() -> Option[String]]
+  new_action_generation : () -> String
+}
+
+///|
+/// Cryptographically secure action generation id using the OS CSPRNG (`os_random_hex(16)`).
+pub fn new_action_generation() -> String {
+  "lcg_" + os_random_hex(16)
+}
+
+fn local_run_who_of(s : LocalRunScope) -> LocalCliWho {
+  LocalCliWho::{
+    user_id: s.user_id,
+    workspace_id: s.workspace_id,
+    device_id: s.device_id,
+  }
+}
+
+fn local_run_key_of(who : LocalCliWho) -> String {
+  who.user_id + "\u{0000}" + who.workspace_id + "\u{0000}" + who.device_id
+}
+
+struct ScopeQueueEntry {
+  key : String
+  mut pending : Int
+}
+
+pub struct LocalRunDomain {
+  deps : LocalRunDeps
+  queues : Array[ScopeQueueEntry]
+  mut active_scope : Option[LocalRunScope]
+  mut generation : Int
+  mut status : LocalRunStatus
+  mut preferences : Array[LocalCliPreference]
+  mut choice : Option[LocalCliChoice]
+  mut revision : Int
+}
+
+pub fn LocalRunDomain::new(deps : LocalRunDeps) -> LocalRunDomain {
+  LocalRunDomain::{
+    deps,
+    queues: [],
+    active_scope: None,
+    generation: 0,
+    status: LocalRunStatus::Reading,
+    preferences: [],
+    choice: None,
+    revision: 0,
+  }
+}
+
+pub fn LocalRunDomain::state(self : LocalRunDomain) -> ProactiveLocalRunState {
+  match self.active_scope {
+    None =>
+      ProactiveLocalRunState::{
+        run_scope: None,
+        status: None,
+        preferences: [],
+        choice: None,
+        revision: None,
+      }
+    Some(s) =>
+      if self.status == LocalRunStatus::Ready {
+        let prefs : Array[LocalCliPreference] = []
+        for p in self.preferences {
+          prefs.push(p)
+        }
+        ProactiveLocalRunState::{
+          run_scope: Some(LocalRunScopeView::{ run_scope: s, scope_epoch: self.generation }),
+          status: Some(self.status),
+          preferences: prefs,
+          choice: self.choice,
+          revision: Some(self.revision),
+        }
+      } else {
+        ProactiveLocalRunState::{
+          run_scope: Some(LocalRunScopeView::{ run_scope: s, scope_epoch: self.generation }),
+          status: Some(self.status),
+          preferences: [],
+          choice: None,
+          revision: None,
+        }
+      }
+  }
+}
+
+fn LocalRunDomain::publish(self : LocalRunDomain) -> Unit {
+  (self.deps.publish)(self.state())
+}
+
+fn LocalRunDomain::is_current_who(self : LocalRunDomain, who : LocalCliWho) -> Bool {
+  match self.active_scope {
+    Some(s) => local_run_key_of(local_run_who_of(s)) == local_run_key_of(who)
+    None => false
+  }
+}
+
+fn LocalRunDomain::queue_entry(self : LocalRunDomain, key : String) -> ScopeQueueEntry {
+  for q in self.queues {
+    if q.key == key {
+      return q
+    }
+  }
+  let created = ScopeQueueEntry::{ key, pending: 0 }
+  self.queues.push(created)
+  created
+}
+
+///|
+/// Reserve a slot in the per-scope queue (for testing `LOCAL_RUN_QUEUE_LIMIT` saturation).
+pub fn LocalRunDomain::queue_depth(self : LocalRunDomain, who : LocalCliWho) -> Int {
+  let key = local_run_key_of(who)
+  for q in self.queues {
+    if q.key == key {
+      return q.pending
+    }
+  }
+  0
+}
+
+fn LocalRunDomain::show(self : LocalRunDomain, who : LocalCliWho, st : LocalCliStationState) -> Unit {
+  if !self.is_current_who(who) {
+    return
+  }
+  self.status = LocalRunStatus::Ready
+  let prefs : Array[LocalCliPreference] = []
+  for p in st.preferences {
+    prefs.push(p)
+  }
+  self.preferences = prefs
+  self.choice = st.choice
+  self.revision = st.revision
+  self.publish()
+}
+
+fn LocalRunDomain::mark_failed(self : LocalRunDomain, who : LocalCliWho) -> Unit {
+  if !self.is_current_who(who) {
+    return
+  }
+  self.status = LocalRunStatus::Failed
+  self.publish()
+}
+
+fn LocalRunDomain::read_now(self : LocalRunDomain, who : LocalCliWho) -> Unit {
+  (self.deps.station.state)(who, fn() { true }, fn(r : Result[LocalCliStationState, LocalCliStationError]) {
+    match r {
+      Ok(st) => self.show(who, st)
+      Err(err) =>
+        match err.state {
+          Some(st) => self.show(who, st)
+          None => self.mark_failed(who)
+        }
+    }
+  })
+}
+
+fn LocalRunDomain::enqueue(
+  self : LocalRunDomain,
+  who : LocalCliWho,
+  request : (() -> Bool, (Result[LocalCliStationState, LocalCliStationError]) -> Unit) -> Unit,
+  write : Bool,
+  wanted : () -> Bool,
+  done : (Result[Unit, String]) -> Unit,
+) -> Unit {
+  let key = local_run_key_of(who)
+  let q = self.queue_entry(key)
+  if q.pending >= LOCAL_RUN_QUEUE_LIMIT {
+    return done(Err("busy"))
+  }
+  if !wanted() {
+    return done(Err("aborted"))
+  }
+  q.pending += 1
+  request(wanted, fn(res : Result[LocalCliStationState, LocalCliStationError]) {
+    q.pending -= 1
+    match res {
+      Ok(st) => {
+        self.show(who, st)
+        done(Ok(()))
+      }
+      Err(err) => {
+        match err.state {
+          Some(st) => self.show(who, st)
+          None => ()
+        }
+        if write && err.code == "station_unavailable" {
+          self.read_now(who)
+        }
+        done(Err(if err.code == "" { "station_unavailable" } else { err.code }))
+      }
+    }
+  })
+}
+
+///|
+/// Re-evaluate active scope; workspace/account switches bump epoch, clear state and queues, and reload.
+pub fn LocalRunDomain::scope_changed(self : LocalRunDomain) -> Unit {
+  let next = (self.deps.get_scope)()
+  match (next, self.active_scope) {
+    (Some(n), Some(cur)) =>
+      if local_run_key_of(local_run_who_of(n)) == local_run_key_of(local_run_who_of(cur)) {
+        self.active_scope = Some(n)
+        self.publish()
+        return
+      }
+    (None, None) => return
+    _ => ()
+  }
+  self.generation += 1
+  self.active_scope = next
+  self.status = LocalRunStatus::Reading
+  self.preferences = []
+  self.choice = None
+  self.revision = 0
+  self.queues.clear()
+  self.publish()
+  match next {
+    Some(n) => {
+      let who = local_run_who_of(n)
+      self.enqueue(
+        who,
+        fn(can_send, k) { (self.deps.station.state)(who, can_send, k) },
+        false,
+        fn() { true },
+        fn(r : Result[Unit, String]) { if r is Err(_) { self.mark_failed(who) } },
+      )
+    }
+    None => ()
+  }
+}
+
+fn LocalRunDomain::admit(self : LocalRunDomain, origin : LocalRunOrigin) -> Result[(LocalRunScope, Int), String] {
+  match self.active_scope {
+    None => Err("stale_workspace")
+    Some(s) =>
+      if s.workspace_id != origin.workspace_id ||
+        s.user_id != origin.user_id ||
+        self.generation != origin.scope_epoch {
+        Err("stale_workspace")
+      } else if s.device_id != origin.device_id {
+        Err("device_mismatch")
+      } else {
+        Ok((s, self.generation))
+      }
+  }
+}
+
+fn local_run_failed(code : String) -> LocalRunAnswer {
+  LocalRunAnswer::{ ok: false, error_code: Some(code) }
+}
+
+// The answer to a step that started under `generation`: `aborted` once the scope moved on meanwhile.
+fn LocalRunDomain::answer(self : LocalRunDomain, generation : Int, r : Result[Unit, String]) -> LocalRunAnswer {
+  if self.generation != generation {
+    return local_run_failed("aborted")
+  }
+  match r {
+    Ok(_) => LocalRunAnswer::{ ok: true, error_code: None }
+    Err(code) => local_run_failed(code)
+  }
+}
+
+fn LocalRunDomain::command(
+  self : LocalRunDomain,
+  origin : LocalRunOrigin,
+  step : (LocalCliWho, Int, (Result[Unit, String]) -> Unit) -> Unit,
+  done : (LocalRunAnswer) -> Unit,
+) -> Unit {
+  let (cur_scope, generation) = match self.admit(origin) {
+    Ok(v) => v
+    Err(code) => return done(local_run_failed(code))
+  }
+  step(local_run_who_of(cur_scope), generation, fn(r : Result[Unit, String]) { done(self.answer(generation, r)) })
+}
+
+pub fn LocalRunDomain::refresh_local_run(
+  self : LocalRunDomain,
+  origin : LocalRunOrigin,
+  done~ : (LocalRunAnswer) -> Unit = fn(_a : LocalRunAnswer) { () },
+) -> Unit {
+  self.command(origin, fn(who, _gen, k) {
+    self.enqueue(who, fn(can_send, rk) { (self.deps.station.state)(who, can_send, rk) }, false, fn() { true }, fn(r : Result[Unit, String]) {
+      if r is Err(_) {
+        self.mark_failed(who)
+      }
+      k(r)
+    })
+  }, done)
+}
+
+pub fn LocalRunDomain::set_local_cli_preference(
+  self : LocalRunDomain,
+  origin : LocalRunOrigin,
+  runtime : String,
+  enabled : Bool,
+  revision~ : Option[Int] = None,
+  done~ : (LocalRunAnswer) -> Unit = fn(_a : LocalRunAnswer) { () },
+) -> Unit {
+  self.command(origin, fn(who, _gen, k) {
+    let grant_rev = if enabled { revision } else { None }
+    self.enqueue(
+      who,
+      fn(can_send, rk) {
+        (self.deps.station.set_preference)(LocalCliSetPrefInput::{ who, runtime, enabled, revision: grant_rev }, can_send, rk)
+      },
+      true,
+      fn() { true },
+      k,
+    )
+  }, done)
+}
+
+pub fn LocalRunDomain::save_local_cli_choice(
+  self : LocalRunDomain,
+  origin : LocalRunOrigin,
+  runtime : String,
+  target_dir : String,
+  revision : Int,
+  done~ : (LocalRunAnswer) -> Unit = fn(_a : LocalRunAnswer) { () },
+) -> Unit {
+  self.command(origin, fn(who, generation, k) {
+    self.enqueue(
+      who,
+      fn(can_send, rk) {
+        (self.deps.station.set_choice)(LocalCliSetChoiceInput::{ who, runtime, target_dir, revision }, can_send, rk)
+      },
+      true,
+      fn() { self.generation == generation },
+      k,
+    )
+  }, done)
+}
+
+pub fn LocalRunDomain::clear_local_cli_choice(
+  self : LocalRunDomain,
+  origin : LocalRunOrigin,
+  done~ : (LocalRunAnswer) -> Unit = fn(_a : LocalRunAnswer) { () },
+) -> Unit {
+  self.command(origin, fn(who, _gen, k) {
+    self.enqueue(who, fn(can_send, rk) { (self.deps.station.clear_choice)(who, can_send, rk) }, true, fn() { true }, k)
+  }, done)
+}
+
+pub fn LocalRunDomain::pick_target_directory(self : LocalRunDomain, origin : LocalRunOrigin) -> LocalRunPicked {
+  let (_, generation) = match self.admit(origin) {
+    Ok(v) => v
+    Err(code) => return LocalRunPicked::Failed(code)
+  }
+  let choose = match self.deps.choose_directory {
+    Some(f) => f
+    None => return LocalRunPicked::Failed("unavailable")
+  }
+  let picked = choose()
+  if self.generation != generation {
+    return LocalRunPicked::Failed("aborted")
+  }
+  match picked {
+    Some(dir) => LocalRunPicked::Picked(dir)
+    None => LocalRunPicked::Failed("canceled")
+  }
+}
+
+fn LocalRunDomain::draft_of(
+  self : LocalRunDomain,
+  origin : LocalRunOrigin,
+  draft_id : String,
+  draft_rev : Int,
+) -> Option[LocalRunDraft] {
+  match (self.deps.preview_draft)() {
+    Some(d) =>
+      if d.workspace_id == origin.workspace_id && d.draft_id == draft_id && d.draft_rev == draft_rev {
+        Some(d)
+      } else {
+        None
+      }
+    None => None
+  }
+}
+
+///|
+/// Confirm the displayed choice at the station, recheck scope and preview, and launch; every step answers off the
+/// render thread. Preserves `outcome_unknown` across account/scope changes (the station may already be starting the
+/// Task).
+pub fn LocalRunDomain::run_on_this_mac(
+  self : LocalRunDomain,
+  origin : LocalRunOrigin,
+  draft_id : String,
+  draft_rev : Int,
+  runtime : String,
+  target_dir : String,
+  mode : LocalRunMode,
+  revision~ : Option[Int] = None,
+  done~ : (LocalRunAnswer) -> Unit = fn(_a : LocalRunAnswer) { () },
+) -> Unit {
+  let (cur_scope, generation) = match self.admit(origin) {
+    Ok(v) => v
+    Err(code) => return done(local_run_failed(code))
+  }
+  let draft = match self.draft_of(origin, draft_id, draft_rev) {
+    Some(d) => d
+    None => return done(local_run_failed("stale_draft"))
+  }
+  if mode == LocalRunMode::Confirmed && revision is None {
+    return done(local_run_failed("revision_required"))
+  }
+  let who = local_run_who_of(cur_scope)
+  let stands = fn() -> Bool {
+    self.generation == generation && self.draft_of(origin, draft.draft_id, draft.draft_rev) is Some(_)
+  }
+  let action_generation = (self.deps.new_action_generation)()
+  let launch = fn() {
+    if !stands() {
+      return done(local_run_failed("aborted"))
+    }
+    // Launch directly and preserve `outcome_unknown` even if scope/epoch changes mid-flight.
+    (self.deps.launch)(
+      LocalRunLaunch::{ draft, device_id: cur_scope.device_id, runtime, target_dir, action_generation },
+      done,
+    )
+  }
+  let confirm = fn() {
+    if !stands() {
+      return done(local_run_failed("aborted"))
+    }
+    let expires_at_ms = (self.deps.now)() + LOCAL_CLI_CONFIRMATION_MS
+    self.enqueue(
+      who,
+      fn(can_send, rk) {
+        (self.deps.station.record_confirmation)(
+          LocalCliConfirmationInput::{
+            action_generation,
+            expires_at_ms,
+            who,
+            runtime,
+            target_dir,
+            remembered: mode == LocalRunMode::Remembered,
+          },
+          can_send,
+          rk,
+        )
+      },
+      true,
+      stands,
+      fn(r : Result[Unit, String]) {
+        match r {
+          Ok(_) => launch()
+          Err(_) => done(self.answer(generation, r))
+        }
+      },
+    )
+  }
+  if mode == LocalRunMode::Confirmed {
+    let rev = revision.unwrap_or(0)
+    self.enqueue(
+      who,
+      fn(can_send, rk) {
+        (self.deps.station.set_choice)(LocalCliSetChoiceInput::{ who, runtime, target_dir, revision: rev }, can_send, rk)
+      },
+      true,
+      stands,
+      fn(r : Result[Unit, String]) {
+        match r {
+          Ok(_) => confirm()
+          Err(_) => done(self.answer(generation, r))
+        }
+      },
+    )
+  } else {
+    confirm()
+  }
+}

@@ -1,0 +1,1881 @@
+// Proactivity context sensors, file probes, Spotlight prewarm, authorized companion local docs,
+// `#7498` `desktop_note` local writing trigger, and `#7496` + `#7512` clipboard screenshot
+// admission epoch + Vision OCR coordinator.
+// 1:1 with `clients/apps/electron/src/main/proactivity/`:
+//   `file-intent-watchers.ts`, `file-probes.ts`, `spotlight-prewarm.ts`, `companion-context.ts`,
+//   `tr-orchestrator.ts` (`desktop_note`), `proactivity-service.ts`, and `file-card-host-bridge.ts`.
+
+import "comma_protocol"
+import "json"
+import "proc"
+
+// --- Constants ---
+
+pub let MAX_PENDING_DOWNLOADS : Int = 64
+pub let PENDING_DOWNLOAD_MS : Int64 = 3600000L // 1 hour
+
+pub let STAT_PROBE_TIMEOUT_MS : Int64 = 30L
+pub let SPOTLIGHT_TIMEOUT_MS : Int64 = 80L
+pub let SPOTLIGHT_MAX_RESULTS : Int = 4
+pub let THUMBNAIL_TIMEOUT_MS : Int64 = 30L
+pub let THUMBNAIL_SIZE : Int = 144
+pub let THUMBNAIL_MAX_CONCURRENT : Int = 2
+pub let THUMBNAIL_MAX_SOURCE_BYTES : Int64 = 20971520L // 20 MiB
+
+pub let PREWARM_DEADLINE_MS : Int64 = 2000L
+pub let PREWARM_MAX_FILES : Int = 500
+
+pub let COMPANION_MAX_ENTRIES : Int = 8
+pub let COMPANION_WINDOW_MS : Int64 = 600000L // 10 minutes
+pub let COMPANION_MAX_RETURN : Int = 3
+
+pub let LOCAL_DOC_MAX_COUNT : Int = 2
+pub let LOCAL_DOC_MAX_NAME_BYTES : Int = 128
+pub let LOCAL_DOC_MAX_EXCERPT_BYTES : Int = 4096
+pub let LOCAL_DOC_MAX_WIRE_BYTES : Int = 8192
+pub let LOCAL_DOC_MAX_FILE_BYTES : Int64 = 262144L // 256 KiB
+pub let LOCAL_DOC_MAX_AGE_MS : Int64 = 1800000L // 30 minutes
+
+pub let DESKTOP_NOTE_DEBOUNCE_MS : Int64 = 2000L
+pub let DESKTOP_NOTE_COOLDOWN_MS : Int64 = 300000L // 5 minutes
+pub let DESKTOP_NOTE_DAILY_CAP : Int = 6
+pub let DESKTOP_NOTE_MAX_COOLDOWNS : Int = 256
+
+pub let OCR_MAX_PENDING : Int = 4
+pub let OCR_TIMEOUT_MS : Int64 = 5000L
+
+// `proactivity_sha256_hex` is reused from `proactivity_veto.pion`.
+
+// ============================================================================
+// 1. File Intent Watchers (1:1 with file-intent-watchers.ts, incl. #7512)
+// ============================================================================
+
+fn screenshot_prefixes() -> Array[String] {
+  [
+    "screenshot",
+    "screen shot",
+    "cleanshot",
+    "pinshot",
+    "shottr",
+    "xnip",
+    "snipaste",
+    "wechat",
+    "wxwork",
+    "截屏",
+    "屏幕快照",
+    "截圖",
+    "螢幕截圖",
+    "微信截图",
+    "企业微信截图",
+    "スクリーンショット",
+    "스크린샷",
+  ]
+}
+
+fn is_screenshot_delim_cp(cp : Int) -> Bool {
+  is_ws_cp(cp) || is_ascii_digit(cp) || cp == 95 || cp == 45 || cp == 46
+}
+
+fn starts_with_prefix_delim(lower_name : String, prefix_lower : String) -> Bool {
+  if prefix_lower == "" || !lower_name.starts_with(prefix_lower) {
+    return false
+  }
+  if lower_name.length() == prefix_lower.length() {
+    return true
+  }
+  let rest = lower_name.slice(prefix_lower.length(), lower_name.length()).to_string()
+  let cps = proactivity_decode_codepoints(rest)
+  if cps.length() == 0 {
+    return true
+  }
+  is_screenshot_delim_cp(cps[0])
+}
+
+pub fn is_screenshot_extension(ext_lower : String) -> Bool {
+  ext_lower == ".png" ||
+    ext_lower == ".jpg" ||
+    ext_lower == ".jpeg" ||
+    ext_lower == ".webp" ||
+    ext_lower == ".heic" ||
+    ext_lower == ".tif" ||
+    ext_lower == ".tiff" ||
+    ext_lower == ".gif"
+}
+
+/// Checks whether a filename matches macOS / third-party screenshot naming AND has an image extension.
+/// Rejects non-image files such as `Screenshot notes.pdf`.
+pub fn is_screenshot_file_name(name : String, custom_prefix~ : Option[String] = None) -> Bool {
+  let base = proactivity_basename(name)
+  if base == "" || base.starts_with(".") {
+    return false
+  }
+  let ext_lower = proactivity_ascii_lower(proactivity_extname(base))
+  if !is_screenshot_extension(ext_lower) {
+    return false
+  }
+  let lower = proactivity_ascii_lower(base)
+  for prefix in screenshot_prefixes() {
+    if starts_with_prefix_delim(lower, prefix) {
+      return true
+    }
+  }
+  match custom_prefix {
+    Some(p) => {
+      let trimmed = proactivity_ascii_lower(p.trim().to_string())
+      if trimmed != "" && starts_with_prefix_delim(lower, trimmed) {
+        return true
+      }
+    }
+    None => ()
+  }
+  false
+}
+
+/// Strips `.crdownload` / `.part` / `.download` suffix if present, returning the final filename.
+pub fn strip_partial_download_ext(name : String) -> Option[String] {
+  let ext_lower = proactivity_ascii_lower(proactivity_extname(name))
+  if ext_lower == ".crdownload" || ext_lower == ".part" || ext_lower == ".download" {
+    let final_name = name.slice(0, name.length() - ext_lower.length()).to_string()
+    if final_name == "" {
+      None
+    } else {
+      Some(final_name)
+    }
+  } else {
+    None
+  }
+}
+
+#derive(Eq)
+pub struct AdmissionStamp {
+  pub auth_epoch : Int
+  pub admission_epoch : Int
+}
+
+#derive(Eq)
+enum PendingDownloadState {
+  Checking
+  Confirmed
+}
+
+struct PendingDownload {
+  mut state : PendingDownloadState
+  token : Int
+  seen_at_ms : Int64
+  stamp : AdmissionStamp
+  mut inode_key : Option[String]
+}
+
+pub struct DownloadsIntentTracker {
+  order : Array[String]
+  pending : Map[String, PendingDownload]
+  mut next_token : Int
+}
+
+pub fn DownloadsIntentTracker::new() -> DownloadsIntentTracker {
+  DownloadsIntentTracker::{
+    order: [],
+    pending: Map::new(),
+    next_token: 0,
+  }
+}
+
+pub fn DownloadsIntentTracker::pending_count(self : DownloadsIntentTracker) -> Int {
+  self.order.length()
+}
+
+pub fn DownloadsIntentTracker::reset(self : DownloadsIntentTracker) -> Unit {
+  self.order.clear()
+  self.pending.clear()
+}
+
+fn DownloadsIntentTracker::expire(self : DownloadsIntentTracker, now_ms : Int64) -> Unit {
+  let stale : Array[String] = []
+  for k in self.order {
+    match self.pending.get(k) {
+      Some(entry) =>
+        if now_ms - entry.seen_at_ms > PENDING_DOWNLOAD_MS {
+          stale.push(k)
+        }
+      None => stale.push(k)
+    }
+  }
+  for k in stale {
+    self.pending.remove(k)
+    order_remove(self.order, k)
+  }
+}
+
+/// Processes a rename/create event in `downloads_dir`.
+/// A partial download is confirmed by inode and `AdmissionStamp`; only a matching confirmed inode
+/// renamed under the same stamp promotes to `DownloadComplete`, otherwise `UserDirWrite`.
+pub fn DownloadsIntentTracker::on_event(
+  self : DownloadsIntentTracker,
+  downloads_dir : String,
+  raw_name : String,
+  now_ms : Int64,
+  current_stamp : Option[AdmissionStamp],
+  stat_probe : (String) -> Option[HotFileStat],
+) -> Option[(String, HotFileSource, AdmissionStamp)] {
+  let name = proactivity_basename(raw_name)
+  if name == "" || name.starts_with(".") {
+    return None
+  }
+  self.expire(now_ms)
+  let taken = match current_stamp {
+    Some(s) => s
+    None => return None
+  }
+  let full_path = downloads_dir + "/" + name
+  match strip_partial_download_ext(name) {
+    Some(final_name) => {
+      if self.pending.get(final_name) is Some(_) {
+        return None
+      }
+      self.next_token = self.next_token + 1
+      let token = self.next_token
+      let entry = PendingDownload::{
+        state: PendingDownloadState::Checking,
+        token,
+        seen_at_ms: now_ms,
+        stamp: taken,
+        inode_key: None,
+      }
+      self.order.push(final_name)
+      self.pending.set(final_name, entry)
+      if self.order.length() > MAX_PENDING_DOWNLOADS {
+        let oldest = self.order.remove(0)
+        self.pending.remove(oldest)
+      }
+      match stat_probe(full_path) {
+        Some(stat) =>
+          match self.pending.get(final_name) {
+            Some(cur) =>
+              if cur.token == token {
+                cur.state = PendingDownloadState::Confirmed
+                cur.inode_key = Some(stat.inode_key)
+              }
+            None => ()
+          }
+        None => {
+          self.pending.remove(final_name)
+          order_remove(self.order, final_name)
+        }
+      }
+      None
+    }
+    None => {
+      let partial = self.pending.get(name)
+      if partial is Some(_) {
+        self.pending.remove(name)
+        order_remove(self.order, name)
+      }
+      let stat = match stat_probe(full_path) {
+        Some(s) => s
+        None => return None
+      }
+      let finished = match partial {
+        Some(p) =>
+          p.state == PendingDownloadState::Confirmed &&
+            p.inode_key == Some(stat.inode_key) &&
+            p.stamp == taken
+        None => false
+      }
+      let source = if finished {
+        HotFileSource::DownloadComplete
+      } else {
+        HotFileSource::UserDirWrite
+      }
+      Some((full_path, source, taken))
+    }
+  }
+}
+
+pub fn on_screenshot_dir_event(
+  dir : String,
+  raw_name : String,
+  custom_prefix : Option[String],
+  stat_probe : (String) -> Option[HotFileStat],
+) -> Option[String] {
+  if !is_screenshot_file_name(raw_name, custom_prefix~) {
+    return None
+  }
+  let full = dir + "/" + proactivity_basename(raw_name)
+  match stat_probe(full) {
+    Some(_) => Some(full)
+    None => None
+  }
+}
+
+// ============================================================================
+// 2. File Probes & Spotlight Prewarm (1:1 with file-probes.ts + spotlight-prewarm.ts)
+// ============================================================================
+
+pub fn is_thumbnail_candidate(ext : String) -> Bool {
+  let e = proactivity_ascii_lower(ext)
+  e == "png" || e == "jpg" || e == "jpeg" || e == "webp" || e == "heic" || e == "gif"
+}
+
+/// Returns `None` for cloud placeholders (`blocks == 0 && size > 0`) or oversized files (> 20 MiB),
+/// preventing accidental iCloud/OneDrive materialization.
+pub fn thumbnail_source_bytes(size : Int64, blocks : Int64) -> Option[Int64] {
+  if blocks == 0L && size > 0L {
+    return None
+  }
+  if size < 0L || size > THUMBNAIL_MAX_SOURCE_BYTES {
+    return None
+  }
+  Some(size)
+}
+
+pub struct ThumbnailGate {
+  mut running : Int
+}
+
+pub fn ThumbnailGate::new() -> ThumbnailGate {
+  ThumbnailGate::{ running: 0 }
+}
+
+pub fn ThumbnailGate::try_acquire(self : ThumbnailGate) -> Bool {
+  if self.running >= THUMBNAIL_MAX_CONCURRENT {
+    return false
+  }
+  self.running = self.running + 1
+  true
+}
+
+pub fn ThumbnailGate::release(self : ThumbnailGate) -> Unit {
+  if self.running > 0 {
+    self.running = self.running - 1
+  }
+}
+
+pub fn ThumbnailGate::active(self : ThumbnailGate) -> Int {
+  self.running
+}
+
+#derive(Eq)
+pub struct PrewarmedFile {
+  pub path : String
+  pub opened_at_ms : Option[Int64]
+  pub modified_at_ms : Option[Int64]
+}
+
+fn parse_uint_slice(b : Bytes, start : Int, len : Int) -> Option[Int64] {
+  if start < 0 || start + len > b.length() || len <= 0 {
+    return None
+  }
+  let mut acc = 0L
+  for i in 0..<len {
+    let c = b[start + i].to_int() & 0xFF
+    if c < 48 || c > 57 {
+      return None
+    }
+    acc = acc * 10L + (c - 48).to_int64()
+  }
+  Some(acc)
+}
+
+fn days_from_civil(year : Int64, month : Int64, day : Int64) -> Int64 {
+  let y = if month <= 2L { year - 1L } else { year }
+  let era = (if y >= 0L { y } else { y - 399L }) / 400L
+  let yoe = y - era * 400L
+  let mp = month + (if month > 2L { -3L } else { 9L })
+  let doy = (153L * mp + 2L) / 5L + day - 1L
+  let doe = yoe * 365L + yoe / 4L - yoe / 100L + doy
+  era * 146097L + doe - 719468L
+}
+
+/// Parses Spotlight `mdfind` timestamp: `YYYY-MM-DD HH:MM:SS +HHMM` (or `-HHMM`) into Unix epoch ms.
+pub fn parse_mdfind_timestamp_ms(raw : String) -> Option[Int64] {
+  let s = raw.trim().to_string()
+  let b = s.to_bytes()
+  if b.length() != 25 {
+    return None
+  }
+  if (b[4].to_int() & 0xFF) != 45 ||
+    (b[7].to_int() & 0xFF) != 45 ||
+    (b[10].to_int() & 0xFF) != 32 ||
+    (b[13].to_int() & 0xFF) != 58 ||
+    (b[16].to_int() & 0xFF) != 58 ||
+    (b[19].to_int() & 0xFF) != 32 {
+    return None
+  }
+  let sign_c = b[20].to_int() & 0xFF
+  let tz_sign = if sign_c == 43 {
+    1L
+  } else if sign_c == 45 {
+    -1L
+  } else {
+    return None
+  }
+  let year = match parse_uint_slice(b, 0, 4) { Some(v) => v; None => return None }
+  let month = match parse_uint_slice(b, 5, 2) { Some(v) => v; None => return None }
+  let day = match parse_uint_slice(b, 8, 2) { Some(v) => v; None => return None }
+  let hour = match parse_uint_slice(b, 11, 2) { Some(v) => v; None => return None }
+  let min = match parse_uint_slice(b, 14, 2) { Some(v) => v; None => return None }
+  let sec = match parse_uint_slice(b, 17, 2) { Some(v) => v; None => return None }
+  let tz_h = match parse_uint_slice(b, 21, 2) { Some(v) => v; None => return None }
+  let tz_m = match parse_uint_slice(b, 23, 2) { Some(v) => v; None => return None }
+  if month < 1L || month > 12L || day < 1L || day > 31L || hour > 23L || min > 59L || sec > 59L {
+    return None
+  }
+  let days = days_from_civil(year, month, day)
+  let utc_sec = days * 86400L + hour * 3600L + min * 60L + sec - tz_sign * (tz_h * 3600L + tz_m * 60L)
+  Some(utc_sec * 1000L)
+}
+
+fn last_index_of_str(haystack : String, needle : String) -> Int {
+  let hb = haystack.to_bytes()
+  let nb = needle.to_bytes()
+  let hn = hb.length()
+  let nn = nb.length()
+  if nn == 0 || nn > hn {
+    return -1
+  }
+  let mut i = hn - nn
+  while i >= 0 {
+    let mut ok = true
+    for j in 0..<nn {
+      if hb[i + j] != nb[j] {
+        ok = false
+        break
+      }
+    }
+    if ok {
+      return i
+    }
+    i = i - 1
+  }
+  -1
+}
+
+/// Parses one line of `mdfind -attr kMDItemLastUsedDate -attr kMDItemFSContentChangeDate ...`.
+pub fn parse_mdfind_line(line : String, attributes : Array[String]) -> Option[PrewarmedFile] {
+  let markers : Array[(String, Int)] = []
+  for attr in attributes {
+    let marker = "   " + attr + " = "
+    let at = last_index_of_str(line, marker)
+    if at >= 0 {
+      markers.push((attr, at))
+    }
+  }
+  // Insertion sort markers ascending by byte offset
+  for i in 1..<markers.length() {
+    let key = markers[i]
+    let mut j = i - 1
+    while j >= 0 && key.1 < markers[j].1 {
+      markers[j + 1] = markers[j]
+      j = j - 1
+    }
+    markers[j + 1] = key
+  }
+  let b = line.to_bytes()
+  let path_end = if markers.length() == 0 { b.length() } else { markers[0].1 }
+  let path_bytes = Bytes::new(path_end)
+  for i in 0..<path_end {
+    path_bytes[i] = b[i]
+  }
+  let path = path_bytes.to_string().trim().to_string()
+  if !path.starts_with("/") {
+    return None
+  }
+  let mut opened_at_ms : Option[Int64] = None
+  let mut modified_at_ms : Option[Int64] = None
+  for idx in 0..<markers.length() {
+    let (attr, at) = markers[idx]
+    let prefix_len = ("   " + attr + " = ").to_bytes().length()
+    let val_start = at + prefix_len
+    let val_end = if idx + 1 < markers.length() { markers[idx + 1].1 } else { b.length() }
+    if val_end > val_start {
+      let vb = Bytes::new(val_end - val_start)
+      for k in 0..<(val_end - val_start) {
+        vb[k] = b[val_start + k]
+      }
+      match parse_mdfind_timestamp_ms(vb.to_string()) {
+        Some(ms) =>
+          if attr == "kMDItemLastUsedDate" {
+            opened_at_ms = Some(ms)
+          } else if attr == "kMDItemFSContentChangeDate" {
+            modified_at_ms = Some(ms)
+          }
+        None => ()
+      }
+    }
+  }
+  Some(PrewarmedFile::{ path, opened_at_ms, modified_at_ms })
+}
+
+fn prewarm_recorded_at(f : PrewarmedFile) -> Int64 {
+  match f.opened_at_ms {
+    Some(ms) => ms
+    None => f.modified_at_ms.unwrap_or(0L)
+  }
+}
+
+/// Filters, deduplicates, caps at `PREWARM_MAX_FILES` (500), and sorts oldest-first
+/// so the most recent files end up as the hot pool's most recent entries.
+pub fn prewarm_collect_lines(
+  home_directory : String,
+  tmp_directories : Array[String],
+  channel_outputs : Array[(Array[String], Array[String])], // (attributes, lines)
+) -> Array[PrewarmedFile] {
+  let seen : Map[String, Bool] = Map::new()
+  let found : Array[PrewarmedFile] = []
+  for ch in channel_outputs {
+    let (attrs, lines) = ch
+    for line in lines {
+      if found.length() >= PREWARM_MAX_FILES {
+        break
+      }
+      match parse_mdfind_line(line, attrs) {
+        Some(file) => {
+          if seen.get(file.path) is Some(_) {
+            continue
+          }
+          if hot_file_rejection(file.path, home_directory, tmp_directories) is Some(_) {
+            continue
+          }
+          seen.set(file.path, true)
+          found.push(file)
+        }
+        None => ()
+      }
+    }
+    if found.length() >= PREWARM_MAX_FILES {
+      break
+    }
+  }
+  // Sort oldest-first
+  for i in 1..<found.length() {
+    let key = found[i]
+    let key_ts = prewarm_recorded_at(key)
+    let mut j = i - 1
+    while j >= 0 && key_ts < prewarm_recorded_at(found[j]) {
+      found[j + 1] = found[j]
+      j = j - 1
+    }
+    found[j + 1] = key
+  }
+  found
+}
+
+/// Concatenates raw byte chunks into a single `Bytes` buffer before UTF-8 decoding
+/// so multi-byte CJK paths split across 4 KiB read boundaries are never corrupted.
+pub fn proactivity_concat_chunks_utf8(chunks : Array[Bytes]) -> String {
+  let mut total = 0
+  for c in chunks {
+    total = total + c.length()
+  }
+  let out = Bytes::new(total)
+  let mut pos = 0
+  for c in chunks {
+    let n = c.length()
+    for i in 0..<n {
+      out[pos + i] = c[i]
+    }
+    pos = pos + n
+  }
+  out.to_string()
+}
+
+/// Runs a bounded macOS CLI command off the UI thread; returns `None` on non-macOS targets or timeout.
+pub fn macos_run_bounded_command(
+  w : World,
+  argv : Array[String],
+  timeout_ms : Int64,
+  max_bytes~ : Int = 65536,
+) -> Option[String] {
+  if desktop_os() != DesktopOs::MacOS {
+    return None
+  }
+  let child = match proc::child_spawn(w, argv, proc::spawn_options()) {
+    Ok(c) => c
+    Err(_) => return None
+  }
+  proc::child_close_stdin(w, child)
+  let started = clock_now_ms(w)
+  let chunks : Array[Bytes] = []
+  let mut total = 0
+  let mut timed_out = false
+  while true {
+    let elapsed = clock_now_ms(w) - started
+    if elapsed >= timeout_ms {
+      timed_out = true
+      let _ = proc::child_kill_tree(w, child)
+      break
+    }
+    let rem = (timeout_ms - elapsed).to_int()
+    let slice_ms = if rem > 25 { 25 } else if rem < 1 { 1 } else { rem }
+    match proc::child_read_stdout_timeout(w, child, 4096, slice_ms) {
+      Ok(proc::ReadChunk::Data(b)) => {
+        total = total + b.length()
+        if total > max_bytes {
+          let _ = proc::child_kill_tree(w, child)
+          break
+        }
+        chunks.push(b)
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) | Err(_) => break
+    }
+  }
+  let code = match proc::child_wait(w, child) {
+    Ok(proc::ExitStatus::Exited(c)) => c
+    _ => -1
+  }
+  proc::child_close(w, child)
+  if timed_out || code != 0 {
+    return None
+  }
+  Some(proactivity_concat_chunks_utf8(chunks))
+}
+
+pub fn macos_read_screencapture_default(w : World, key : String) -> Option[String] {
+  match macos_run_bounded_command(w, ["/usr/bin/defaults", "read", "com.apple.screencapture", key], 2000L) {
+    Some(s) => {
+      let t = s.trim().to_string()
+      if t == "" { None } else { Some(t) }
+    }
+    None => None
+  }
+}
+
+pub fn macos_spotlight_probe(w : World, home_directory : String, query : String) -> LaneFSpotlightResult {
+  match macos_run_bounded_command(w, ["/usr/bin/mdfind", "-onlyin", home_directory, "-name", query], SPOTLIGHT_TIMEOUT_MS) {
+    Some(stdout) => {
+      let lines : Array[String] = []
+      for raw in stdout.split("\n") {
+        let t = raw.to_string().trim().to_string()
+        if t != "" {
+          lines.push(t)
+        }
+      }
+      let truncated = lines.length() > SPOTLIGHT_MAX_RESULTS
+      let paths : Array[String] = []
+      let cap = if lines.length() < SPOTLIGHT_MAX_RESULTS { lines.length() } else { SPOTLIGHT_MAX_RESULTS }
+      for i in 0..<cap {
+        paths.push(lines[i])
+      }
+      LaneFSpotlightResult::{ paths, truncated }
+    }
+    None => LaneFSpotlightResult::{ paths: [], truncated: false }
+  }
+}
+
+// ============================================================================
+// 3. Companion Context & Authorized Local Docs (1:1 with companion-context.ts)
+// ============================================================================
+
+#derive(Eq)
+pub struct CompanionAnchor {
+  pub anchor_type : String
+  pub anchor_key : String
+}
+
+#derive(Eq)
+pub struct LocalDoc {
+  pub name : String
+  pub excerpt : String
+}
+
+fn is_all_digits(b : Bytes, start : Int, end : Int) -> Bool {
+  if end <= start {
+    return false
+  }
+  for i in start..<end {
+    if !is_ascii_digit(b[i].to_int() & 0xFF) {
+      return false
+    }
+  }
+  true
+}
+
+/// Validates narrower server-accepted Slack and Linear anchor keys.
+pub fn fits_anchor_key(anchor_type : String, key : String) -> Bool {
+  if anchor_type == "slack" {
+    let b = key.to_bytes()
+    let n = b.length()
+    if n > 256 {
+      return false
+    }
+    let slash = last_index_of_str(key, "/")
+    if slash < 0 {
+      return false
+    }
+    let dot = last_index_of_str(key, ".")
+    if dot <= slash + 1 || n - dot - 1 != 6 {
+      return false
+    }
+    let sec_len = dot - (slash + 1)
+    if sec_len < 1 || sec_len > 12 {
+      return false
+    }
+    return is_all_digits(b, slash + 1, dot) && is_all_digits(b, dot + 1, n)
+  }
+  if anchor_type == "linear" {
+    let b = key.to_bytes()
+    let n = b.length()
+    let slash = last_index_of_str(key, "/")
+    if slash < 0 || slash + 3 >= n {
+      return false
+    }
+    let dash = last_index_of_str(key, "-")
+    if dash <= slash + 1 || dash >= n - 1 {
+      return false
+    }
+    let prefix_len = dash - (slash + 1)
+    let num_len = n - (dash + 1)
+    if prefix_len < 1 || prefix_len > 10 || num_len < 1 || num_len > 9 {
+      return false
+    }
+    let first = b[slash + 1].to_int() & 0xFF
+    if first < 65 || first > 90 {
+      return false
+    }
+    for i in (slash + 2)..<dash {
+      let c = b[i].to_int() & 0xFF
+      if !((c >= 65 && c <= 90) || is_ascii_digit(c)) {
+        return false
+      }
+    }
+    return is_all_digits(b, dash + 1, n)
+  }
+  true
+}
+
+struct CompanionVisit {
+  anchor_type : String
+  at_ms : Int64
+}
+
+pub struct CompanionHistory {
+  order : Array[String]
+  visits : Map[String, CompanionVisit]
+}
+
+pub fn CompanionHistory::new() -> CompanionHistory {
+  CompanionHistory::{ order: [], visits: Map::new() }
+}
+
+pub fn CompanionHistory::clear(self : CompanionHistory) -> Unit {
+  self.order.clear()
+  self.visits.clear()
+}
+
+pub fn CompanionHistory::visit(
+  self : CompanionHistory,
+  anchor_type : String,
+  anchor_key : String,
+  document_edge : Bool,
+  at_ms : Int64,
+) -> Unit {
+  if document_edge || anchor_type == "desktop_note" || !fits_anchor_key(anchor_type, anchor_key) {
+    return
+  }
+  if self.visits.get(anchor_key) is Some(_) {
+    self.visits.remove(anchor_key)
+    order_remove(self.order, anchor_key)
+  }
+  self.order.push(anchor_key)
+  self.visits.set(anchor_key, CompanionVisit::{ anchor_type, at_ms })
+  if self.order.length() > COMPANION_MAX_ENTRIES {
+    let oldest = self.order.remove(0)
+    self.visits.remove(oldest)
+  }
+}
+
+/// Returns up to 3 most-recent companion anchors within 10 minutes, excluding `primary_key`.
+pub fn CompanionHistory::recent(self : CompanionHistory, primary_key : String, now_ms : Int64) -> Array[CompanionAnchor] {
+  let stale : Array[String] = []
+  let kept : Array[CompanionAnchor] = []
+  for key in self.order {
+    match self.visits.get(key) {
+      Some(v) =>
+        if now_ms < v.at_ms || now_ms - v.at_ms >= COMPANION_WINDOW_MS {
+          stale.push(key)
+        } else if key != primary_key {
+          kept.push(CompanionAnchor::{ anchor_type: v.anchor_type, anchor_key: key })
+        }
+      None => stale.push(key)
+    }
+  }
+  for k in stale {
+    self.visits.remove(k)
+    order_remove(self.order, k)
+  }
+  // Most recent first, capped at 3
+  let out : Array[CompanionAnchor] = []
+  let mut i = kept.length() - 1
+  while i >= 0 && out.length() < COMPANION_MAX_RETURN {
+    out.push(kept[i])
+    i = i - 1
+  }
+  out
+}
+
+fn local_docs_json_wire_bytes(docs : Array[LocalDoc]) -> Int {
+  let arr : Array[json::Json] = []
+  for d in docs {
+    arr.push(json::Json::obj([
+      ("name", json::Json::Str(d.name)),
+      ("excerpt", json::Json::Str(d.excerpt)),
+    ]))
+  }
+  proactivity_utf8_bytes(comma_protocol::encode(json::Json::Array(arr)))
+}
+
+/// Bounds up to 2 local docs: name <= 128B, excerpt <= 4096B, total JSON wire length <= 8192B.
+pub fn bounded_docs(docs : Array[LocalDoc]) -> Array[LocalDoc] {
+  let out : Array[LocalDoc] = []
+  let cap = if docs.length() < LOCAL_DOC_MAX_COUNT { docs.length() } else { LOCAL_DOC_MAX_COUNT }
+  for i in 0..<cap {
+    let doc = docs[i]
+    let name = clip_bytes(doc.name, LOCAL_DOC_MAX_NAME_BYTES)
+    let probe : Array[LocalDoc] = []
+    for existing in out {
+      probe.push(existing)
+    }
+    probe.push(LocalDoc::{ name, excerpt: "" })
+    let left = LOCAL_DOC_MAX_WIRE_BYTES - local_docs_json_wire_bytes(probe)
+    if left <= 0 {
+      continue
+    }
+    let excerpt = clip_bytes(doc.excerpt, LOCAL_DOC_MAX_EXCERPT_BYTES, json_bytes=left)
+    if name != "" && excerpt != "" {
+      out.push(LocalDoc::{ name, excerpt })
+    }
+  }
+  out
+}
+
+pub fn allowed_doc_root(path : String, home : String) -> Bool {
+  if proactivity_utf8_bytes(path) > 1024 || !path.starts_with("/") || path == "/" || path == home {
+    return false
+  }
+  if home.starts_with(path + "/") || path == "/Volumes" {
+    return false
+  }
+  let lower = proactivity_ascii_lower(path)
+  let blocked_sys = ["/etc", "/system", "/private", "/var", "/tmp", "/usr", "/bin", "/sbin", "/dev"]
+  for root in blocked_sys {
+    if lower == root || lower.starts_with(root + "/") {
+      return false
+    }
+  }
+  for seg in path.split("/") {
+    let s = seg.to_string()
+    if s == "" {
+      continue
+    }
+    if s.starts_with(".") || proactivity_ascii_lower(s) == "library" {
+      return false
+    }
+  }
+  true
+}
+
+pub struct LocalDocStat {
+  pub is_file : Bool
+  pub is_dir : Bool
+  pub nlink : Int64
+  pub blocks : Int64
+  pub size : Int64
+  pub mtime_ms : Int64
+  pub dev : Int64
+  pub ino : Int64
+  pub ctime_ns : Int64
+}
+
+pub struct LocalDocFsPort {
+  pub realpath : (String) -> Option[String]
+  pub lstat : (String) -> Option[LocalDocStat]
+  /// Opens O_RDONLY | O_NONBLOCK | O_NOFOLLOW, verifies fstat matches, reads up to max_bytes+1, returns strict UTF-8.
+  pub read_utf8_no_follow : (String, Int64) -> Option[(LocalDocStat, String)]
+}
+
+pub fn authorized_doc_folder(path : Option[String], home : String, fs : LocalDocFsPort) -> Option[String] {
+  let p = match path {
+    Some(s) => s
+    None => return None
+  }
+  if !allowed_doc_root(p, home) {
+    return None
+  }
+  if (fs.realpath)(p) != Some(p) {
+    return None
+  }
+  match (fs.lstat)(p) {
+    Some(st) => if st.is_dir { Some(p) } else { None }
+    None => None
+  }
+}
+
+fn is_sensitive_doc_name(name : String) -> Bool {
+  let lower = proactivity_ascii_lower(name)
+  contains_any(lower, [".env", "secret", "token", "key", "credential", "password", ".pem", ".p12"])
+}
+
+fn is_allowed_doc_ext(name : String) -> Bool {
+  let ext = proactivity_ascii_lower(proactivity_extname(name))
+  ext == ".md" || ext == ".txt" || ext == ".rst" || ext == ".csv"
+}
+
+fn strip_pem_private_keys(text : String) -> String {
+  let lower = proactivity_ascii_lower(text)
+  let begin_marker = "-----begin "
+  let priv_marker = "private key-----"
+  let end_marker = "-----end "
+  let sb = StringBuilder::new()
+  let mut pos = 0
+  let n = text.length()
+  while pos < n {
+    let rem_lower = lower.slice(pos, n).to_string()
+    let b_idx = rem_lower.index_of(begin_marker)
+    if b_idx < 0 {
+      sb.write_string(text.slice(pos, n).to_string())
+      break
+    }
+    let abs_b = pos + b_idx
+    // Verify "PRIVATE KEY-----" appears on the same line
+    let line_end_rel = lower.slice(abs_b, n).to_string().index_of("\n")
+    let line_end = if line_end_rel < 0 { n } else { abs_b + line_end_rel }
+    let header_line = lower.slice(abs_b, line_end).to_string()
+    if !header_line.contains(priv_marker) {
+      sb.write_string(text.slice(pos, abs_b + begin_marker.length()).to_string())
+      pos = abs_b + begin_marker.length()
+      continue
+    }
+    sb.write_string(text.slice(pos, abs_b).to_string())
+    sb.write_string("[redacted]")
+    // Find matching -----END ... PRIVATE KEY-----
+    let after_header = lower.slice(line_end, n).to_string()
+    let e_idx = after_header.index_of(end_marker)
+    if e_idx < 0 {
+      break
+    }
+    let abs_e = line_end + e_idx
+    let e_tail = lower.slice(abs_e, n).to_string()
+    let pk_idx = e_tail.index_of(priv_marker)
+    if pk_idx < 0 {
+      break
+    }
+    pos = abs_e + pk_idx + priv_marker.length()
+  }
+  sb.to_string()
+}
+
+fn csv_has_sensitive_header(text : String) -> Bool {
+  let trimmed = text.trim().to_string()
+  let nl = trimmed.index_of("\n")
+  let cr = trimmed.index_of("\r")
+  let mut end = trimmed.length()
+  if nl >= 0 && nl < end {
+    end = nl
+  }
+  if cr >= 0 && cr < end {
+    end = cr
+  }
+  let header = proactivity_ascii_lower(trimmed.slice(0, end).to_string())
+  for col in header.split(",") {
+    let c = col.to_string().trim(" \"'").to_string()
+    if c.ends_with("key") || c.ends_with("token") || c.ends_with("secret") ||
+      c.ends_with("password") || c.ends_with("credential") {
+      return true
+    }
+  }
+  false
+}
+
+fn line_has_sensitive_kv(line : String) -> Bool {
+  let lower = proactivity_ascii_lower(line)
+  let keys = ["key", "token", "secret", "password", "credential", "authorization"]
+  for kw in keys {
+    let idx = lower.index_of(kw)
+    if idx >= 0 {
+      let rest = lower.slice(idx + kw.length(), lower.length()).to_string().trim(" \"'\t").to_string()
+      if rest.starts_with(":") || rest.starts_with("=") {
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn redact_local_doc(text : String, path : String) -> String {
+  if proactivity_ascii_lower(path).ends_with(".csv") && csv_has_sensitive_header(text) {
+    return ""
+  }
+  let cps = proactivity_decode_codepoints(text)
+  let clipped = if cps.length() > 8192 {
+    proactivity_encode_codepoints(cps, start=0, end=8192)
+  } else {
+    text
+  }
+  let no_pem = strip_pem_private_keys(clipped)
+  let lines : Array[String] = []
+  for raw_line in no_pem.split("\n") {
+    let l = raw_line.to_string()
+    if line_has_sensitive_kv(l) {
+      lines.push("[redacted]")
+    } else {
+      lines.push(l)
+    }
+  }
+  redact_sensitive_text(lines.join("\n"))
+}
+
+fn is_under_authorized_roots(path : String, roots : Array[String], aborted : () -> Bool) -> Bool {
+  if aborted() {
+    return false
+  }
+  for root in roots {
+    if root.starts_with("/") && path.starts_with(root + "/") {
+      return true
+    }
+  }
+  false
+}
+
+fn is_doc_time_recent(ts : Option[Int64], now_ms : Int64) -> Bool {
+  match ts {
+    Some(t) => t <= now_ms && now_ms - t <= LOCAL_DOC_MAX_AGE_MS
+    None => false
+  }
+}
+
+struct VerifiedLocalDoc {
+  path : String
+  doc : LocalDoc
+  stat : LocalDocStat
+}
+
+/// Collects up to 2 authorized, non-sensitive, non-hardlinked, materialized local text/markdown/csv docs
+/// under user-consented roots, with TOCTOU verification and redaction.
+pub fn collect_authorized_local_docs(
+  files : Array[HotFile],
+  roots : () -> Array[String],
+  now_ms : Int64,
+  aborted : () -> Bool,
+  fs : LocalDocFsPort,
+) -> Array[LocalDoc] {
+  let consent = roots()
+  // Sort descending by last_seen_ms
+  let sorted : Array[HotFile] = []
+  for f in files {
+    sorted.push(f)
+  }
+  for i in 1..<sorted.length() {
+    let key = sorted[i]
+    let mut j = i - 1
+    while j >= 0 && key.last_seen_ms > sorted[j].last_seen_ms {
+      sorted[j + 1] = sorted[j]
+      j = j - 1
+    }
+    sorted[j + 1] = key
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let candidates : Array[HotFile] = []
+  for f in sorted {
+    if candidates.length() >= 8 {
+      break
+    }
+    if seen.get(f.path) is Some(_) {
+      continue
+    }
+    if !is_under_authorized_roots(f.path, consent, aborted) {
+      continue
+    }
+    let mut has_hidden = false
+    for seg in f.path.split("/") {
+      if seg.to_string().starts_with(".") {
+        has_hidden = true
+        break
+      }
+    }
+    if has_hidden {
+      continue
+    }
+    let name = proactivity_basename(f.path)
+    if is_sensitive_doc_name(name) || !is_allowed_doc_ext(name) {
+      continue
+    }
+    seen.set(f.path, true)
+    candidates.push(f)
+  }
+
+  let verified : Array[VerifiedLocalDoc] = []
+  for f in candidates {
+    if verified.length() >= LOCAL_DOC_MAX_COUNT || aborted() {
+      break
+    }
+    if !is_under_authorized_roots(f.path, roots(), aborted) {
+      continue
+    }
+    if (fs.realpath)(f.path) != Some(f.path) {
+      continue
+    }
+    if !is_under_authorized_roots(f.path, roots(), aborted) {
+      continue
+    }
+    let s = match (fs.lstat)(f.path) {
+      Some(st) => st
+      None => continue
+    }
+    if !s.is_file || s.nlink != 1L || s.blocks <= 0L || s.size > LOCAL_DOC_MAX_FILE_BYTES {
+      continue
+    }
+    if !is_doc_time_recent(Some(s.mtime_ms), now_ms) &&
+      !is_doc_time_recent(f.opened_at_ms, now_ms) &&
+      !is_doc_time_recent(f.t0_seen_ms, now_ms) {
+      continue
+    }
+    if !is_under_authorized_roots(f.path, roots(), aborted) {
+      continue
+    }
+    match (fs.read_utf8_no_follow)(f.path, s.size) {
+      Some((fd_stat, text)) => {
+        if fd_stat.dev != s.dev || fd_stat.ino != s.ino || fd_stat.ctime_ns != s.ctime_ns {
+          continue
+        }
+        if (fs.realpath)(f.path) != Some(f.path) || !is_under_authorized_roots(f.path, roots(), aborted) {
+          continue
+        }
+        if text.trim().to_string() == "" || text.contains("\u{0}") {
+          continue
+        }
+        let excerpt = redact_local_doc(text, f.path)
+        if excerpt.trim().to_string() != "" {
+          verified.push(VerifiedLocalDoc::{
+            path: f.path,
+            doc: LocalDoc::{ name: proactivity_basename(f.path), excerpt },
+            stat: s,
+          })
+        }
+      }
+      None => ()
+    }
+  }
+
+  // Final TOCTOU re-check before returning
+  let final_docs : Array[LocalDoc] = []
+  for v in verified {
+    if !is_under_authorized_roots(v.path, roots(), aborted) {
+      continue
+    }
+    if (fs.realpath)(v.path) != Some(v.path) {
+      continue
+    }
+    match (fs.lstat)(v.path) {
+      Some(cur) =>
+        if cur.dev == v.stat.dev && cur.ino == v.stat.ino && cur.ctime_ns == v.stat.ctime_ns {
+          final_docs.push(v.doc)
+        }
+      None => ()
+    }
+  }
+  bounded_docs(final_docs)
+}
+
+// ============================================================================
+// 4. `#7498` `desktop_note` Local Writing Trigger (1:1 with tr-orchestrator.ts)
+// ============================================================================
+
+fn excluded_writing_extra_apps() -> Array[String] {
+  [
+    "com.microsoft.VSCode",
+    "com.todesktop.230313mzl4w4u92",
+    "com.exafunction.windsurf",
+    "dev.zed.Zed",
+    "com.apple.dt.Xcode",
+    "com.apple.Terminal",
+    "com.googlecode.iterm2",
+    "dev.warp.Warp-Stable",
+    "net.kovidgoyal.kitty",
+    "com.mitchellh.ghostty",
+    "org.alacritty",
+  ]
+}
+
+pub fn is_excluded_writing_bundle(bundle_id : String) -> Bool {
+  if bundle_id == "" || bundle_id.starts_with("com.jetbrains.") {
+    return true
+  }
+  list_has(lane_f_chat_apps(), bundle_id) ||
+    list_has(lane_f_mail_apps(), bundle_id) ||
+    list_has(lane_f_browser_apps(), bundle_id) ||
+    list_has(excluded_writing_extra_apps(), bundle_id)
+}
+
+/// Replaces `\r\n\t` with spaces, strips control characters, clips to `max_bytes` UTF-8 safely, and trims.
+pub fn clean_utf8(raw : String, max_bytes : Int) -> String {
+  let cps = proactivity_decode_codepoints(raw)
+  let out : Array[Int] = []
+  let mut prev_ws = false
+  for cp in cps {
+    if cp == 13 || cp == 10 || cp == 9 {
+      if !prev_ws {
+        out.push(32)
+        prev_ws = true
+      }
+    } else if is_control_cp(cp) {
+      ()
+    } else {
+      out.push(cp)
+      prev_ws = false
+    }
+  }
+  let cleaned = proactivity_encode_codepoints(out).trim().to_string()
+  clip_bytes(cleaned, max_bytes).trim().to_string()
+}
+
+pub fn desktop_note_anchor_key(bundle_id : String, title : String, window_id : Option[Int64]) -> String {
+  let suffix = if title != "" {
+    title
+  } else {
+    match window_id {
+      Some(w) => w.to_string()
+      None => ""
+    }
+  }
+  let digest = proactivity_sha256_hex(bundle_id + "\u{0}" + suffix)
+  "desktop_note:" + digest.slice(0, 32).to_string()
+}
+
+pub fn matches_writing_intent(text : String) -> Bool {
+  let lower = proactivity_ascii_lower(text)
+  let strong_cn = ["需求文档", "设计稿", "技术方案", "产品方案", "需求方案", "架构设计", "交互设计", "立项", "需求如下"]
+  if contains_any(text, strong_cn) {
+    return true
+  }
+  if has_ascii_word(lower, "prd") ||
+    contains_any(lower, [
+      "design doc",
+      "feature request",
+      "product spec",
+      "feature spec",
+      "tech spec",
+      "technical spec",
+      "design spec",
+      "api spec",
+    ]) {
+    return true
+  }
+  let weak = contains_any(text, ["想做一个", "想开发", "开发一个", "写一个", "打算做", "方案", "规划"]) ||
+    contains_any(lower, ["plan to", "build a"]) ||
+    has_ascii_word(lower, "proposal") ||
+    has_ascii_word(lower, "roadmap")
+  if !weak {
+    return false
+  }
+  let domain_cn = [
+    "产品", "功能", "应用", "系统", "模块", "接口", "页面", "组件",
+    "服务", "工具", "插件", "工作流", "原型", "架构", "需求",
+  ]
+  if contains_any(text, domain_cn) {
+    return true
+  }
+  let domain_en = [
+    "agent", "app", "ui", "api", "cli", "sdk", "feature", "tool",
+    "service", "workflow", "system", "prototype", "spec", "prd",
+  ]
+  for w in domain_en {
+    if has_ascii_word(lower, w) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn matches_writing_refusal(text : String) -> Bool {
+  let norm = normalize_quotes_dashes(text)
+  let lower = proactivity_ascii_lower(norm)
+  contains_any(norm, ["别自动起草", "不要自动起草", "别帮我写", "不用帮我写", "不要发", "别发", "先别发", "别管这个"]) ||
+    contains_any(lower, ["don't draft", "do not draft", "don't send", "do not send", "keep private"])
+}
+
+#derive(Eq)
+pub struct LocalWritingPayload {
+  pub app_name : String
+  pub title : Option[String]
+  pub text : String
+}
+
+pub struct LocalWritingObservation {
+  pub has_strong_url_anchor : Bool
+  pub window_id : Option[Int64]
+  pub bundle_id : String
+  pub app_name : String
+  pub title : Option[String]
+  pub element_hash : Option[String]
+  pub text : String
+}
+
+#derive(Eq)
+pub struct DesktopNoteFire {
+  pub anchor_key : String
+  pub payload : LocalWritingPayload
+}
+
+struct PendingDesktopNote {
+  dedup_key : String
+  anchor_key : String
+  window_id : Option[Int64]
+  content_hash : String
+  payload : LocalWritingPayload
+  due_at_ms : Int64
+}
+
+pub struct DesktopNoteTrigger {
+  mut active_anchor_key : Option[String]
+  mut active_window_id : Option[Int64]
+  mut pending : Option[PendingDesktopNote]
+  triggered_hash_order : Array[String]
+  triggered_hash : Map[String, String]
+  anchor_cooldown_order : Array[String]
+  anchor_cooldown : Map[String, Int64]
+  window_cooldown_order : Array[Int64]
+  window_cooldown : Map[Int64, Int64]
+  mut daily_day : String
+  mut daily_count : Int
+}
+
+pub fn DesktopNoteTrigger::new() -> DesktopNoteTrigger {
+  DesktopNoteTrigger::{
+    active_anchor_key: None,
+    active_window_id: None,
+    pending: None,
+    triggered_hash_order: [],
+    triggered_hash: Map::new(),
+    anchor_cooldown_order: [],
+    anchor_cooldown: Map::new(),
+    window_cooldown_order: [],
+    window_cooldown: Map::new(),
+    daily_day: "",
+    daily_count: 0,
+  }
+}
+
+pub fn DesktopNoteTrigger::cancel(self : DesktopNoteTrigger, clear_anchor~ : Bool = false) -> Unit {
+  self.pending = None
+  if clear_anchor {
+    self.active_anchor_key = None
+    self.active_window_id = None
+  }
+}
+
+pub fn DesktopNoteTrigger::reset(self : DesktopNoteTrigger) -> Unit {
+  self.cancel(clear_anchor=true)
+  self.triggered_hash_order.clear()
+  self.triggered_hash.clear()
+  self.anchor_cooldown_order.clear()
+  self.anchor_cooldown.clear()
+  self.window_cooldown_order.clear()
+  self.window_cooldown.clear()
+  self.daily_day = ""
+  self.daily_count = 0
+}
+
+pub fn DesktopNoteTrigger::in_front(self : DesktopNoteTrigger, anchor_key : String) -> Bool {
+  self.active_anchor_key == Some(anchor_key)
+}
+
+pub fn DesktopNoteTrigger::has_pending(self : DesktopNoteTrigger) -> Bool {
+  self.pending is Some(_)
+}
+
+/// Aligns with `tr-orchestrator.ts:591-595`: when `obs.localWriting` is absent, staying in the same
+/// window cancels only the pending debounce timer while keeping `active_anchor_key` / `active_window_id`;
+/// switching to another window (or `None`) clears the active anchor too.
+pub fn DesktopNoteTrigger::observe_non_writing_focus(
+  self : DesktopNoteTrigger,
+  window_id : Option[Int64],
+) -> Unit {
+  let same_win = match (window_id, self.active_window_id) {
+    (Some(w), Some(active)) => w == active
+    _ => false
+  }
+  self.cancel(clear_anchor=!same_win)
+}
+
+pub fn DesktopNoteTrigger::observe(self : DesktopNoteTrigger, obs : Option[LocalWritingObservation], now_ms : Int64) -> Unit {
+  let lw = match obs {
+    Some(o) => o
+    None => {
+      self.cancel(clear_anchor=true)
+      return
+    }
+  }
+  if lw.has_strong_url_anchor || is_excluded_writing_bundle(lw.bundle_id) {
+    self.cancel(clear_anchor=true)
+    return
+  }
+  let app_name = clean_utf8(lw.app_name, 80)
+  let title = match lw.title {
+    Some(t) => clean_utf8(t, 160)
+    None => ""
+  }
+  let anchor_key = desktop_note_anchor_key(lw.bundle_id, title, lw.window_id)
+  if self.active_anchor_key != Some(anchor_key) {
+    self.cancel(clear_anchor=false)
+  }
+  self.active_anchor_key = Some(anchor_key)
+  self.active_window_id = lw.window_id
+  let text = clean_utf8(redact_sensitive_text(lw.text), 2000)
+  if app_name == "" ||
+    proactivity_decode_codepoints(text).length() < 12 ||
+    proactivity_utf8_bytes(text) < 12 ||
+    matches_writing_refusal(text) ||
+    !matches_writing_intent(text) {
+    self.cancel(clear_anchor=false)
+    return
+  }
+  let content_hash = proactivity_sha256_hex(app_name + "\u{0}" + title + "\u{0}" + text)
+  if self.triggered_hash.get(anchor_key) == Some(content_hash) {
+    self.cancel(clear_anchor=false)
+    return
+  }
+  let wid_str = match lw.window_id {
+    Some(w) => w.to_string()
+    None => ""
+  }
+  let eh_str = lw.element_hash.unwrap_or("")
+  let dedup_key = wid_str + ":" + eh_str + ":" + anchor_key + ":" + content_hash
+  match self.pending {
+    Some(p) =>
+      if p.dedup_key == dedup_key {
+        return
+      }
+    None => ()
+  }
+  self.pending = Some(PendingDesktopNote::{
+    dedup_key,
+    anchor_key,
+    window_id: lw.window_id,
+    content_hash,
+    payload: LocalWritingPayload::{
+      app_name,
+      title: if title == "" { None } else { Some(title) },
+      text,
+    },
+    due_at_ms: now_ms + DESKTOP_NOTE_DEBOUNCE_MS,
+  })
+}
+
+fn take_str_cooldown(order : Array[String], map : Map[String, Int64], key : String, ms : Int64, now_ms : Int64) -> Bool {
+  match map.get(key) {
+    Some(last) =>
+      if now_ms - last < ms {
+        return false
+      }
+    None => ()
+  }
+  order_remove(order, key)
+  order.push(key)
+  map.set(key, now_ms)
+  while order.length() > DESKTOP_NOTE_MAX_COOLDOWNS {
+    let oldest = order.remove(0)
+    map.remove(oldest)
+  }
+  true
+}
+
+fn take_i64_cooldown(order : Array[Int64], map : Map[Int64, Int64], key : Int64, ms : Int64, now_ms : Int64) -> Bool {
+  match map.get(key) {
+    Some(last) =>
+      if now_ms - last < ms {
+        return false
+      }
+    None => ()
+  }
+  let mut idx = -1
+  for i in 0..<order.length() {
+    if order[i] == key {
+      idx = i
+      break
+    }
+  }
+  if idx >= 0 {
+    let _ = order.remove(idx)
+  }
+  order.push(key)
+  map.set(key, now_ms)
+  while order.length() > DESKTOP_NOTE_MAX_COOLDOWNS {
+    let oldest = order.remove(0)
+    map.remove(oldest)
+  }
+  true
+}
+
+/// Checks if the pending 2-second idle debounce has matured and fires `DesktopNoteFire`
+/// if enabled, non-private, within 5-minute anchor/window cooldowns, and under the 6/day cap.
+pub fn DesktopNoteTrigger::poll_due(
+  self : DesktopNoteTrigger,
+  now_ms : Int64,
+  enabled : Bool,
+  privacy : Bool,
+  has_device : Bool,
+  tz_offset_min~ : Int = 0,
+) -> Option[DesktopNoteFire] {
+  let p = match self.pending {
+    Some(item) => item
+    None => return None
+  }
+  if now_ms < p.due_at_ms {
+    return None
+  }
+  self.pending = None
+  if !enabled || privacy || !has_device {
+    return None
+  }
+  if self.active_anchor_key != Some(p.anchor_key) {
+    return None
+  }
+  match self.anchor_cooldown.get(p.anchor_key) {
+    Some(last) =>
+      if now_ms - last < DESKTOP_NOTE_COOLDOWN_MS {
+        return None
+      }
+    None => ()
+  }
+  let day = local_date(now_ms, tz_offset_min~)
+  if self.daily_day != day {
+    self.daily_day = day
+    self.daily_count = 0
+  }
+  if self.daily_count >= DESKTOP_NOTE_DAILY_CAP {
+    return None
+  }
+  match p.window_id {
+    Some(wid) =>
+      if !take_i64_cooldown(self.window_cooldown_order, self.window_cooldown, wid, DESKTOP_NOTE_COOLDOWN_MS, now_ms) {
+        return None
+      }
+    None => ()
+  }
+  let _ = take_str_cooldown(self.anchor_cooldown_order, self.anchor_cooldown, p.anchor_key, DESKTOP_NOTE_COOLDOWN_MS, now_ms)
+  self.daily_count = self.daily_count + 1
+  order_remove(self.triggered_hash_order, p.anchor_key)
+  self.triggered_hash_order.push(p.anchor_key)
+  self.triggered_hash.set(p.anchor_key, p.content_hash)
+  if self.triggered_hash_order.length() > DESKTOP_NOTE_MAX_COOLDOWNS {
+    let oldest = self.triggered_hash_order.remove(0)
+    self.triggered_hash.remove(oldest)
+  }
+  Some(DesktopNoteFire::{
+    anchor_key: p.anchor_key,
+    payload: p.payload,
+  })
+}
+
+// ============================================================================
+// 5. `#7496` + `#7512` Admission Epoch & Vision OCR Coordinator
+// ============================================================================
+
+/// Decouples `admission_epoch` from `policy_epoch` (#7496/#7512):
+/// - Focus loss (`wasEligible && !eligible`) bumps `policy_epoch` only, preserving in-flight
+///   screenshot/file admissions.
+/// - Auth, settings, environment, pause, or sensor lifecycle changes bump both epochs.
+pub struct AdmissionEpochGate {
+  mut policy_epoch : Int
+  mut admission_epoch : Int
+}
+
+pub fn AdmissionEpochGate::new() -> AdmissionEpochGate {
+  AdmissionEpochGate::{ policy_epoch: 0, admission_epoch: 0 }
+}
+
+pub fn AdmissionEpochGate::policy_epoch(self : AdmissionEpochGate) -> Int {
+  self.policy_epoch
+}
+
+pub fn AdmissionEpochGate::admission_epoch(self : AdmissionEpochGate) -> Int {
+  self.admission_epoch
+}
+
+/// Called on `wasEligible && !eligible` focus transitions; does not drop in-flight file/screenshot admissions.
+pub fn AdmissionEpochGate::invalidate_policy_only(self : AdmissionEpochGate) -> Unit {
+  self.policy_epoch = self.policy_epoch + 1
+}
+
+/// Called on auth, settings, environment, pause, or sensor lifecycle changes.
+pub fn AdmissionEpochGate::invalidate_all(self : AdmissionEpochGate) -> Unit {
+  self.policy_epoch = self.policy_epoch + 1
+  self.admission_epoch = self.admission_epoch + 1
+}
+
+pub fn AdmissionEpochGate::stamp(
+  self : AdmissionEpochGate,
+  auth_epoch : Int,
+  policy_allows : Bool,
+) -> Option[AdmissionStamp] {
+  if !policy_allows {
+    return None
+  }
+  Some(AdmissionStamp::{
+    auth_epoch,
+    admission_epoch: self.admission_epoch,
+  })
+}
+
+pub fn AdmissionEpochGate::is_stamp_current(
+  self : AdmissionEpochGate,
+  stamp : AdmissionStamp,
+  current_auth_epoch : Int,
+  policy_allows : Bool,
+) -> Bool {
+  policy_allows &&
+    stamp.auth_epoch == current_auth_epoch &&
+    stamp.admission_epoch == self.admission_epoch
+}
+
+// `built_in_blocked_bundle_ids`, `private_window_markers`, `is_built_in_blocked_bundle_id`,
+// and `window_excluded` are reused directly from `proactivity_veto.pion`.
+
+pub fn screenshot_blocked(
+  bundle_id : Option[String],
+  window_title : Option[String],
+  blocked_app_bundle_ids : Array[String],
+  blocked_window_patterns : Array[String],
+) -> Bool {
+  let bid = match bundle_id {
+    Some(b) => if b == "" { return true } else { b }
+    None => return true
+  }
+  if is_built_in_blocked_bundle_id(bid) || list_has(blocked_app_bundle_ids, bid) {
+    return true
+  }
+  let title = window_title.unwrap_or("")
+  let lower = proactivity_ascii_lower(title)
+  for marker in private_window_markers() {
+    if lower.contains(marker) {
+      return true
+    }
+  }
+  for pat in blocked_window_patterns {
+    if window_excluded(pat, title) {
+      return true
+    }
+  }
+  false
+}
+
+/// Validates that a clipboard screenshot path resides directly inside `comma-clip-shots-<sensor_pid>`.
+pub fn is_allowed_clip_shot_path(path : String, sensor_pid : Option[Int]) -> Bool {
+  match sensor_pid {
+    Some(pid) => proactivity_basename(proactivity_dirname(path)) == "comma-clip-shots-" + pid.to_string()
+    None => false
+  }
+}
+
+pub fn clean_screenshot_text(s : String) -> String {
+  let redacted = redact_sensitive_text(s)
+  let cps = proactivity_decode_codepoints(redacted)
+  let out : Array[Int] = []
+  let mut prev_space = true
+  for cp in cps {
+    if is_control_cp(cp) || is_ws_cp(cp) {
+      if !prev_space {
+        out.push(32)
+        prev_space = true
+      }
+    } else {
+      out.push(cp)
+      prev_space = false
+    }
+  }
+  proactivity_encode_codepoints(out).trim().to_string()
+}
+
+pub fn format_screenshot_context(parts : Array[String], ocr~ : Option[String] = None) -> Option[String] {
+  let non_empty : Array[String] = []
+  for p in parts {
+    if p != "" {
+      non_empty.push(p)
+    }
+  }
+  let label = clean_screenshot_text(non_empty.join(" - "))
+  let body = match ocr {
+    Some(o) => clean_screenshot_text(o)
+    None => ""
+  }
+  let combined = if body != "" {
+    if label != "" {
+      clip_bytes(label, 48) + ": " + body
+    } else {
+      body
+    }
+  } else {
+    label
+  }
+  let clipped = clip_bytes(combined, HOT_POOL_MAX_CONTEXT_BYTES).trim().to_string()
+  if clipped == "" {
+    None
+  } else {
+    Some(clipped)
+  }
+}
+
+/// Encodes `ProactiveFileCardHost` stdin command: `{"type":"ocrImage","requestId":"...","path":"..."}`.
+pub fn encode_ocr_image_command(request_id : String, path : String) -> String {
+  comma_protocol::encode(json::Json::obj([
+    ("type", json::Json::Str("ocrImage")),
+    ("requestId", json::Json::Str(request_id)),
+    ("path", json::Json::Str(path)),
+  ]))
+}
+
+#derive(Eq)
+pub struct OcrResultMessage {
+  pub request_id : String
+  pub text : Option[String]
+}
+
+/// Decodes `ProactiveFileCardHost` stdout event: `{"type":"ocrResult","requestId":"...","text":"..."|null}`.
+pub fn decode_ocr_result_line(line : String) -> Option[OcrResultMessage] {
+  match json::parse(line) {
+    Ok(v) =>
+      match v {
+        json::Json::Object(_) => {
+          if json_field_str(v, "type") != Some("ocrResult") {
+            return None
+          }
+          let request_id = match json_field_str(v, "requestId") {
+            Some(id) => {
+              let len = proactivity_decode_codepoints(id).length()
+              if len < 1 || len > 64 {
+                return None
+              }
+              id
+            }
+            None => return None
+          }
+          let text : Option[String] = match v.get("text") {
+            Some(json::Json::Null) => None
+            Some(json::Json::Str(s)) => {
+              if proactivity_decode_codepoints(s).length() > 480 {
+                return None
+              }
+              Some(s)
+            }
+            _ => return None
+          }
+          Some(OcrResultMessage::{ request_id, text })
+        }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+struct PendingOcr {
+  path : String
+  auth_epoch : Int
+  label : Option[String]
+  expires_at_ms : Int64
+}
+
+pub struct OcrCoordinator {
+  mut seq : Int
+  order : Array[String]
+  pending : Map[String, PendingOcr]
+}
+
+pub fn OcrCoordinator::new() -> OcrCoordinator {
+  OcrCoordinator::{ seq: 0, order: [], pending: Map::new() }
+}
+
+pub fn OcrCoordinator::pending_count(self : OcrCoordinator) -> Int {
+  self.order.length()
+}
+
+pub fn OcrCoordinator::clear(self : OcrCoordinator) -> Unit {
+  self.order.clear()
+  self.pending.clear()
+}
+
+pub fn OcrCoordinator::expire(self : OcrCoordinator, now_ms : Int64) -> Unit {
+  let stale : Array[String] = []
+  for id in self.order {
+    match self.pending.get(id) {
+      Some(p) =>
+        if now_ms >= p.expires_at_ms {
+          stale.push(id)
+        }
+      None => stale.push(id)
+    }
+  }
+  for id in stale {
+    self.pending.remove(id)
+    order_remove(self.order, id)
+  }
+}
+
+/// Schedules Vision OCR for `path` (max 4 concurrent, deduplicated by path), returning `(request_id, json_command)`.
+pub fn OcrCoordinator::request_ocr(
+  self : OcrCoordinator,
+  path : String,
+  auth_epoch : Int,
+  label : Option[String],
+  now_ms : Int64,
+) -> Option[(String, String)] {
+  self.expire(now_ms)
+  if self.order.length() >= OCR_MAX_PENDING {
+    return None
+  }
+  for id in self.order {
+    match self.pending.get(id) {
+      Some(p) =>
+        if p.path == path {
+          return None
+        }
+      None => ()
+    }
+  }
+  self.seq = self.seq + 1
+  let id = "ocr-" + self.seq.to_string()
+  self.order.push(id)
+  self.pending.set(id, PendingOcr::{
+    path,
+    auth_epoch,
+    label,
+    expires_at_ms: now_ms + OCR_TIMEOUT_MS,
+  })
+  Some((id, encode_ocr_image_command(id, path)))
+}
+
+/// Handles an `ocrResult` JSON line from `ProactiveFileCardHost`, redacting sensitive text and
+/// backfilling `HotFilePool::set_context` when auth epoch and policy still match.
+pub fn OcrCoordinator::handle_ocr_result_line(
+  self : OcrCoordinator,
+  line : String,
+  current_auth_epoch : Int,
+  policy_allows : Bool,
+  pool : HotFilePool,
+) -> Bool {
+  let msg = match decode_ocr_result_line(line) {
+    Some(m) => m
+    None => return false
+  }
+  let pending = match self.pending.get(msg.request_id) {
+    Some(p) => p
+    None => return false
+  }
+  self.pending.remove(msg.request_id)
+  order_remove(self.order, msg.request_id)
+  if pending.auth_epoch != current_auth_epoch || !policy_allows {
+    return false
+  }
+  let raw_text = match msg.text {
+    Some(t) => if t == "" { return false } else { t }
+    None => return false
+  }
+  let parts : Array[String] = match pending.label {
+    Some(l) => [l]
+    None => []
+  }
+  match format_screenshot_context(parts, ocr=Some(raw_text)) {
+    Some(summary) => pool.set_context(pending.path, summary)
+    None => false
+  }
+}

@@ -2821,6 +2821,29 @@ defmodule SalixIM.ProviderTest do
 
   # ---- list_connects ----
 
+  test "a new Slack connect keeps the requested public-channel auto-join and app name",
+       %{tenant: tenant, group_id: group_id} do
+    attrs = %{"client_id" => "c", "client_secret" => "s", "signing_secret" => "g"}
+
+    assert {:ok, %{"auto_join_public_channels" => false, "app_name" => "Lin Helper"}} =
+             SalixIM.ProviderConnects.create_slack_im_connect(
+               tenant,
+               group_id,
+               Map.merge(attrs, %{
+                 "app_id" => "A-off",
+                 "app_name" => "Lin Helper",
+                 "auto_join_public_channels" => false
+               })
+             )
+
+    assert {:ok, %{"auto_join_public_channels" => true, "app_name" => "Comma"}} =
+             SalixIM.ProviderConnects.create_slack_im_connect(
+               tenant,
+               group_id,
+               Map.put(attrs, "app_id", "A-default")
+             )
+  end
+
   test "Slack and Feishu app_id identity stays unique until delete",
        %{tenant: tenant, group_id: group_id} do
     assert {:ok, slack} =

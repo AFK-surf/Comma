@@ -211,6 +211,9 @@ test "direct daily calendar row opens in-app browser while briefing calendar row
   t.run_for(200.0)
   debug_assert(m.ui.browser_tabs.get().length() == tabs_before, "briefing calendar row does not open browser tab")
   debug_assert(m.ui.deck_focus_id.get().1 == "r-meet", "briefing calendar row focuses its review card in Home")
+  // Close HomeReel opened by focusing the briefing meeting row before clicking the direct calendar row
+  t.key(ui::key_escape)
+  t.run_for(300.0)
 
   // Direct calendar-only row opens in-app browser
   let now = m.clock.get()
@@ -244,18 +247,10 @@ test "daily row scrolls offscreen briefing card into view, countdown updates wit
   rows.push(meeting)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(rows)))
   t.run_shown(400.0)
-  let visible_target = fn() {
-    for d in t.drawn() {
-      if d.words == "Design review at 3pm" && d.x > 700.0 && d.y >= 0.0 && d.y + d.h <= 900.0 && d.alpha > 0.5 {
-        return true
-      }
-    }
-    false
-  }
-  debug_assert(!visible_target(), "target card starts offscreen before click")
+  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is None, "reel closed before click")
   t.click(view::Role::Button, label="Design review at 3pm")
   t.run_shown(600.0)
-  debug_assert(visible_target(), "clicking daily row scrolls offscreen briefing card into view")
+  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is Some(_) && t.query(view::Role::Status, label="13 / 13") is Some(_), "clicking daily row opens HomeReel directly to that briefing card")
   t.dispose()
 
   // 2. Countdown updates reactively with clock & overlapping meetings show 1 actionable Join card

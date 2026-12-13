@@ -164,6 +164,9 @@ export const AiInput = ({
       disabled={disabled}
       drop={drop}
       dropPlaceholder={dropPlaceholder}
+      hasLeadingControl={
+        showAttachButton || showAccessButton || Boolean(toolbarLeading)
+      }
       hasValue={currentValue.length > 0}
       isSmall={isSmall}
       onAttachmentRemove={onAttachmentRemove}

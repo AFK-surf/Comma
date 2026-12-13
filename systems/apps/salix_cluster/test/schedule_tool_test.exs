@@ -80,6 +80,9 @@ defmodule SalixCluster.ScheduleToolTest do
 
     prev_mod = SystemsRuntime.get_env(:salix_agent, :schedules_mod)
     SystemsRuntime.put_env(:salix_agent, :schedules_mod, SalixCluster.Schedules)
+    # The pause gate reads each Agent's Group through the bound Group port.
+    prev_group_context = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
+    SalixAgent.TestSupport.configure_control_fixtures!()
 
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()
@@ -88,6 +91,7 @@ defmodule SalixCluster.ScheduleToolTest do
       SystemsRuntime.put_env(:salix_agent, :schedules_mod, prev_mod)
       restore(:salix_agent, :llm, prev_llm)
       restore(:salix_agent, :im_provider_mod, prev_im_provider)
+      restore(:salix_agent, :group_context_mod, prev_group_context)
     end)
 
     # The delivery ingress reads the target's control record, so the calling
@@ -488,6 +492,79 @@ defmodule SalixCluster.ScheduleToolTest do
           apply(Tool, unquote(action), [unquote(Macro.escape(args)), ctx])
         end
       end
+    end
+  end
+
+  defmodule OperatorPauseGroupContext do
+    @moduledoc false
+    @behaviour SalixAgent.GroupContext
+
+    @impl true
+    def list(_tenant_id), do: []
+
+    @impl true
+    def get(_group_id, _tenant_id),
+      do: SystemsRuntime.get_env(:salix_agent, :schedule_tool_test_group, {:ok, %{}})
+
+    @impl true
+    def swarm_paused(_group_id),
+      do: SystemsRuntime.get_env(:salix_agent, :schedule_tool_test_paused, {:ok, false})
+  end
+
+  describe "operator pause projection" do
+    test "list projects active schedules as paused by operator without mutating DB", %{ctx: ctx} do
+      prev_group_ctx = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
+
+      on_exit(fn ->
+        SystemsRuntime.delete_env(:salix_agent, :schedule_tool_test_group)
+        SystemsRuntime.delete_env(:salix_agent, :schedule_tool_test_paused)
+        restore(:salix_agent, :group_context_mod, prev_group_ctx)
+      end)
+
+      active_sched =
+        Tool.create_schedule(%{"interval_minutes" => 5, "prompt" => "active reminder"}, ctx)
+        |> Jason.decode!()
+
+      paused_sched =
+        Tool.create_schedule(%{"interval_minutes" => 10, "prompt" => "manual paused"}, ctx)
+        |> Jason.decode!()
+
+      {:ok, _} = Schedules.update(paused_sched["id"], %{"status" => "paused"})
+
+      SystemsRuntime.put_env(:salix_agent, :group_context_mod, OperatorPauseGroupContext)
+
+      SystemsRuntime.put_env(
+        :salix_agent,
+        :schedule_tool_test_group,
+        {:ok, %{"operator" => true}}
+      )
+
+      SystemsRuntime.put_env(:salix_agent, :schedule_tool_test_paused, {:ok, true})
+
+      listed = Jason.decode!(Tool.list_schedules(%{}, ctx))
+      by_id = Map.new(listed, &{&1["id"], &1})
+
+      assert by_id[active_sched["id"]]["status"] == "paused"
+      assert by_id[active_sched["id"]]["paused_by"] == "operator"
+      assert by_id[active_sched["id"]]["next_fire_at"] == nil
+      assert by_id[paused_sched["id"]]["status"] == "paused"
+      refute Map.has_key?(by_id[paused_sched["id"]], "paused_by")
+
+      # DB row itself stays active so user pause state is preserved.
+      assert {:ok, stored} = Schedules.get(active_sched["id"])
+      assert Map.get(stored, "status", "active") == "active"
+
+      # Resuming restores active projection.
+      SystemsRuntime.put_env(:salix_agent, :schedule_tool_test_paused, {:ok, false})
+      resumed = Jason.decode!(Tool.list_schedules(%{}, ctx)) |> Map.new(&{&1["id"], &1})
+      assert Map.get(resumed[active_sched["id"]], "status", "active") == "active"
+      refute Map.has_key?(resumed[active_sched["id"]], "paused_by")
+
+      # Unbound group context leaves schedules untouched.
+      SystemsRuntime.delete_env(:salix_agent, :group_context_mod)
+      unbound = Jason.decode!(Tool.list_schedules(%{}, ctx)) |> Map.new(&{&1["id"], &1})
+      assert Map.get(unbound[active_sched["id"]], "status", "active") == "active"
+      refute Map.has_key?(unbound[active_sched["id"]], "paused_by")
     end
   end
 

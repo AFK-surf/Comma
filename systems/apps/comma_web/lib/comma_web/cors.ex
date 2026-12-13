@@ -29,6 +29,12 @@ defmodule CommaWeb.CORS do
       CommaWeb.CollaborationGuestEndpoints.public_path?(conn.request_path) ->
         CommaWeb.CollaborationGuestEndpoints.put_public_cors(conn)
 
+      # Single-use ticket WebSocket (never cookie-authenticated, upgraded from
+      # Electron `assets://.` and web/native clients): skip first-party Origin
+      # rejection without emitting any CORS allow-origin/credentials headers.
+      CommaWeb.DictationSocket.public_path?(conn.request_path) ->
+        conn
+
       true ->
         first_party_call(conn)
     end

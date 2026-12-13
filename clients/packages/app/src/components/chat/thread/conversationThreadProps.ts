@@ -1,3 +1,4 @@
+import type { RouterOnboardingProps } from "./RouterOnboardingThread";
 import type { ScrollEdgeMask } from "@comma/ui/components/scroll-area";
 import type { ReactNode } from "react";
 import type { CommaConversationKind } from "@comma/core/api-schemas";
@@ -32,6 +33,7 @@ export type ConversationThreadProps = {
   anchoredTails?: readonly AnchoredTail[] | undefined;
   /** The current turn owns both reply presence and feedback placement. */
   responseFeedback?: ResponseFeedback | undefined;
+  routerOnboarding?: RouterOnboardingProps | undefined;
   /** Absent until the conversation resolves; attachments cannot be addressed without it. */
   conversationId?: string | undefined;
   conversationKind?: CommaConversationKind;

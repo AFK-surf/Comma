@@ -1,0 +1,653 @@
+// Unit tests for Wave 3B: HotFilePool, WorkingSet, and Lane F file recommendation engine.
+
+import "json"
+
+// A ranker port that answers at once (the decision then comes back within `decide`).
+fn sync_port(f : (FileDecideRequest) -> Option[FileDecideResponse]) -> (FileDecideRequest, (Option[FileDecideResponse]) -> Unit) -> Unit {
+  fn(req : FileDecideRequest, k : (Option[FileDecideResponse]) -> Unit) { k(f(req)) }
+}
+
+// `decide` with a port that answers at once: the decision it handed back (`pending` if none came).
+fn decide_now(engine : LaneFEngine, input : LaneFInput) -> LaneFDecision {
+  let mut out : Option[LaneFDecision] = None
+  engine.decide(input, fn(d : LaneFDecision) { out = Some(d) })
+  match out {
+    Some(d) => d
+    None => LaneFDecision::Abstain("pending", false)
+  }
+}
+
+test "hot_file_pool: tiers, rejections, allowedTempDir, UTF-8 clip_bytes, eviction and inode dedup" {
+  debug_assert(tier_of_source(HotFileSource::Screenshot) == HotFileTier::T0, "screenshot is T0")
+  debug_assert(tier_of_source(HotFileSource::ClipboardFileUrl) == HotFileTier::T0, "clipboard is T0")
+  debug_assert(tier_of_source(HotFileSource::DownloadComplete) == HotFileTier::T0, "download is T0")
+  debug_assert(tier_of_source(HotFileSource::CommaAttachment) == HotFileTier::T0, "comma_attachment is T0")
+  debug_assert(tier_of_source(HotFileSource::AxDocument) == HotFileTier::T1, "ax_document is T1")
+  debug_assert(tier_of_source(HotFileSource::UserDirWrite) == HotFileTier::T1, "user_dir_write is T1")
+  debug_assert(tier_of_source(HotFileSource::SpotlightRecent) == HotFileTier::T1, "spotlight_recent is T1")
+
+  let home = "/Users/lin"
+  // Path rejections
+  debug_assert(hot_file_rejection("relative/a.pdf", home, []) == Some(HotFileRejection::NotAbsolute), "relative rejected")
+  debug_assert(hot_file_rejection("/tmp/a.png", home, []) == Some(HotFileRejection::ExcludedDirectory), "/tmp rejected")
+  debug_assert(hot_file_rejection("/var/folders/ab/T/a.png", home, []) == Some(HotFileRejection::ExcludedDirectory), "/var/folders rejected")
+  debug_assert(hot_file_rejection("/Users/lin/Library/Caches/a.png", home, []) == Some(HotFileRejection::ExcludedDirectory), "Caches rejected")
+  debug_assert(hot_file_rejection("/Users/lin/repo/node_modules/x.js", home, []) == Some(HotFileRejection::ExcludedDirectory), "node_modules rejected")
+  debug_assert(hot_file_rejection("/Users/lin/repo/.git/config", home, []) == Some(HotFileRejection::ExcludedDirectory), ".git rejected")
+  debug_assert(hot_file_rejection("/Users/lin/Desktop/.hidden.png", home, []) == Some(HotFileRejection::Hidden), "hidden rejected")
+  debug_assert(hot_file_rejection("/Users/lin/Downloads/app.dmg", home, []) == Some(HotFileRejection::PartialOrInstaller), ".dmg rejected")
+  debug_assert(hot_file_rejection("/Users/lin/Downloads/file.crdownload", home, []) == Some(HotFileRejection::PartialOrInstaller), ".crdownload rejected")
+
+  // #7496/#7512 allowedTempDir allows only direct .png inside allowedTempDir, never Library/Caches
+  let clip_dir = "/var/folders/ab/T/comma-clip-shots-4242"
+  debug_assert(
+    hot_file_rejection(clip_dir + "/shot-1.png", home, ["/var/folders/ab/T"], allowed_temp_dir=Some(clip_dir)) is None,
+    "allowedTempDir direct .png admitted",
+  )
+  debug_assert(
+    hot_file_rejection(clip_dir + "/shot-1.pdf", home, ["/var/folders/ab/T"], allowed_temp_dir=Some(clip_dir)) == Some(HotFileRejection::ExcludedDirectory),
+    "allowedTempDir non-.png rejected",
+  )
+  debug_assert(
+    hot_file_rejection(clip_dir + "/sub/shot-1.png", home, ["/var/folders/ab/T"], allowed_temp_dir=Some(clip_dir)) == Some(HotFileRejection::ExcludedDirectory),
+    "allowedTempDir nested subdir rejected",
+  )
+  debug_assert(
+    hot_file_rejection("/Users/lin/Library/Caches/shot.png", home, [], allowed_temp_dir=Some("/Users/lin/Library/Caches")) == Some(HotFileRejection::ExcludedDirectory),
+    "Library/Caches never allowed even with allowedTempDir",
+  )
+
+  // UTF-8 safe clip_bytes + json_bytes budget
+  let cjk = "你好世界测试" // 6 chars * 3 bytes = 18 bytes
+  debug_assert(clip_bytes(cjk, 7) == "你好", "clip_bytes preserves UTF-8 boundary")
+  debug_assert(clip_bytes("a\"b\nc", 10, json_bytes=5) == "a\"b", "clip_bytes accounts for JSON escaping")
+
+  // Pool admit, set_context, eviction by max_entries & age, and inode dedup
+  let mut now = 1000000L
+  let pool = HotFilePool::new(fn() { now }, home, max_entries=2, max_bytes=4096)
+  match pool.admit(HotFileAdmission::new("/Users/lin/Desktop/a.pdf", HotFileSource::UserDirWrite)) {
+    HotFileAdmitResult::Admitted(f) => {
+      debug_assert(f.tier == HotFileTier::T1, "initial T1")
+      debug_assert(f.ext == "pdf", "ext extracted")
+    }
+    _ => debug_assert(false, "a.pdf must admit")
+  }
+  pool.set_stat("/Users/lin/Desktop/a.pdf", Some(HotFileStat::{ inode_key: "1:100", mtime_ms: now, size_bytes: 0L }))
+  // Promoting same path with T0 keeps T0 and clears stale stat
+  now = now + 1000L
+  match pool.admit(HotFileAdmission::new("/Users/lin/Desktop/a.pdf", HotFileSource::Screenshot, context=Some("  billing screen  "))) {
+    HotFileAdmitResult::Admitted(f) => {
+      debug_assert(f.tier == HotFileTier::T0, "promoted to T0")
+      debug_assert(f.stat is None, "T0 admit clears stat for re-probe")
+      debug_assert(f.context == Some("billing screen"), "context trimmed")
+    }
+    _ => debug_assert(false, "a.pdf re-admit must succeed")
+  }
+  now = now + 1000L
+  let _ = pool.admit(HotFileAdmission::new("/Users/lin/Desktop/b.pdf", HotFileSource::DownloadComplete))
+  now = now + 1000L
+  let _ = pool.admit(HotFileAdmission::new("/Users/lin/Desktop/c.pdf", HotFileSource::DownloadComplete))
+  debug_assert(pool.size() == 2, "max_entries=2 evicts oldest")
+  debug_assert(pool.get("/Users/lin/Desktop/a.pdf") is None, "a.pdf evicted")
+  debug_assert(pool.get("/Users/lin/Desktop/c.pdf") is Some(_), "c.pdf retained")
+
+  // Inode dedup
+  pool.set_stat("/Users/lin/Desktop/b.pdf", Some(HotFileStat::{ inode_key: "1:555", mtime_ms: now, size_bytes: 0L }))
+  pool.set_stat("/Users/lin/Desktop/c.pdf", Some(HotFileStat::{ inode_key: "1:555", mtime_ms: now, size_bytes: 0L }))
+  debug_assert(pool.dedup_inode("/Users/lin/Desktop/c.pdf", "1:555") == 1, "dedup removes duplicate inode")
+  debug_assert(pool.size() == 1, "only c.pdf left")
+
+  // set_context updates byte accounting
+  let bytes_before = pool.bytes()
+  debug_assert(pool.set_context("/Users/lin/Desktop/c.pdf", "invoice total"), "set_context returns true")
+  debug_assert(pool.bytes() > bytes_before, "bytes increased after set_context")
+
+  // 14-day expiry
+  now = now + HOT_POOL_MAX_AGE_MS + 1L
+  debug_assert(pool.get("/Users/lin/Desktop/c.pdf") is None, "expired after 14 days")
+  debug_assert(pool.size() == 0, "pool empty after expiry")
+}
+
+test "working_set: front observation, switches, clipboard link, retention" {
+  let mut now = 50000L
+  let ws = WorkingSet::new(fn() { now })
+  ws.observe_front(Some(WorkingSetResource::File("/Users/lin/Desktop/spec.md")), app_bundle_id=Some("md.obsidian"))
+  now = now + 5000L
+  ws.observe_front(Some(WorkingSetResource::Anchor("slack:T1/C1/1.000001")), app_bundle_id=Some("com.tinyspeck.slackmacgap"))
+  now = now + 5000L
+  ws.observe_front(Some(WorkingSetResource::File("/Users/lin/Desktop/spec.md")), app_bundle_id=Some("md.obsidian"))
+  ws.note_clipboard("/Users/lin/Desktop/spec.md")
+
+  let recent = ws.recent(60000L)
+  debug_assert(recent.length() == 2, "two recent entries")
+  debug_assert(recent[0].switches == 1, "coming back increments switches")
+  debug_assert(ws.front_ago_ms("/Users/lin/Desktop/spec.md") == Some(0L), "front_ago_ms is 0")
+
+  now = now + WORKING_SET_RETENTION_MS + 1L
+  debug_assert(ws.front_ago_ms("/Users/lin/Desktop/spec.md") is None, "expired beyond 24h retention")
+}
+
+test "lane_f: truncation, local_date, categories, CJK bigram & context overlap, JSON wire protocol" {
+  // truncate_candidate_file_name preserves extension
+  let sb = StringBuilder::new()
+  for _i in 0..<130 {
+    sb.write_string("a")
+  }
+  let long_name = sb.to_string() + ".pdf"
+  let trunc = truncate_candidate_file_name(long_name)
+  debug_assert(proactivity_decode_codepoints(trunc).length() == 120, "truncated to 120 codepoints")
+  debug_assert(trunc.ends_with(".pdf"), "extension preserved")
+
+  // local_date
+  // 2026-12-13T10:00:00Z = 1797156000000 ms
+  debug_assert(local_date(1797156000000L) == "2026-12-13", "UTC local_date matches")
+  debug_assert(local_date(1797156000000L, tz_offset_min=480) == "2026-12-13", "UTC+8 local_date matches")
+
+  // app_category & CJK debounce
+  debug_assert(app_category("com.tinyspeck.slackmacgap") == AppCategory::Chat, "Slack is chat")
+  debug_assert(app_category("com.apple.mail") == AppCategory::Mail, "Mail is mail")
+  debug_assert(app_category("com.linear") == AppCategory::Issue, "Linear is issue")
+  debug_assert(app_category("com.google.Chrome") == AppCategory::Browser, "Chrome is browser")
+  debug_assert(app_category("md.obsidian") == AppCategory::Doc, "Obsidian is doc")
+  debug_assert(lane_f_stable_text_delay_ms(true, false) == 350L, "CJK without markedTextLength uses 350ms")
+  debug_assert(lane_f_stable_text_delay_ms(false, false) == 250L, "non-CJK uses 250ms")
+
+  // CJK Han bigram overlap & context overlap
+  debug_assert(simple_token_overlap("发一下季度预算表", "季度预算表.xlsx") > 0, "CJK filename overlap")
+  debug_assert(simple_token_overlap("发一下截图", "截图.png") == 0, "common CJK token ignored")
+  debug_assert(
+    context_token_overlap("把发票金额发给财务", Some("Safari - 发票金额统计 [email]")) > 0,
+    "CJK context bigram overlap works and strips redaction tag",
+  )
+  debug_assert(
+    context_token_overlap("send the Q4 invoice", Some("Preview: Q4 invoice summary")) >= 1,
+    "English context token overlap matches invoice",
+  )
+
+  // FileDecideRequest / FileDecideResponse JSON wire protocol
+  let req = FileDecideRequest::{
+    anchor: Some(ThreadAnchor::{ anchor_type: "slack", key: "T1/C1/1700000000.000001" }),
+    input_text: redact_outbound_text("send screenshot to lin@example.com"),
+    app_category: AppCategory::Chat,
+    local_date: "2026-12-13",
+    candidates: [
+      FileDecideCandidate::{
+        id: "c0",
+        name: "shot.png",
+        ext: "png",
+        age_sec: Some(12L),
+        modified_date: "2026-12-13",
+        opened_date: None,
+        front_ago_sec: Some(5L),
+        intent: file_decide_intent(Some(HotFileSource::Screenshot)),
+        edge_match: true,
+        context: Some("Line1\nLine2\u{0}lin@example.com"),
+      },
+    ],
+    remaining_budget_ms: 2100L,
+  }
+  let encoded = file_decide_request_to_json(req)
+  debug_assert(encoded.contains("\"remaining_budget_ms\":2100"), "budget within 1..4500 passed through")
+  debug_assert(
+    file_decide_request_to_json(FileDecideRequest::{ ..req, remaining_budget_ms: 9000L }).contains("\"remaining_budget_ms\":4500"),
+    "budget capped at LANE_F_T1_BUDGET_MS (4500)",
+  )
+  debug_assert(
+    file_decide_request_to_json(FileDecideRequest::{ ..req, remaining_budget_ms: 0L }).contains("\"remaining_budget_ms\":1"),
+    "budget floored at 1",
+  )
+  debug_assert(encoded.contains("\"input_text\":\"send screenshot to [email]\""), "email redacted in request")
+  debug_assert(!encoded.contains("lin@example.com"), "raw email never leaves device")
+  debug_assert(!encoded.contains("\\u0000"), "NUL stripped from candidate context")
+  debug_assert(encoded.contains("\"context\":\"Line1 Line2 [email]\""), "single-line redacted context encoded")
+
+  let parsed = file_decide_response_from_json("{\"need_bp\":8200,\"pick\":\"c0\",\"top1_bp\":9100,\"margin_bp\":3400}")
+  debug_assert(
+    parsed == Some(FileDecideResponse::{ need_bp: 8200, pick: "c0", top1_bp: 9100, margin_bp: 3400 }),
+    "FileDecideResponse decoded",
+  )
+}
+
+test "lane_f_engine: T0-A fast path, filename vs context priority, thresholds, throttling and budget guard" {
+  let mut now = 2000000L
+  let mut mono = 10000L
+  let home = "/Users/lin"
+  let pool = HotFilePool::new(fn() { now }, home)
+  let ws = WorkingSet::new(fn() { now })
+
+  let _ = pool.admit(HotFileAdmission::new("/Users/lin/Desktop/q4_budget.pdf", HotFileSource::DownloadComplete))
+  let _ = pool.admit(HotFileAdmission::new(
+    "/Users/lin/Desktop/shot_001.png",
+    HotFileSource::Screenshot,
+    context=Some("Chrome - billing invoice q4"),
+  ))
+  let stat_ok = fn(_p : String) -> Option[HotFileStat] {
+    Some(HotFileStat::{ inode_key: "1:9", mtime_ms: now, size_bytes: 0L })
+  }
+  let decision_guard = DecisionGuard::{
+    auth_epoch: 1,
+    context_epoch: 1,
+    window_id: Some(7L),
+    input_text_hash: "h1",
+  }
+
+  // 1. Hard refusal abstains immediately
+  let engine_refusal = LaneFEngine::new(fn() { now }, fn() { mono }, pool, home, stat_ok, working_set=Some(ws))
+  let d_ref = decide_now(engine_refusal, LaneFInput::{
+    anchor: None,
+    text: "不要发 q4_budget.pdf 了",
+    app_bundle_id: "com.tinyspeck.slackmacgap",
+    place_labels: [],
+    scope_key: "s1",
+    settled_at_ms: now,
+    settled_at_mono_ms: Some(mono),
+    decision_guard,
+    is_guard_current: fn(_g) { true },
+    is_dismissed: fn(_p) { false },
+    local_only: false,
+    local_match_enabled: true,
+    cloud_rank_enabled: true,
+    may_call_cloud: None,
+    aborted: None,
+  })
+  match d_ref {
+    LaneFDecision::Abstain(r, _) => debug_assert(r == "hard_refusal", "hard refusal abstains")
+    _ => debug_assert(false, "expected hard_refusal")
+  }
+
+  // 2. Exact filename T0-A 0ms fast path
+  let d_t0a = decide_now(engine_refusal, LaneFInput::{
+    anchor: None,
+    text: "attach q4_budget.pdf please",
+    app_bundle_id: "com.tinyspeck.slackmacgap",
+    place_labels: [],
+    scope_key: "s1",
+    settled_at_ms: now,
+    settled_at_mono_ms: Some(mono),
+    decision_guard,
+    is_guard_current: fn(_g) { true },
+    is_dismissed: fn(_p) { false },
+    local_only: false,
+    local_match_enabled: true,
+    cloud_rank_enabled: false,
+    may_call_cloud: None,
+    aborted: None,
+  })
+  match d_t0a {
+    LaneFDecision::Show(LaneFVia::T0A, cand) => debug_assert(cand.file.file_name == "q4_budget.pdf", "T0-A picked exact file")
+    _ => debug_assert(false, "expected T0-A show")
+  }
+
+  // 3. Unnamed T1: filename overlap ranks ahead of context-only overlap; threshold + scope throttling + budget
+  // Advance past T0A_WINDOW_MS so neither is fresh working set, testing filename vs context ordering
+  now = now + LANE_F_T0A_WINDOW_MS + 1000L
+  let _ = pool.admit(HotFileAdmission::new("/Users/lin/Desktop/billing_summary.pdf", HotFileSource::UserDirWrite))
+  let mut seen_order : Array[String] = []
+  let mut t1_calls = 0
+  let engine_t1 = LaneFEngine::new(
+    fn() { now },
+    fn() { mono },
+    pool,
+    home,
+    stat_ok,
+    file_decide=Some(sync_port(fn(req : FileDecideRequest) -> Option[FileDecideResponse] {
+      t1_calls = t1_calls + 1
+      seen_order = []
+      for c in req.candidates {
+        seen_order.push(c.name)
+      }
+      if t1_calls == 1 {
+        Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500 })
+      } else {
+        // Below T_F_MARGIN_BP (2000)
+        Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 1500 })
+      }
+    })),
+    working_set=Some(ws),
+  )
+
+  let unnamed_input = LaneFInput::{
+    anchor: None,
+    text: "send the billing file",
+    app_bundle_id: "com.tinyspeck.slackmacgap",
+    place_labels: [],
+    scope_key: "scope-x",
+    settled_at_ms: now,
+    settled_at_mono_ms: Some(mono),
+    decision_guard,
+    is_guard_current: fn(_g) { true },
+    is_dismissed: fn(_p) { false },
+    local_only: false,
+    local_match_enabled: true,
+    cloud_rank_enabled: true,
+    may_call_cloud: None,
+    aborted: None,
+  }
+  match decide_now(engine_t1, unnamed_input) {
+    LaneFDecision::Show(LaneFVia::T1, cand) => {
+      debug_assert(cand.file.file_name == "billing_summary.pdf", "filename match ranks before context-only screenshot")
+      debug_assert(seen_order.length() >= 2 && seen_order[0] == "billing_summary.pdf", "c0 is filename match")
+    }
+    _ => debug_assert(false, "expected T1 show on call 1")
+  }
+  // Call 2: below margin threshold -> t1_below_threshold
+  match decide_now(engine_t1, unnamed_input) {
+    LaneFDecision::Abstain(r, _) => debug_assert(r == "t1_below_threshold", "low margin abstains")
+    _ => debug_assert(false, "expected t1_below_threshold")
+  }
+  // Calls 3..6 answered below threshold still use the desktop scope's quota (LANE_F_MAX_T1_CALLS_PER_SCOPE = 6)
+  for _ in 2..<LANE_F_MAX_T1_CALLS_PER_SCOPE {
+    match decide_now(engine_t1, unnamed_input) {
+      LaneFDecision::Abstain(r, _) => debug_assert(r == "t1_below_threshold", "answered call below threshold")
+      _ => debug_assert(false, "expected t1_below_threshold")
+    }
+  }
+  // Call 7: exceeds LANE_F_MAX_T1_CALLS_PER_SCOPE (6) -> t1_scope_limit
+  match decide_now(engine_t1, unnamed_input) {
+    LaneFDecision::Abstain(r, _) => debug_assert(r == "t1_scope_limit", "7th call hits scope limit")
+    _ => debug_assert(false, "expected t1_scope_limit")
+  }
+  // Budget guard: remaining < 150ms -> t1_budget
+  let d_budget = decide_now(engine_t1, LaneFInput::{
+    anchor: None,
+    text: "send the billing file",
+    app_bundle_id: "com.tinyspeck.slackmacgap",
+    place_labels: [],
+    scope_key: "scope-budget",
+    settled_at_ms: now,
+    settled_at_mono_ms: Some(mono - (LANE_F_T1_BUDGET_MS - 100L)),
+    decision_guard,
+    is_guard_current: fn(_g) { true },
+    is_dismissed: fn(_p) { false },
+    local_only: false,
+    local_match_enabled: true,
+    cloud_rank_enabled: true,
+    may_call_cloud: None,
+    aborted: None,
+  })
+  match d_budget {
+    LaneFDecision::Abstain(r, _) => debug_assert(r == "t1_budget", "remaining < 150ms abstains with t1_budget")
+    _ => debug_assert(false, "expected t1_budget")
+  }
+}
+
+test "lane_f_engine #7536: desktop scope quota 6, browser anchor 2, refunds on aborted/moved/no answer/timeout" {
+  let mut now = 3000000L
+  let mut mono = 50000L
+  let home = "/Users/lin"
+  let pool = HotFilePool::new(fn() { now }, home)
+  let ws = WorkingSet::new(fn() { now })
+  let _ = pool.admit(HotFileAdmission::new("/Users/lin/Desktop/billing_summary.pdf", HotFileSource::UserDirWrite))
+  let stat_ok = fn(_p : String) -> Option[HotFileStat] {
+    Some(HotFileStat::{ inode_key: "1:7", mtime_ms: now, size_bytes: 0L })
+  }
+  let decision_guard = DecisionGuard::{ auth_epoch: 1, context_epoch: 1, window_id: Some(7L), input_text_hash: "h1" }
+  // "abort": aborted after the call; "moved": the guard moved; "null": no answer; "timeout": no answer past the budget
+  let mut mode = "show"
+  let mut aborted_now = false
+  let mut guard_current = true
+  let stages : Array[String] = []
+  let engine = LaneFEngine::new(
+    fn() { now },
+    fn() { mono },
+    pool,
+    home,
+    stat_ok,
+    file_decide=Some(sync_port(fn(_req : FileDecideRequest) -> Option[FileDecideResponse] {
+      if mode == "abort" {
+        aborted_now = true
+      } else if mode == "moved" {
+        guard_current = false
+      } else if mode == "null" {
+        return None
+      } else if mode == "timeout" {
+        mono = mono + LANE_F_T1_BUDGET_MS + 1L
+        return None
+      }
+      Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500 })
+    })),
+    on_funnel=fn(stage : String) { stages.push(stage) },
+    working_set=Some(ws),
+  )
+  let input = fn(scope_id : String, app : String, anchor : Option[ThreadAnchor]) -> LaneFInput {
+    LaneFInput::{
+      anchor,
+      text: "send the billing file",
+      app_bundle_id: app,
+      place_labels: [],
+      scope_key: scope_id,
+      settled_at_ms: now,
+      settled_at_mono_ms: Some(mono),
+      decision_guard,
+      is_guard_current: fn(_g) { guard_current },
+      is_dismissed: fn(_p) { false },
+      local_only: false,
+      local_match_enabled: true,
+      cloud_rank_enabled: true,
+      may_call_cloud: None,
+      aborted: Some(fn() { aborted_now }),
+    }
+  }
+  let count = fn(stage : String) -> Int {
+    let mut n = 0
+    for x in stages {
+      if x == stage {
+        n = n + 1
+      }
+    }
+    n
+  }
+  let desk = "com.tinyspeck.slackmacgap"
+
+  // 1. Aborted in flight -> policy_changed, quota refunded
+  mode = "abort"
+  match decide_now(engine, input("refund", desk, None)) {
+    LaneFDecision::Abstain(r, t) => debug_assert(r == "policy_changed" && !t, "aborted: policy_changed")
+    _ => debug_assert(false, "expected policy_changed")
+  }
+  aborted_now = false
+  // 2. Guard moved before the answer -> context_moved, quota refunded
+  mode = "moved"
+  match decide_now(engine, input("refund", desk, None)) {
+    LaneFDecision::Abstain(r, _) => debug_assert(r == "context_moved", "moved: context_moved")
+    _ => debug_assert(false, "expected context_moved")
+  }
+  guard_current = true
+  // 3. No answer within the budget -> t1_no_answer, quota refunded on the desktop
+  mode = "null"
+  match decide_now(engine, input("refund", desk, None)) {
+    LaneFDecision::Abstain(r, t) => debug_assert(r == "t1_no_answer" && !t, "null: t1_no_answer")
+    _ => debug_assert(false, "expected t1_no_answer")
+  }
+  // (#7538: a call the server left unanswered holds the desktop scope's next one back DESKTOP_T1_MIN_GAP_MS)
+  mono = mono + LANE_F_DESKTOP_T1_MIN_GAP_MS
+  // 4. No answer past the client deadline -> t1_timeout (timed out), quota refunded
+  mode = "timeout"
+  match decide_now(engine, input("refund", desk, None)) {
+    LaneFDecision::Abstain(r, t) => debug_assert(r == "t1_timeout" && t, "timeout: t1_timeout, timed out")
+    _ => debug_assert(false, "expected t1_timeout")
+  }
+  debug_assert(count("t1_timeout") == 1 && count("t1_no_answer") == 1, "funnel: one t1_timeout, one t1_no_answer")
+  mono = mono + LANE_F_DESKTOP_T1_MIN_GAP_MS
+
+  // None of the 4 calls without an answer used the desktop scope's 6 calls.
+  mode = "show"
+  for i in 0..<LANE_F_MAX_T1_CALLS_PER_SCOPE {
+    match decide_now(engine, input("refund", desk, None)) {
+      LaneFDecision::Show(LaneFVia::T1, _) => ()
+      _ => debug_assert(false, "desktop call " + i.to_string() + " shows")
+    }
+  }
+  match decide_now(engine, input("refund", desk, None)) {
+    LaneFDecision::Abstain(r, _) => debug_assert(r == "t1_scope_limit", "7th desktop call: t1_scope_limit")
+    _ => debug_assert(false, "expected t1_scope_limit")
+  }
+
+  // Browser anchors keep LANE_F_MAX_BROWSER_T1_CALLS_PER_SCOPE (2), each after the thread cooldown.
+  let anchor = Some(ThreadAnchor::{ anchor_type: "github", key: "github:acme/api/issues/9" })
+  for i in 0..<LANE_F_MAX_BROWSER_T1_CALLS_PER_SCOPE {
+    match decide_now(engine, input("browser-scope", "com.google.Chrome", anchor)) {
+      LaneFDecision::Show(LaneFVia::T1, _) => ()
+      _ => debug_assert(false, "browser call " + i.to_string() + " shows")
+    }
+    mono = mono + LANE_F_THREAD_COOLDOWN_MS
+  }
+  match decide_now(engine, input("browser-scope", "com.google.Chrome", anchor)) {
+    LaneFDecision::Abstain(r, _) => debug_assert(r == "t1_scope_limit", "3rd browser call: t1_scope_limit")
+    _ => debug_assert(false, "expected browser t1_scope_limit")
+  }
+}
+
+test "lane_f_engine #7538: refunded desktop T1 calls wait DESKTOP_T1_MIN_GAP_MS, at most MAX_T1_ATTEMPTS_PER_SCOPE" {
+  let now = 3000000L
+  let mut mono = 80000L
+  let home = "/Users/lin"
+  let pool = HotFilePool::new(fn() { now }, home)
+  let _ = pool.admit(HotFileAdmission::new("/Users/lin/Desktop/billing_summary.pdf", HotFileSource::UserDirWrite))
+  let stat_ok = fn(_p : String) -> Option[HotFileStat] {
+    Some(HotFileStat::{ inode_key: "1:8", mtime_ms: now, size_bytes: 0L })
+  }
+  let decision_guard = DecisionGuard::{ auth_epoch: 1, context_epoch: 1, window_id: Some(7L), input_text_hash: "h1" }
+  let mut calls = 0
+  // (the server never answers)
+  let engine = LaneFEngine::new(
+    fn() { now },
+    fn() { mono },
+    pool,
+    home,
+    stat_ok,
+    file_decide=Some(sync_port(fn(_req : FileDecideRequest) -> Option[FileDecideResponse] {
+      calls = calls + 1
+      None
+    })),
+  )
+  let input = fn() -> LaneFInput {
+    LaneFInput::{
+      anchor: None,
+      text: "send the billing file",
+      app_bundle_id: "com.tinyspeck.slackmacgap",
+      place_labels: [],
+      scope_key: "gap-scope",
+      settled_at_ms: now,
+      settled_at_mono_ms: Some(mono),
+      decision_guard,
+      is_guard_current: fn(_g) { true },
+      is_dismissed: fn(_p) { false },
+      local_only: false,
+      local_match_enabled: true,
+      cloud_rank_enabled: true,
+      may_call_cloud: None,
+      aborted: None,
+    }
+  }
+  let reason = fn(d : LaneFDecision) -> String {
+    match d {
+      LaneFDecision::Abstain(r, _) => r
+      _ => "show"
+    }
+  }
+  debug_assert(reason(decide_now(engine, input())) == "t1_no_answer", "first call: no answer")
+  // An immediate retry is held back until the gap has passed: the server is not asked.
+  debug_assert(reason(decide_now(engine, input())) == "t1_scope_limit" && calls == 1, "retry within the gap: t1_scope_limit")
+  mono = mono + LANE_F_DESKTOP_T1_MIN_GAP_MS - 1L
+  debug_assert(reason(decide_now(engine, input())) == "t1_scope_limit" && calls == 1, "1 ms short of the gap: still held")
+  mono = mono + 1L
+  for i in 1..<LANE_F_MAX_T1_ATTEMPTS_PER_SCOPE {
+    debug_assert(reason(decide_now(engine, input())) == "t1_no_answer", "attempt " + (i + 1).to_string() + ": asked again")
+    mono = mono + LANE_F_DESKTOP_T1_MIN_GAP_MS
+  }
+  debug_assert(calls == LANE_F_MAX_T1_ATTEMPTS_PER_SCOPE, "12 attempts reached the server: \{calls}")
+  // The 13th waits past the gap and is still refused: refunds never give attempts back.
+  mono = mono + LANE_F_DESKTOP_T1_MIN_GAP_MS * 2L
+  debug_assert(reason(decide_now(engine, input())) == "t1_scope_limit" && calls == LANE_F_MAX_T1_ATTEMPTS_PER_SCOPE, "13th attempt: t1_scope_limit")
+}
+
+test "lane_f_engine PR-E: T1 waits off the render thread; the answer, the 4500 ms deadline or a cancel settles it once" {
+  let now = 4000000L
+  let mut mono = 90000L
+  let home = "/Users/lin"
+  let pool = HotFilePool::new(fn() { now }, home)
+  let _ = pool.admit(HotFileAdmission::new("/Users/lin/Desktop/billing_summary.pdf", HotFileSource::UserDirWrite))
+  let stat_ok = fn(_p : String) -> Option[HotFileStat] {
+    Some(HotFileStat::{ inode_key: "1:5", mtime_ms: now, size_bytes: 0L })
+  }
+  let decision_guard = DecisionGuard::{ auth_epoch: 1, context_epoch: 1, window_id: Some(7L), input_text_hash: "h1" }
+  // The ranker's answers wait here (as `ProactivityApiWorker` answers on a later frame); the deadlines too.
+  let asked : Array[(Option[FileDecideResponse]) -> Unit] = []
+  let deadlines : Array[(Int64, () -> Unit)] = []
+  let mut cancelled_deadlines = 0
+  let mut aborted_now = false
+  let engine = LaneFEngine::new(
+    fn() { now },
+    fn() { mono },
+    pool,
+    home,
+    stat_ok,
+    file_decide=Some(fn(_req : FileDecideRequest, k : (Option[FileDecideResponse]) -> Unit) { asked.push(k) }),
+    set_timer=fn(ms : Int64, run : () -> Unit) {
+      deadlines.push((ms, run))
+      fn() { cancelled_deadlines = cancelled_deadlines + 1 }
+    },
+  )
+  let input = fn(scope_id : String) -> LaneFInput {
+    LaneFInput::{
+      anchor: None,
+      text: "send the billing file",
+      app_bundle_id: "com.tinyspeck.slackmacgap",
+      place_labels: [],
+      scope_key: scope_id,
+      settled_at_ms: now,
+      settled_at_mono_ms: Some(mono),
+      decision_guard,
+      is_guard_current: fn(_g) { true },
+      is_dismissed: fn(_p) { false },
+      local_only: false,
+      local_match_enabled: true,
+      cloud_rank_enabled: true,
+      may_call_cloud: None,
+      aborted: Some(fn() { aborted_now }),
+    }
+  }
+  let got : Array[String] = []
+  let note = fn(d : LaneFDecision) {
+    match d {
+      LaneFDecision::Show(via, c) => got.push("show " + via.to_wire() + " " + c.file.file_name)
+      LaneFDecision::Abstain(r, _) => got.push(r)
+    }
+  }
+
+  // 1. The call goes out and `decide` returns at once: nothing decided yet, one deadline at the whole budget.
+  engine.decide(input("async"), note)
+  debug_assert(got.length() == 0 && asked.length() == 1 && engine.t1_in_flight() == 1, "decide returns before the answer")
+  debug_assert(deadlines.length() == 1 && deadlines[0].0 == LANE_F_T1_BUDGET_MS, "deadline = remaining budget")
+  // The answer arrives on a later frame: shown, the deadline cancelled; a late duplicate answer changes nothing.
+  mono = mono + 300L
+  (asked[0])(Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500 }))
+  (asked[0])(None)
+  (deadlines[0].1)()
+  debug_assert(got == ["show T1 billing_summary.pdf"] && cancelled_deadlines == 1 && engine.t1_in_flight() == 0, "settled once by the answer")
+
+  // 2. No answer: the deadline settles it as t1_timeout and the scope slot is refunded with the min gap (#7538).
+  mono = mono + LANE_F_DESKTOP_T1_MIN_GAP_MS
+  engine.decide(input("deadline"), note)
+  mono = mono + LANE_F_T1_BUDGET_MS
+  (deadlines[1].1)()
+  (asked[1])(Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500 }))
+  debug_assert(got.length() == 2 && got[1] == "t1_timeout", "deadline: t1_timeout, the late answer ignored")
+  note(decide_now(engine, input("deadline")))
+  debug_assert(got.length() == 3 && got[2] == "t1_scope_limit" && asked.length() == 2, "throttled for the min gap")
+
+  // 3. Cancelled in flight (a new keystroke, a context move, a hidden card): settled at once as policy_changed,
+  // refunded without the throttle, so the next decision in the same scope may ask again right away.
+  engine.decide(input("abort"), note)
+  aborted_now = true
+  engine.abort_in_flight()
+  debug_assert(got.length() == 4 && got[3] == "policy_changed" && engine.t1_in_flight() == 0, "abort settles now")
+  aborted_now = false
+  engine.decide(input("abort"), note)
+  debug_assert(asked.length() == 4 && engine.t1_in_flight() == 1, "refunded without throttle: asked again at once")
+  // `reset` (a new account) settles what is still waiting too.
+  aborted_now = true
+  engine.reset()
+  debug_assert(got.length() == 5 && got[4] == "policy_changed" && engine.t1_in_flight() == 0, "reset settles the call in flight")
+}

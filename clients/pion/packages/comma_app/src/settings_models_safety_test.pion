@@ -171,6 +171,7 @@ test "models subscription sign-in covers presets, device/callback modes, and cle
         models: [],
       }],
       models: [],
+      more_profiles: false,
     }),
   })))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ManageProfile("pf-exp"))))

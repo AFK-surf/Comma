@@ -17,7 +17,11 @@ import {
   type PersistedGovernance,
 } from "../arbiter-and-governance";
 import type { FileCardHostEvent, FileCardShow } from "../file-card-host-bridge";
-import type { FileDecideRequest, FileDecideResponse } from "../lane-f-engine";
+import {
+  T1_BUDGET_MS,
+  type FileDecideRequest,
+  type FileDecideResponse,
+} from "../lane-f-engine";
 import type { PrewarmedFile } from "../spotlight-prewarm";
 import { proactivityLabels } from "../labels";
 import {
@@ -31,7 +35,7 @@ import {
   type SensorHandle,
   configureMessage,
 } from "../proactivity-service";
-import { BROWSER_BUNDLE_IDS } from "../scope-and-veto";
+import { BROWSER_BUNDLE_IDS, STABLE_TEXT_CJK_MS } from "../scope-and-veto";
 import { UNREADABLE_FOCUS, type SensorEvents } from "../sensor-bridge";
 import type { MainToSensor, SensorFocus } from "../sensor-protocol";
 import { focus, HOME, testClock } from "./fakes";
@@ -79,6 +83,8 @@ function setup({
   statProbe,
   thumbnail,
   monotonic,
+  ocrText,
+  onRequest,
 }: {
   authorizedDocRoots?: ProactivityServiceDeps["authorizedDocRoots"];
   pickDocFolder?: ProactivityServiceDeps["pickDocFolder"];
@@ -88,6 +94,8 @@ function setup({
   statProbe?: ProactivityServiceDeps["statProbe"];
   thumbnail?: ProactivityServiceDeps["thumbnail"];
   monotonic?: () => number;
+  ocrText?: (path: string) => string | null;
+  onRequest?: (message: MainToSensor) => unknown;
   /** The directory watchers (none unless given). */
   watchFiles?: ProactivityServiceDeps["watchFiles"];
   /** Spotlight's warm-up (none unless given). */
@@ -112,6 +120,11 @@ function setup({
       }
     : clock;
   const sent: MainToSensor[] = [];
+  const ocrCalls: { requestId: string; path: string }[] = [];
+  const diagLogs: {
+    event: string;
+    fields: Record<string, string | number | boolean | null>;
+  }[] = [];
   const host: string[] = [];
   const shown: Omit<FileCardShow, "type">[] = [];
   const states: ProactivityState[] = [];
@@ -138,6 +151,7 @@ function setup({
       request: async (build) => {
         const message = build("r1");
         sent.push(message);
+        if (onRequest) return onRequest(message) as never;
         if (message.type === "copy_file")
           return {
             type: "copy_result",
@@ -180,6 +194,13 @@ function setup({
             `reposition-proposals:${windowNumber}:${rect.x},${rect.y},${rect.width},${rect.height}`
           ),
         hideProposals: () => host.push("hide-proposals"),
+        ocrImage: (requestId, path) => {
+          ocrCalls.push({ requestId, path });
+          if (ocrText) {
+            const text = ocrText(path);
+            queueMicrotask(() => onEvent({ type: "ocrResult", requestId, text }));
+          }
+        },
         quit: () => host.push("quit"),
       };
     },
@@ -187,6 +208,7 @@ function setup({
     spotlight: async () => ({ paths: [], truncated: false }),
     thumbnail: thumbnail ?? (async () => "iVBORw0KGgo="),
     sampleThumbnail: () => "c2FtcGxl",
+    logDiag: (event, fields) => diagLogs.push({ event, fields }),
     ...(authorizedDocRoots ? { authorizedDocRoots } : {}),
     ...(realpath ? { realpath } : {}),
     ...(watchFiles ? { watchFiles } : {}),
@@ -219,6 +241,8 @@ function setup({
     clock,
     service,
     sent,
+    ocrCalls,
+    diagLogs,
     host,
     shown,
     states,
@@ -480,7 +504,7 @@ describe("Lane F thread references", () => {
     expect(lookup).toHaveBeenCalledTimes(514);
   });
 
-  it("retries only on focus after ten minutes for refusals or thirty seconds for transient failures", async () => {
+  it("retries only on focus after one minute for refusals or thirty seconds for transient failures", async () => {
     for (const status of [403, 503, 0]) {
       const send = vi
         .fn(async () => Response.json(VISIBLE))
@@ -500,7 +524,7 @@ describe("Lane F thread references", () => {
       });
       const t = await withDiscussion(undefined, lookup);
       const retryAt =
-        t.clock.now() + (status === 403 ? 600_000 : status === 503 ? 30_000 : 33_000);
+        t.clock.now() + (status === 403 ? 60_000 : status === 503 ? 30_000 : 33_000);
       await type(t, browserPage(WEB));
       await t.clock.advanceTo(retryAt - 1);
       await type(t, browserPage(WEB), 0);
@@ -872,7 +896,8 @@ describe("ProactivityService", () => {
       fileName: "Screenshot 2026-01-15 at 12.00.00.png",
       fileKind: "image",
       thumbnailPngBase64: "iVBORw0KGgo=",
-      actionMode: "copy_or_drag",
+      actionMode: "attach",
+      primaryActionLabel: "Apply",
       anchorRect: { x: 300, y: 700, width: 800, height: 40 },
       targetWindowNumber: 42,
     });
@@ -904,7 +929,12 @@ describe("ProactivityService", () => {
       (t: T) => t.events().environment({ ...CALM, locked: true }),
       (t: T) => t.events().environment({ ...CALM, computerUseActive: true }),
       (t: T) => t.service.setExplicitSurface("airdrop", true),
-      (t: T) => void t.service.applySettings({ ...t.on, fileLocalMatchEnabled: false }),
+      (t: T) =>
+        void t.service.applySettings({
+          ...t.on,
+          fileLocalMatchEnabled: false,
+          fileCloudRankEnabled: false,
+        }),
       (t: T) =>
         void t.service.applySettings({
           ...t.on,
@@ -1336,7 +1366,11 @@ describe("ProactivityService", () => {
     await copied(t, `${HOME}/Documents/budget-2024.xlsx`, 6);
     await type(t, focus("send the budget file"));
     expect(t.decideCalls).toHaveLength(1);
-    await t.service.applySettings({ ...t.on, fileLocalMatchEnabled: false });
+    await t.service.applySettings({
+      ...t.on,
+      fileLocalMatchEnabled: false,
+      fileCloudRankEnabled: false,
+    });
     answer({ need_bp: 9_000, pick: "c0", top1_bp: 9_000, margin_bp: 5_000 });
     await t.clock.advanceTo(t.clock.now());
     expect(t.shown).toEqual([]);
@@ -1632,6 +1666,8 @@ describe("ProactivityService", () => {
       fileName: "Q4 Review.pdf",
       reason: "Downloaded just now",
     });
+    expect(proactivityLabels("en").attach).toBe("Apply");
+    expect(proactivityLabels("zh-CN").attach).toBe("应用");
     expect(proactivityLabels("en").reason("T0-A", "ax_document", 0)).toBe(
       "Open document"
     );
@@ -1665,6 +1701,7 @@ describe("ProactivityService", () => {
     await withScreenshot(t);
     await type(t, mailBody("发你 “Screenshot 2026-01-15 at 12.00.00.png”", 14));
     const card = t.shown[0]!;
+    expect(card.actionMode).toBe("copy_or_drag");
     expect(card.placement).toEqual({
       kind: "inside",
       avoidRect: { x: 164, y: 344, width: 200, height: 14 },
@@ -1746,13 +1783,15 @@ describe("ProactivityService", () => {
     expect(u.shown).toHaveLength(1);
   });
 
-  it("keeps nothing of a vetoed frame's text, and a browser page without an origin stays silent", async () => {
+  it("keeps nothing of a vetoed frame's text, including single-line browser fields", async () => {
     const t = setup();
     await withScreenshot(t);
     t.events().focus(focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
     expect(t.service.heldTextLength).toBeGreaterThan(0);
     t.events().focus({
-      ...focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"),
+      ...focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", {
+        bundleId: "com.apple.QuickTimePlayerX",
+      }),
       window: { ...focus("").window!, fullscreen: true },
     });
     expect(t.service.heldTextLength).toBe(0);
@@ -1760,10 +1799,12 @@ describe("ProactivityService", () => {
       t,
       focus("send the screenshot", {
         bundleId: "com.google.Chrome",
+        role: "AXTextField",
         title: "Inbox - Gmail",
         frame: { x: 300, y: 600, width: 800, height: 80 },
       })
     );
+    expect(t.service.heldTextLength).toBe(0);
     expect(t.shown).toEqual([]);
   });
 
@@ -1880,7 +1921,7 @@ describe("ProactivityService", () => {
       t.events().focus(
         focus("send the budget file", { frame: { x: 300, y: 700, width, height: 40 } })
       );
-      // Within the ranker's 500 ms budget.
+      // Within the ranker's T1 budget.
       await t.clock.advanceTo(t.clock.now() + 100);
     }
     expect(t.decideCalls).toHaveLength(1);
@@ -2260,20 +2301,20 @@ describe("ProactivityService", () => {
     ).toHaveLength(2);
   });
 
-  it("drops a T1 card silently when monotonic time passes 500 ms during thumbnail generation", async () => {
+  it("drops a T1 card silently when monotonic time passes T1_BUDGET_MS before T1 settles", async () => {
     let mono = 1_000;
     const t = setup({
       monotonic: () => mono,
-      fileDecide: async () => ({
-        need_bp: 9_000,
-        pick: "c0",
-        top1_bp: 9_500,
-        margin_bp: 4_000,
-      }),
-      thumbnail: async () => {
-        mono += 501;
-        return "iVBORw0KGgo=";
+      fileDecide: async () => {
+        mono += T1_BUDGET_MS + 1;
+        return {
+          need_bp: 9_000,
+          pick: "c0",
+          top1_bp: 9_500,
+          margin_bp: 4_000,
+        };
       },
+      thumbnail: async () => "iVBORw0KGgo=",
     });
     await t.enable({ ...t.on, fileCloudRankEnabled: true });
     await copied(t, SHOT);
@@ -2309,13 +2350,13 @@ describe("ProactivityService", () => {
     expect(t.host.at(-1)).toBe(`hide:${cardId}:immediate`);
   });
 
-  it("caps T1 receipt wait to remaining 500 ms monotonic budget and hides card as t1_late when host misses deadline", async () => {
+  it("gives cold-start CardHost the full SHOWN_RECEIPT_TIMEOUT_MS after T1 passes T1_BUDGET_MS check", async () => {
     let mono = 1_000;
     const t = setup({
       autoShown: false,
       monotonic: () => mono,
       fileDecide: async () => {
-        mono += 480;
+        mono += T1_BUDGET_MS - 20;
         return {
           need_bp: 9_000,
           pick: "c0",
@@ -2330,56 +2371,749 @@ describe("ProactivityService", () => {
     expect(t.shown).toHaveLength(1);
     const cardId = t.shown[0]!.cardId;
 
-    // 20 ms left on the 500 ms budget: advancing 25 ms must trigger immediate hide (not wait 3,000 ms).
-    mono += 25;
-    await t.clock.advanceTo(t.clock.now() + 25);
-    expect(t.host.at(-1)).toBe(`hide:${cardId}:immediate`);
+    // 20 ms left on T1_BUDGET_MS, but CardHost cold start takes 150 ms (< SHOWN_RECEIPT_TIMEOUT_MS):
+    // must NOT kill the card at 25 ms; must accept shown receipt at 150 ms and record shownCount = 1.
+    mono += 150;
+    await t.clock.advanceTo(t.clock.now() + 150);
+    expect(t.host.some((entry) => entry.startsWith(`hide:${cardId}`))).toBe(false);
+    t.hostSays({ type: "shown", cardId });
+    expect(t.host.some((entry) => entry.startsWith(`hide:${cardId}`))).toBe(false);
+    expect(t.states.at(-1)?.todayStats.shownCount).toBe(1);
+
+    // If host skips a later card, host_skipped logs the specific reason.
+    await type(t, focus("发你报告2", { focusChangeEpoch: 2 }));
+    const card2 = t.shown.at(-1)!.cardId;
+    t.hostSays({ type: "skipped", cardId: card2, reason: "occluded" });
+    expect(t.diagLogs).toContainEqual({
+      event: "host_skipped",
+      fields: { reason: "occluded" },
+    });
   });
 
-  it("withdraws immediately with 0 daily budget when host delivers shown receipt past 500 ms monotonic deadline", async () => {
-    let mono = 1_000;
+  it("exposes privacy-safe live diagnostics in state() and clears them on authorization change", async () => {
+    const t = setup({ fileDecide: async () => SURE });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, `${HOME}/Downloads/report.pdf`, 5);
+    await type(t, focus("发你报告"));
+
+    const state = await t.service.state();
+    expect(state.diagnostics).toEqual({
+      lastFocusBundleId: "com.tinyspeck.slackmacgap",
+      lastFocusRole: "AXTextArea",
+      lastFocusVeto: null,
+      lastFocusEligible: true,
+      poolT0Count: 1,
+      poolTotalCount: 1,
+      lastEvalDecision: "show",
+      lastEvalReason: "T1",
+      lastEvalAtMs: expect.any(Number),
+    });
+
+    t.service.authorizationChanged();
+    const afterReset = await t.service.state();
+    expect(afterReset.diagnostics).toEqual({
+      lastFocusBundleId: null,
+      lastFocusRole: null,
+      lastFocusVeto: null,
+      lastFocusEligible: false,
+      poolT0Count: 0,
+      poolTotalCount: 0,
+      lastEvalDecision: null,
+      lastEvalReason: null,
+      lastEvalAtMs: null,
+    });
+  });
+
+  it("logs no_window_id diagnostic and places cards inside tall AXTextArea editors", async () => {
+    const t = setup({ fileDecide: async () => SURE });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, `${HOME}/Downloads/report.pdf`, 5);
+
+    const noWid = focus("发你报告");
+    noWid.window = { ...noWid.window!, windowId: null };
+    await type(t, noWid);
+    const diagState = await t.service.state();
+    expect(diagState.diagnostics).toMatchObject({
+      lastFocusEligible: true,
+      lastEvalDecision: "abstain",
+      lastEvalReason: "no_window_id",
+    });
+
+    const textBounds = { x: 280, y: 120, width: 400, height: 180 };
+    const notesFocus = focus("发你 report.pdf", {
+      bundleId: "com.apple.Notes",
+      role: "AXTextArea",
+      frame: { x: 260, y: 86, width: 700, height: 680 },
+    });
+    notesFocus.element = { ...notesFocus.element!, textBounds };
+    notesFocus.window = {
+      ...notesFocus.window!,
+      windowId: 88,
+      frame: { x: 0, y: 38, width: 1000, height: 800 },
+    };
+    await type(t, notesFocus);
+    expect(t.shown).toHaveLength(1);
+    expect(t.shown[0]?.placement).toEqual({ kind: "inside", avoidRect: textBounds });
+
+    const tallChat = focus("发你 report.pdf", {
+      bundleId: "com.tinyspeck.slackmacgap",
+      role: "AXTextArea",
+      frame: { x: 260, y: 200, width: 700, height: 280 },
+    });
+    tallChat.window = { ...tallChat.window!, windowId: 89 };
+    await type(t, tallChat);
+    expect(t.shown).toHaveLength(2);
+    expect(t.shown[1]?.placement).toBeUndefined();
+  });
+
+  it("retries desktop T1 immediately without cooldown when continued typing aborts an in-flight call", async () => {
+    let calls = 0;
     const t = setup({
-      autoShown: false,
-      monotonic: () => mono,
-      fileDecide: async () => {
-        mono += 480;
-        return {
-          need_bp: 9_000,
-          pick: "c0",
-          top1_bp: 9_500,
-          margin_bp: 4_000,
-        };
+      fileDecide: (_req, signal) => {
+        calls++;
+        if (calls === 1) {
+          return new Promise<FileDecideResponse | null>((resolve) => {
+            signal?.addEventListener("abort", () => resolve(null), { once: true });
+          });
+        }
+        return Promise.resolve(SURE);
       },
     });
     await t.enable({ ...t.on, fileCloudRankEnabled: true });
     await copied(t, `${HOME}/Downloads/report.pdf`, 5);
-    await type(t, focus("发你报告"));
-    expect(t.shown).toHaveLength(1);
-    const cardId = t.shown[0]!.cardId;
 
-    // Monotonic clock advances to 630 ms elapsed and host delivers `shown` BEFORE the timer fires.
-    mono += 150;
-    t.hostSays({ type: "shown", cardId });
-    expect(t.host.at(-1)).toBe(`hide:${cardId}:immediate`);
-    expect(t.states.at(-1)?.todayStats.shownCount ?? 0).toBe(0);
-    expect(t.saved.at(-1)?.shownToday ?? 0).toBe(0);
+    const first = focus("发你报");
+    first.cjkInputSource = true;
+    await type(t, first, STABLE_TEXT_CJK_MS);
+    expect(calls).toBe(1);
+    expect(t.shown).toHaveLength(0);
+
+    // Continued typing aborts the first in-flight T1 call; after STABLE_TEXT_CJK_MS it retries immediately and shows.
+    const second = focus("发你报告");
+    second.cjkInputSource = true;
+    await type(t, second, STABLE_TEXT_CJK_MS);
+    expect(calls).toBe(2);
+    expect(t.shown).toHaveLength(1);
+  });
+
+  it("admits clipboard screenshots via ProactiveFileCardHost OCR and enforces privacy gates", async () => {
+    const clipPath = "/var/folders/xx/comma-clip-shots-77/clip-7.png";
+    const t = setup({
+      ocrText: () => "Build failed: ECONNREFUSED token sk-live-abcdef1234567890",
+      fileDecide: async () => SURE,
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+
+    // Blocked bundle or private title clipboard screenshots are dropped completely.
+    t.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: "/var/folders/xx/comma-clip-shots-77/blocked-1.png",
+      changeCount: 5,
+      bundleId: "com.apple.Passwords",
+      appName: "Passwords",
+      windowTitle: "Vault",
+    });
+    t.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: "/var/folders/xx/comma-clip-shots-77/blocked-2.png",
+      changeCount: 6,
+      bundleId: "com.google.Chrome",
+      appName: "Chrome",
+      windowTitle: "Secret - Incognito",
+    });
+    await Promise.resolve();
+    expect(t.ocrCalls).toHaveLength(0);
+
+    // Legitimate clipboard screenshot enters pool and triggers host OCR (not sensor).
+    t.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: clipPath,
+      changeCount: 7,
+      bundleId: "com.apple.Terminal",
+      appName: "Terminal",
+      windowTitle: "prod-deploy",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(t.ocrCalls.some((c) => c.path === clipPath)).toBe(true);
+    expect(t.sent.some((m) => (m as { type: string }).type === "ocr_image")).toBe(
+      false
+    );
+
+    // Advance past 3 min freshness so T1 admission depends on OCR context token overlap.
+    await t.clock.advanceTo(t.clock.now() + 10 * 60 * 1000);
+    await type(t, focus("遇到 ECONNREFUSED 帮我看下"));
+    expect(t.decideCalls).toHaveLength(1);
+    const candidate = t.decideCalls[0]!.candidates.find((c) => c.name === "clip-7.png");
+    expect(candidate?.context).toContain("Terminal - prod-deploy");
+    expect(candidate?.context).toContain("ECONNREFUSED");
+    expect(candidate?.context).toContain("[secret]");
+    expect(candidate?.context).not.toContain("sk-live-abcdef1234567890");
+  });
+
+  it("never triggers OCR for desktop screenshots under vetoed or missing focus, and drops stale ocrResult after auth change", async () => {
+    let fireFile:
+      | ((path: string, source: "screenshot", stamp: unknown) => void)
+      | undefined;
+    let takeStamp: (() => unknown) | undefined;
+    const t = setup({
+      fileDecide: async () => SURE,
+      watchFiles: (onFile, stamp) => {
+        fireFile = onFile as typeof fireFile;
+        takeStamp = stamp;
+        return () => undefined;
+      },
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+
+    // No focus yet -> no OCR.
+    fireFile!(`${HOME}/Desktop/shot-no-focus.png`, "screenshot", takeStamp!());
+    await Promise.resolve();
+    expect(t.ocrCalls).toHaveLength(0);
+
+    // Vetoed focus (1Password / private window) -> no OCR.
+    t.events().focus(
+      focus("", { bundleId: "com.1password.1password", veto: "blocked_app" })
+    );
+    fireFile!(`${HOME}/Desktop/shot-1p.png`, "screenshot", takeStamp!());
+    await Promise.resolve();
+    expect(t.ocrCalls).toHaveLength(0);
+
+    // Eligible focus -> triggers OCR, but auth change drops in-flight ocrResult.
+    t.events().focus(focus("hello", { bundleId: "com.tinyspeck.slackmacgap" }));
+    fireFile!(`${HOME}/Desktop/shot-ok.png`, "screenshot", takeStamp!());
+    await Promise.resolve();
+    expect(t.ocrCalls).toHaveLength(1);
+    const reqId = t.ocrCalls[0]!.requestId;
+    t.service.authorizationChanged();
+    t.hostSays({ type: "ocrResult", requestId: reqId, text: "ECONNREFUSED" });
+    await t.clock.advanceTo(t.clock.now() + 10 * 60 * 1000);
+    await type(t, focus("遇到 ECONNREFUSED 怎么修"));
+    expect(t.decideCalls).toHaveLength(0);
+  });
+
+  it("forwards non-vetoed Apple Notes localWriting to anchorObserver and withholds it under privacy veto", async () => {
+    const seen: unknown[] = [];
+    let vetoes = 0;
+    const t = setup();
+    t.service.setAnchorObserver({
+      focus: (obs) => seen.push(obs),
+      privacyVeto: () => {
+        vetoes++;
+      },
+      clipboard: () => undefined,
+      sensorRunning: () => undefined,
+    });
+    await t.enable();
+
+    t.events().focus(
+      focus("想做一个新需求 PRD 方案，先梳理核心流程", {
+        bundleId: "com.apple.Notes",
+        role: "AXWebArea",
+        title: "Product Notes",
+      })
+    );
+    expect(seen.at(-1)).toMatchObject({
+      localWriting: {
+        bundleId: "com.apple.Notes",
+        title: "Product Notes",
+        text: "想做一个新需求 PRD 方案，先梳理核心流程",
+      },
+    });
+
+    t.events().focus({
+      ...focus("想做一个新需求 PRD 方案，先梳理核心流程", {
+        bundleId: "com.apple.Notes",
+        role: "AXWebArea",
+        title: "Product Notes",
+      }),
+      window: {
+        ...focus("", { bundleId: "com.apple.Notes", title: "Product Notes" }).window!,
+        fullscreen: true,
+      },
+    });
+    expect(vetoes).toBe(1);
+  });
+
+  it("keeps in-flight screenshot admission across focus eligibility loss so switching to a chat still ranks it in T1", async () => {
+    const clipPath = "/var/folders/xx/comma-clip-shots-77/clip-9.png";
+    const blockedPath = "/var/folders/xx/comma-clip-shots-77/clip-10.png";
+    const resolvers = new Map<string, (value: string | null) => void>();
+    const t = setup({
+      fileDecide: async () => SURE,
+      realpath: (path) =>
+        path === clipPath || path === blockedPath
+          ? new Promise((resolve) => {
+              resolvers.set(path, resolve);
+            })
+          : Promise.resolve(path),
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+
+    // Start in an eligible composer, take a screenshot (realpath pending), then leave the composer (wasEligible -> !eligible).
+    t.events().focus(focus("draft", { bundleId: "com.tinyspeck.slackmacgap" }));
+    t.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: clipPath,
+      changeCount: 9,
+      bundleId: "com.apple.Terminal",
+      appName: "Terminal",
+      windowTitle: "build",
+    });
+    t.events().focus(
+      focus("", { bundleId: "com.apple.finder", veto: "not_allowlisted", windowId: 88 })
+    );
+    resolvers.get(clipPath)!(clipPath);
+    await t.clock.advanceTo(t.clock.now());
+
+    // Switching into a chat window and asking about the screenshot ranks it in T1.
+    await type(
+      t,
+      focus("给你看看刚才的截图", { bundleId: "com.tencent.xinWeChat", windowId: 99 })
+    );
+    expect(t.decideCalls).toHaveLength(1);
+    expect(t.decideCalls[0]!.candidates.some((c) => c.name === "clip-9.png")).toBe(
+      true
+    );
+
+    // Privacy/environment changes while realpath is pending still drop the admission.
+    t.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: blockedPath,
+      changeCount: 10,
+      bundleId: "com.apple.Terminal",
+      appName: "Terminal",
+      windowTitle: "build",
+    });
+    t.events().environment({ ...CALM, locked: true });
+    resolvers.get(blockedPath)!(blockedPath);
+    await t.clock.advanceTo(t.clock.now());
     expect(
-      t.service.telemetry
-        .records()
-        .some((record) => record.outcome === "abstained" && record.reason === "t1_late")
+      t.service.localPoolSnapshot.some((line) => line.includes("clip-10.png"))
+    ).toBe(false);
+  });
+
+  it("rejects container-temp clipboard file URLs so screenshots admit once and blocked apps never leak", async () => {
+    const containerTemp = `${HOME}/Library/Containers/com.tencent.xinWeChat/Data/Temp/shot.png`;
+    const clipOk = "/var/folders/xx/comma-clip-shots-77/clip-11.png";
+    const clipBlocked = "/var/folders/xx/comma-clip-shots-77/clip-12.png";
+    const t = setup();
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+
+    // Blocked app: clipboard_screenshot is rejected by screenshotBlocked and container-temp clipboard URL is rejected by hotFileRejection.
+    t.events().clipboard({
+      type: "clipboard",
+      changeCount: 12,
+      filePaths: [containerTemp],
+    });
+    t.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: clipBlocked,
+      changeCount: 12,
+      bundleId: "com.apple.Passwords",
+      appName: "Passwords",
+      windowTitle: "Vault",
+    });
+    await t.clock.advanceTo(t.clock.now());
+    expect(t.service.localPoolSnapshot).toEqual([]);
+
+    // Normal app: same changeCount admits only the single screenshot candidate, not a duplicate clipboard_file_url.
+    t.events().clipboard({
+      type: "clipboard",
+      changeCount: 13,
+      filePaths: [containerTemp],
+    });
+    t.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: clipOk,
+      changeCount: 13,
+      bundleId: "com.apple.Terminal",
+      appName: "Terminal",
+      windowTitle: "build",
+    });
+    await t.clock.advanceTo(t.clock.now());
+    expect(t.service.localPoolSnapshot).toEqual([`${clipOk} screenshot T0`]);
+  });
+
+  it("emits deduplicated status-only diagnostic logs with zero user text, titles, paths, OCR, or URLs", async () => {
+    const secretText = "send SECRET_DRAFT_BODY_991 with the screenshot please";
+    const secretTitle = "CONFIDENTIAL_WINDOW_TITLE_882";
+    const secretFile = "SECRET_REPORT_773.png";
+    const secretPath = `/var/folders/xx/comma-clip-shots-77/${secretFile}`;
+    const secretOcr = "PRIVATE_OCR_PAYLOAD_664";
+    const secretOrigin = "https://secret-corp.example.com";
+    const t = setup({
+      fileDecide: async () => SURE,
+      ocrText: () => secretOcr,
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+
+    // Admitted + blocked screenshot admissions emit status-only admit logs.
+    t.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: secretPath,
+      changeCount: 1,
+      bundleId: "com.apple.Passwords",
+      appName: "Passwords",
+      windowTitle: secretTitle,
+    });
+    t.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: secretPath,
+      changeCount: 2,
+      bundleId: "com.apple.Terminal",
+      appName: "Terminal",
+      windowTitle: secretTitle,
+    });
+    await t.clock.advanceTo(t.clock.now());
+
+    // Repeated keystrokes with the same (bundleId, role, veto, eligible) emit only one focus log.
+    t.events().focus(
+      focus("send", {
+        bundleId: "com.tinyspeck.slackmacgap",
+        title: secretTitle,
+        pageOrigin: secretOrigin,
+      })
+    );
+    await type(
+      t,
+      focus(secretText, {
+        bundleId: "com.tinyspeck.slackmacgap",
+        title: secretTitle,
+        pageOrigin: secretOrigin,
+      })
+    );
+    // Transitioning to a vetoed focus emits a second focus log.
+    t.events().focus(
+      focus("", {
+        bundleId: "com.apple.finder",
+        veto: "not_allowlisted",
+        title: secretTitle,
+      })
+    );
+
+    const focusLogs = t.diagLogs.filter((l) => l.event === "focus");
+    const admitLogs = t.diagLogs.filter((l) => l.event === "admit");
+    const evalLogs = t.diagLogs.filter((l) => l.event === "evaluate");
+    expect(focusLogs).toHaveLength(2);
+    expect(focusLogs[0]!.fields).toMatchObject({
+      bundleId: "com.tinyspeck.slackmacgap",
+      role: "AXTextArea",
+      veto: null,
+      eligible: true,
+    });
+    expect(focusLogs[1]!.fields).toMatchObject({
+      bundleId: "com.apple.finder",
+      veto: "not_allowlisted",
+      eligible: false,
+    });
+    expect(
+      admitLogs.some(
+        (l) => l.fields.admitted === false && l.fields.reason === "privacy_blocked"
+      )
     ).toBe(true);
+    expect(
+      admitLogs.some((l) => l.fields.admitted === true && l.fields.reason === "ok")
+    ).toBe(true);
+    expect(
+      evalLogs.some(
+        (l) => l.fields.decision === "show" && l.fields.viaOrReason === "T1"
+      )
+    ).toBe(true);
+
+    const serialized = JSON.stringify(t.diagLogs);
+    for (const sensitive of [
+      secretText,
+      secretTitle,
+      secretFile,
+      secretPath,
+      secretOcr,
+      secretOrigin,
+    ]) {
+      expect(serialized).not.toContain(sensitive);
+    }
+  });
+
+  it("hides and accepts immediately on Apply post, restores after settle, and keeps changeCount synced for a second Apply", async () => {
+    let pasteboardCount = 5;
+    let currentFocus = focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”");
+    const pasteExpectedCounts: number[] = [];
+    const t = setup({
+      onRequest: (message) => {
+        if (message.type === "sample") return currentFocus;
+        if (message.type === "paste_file") {
+          pasteExpectedCounts.push(message.expectedChangeCount);
+          if (message.expectedChangeCount !== pasteboardCount) {
+            return {
+              type: "paste_result",
+              requestId: message.requestId,
+              status: "rejected",
+              reason: "clipboard_changed",
+              snapshotId: null,
+              writtenChangeCount: null,
+              changeCount: pasteboardCount,
+            };
+          }
+          pasteboardCount += 1;
+          return {
+            type: "paste_result",
+            requestId: message.requestId,
+            status: "posted",
+            reason: null,
+            snapshotId: `s-${pasteboardCount}`,
+            writtenChangeCount: pasteboardCount,
+            changeCount: pasteboardCount,
+          };
+        }
+        if (message.type === "restore_clipboard") {
+          pasteboardCount += 1;
+          return {
+            type: "restore_result",
+            requestId: message.requestId,
+            restored: true,
+            changeCount: pasteboardCount,
+          };
+        }
+        return null;
+      },
+    });
+    const secondShot = `${HOME}/Desktop/Screenshot 2026-01-15 at 12.05.00.png`;
+    await t.enable();
+    await copied(t, secondShot, 4);
+    await copied(t, SHOT, 5);
+    await type(t, currentFocus);
+    const first = t.shown[0]!;
+    expect(first.actionMode).toBe("attach");
+
+    // Click Apply: card hides immediately on paste_file "posted" (0 ms elapsed), before the 1.5 s settle window.
+    t.act(first.cardId, "attach");
+    await t.clock.advanceTo(t.clock.now());
+    expect(t.host).toContain(`hide:${first.cardId}`);
+    expect(t.sent.some((m) => m.type === "restore_clipboard")).toBe(false);
+
+    // Mid-window typing / attachment insertion must not interfere with the pending clipboard restore.
+    currentFocus = focus("发你 “Screenshot 2026-01-15 at 12.00.00.png” 好了");
+    t.events().focus(currentFocus);
+    for (let step = 0; step < 8; step++) await t.clock.advanceTo(t.clock.now() + 250);
+    expect(t.sent.filter((m) => m.type === "restore_clipboard")).toHaveLength(1);
+    expect(pasteboardCount).toBe(7);
+
+    // Second Apply with NO external clipboard event uses the synced restored changeCount (7) and posts cleanly.
+    currentFocus = focus("发你 “Screenshot 2026-01-15 at 12.05.00.png”");
+    await type(t, currentFocus);
+    const second = t.shown.at(-1)!;
+    expect(second.fileName).toBe("Screenshot 2026-01-15 at 12.05.00.png");
+    t.act(second.cardId, "attach");
+    await t.clock.advanceTo(t.clock.now());
+    expect(pasteExpectedCounts).toEqual([5, 7]);
+    expect(t.host).toContain(`hide:${second.cardId}`);
+    expect(t.host.some((entry) => entry.startsWith(`update:${second.cardId}`))).toBe(
+      false
+    );
+  });
+
+  it("re-evaluates on fresh T0 screenshot within 15 s of typing", async () => {
+    let decideCalls = 0;
+    const t = setup({
+      fileDecide: async (request) => {
+        decideCalls++;
+        return request.candidates.length > 0 ? SURE : null;
+      },
+    });
+    await t.enable();
+    // User types first while pool is empty -> initial eval abstains.
+    await type(t, focus("看看我刚截的图"));
+    expect(t.shown).toHaveLength(0);
+    expect(decideCalls).toBe(0);
+
+    // 200 ms later a T0 screenshot arrives -> guarded re-evaluation shows card.
+    await t.clock.advanceTo(t.clock.now() + 200);
+    await copied(t, SHOT, 1);
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(t.shown).toHaveLength(1);
+    expect(t.shown[0]!.fileName).toBe("Screenshot 2026-01-15 at 12.00.00.png");
+  });
+
+  it("skips fresh T0 re-evaluation for stale drafts older than 15 s (without dismissal)", async () => {
+    let decideCalls = 0;
+    const t = setup({
+      fileDecide: async (request) => {
+        decideCalls++;
+        return request.candidates.length > 0 ? SURE : null;
+      },
+    });
+    await t.enable();
+    await type(t, focus("看看我刚截的图"));
+    expect(t.shown).toHaveLength(0);
+    expect(decideCalls).toBe(0);
+
+    // Draft ages past 15 s -> admitting a fresh T0 screenshot does not re-evaluate.
+    await t.clock.advanceTo(t.clock.now() + 16_000);
+    await copied(t, SHOT, 1);
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(decideCalls).toBe(0);
+    expect(t.shown).toHaveLength(0);
+  });
+
+  it("does not re-evaluate when an already-T0 file is re-observed via ax_document", async () => {
+    let decideCalls = 0;
+    const t = setup({
+      fileDecide: async () => {
+        decideCalls++;
+        return { need_bp: 2_000, pick: "", top1_bp: 2_000, margin_bp: 0 };
+      },
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, SHOT, 1);
+    await type(t, focus("看看我刚截的图"), STABLE_TEXT_CJK_MS);
+    expect(decideCalls).toBe(1);
+
+    // Same file re-observed via ax_document (T1 source) on a subsequent focus frame -> no re-eval.
+    const sameFocus = focus("看看我刚截的图");
+    t.events().focus({
+      ...sameFocus,
+      window: { ...sameFocus.window!, documentPath: SHOT },
+    });
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(decideCalls).toBe(1);
+  });
+
+  it("does not re-show a second card on late evidence after the same draft moment already showed one", async () => {
+    let decideCalls = 0;
+    const t = setup({
+      fileDecide: async () => {
+        decideCalls++;
+        return SURE;
+      },
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, SHOT, 1);
+    await type(t, focus("看看我刚截的图"), STABLE_TEXT_CJK_MS);
+    expect(t.shown).toHaveLength(1);
+    expect(decideCalls).toBe(1);
+
+    // Card auto-hides on timeout (user did not edit text); fresh T0 within 15 s must not pop a second card.
+    t.hostSays({ type: "closed", cardId: t.shown[0]!.cardId, reason: "timeout" });
+    await t.clock.advanceTo(t.clock.now() + 200);
+    await copied(t, `${HOME}/Desktop/Screenshot 2026-01-15 at 12.05.00.png`, 2);
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(decideCalls).toBe(1);
+    expect(t.shown).toHaveLength(1);
+  });
+
+  it("re-evaluates when late Vision OCR context arrives for a recent draft", async () => {
+    const t = setup({
+      fileDecide: async (request) => {
+        const hasOcr = request.candidates.some((c) => c.context?.includes("季度营收"));
+        return hasOcr
+          ? SURE
+          : { need_bp: 2_000, pick: "", top1_bp: 2_000, margin_bp: 0 };
+      },
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    t.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: "/var/folders/xx/comma-clip-shots-77/clip-1.png",
+      changeCount: 1,
+      bundleId: "com.apple.Terminal",
+      appName: "Terminal",
+      windowTitle: "report",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await type(t, focus("发你刚截的营收表"), STABLE_TEXT_CJK_MS);
+    expect(t.shown).toHaveLength(0);
+
+    // OCR arrives after the initial evaluation abstained -> updates context and triggers re-eval.
+    const ocrReq = t.ocrCalls[0]!;
+    expect(ocrReq).toBeDefined();
+    t.hostSays({
+      type: "ocrResult",
+      requestId: ocrReq.requestId,
+      text: "季度营收 Q3 报表",
+    });
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(t.shown).toHaveLength(1);
+    expect(t.shown[0]!.fileName).toBe("clip-1.png");
+  });
+
+  it("caps thumbnail wait at remaining T1 budget (falling back to null) and keeps thumbnail when budget permits", async () => {
+    // Case 1: T1 returns at T1_BUDGET_MS - 50 and thumbnail takes 100 ms -> dispatches at +50 ms (4500 ms) with null thumbnail.
+    const tTight = setup({
+      fileDecide: async () => {
+        await new Promise<void>((resolve) =>
+          tTight.clock.setTimer(T1_BUDGET_MS - 50, resolve)
+        );
+        return SURE;
+      },
+      thumbnail: async () => {
+        await new Promise<void>((resolve) => tTight.clock.setTimer(100, resolve));
+        return "thumb-base64";
+      },
+    });
+    await tTight.enable();
+    await copied(tTight, SHOT, 1);
+    tTight.events().focus(focus("看看我刚截的图"));
+    await tTight.clock.advanceTo(tTight.clock.now() + STABLE_TEXT_CJK_MS);
+    await tTight.clock.advanceTo(tTight.clock.now() + T1_BUDGET_MS - 50);
+    await tTight.clock.advanceTo(tTight.clock.now() + 50);
+    expect(tTight.shown).toHaveLength(1);
+    expect(tTight.shown[0]!.thumbnailPngBase64).toBeNull();
+
+    // Case 2: T1 returns at T1_BUDGET_MS - 500 and thumbnail takes 100 ms -> dispatches with thumbnail intact.
+    const tRoomy = setup({
+      fileDecide: async () => {
+        await new Promise<void>((resolve) =>
+          tRoomy.clock.setTimer(T1_BUDGET_MS - 500, resolve)
+        );
+        return SURE;
+      },
+      thumbnail: async () => {
+        await new Promise<void>((resolve) => tRoomy.clock.setTimer(100, resolve));
+        return "thumb-base64";
+      },
+    });
+    await tRoomy.enable();
+    await copied(tRoomy, SHOT, 1);
+    tRoomy.events().focus(focus("看看我刚截的图"));
+    await tRoomy.clock.advanceTo(tRoomy.clock.now() + STABLE_TEXT_CJK_MS);
+    await tRoomy.clock.advanceTo(tRoomy.clock.now() + T1_BUDGET_MS - 500);
+    await tRoomy.clock.advanceTo(tRoomy.clock.now() + 100);
+    expect(tRoomy.shown).toHaveLength(1);
+    expect(tRoomy.shown[0]!.thumbnailPngBase64).toBe("thumb-base64");
+  });
+
+  it("logs hard_refusal in eval diagnostics when a draft contains a refusal", async () => {
+    const t = setup();
+    await t.enable();
+    await type(t, focus("严禁发送这个文件"), STABLE_TEXT_CJK_MS);
+    const evalLogs = t.diagLogs.filter((l) => l.event === "evaluate");
+    expect(
+      evalLogs.some(
+        (l) =>
+          l.fields.decision === "abstain" && l.fields.viaOrReason === "hard_refusal"
+      )
+    ).toBe(true);
+    const state = await t.service.state();
+    expect(state.diagnostics?.lastEvalDecision).toBe("abstain");
+    expect(state.diagnostics?.lastEvalReason).toBe("hard_refusal");
   });
 });
 
 describe("the sensor's configuration, as the Swift sensor reads it", () => {
-  it("is the configure line the sensor's contract test decodes (browsers for their address, no browser composer)", () => {
-    // `ProactivitySensorTests.mainsConfigureNamesAnchorsInBrowsersAndReadsNoValueThere` decodes this same file.
+  it("is the configure line the sensor's contract test decodes (allowAllApps blacklist mode)", () => {
+    // `ProactivitySensorTests.mainsConfigureAllowsNonBlockedAppsAndBrowserTextAreas` decodes this same file.
     expect(configureMessage(defaultProactivitySettings)).toEqual(
       sensorConfigureFixture
     );
+    expect(sensorConfigureFixture.allowAllApps).toBe(true);
     expect(sensorConfigureFixture.browserBundleIds).toEqual(
       expect.arrayContaining(["com.apple.Safari", "com.google.Chrome"])
     );
-    expect(sensorConfigureFixture.allowedBrowserOriginHosts).toEqual([]);
+    expect(sensorConfigureFixture.webAreaComposerBundleIds).toEqual(
+      expect.arrayContaining(["com.apple.mail", "com.apple.Notes"])
+    );
   });
 });

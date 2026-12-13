@@ -20,6 +20,9 @@ import "json"
 
 pub let MEDIA_CACHE_ENTRIES : Int = 64
 pub let MEDIA_CACHE_BYTES : Int = 48000000
+pub let PERSISTED_ICON_MAX_BYTES : Int = 524288
+pub let PERSISTED_ICON_MAX_ENTRIES : Int = 64
+pub let PERSISTED_ICON_MAX_TOTAL_BYTES : Int = 4194304
 
 ///|
 /// What the chat asks of the core beyond sending.
@@ -83,8 +86,8 @@ enum PublicReq {
 
 #derive(Eq)
 enum ChatXReq {
-  // (source key, whole)
-  Media(String, Bool)
+  // (source key, optional (owner_prefix, rel_key) when this icon/avatar persists to store)
+  Media(String, Option[(String, String)])
   // (source key, offset, length)
   Span(String, Int64, Int64)
   // a picture of the web: (source key, the address read now, the redirects followed to it)
@@ -744,6 +747,176 @@ fn Core::cache_put(self : Core, key : String, s : comma_protocol::FileSpan) -> U
   x.cache_bytes = total
 }
 
+// Safe, `\u{0}`-free persisted store key spec `(owner_prefix, rel_key)` under `acct:<user>:` for small, immutable
+// versioned icons and avatars; `None` for attachments, group files, web images, and unversioned sources.
+fn persisted_icon_spec(src : comma_protocol::FileSource) -> Option[(String, String)] {
+  match src {
+    comma_protocol::FileSource::Avatar(rev) if rev != "" => {
+      let prefix = "icon:avatar:"
+      Some((prefix, prefix + comma_protocol::enc(rev)))
+    }
+    comma_protocol::FileSource::OrgIcon(ws, rev) if ws != "" && rev != "" => {
+      let prefix = "icon:org:" + comma_protocol::enc(ws) + ":"
+      Some((prefix, prefix + comma_protocol::enc(rev)))
+    }
+    comma_protocol::FileSource::TeamIcon(ws, rev) if ws != "" && rev != "" => {
+      let prefix = "icon:team:" + comma_protocol::enc(ws) + ":"
+      Some((prefix, prefix + comma_protocol::enc(rev)))
+    }
+    comma_protocol::FileSource::ColleagueAvatar(ws, col, rev) if ws != "" && col != "" && rev != "" => {
+      let prefix = "icon:colleague:" + comma_protocol::enc(ws) + ":" + comma_protocol::enc(col) + ":"
+      Some((prefix, prefix + comma_protocol::enc(rev)))
+    }
+    _ => None
+  }
+}
+
+fn encode_persisted_icon(seq : Int64, span : comma_protocol::FileSpan) -> String {
+  comma_protocol::encode(
+    comma_protocol::jobj([
+      ("s", json::Json::Int(seq)),
+      ("t", comma_protocol::jstr(span.media_type)),
+      ("b", comma_protocol::jstr(comma_protocol::base64_encode(span.bytes))),
+    ]),
+  )
+}
+
+fn persisted_icon_seq(raw : String) -> Int64 {
+  match json::parse(raw) {
+    Ok(v) =>
+      match v.get("s") {
+        Some(json::Json::Int(n)) if n >= 0L => n
+        Some(json::Json::Float(d)) if d >= 0.0 => d.to_int64()
+        _ => -1L
+      }
+    Err(_) => -1L
+  }
+}
+
+fn decode_persisted_icon(raw : String) -> Option[(Int64, comma_protocol::FileSpan)] {
+  match json::parse(raw) {
+    Ok(v) => {
+      let seq = match v.get("s") {
+        Some(json::Json::Int(n)) if n >= 0L => n
+        Some(json::Json::Float(d)) if d >= 0.0 => d.to_int64()
+        _ => return None
+      }
+      let media_type = match v.get("t") {
+        Some(json::Json::Str(t)) if t != "" => t
+        _ => return None
+      }
+      let b64 = match v.get("b") {
+        Some(json::Json::Str(b)) if b != "" => b
+        _ => return None
+      }
+      match comma_protocol::base64_decode(b64) {
+        Some(bytes) if bytes.length() > 0 && bytes.length() <= PERSISTED_ICON_MAX_BYTES =>
+          Some((seq, comma_protocol::FileSpan::{ bytes, media_type, size: bytes.length().to_int64() }))
+        _ => None
+      }
+    }
+    Err(_) => None
+  }
+}
+
+// Lazily restores a persisted icon/avatar from `self.kept` into the in-memory LRU cache without re-writing disk.
+// Corrupt entries are evicted silently so `load_media` falls back to a network fetch.
+fn Core::try_restore_persisted_icon(self : Core, src : comma_protocol::FileSource, key : String) -> Bool {
+  if self.account_key == "" {
+    return false
+  }
+  let rel_key = match persisted_icon_spec(src) {
+    Some((_, r)) => r
+    None => return false
+  }
+  let full_key = self.acct_key(rel_key)
+  match self.kept.get(full_key) {
+    None => false
+    Some(raw) =>
+      match decode_persisted_icon(raw) {
+        Some((_, span)) => {
+          self.cache_put(key, span)
+          self.chatx.failed.remove(key)
+          self.chatx.failed_status.remove(key)
+          self.bump_chatx()
+          true
+        }
+        None => {
+          self.kept.remove(full_key)
+          self.emit(Effect::StoreDelete(full_key))
+          false
+        }
+      }
+  }
+}
+
+// Persists a fetched icon/avatar under `acct:<user>:icon:*`, evicting older revisions of the same owner and
+// enforcing the per-account 64-entry / 4 MiB encoded-bytes cap by oldest monotonic sequence number.
+fn Core::persist_icon(self : Core, owner_prefix : String, rel_key : String, span : comma_protocol::FileSpan) -> Unit {
+  if self.account_key == "" || span.bytes.length() <= 0 || span.bytes.length() > PERSISTED_ICON_MAX_BYTES || span.media_type == "" {
+    return
+  }
+  let icon_prefix = self.acct_key("icon:")
+  let owner_full = self.acct_key(owner_prefix)
+  let full_key = self.acct_key(rel_key)
+  let old_owner_keys : Array[String] = []
+  let others : Array[(String, Int64, Int)] = []
+  let mut max_seq : Int64 = 0L
+  let mut total_bytes : Int = 0
+  for k in self.kept.keys() {
+    if k.starts_with(icon_prefix) {
+      let raw = self.kept.get(k).unwrap_or("")
+      let s = persisted_icon_seq(raw)
+      if s > max_seq {
+        max_seq = s
+      }
+      if k == full_key {
+        ()
+      } else if k.starts_with(owner_full) {
+        old_owner_keys.push(k)
+      } else {
+        let blen = raw.to_bytes().length()
+        others.push((k, s, blen))
+        total_bytes = total_bytes + blen
+      }
+    }
+  }
+  let next_seq = max_seq + 1L
+  let encoded = encode_persisted_icon(next_seq, span)
+  let new_len = encoded.to_bytes().length()
+  if new_len > PERSISTED_ICON_MAX_TOTAL_BYTES {
+    return
+  }
+  for ok in old_owner_keys {
+    self.kept.remove(ok)
+    self.emit(Effect::StoreDelete(ok))
+  }
+  while others.length() > 0 && (others.length() + 1 > PERSISTED_ICON_MAX_ENTRIES || total_bytes + new_len > PERSISTED_ICON_MAX_TOTAL_BYTES) {
+    let mut best = 0
+    for i in 1..<others.length() {
+      if others[i].1 < others[best].1 || (others[i].1 == others[best].1 && others[i].0 < others[best].0) {
+        best = i
+      }
+    }
+    let victim = others[best]
+    let next_others : Array[(String, Int64, Int)] = []
+    for i in 0..<others.length() {
+      if i != best {
+        next_others.push(others[i])
+      }
+    }
+    others.clear()
+    for e in next_others {
+      others.push(e)
+    }
+    total_bytes = total_bytes - victim.2
+    self.kept.remove(victim.0)
+    self.emit(Effect::StoreDelete(victim.0))
+  }
+  self.kept.set(full_key, encoded)
+  self.emit(Effect::StorePut(full_key, encoded))
+}
+
 fn Core::load_media(self : Core, src : comma_protocol::FileSource) -> Unit {
   let key = comma_protocol::file_source_key(src)
   let x = self.chatx
@@ -752,6 +925,9 @@ fn Core::load_media(self : Core, src : comma_protocol::FileSource) -> Unit {
     None => ()
   }
   if x.loading.contains(key) {
+    return
+  }
+  if self.try_restore_persisted_icon(src, key) {
     return
   }
   x.failed_status.remove(key)
@@ -770,7 +946,7 @@ fn Core::load_media(self : Core, src : comma_protocol::FileSource) -> Unit {
     (_, Ok(p)) => {
       // (asked as its span to one byte past the bound: a larger one fails without the rest)
       let range = [("range", comma_protocol::range_header(0L, (comma_protocol::FILE_READ_MAX + 1).to_int64()))]
-      if self.chatx_request("GET", p, range, None, ChatXReq::Media(key, true), comma_protocol::FILE_READ_TIMEOUT_MS) {
+      if self.chatx_request("GET", p, range, None, ChatXReq::Media(key, persisted_icon_spec(src)), comma_protocol::FILE_READ_TIMEOUT_MS) {
         x.loading.push(key)
         x.failed.remove(key)
       } else {
@@ -1696,14 +1872,20 @@ fn Core::on_chatx_raw(self : Core, req : ChatXReq, r : HttpResult, timed_out : B
       }
   }
   match req {
-    ChatXReq::Media(key, _) => {
+    ChatXReq::Media(key, persist) => {
       drop_from(x.loading, key)
       match r {
         HttpResult::Answered(status, _, _) if !((status >= 200 && status < 300) || status == 416) => x.failed_status.set(key, status)
         _ => x.failed_status.remove(key)
       }
       match result {
-        Ok(s) => self.cache_put(key, s)
+        Ok(s) => {
+          self.cache_put(key, s)
+          match persist {
+            Some((owner_prefix, rel_key)) => self.persist_icon(owner_prefix, rel_key, s)
+            None => ()
+          }
+        }
         Err(e) => x.failed.set(key, e)
       }
     }
@@ -1987,9 +2169,26 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
           }
           self.read_memberships(force=true)
         }
+        // Bump mutation epoch so any older in-flight GET /collaborations cannot restore a left/declined row (#7080).
+        self.extra.collabs_epoch = self.extra.collabs_epoch + 1
+        if answer == "leave" || answer == "decline" {
+          match self.extra.collabs {
+            Some(rows) => {
+              let kept : Array[comma_protocol::PersonCollab] = []
+              for row in rows {
+                if row.id != cid {
+                  kept.push(row)
+                }
+              }
+              self.extra.collabs = Some(kept)
+              self.bump_extra()
+            }
+            None => ()
+          }
+        }
         match self.extra_ws() {
           Some((ws, _)) => {
-            self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws))
+            self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws, self.extra.collabs_epoch))
             self.bump_extra()
           }
           None => ()

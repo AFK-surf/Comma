@@ -329,3 +329,95 @@ test "Inbox requests: a Comma for Teams request's source and held reply are read
   debug_assert(comma_protocol::cft_reply_path("ws_1", "rq_cft", comma_protocol::cft_reply_endpoint(comma_protocol::CftReplyAction::Suppress)) == RP_REQUESTS + "/rq_cft/cft-reply/suppress", "the suppress path")
   debug_assert(comma_protocol::encode(comma_protocol::cft_reply_body(comma_protocol::CftReplyAction::Suppress)) == "{}" && comma_protocol::encode(comma_protocol::cft_reply_body(comma_protocol::CftReplyAction::Publish(None))) == "{}", "no content unless edited")
 }
+
+let own_events : String = "/v1/comma/location-requests/events"
+
+fn own_event(id : String, group : String, status : String) -> String {
+  "{\"id\":\"" + id + "\",\"group_id\":\"" + group + "\",\"conversation_id\":\"chat\",\"status\":\"" + status + "\"}"
+}
+
+test "Own location feed projects only the active group and forgets it on switch and sign-out" {
+  let h = lv_host()
+  let c = h.core
+  debug_assert(!h.stream_open(own_events), "off")
+  h.cmd(.SetLocationSharing(c.account_key(), "ws_1", true))
+  debug_assert(h.stream_accept(own_events, 200, ""), "account feed")
+  let row = own_event("a", "g_1", "pending")
+  let other = own_event("b", "g_2", "pending")
+  debug_assert(h.stream_push(own_events, "event: snapshot\ndata: {\"data\":[" + row + "," + other + "]}\n\n"), "snapshot")
+  debug_assert(c.pending_location_requests().length() == 1 && c.pending_location_requests()[0].id == "a", "exclude other groups")
+  let update = fn(value : String) { debug_assert(h.stream_push(own_events, "event: request\ndata: " + value + "\n\n"), "request") }
+  update(row)
+  update(own_event("c", "g_1", "pending"))
+  debug_assert(c.pending_location_requests().length() == 2 && c.pending_location_requests()[0].id == "c", "prepend once")
+  update(own_event("c", "g_1", "expired"))
+  debug_assert(c.pending_location_requests().length() == 1, "terminal update removes it")
+  let old = c.live.locations.stream.unwrap_or(-1)
+  h.cmd(.Extra(.AddAccount))
+  pb_signed_in(h, "u_2", "kai@example.com", "bearer-2")
+  debug_assert(!h.stream_open(own_events) && c.live.locations.pending.length() == 0, "another account")
+  h.cmd(.Extra(.SwitchAccount("u_1")))
+  h.stream_push_id(old, "event: request\ndata: " + row + "\n\n")
+  debug_assert(c.live.locations.pending.length() == 0, "old stream ignored")
+  h.cmd(.SignOut)
+  debug_assert(!h.stream_open(own_events), "signed out")
+}
+
+test "Own location feed waits after EOF and failed opens, resets after data and cancels retry on disable" {
+  let h = lv_host()
+  h.cmd(.SetLocationSharing("", "ws_1", true))
+  for i, delay in [1000L, 5000L, 30000L, 30000L, 1000L] {
+    if i == 0 || i == 4 {
+      debug_assert(h.stream_accept(own_events, 200, ""), "opened")
+      if i == 4 { let _ = h.stream_push(own_events, "event: snapshot\ndata: {\"data\":[]}\n\n") }
+      debug_assert(h.stream_end(own_events, None), "EOF")
+    } else {
+      debug_assert(h.stream_accept(own_events, 503, ""), "failure")
+    }
+    h.advance(delay - 1L)
+    debug_assert(!h.stream_open(own_events), "no early retry")
+    h.advance(1L)
+    debug_assert(h.stream_open(own_events), "reconnect")
+  }
+  let _ = h.stream_end(own_events, Some("lost"))
+  h.cmd(.SetLocationSharing("", "ws_1", false))
+  h.advance(30000L)
+  debug_assert(!h.stream_open(own_events), "disabled")
+  h.cmd(.SetLocationSharing("", "ws_1", true))
+  debug_assert(h.stream_accept(own_events, 409, "{\"error\":\"session_changed\"}") && h.has_request("GET", "/v1/comma/auth/session"), "recheck session")
+  h.advance(1000L)
+  let stream = h.core.live.locations.stream.unwrap_or(-1)
+  debug_assert(stream >= 0, "reconnected before the refusal")
+  let effects = h.core.step(h.now(), Input::StreamOpened(stream, 401, "".to_bytes()))
+  for effect in effects {
+    match effect {
+      Effect::SetTimer(_, at) => debug_assert(at != h.now() + 1000L, "401 never schedules a reconnect")
+      _ => ()
+    }
+    h.run(effect)
+  }
+  h.pump()
+  debug_assert(h.core.lease().is_none() && !h.stream_open(own_events), "401 ends lease")
+}
+
+test "Sharing off in another workspace drops the cache and ignores a late refresh" {
+  let h = lv_host()
+  let c = h.core
+  c.on_workspaces(rl_json("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"},{\"id\":\"ws_2\",\"group_id\":\"g_2\",\"name\":\"Team\",\"status\":\"ready\"}]}"), request=c.fresh_id())
+  let pos = Some(comma_protocol::ClientLocation::{ latitude: 1.0, longitude: 2.0, accuracy_m: None, read_at: "2026-12-09T15:10:00Z" })
+  h.cmd(.SetLocationSharing("", "ws_1", true))
+  h.cmd(.ReportClientLocation("", "ws_1", pos))
+  debug_assert(c.location_for_group("g_1").is_some(), "enabled")
+  h.cmd(.SelectWorkspace("ws_2"))
+  debug_assert(!h.stream_open(own_events) && c.location_for_group("g_1").is_none(), "disabled workspace forgets the position")
+  h.cmd(.ReportClientLocation("", "ws_2", pos))
+  h.cmd(.SelectWorkspace("ws_1"))
+  debug_assert(h.stream_open(own_events) && c.location_for_group("g_1").is_none(), "no old position on return")
+  h.cmd(.SelectWorkspace("ws_2"))
+  h.cmd(.SetLocationSharing("", "ws_2", true))
+  let rows = own_event("a", "g_1", "pending") + "," + own_event("b", "g_2", "pending")
+  debug_assert(h.stream_push(own_events, "event: snapshot\ndata: {\"data\":[" + rows + "]}\n\n"), "both workspaces share")
+  debug_assert(c.pending_location_requests().length() == 1 && c.pending_location_requests()[0].id == "b", "only Team")
+  h.cmd(.SelectWorkspace("ws_1"))
+  debug_assert(c.pending_location_requests().length() == 1 && c.pending_location_requests()[0].id == "a", "only Personal")
+}

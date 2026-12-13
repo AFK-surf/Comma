@@ -8453,6 +8453,36 @@
         "postgres.index/comma_user_desktop_flags_pkey=valid",
         "postgres.constraint/comma_user_desktop_flags.comma_user_desktop_flags_user_id_fkey=present"
       ]
+    },
+    {
+      "id": "salix-20261213060000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261213060000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261213060000_add_source_group_id_to_salix_stillfail_stations.exs",
+      "checksum": "sha256:e769d37374a4ebeed9f7c62fdd1dac35c822cfa958ea429895becc0fafd348ac",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "postgres.column/salix_stillfail_stations.source_group_id=present-nullable",
+        "postgres.index/salix_stillfail_stations_source_group_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "bridge-20261213130000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261213130000,
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261213130000_add_operator_mentor_to_projects.exs",
+      "checksum": "sha256:b3d02d9fe36b3654d944a871c2676f118f192a10966df6af9313b857ba5ff31a",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261213130000=applied-and-schema-ready"
+      ]
     }
   ],
   "orderingConstraints": [

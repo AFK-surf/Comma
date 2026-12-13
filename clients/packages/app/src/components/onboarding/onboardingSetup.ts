@@ -30,7 +30,8 @@ export function onboardingItemsFor({
 }: {
   permissions: boolean;
 }): readonly OnboardingItemId[] {
-  return permissions ? onboardingItemIds : onboardingItemIds.slice(0, 2);
+  // Naming the assistant is optional in Settings and never forced during onboarding.
+  return permissions ? ["apps", "permissions"] : ["apps"];
 }
 
 /**

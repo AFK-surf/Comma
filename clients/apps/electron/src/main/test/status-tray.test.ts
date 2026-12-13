@@ -1,5 +1,9 @@
 import type { StatusMenuRow } from "@comma/chat-contract";
 import type { ProductInboxItem, ProductInboxListResult } from "@comma/core/contract";
+import {
+  defaultAppPreferences,
+  defaultCommaClientSettings,
+} from "@comma/native-bridge";
 import type { SessionProductLease } from "@comma/session-contract";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -10,6 +14,7 @@ import {
   fallbackStatusTrayHost,
   helperStatusTrayHost,
   inProgressStatusTrayTasks,
+  statusTrayPreferenceContent,
   type StatusTrayContent,
   type StatusTrayMenuItem,
   type StatusTrayTask,
@@ -223,11 +228,32 @@ describe("createCommaStatusTray", () => {
     const on = { ...off, pointToAskEnabled: true };
     const mac = trayHarness(off, { platform: "darwin" });
     expect(mac.hasPointToAsk()).toBe(false);
-    mac.controller.update(on);
+    mac.controller.update({ ...on, pointToAskAccelerator: "Alt+Super+P" });
     expect(mac.hasPointToAsk()).toBe(true);
+    expect(mac.rows()).toContain("Point to Ask [Alt+Super+P]");
+    mac.controller.update(on);
+    expect(mac.rows()).toContain("Point to Ask");
+    expect(mac.rows().some((row) => row?.startsWith("Point to Ask ["))).toBe(false);
     mac.controller.update(off);
     expect(mac.hasPointToAsk()).toBe(false);
     expect(trayHarness(on, { platform: "win32" }).hasPointToAsk()).toBe(false);
+
+    const basePrefs = {
+      ...defaultAppPreferences,
+      clientSettings: defaultCommaClientSettings,
+    };
+    expect(
+      statusTrayPreferenceContent({
+        ...basePrefs,
+        pointToAskShortcutStatus: "registered",
+      }).pointToAskAccelerator
+    ).toBe("Alt+Super+Space");
+    expect(
+      statusTrayPreferenceContent({
+        ...basePrefs,
+        pointToAskShortcutStatus: "unavailable",
+      }).pointToAskAccelerator
+    ).toBeUndefined();
   });
 
   it("shows the global shortcuts beside Open rows and the In progress Tasks in their own section", () => {

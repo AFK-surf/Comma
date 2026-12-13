@@ -991,6 +991,106 @@ describe("ConversationChannel", () => {
     ).toBe(true);
   });
 
+  it("extracts screenApp from Point-to-Ask metadata and ignores invalid payloads", () => {
+    const projected = normalizeServerMessages(
+      [
+        sentFromClient("pa-notes", {
+          screen_context: {
+            app: { bundle_id: "com.apple.Notes", name: "Notes" },
+          },
+        }),
+        sentFromClient("pa-wechat", {
+          screen_context: {
+            app: { bundle_id: "com.tencent.xinWeChat", name: "WeChat" },
+          },
+        }),
+        sentFromClient("pa-blank", {
+          screen_context: { app: { bundle_id: "   ", name: "Notes" } },
+        }),
+        sentFromClient("pa-missing-name", {
+          screen_context: { app: { bundle_id: "com.apple.Notes" } },
+        }),
+        sentFromClient("pa-bad-shape", { screen_context: "not-an-object" }),
+        {
+          ...sentFromClient("pa-agent", {
+            screen_context: { app: { bundle_id: "com.apple.Notes", name: "Notes" } },
+          }),
+          actor_type: "agent",
+          agent_id: "agt_router",
+        },
+        {
+          ...sentFromClient("pa-platform", {
+            screen_context: { app: { bundle_id: "com.apple.Notes", name: "Notes" } },
+          }),
+          actor_type: "system",
+          kind: "app_event",
+          platform_message: {
+            provider: "wechat",
+            role: "user",
+            content: [{ type: "text", text: "hi" }],
+          },
+        },
+      ],
+      [],
+      "user_chat"
+    );
+    expect(projected.map((m) => m.screenApp)).toEqual([
+      { bundleId: "com.apple.Notes", name: "Notes" },
+      { bundleId: "com.tencent.xinWeChat", name: "WeChat" },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+
+    const updated = normalizeServerMessages(
+      [
+        sentFromClient("pa-notes", {
+          screen_context: {
+            app: { bundle_id: "org.whispersystems.signal-desktop", name: "Signal" },
+          },
+        }),
+      ],
+      [projected[0]!],
+      "user_chat"
+    );
+    expect(updated[0]?.screenApp).toEqual({
+      bundleId: "org.whispersystems.signal-desktop",
+      name: "Signal",
+    });
+  });
+
+  it("projects screenApp on pending messages sent with screenContext", async () => {
+    const api = createConversationApi();
+    const channel = createChannel(api, { requestIds: ["req_pa"] });
+    const send = start(
+      channel.send("summarize this", {
+        screenContext: {
+          app: { bundle_id: "com.tencent.xinWeChat", name: "WeChat" },
+        },
+      })
+    );
+    expect(channel.getSnapshot().messages).toMatchObject([
+      {
+        source: "pending",
+        role: "user",
+        screenApp: { bundleId: "com.tencent.xinWeChat", name: "WeChat" },
+      },
+    ]);
+    api.resolveSend(
+      0,
+      conversation({ status: "waiting" }, [
+        sentFromClient("msg_pa", {
+          screen_context: {
+            app: { bundle_id: "com.tencent.xinWeChat", name: "WeChat" },
+          },
+        }),
+      ])
+    );
+    await send;
+  });
+
   it("binds a platform photo to the sending Agent's blob without offering a download", () => {
     const blobRef = {
       kind: "blob",

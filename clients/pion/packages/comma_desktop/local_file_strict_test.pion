@@ -10,7 +10,7 @@ import "comma_net"
 fn lfs_ready_worker(dir : String) -> (StationWorkerState, Array[StationEv]) {
   let st = StationWorkerState::new(dir, dir, dir, desktop_os())
   let events : Array[StationEv] = []
-  let _ = st.connector.admit_workspace("ws_1", false, 1000L)
+  let _ = st.connector.admit_workspace("ws_1", 1000L)
   let _ = fs_mkdir_private(connector_instances_dir(dir + "/station"))
   let _ = fs_write_atomic(
     connector_instance_status_path(dir + "/station", "ws_1"),

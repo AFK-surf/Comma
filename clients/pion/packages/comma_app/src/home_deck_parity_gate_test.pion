@@ -171,10 +171,9 @@ test "home deck: each button and the card light under the pointer to React's tok
     debug_assert(!hd_grounds_in(t, r).contains(ground), label + ": back 150ms after the pointer left")
   }
   lights(msg("home_review_action_approve_task"), c.bg_secondary_hover)
-  lights(msg("home_review_snooze"), c.bg_secondary_hover)
   lights(msg("home_review_refresh_briefing"), c.bg_secondary_hover)
   lights(msg("home_review_show_more"), c.sidebar_bg_item)
-  lights(en_zh("Mark as done", "标记已处理"), c.bg_secondary_hover)
+  lights(msg("home_deck_action_done"), c.bg_secondary_hover)
   // (words alone: Details and the source's name go to text-primary)
   let inks = fn(label : String, words : String) {
     away()
@@ -298,10 +297,10 @@ test "home: files held over Router Chat light its composer (138 tall, the dashed
   hold(None)
   t.run_shown(100.0)
   debug_assert(shell() is None && !hd_shows(t, msg("ui_ai_drop_anything_here")), "taken away: at rest within 100ms")
-  // (held over the deck: Router Chat's composer is not where they go)
-  hold(Some((1300.0, 300.0)))
+  // (held over the greeting rail: Router Chat's composer is not where they go)
+  hold(Some((180.0, 300.0)))
   t.run_shown(250.0)
-  debug_assert(shell() is None && !hd_shows(t, msg("ui_ai_drop_anything_here")), "over the deck: at rest")
+  debug_assert(shell() is None && !hd_shows(t, msg("ui_ai_drop_anything_here")), "over the greeting rail: at rest")
   t.dispose()
 }
 
@@ -309,7 +308,7 @@ test "home: files held over Router Chat light its composer (138 tall, the dashed
 
 test "to decide: a media-list card, or one of a template the app does not draw, makes no card; a text-list's rows do" {
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = hd_page(m)
+  let t = task_cards_page(m)
   let media = comma_app_state::RoutineItem::{ ..hd_row("p-1", "Poster one", "https://example.com/p1"), image_url: "https://cdn.example.com/p1.png" }
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([
     hd_card("c-m", "media-list@1", [media]),
@@ -399,33 +398,7 @@ test "to decide: the snooze times on this machine's clock (Wednesday 14:10: 20:0
   let q = snooze_presets(1793211000000L)
   debug_assert(q[0].2 == 1793232000000L && q[1].2 == 1793278800000L, "today and tomorrow in EDT: \{q[0].2} \{q[1].2}")
   debug_assert(q[2].2 == 1793628000000L, "next Monday 09:00 EST, not 08:00: \{q[2].2}")
-  // (the menu: each preset's label, its time at the row's end)
-  comma_app_state::set_local_offset(fn(_ms : Int64) { 480 })
-  let m = comma_app_state::AppModel::new(tasks=[])
-  m.act(comma_app_state::AppAction::Clock(wed))
-  let t = hd_page(m)
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c1", "text-list@1", [hd_row("r-1", "Reply to Dana", "https://mail.google.com/mail/u/0/#inbox/m1")])])))
-  t.run_shown(400.0)
-  hd_press(t, msg("home_review_snooze"))
-  let (bx, by, _bw, bh) = hd_rect(t, msg("home_review_snooze"))
-  for i, row in p {
-    let (label, time, _) = row
-    debug_assert(hd_shows(t, label) && hd_shows(t, time), "row \{i}: its label and, apart, its time: " + hd_words(t).join(" | "))
-    match (hd_drawn(t, label), hd_drawn(t, time)) {
-      (Some(l), Some(r)) => debug_assert(r.x > l.x + l.w && (r.y - l.y).abs() < 4.0, "the time at the row's end")
-      _ => ()
-    }
-  }
-  match hd_drawn(t, p[0].0) {
-    Some(l) => debug_assert(l.y > by + bh, "the menu opens under the bell (`bottom start`): \{l.y} vs \{by}")
-    None => ()
-  }
-  let _ = bx
-  t.tap_text(p[1].0)
-  t.run_shown(400.0)
-  debug_assert(hd_shows(t, msg("home_review_snoozed_toast", args=[("time", p[1].0 + " " + p[1].1)])), "said with its label and time")
   comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
-  t.dispose()
 }
 
 // (the burst's pieces drawn now: shapes in its tones, seen)
@@ -456,7 +429,7 @@ fn hd_confetti(t : ui::Tester) -> Int {
 test "to decide: a card done leaves a fading copy over 180ms while the card under it glides up within 220ms; the last one cleared celebrates once" {
   ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = hd_page(m)
+  let t = task_cards_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c1", "text-list@1", [
     hd_row("r-a", "First thing", "https://mail.google.com/mail/u/0/#inbox/a"),
     hd_row("r-b", "Second thing", "https://mail.google.com/mail/u/0/#inbox/b"),
@@ -467,7 +440,8 @@ test "to decide: a card done leaves a fading copy over 180ms while the card unde
   let alpha_of = fn(w : String) { match hd_drawn(t, w) { Some(d) => d.alpha; None => 0.0 } }
   let second_y = y_of("Second thing")
   let third_y = y_of("Third thing")
-  let marks = t.all(view::Role::Button, label="Mark as done")
+  let done_lbl = msg("home_deck_action_done")
+  let marks = t.all(view::Role::Button, label=done_lbl)
   let (x, y, w, h) = marks[1].rect
   t.tap(x + w / 2.0, y + h / 2.0)
   t.run_shown(60.0)
@@ -486,7 +460,7 @@ test "to decide: a card done leaves a fading copy over 180ms while the card unde
   // (the rest cleared by hand: one burst of paper over the rail)
   let pieces = fn() { hd_confetti(t) }
   for _i in 0..<2 {
-    let left = t.all(view::Role::Button, label="Mark as done")
+    let left = t.all(view::Role::Button, label=done_lbl)
     let (x2, y2, w2, h2) = left[0].rect
     t.tap(x2 + w2 / 2.0, y2 + h2 / 2.0)
     t.run_shown(300.0)
@@ -496,22 +470,16 @@ test "to decide: a card done leaves a fading copy over 180ms while the card unde
   debug_assert(pieces() > 10, "the burst: \{pieces()} pieces")
   t.run_shown(3200.0)
   debug_assert(pieces() == 0, "once, then it rests")
-  // (back on Home: no burst for a deck that opens cleared)
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
-  t.run_shown(300.0)
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-  t.run_shown(300.0)
-  debug_assert(hd_shows(t, msg("home_deck_cleared_title")) && pieces() == 0, "no burst coming back")
   t.dispose()
   // (motion reduced: the card gone at once, no burst)
   ui::set_reduced_motion(Some(true))
   let m2 = comma_app_state::AppModel::new(tasks=[])
-  let t2 = hd_page(m2)
+  let t2 = task_cards_page(m2)
   m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
   t2.run_shown(100.0)
   m2.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c1", "text-list@1", [hd_row("r-a", "First thing", "https://mail.google.com/mail/u/0/#inbox/a")])])))
   t2.run_shown(400.0)
-  let only = t2.all(view::Role::Button, label="Mark as done")
+  let only = t2.all(view::Role::Button, label=done_lbl)
   let (x3, y3, w3, h3) = only[0].rect
   t2.tap(x3 + w3 / 2.0, y3 + h3 / 2.0)
   t2.run_shown(20.0)
@@ -547,7 +515,7 @@ test "to decide: the burst's throw is the same every time (mulberry32 seeded wit
 test "to decide: revisiting Home, switching to an empty workspace, or losing a snapshot never triggers All caught up confetti; clearing the last card still celebrates once" {
   ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = hd_page(m)
+  let t = task_cards_page(m)
   let four = hd_feed([hd_card("c1", "text-list@1", [
     hd_row("r-1", "Card one", "https://mail.google.com/mail/u/0/#inbox/1"),
     hd_row("r-2", "Card two", "https://mail.google.com/mail/u/0/#inbox/2"),
@@ -557,12 +525,6 @@ test "to decide: revisiting Home, switching to an empty workspace, or losing a s
   m.act(comma_app_state::AppAction::RecommendationsLoaded(four))
   t.run_shown(400.0)
   debug_assert(deck_count(m) == 4 && hd_confetti(t) == 0, "4 cards shown, no confetti")
-  // 1) Home (4 cards) -> Tasks -> Home: 0 drops to 0, 0 confetti.
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
-  t.run_shown(200.0)
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-  t.run_shown(300.0)
-  debug_assert(deck_count(m) == 4 && hd_shows(t, "Card one") && hd_confetti(t) == 0, "revisit Home keeps 4 cards with 0 confetti")
   // 2) Same workspace revoked to no snapshot (state: "" or state: "empty" with has_snapshot: false): 0 confetti, never forced to All caught up.
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "" }))
   t.run_shown(300.0)
@@ -587,7 +549,7 @@ test "to decide: revisiting Home, switching to an empty workspace, or losing a s
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w2", state: "fresh", has_snapshot: true, cards: [] }))
   t.run_shown(300.0)
   debug_assert(deck_count(m) == 0 && hd_confetti(t) == 0 && hd_shows(t, msg("home_deck_cleared_title")), "empty WS B shows All caught up calmly with 0 confetti")
-  // 4) Home (1 card) -> Mark as done: triggers 1 confetti burst; leaving and returning does NOT replay confetti.
+  // 4) Home (1 card) -> Leave it: triggers 1 confetti burst.
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
     ..comma_app_state::routines_none,
     workspace: "w2",
@@ -596,18 +558,13 @@ test "to decide: revisiting Home, switching to an empty workspace, or losing a s
     cards: [hd_card("c1", "text-list@1", [hd_row("r-only", "Last card", "https://mail.google.com/mail/u/0/#inbox/last")])],
   }))
   t.run_shown(400.0)
-  let marks = t.all(view::Role::Button, label="Mark as done")
+  let marks = t.all(view::Role::Button, label=msg("home_deck_action_done"))
   let (mx, my, mw, mh) = marks[0].rect
   t.tap(mx + mw / 2.0, my + mh / 2.0)
   t.run_shown(300.0)
   debug_assert(hd_shows(t, msg("home_deck_cleared_title")) && hd_confetti(t) > 10, "user clearing last card celebrates once")
   t.run_shown(3200.0)
   debug_assert(hd_confetti(t) == 0, "confetti settles")
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
-  t.run_shown(200.0)
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-  t.run_shown(300.0)
-  debug_assert(hd_shows(t, msg("home_deck_cleared_title")) && hd_confetti(t) == 0, "returning to cleared Home does not replay confetti")
   t.dispose()
   ui::set_reduced_motion(None)
 }
@@ -615,7 +572,7 @@ test "to decide: revisiting Home, switching to an empty workspace, or losing a s
 test "R2 review: explicit Open URL on the final visible recommendation celebrates" {
   ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = hd_page(m)
+  let t = task_cards_page(m)
   let url = "https://example.com/meeting/last"
   let base = hd_row("last-link", "Last link card", url)
   let row = comma_app_state::RoutineItem::{ ..base, action: Some(comma_app_state::RoutineAction::{ kind: "open_url", href: url, label: "Read agenda", prompt: "" }) }
@@ -636,7 +593,7 @@ test "R2 review: explicit Open URL on the final visible recommendation celebrate
 test "R2 review: workspace boundary removes old titles on the first visible frame" {
   ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = hd_page(m)
+  let t = task_cards_page(m)
   let row = hd_row("r1", "Private agenda in workspace A", "https://example.com/agenda")
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [row])])))
   t.run_shown(400.0)
@@ -653,13 +610,13 @@ test "R2 review: workspace boundary removes old titles on the first visible fram
 test "R3 review: active Refresh and genuine last-card completion" {
   ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = hd_page(m)
+  let t = task_cards_page(m)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [hd_row("r", "Last item", "https://example.com/1")])])))
   t.run_shown(400.0)
   t.click(view::Role::Button, label=msg("home_review_refresh_briefing"))
   t.run_shown(100.0)
   debug_assert(m.recommendations.get().refreshing && deck_count(m) == 1, "refresh in progress, last card remains visible")
-  let marks = t.all(view::Role::Button, label="Mark as done")
+  let marks = t.all(view::Role::Button, label=msg("home_deck_action_done"))
   let (x, y, w, h) = marks[0].rect
   t.tap(x + w / 2.0, y + h / 2.0)
   t.run_shown(180.0)
@@ -676,11 +633,11 @@ test "R3 review: active Refresh and genuine last-card completion" {
 test "R4 review: refreshing an already celebrated empty deck cannot replay the burst" {
   ui::set_reduced_motion(Some(false))
   let m = comma_app_state::AppModel::new(tasks=[])
-  let t = hd_page(m)
+  let t = task_cards_page(m)
   let item = hd_row("r-only", "Handle last card", "https://example.com/last")
   m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [item])])))
   t.run_shown(400.0)
-  let mark = t.get(view::Role::Button, label="Mark as done").rect
+  let mark = t.get(view::Role::Button, label=msg("home_deck_action_done")).rect
   t.tap(mark.0 + mark.2 / 2.0, mark.1 + mark.3 / 2.0)
   t.run_shown(300.0)
   debug_assert(deck_count(m) == 0 && hd_confetti(t) > 0, "one genuine clearance")
@@ -697,22 +654,21 @@ test "R4 review: refreshing an already celebrated empty deck cannot replay the b
   ui::set_reduced_motion(None)
 }
 
-test "home three-col: dragging left Greet seam far right caps Greet width and keeps center Router Chat >= 393px" {
+test "home two-col: dragging left Greet seam far right caps Greet width and keeps Router Chat >= 393px" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = hd_page(m)
   let greet_before = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
   let seam = t.get(view::Role::Button, label=msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])).rect
   let sx = seam.0 + seam.2 / 2.0
   let sy = seam.1 + seam.3 / 2.0
-  t.drag(sx, sy, sx + 600.0, sy, steps=8)
+  t.drag(sx, sy, sx + 900.0, sy, steps=8)
   t.run_for(200.0)
   let greet_after = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
   let seam_after = t.get(view::Role::Button, label=msg("home_collapse_panel", args=[("panel", msg("home_greet_panel"))])).rect
-  let deck_seam = t.get(view::Role::Button, label=msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))])).rect
-  let chat_width = deck_seam.0 - (seam_after.0 + seam_after.2)
+  let chat_width = 1440.0 - (seam_after.0 + seam_after.2)
   debug_assert(greet_after.2 > greet_before.2, "Greet widened by drag: \{greet_before.2} -> \{greet_after.2}")
-  debug_assert(greet_after.2 < greet_before.2 + 500.0, "Greet width was capped: \{greet_after.2}")
-  debug_assert(chat_width >= comma_app_state::home_content_min_width - 0.5, "center Router Chat preserved 393px floor: got \{chat_width}")
+  debug_assert(greet_after.2 < greet_before.2 + 800.0, "Greet width was capped: \{greet_after.2}")
+  debug_assert(chat_width >= comma_app_state::home_content_min_width - 0.5, "Router Chat preserved floor: got \{chat_width}")
   let saved = m.pref("homeGreetWidth", "").to_int()
   debug_assert(saved is Some(v) && (v.to_double() - greet_after.2).abs() <= 1.5, "persisted homeGreetWidth matches clamped width: pref=\{m.pref("homeGreetWidth", "")} actual=\{greet_after.2}")
   t.dispose()
@@ -804,5 +760,43 @@ test "to-decide card header shows task last-changed relative time beside Details
       )
     }
   }
+  t.dispose()
+}
+
+test "home deck: a Task card stays lifted while the pointer moves from its body onto its Details and lets go over its footer" {
+  let m = comma_app_state::AppModel::new(tasks=[hd_task("t-lift", "Approve the migration", comma_app_state::TaskState::NeedsReview, report="Ready for review.")])
+  let t = task_cards_page(m)
+  t.run_shown(400.0)
+  let sm_second = comma_tokens::shadow_sm()[1].color
+  let xs_alpha = comma_tokens::shadow_xs()[0].color & 0xFFL
+  let lifted = fn() {
+    let ty = match hd_drawn(t, "Approve the migration", deck=true) { Some(d) => d.y; None => 0.0 }
+    let mut best = 0L
+    for s in t.drawn_shadows() {
+      let (_sx, sy, sw, _sh, _r, _b, col) = s
+      if sw > 300.0 && sy < ty && sy > ty - 60.0 && (col & 0xFFFFFF00L) == (sm_second & 0xFFFFFF00L) && (col & 0xFFL) > best {
+        best = col & 0xFFL
+      }
+    }
+    best
+  }
+  let (bx, by) = match hd_drawn(t, "Approve the migration", deck=true) { Some(d) => (d.x + d.w / 2.0, d.y + d.h / 2.0); None => (0.0, 0.0) }
+  t.move_to(bx, by)
+  t.run_shown(200.0)
+  debug_assert(lifted() == (sm_second & 0xFFL), "over its body: lifted to shadow-sm: \{lifted()}")
+  // (onto Details in its head: still the card's, every frame)
+  let (dx, dy, dw, dh) = hd_rect(t, msg("home_review_task_details"))
+  t.move_to(dx + dw / 2.0, dy + dh / 2.0)
+  let mut ms = 0.0
+  while ms < 200.0 {
+    t.run_shown(16.0)
+    ms += 16.0
+    debug_assert(lifted() == (sm_second & 0xFFL), "over Details at \{ms} ms: still lifted: \{lifted()}")
+  }
+  // (onto the footer's button: no longer lifted)
+  let (fx, fy, fw, fh) = hd_rect(t, msg("home_review_action_approve_task"))
+  t.move_to(fx + fw / 2.0, fy + fh / 2.0)
+  t.run_shown(200.0)
+  debug_assert(lifted() == xs_alpha, "over the footer's button: back to shadow-xs: \{lifted()}")
   t.dispose()
 }

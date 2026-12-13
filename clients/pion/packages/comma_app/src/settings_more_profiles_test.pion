@@ -1,0 +1,38 @@
+// Settings › Model & API's next page of profiles (useModelsCategory.tsx `models.profiles.more`): the row and its button
+// stand after the profiles only while another page is there, and pressing it asks for that page.
+
+import "comma_app_state"
+import "view"
+
+fn smp_feed(more : Bool) -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    models: Some(comma_app_state::ModelsView::{
+      ..comma_app_state::models_view_empty,
+      listed: true,
+      profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work key", source: "openai", provider: "OpenAI" }],
+      more_profiles: more,
+    }),
+  }
+}
+
+test "models: Show more profiles shows only while another page is there and asks for it" {
+  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let more = msg("settings_providers_more_profiles")
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(smp_feed(false))))
+  t.run_for(200.0)
+  debug_assert(shows(t, "Work key") && t.query(view::Role::Button, label=more) is None, "no button without another page")
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(smp_feed(true))))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=more) is Some(_), "the button with another page")
+  fx.clear()
+  t.click(view::Role::Button, label=more)
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::MoreProfiles)), "pressed: the next page asked for")
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(smp_feed(false))))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=more) is None, "gone after the last page")
+  t.dispose()
+}

@@ -99,7 +99,7 @@ private struct PreTaskPageEmpty: View {
                 CentralIcon("central-exclamation-triangle", size: 16, relativeTo: .subheadline)
                     .foregroundStyle(CommaTheme.attention)
                     .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 3 }
-                Text("Routines can’t read \(platform.name). Reconnect it in Plugins on the desktop.")
+                Text("Routines can’t read \(platform.name). Reconnect it in Settings › Plugins.")
             } else {
                 Text("Nothing from \(platform.name) needs you right now.")
             }

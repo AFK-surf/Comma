@@ -213,15 +213,24 @@ public enum ProposalCommand: Decodable, Equatable, Sendable {
 public enum HostCommand: Decodable, Equatable, Sendable {
     case card(CardCommand)
     case proposals(ProposalCommand)
+    case ocrImage(requestId: String, path: String)
 
     private enum CodingKeys: String, CodingKey {
-        case type
+        case type, requestId, path
     }
 
     public init(from decoder: Decoder) throws {
-        switch try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .type) {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        switch try c.decode(String.self, forKey: .type) {
         case "showProposals", "repositionProposals", "hideProposals":
             self = .proposals(try ProposalCommand(from: decoder))
+        case "ocrImage":
+            let requestId = try c.decode(String.self, forKey: .requestId)
+            let path = try c.decode(String.self, forKey: .path)
+            guard !requestId.isEmpty, requestId.utf8.count <= 64, !path.isEmpty, path.utf8.count <= 1024 else {
+                throw DecodingError.dataCorruptedError(forKey: .path, in: c, debugDescription: "Invalid ocrImage")
+            }
+            self = .ocrImage(requestId: requestId, path: path)
         default:
             self = .card(try CardCommand(from: decoder))
         }

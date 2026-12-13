@@ -341,6 +341,61 @@ pub fn LocalFileSnapshotStore::snapshot_file(
 }
 
 ///|
+/// Creates a V2 local-file snapshot directly from in-memory bytes (e.g. Point-to-Ask region PNG):
+/// writes `objects/<object_id>` with `0600` private permissions via atomic rename, and `entries/<object_id>.json`.
+pub fn LocalFileSnapshotStore::snapshot_bytes(
+  self : LocalFileSnapshotStore,
+  bytes : Bytes,
+  display_name : String,
+  media_type : String,
+  owner_user_id : String,
+  now_ms : Int64,
+) -> Result[LocalFileSnapshotEntry, String] {
+  if owner_user_id == "" {
+    return Err("missing_owner_user_id")
+  }
+  if bytes.length() == 0 {
+    return Err("empty_file")
+  }
+  if bytes.length().to_int64() > LOCAL_FILE_SNAPSHOT_MAX_BYTES {
+    return Err("file_too_large")
+  }
+  if !self.ensure_dirs() {
+    return Err("store_dir_failed")
+  }
+  let digest = bytes_to_hex(crypto::sha256(bytes))
+  let ref_id = fresh_local_file_ref()
+  let object_id = ref_id.slice(5, ref_id.length())
+  let obj_path = self.root + "/objects/" + object_id
+  let tmp_path = self.root + "/tmp/" + object_id + "." + comma_net::os_random_i64().to_string()
+  if !native_write_private(tmp_path, bytes) {
+    return Err("object_write_failed")
+  }
+  if !ls_fs_rename(tmp_path, obj_path) {
+    let _ = ls_fs_remove(tmp_path)
+    return Err("object_commit_failed")
+  }
+  let entry = LocalFileSnapshotEntry::{
+    version: comma_protocol::LOCAL_FILE_INDEX_VERSION,
+    local_file_ref: ref_id,
+    object_id,
+    display_name: if display_name != "" { display_name } else { "Selection.png" },
+    media_type: if media_type != "" { media_type } else { "image/png" },
+    size: bytes.length().to_int64(),
+    sha256: digest,
+    owner_user_id,
+    state: "draft",
+    created_at_ms: now_ms,
+  }
+  let entry_path = self.root + "/entries/" + object_id + ".json"
+  if !fs_write_atomic(entry_path, encode_snapshot_entry(entry), mode_0600=true) {
+    let _ = ls_fs_remove(obj_path)
+    return Err("entry_write_failed")
+  }
+  Ok(entry)
+}
+
+///|
 /// Reads a V2 snapshot entry by its `lfi1_...` ref (`entries/<43-char-object-id>.json`), leniently: for what only
 /// shows one. Nothing that rewrites or removes a record reads it this way (`read_record_strict`).
 pub fn LocalFileSnapshotStore::read_entry(self : LocalFileSnapshotStore, ref_id : String) -> Option[LocalFileSnapshotEntry] {

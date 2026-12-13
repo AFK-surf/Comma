@@ -10,7 +10,7 @@ defmodule SalixIM.Ports.ChannelLinks do
   `tenant_id`, `group_id`, `connect_id` and the new `binding`.
   """
 
-  @callback signal_bound(bound :: %{String.t() => term()}) :: :ok
+  @callback signal_bound(bound :: %{String.t() => term()}) :: :ok | {:ok, String.t()}
 
   def signal_bound(%{"tenant_id" => _, "group_id" => _} = bound) do
     case SystemsRuntime.get_env(:salix_im, :channel_links) do

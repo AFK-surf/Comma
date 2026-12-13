@@ -298,6 +298,109 @@ describe("AppPreferencesService", () => {
     await service.close();
   });
 
+  it("persists Point to Ask shortcut edits, publishes unavailable status, and permits explicit retry", async () => {
+    const filePath = await temporaryPreferencesPath();
+    const custom = {
+      key: "p" as const,
+      modifiers: { alt: true, control: false, meta: true, shift: false },
+    };
+    const setPointToAskShortcut = vi.fn(() => "registered" as const);
+    const platform = { ...createPlatform(), setPointToAskShortcut };
+    const service = await AppPreferencesService.open({ filePath, platform });
+    expect(setPointToAskShortcut).not.toHaveBeenCalled();
+
+    await service.setPointToAskShortcutStatus("unavailable");
+    expect(service.state().pointToAskShortcutStatus).toBe("unavailable");
+
+    await service.update({
+      clientSettings: {
+        pointToAskShortcut: defaultCommaClientSettings.pointToAskShortcut,
+      },
+    });
+    expect(service.state().pointToAskShortcutStatus).toBe("registered");
+
+    setPointToAskShortcut.mockImplementationOnce(() => {
+      throw new Error("Occupied");
+    });
+    await expect(
+      service.update({ clientSettings: { pointToAskShortcut: custom } })
+    ).rejects.toThrow("Occupied");
+    expect(service.state().clientSettings?.pointToAskShortcut).toEqual(
+      defaultCommaClientSettings.pointToAskShortcut
+    );
+
+    await service.update({ clientSettings: { pointToAskShortcut: custom } });
+    await service.close();
+    const reopened = await AppPreferencesService.open({ filePath, platform });
+    expect(reopened.state().clientSettings?.pointToAskShortcut).toEqual(custom);
+    await reopened.close();
+  });
+
+  it("persists initializeClientSettings when Point to Ask shortcut is refused and rolls back failed edits cleanly", async () => {
+    const filePath = await temporaryPreferencesPath();
+    const custom = {
+      key: "p" as const,
+      modifiers: { alt: true, control: false, meta: true, shift: false },
+    };
+    const restorePointToAskShortcut = vi.fn();
+    const setPointToAskShortcut = vi.fn(
+      (
+        _shortcut: unknown,
+        options?: { allowUnavailable?: boolean }
+      ): "registered" | "unset" | "unavailable" | undefined => {
+        if (options?.allowUnavailable) return "unavailable";
+        return "registered";
+      }
+    );
+    const platform = {
+      ...createPlatform(),
+      setPointToAskShortcut,
+      restorePointToAskShortcut,
+    };
+    const service = await AppPreferencesService.open({ filePath, platform });
+    const initialized = await service.initializeClientSettings(
+      defaultCommaClientSettings
+    );
+    expect(initialized.pointToAskShortcutStatus).toBe("unavailable");
+    expect(initialized.clientSettings?.pointToAskShortcut).toEqual(
+      defaultCommaClientSettings.pointToAskShortcut
+    );
+
+    // Rollback from "unavailable" restores old shortcut + "unavailable" (never null).
+    platform.setShowInDock.mockImplementationOnce(() => {
+      throw new Error("Dock failed");
+    });
+    await expect(
+      service.update({
+        clientSettings: { pointToAskShortcut: custom },
+        showInDock: false,
+      })
+    ).rejects.toThrow("Dock failed");
+    expect(restorePointToAskShortcut).toHaveBeenLastCalledWith(
+      defaultCommaClientSettings.pointToAskShortcut,
+      "unavailable"
+    );
+    expect(service.state().pointToAskShortcutStatus).toBe("unavailable");
+
+    // Rollback while disabled (status undefined) preserves old shortcut + undefined.
+    await service.setPointToAskShortcutStatus(undefined);
+    setPointToAskShortcut.mockReturnValueOnce(undefined);
+    platform.setShowInDock.mockImplementationOnce(() => {
+      throw new Error("Dock failed");
+    });
+    await expect(
+      service.update({
+        clientSettings: { pointToAskShortcut: custom },
+        showInDock: false,
+      })
+    ).rejects.toThrow("Dock failed");
+    expect(restorePointToAskShortcut).toHaveBeenLastCalledWith(
+      defaultCommaClientSettings.pointToAskShortcut,
+      undefined
+    );
+    await service.close();
+  });
+
   it("holds Quick Chat's chord only while Quick Chat runs and is on, and says when the OS refuses it", async () => {
     const filePath = await temporaryPreferencesPath();
     const optionSpace = {
@@ -453,7 +556,7 @@ describe("AppPreferencesService", () => {
     expect(service.state().clientSettings?.proactivity).toEqual({
       sensorEnabled: false,
       fileLocalMatchEnabled: true,
-      fileCloudRankEnabled: false,
+      fileCloudRankEnabled: true,
       blockedAppBundleIds: [],
       blockedWindowPatterns: [],
       authorizedDocRoots: [],
@@ -467,7 +570,7 @@ describe("AppPreferencesService", () => {
     const expected = {
       sensorEnabled: true,
       fileLocalMatchEnabled: true,
-      fileCloudRankEnabled: false,
+      fileCloudRankEnabled: true,
       blockedAppBundleIds: [],
       blockedWindowPatterns: ["https://payroll.example"],
       authorizedDocRoots: [],

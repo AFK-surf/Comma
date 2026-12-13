@@ -171,6 +171,7 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
 unset keychain_password
 
 python3 - "$keychain" "$work_dir/identity.txt" <<'PY'
+import os
 from pathlib import Path
 import re
 import shlex
@@ -184,11 +185,16 @@ identities = [(fingerprint, name) for fingerprint, name in
               if name.startswith(("Apple Distribution:", "iPhone Distribution:"))]
 if len(identities) != 1:
     raise SystemExit("The supplied P12 must contain one valid Apple Distribution signing identity")
-Path(sys.argv[2]).write_text(identities[0][0])
+fingerprint = identities[0][0]
+expected = os.environ.get("IOS_SIGNING_SHA1", "").strip()
+if expected and expected.upper() != fingerprint.upper():
+    raise SystemExit("IOS_SIGNING_SHA1 does not match the supplied P12 signing identity")
+Path(sys.argv[2]).write_text(fingerprint)
 current = shlex.split(subprocess.check_output(["security", "list-keychains", "-d", "user"], text=True))
 if keychain not in current:
     subprocess.run(["security", "list-keychains", "-d", "user", "-s", keychain, *current], check=True)
 PY
+unset IOS_SIGNING_SHA1
 for profile_name in app activity share watch watch-widgets; do
   security cms -D -i "$work_dir/$profile_name.mobileprovision" \
     >"$work_dir/$profile_name.plist" 2>"$work_dir/$profile_name-decode.log"

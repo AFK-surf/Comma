@@ -75,6 +75,7 @@ fn tray_test_model() -> comma_app_state::AppModel {
 
 fn tray_test_extras() -> TrayMenuExtras {
   TrayMenuExtras::{
+    product_name: "Comma",
     open_keys: "Alt+,",
     point_to_ask_enabled: false,
     quick_chat_enabled: true,
@@ -713,4 +714,142 @@ test "point_ask: the signed-in Mac menu dispatches the third action" {
   for _ in 0..<3 { t.key(ui::key_code_down) }
   t.key(ui::key_enter); t.run_for(100.0); t.dispose()
   debug_assert(fired.contains(TrayMenuAction::PointAsk), "dispatch the real menu action")
+}
+
+test "windows tray skin: light and dark tokens, system theme overrides in-app dark mode, signed-out and signed-in rows" {
+  set_locale(comma_i18n::Locale::En)
+  // 1. Skin tokens match Electron Windows 11 drawn menu (light #FFFFFF/#F2F2F2, dark #1F1F1F/#363635, 8 DIP radius, full-bleed hover & separators)
+  let light = tray_menu_skin(comma_app_state::Platform::Windows, false)
+  let dark = tray_menu_skin(comma_app_state::Platform::Windows, true)
+  debug_assert(light.windows && !light.dark && light.width == TRAY_MENU_WIDTH_WINDOWS && light.card_radius == 8.0, "win light geometry")
+  debug_assert(light.card_bg == 0xFFFFFFFFL && light.row_hover_bg == 0xF2F2F2FFL && light.text_primary == 0x1F1F1FFFL, "win light palette")
+  debug_assert(light.row_gutter_x == 0.0 && light.row_radius == 0.0 && light.sep_inset_x == 0.0 && light.row_height == 28.0, "win light full-bleed rows/seps")
+  debug_assert(dark.windows && dark.dark && dark.width == TRAY_MENU_WIDTH_WINDOWS && dark.card_radius == 8.0, "win dark geometry")
+  debug_assert(dark.card_bg == 0x1F1F1FFFL && dark.row_hover_bg == 0x363635FFL && dark.sep_color == 0x5E5E5EFFL && dark.text_primary == 0xF2F2F2FFL, "win dark palette")
+
+  // 2. Windows tray follows OS system light/dark (`ui::system_dark()`), ignoring Comma's in-app `comma_ui::set_dark` override
+  comma_ui::set_dark(Some(true))
+  let observed_light : Array[Bool] = []
+  let t_light = ui::Tester::tree(fn(_r : view::View) {
+    observed_light.push(tray_menu_is_dark(comma_app_state::Platform::Windows))
+  }, w=320.0, h=260.0, dark=false, theme=comma_ui::ui_theme, platform=3)
+  t_light.run_for(50.0)
+  debug_assert(observed_light.length() > 0 && !observed_light[0], "Windows tray stays light on light OS taskbar even when app is dark")
+  t_light.dispose()
+
+  comma_ui::set_dark(Some(false))
+  let observed_dark : Array[Bool] = []
+  let t_dark = ui::Tester::tree(fn(_r : view::View) {
+    observed_dark.push(tray_menu_is_dark(comma_app_state::Platform::Windows))
+  }, w=320.0, h=260.0, dark=true, theme=comma_ui::ui_theme, platform=3)
+  t_dark.run_for(50.0)
+  debug_assert(observed_dark.length() > 0 && observed_dark[0], "Windows tray stays dark on dark OS taskbar even when app is light")
+  t_dark.dispose()
+  comma_ui::set_dark(None)
+
+  // 3. Signed-out Windows Staging rows: exact product name, Alt+, / Ctrl+, shortcuts, version row, no Quit shortcut
+  let m_out = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, platform=comma_app_state::Platform::Windows, version="1.0.24-staging.6271")
+  let ex_win = TrayMenuExtras::{
+    product_name: "Comma Staging",
+    open_keys: "Alt+,",
+    point_to_ask_enabled: false,
+    quick_chat_enabled: true,
+    quick_chat_hint: tray_shortcut_display("tap:control", comma_app_state::Platform::Windows),
+    usage_refreshing: false,
+    usage_refresh_failed: false,
+    now_ms: comma_app_state::fixture_now_ms,
+  }
+  let snap_out = tray_menu_snapshot(m_out, ex_win)
+  debug_assert(snap_out.row_ids == ["action:open", "", "action:settings", "", "version:header", "action:check-updates", "", "action:quit"], "signed-out win row ids: " + snap_out.row_ids.join(","))
+  match snap_out.rows[0] {
+    TrayRowKind::ActionRow(t, h, TrayMenuAction::OpenComma, _, _, _, _, _, _) => debug_assert(t == "Open Comma Staging" && h == "Alt+,", "win open row: \{t} / \{h}")
+    _ => debug_assert(false, "win open row expected")
+  }
+  match snap_out.rows[2] {
+    TrayRowKind::ActionRow(t, h, TrayMenuAction::OpenSettings, _, _, _, _, _, _) => debug_assert(t == "Settings..." && h == "Ctrl+,", "win settings row: \{t} / \{h}")
+    _ => debug_assert(false, "win settings row expected")
+  }
+  match snap_out.rows[4] {
+    TrayRowKind::SectionHeader(v) => debug_assert(v == "Comma Staging 1.0.24-staging.6271", "win version row: \{v}")
+    _ => debug_assert(false, "win version row expected")
+  }
+  match snap_out.rows[7] {
+    TrayRowKind::ActionRow(t, h, TrayMenuAction::Quit, _, _, _, _, _, _) => debug_assert(t == "Quit Comma Staging" && h == "", "win quit row: \{t} / \{h}")
+    _ => debug_assert(false, "win quit row expected")
+  }
+
+  // 4. Signed-in Windows rows: Voice Input / Quick Chat, title-case In Progress + tasks, Comma Pro + quota meters
+  let m_in = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows, version="1.0.24-staging.6271")
+  let _ = m_in.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ name: "Lin", email: "lin@example.com", workspace: "Lin's Workspace" }))
+  let _ = m_in.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  let _ = m_in.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    billing: Some(comma_app_state::BillingView::{
+      ..comma_app_state::billing_view_none,
+      plan: "Comma Pro",
+      status: "active",
+      subscribed: true,
+      credits: 7000L,
+      plan_usage_used_percent: 42,
+      plan_usage_other_credits: 1200L,
+      plan_usage_ends_ms: comma_app_state::fixture_now_ms + 4L * 86_400_000L,
+      plan_usage_ends_kind: "resets",
+      read_ms: comma_app_state::fixture_now_ms - 8L * 60_000L,
+      org: "Lin's Workspace",
+    }),
+  })))
+  let snap_in = tray_menu_snapshot(m_in, ex_win)
+  let mut saw_quick = false
+  let mut saw_in_progress = false
+  let mut saw_comma_pro = false
+  for r in snap_in.rows {
+    match r {
+      TrayRowKind::ActionRow(_, h, TrayMenuAction::QuickChat, _, _, _, _, _, _) => {
+        saw_quick = h.contains("Ctrl")
+      }
+      TrayRowKind::SectionHeader(s) => {
+        if s == msg("tasks_in_progress") {
+          saw_in_progress = true
+        }
+        if s == "Comma Pro" {
+          saw_comma_pro = true
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(saw_quick, "signed-in win has Quick Chat / Voice Input with Ctrl hint")
+  debug_assert(saw_in_progress, "signed-in win preserves natural case for In Progress header")
+  debug_assert(saw_comma_pro, "signed-in win preserves natural case for Comma Pro header")
+  debug_assert(tray_menu_estimated_height(snap_out, platform=comma_app_state::Platform::Windows) > tray_menu_estimated_height(snap_out, platform=comma_app_state::Platform::MacOS), "Windows estimated height accounts for 28 DIP rows & 15 DIP separators")
+
+  // 5. Settings shortcut tracks GoSettings in shortcut_table: default -> custom rebind -> unbound hides hint
+  let settings_hint = fn(model : comma_app_state::AppModel) -> String {
+    for r in tray_menu_snapshot(model, ex_win).rows {
+      match r {
+        TrayRowKind::ActionRow(_, h, TrayMenuAction::OpenSettings, _, _, _, _, _, _) => return h
+        _ => ()
+      }
+    }
+    "missing"
+  }
+  debug_assert(settings_hint(m_in) == "Ctrl+,", "default win settings shortcut: \{settings_hint(m_in)}")
+  m_in.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("appShortcuts", "go-settings=chord:ctrl+shift:KeyP"))))
+  let rebound = settings_hint(m_in)
+  debug_assert(rebound == "Ctrl+Shift+P", "rebound win settings shortcut: \{rebound}")
+  m_in.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("appShortcuts", "go-settings=seq:KeyG KeyS"))))
+  debug_assert(settings_hint(m_in) == "", "sequence win settings shortcut hidden: \{settings_hint(m_in)}")
+  m_in.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("appShortcuts", "go-settings=-"))))
+  debug_assert(settings_hint(m_in) == "", "unbound win settings shortcut hidden: \{settings_hint(m_in)}")
+
+  // 6. Estimated height fits full signed-in Windows menu down to Quit without clipping
+  let est_h = tray_menu_estimated_height(snap_in, platform=m_in.platform)
+  let fired : Array[TrayMenuAction] = []
+  let t_full = ui::Tester::tree(fn(r : view::View) { tray_menu_tree(r, m_in, fn() { ex_win }, fn(a : TrayMenuAction) { fired.push(a) }, shadow_pad=TRAY_SHADOW_PAD) }, w=TRAY_MENU_WIDTH_WINDOWS + TRAY_SHADOW_PAD * 2.0, h=est_h + TRAY_SHADOW_PAD * 2.0, theme=comma_ui::ui_theme, platform=3)
+  t_full.run_shown(300.0)
+  debug_assert(shows(t_full, "Quit Comma Staging"), "full signed-in menu shows Quit Comma Staging unclipped")
+  t_full.tap_text("Quit Comma Staging")
+  t_full.run_shown(100.0)
+  debug_assert(fired.contains(TrayMenuAction::Quit), "tapping Quit Comma Staging fires Quit")
+  t_full.dispose()
 }

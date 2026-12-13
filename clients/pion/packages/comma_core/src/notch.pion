@@ -1,0 +1,554 @@
+// Desktop Notch task progress selection and projection (ported 1:1 from
+// `clients/packages/core/src/contract.ts` `selectNotchProgress` (#7410) and
+// `clients/packages/app/src/components/tasks/NotchTaskSync.tsx`).
+//
+// Only active one-shot `agent_task` rows in the `in_progress` bucket are projected
+// into the native Notch contract (`MAX_NOTCH_TASKS = 20`, newest first). Active
+// Loops and Collaborative Tasks stay `active` between Worker turns, so they are
+// excluded from the Notch list.
+
+import "comma_protocol"
+
+///|
+/// Maximum number of Unicode scalar values kept in a single-line Notch progress string
+/// (`contract.ts` `MAX_NOTCH_PROGRESS_LENGTH`).
+pub let MAX_NOTCH_PROGRESS_LENGTH : Int = 200
+
+///|
+/// Maximum number of running one-shot Tasks projected into the Notch (`NotchTaskSync.tsx` `MAX_NOTCH_TASKS`).
+pub let MAX_NOTCH_TASKS : Int = 20
+
+///|
+/// Maximum number of running Tasks whose live Worker step feeds are followed (`NotchTaskSync.tsx` `MAX_NOTCH_STEP_FEEDS`).
+pub let MAX_NOTCH_STEP_FEEDS : Int = 2
+
+///|
+/// Wire status of a Notch task row (`CommaNotchScenePayloadTaskStatus` in `CommaNotchContracts.generated.swift`).
+#derive(Eq)
+pub enum NotchTaskStatus {
+  InProgress
+  Failed
+  Sent
+}
+
+///|
+pub fn NotchTaskStatus::as_str(self : NotchTaskStatus) -> String {
+  match self {
+    NotchTaskStatus::InProgress => "in_progress"
+    NotchTaskStatus::Failed => "failed"
+    NotchTaskStatus::Sent => "sent"
+  }
+}
+
+///|
+pub fn notch_task_status_of(s : String) -> Option[NotchTaskStatus] {
+  if s == "in_progress" {
+    Some(NotchTaskStatus::InProgress)
+  } else if s == "failed" {
+    Some(NotchTaskStatus::Failed)
+  } else if s == "sent" {
+    Some(NotchTaskStatus::Sent)
+  } else {
+    None
+  }
+}
+
+///|
+/// A single Task row projected for `NotchHost` (`NotchTaskItem` / `CommaNotchScenePayloadTask`).
+#derive(Eq)
+pub struct NotchTaskItem {
+  pub id : String
+  pub conversation_id : String
+  pub group_id : String
+  pub workspace_id : String
+  pub title : String
+  pub subtitle : String
+  pub progress_text : Option[String]
+  pub status : NotchTaskStatus
+  pub updated_at : Double
+  pub run_started_at : Option[Int64]
+}
+
+///|
+/// Minimal workspace metadata used by `with_workspace_labels` (`WorkspacesValue` in `NotchTaskSync.tsx`).
+#derive(Eq)
+pub struct NotchWorkspaceMeta {
+  pub id : String
+  pub name : String
+  pub kind : String
+  pub org_name : String
+}
+
+///|
+/// A Task followed for live Worker steps, optionally marking long-lived active Loop or Collaborative Tasks
+/// (`FollowedNotchTaskItem` in `NotchTaskSync.tsx`).
+#derive(Eq)
+pub struct FollowedNotchTaskItem {
+  pub item : NotchTaskItem
+  pub is_loop : Bool
+  pub is_collaborative : Bool
+}
+
+// --- UTF-8 scalar & whitespace helpers -------------------------------------------------------------------------
+
+fn notch_utf8_len(lead : Int) -> Int {
+  if lead < 0x80 { 1 } else if lead < 0xE0 { 2 } else if lead < 0xF0 { 3 } else { 4 }
+}
+
+fn notch_code_point(s : String, start : Int, len : Int) -> Int {
+  let b = fn(off : Int) -> Int {
+    if start + off < s.length() { s.code_unit_at(start + off) & 0x3F } else { 0 }
+  }
+  let lead = s.code_unit_at(start)
+  if len == 1 {
+    lead
+  } else if len == 2 {
+    ((lead & 0x1F) << 6) | b(1)
+  } else if len == 3 {
+    ((lead & 0x0F) << 12) | (b(1) << 6) | b(2)
+  } else {
+    ((lead & 0x07) << 18) | (b(1) << 12) | (b(2) << 6) | b(3)
+  }
+}
+
+fn notch_is_ws_cp(cp : Int) -> Bool {
+  cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D || cp == 0x0B || cp == 0x0C ||
+  cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+  cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF
+}
+
+fn notch_collapse_ws(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  let mut in_ws = false
+  let mut wrote = false
+  while i < s.length() {
+    let n = notch_utf8_len(s.code_unit_at(i))
+    let end = if i + n > s.length() { s.length() } else { i + n }
+    let cp = notch_code_point(s, i, end - i)
+    if notch_is_ws_cp(cp) {
+      in_ws = true
+    } else {
+      if in_ws && wrote {
+        sb.write_string(" ")
+      }
+      sb.write_string(s.slice(i, end))
+      wrote = true
+      in_ws = false
+    }
+    i = end
+  }
+  sb.to_string()
+}
+
+fn notch_trim_end_ws(s : String) -> String {
+  let starts : Array[Int] = []
+  let ends : Array[Int] = []
+  let mut i = 0
+  while i < s.length() {
+    let n = notch_utf8_len(s.code_unit_at(i))
+    let end = if i + n > s.length() { s.length() } else { i + n }
+    starts.push(i)
+    ends.push(end)
+    i = end
+  }
+  let mut k = starts.length()
+  while k > 0 {
+    let st = starts[k - 1]
+    let en = ends[k - 1]
+    if notch_is_ws_cp(notch_code_point(s, st, en - st)) {
+      k = k - 1
+    } else {
+      break
+    }
+  }
+  if k == 0 {
+    ""
+  } else {
+    s.slice(0, ends[k - 1])
+  }
+}
+
+///|
+/// Truncates `s` to at most `max_scalars` Unicode scalar values.
+pub fn notch_truncate_scalars(s : String, max_scalars : Int) -> String {
+  if max_scalars <= 0 {
+    return ""
+  }
+  let mut i = 0
+  let mut count = 0
+  while i < s.length() {
+    if count >= max_scalars {
+      return s.slice(0, i)
+    }
+    let n = notch_utf8_len(s.code_unit_at(i))
+    i = if i + n > s.length() { s.length() } else { i + n }
+    count = count + 1
+  }
+  s
+}
+
+///|
+/// Counts the Unicode scalar values in `s` (matching Swift `String.unicodeScalars.count`).
+pub fn notch_scalar_count(s : String) -> Int {
+  let mut i = 0
+  let mut count = 0
+  while i < s.length() {
+    let n = notch_utf8_len(s.code_unit_at(i))
+    i = if i + n > s.length() { s.length() } else { i + n }
+    count = count + 1
+  }
+  count
+}
+
+fn normalize_notch_progress(text : Option[String], title : String) -> String {
+  let raw = match text {
+    Some(t) => t
+    None => return ""
+  }
+  if raw == "" {
+    return ""
+  }
+  let single_line = notch_collapse_ws(raw)
+  if single_line == "" {
+    return ""
+  }
+  let normalized_title = notch_collapse_ws(title)
+  if normalized_title != "" && comma_protocol::ascii_lower(single_line) == comma_protocol::ascii_lower(normalized_title) {
+    return ""
+  }
+  if notch_scalar_count(single_line) > MAX_NOTCH_PROGRESS_LENGTH {
+    notch_trim_end_ws(notch_truncate_scalars(single_line, MAX_NOTCH_PROGRESS_LENGTH))
+  } else {
+    single_line
+  }
+}
+
+///|
+/// Picks the single-line progress shown under a running Task's title in the Notch:
+/// a live Worker step when valid, otherwise the Task's latest agent text,
+/// or `""` when neither adds anything beyond the title (`contract.ts` `selectNotchProgress`, #7410).
+pub fn select_notch_progress(
+  title : String,
+  step~ : Option[String] = None,
+  latest_agent_text~ : Option[String] = None,
+) -> String {
+  let s = normalize_notch_progress(step, title)
+  if s != "" {
+    return s
+  }
+  normalize_notch_progress(latest_agent_text, title)
+}
+
+///|
+/// Whether `t` is a collaborative task (`together.length > 0`).
+pub fn is_collaborative_task(t : comma_protocol::TaskConversation) -> Bool {
+  t.together.length() > 0
+}
+
+///|
+/// Whether `t` is a Loop task.
+pub fn is_loop_task(t : comma_protocol::TaskConversation) -> Bool {
+  t.loop_state.is_some() || t.task_loop.is_some() ||
+    comma_protocol::bucket_eq(comma_protocol::task_status_bucket(t.status, t.loop_state), comma_protocol::TaskBucket::Loops)
+}
+
+fn notch_sort_desc(items : Array[NotchTaskItem]) -> Array[NotchTaskItem] {
+  let out = items.copy()
+  let mut i = 1
+  while i < out.length() {
+    let cur = out[i]
+    let mut j = i
+    while j > 0 && out[j - 1].updated_at < cur.updated_at {
+      out[j] = out[j - 1]
+      j = j - 1
+    }
+    out[j] = cur
+    i = i + 1
+  }
+  out
+}
+
+fn notch_sort_followed_desc(items : Array[FollowedNotchTaskItem]) -> Array[FollowedNotchTaskItem] {
+  let out = items.copy()
+  let mut i = 1
+  while i < out.length() {
+    let cur = out[i]
+    let mut j = i
+    while j > 0 && out[j - 1].item.updated_at < cur.item.updated_at {
+      out[j] = out[j - 1]
+      j = j - 1
+    }
+    out[j] = cur
+    i = i + 1
+  }
+  out
+}
+
+fn build_notch_items(
+  tasks : Array[comma_protocol::TaskConversation],
+  workspace_id : String,
+  run_started_at : Map[String, Int64],
+) -> Array[NotchTaskItem] {
+  let raw : Array[NotchTaskItem] = []
+  for t in tasks {
+    let subtitle = select_notch_progress(t.title, latest_agent_text=t.latest_agent_text)
+    let progress_text = if subtitle != "" { Some(subtitle) } else { None }
+    let run_at = match run_started_at.get(t.id) {
+      Some(ms) if ms >= 1L => Some(ms)
+      _ => None
+    }
+    raw.push(NotchTaskItem::{
+      id: t.id,
+      conversation_id: t.id,
+      group_id: t.group_id,
+      workspace_id,
+      title: t.title,
+      subtitle,
+      progress_text,
+      status: NotchTaskStatus::InProgress,
+      updated_at: t.updated_at.unwrap_or(0.0),
+      run_started_at: run_at,
+    })
+  }
+  let sorted = notch_sort_desc(raw)
+  if sorted.length() <= MAX_NOTCH_TASKS {
+    return sorted
+  }
+  let capped : Array[NotchTaskItem] = Array::with_capacity(MAX_NOTCH_TASKS)
+  for i in 0..<MAX_NOTCH_TASKS {
+    capped.push(sorted[i])
+  }
+  capped
+}
+
+///|
+/// The running one-shot Tasks the Notch lists: only `agent_task` rows in `in_progress`,
+/// excluding Loops and Collaborative Tasks, at most `MAX_NOTCH_TASKS` (20), newest first
+/// (`NotchTaskSync.tsx` `toNotchTaskItems` / `runningListItems`).
+pub fn to_notch_task_items(
+  tasks : Array[comma_protocol::TaskConversation],
+  workspace_id : String,
+  run_started_at~ : Map[String, Int64] = Map::new(),
+) -> Array[NotchTaskItem] {
+  let filtered : Array[comma_protocol::TaskConversation] = []
+  for t in tasks {
+    if t.kind != "agent_task" {
+      continue
+    }
+    let b = comma_protocol::task_status_bucket(t.status, t.loop_state)
+    if comma_protocol::bucket_eq(b, comma_protocol::TaskBucket::InProgress) &&
+       !is_collaborative_task(t) && !is_loop_task(t) {
+      filtered.push(t)
+    }
+  }
+  build_notch_items(filtered, workspace_id, run_started_at)
+}
+
+///|
+/// Active Collaborative Tasks: never listed in the Notch, followed for Task card steps while running
+/// (`NotchTaskSync.tsx` `toNotchCollaborativeTaskItems`).
+pub fn to_notch_collaborative_task_items(
+  tasks : Array[comma_protocol::TaskConversation],
+  workspace_id : String,
+  run_started_at~ : Map[String, Int64] = Map::new(),
+) -> Array[FollowedNotchTaskItem] {
+  let filtered : Array[comma_protocol::TaskConversation] = []
+  for t in tasks {
+    if t.kind != "agent_task" {
+      continue
+    }
+    let b = comma_protocol::task_status_bucket(t.status, t.loop_state)
+    if comma_protocol::bucket_eq(b, comma_protocol::TaskBucket::InProgress) && is_collaborative_task(t) {
+      filtered.push(t)
+    }
+  }
+  let out : Array[FollowedNotchTaskItem] = []
+  for item in build_notch_items(filtered, workspace_id, run_started_at) {
+    out.push(FollowedNotchTaskItem::{ item, is_loop: false, is_collaborative: true })
+  }
+  out
+}
+
+///|
+/// Active Loops (`loops` bucket with `task_loop.state == "active"` or `loop_state == Some("active")`):
+/// never listed in the Notch, followed after running one-shot Tasks (`NotchTaskSync.tsx` `toNotchLoopTaskItems`).
+pub fn to_notch_loop_task_items(
+  tasks : Array[comma_protocol::TaskConversation],
+  workspace_id : String,
+  run_started_at~ : Map[String, Int64] = Map::new(),
+) -> Array[FollowedNotchTaskItem] {
+  let filtered : Array[comma_protocol::TaskConversation] = []
+  for t in tasks {
+    if t.kind != "agent_task" {
+      continue
+    }
+    let b = comma_protocol::task_status_bucket(t.status, t.loop_state)
+    let active_loop = match t.task_loop {
+      Some(l) => l.state == "active"
+      None => t.loop_state == Some("active")
+    }
+    if comma_protocol::bucket_eq(b, comma_protocol::TaskBucket::Loops) && active_loop {
+      filtered.push(t)
+    }
+  }
+  let out : Array[FollowedNotchTaskItem] = []
+  for item in build_notch_items(filtered, workspace_id, run_started_at) {
+    out.push(FollowedNotchTaskItem::{ item, is_loop: true, is_collaborative: false })
+  }
+  out
+}
+
+///|
+/// Picks up to `MAX_NOTCH_STEP_FEEDS` Tasks whose Workers should be followed
+/// (`NotchTaskSync.tsx` `notchStepFeedTasks`).
+pub fn notch_step_feed_tasks(
+  tasks : Array[NotchTaskItem],
+  idle_between_runs~ : Array[FollowedNotchTaskItem] = [],
+  background_tasks~ : Array[NotchTaskItem] = [],
+  prefer_primary~ : Bool = false,
+) -> Array[FollowedNotchTaskItem] {
+  let wrap = fn(xs : Array[NotchTaskItem]) -> Array[FollowedNotchTaskItem] {
+    let out : Array[FollowedNotchTaskItem] = []
+    for it in xs {
+      out.push(FollowedNotchTaskItem::{ item: it, is_loop: false, is_collaborative: false })
+    }
+    out
+  }
+  let ordered : Array[FollowedNotchTaskItem] = []
+  if prefer_primary {
+    ordered.extend(wrap(notch_sort_desc(tasks)))
+    ordered.extend(notch_sort_followed_desc(idle_between_runs))
+    ordered.extend(wrap(notch_sort_desc(background_tasks)))
+  } else {
+    let all_running : Array[NotchTaskItem] = []
+    all_running.extend(tasks)
+    all_running.extend(background_tasks)
+    ordered.extend(wrap(notch_sort_desc(all_running)))
+    ordered.extend(notch_sort_followed_desc(idle_between_runs))
+  }
+  if ordered.length() <= MAX_NOTCH_STEP_FEEDS {
+    return ordered
+  }
+  let out : Array[FollowedNotchTaskItem] = Array::with_capacity(MAX_NOTCH_STEP_FEEDS)
+  for i in 0..<MAX_NOTCH_STEP_FEEDS {
+    out.push(ordered[i])
+  }
+  out
+}
+
+///|
+/// Overlays each followed Worker's latest live step onto its Task row, falling back to existing
+/// subtitle (`latestAgentText`) when the step is blank or duplicates the title
+/// (`NotchTaskSync.tsx` `withWorkerSteps`).
+pub fn with_worker_steps(
+  tasks : Array[NotchTaskItem],
+  steps : Map[String, String],
+) -> Array[NotchTaskItem] {
+  if steps.length() == 0 {
+    return tasks
+  }
+  let out : Array[NotchTaskItem] = Array::with_capacity(tasks.length())
+  for task in tasks {
+    let subtitle = select_notch_progress(
+      task.title,
+      step=steps.get(task.id),
+      latest_agent_text=if task.subtitle != "" { Some(task.subtitle) } else { None },
+    )
+    let progress_text = if subtitle != "" { Some(subtitle) } else { None }
+    if subtitle == task.subtitle && progress_text == task.progress_text {
+      out.push(task)
+    } else {
+      out.push(NotchTaskItem::{ ..task, subtitle, progress_text })
+    }
+  }
+  out
+}
+
+///|
+/// Workspace display name for Notch subtitles: team workspaces use their org name (or workspace name);
+/// personal/standard workspaces return `""` so personal rows omit the prefix (`workspaceLabel(w, "")`).
+pub fn notch_workspace_label(ws : NotchWorkspaceMeta) -> String {
+  if ws.kind != "team" {
+    return ""
+  }
+  let org = ws.org_name.trim()
+  if org != "" {
+    return org
+  }
+  ws.name.trim()
+}
+
+///|
+/// With several workspaces, non-personal rows keep their workspace name on the subtitle line so
+/// team tasks stay distinct; personal rows show only progress (`NotchTaskSync.tsx` `withWorkspaceLabels`).
+pub fn with_workspace_labels(
+  tasks : Array[NotchTaskItem],
+  workspaces : Array[NotchWorkspaceMeta],
+  label : (String, String) -> String,
+) -> Array[NotchTaskItem] {
+  if workspaces.length() < 2 {
+    return tasks
+  }
+  let out : Array[NotchTaskItem] = Array::with_capacity(tasks.length())
+  for task in tasks {
+    let mut name = ""
+    for w in workspaces {
+      if w.id == task.workspace_id {
+        name = notch_workspace_label(w)
+        break
+      }
+    }
+    if name == "" {
+      out.push(task)
+    } else if task.subtitle == "" {
+      out.push(NotchTaskItem::{ ..task, subtitle: name })
+    } else if task.subtitle == name {
+      out.push(NotchTaskItem::{ ..task, subtitle: name, progress_text: None })
+    } else {
+      out.push(NotchTaskItem::{ ..task, subtitle: label(name, task.subtitle) })
+    }
+  }
+  out
+}
+
+///|
+/// Projects the active workspace's running one-shot Tasks from `Core`, overlaid with live Worker steps
+/// (merging `extra_steps` before workspace labeling so team prefixes like `"Acme · <step>"` are preserved)
+/// and multi-workspace labels (`NotchTaskSync.tsx`).
+pub fn Core::notch_tasks(
+  self : Core,
+  label : (String, String) -> String,
+  step_words~ : (WorkerShown) -> String = fn(s : WorkerShown) { if s.detail != "" { s.detail } else { s.kind } },
+  extra_steps~ : Map[String, String] = Map::new(),
+) -> Array[NotchTaskItem] {
+  let ws_id = match self.current_workspace {
+    Some(id) => id
+    None => return []
+  }
+  let running = to_notch_task_items(self.tasks_in(Some(comma_protocol::TaskBucket::InProgress)), ws_id)
+  let steps : Map[String, String] = Map::new()
+  for entry in self.worker_steps() {
+    let w = step_words(entry.1)
+    if w != "" {
+      steps.set(entry.0, w)
+    }
+  }
+  for k in extra_steps.keys() {
+    match extra_steps.get(k) {
+      Some(w) if w != "" => steps.set(k, w)
+      _ => ()
+    }
+  }
+  let stepped = with_worker_steps(running, steps)
+  let ws_meta : Array[NotchWorkspaceMeta] = []
+  for w in self.workspaces() {
+    ws_meta.push(NotchWorkspaceMeta::{
+      id: w.id,
+      name: w.name,
+      kind: self.workspace_kind(w.id),
+      org_name: self.workspace_org_name(w.id),
+    })
+  }
+  with_workspace_labels(stepped, ws_meta, label)
+}

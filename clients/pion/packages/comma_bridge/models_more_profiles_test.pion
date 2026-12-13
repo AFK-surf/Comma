@@ -1,0 +1,32 @@
+// Settings › Model & API's next page of profiles end to end (models.ts `models.moreProfiles`): a page with a cursor
+// shows Show more profiles; pressing it reads the page after the cursor, adds its profiles not already shown after
+// them, and the last page takes the button away.
+
+import "comma_app"
+import "view"
+
+fn mmp_page(items : Array[String], next : String) -> String {
+  "{\"accounts\":[" + items.join(",") + "],\"next\":\"" + next + "\"}"
+}
+
+fn mmp_profile(id : String, name : String) -> String {
+  "{\"id\":\"" + id + "\",\"credential_kind\":\"provider_api_key\",\"source\":\"anthropic\",\"name\":\"" + name + "\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\"}"
+}
+
+test "models.moreProfiles: the next page is read on press, added without repeats, and the last page ends the button" {
+  let r = ms_open()
+  let more = comma_app::msg("settings_providers_more_profiles")
+  r.answer("GET", MS_WS + "/agent-models", 200, MS_AGENTS)
+  r.answer("GET", MS_WS + "/subscription-accounts", 200, mmp_page([mmp_profile("pf_a", "First key"), mmp_profile("pf_b", "Second key")], "pf_b"))
+  r.answer("GET", "/v1/comma/model-catalog", 200, MS_CATALOG)
+  debug_assert(r.says("First key") && r.says("Second key"), "the first page")
+  debug_assert(r.t.query(view::Role::Button, label=more) is Some(_), "Show more profiles while another page is there")
+  r.t.click(view::Role::Button, label=more)
+  r.settle()
+  let after = MS_WS + "/subscription-accounts?view=profiles&after=pf_b"
+  debug_assert(r.asked("GET", after) == 1, "the page after the cursor read")
+  r.answer("GET", after, 200, mmp_page([mmp_profile("pf_b", "Second key renamed"), mmp_profile("pf_c", "Third key")], ""))
+  debug_assert(r.says("First key") && r.says("Second key") && r.says("Third key") && !r.says("Second key renamed"), "added after, without repeats")
+  debug_assert(r.t.query(view::Role::Button, label=more) is None, "no button after the last page")
+  r.t.dispose()
+}

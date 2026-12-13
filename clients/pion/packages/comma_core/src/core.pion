@@ -481,6 +481,8 @@ pub struct Core {
   // Follow-up suggestions (suggestions.pion), Home's Routines (recommendations.pion), the devices a new Task can run
   // on (task_places.pion).
   mut sug : SugState
+  // Task-first onboarding cards and the desktop's computer context (onboarding_tasks.pion).
+  mut obt : ObTasksState
   mut rec : RecState
   mut upcoming : UpcomingMeetingsState
   mut devices : DevicesState
@@ -659,6 +661,7 @@ pub fn Core::new(info : HostInfo) -> Core {
     treq: new_task_requests(),
     sdev: new_settings_devices(),
     sug: new_sug_state(),
+    obt: new_ob_tasks_state(),
     rec: new_rec_state(),
     upcoming: new_upcoming_meetings_state(),
     devices: new_devices_state(),
@@ -969,6 +972,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
   self.observe_suggestions()
   // (the shown Task Feed follows the workspace's Tasks)
   self.observe_task_feed()
+  self.observe_location_sharing()
   // (where the host stays on, the account's workspaces follow the stations hosting their unfinished Tasks)
   self.keep_stations_linked()
   self.stepping = false
@@ -1413,16 +1417,9 @@ fn Core::set_location_sharing(self : Core, acct : String, ws : String, on : Bool
       let v = if on { "1" } else { "0" }
       self.kept.set(k, v)
       self.emit(Effect::StorePut(k, v))
-      if !on {
-        self.client_location = None
-      }
       self.ver_settings = self.ver_settings + 1
     }
-    _ => {
-      if !on {
-        self.client_location = None
-      }
-    }
+    _ => ()
   }
 }
 

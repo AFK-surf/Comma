@@ -1,7 +1,7 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createBftApi } from "../src/api";
+import { BftApiError, createBftApi } from "../src/api";
 import { messages } from "../src/messages";
 import { OperatorBadgeView } from "../src/OperatorBadge";
 import { operatorSchema, type OperatorBadgeData } from "../src/operatorModel";
@@ -54,12 +54,39 @@ const badge = (
           kind: "digest",
           id: "sch1_2",
           paused: false,
-          cron: "0 17 * * 5",
+          cron: "0 20 * * 1-5",
           next_fire_at: null,
         },
       ],
     },
   });
+
+const lin = { id: "usr_lin", name: "Lin Wu", email: "lin@example.com" };
+const zhou = { id: "usr_zhou", name: "Zhou Yu", email: "zhou@example.com" };
+
+/** The badge with a mentor block, as a server with mentors sends it. */
+const mentored = (
+  person: typeof zhou | null,
+  status: string,
+  overrides: Partial<OperatorBadgeData["operator"]> = {}
+) =>
+  operatorSchema.parse({
+    ...badge(overrides),
+    mentor: {
+      person,
+      workspace:
+        status === "ready" || status === "offline"
+          ? {
+              status,
+              name: "Acme Eng",
+              station_name: "build-mac-01",
+              connected: status === "ready",
+            }
+          : { status, name: null, station_name: null, connected: false },
+    },
+  });
+
+const save = () => screen.getByRole("button", { name: messages.settings.save });
 
 const notice = (text: string) => screen.queryByText(text, { exact: false });
 
@@ -67,6 +94,17 @@ function setup(data: OperatorBadgeData, admin = true, canTriage = false) {
   const api = createBftApi();
   const update = vi.spyOn(api, "updateOperator").mockResolvedValue(data);
   const pause = vi.spyOn(api, "pauseOperator").mockResolvedValue({ paused: true });
+  const hireOptions = vi.spyOn(api, "operatorHireOptions").mockResolvedValue({
+    can_create: true,
+    can_assign_department: false,
+    members: [lin, zhou, { id: "usr_he", name: "He Jia", email: "he@example.com" }],
+    members_complete: true,
+    departments: [],
+    plugins: [],
+    plugins_status: "ok",
+    handover_sources: [],
+    defaults: { probation_days: 7, timezone: "UTC", work_beat_cron: "0 9 * * 1-5" },
+  });
   vi.spyOn(api, "swarmTasks").mockResolvedValue({
     project: { id: "prj_1", name: "Support", role: "admin" },
     status: "ok",
@@ -97,7 +135,7 @@ function setup(data: OperatorBadgeData, admin = true, canTriage = false) {
       />
     </ApiContext>
   );
-  return { update, pause, onChanged, user: userEvent.setup() };
+  return { update, pause, hireOptions, onChanged, user: userEvent.setup() };
 }
 
 describe("OperatorBadgeView", () => {
@@ -377,5 +415,137 @@ describe("OperatorBadgeView", () => {
     setup(badge({ day1_started: true, probation_days: 14, probation_days_left: 13 }));
     expect(screen.getByText(t.status.probation(13))).toBeInTheDocument();
     expect(screen.queryByText(t.status.probationFromDay1(14))).not.toBeInTheDocument();
+  });
+  it("shows who looks after it: the lead, the mentor and a connected technical mentor", () => {
+    const { hireOptions } = setup(mentored(zhou, "ready"));
+    expect(screen.getByLabelText(t.peopleLabel)).toBeInTheDocument();
+    expect(screen.getByText("Lin Wu · lin@example.com")).toBeInTheDocument();
+    expect(screen.getByText(t.leadRole)).toBeInTheDocument();
+    expect(screen.getByText("Zhou Yu · zhou@example.com")).toBeInTheDocument();
+    expect(screen.getByText(t.mentorRole)).toBeInTheDocument();
+    expect(screen.getByText("Acme Eng · build-mac-01")).toBeInTheDocument();
+    expect(screen.getByText(t.workspaceOnline)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: t.workspaceManage })).toHaveAttribute(
+      "href",
+      "/orgs/acme/projects/prj_1/stillfail"
+    );
+    // Reading the badge does not load the organization's members.
+    expect(hireOptions).not.toHaveBeenCalled();
+  });
+
+  it("reads no workspace as a quiet option, and one it cannot read apart from it", () => {
+    setup(mentored(null, "none"));
+    expect(screen.getByText(t.mentorNone)).toBeInTheDocument();
+    expect(screen.getByText(t.workspaceNone)).toBeInTheDocument();
+    expect(screen.getByText(t.workspaceNoneNote)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: t.workspaceSetUp })).toBeInTheDocument();
+    expect(screen.queryByText(t.workspaceOnline)).not.toBeInTheDocument();
+    expect(screen.queryByText(t.workspaceOffline)).not.toBeInTheDocument();
+    cleanup();
+
+    setup(mentored(null, "unavailable"));
+    expect(screen.getByText(t.workspaceUnavailable)).toBeInTheDocument();
+    expect(screen.queryByText(t.workspaceNone)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: t.workspaceSetUp })
+    ).not.toBeInTheDocument();
+    cleanup();
+
+    setup(mentored(zhou, "offline"));
+    expect(screen.getByText("Acme Eng · build-mac-01")).toBeInTheDocument();
+    expect(screen.getByText(t.workspaceOffline)).toBeInTheDocument();
+    expect(screen.getByText(t.workspaceOfflineNote)).toBeInTheDocument();
+  });
+
+  it("lets an admin choose a mentor from the members, loaded on open, without the lead", async () => {
+    const { update, hireOptions, onChanged, user } = setup(mentored(null, "none"));
+    await user.click(screen.getByRole("button", { name: t.mentorSetLabel }));
+    expect(hireOptions).toHaveBeenCalledTimes(1);
+    const dialog = await screen.findByRole("dialog", { name: t.mentorDialogTitle });
+    // Nothing changed yet.
+    expect(save()).toBeDisabled();
+    await user.click(await screen.findByRole("button", { name: t.mentorLabel }));
+    expect(
+      screen.queryByRole("button", { name: /lin@example.com/ })
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /zhou@example.com/ }));
+    expect(dialog).toHaveTextContent("Zhou Yu · zhou@example.com");
+    await user.click(save());
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith("acme", "prj_1", {
+        mentor_user_id: "usr_zhou",
+      })
+    );
+    await waitFor(() => expect(onChanged).toHaveBeenCalled());
+  });
+
+  it("lets an admin of a paused colleague change or clear the mentor", async () => {
+    const { update, user } = setup(mentored(zhou, "ready", { status: "paused" }));
+    await user.click(screen.getByRole("button", { name: t.mentorChangeLabel }));
+    await screen.findByRole("dialog", { name: t.mentorDialogTitle });
+    await user.click(await screen.findByRole("button", { name: t.mentorLabel }));
+    await user.click(screen.getByRole("button", { name: t.mentorNoneOption }));
+    await user.click(screen.getByRole("button", { name: messages.settings.save }));
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith("acme", "prj_1", { mentor_user_id: null })
+    );
+  });
+
+  it("says when the picked mentor was refused", async () => {
+    const { update, user } = setup(mentored(null, "none"));
+    update.mockRejectedValue(
+      new BftApiError(422, "Check the highlighted field.", "invalid_operator", {
+        mentor_user_id: "is invalid",
+      })
+    );
+    await user.click(screen.getByRole("button", { name: t.mentorSetLabel }));
+    await user.click(await screen.findByRole("button", { name: t.mentorLabel }));
+    await user.click(screen.getByRole("button", { name: /he@example.com/ }));
+    await user.click(screen.getByRole("button", { name: messages.settings.save }));
+    expect(await screen.findByText(t.errors.mentor)).toBeInTheDocument();
+    expect(
+      screen.getByRole("dialog", { name: t.mentorDialogTitle })
+    ).toBeInTheDocument();
+  });
+
+  it("shows the mentor read-only to a member and for a colleague who left", () => {
+    const { hireOptions } = setup(mentored(zhou, "ready"), false);
+    expect(screen.getByText("Zhou Yu · zhou@example.com")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: t.mentorChangeLabel })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: t.workspaceManage })
+    ).not.toBeInTheDocument();
+    expect(hireOptions).not.toHaveBeenCalled();
+    cleanup();
+
+    setup(
+      operatorSchema.parse({
+        ...mentored(null, "none"),
+        handover: { status: "forbidden" },
+      })
+    );
+    expect(screen.getByText(t.mentorNone)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: t.mentorSetLabel })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: t.workspaceSetUp })
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows only the lead for a server that predates mentors, and reads an unknown workspace state as unreadable", () => {
+    expect(badge().mentor).toBeUndefined();
+    setup(badge());
+    expect(screen.getByText("Lin Wu · lin@example.com")).toBeInTheDocument();
+    expect(screen.queryByText(t.mentorLabel)).not.toBeInTheDocument();
+    expect(screen.queryByText(t.workspaceLabel)).not.toBeInTheDocument();
+
+    const odd = operatorSchema.parse({
+      ...badge(),
+      mentor: { person: null, workspace: { status: "sleeping" } },
+    });
+    expect(odd.mentor?.workspace.status).toBe("unavailable");
   });
 });

@@ -35,11 +35,14 @@ defmodule SalixWeb.StationTasksTest do
       )
     end
 
-    def append(_group_id, _conversation_id, _agent_id, attrs) do
+    def append(group_id, _conversation_id, _agent_id, attrs) do
       SystemsRuntime.Agent.get_and_update(__MODULE__, fn state ->
         case Enum.find(state.messages, &(&1["client_request_id"] == attrs["client_request_id"])) do
           nil ->
-            message = Map.put(attrs, "seq", length(state.messages) + 1)
+            message =
+              attrs
+              |> Map.put("seq", length(state.messages) + 1)
+              |> Map.put("_group_id", group_id)
 
             {{:ok, Map.put(message, "inserted", true)},
              %{state | messages: state.messages ++ [message]}}
@@ -68,12 +71,17 @@ defmodule SalixWeb.StationTasksTest do
     def participants(_group_id, _conversation_id),
       do: {:ok, SystemsRuntime.Agent.get(__MODULE__, & &1.participants)}
 
-    def message(_group_id, _conversation_id, message_id) do
+    def message(group_id, _conversation_id, message_id) do
+      SystemsRuntime.Agent.update(__MODULE__, &Map.put(&1, :last_message_group_id, group_id))
+
       case Enum.find(messages(), &(&1["message_id"] == message_id)) do
         nil -> {:error, :not_found}
         message -> {:ok, message}
       end
     end
+
+    def last_message_group_id,
+      do: SystemsRuntime.Agent.get(__MODULE__, &Map.get(&1, :last_message_group_id))
 
     # A blob's bytes are the test's `blob/1`, kept by its uuid.
     def blob(%{"uuid" => uuid}, bytes),
@@ -2239,5 +2247,131 @@ defmodule SalixWeb.StationTasksTest do
              %{"kind" => "ember", "id" => "salix"},
              %{"kind" => "ember", "id" => "salix"}
            ]
+  end
+
+  test "shared stillfail station routes outbound give and inbound post/file/hello to borrower group_id and rejects unlinked groups",
+       context do
+    owner_view = context.view
+    tenant = owner_view.tenant_id
+    owner_group = owner_view.group_id
+    device = owner_view.device_id
+    borrower_group = SalixStore.Ids.new_group_id(tenant)
+    unlinked_group = SalixStore.Ids.new_group_id(tenant)
+
+    # Register owned station and link borrower_group (not unlinked_group).
+    assert {:ok, _} = SalixStore.StillfailStations.register(tenant, owner_group, device)
+
+    assert {:ok, _} =
+             SalixStore.StillfailStations.link_shared(tenant, borrower_group, owner_group, device)
+
+    run_id = connect!(owner_view)
+    borrower_task = SalixStore.Ids.new_conversation_id()
+    unlinked_task = SalixStore.Ids.new_conversation_id()
+
+    borrower_row = %{
+      context.row
+      | group_id: borrower_group,
+        conversation_id: borrower_task,
+        session: "ember:borrow-1"
+    }
+
+    unlinked_row = %{
+      context.row
+      | group_id: unlinked_group,
+        conversation_id: unlinked_task,
+        session: "ember:unlinked-1"
+    }
+
+    # Outbound: borrower group's task dispatches over owner group's connected run.
+    assert :ok = StationTasks.joined(borrower_row)
+    settle_receive({:asked, ^run_id, "task.put", %{"task" => ^borrower_task, "through" => 2}})
+    assert_sent(borrower_row, 2)
+
+    # Inbound task.post from owner connector writes to borrower_group (row.group_id), not owner_group.
+    assert {:ok, %{"seq" => 3}} =
+             StationTasks.post(owner_view, %{
+               "task" => borrower_task,
+               "session" => "ember:borrow-1",
+               "text" => "reply for borrower",
+               "key" => "k-borrow-1",
+               "declared" => "all_done"
+             })
+
+    posted = Enum.find(FakeTask.messages(), &(&1["seq"] == 3))
+    assert posted["_group_id"] == borrower_group
+
+    # Inbound task.file from owner connector reads message in borrower_group (row.group_id).
+    ref = %{"kind" => "blob", "uuid" => "blob_borrow_1", "size" => 5}
+    FakeTask.blob(ref, "hello")
+
+    FakeTask.add(%{
+      "message_id" => "msg_borrow_file",
+      "actor_type" => "agent",
+      "agent_id" => "agt_router",
+      "content" => [
+        %{
+          "type" => "file",
+          "path" => "/uploads/note.txt",
+          "file_name" => "note.txt",
+          "blob_ref" => ref
+        }
+      ]
+    })
+
+    assert {:ok, %{"name" => "note.txt", "data" => encoded}} =
+             StationTasks.file(owner_view, %{
+               "task" => borrower_task,
+               "session" => "ember:borrow-1",
+               "id" => "msg_borrow_file",
+               "index" => 0,
+               "offset" => 0
+             })
+
+    assert Base.decode64!(encoded) == "hello"
+    assert FakeTask.last_message_group_id() == borrower_group
+
+    # Unlinked group fails closed on inbound task.post even if a StationTaskSessions row exists.
+    assert :ok = StationTaskSessions.join(unlinked_row)
+
+    assert {:error, :not_taking_part} =
+             StationTasks.post(owner_view, %{
+               "task" => unlinked_task,
+               "session" => "ember:unlinked-1",
+               "text" => "should be rejected",
+               "key" => "k-unlinked-1"
+             })
+
+    # Reconnect hello from owner connector recovers borrower_task without sending task.leave for it.
+    assert {:ok, %{}} =
+             StationTasks.hello(owner_view, %{
+               "tasks" => [%{"task" => borrower_task, "fetched" => 2}]
+             })
+
+    settle_receive({:asked, ^run_id, "task.put", %{"task" => ^borrower_task}})
+    refute_received {:asked, ^run_id, "task.leave", %{"task" => ^borrower_task}}
+
+    # Transient DB failure reading a linked group's sessions fails closed without sending task.leave.
+    failing_sessions =
+      defmodule FailingLinkedSessions do
+        def of_device(_tenant, _group, _device), do: {:error, :db_unavailable}
+      end
+      |> elem(1)
+
+    previous_cfg = SystemsRuntime.get_env(:salix_web, :station_tasks, [])
+
+    SystemsRuntime.put_env(
+      :salix_web,
+      :station_tasks,
+      Keyword.put(previous_cfg, :task_sessions, failing_sessions)
+    )
+
+    on_exit(fn -> SystemsRuntime.put_env(:salix_web, :station_tasks, previous_cfg) end)
+
+    assert {:error, :db_unavailable} =
+             StationTasks.hello(owner_view, %{
+               "tasks" => [%{"task" => borrower_task, "fetched" => 2}]
+             })
+
+    refute_received {:asked, ^run_id, "task.leave", %{"task" => ^borrower_task}}
   end
 end

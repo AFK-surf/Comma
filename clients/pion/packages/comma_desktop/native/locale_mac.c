@@ -175,7 +175,7 @@ typedef struct {
 /* Reads the device's current coordinates AND real CLLocation.timestamp (Unix ms) on the dedicated location worker.
  * All CLLocationManager lifecycle & queries are serialized under comma_cl_mu.
  * Returns 1 on success, -1 if permission denied/restricted, 0 if unavailable/timed out. */
-int comma_os_location_read(double *lat, double *lon, double *acc, long long *ts_ms, int timeout_ms) {
+int comma_os_location_read(double *lat, double *lon, double *acc, long long *ts_ms, int timeout_ms, int prompt) {
   if (!lat || !lon || !acc || !ts_ms) return 0;
 
   pthread_mutex_lock(&comma_cl_mu);
@@ -183,6 +183,11 @@ int comma_os_location_read(double *lat, double *lon, double *acc, long long *ts_
   if (st == 2 || st == 3) {
     pthread_mutex_unlock(&comma_cl_mu);
     return -1;
+  }
+  /* An automatic read must never ask, even if the grant changed while queued. */
+  if (!prompt && st != 4) {
+    pthread_mutex_unlock(&comma_cl_mu);
+    return 0;
   }
   id mgr = comma_get_location_manager_locked();
   if (!mgr) {
@@ -669,23 +674,42 @@ static void comma_stop_child_locked(pid_t *pid_slot, int *in_fd_slot, int *out_f
   }
 }
 
+static void comma_close_pipe(int fds[2]) {
+  if (fds[0] >= 0) close(fds[0]);
+  if (fds[1] >= 0) close(fds[1]);
+  fds[0] = -1;
+  fds[1] = -1;
+}
+
+/* A pipe whose both ends are close-on-exec (macOS has no pipe2), or 0 with nothing left open. */
+static int comma_pipe_cloexec(int fds[2]) {
+  if (pipe(fds) != 0) {
+    fds[0] = -1;
+    fds[1] = -1;
+    return 0;
+  }
+  if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+    comma_close_pipe(fds);
+    return 0;
+  }
+  return 1;
+}
+
 static int comma_spawn_with_pipes_locked(const char *prog, char *const argv[], pid_t *pid_slot, int *in_fd_slot, int *out_fd_slot) {
+  /* Close-on-exec on every end, or no child at all: the persistent child's pipes are not inherited by any program
+   * started later (the synch daemon outlives Comma), so the child sees EOF when Comma ends. dup2 below clears the flag
+   * on the child's own stdin and stdout only. */
   int in_fds[2] = {-1, -1};
   int out_fds[2] = {-1, -1};
-  if (pipe(in_fds) != 0) return 0;
-  if (out_fd_slot && pipe(out_fds) != 0) {
-    close(in_fds[0]);
-    close(in_fds[1]);
+  if (!comma_pipe_cloexec(in_fds)) return 0;
+  if (out_fd_slot && !comma_pipe_cloexec(out_fds)) {
+    comma_close_pipe(in_fds);
     return 0;
   }
   pid_t pid = fork();
   if (pid < 0) {
-    close(in_fds[0]);
-    close(in_fds[1]);
-    if (out_fd_slot) {
-      close(out_fds[0]);
-      close(out_fds[1]);
-    }
+    comma_close_pipe(in_fds);
+    comma_close_pipe(out_fds);
     return 0;
   }
   if (pid == 0) {

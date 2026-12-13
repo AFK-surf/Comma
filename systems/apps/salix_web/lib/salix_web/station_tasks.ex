@@ -247,7 +247,9 @@ defmodule SalixWeb.StationTasks do
 
   def check_multi_session(tenant, group, %{"device_id" => device})
       when is_binary(tenant) and is_binary(group) and is_binary(device) do
-    case SalixEnv.Registry.get_device(tenant, group, device) do
+    device_group = device_owner_group(tenant, group, device)
+
+    case SalixEnv.Registry.get_device(tenant, device_group, device) do
       {:ok, %{"status" => "connected", "meta" => %{"capabilities" => caps}}} when is_map(caps) ->
         check_multi_caps(caps)
 
@@ -1246,7 +1248,9 @@ defmodule SalixWeb.StationTasks do
 
           wire_start =
             if is_map(wire_start) and stillfail_device?(current, caps) do
-              _ = SalixStore.StillfailStations.ensure(tenant, group, device)
+              if device_owner_group(tenant, group, device) == group do
+                _ = SalixStore.StillfailStations.ensure(tenant, group, device)
+              end
 
               if personal_stillfail_device?(current) do
                 wire_start
@@ -2351,7 +2355,65 @@ defmodule SalixWeb.StationTasks do
   @doc "`task.hello` from the device of `view`: it is given what it missed of every Task it takes part in."
   def hello(%{tenant_id: tenant, group_id: group, device_id: device} = view, params) do
     run_id = Map.get(view, :connector_run_id) || online_run(tenant, group, device)
-    with :ok <- give_device(tenant, group, device, had(params), run_id, :hello), do: {:ok, %{}}
+    raw_had = had(params)
+    linked = SalixStore.StillfailStations.linked_groups(tenant, group, device)
+
+    if linked == [] do
+      with :ok <- give_device(tenant, group, device, raw_had, run_id, :hello), do: {:ok, %{}}
+    else
+      hello_with_linked(tenant, group, linked, device, raw_had, run_id)
+    end
+  end
+
+  defp hello_with_linked(tenant, group, linked, device, raw_had, run_id) do
+    linked_reads =
+      Enum.reduce_while(linked, {:ok, %{}}, fn linked_group, {:ok, acc} ->
+        case task_sessions().of_device(tenant, linked_group, device) do
+          {:ok, rows} ->
+            {:cont, {:ok, Map.put(acc, linked_group, MapSet.new(rows, & &1.conversation_id))}}
+
+          {:error, reason} ->
+            {:halt, {:error, reason}}
+        end
+      end)
+
+    with {:ok, linked_taking_by_group} <- linked_reads do
+      all_linked_taking =
+        Enum.reduce(linked_taking_by_group, MapSet.new(), fn {_g, set}, acc ->
+          MapSet.union(acc, set)
+        end)
+
+      owner_had =
+        case raw_had do
+          nil ->
+            nil
+
+          map when is_map(map) ->
+            Map.reject(map, fn {task, _} -> MapSet.member?(all_linked_taking, task) end)
+        end
+
+      with :ok <- give_device(tenant, group, device, owner_had, run_id, :hello),
+           :ok <-
+             Enum.reduce_while(linked, :ok, fn linked_group, :ok ->
+               group_taking = Map.fetch!(linked_taking_by_group, linked_group)
+
+               group_had =
+                 case raw_had do
+                   nil ->
+                     nil
+
+                   map when is_map(map) ->
+                     Map.filter(map, fn {task, _} -> MapSet.member?(group_taking, task) end)
+                 end
+
+               case give_device(tenant, linked_group, device, group_had, run_id, :hello) do
+                 :ok -> {:cont, :ok}
+                 {:error, reason} -> {:halt, {:error, reason}}
+               end
+             end) do
+        {:ok, %{}}
+      end
+    end
   end
 
   @doc """
@@ -5727,7 +5789,7 @@ defmodule SalixWeb.StationTasks do
          id when is_binary(id) and id != "" <- params["id"],
          index when is_integer(index) and index >= 0 <- params["index"],
          offset when is_integer(offset) and offset >= 0 <- params["offset"] do
-      case conversations().message(view.group_id, row.conversation_id, id) do
+      case conversations().message(row.group_id, row.conversation_id, id) do
         {:ok, message} ->
           {agent_id, content} = file_source(message)
           block = Enum.at(content, index)
@@ -5784,7 +5846,7 @@ defmodule SalixWeb.StationTasks do
          text when is_binary(text) and (text != "" or milestones != [] or files != []) <-
            params["text"],
          key when is_binary(key) and key != "" and byte_size(key) <= 128 <- params["key"],
-         {:ok, participant_id} <- worker(view.group_id, row),
+         {:ok, participant_id} <- worker(row.group_id, row),
          {:ok, file_blocks} <- stage_files(view, row, key, files) do
       declared = if params["declared"] in @declared, do: params["declared"]
 
@@ -5816,9 +5878,9 @@ defmodule SalixWeb.StationTasks do
           |> put_turn_failed(params["turn_failed"])
       }
 
-      with {:ok, _answered} <- answered([row], view.group_id, row.conversation_id, view.device_id),
+      with {:ok, _answered} <- answered([row], row.group_id, row.conversation_id, view.device_id),
            {:ok, %{"seq" => seq} = appended} <-
-             conversations().append(view.group_id, row.conversation_id, row.agent_id, attrs) do
+             conversations().append(row.group_id, row.conversation_id, row.agent_id, attrs) do
         # Appended, the Message is the station's work whether or not its turn ends well.
         station_activity(view.group_id, view.device_id)
 
@@ -6013,7 +6075,7 @@ defmodule SalixWeb.StationTasks do
   def app_deploy(view, params) when is_map(params) do
     with {:ok, row} <- taking_part(view, params),
          :ok <- sandbox_authority(view, row),
-         {:ok, task} <- conversations().task(view.group_id, row.conversation_id) do
+         {:ok, task} <- conversations().task(row.group_id, row.conversation_id) do
       with {:ok, app_id} <- task_app(task, params["app_id"]),
            {:ok, deploy} <- deploy_given(params),
            {:ok, files} <- app_files_given(params["files"]) do
@@ -6037,10 +6099,10 @@ defmodule SalixWeb.StationTasks do
     with true <- is_nil(version) or (is_integer(version) and version > 0),
          {:ok, row} <- taking_part(view, params),
          :ok <- sandbox_authority(view, row),
-         {:ok, task} <- conversations().task(view.group_id, row.conversation_id) do
+         {:ok, task} <- conversations().task(row.group_id, row.conversation_id) do
       case task_app(task, params["app_id"]) do
         {:ok, app_id} ->
-          case SalixWeb.MiniAppDeploys.logs(%{group_id: view.group_id, app_id: app_id}, version) do
+          case SalixWeb.MiniAppDeploys.logs(%{group_id: row.group_id, app_id: app_id}, version) do
             {:ok, lines} when is_list(lines) -> {:ok, %{"lines" => lines}}
             {:error, reason} -> {:ok, app_error(reason)}
           end
@@ -6111,10 +6173,10 @@ defmodule SalixWeb.StationTasks do
       when is_binary(program) and is_binary(archive) do
     with {:ok, row} <- taking_part(view, params),
          :ok <- sandbox_authority(view, row),
-         :ok <- allow_station_login(view.group_id),
+         :ok <- allow_station_login(row.group_id),
          owner when is_binary(owner) <- login_owner(view, row) || {:error, :no_requester},
          {:ok, _kept} <-
-           SalixWeb.OAuthFlow.keep_login(view.tenant_id, view.group_id, owner, program, archive) do
+           SalixWeb.OAuthFlow.keep_login(view.tenant_id, row.group_id, owner, program, archive) do
       {:ok, %{"kept" => true}}
     end
   end
@@ -6125,9 +6187,9 @@ defmodule SalixWeb.StationTasks do
   def login_restore(view, %{"program" => program} = params) when is_binary(program) do
     with {:ok, row} <- taking_part(view, params),
          :ok <- sandbox_authority(view, row),
-         :ok <- allow_station_login(view.group_id),
+         :ok <- allow_station_login(row.group_id),
          owner when is_binary(owner) <- login_owner(view, row) || {:error, :no_requester} do
-      case SalixWeb.OAuthFlow.kept_login(view.tenant_id, view.group_id, owner, program) do
+      case SalixWeb.OAuthFlow.kept_login(view.tenant_id, row.group_id, owner, program) do
         {:ok, archive} -> {:ok, %{"archive" => archive}}
         :none -> {:ok, %{}}
       end
@@ -6154,14 +6216,14 @@ defmodule SalixWeb.StationTasks do
   # `source_refs.ifc_requester`).
   defp tool_ref(view, row) do
     requester =
-      case conversations().owner(view.group_id, row.conversation_id) do
+      case conversations().owner(row.group_id, row.conversation_id) do
         {:ok, owner} when is_binary(owner) and owner != "" -> owner
         _ -> nil
       end
 
     principal =
       with nil <- requester,
-           {:ok, task} <- conversations().task(view.group_id, row.conversation_id),
+           {:ok, task} <- conversations().task(row.group_id, row.conversation_id),
            principal when is_binary(principal) <-
              get_in(task, ["source_refs", "ifc_requester"]) do
         principal
@@ -6171,7 +6233,7 @@ defmodule SalixWeb.StationTasks do
 
     %{
       tenant_id: view.tenant_id,
-      group_id: view.group_id,
+      group_id: row.group_id,
       agent_id: row.agent_id,
       conversation_id: row.conversation_id,
       device_id: view.device_id,
@@ -6188,7 +6250,7 @@ defmodule SalixWeb.StationTasks do
          "only the Task's primary worker slot may manage its background loop"}
 
       true ->
-        case resolve_loop_worker_session_id(view.group_id, row.conversation_id, row.agent_id) do
+        case resolve_loop_worker_session_id(row.group_id, row.conversation_id, row.agent_id) do
           {:ok, session_id} ->
             {:ok, Map.put(tool_ref(view, row), :task_worker_session_id, session_id)}
 
@@ -6212,7 +6274,7 @@ defmodule SalixWeb.StationTasks do
     with {:ok, %{spec: %{"device_id" => device}}} <-
            SalixStore.CodingSandboxes.get_by_conversation(view.tenant_id, row.conversation_id),
          true <- view[:device_id] == device,
-         :ok <- sandbox_task_device(view.tenant_id, view.group_id, device, row.conversation_id),
+         :ok <- sandbox_task_device(view.tenant_id, row.group_id, device, row.conversation_id),
          {:ok, %{"owner" => "coding_task"}} <- SalixEnv.StationConnection.authorize(view) do
       :ok
     else
@@ -6300,7 +6362,7 @@ defmodule SalixWeb.StationTasks do
            :ok <- sandbox_authority(view, row) do
         ctx = %{
           tenant_id: view.tenant_id,
-          group_id: view.group_id,
+          group_id: row.group_id,
           conversation_id: row.conversation_id,
           agent_id: row.agent_id,
           app_id: app_id,
@@ -6382,8 +6444,8 @@ defmodule SalixWeb.StationTasks do
          "name" => name,
          "summary" => summary
        }) do
-    with {:ok, participant_id} <- worker(view.group_id, row) do
-      conversations().append(view.group_id, row.conversation_id, row.agent_id, %{
+    with {:ok, participant_id} <- worker(row.group_id, row) do
+      conversations().append(row.group_id, row.conversation_id, row.agent_id, %{
         "kind" => "message",
         "actor_type" => "agent",
         "agent_id" => row.agent_id,
@@ -6469,7 +6531,7 @@ defmodule SalixWeb.StationTasks do
 
     with :ok <-
            StationTaskSessions.ended_turn(
-             view.group_id,
+             row.group_id,
              row.conversation_id,
              view.device_id,
              row.session,
@@ -6478,17 +6540,17 @@ defmodule SalixWeb.StationTasks do
            ) do
       # What the turn left in a coding Task's sandbox is read now, for its panel.
       if SalixStore.CodingSandboxes.device?(view.device_id),
-        do: SalixWeb.CodingSandboxes.turn_ended(view.group_id, row.conversation_id)
+        do: SalixWeb.CodingSandboxes.turn_ended(row.group_id, row.conversation_id)
 
       # Multi-session coding Tasks commit `metadata["pending_review"]` atomically
       # inside `ConversationActor.do_append_group_conversation_message` when the
       # primary session's terminal post is inserted (never on replay), so no
       # separate `record_coding_pending_review` RPC is needed here.
-      if multi_session_task?(view.group_id, row.conversation_id) do
+      if multi_session_task?(row.group_id, row.conversation_id) do
         :ok
       else
-        with {:ok, false} <- unanswered?(view.group_id, row, seq),
-             {:ok, _status} <- conversations().turn_ended(view.group_id, row.conversation_id, seq) do
+        with {:ok, false} <- unanswered?(row.group_id, row, seq),
+             {:ok, _status} <- conversations().turn_ended(row.group_id, row.conversation_id, seq) do
           :ok
         else
           {:ok, true} -> :ok
@@ -6555,26 +6617,48 @@ defmodule SalixWeb.StationTasks do
   end
 
   # The Session of the asking device that takes part in the Task.
-  # Explicitly excludes `awaited?` placeholder rows.
+  # Explicitly excludes `awaited?` placeholder rows. Checks `view.group_id`
+  # first (fast path); if not found, checks only Groups explicitly linked to
+  # `(tenant, group, device)` in `SalixStore.StillfailStations`.
   defp taking_part(%{tenant_id: tenant, group_id: group, device_id: device}, %{
          "task" => task,
          "session" => session
        })
        when is_binary(task) and is_binary(session) do
-    case StationTaskSessions.of_task(group, task) do
-      {:ok, rows} ->
-        Enum.find_value(rows, {:error, :not_taking_part}, fn row ->
-          if not StationTaskSessions.awaited?(row) and row.tenant_id == tenant and
-               row.device_id == device and row.session == session,
-             do: {:ok, row}
-        end)
+    case find_taking_part_row(StationTaskSessions.of_task(group, task), tenant, device, session) do
+      {:ok, _row} = found ->
+        found
 
-      _ ->
-        {:error, :not_taking_part}
+      :not_found ->
+        case SalixStore.StillfailStations.linked_groups(tenant, group, device) do
+          [] ->
+            {:error, :not_taking_part}
+
+          linked ->
+            case find_taking_part_row(
+                   StationTaskSessions.of_task_in_groups(linked, task),
+                   tenant,
+                   device,
+                   session
+                 ) do
+              {:ok, _row} = found -> found
+              :not_found -> {:error, :not_taking_part}
+            end
+        end
     end
   end
 
   defp taking_part(_view, _params), do: {:error, :not_taking_part}
+
+  defp find_taking_part_row({:ok, rows}, tenant, device, session) do
+    Enum.find_value(rows, :not_found, fn row ->
+      if not StationTaskSessions.awaited?(row) and row.tenant_id == tenant and
+           row.device_id == device and row.session == session,
+         do: {:ok, row}
+    end)
+  end
+
+  defp find_taking_part_row(_error, _tenant, _device, _session), do: :not_found
 
   # The Task's Worker participant who authors what this Session writes:
   # prefers explicit `row.start["participant_id"]` validated against active
@@ -6625,12 +6709,14 @@ defmodule SalixWeb.StationTasks do
   end
 
   defp admitted_run_with_device(tenant, group, device) do
+    device_group = device_owner_group(tenant, group, device)
+
     with {:ok, %{"status" => "connected", "connector_run_id" => run} = current}
          when is_binary(run) <-
-           SalixEnv.Registry.get_device(tenant, group, device),
+           SalixEnv.Registry.get_device(tenant, device_group, device),
          {:ok, _owner} <-
            SalixEnv.StationConnection.authorize(
-             SalixStore.ComputeStation.connection(tenant, group, current)
+             SalixStore.ComputeStation.connection(tenant, device_group, current)
            ) do
       {:ok, run, get_in(current, ["meta", "capabilities"]) || %{}, current}
     else
@@ -6653,7 +6739,9 @@ defmodule SalixWeb.StationTasks do
   end
 
   defp online_run(tenant, group, device) do
-    case SalixEnv.Registry.get_device(tenant, group, device) do
+    device_group = device_owner_group(tenant, group, device)
+
+    case SalixEnv.Registry.get_device(tenant, device_group, device) do
       {:ok, %{"status" => "connected", "connector_run_id" => run_id}}
       when is_binary(run_id) and run_id != "" ->
         run_id
@@ -6662,6 +6750,9 @@ defmodule SalixWeb.StationTasks do
         nil
     end
   end
+
+  defp device_owner_group(tenant, group, device),
+    do: SalixEnv.StillfailDevices.owner_group(tenant, group, device)
 
   defp reason(reason) when is_binary(reason), do: reason
   defp reason(reason), do: inspect(reason)

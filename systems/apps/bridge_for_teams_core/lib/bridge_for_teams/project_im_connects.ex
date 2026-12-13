@@ -948,6 +948,8 @@ defmodule BridgeForTeams.ProjectIMConnects do
   # ---- internal --------------------------------------------------------------
 
   defp do_create(%Organization{} = org, %Project{} = project, provider, credentials) do
+    credentials = new_connect_defaults(project, provider, credentials)
+
     case call_salix(create_fun(provider), [
            org.salix_tenant_id,
            project.salix_group_id,
@@ -962,6 +964,17 @@ defmodule BridgeForTeams.ProjectIMConnects do
         error
     end
   end
+
+  # An Operator's new Slack app joins only the channels people invite it to,
+  # unless the admin chose otherwise. Other Swarms keep auto-join on.
+  defp new_connect_defaults(%Project{} = project, "slack", credentials) do
+    if BridgeForTeams.Operators.operator?(project) and
+         not is_boolean(credentials["auto_join_public_channels"]),
+       do: Map.put(credentials, "auto_join_public_channels", false),
+       else: credentials
+  end
+
+  defp new_connect_defaults(_project, _provider, credentials), do: credentials
 
   defp lifecycle(org_id, project_id, connect_id, fun, opts) do
     lifecycle = lifecycle_name(fun)
@@ -1412,7 +1425,8 @@ defmodule BridgeForTeams.ProjectIMConnects do
       "signing_secret" => credentials["signing_secret"],
       "inbound_agent_id" => credentials["inbound_agent_id"],
       "inbound_tasks" => inbound_tasks(credentials["inbound_tasks"]),
-      "member_scope" => credentials["member_scope"]
+      "member_scope" => credentials["member_scope"],
+      "auto_join_public_channels" => boolean_or_nil(credentials["auto_join_public_channels"])
     }
     |> drop_blank()
   end
@@ -1583,6 +1597,9 @@ defmodule BridgeForTeams.ProjectIMConnects do
         ])
     )
   end
+
+  defp boolean_or_nil(value) when is_boolean(value), do: value
+  defp boolean_or_nil(_value), do: nil
 
   defp drop_blank(map) do
     map

@@ -1,0 +1,104 @@
+// The empty Router chat's onboarding tasks between the model and the core (#7511): read while the thread shows, in the
+// app's locale, told to the model; the plugin catalog read for a task's sign-in; the week's recommendations read
+// wherever the thread shows; the desktop's computer context put for the workspace and the tasks read again after it.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+
+fn ob_signed_in() -> (comma_core::FakeHost, Bridge) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  host.start()
+  let _ = sig.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_o\",\"expires_in\":600}")
+  let _ = sig.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_o\",\"token\":\"t-o\",\"user\":{\"id\":\"u_o\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_o\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_o\",\"id\":\"ws_o\",\"name\":\"Lin's workspace\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  let _ = sig.apply(host.core)
+  b.sync()
+  (host, b)
+}
+
+fn ob_step(host : comma_core::FakeHost, b : Bridge) -> Unit {
+  let _ = b.ports.signals.apply(host.core)
+  b.sync()
+}
+
+let OB_TASKS : String = "/v1/comma/workspaces/ws_o/onboarding/tasks"
+
+test "router onboarding bridge: shown → tasks read in the locale and told to the model; plugins and recommendations read; hidden → let go" {
+  let (host, b) = ob_signed_in()
+  debug_assert(!host.has_request("GET", OB_TASKS), "nothing read before the thread shows")
+  // (the floating Router's empty chat on another route: the thread shows)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  ob_step(host, b)
+  b.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterShown(true)))
+  ob_step(host, b)
+  match host.find("GET", OB_TASKS) {
+    Some(r) => debug_assert(r.req.path == OB_TASKS + "?locale=en", "en: " + r.req.path)
+    None => debug_assert(false, "the tasks not read")
+  }
+  debug_assert(!host.has_request("GET", "/v1/comma/workspaces/ws_o/plugins"), "no catalog read before there are tasks")
+  debug_assert(host.has_request("GET", "/v1/comma/workspaces/ws_o/recommendations"), "the week's recommendations read off Home")
+  debug_assert(host.respond("GET", OB_TASKS, 200, "{\"source\":\"computer\",\"device_name\":\"Lin-Mac\",\"observed_at\":1796000000,\"tasks\":[{\"id\":\"repo\",\"title\":\"Review PRs in comma\",\"reason\":\"comma on main\",\"prompt\":\"Review my PRs\",\"brand\":\"github\",\"required_plugins\":[{\"id\":\"github\",\"name\":\"GitHub\",\"brand\":\"github\",\"installed\":false}]}]}"), "answered")
+  ob_step(host, b)
+  match signals::untracked(fn() { b.model.onboarding_tasks.get() }) {
+    Some(t) => {
+      debug_assert(t.workspace == "ws_o" && t.source == "computer" && t.device_name == "Lin-Mac", "the head")
+      debug_assert(t.tasks.length() == 1 && t.tasks[0].reason == "comma on main" && t.tasks[0].required[0].name == "GitHub", "the task")
+    }
+    None => debug_assert(false, "not told to the model")
+  }
+  debug_assert(signals::untracked(fn() { b.model.router_onboarding_tasks() }) is Some(_), "shown for the workspace open")
+  debug_assert(host.has_request("GET", "/v1/comma/workspaces/ws_o/plugins"), "the plugin catalog read for the sign-ins")
+  // (no longer shown: the topic let go; the week's recommendations closed off Home)
+  b.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterShown(false)))
+  ob_step(host, b)
+  b.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterShown(true)))
+  ob_step(host, b)
+  debug_assert(host.has_request("GET", OB_TASKS), "shown again: read again")
+}
+
+test "router onboarding bridge: the desktop's computer context put for the workspace; the tasks read again once taken" {
+  let (host, b) = ob_signed_in()
+  b.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterShown(true)))
+  ob_step(host, b)
+  debug_assert(host.respond("GET", OB_TASKS, 200, "{\"source\":\"starter\",\"tasks\":[{\"id\":\"plan\",\"title\":\"Plan my week\",\"reason\":null,\"prompt\":\"Plan my week\",\"brand\":\"comma\",\"required_plugins\":[]}]}"), "starter")
+  ob_step(host, b)
+  debug_assert(b.workspace_open() == "ws_o", "the workspace open")
+  b.report_computer_context(b.workspace_open(), comma_protocol::ComputerContext::{
+    device_name: Some("Lin-Mac"),
+    platform: Some("linux"),
+    installed_apps: [].to_imm(),
+    active_repos: [comma_protocol::ComputerRepo::{ name: "comma", branch: Some("main"), remote_host: Some("github.com"), updated_at: Some(1796000000L) }].to_imm(),
+    recent_docs: [].to_imm(),
+  })
+  debug_assert(host.respond("PUT", "/v1/comma/workspaces/ws_o/onboarding/computer-context", 200, "{\"ok\":true,\"observed_at\":1796000000}"), "taken")
+  ob_step(host, b)
+  debug_assert(host.respond("GET", OB_TASKS, 200, "{\"source\":\"computer\",\"device_name\":\"Lin-Mac\",\"tasks\":[{\"id\":\"repo\",\"title\":\"Review PRs in comma\",\"reason\":null,\"prompt\":\"Review my PRs\",\"brand\":\"github\",\"required_plugins\":[]}]}"), "read again")
+  ob_step(host, b)
+  match signals::untracked(fn() { b.model.onboarding_tasks.get() }) {
+    Some(t) => debug_assert(t.source == "computer" && t.tasks[0].id == "repo", "the computer's tasks told")
+    None => debug_assert(false, "none told")
+  }
+}

@@ -174,3 +174,30 @@ test "cards: question edge cases, dynamic_ui blob bounds and agent request limit
     Err(e) => debug_assert(false, e)
   }
 }
+
+test "Own location requests validate each destination and ignore malformed or settled snapshot rows" {
+  let mut limit = ""
+  for _i in 0..<256 { limit = limit + "😀" }
+  let row = fn(id : String, group : String, conv : String, status : String) {
+    jobj([("id", jstr(id)), ("group_id", jstr(group)), ("conversation_id", jstr(conv)), ("status", jstr(status))])
+  }
+  let good = row(limit, "g", "c", "pending")
+  let rows = [good]
+  for bad in ["", limit + "x"] {
+    for invalid in [row(bad, "g", "c", "pending"), row("a", bad, "c", "pending"), row("a", "g", bad, "pending")] {
+      debug_assert(decode_own_location_request(invalid).is_none(), "invalid destination")
+      rows.push(invalid)
+    }
+  }
+  debug_assert(decode_own_location_request(row("a", "g", "c", "other")).is_none(), "unknown status")
+  for status in ["completed", "expired", "cancelled", "failed"] {
+    let terminal = row("b", "g", "c", status)
+    debug_assert(decode_own_location_request(terminal) is Some((_, false)), "terminal update")
+    rows.push(terminal)
+  }
+  while rows.length() < 500 { rows.push(json::Json::Null) }
+  let snapshot = fn() { decode_own_location_request_snapshot(jobj([("data", json::Json::Array(rows))])) }
+  debug_assert(snapshot() == Some([OwnLocationRequest::{ id: limit, group_id: "g", conversation_id: "c" }]), "only valid pending rows")
+  rows.push(good)
+  debug_assert(snapshot().is_none(), "reject the whole oversized snapshot")
+}

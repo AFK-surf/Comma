@@ -1,4 +1,5 @@
 // Gate T/R on workspace eligibility and auth epoch. A proposal is identified by mailKey and draftRev.
+import { createHash } from "node:crypto";
 import type {
   ProactiveApplyTarget,
   ProactiveDraftPreviewState,
@@ -9,10 +10,18 @@ import type { MainClock } from "../clock";
 import {
   AnchorPresence,
   AuthEpochFence,
+  parseStrongAnchor,
   type AnchorObservation,
   type Breakpoint,
+  type LocalWritingPayload,
   type StrongAnchor,
 } from "./anchor-trigger";
+import { CHAT_APPS, localDate } from "./lane-f-engine";
+import {
+  BROWSER_BUNDLE_IDS,
+  MAIL_BUNDLE_IDS,
+  redactSensitiveText,
+} from "./scope-and-veto";
 import { CompanionHistory, type DocSource, type LocalDoc } from "./companion-context";
 import { withDeadline } from "./file-probes";
 import type { ActiveProposalArbiter } from "./arbiter-and-governance";
@@ -48,6 +57,34 @@ export const PROPOSAL_MOVE_SETTLE_MS = 200;
 export const MAX_PROPOSAL_ROWS = 3;
 const MAX_COOLDOWNS = 256;
 const MAX_SHOWN_HISTORY = 512;
+const EXCLUDED_WRITING = new Set([
+  ...CHAT_APPS,
+  ...MAIL_BUNDLE_IDS,
+  ...BROWSER_BUNDLE_IDS,
+  ..."com.microsoft.VSCode com.todesktop.230313mzl4w4u92 com.exafunction.windsurf dev.zed.Zed com.apple.dt.Xcode com.apple.Terminal com.googlecode.iterm2 dev.warp.Warp-Stable net.kovidgoyal.kitty com.mitchellh.ghostty org.alacritty".split(
+    " "
+  ),
+]);
+const WRITING_STRONG =
+  /\bPRD\b|需求文档|设计稿|技术方案|产品方案|需求方案|架构设计|交互设计|立项|需求如下|\bdesign doc\b|\bfeature request\b|\b(?:product|feature|tech(?:nical)?|design|api)\s+spec\b/i;
+const WRITING_WEAK =
+  /(?:想做一个|想开发|开发一个|写一个|打算做|方案|规划|\bplan to\b|\bbuild a\b|\bproposal\b|\broadmap\b)/i;
+const WRITING_DOMAIN =
+  /(?:产品|功能|应用|系统|模块|接口|页面|组件|服务|工具|插件|工作流|原型|架构|需求|\b(?:agent|app|ui|api|cli|sdk|feature|tool|service|workflow|system|prototype|spec|prd)\b)/i;
+const WRITING_REFUSAL =
+  /(?:别自动起草|不要自动起草|别帮我写|不用帮我写|不要发|别发|先别发|别管这个|don['\u2019]t draft|do not draft|don['\u2019]t send|do not send|keep private)/i;
+const cleanUtf8 = (raw: string, max: number) => {
+  const s = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\p{Cc}/gu, "")
+    .trim();
+  return Buffer.from(s, "utf8")
+    .subarray(0, max)
+    .toString("utf8")
+    .replace(/\uFFFD+$/u, "")
+    .trim();
+};
+const sha256 = (v: string) => createHash("sha256").update(v).digest("hex");
 
 type PreviewCommands = Pick<
   EphemeralPreviewManager,
@@ -260,6 +297,12 @@ export class ProactiveProposalsService
   #followUp:
     | { anchorKey: string; abort: AbortController; cancel?: (() => void) | undefined }
     | undefined;
+  #localWritingAnchorKey: string | null = null;
+  #localWritingWindowId: number | null = null;
+  #localWritingPending: { key: string; cancel: () => void } | undefined;
+  readonly #localWritingTriggeredHash = new Map<string, string>();
+  readonly #localWritingWindowCooldown = new Map<number, number>();
+  #localWritingDaily = { day: "", count: 0 };
   #privacy = false;
   #breakpointAbort = new AbortController();
   #lastFlushAtMs = Number.NEGATIVE_INFINITY;
@@ -381,6 +424,10 @@ export class ProactiveProposalsService
     this.#claimed.clear();
     this.#shownHistory.clear();
     this.#inFlight.clear();
+    this.#cancelLocalWriting(true);
+    this.#localWritingTriggeredHash.clear();
+    this.#localWritingWindowCooldown.clear();
+    this.#localWritingDaily = { day: "", count: 0 };
     // The preview, and its window, end with the epoch.
     this.#preview.reset();
     this.#clearProposals();
@@ -452,10 +499,11 @@ export class ProactiveProposalsService
     if (!this.#enabled()) return;
     const prevWindowId = this.#presence.currentWindowId;
     const breakpoint = this.#presence.observe(observation, now);
+    this.#observeLocalWriting(observation);
     if (
       breakpoint ||
       prevWindowId !== this.#presence.currentWindowId ||
-      (this.#followUp && !this.#presence.inFront(this.#followUp.anchorKey))
+      (this.#followUp && !this.#inFront(this.#followUp.anchorKey))
     ) {
       this.#visitEpoch++;
       this.#cancelFollowUp();
@@ -466,7 +514,7 @@ export class ProactiveProposalsService
       if (
         (shown.item.lane === "R" || shown.requireAtAnchor) &&
         shown.anchorKey &&
-        !this.#presence.inFront(shown.anchorKey)
+        !this.#inFront(shown.anchorKey)
       )
         this.#remove(shown.item.mailKey);
     // What is still up (T rows, an undo) follows the focused window, to another display too: once the focus settles.
@@ -516,9 +564,103 @@ export class ProactiveProposalsService
     this.#history.clear();
     this.#breakpointAbort.abort(new DOMException("A privacy veto came.", "AbortError"));
     this.#breakpointAbort = new AbortController();
+    this.#cancelLocalWriting(true);
     this.#endVisit();
     this.#presence.interrupt(this.#clock.now());
     this.#clearProposals();
+  }
+
+  #inFront(anchorKey: string): boolean {
+    return (
+      this.#presence.inFront(anchorKey) || this.#localWritingAnchorKey === anchorKey
+    );
+  }
+
+  #cancelLocalWriting(clearAnchor = false) {
+    this.#localWritingPending?.cancel();
+    this.#localWritingPending = undefined;
+    if (clearAnchor) {
+      this.#localWritingAnchorKey = null;
+      this.#localWritingWindowId = null;
+    }
+  }
+
+  #observeLocalWriting(obs: AnchorObservation) {
+    if (obs.url && parseStrongAnchor(obs.url).ok) return this.#cancelLocalWriting(true);
+    const lw = obs.localWriting;
+    if (!lw) {
+      const sameWin =
+        obs.windowId !== null && obs.windowId === this.#localWritingWindowId;
+      return this.#cancelLocalWriting(!sameWin);
+    }
+    const id = lw.bundleId;
+    if (EXCLUDED_WRITING.has(id) || id.startsWith("com.jetbrains."))
+      return this.#cancelLocalWriting(true);
+    const app_name = cleanUtf8(lw.appName, 80);
+    const title = lw.title ? cleanUtf8(lw.title, 160) : "";
+    const anchorKey = `desktop_note:${sha256(`${id}\0${title || String(obs.windowId ?? "")}`).slice(0, 32)}`;
+    if (this.#localWritingAnchorKey !== anchorKey) this.#cancelLocalWriting(false);
+    this.#localWritingAnchorKey = anchorKey;
+    this.#localWritingWindowId = obs.windowId;
+    const text = cleanUtf8(redactSensitiveText(lw.text), 2_000);
+    const intent =
+      WRITING_STRONG.test(text) ||
+      (WRITING_WEAK.test(text) && WRITING_DOMAIN.test(text));
+    if (
+      !app_name ||
+      [...text].length < 12 ||
+      Buffer.byteLength(text, "utf8") < 12 ||
+      WRITING_REFUSAL.test(text) ||
+      !intent
+    )
+      return this.#cancelLocalWriting(false);
+    const hash = sha256(`${app_name}\0${title}\0${text}`);
+    if (this.#localWritingTriggeredHash.get(anchorKey) === hash)
+      return this.#cancelLocalWriting(false);
+    const key = `${obs.windowId ?? ""}:${lw.elementHash ?? ""}:${anchorKey}:${hash}`;
+    if (this.#localWritingPending?.key === key) return;
+    this.#cancelLocalWriting(false);
+    const epoch = this.#fence.epoch;
+    const cancel = this.#clock.setTimer(2_000, () => {
+      this.#localWritingPending = undefined;
+      if (!this.#fence.isCurrent(epoch) || !this.#enabled() || this.#privacy) return;
+      if (this.#localWritingAnchorKey !== anchorKey) return;
+      const ws = this.#identity.workspaceId;
+      if (!ws || !this.#deps.deviceId(ws)) return;
+      const now = this.#clock.now();
+      const last = this.#triggered.get(anchorKey);
+      if (last !== undefined && now - last < TRIGGER_COOLDOWN_MS) return;
+      const day = localDate(now);
+      if (this.#localWritingDaily.day !== day)
+        this.#localWritingDaily = { day, count: 0 };
+      if (this.#localWritingDaily.count >= 6) return;
+      if (
+        obs.windowId !== null &&
+        !this.#takeCooldown(
+          this.#localWritingWindowCooldown,
+          obs.windowId,
+          TRIGGER_COOLDOWN_MS,
+          now
+        )
+      )
+        return;
+      this.#localWritingDaily.count++;
+      this.#localWritingTriggeredHash.delete(anchorKey);
+      this.#localWritingTriggeredHash.set(anchorKey, hash);
+      if (this.#localWritingTriggeredHash.size > MAX_COOLDOWNS)
+        this.#localWritingTriggeredHash.delete(
+          this.#localWritingTriggeredHash.keys().next().value!
+        );
+      void this.#onBreakpoint(
+        {
+          anchor: { type: "desktop_note", key: anchorKey, documentEdge: false },
+          kind: "idle_pause",
+          frame: obs.frame,
+        },
+        { app_name, ...(title ? { title } : {}), text }
+      );
+    });
+    this.#localWritingPending = { key, cancel };
   }
 
   #flushSoon(now: number) {
@@ -557,7 +699,7 @@ export class ProactiveProposalsService
     );
   }
 
-  #takeCooldown(map: Map<string, number>, key: string, ms: number, now: number) {
+  #takeCooldown<K>(map: Map<K, number>, key: K, ms: number, now: number) {
     const last = map.get(key);
     if (last !== undefined && now - last < ms) return false;
     map.delete(key);
@@ -566,7 +708,7 @@ export class ProactiveProposalsService
     return true;
   }
 
-  async #onBreakpoint(breakpoint: Breakpoint) {
+  async #onBreakpoint(breakpoint: Breakpoint, localWriting?: LocalWritingPayload) {
     const drop = this.#deps.onDrop ?? (() => undefined);
     if (!this.#enabled()) return drop("ineligible");
     if (this.#privacy) return drop("privacy");
@@ -576,7 +718,8 @@ export class ProactiveProposalsService
     if (!deviceId) return drop("no_device");
     const { anchor } = breakpoint;
     const context = this.#deps.companionContextEnabled ?? true;
-    if (context) this.#history.visit(anchor, this.#clock.now());
+    if (context && anchor.type !== "desktop_note")
+      this.#history.visit(anchor, this.#clock.now());
     const epoch = this.#fence.epoch;
     const visitEpoch = this.#visitEpoch;
     const now = this.#clock.now();
@@ -590,6 +733,7 @@ export class ProactiveProposalsService
     };
     // Claim only on an idle pause at a root or ticket, never on departure or at a shared document.
     if (
+      !localWriting &&
       !anchor.documentEdge &&
       breakpoint.kind === "idle_pause" &&
       this.#takeCooldown(this.#claimed, anchor.key, CLAIM_COOLDOWN_MS, now)
@@ -638,6 +782,7 @@ export class ProactiveProposalsService
         client_ts: this.#clock.now(),
         ...(companions.length ? { companion_anchors: companions } : {}),
         ...(docs.length ? { local_docs: docs } : {}),
+        ...(localWriting ? { local_writing: localWriting } : {}),
       },
       this.#signal(breakpointAbort.signal)
     );
@@ -659,7 +804,7 @@ export class ProactiveProposalsService
       answer.value.lane === "R" &&
       !anchor.documentEdge &&
       this.#visitEpoch === visitEpoch &&
-      this.#presence.inFront(anchor.key)
+      this.#inFront(anchor.key)
     ) {
       this.#scheduleSameVisitClaim(
         anchor,
@@ -716,7 +861,7 @@ export class ProactiveProposalsService
       !this.#privacy &&
       !breakpointAbort.signal.aborted &&
       !seq.abort.signal.aborted &&
-      this.#presence.inFront(anchor.key) &&
+      this.#inFront(anchor.key) &&
       !this.#hasShownAnchor(anchor.key);
     const step = (attempt: number) => {
       if (!stillValid() || attempt >= SAME_VISIT_CLAIM_BACKOFF_MS.length) return stop();
@@ -775,7 +920,7 @@ export class ProactiveProposalsService
     // So is an R draft that fell back to T (`requireAtAnchor`).
     if (
       (proposal.lane === "R" || proposal.requireAtAnchor) &&
-      !this.#presence.inFront(anchor.key)
+      !this.#inFront(anchor.key)
     )
       return drop("r_not_at_anchor");
     if (proposal.lane === "R" && !proposal.draftId) return drop("skipped");

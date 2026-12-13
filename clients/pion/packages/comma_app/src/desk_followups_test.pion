@@ -164,34 +164,30 @@ fn routine(id : String, title : String, action : Option[comma_app_state::Routine
   comma_app_state::RoutineItem::{ id, title, text: "From the release channel", action, source_id: "src-" + id, source_url: "https://example.com/" + id, image_url: "", detail: comma_app_state::routine_detail_none }
 }
 
-test "Home: the briefing's rows in the deck; an action handles its row, Mark as done dismisses one, Refresh asks once" {
+test "Home: the briefing's rows in HomeReel; an action handles its row, Leave it dismisses one, Refresh asks once" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let fx = effects_of(m)
   let t = page(m)
   t.run_for(300.0)
-  debug_assert(t.query(view::Role::Button, label=msg("home_review_edit_in_chat")) is None, "no briefing: nothing of it")
+  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is None, "no briefing: no reel")
   let reply = comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "Draft a reply", prompt: "Draft a reply to the release thread", href: "" }
   m.act(comma_app_state::AppAction::RecommendationsLoaded(briefing([routine("r1", "Reply to the release thread", Some(reply)), routine("r2", "Review the roadmap", None)])))
   t.run_for(400.0)
-  debug_assert(shows(t, "Reply to the release thread") && shows(t, "Review the roadmap") && shows(t, "Draft a reply"), "rows: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=greeting_subtitle(m))
+  t.run_for(400.0)
+  debug_assert(shows(t, "Reply to the release thread") && shows(t, "Draft a reply"), "rows in reel: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label="Draft a reply")
   t.run_for(400.0)
-  // (the message composed as buildReviewExecutePrompt does: its verb, then where it came from (the card's title where
-  // the row names no source))
   debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "Help me with: Draft a reply to the release thread (Today)")), "its prompt sent to the Router")
   debug_assert(fx.contains(comma_app_state::Effect::HandleRecommendation("src-r1", "https://example.com/r1")) && !shows(t, "Reply to the release thread"), "handled: gone")
-  // (Mark as done, the card's check (HomeFirstPrinciples' handleDismiss), dismisses the row)
-  // (the task's card has its own Mark as done above: the briefing row's is the last)
-  let dones = t.all(view::Role::Button, label=en_zh("Mark as done", "标记已处理"))
-  let (dx, dy, dw, dh) = dones[dones.length() - 1].rect
-  t.tap(dx + dw / 2.0, dy + dh / 2.0)
+  // (Leave it dismisses the remaining row)
+  t.click(view::Role::Button, label=msg("home_deck_action_done"))
   t.run_for(400.0)
-  // (off the deck at once; dismissed on the server once its Undo window (5 s) ends)
   debug_assert(!shows(t, "Review the roadmap") && !fx.contains(comma_app_state::Effect::DismissRecommendation("src-r2", "https://example.com/r2")), "gone, held for Undo")
   t.run_for(5300.0)
   debug_assert(fx.contains(comma_app_state::Effect::DismissRecommendation("src-r2", "https://example.com/r2")), "dismissed")
   m.act(comma_app_state::AppAction::RecommendationDismissSettled)
-  debug_assert(m.recommendations.get().cards.length() == 0 && t.query(view::Role::Button, label=msg("home_review_edit_in_chat")) is None, "every row gone: nothing left of it")
+  debug_assert(m.recommendations.get().cards.length() == 0, "every row gone: nothing left of it")
   t.click(view::Role::Button, label=msg("home_review_refresh_briefing"))
   t.click(view::Role::Button, label=msg("home_review_refresh_briefing"))
   t.run_for(200.0)

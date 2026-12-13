@@ -13,7 +13,7 @@ extern "C" fn comma_os_free(p : Ptr) -> Unit
 extern "C" fn comma_os_random_bytes(buf : Ptr, len : Int) -> Int
 extern "C" fn comma_os_location_status() -> Int
 extern "C" fn comma_os_location_request() -> Int
-extern "C" fn comma_os_location_read(lat : Ptr, lon : Ptr, acc : Ptr, ts_ms : Ptr, timeout_ms : Int) -> Int
+extern "C" fn comma_os_location_read(lat : Ptr, lon : Ptr, acc : Ptr, ts_ms : Ptr, timeout_ms : Int, prompt : Int) -> Int
 extern "C" fn comma_os_calendar_status() -> Int
 extern "C" fn comma_os_calendar_request() -> Int
 extern "C" fn comma_os_sleep_guard_status() -> Int
@@ -165,7 +165,7 @@ pub fn os_random_hex(n_bytes : Int) -> String {
 ///|
 /// Reads the device's current coordinates AND real OS sample timestamp (Unix ms) off the render thread:
 /// `Ok((lat, lon, accuracy_m, sample_ts_ms))`, or `Err("denied" | "unavailable")`.
-pub fn os_location_read(timeout_ms~ : Int = 6000) -> Result[(Double, Double, Option[Double], Int64), String] {
+pub fn os_location_read(timeout_ms~ : Int = 6000, prompt~ : Bool = true) -> Result[(Double, Double, Option[Double], Int64), String] {
   let lat_p = ptr_alloc(8L)
   let lon_p = ptr_alloc(8L)
   let acc_p = ptr_alloc(8L)
@@ -174,7 +174,7 @@ pub fn os_location_read(timeout_ms~ : Int = 6000) -> Result[(Double, Double, Opt
   ptr_write_f64(lon_p, 0L, 0.0)
   ptr_write_f64(acc_p, 0L, -1.0)
   ptr_write_i64(ts_p, 0L, 0L)
-  let rc = comma_os_location_read(lat_p, lon_p, acc_p, ts_p, timeout_ms)
+  let rc = comma_os_location_read(lat_p, lon_p, acc_p, ts_p, timeout_ms, if prompt { 1 } else { 0 })
   let lat = ptr_read_f64(lat_p, 0L)
   let lon = ptr_read_f64(lon_p, 0L)
   let acc = ptr_read_f64(acc_p, 0L)

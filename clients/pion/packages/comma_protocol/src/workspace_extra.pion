@@ -2159,7 +2159,12 @@ pub fn model_profiles_path(workspace : String) -> String {
 
 // (the first page of profiles, disabled ones included: `view=profiles`, models.ts `#load`)
 pub fn model_profiles_page_path(workspace : String) -> String {
-  model_profiles_path(workspace) + "?view=profiles&after="
+  model_profiles_after_path(workspace, "")
+}
+
+// (the page of profiles after a page's `next` cursor: models.ts `models.moreProfiles`)
+pub fn model_profiles_after_path(workspace : String, after : String) -> String {
+  model_profiles_path(workspace) + "?view=profiles&after=" + enc(after)
 }
 
 pub fn model_profile_path(workspace : String, id : String) -> String {

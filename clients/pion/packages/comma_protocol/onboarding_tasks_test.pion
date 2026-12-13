@@ -1,0 +1,69 @@
+// Task-first onboarding wire (#7511): `GET …/onboarding/tasks` decoded as `onboardingTasksResponseSchema` does,
+// `PUT …/onboarding/computer-context` written as `onboarding.reportComputerContext` writes it.
+
+import "json"
+
+fn ot_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+test "onboarding tasks: paths encode the workspace and add the locale only when named" {
+  debug_assert(onboarding_tasks_path("ws 1", "zh-CN") == "/v1/comma/workspaces/ws%201/onboarding/tasks?locale=zh-CN", "with locale")
+  debug_assert(onboarding_tasks_path("ws_1", "") == "/v1/comma/workspaces/ws_1/onboarding/tasks", "no locale: no query")
+  debug_assert(onboarding_computer_context_path("ws/1") == "/v1/comma/workspaces/ws%2F1/onboarding/computer-context", "the PUT's path")
+}
+
+test "onboarding tasks: computer source with device, nullable reason, required plugins" {
+  let v = ot_json(
+    "{\"source\":\"computer\",\"device_name\":\"Lin's MacBook\",\"observed_at\":1796000000,\"tasks\":[" +
+    "{\"id\":\"t1\",\"title\":\"Triage GitHub PRs in comma\",\"reason\":\"Active repo comma on main\",\"prompt\":\"Review my open PRs\",\"brand\":\"github\",\"required_plugins\":[{\"id\":\"github\",\"name\":\"GitHub\",\"brand\":\"github\",\"installed\":false}]}," +
+    "{\"id\":\"t2\",\"title\":\"Plan my week\",\"reason\":null,\"prompt\":\"Plan my week\",\"brand\":\"comma\",\"required_plugins\":[]}]}",
+  )
+  match decode_onboarding_tasks(v, "$") {
+    Ok(t) => {
+      debug_assert(t.source == "computer" && t.device_name == Some("Lin's MacBook") && t.observed_at == Some(1796000000L), "head")
+      debug_assert(t.tasks.length() == 2, "two tasks")
+      debug_assert(t.tasks[0].reason == Some("Active repo comma on main") && t.tasks[0].required_plugins[0].name == "GitHub" && !t.tasks[0].required_plugins[0].installed, "first task")
+      debug_assert(t.tasks[1].reason == None && t.tasks[1].brand == "comma" && t.tasks[1].required_plugins.length() == 0, "second task: null reason, no plugin")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}
+
+test "onboarding tasks: starter source without device; another source or a missing prompt is refused" {
+  match decode_onboarding_tasks(ot_json("{\"source\":\"starter\",\"tasks\":[]}"), "$") {
+    Ok(t) => debug_assert(t.source == "starter" && t.device_name == None && t.observed_at == None && t.tasks.length() == 0, "starter")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_onboarding_tasks(ot_json("{\"source\":\"phone\",\"tasks\":[]}"), "$") is Err(_), "unknown source")
+  debug_assert(decode_onboarding_tasks(ot_json("{\"source\":\"starter\",\"tasks\":[{\"id\":\"t\",\"title\":\"T\",\"brand\":\"x\",\"required_plugins\":[]}]}"), "$") is Err(_), "a prompt is required")
+}
+
+test "computer context: the PUT body names only host, branch and file names; absent values are null" {
+  let c = ComputerContext::{
+    device_name: Some("Lin-Mac"),
+    platform: Some("macos"),
+    installed_apps: ["slack", "linear"].to_imm(),
+    active_repos: [ComputerRepo::{ name: "comma", branch: Some("main"), remote_host: Some("github.com"), updated_at: Some(1796000000L) }, ComputerRepo::{ name: "notes", branch: None, remote_host: None, updated_at: None }].to_imm(),
+    recent_docs: [ComputerDoc::{ name: "plan.md", ext: Some("md"), updated_at: Some(1796000001L) }].to_imm(),
+  }
+  let body = encode(computer_context_body(c))
+  debug_assert(
+    body ==
+    "{\"device_name\":\"Lin-Mac\",\"platform\":\"macos\",\"installed_apps\":[\"slack\",\"linear\"],\"active_repos\":[{\"name\":\"comma\",\"branch\":\"main\",\"remote_host\":\"github.com\",\"updated_at\":1796000000},{\"name\":\"notes\",\"branch\":null,\"remote_host\":null,\"updated_at\":null}],\"recent_docs\":[{\"name\":\"plan.md\",\"ext\":\"md\",\"updated_at\":1796000001}]}",
+    "body: " + body,
+  )
+  let empty = ComputerContext::{ device_name: None, platform: None, installed_apps: [].to_imm(), active_repos: [].to_imm(), recent_docs: [].to_imm() }
+  debug_assert(encode(computer_context_body(empty)) == "{\"device_name\":null,\"platform\":null,\"installed_apps\":[],\"active_repos\":[],\"recent_docs\":[]}", "empty body")
+  match decode_computer_context_report(ot_json("{\"ok\":true,\"observed_at\":1796000002}"), "$") {
+    Ok((ok, at)) => debug_assert(ok && at == 1796000002L, "report answer")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_computer_context_report(ot_json("{\"ok\":true}"), "$") is Err(_), "observed_at is required")
+}

@@ -42,12 +42,13 @@ int comma_os_random_bytes(unsigned char *buf, int len) {
 
 int comma_os_location_status(void) { return 0; }
 int comma_os_location_request(void) { return 0; }
-int comma_os_location_read(double *lat, double *lon, double *acc, long long *ts_ms, int timeout_ms) {
+int comma_os_location_read(double *lat, double *lon, double *acc, long long *ts_ms, int timeout_ms, int prompt) {
   (void)lat;
   (void)lon;
   (void)acc;
   (void)ts_ms;
   (void)timeout_ms;
+  (void)prompt;
   return 0;
 }
 int comma_os_calendar_status(void) { return 0; }

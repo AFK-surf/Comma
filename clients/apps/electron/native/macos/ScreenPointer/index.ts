@@ -2,10 +2,30 @@ import { createRequire } from "node:module";
 import type { ScreenContext } from "@comma/chat-contract";
 
 export type ScreenBounds = { x: number; y: number; w: number; h: number };
+export type ScreenPointerFillError =
+  | "locked"
+  | "no_accessibility"
+  | "protected_target"
+  | "app_not_found"
+  | "app_not_frontmost"
+  | "window_changed"
+  | "target_not_editable"
+  | "clipboard_sensitive"
+  | "clipboard_too_large"
+  | "clipboard_changed"
+  | "write_failed"
+  | "paste_failed";
+export type ScreenPointerFillResult = {
+  ok: boolean;
+  error?: ScreenPointerFillError;
+  clipboardRestored?: boolean;
+};
 export type ScreenPointerHit = {
   found: boolean;
   protected: boolean;
   windowOnly: boolean;
+  editable?: boolean;
+  hasSelection?: boolean;
   pid?: number;
   windowId?: number;
   bundleId?: string;
@@ -16,11 +36,15 @@ export type ScreenPointerHit = {
 };
 export type ScreenPointerSnapshot = {
   aborted: boolean;
+  abortReason?: string;
   stale?: boolean;
   protected: boolean;
   windowOnly: boolean;
+  editable?: boolean;
+  hasSelection?: boolean;
   screenContext?: ScreenContext;
   screenshotPngBase64?: string;
+  appIcon?: string;
 };
 export type ScreenPointerPlatform = {
   beginSession(): void;
@@ -41,6 +65,21 @@ export type ScreenPointerPlatform = {
     height: number,
     windowOnly: boolean
   ): Promise<ScreenPointerSnapshot>;
+  snapshotRegionAsync(
+    x: number,
+    y: number,
+    width: number,
+    height: number
+  ): Promise<ScreenPointerSnapshot>;
+  fillBackAsync(
+    pid: number,
+    windowId: number,
+    left: number,
+    top: number,
+    width: number,
+    height: number,
+    text: string
+  ): Promise<ScreenPointerFillResult>;
 };
 
 export function loadScreenPointerAddon(

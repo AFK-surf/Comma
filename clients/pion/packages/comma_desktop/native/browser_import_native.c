@@ -33,6 +33,7 @@
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -673,6 +674,56 @@ int32_t comma_browser_rmdir(const char *path) {
 #else
   if (rmdir(path) == 0 || errno == ENOENT) return 0;
   return -2;
+#endif
+}
+
+/* A fresh owner-only directory for a UNIX socket: `<base>/<prefix>XXXXXX` made by `mkdtemp` (exclusive, `0700`, never an
+ * existing directory or symbolic link), then checked with `lstat` to be a directory owned by this effective user with
+ * mode `0700` (else removed, and -1). `<base>` is this user's own temporary directory (`_CS_DARWIN_USER_TEMP_DIR` on
+ * macOS, else `$TMPDIR` when absolute), or `/tmp` when that would leave `<dir>/s.sock` at 96 bytes or more (macOS
+ * `sun_path` holds 104). The path is written NUL-terminated to `out_buf`; returns its length, or -1. Windows: -1. */
+#define BI_SOCK_DIR_MAX 96
+#define BI_SOCK_NAME_LEN 7 /* "/s.sock" */
+int32_t comma_fs_mkdtemp_private(const char *prefix, char *out_buf, int64_t out_cap) {
+#ifdef _WIN32
+  (void)prefix;
+  (void)out_buf;
+  (void)out_cap;
+  return -1;
+#else
+  if (!prefix || !*prefix || strchr(prefix, '/') || !out_buf || out_cap <= 0) return -1;
+  char base[PATH_MAX];
+  base[0] = '\0';
+#ifdef __APPLE__
+  {
+    size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, base, sizeof base);
+    struct stat st;
+    if (n == 0 || n > sizeof base || base[0] != '/' || lstat(base, &st) != 0 || !S_ISDIR(st.st_mode)) base[0] = '\0';
+  }
+#endif
+  if (base[0] == '\0') {
+    const char *t = getenv("TMPDIR");
+    if (t && t[0] == '/' && strlen(t) < sizeof base) memcpy(base, t, strlen(t) + 1);
+  }
+  char tmpl[PATH_MAX];
+  for (int pass = 0; pass < 2; pass++) {
+    const char *b = (pass == 0 && base[0] != '\0') ? base : "/tmp";
+    size_t bl = strlen(b);
+    while (bl > 1 && b[bl - 1] == '/') bl--;
+    int n = snprintf(tmpl, sizeof tmpl, "%.*s/%sXXXXXX", (int)bl, b, prefix);
+    if (n > 0 && (size_t)n + BI_SOCK_NAME_LEN < BI_SOCK_DIR_MAX) break;
+    if (pass == 1 || strcmp(b, "/tmp") == 0) return -1;
+  }
+  size_t tl = strlen(tmpl);
+  if ((int64_t)tl + 1 > out_cap) return -1;
+  if (!mkdtemp(tmpl)) return -1;
+  struct stat st;
+  if (lstat(tmpl, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0777) != 0700) {
+    (void)rmdir(tmpl);
+    return -1;
+  }
+  memcpy(out_buf, tmpl, tl + 1);
+  return (int32_t)tl;
 #endif
 }
 
@@ -2805,4 +2856,79 @@ uint8_t *comma_fs_read_follow(const char *path, int64_t *out_len) {
   buf[total] = 0;
   if (out_len) *out_len = (int64_t)total;
   return buf;
+}
+
+/* One file written through its own handle (proactivity_preview_host.pion's save of a draft, AtomicFs): `how` 1 a new
+ * owner-only file (`O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, 0600: never an existing file, never through a
+ * link), 2 a directory read-only (its fsync after a rename). The handle (>= 0), or -2 the disk or the quota is full
+ * (ENOSPC, EDQUOT), -1 anything else. Write, fsync and close answer 0 or the same codes. Windows answers -1: the
+ * preview is macOS-only. */
+#ifndef _WIN32
+static int32_t comma_fs_fd_err(void) {
+#ifdef EDQUOT
+  if (errno == EDQUOT) return -2;
+#endif
+  return errno == ENOSPC ? -2 : -1;
+}
+#endif
+
+int64_t comma_fs_fd_open(const char *path, int32_t how) {
+  if (!path || !*path) return -1;
+#ifdef _WIN32
+  (void)how;
+  return -1;
+#else
+  int fd;
+  if (how == 1) {
+    do {
+      fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    } while (fd < 0 && errno == EINTR);
+  } else if (how == 2) {
+    do {
+      fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+  } else {
+    return -1;
+  }
+  return fd < 0 ? (int64_t)comma_fs_fd_err() : (int64_t)fd;
+#endif
+}
+
+int32_t comma_fs_fd_write(int64_t fd, const uint8_t *data, int64_t len) {
+  if (fd < 0 || len < 0 || (len > 0 && !data)) return -1;
+#ifdef _WIN32
+  return -1;
+#else
+  int64_t off = 0;
+  while (off < len) {
+    ssize_t w = write((int)fd, data + off, (size_t)(len - off));
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) return w < 0 ? comma_fs_fd_err() : -1;
+    off += (int64_t)w;
+  }
+  return 0;
+#endif
+}
+
+int32_t comma_fs_fd_fsync(int64_t fd) {
+  if (fd < 0) return -1;
+#ifdef _WIN32
+  return -1;
+#else
+  int rc;
+  do {
+    rc = fsync((int)fd);
+  } while (rc != 0 && errno == EINTR);
+  return rc == 0 ? 0 : comma_fs_fd_err();
+#endif
+}
+
+int32_t comma_fs_fd_close(int64_t fd) {
+  if (fd < 0) return -1;
+#ifdef _WIN32
+  return -1;
+#else
+  /* (never retried: on EINTR the descriptor is already gone on both macOS and Linux) */
+  return close((int)fd) == 0 ? 0 : comma_fs_fd_err();
+#endif
 }

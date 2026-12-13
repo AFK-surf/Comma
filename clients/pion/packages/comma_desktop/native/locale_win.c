@@ -77,13 +77,12 @@ static int comma_win_consent_read(HKEY root, const wchar_t *subkey) {
 int comma_os_location_status(void) {
   const wchar_t *k_user = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location";
   const wchar_t *k_nonpkg = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location\\NonPackaged";
-  int st = comma_win_consent_read(HKEY_CURRENT_USER, k_nonpkg);
-  if (st != 0) return st;
-  st = comma_win_consent_read(HKEY_CURRENT_USER, k_user);
-  if (st != 0) return st;
-  st = comma_win_consent_read(HKEY_LOCAL_MACHINE, k_user);
-  if (st != 0) return st;
-  return 1; /* NotDetermined */
+  int machine = comma_win_consent_read(HKEY_LOCAL_MACHINE, k_user);
+  int user = comma_win_consent_read(HKEY_CURRENT_USER, k_user);
+  if (machine == 2 || user == 2) return 2;
+  int desktop = comma_win_consent_read(HKEY_CURRENT_USER, k_nonpkg);
+  if (desktop != 0) return desktop;
+  return user == 4 || machine == 4 ? 4 : 1; /* Granted or NotDetermined */
 }
 
 int comma_os_location_request(void) {
@@ -122,10 +121,12 @@ typedef struct CommaILocationVtbl {
 
 typedef struct { CommaILocationVtbl *lpVtbl; } CommaILocation;
 
-int comma_os_location_read(double *lat, double *lon, double *acc, long long *ts_ms, int timeout_ms) {
+int comma_os_location_read(double *lat, double *lon, double *acc, long long *ts_ms, int timeout_ms, int prompt) {
   (void)timeout_ms;
   if (!lat || !lon || !acc || !ts_ms) return 0;
-  if (comma_os_location_status() == 2) return -1;
+  int status = comma_os_location_status();
+  if (status == 2) return -1;
+  if (!prompt && status != 4) return 0;
 
   static const GUID clsid_loc = {0xE5B8E079, 0xEE6D, 0x4E33, {0xA4, 0x38, 0xC8, 0x7F, 0x2E, 0x95, 0x92, 0x54}};
   static const GUID iid_loc   = {0xAB2ECE69, 0x56D9, 0x4F28, {0xB5, 0x25, 0xDE, 0x1B, 0x0E, 0xE4, 0x42, 0x37}};
@@ -137,9 +138,12 @@ int comma_os_location_read(double *lat, double *lon, double *acc, long long *ts_
   int result = 0;
   if (SUCCEEDED(CoCreateInstance(&clsid_loc, NULL, CLSCTX_INPROC_SERVER, &iid_loc, (void **)&loc)) && loc) {
     IID req_types[1] = { iid_ll };
-    loc->lpVtbl->RequestPermissions(loc, NULL, req_types, 1, FALSE);
+    HRESULT permission = prompt ? loc->lpVtbl->RequestPermissions(loc, NULL, req_types, 1, FALSE) : S_OK;
     void *raw_rep = NULL;
-    if (SUCCEEDED(loc->lpVtbl->GetReport(loc, &iid_ll, &raw_rep)) && raw_rep) {
+    HRESULT hr = permission == E_ACCESSDENIED ? permission : loc->lpVtbl->GetReport(loc, &iid_ll, &raw_rep);
+    if (hr == E_ACCESSDENIED) {
+      result = -1;
+    } else if (SUCCEEDED(hr) && raw_rep) {
       CommaILatLongReport *ll = NULL;
       CommaILatLongReport *base = (CommaILatLongReport *)raw_rep;
       if (SUCCEEDED(base->lpVtbl->QueryInterface(base, &iid_ll, (void **)&ll)) && ll) {

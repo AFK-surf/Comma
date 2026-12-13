@@ -1246,7 +1246,7 @@ fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : c
   let _ = parent.box(fn(li : view::View) -> Unit {
     let _ = li.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_xl))
     let _ = li.box(fn(r : view::View) -> Unit {
-      let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = r.row(view::Live::Is(true)).lines_up_first_line(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
       let _ = plugin_artwork(r, if src.kind == "composio" { src.toolkit } else { p.icon }, comma_tokens::space_3xl, comma_ui::tw(3.5), fallback=name)
       let _ = r.box(fn(w : view::View) -> Unit {
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
@@ -1291,13 +1291,13 @@ fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : c
           let menu_open = signals::signal(false)
           if idx > 0 {
             let _ = accts.box(fn(rule : view::View) -> Unit {
-              let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_default))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+              let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
             })
           }
           let _ = accts.box(fn(ar : view::View) -> Unit {
             let _ = ar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
             let _ = ar.box(fn(aw : view::View) -> Unit {
-              let _ = aw.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+              let _ = aw.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).lines_up_baseline(view::Live::Is(true)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
               let _ = words_node(aw, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
               if needs_reauth {
                 let _ = words_node(aw, fn() { msg("plugins_personal_source_needs_reauthorization") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)

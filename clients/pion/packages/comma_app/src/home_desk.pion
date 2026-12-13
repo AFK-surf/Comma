@@ -533,6 +533,7 @@ pub struct DailyCollabFace {
 #derive(Eq)
 pub struct DailyCollab {
   id : String
+  collab_id : String
   title : String
   meta : String
   faces : Array[DailyCollabFace]
@@ -708,7 +709,7 @@ pub fn daily_collabs(
             comma_app_state::TaskState::NeedsReview => "needs_review"
             _ => "active"
           }
-          all.push(DailyCollab::{ id: "collab:host:" + t.id, title: t.title, meta, faces, face_total, task_id: t.id, invited: false, status, at_ms: t.updated_ms })
+          all.push(DailyCollab::{ id: "collab:host:" + t.id, collab_id: "", title: t.title, meta, faces, face_total, task_id: t.id, invited: false, status, at_ms: t.updated_ms })
         }
       None => ()
     }
@@ -756,6 +757,7 @@ pub fn daily_collabs(
     }
     all.push(DailyCollab::{
       id: "collab:member:" + c.id,
+      collab_id: c.id,
       title: c.title,
       meta,
       faces,
@@ -921,7 +923,7 @@ fn desk_one_column(shell : view::View, f : Frame, rw : () -> Double) -> Unit {
 // cleared once a briefing was made; sm tertiary, `xxs` under it) and the day's reminders (`one`: the single column's
 // rhythm). While the deck is folded (`deck_folded`) and holds cards, what waits is a button (`expand_deck`) that
 // brings the deck back (`.comma-fp-greeting-subtitle-button`), told expanded while `deck_shown` says so.
-fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, deck_folded~ : () -> Bool = fn() { false }, deck_shown~ : () -> Bool = fn() { false }, expand_deck~ : () -> Unit = fn() { () }) -> Unit {
+fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, deck_folded~ : () -> Bool = fn() { false }, deck_shown~ : () -> Bool = fn() { false }, expand_deck~ : () -> Unit = fn() { () }, expand_deck_at~ : (Option[(Double, Double)]) -> Unit = fn(_o) { () }) -> Unit {
   let m = f.model
   let _ = col.min_width(view::Live::Is(Some(0.0)))
   let _ = col.box(fn(head : view::View) -> Unit {
@@ -931,7 +933,7 @@ fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, dec
       let _ = t.margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
       let _ = words_node(t, fn() { greeting_title(greeting_name(m.account.get()), m.clock.get()) }, comma_tokens::type_scale_text_lg, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true)
     })
-    head.show(fn() { greeting_subtitle(m) != "" }, fn(sub : view::View) -> Unit {
+    head.show(fn() { greeting_subtitle(m) != "" }, at_once=true, fn(sub : view::View) -> Unit {
       let _ = sub.margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
       sub.switch_by(fn() { deck_folded() && deck_count(m) > 0 }, fn(s : view::View, press : Bool) -> Unit {
         if !press {
@@ -942,12 +944,24 @@ fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double, dec
         // rounded sm; under the pointer bg-secondary-hover and text-primary over state-change, pressed to 0.98; the
         // grey focus ring)
         let _ = s.margin(view::Live::Is((-comma_tokens::space_sm, 0.0, 0.0, 0.0)))
-        let b = plain_button(s, fn() { greeting_subtitle(m) }, expand_deck, fn(b : view::View) {
+        let btn_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+        let b = plain_button(s, fn() { greeting_subtitle(m) }, fn() {
+          let orig = match btn_ref.v {
+            Some(bv) => {
+              let (bx, by, bw, bh) = bv.rect()
+              Some((bx + bw * 0.5, by + bh * 0.5))
+            }
+            None => None
+          }
+          expand_deck()
+          expand_deck_at(orig)
+        }, fn(b : view::View) {
           let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
           let _ = b.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs))).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
           comma_ui::press_scale(b, 0.98)
           let _ = words_node(b, fn() { greeting_subtitle(m) }, comma_tokens::type_scale_text_sm, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) }, wrap=true)
         })
+        btn_ref.v = Some(b)
         let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=greeting_subtitle(m), expanded=deck_shown())) }))
       })
     })
@@ -981,10 +995,62 @@ fn daily_reminders(col : view::View, f : Frame, one : Bool, rw : () -> Double) -
   let meetings = col.memo_by(fn() { daily_meetings_with_upcoming(routine_rows(m.recommendations.get()), m.upcoming_meetings.get().meetings, m.clock.get()) }, fn(a, b) { a == b })
   let todos = col.memo_by(fn() { daily_todos(m.tasks.get(), metas=m.more.task_meta.get()) }, fn(a, b) { a == b })
   let loops = col.memo_by(fn() { daily_loops(m.tasks.get(), metas=m.more.task_meta.get()) }, fn(a, b) { a == b })
+  let leaving_collabs : signals::Signal[Array[String]] = signals::signal([])
+  col.reacts(fn() { m.more.changes.get() }, fn(changes : Array[(String, String)]) {
+    let cur = signals::untracked(fn() { leaving_collabs.get() })
+    if cur.length() == 0 {
+      return
+    }
+    let kept : Array[String] = []
+    let mut changed = false
+    for cid in cur {
+      let k = "answer:" + cid
+      let mut st = ""
+      for c in changes {
+        if c.0 == k {
+          st = c.1
+        }
+      }
+      if st == "sending" || st == "" {
+        kept.push(cid)
+      } else {
+        changed = true
+      }
+    }
+    if changed {
+      comma_ui::cause(fn() { leaving_collabs.set(kept) })
+    }
+  })
+  let leave_collab = fn(cid : String, ctid : String) {
+    if cid == "" {
+      return
+    }
+    let next : Array[String] = []
+    for x in signals::untracked(fn() { leaving_collabs.get() }) { next.push(x) }
+    if !next.contains(cid) { next.push(cid) }
+    comma_ui::cause(fn() { leaving_collabs.set(next) })
+    more_do(m, comma_app_state::MoreCmd::AnswerCollaboration(cid, "leave"))
+    if ctid != "" {
+      m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("task:" + ctid)))
+    }
+  }
   let collabs = col.memo_by(fn() {
     let _ = locale()
     let sf = m.settings_feed.get()
-    daily_collabs(m.tasks.get(), m.more.task_meta.get(), sf.collabs.unwrap_or([]), sf.people.unwrap_or([]), m.more.work.me.get())
+    let leaving_now = leaving_collabs.get()
+    let raw = sf.collabs.unwrap_or([])
+    let filtered = if leaving_now.length() == 0 {
+      raw
+    } else {
+      let out : Array[comma_app_state::CollabRow] = []
+      for c in raw {
+        if !leaving_now.contains(c.id) {
+          out.push(c)
+        }
+      }
+      out
+    }
+    daily_collabs(m.tasks.get(), m.more.task_meta.get(), filtered, sf.people.unwrap_or([]), m.more.work.me.get())
   }, fn(a, b) { a == b })
   let sources = col.memo_by(fn() { daily_sources(m) }, fn(a, b) { a == b })
   let logos = col.memo_by(fn() { daily_source_logos(m) }, fn(a, b) { a == b })
@@ -1009,7 +1075,7 @@ fn daily_reminders(col : view::View, f : Frame, one : Bool, rw : () -> Double) -
       if w == 1 {
         daily_connect_sheet(v, f, one)
       } else if w == 2 {
-        daily_lists(v, f, one, rw, meetings, todos, loops, collabs, sources, logos)
+        daily_lists(v, f, one, rw, meetings, todos, loops, collabs, sources, logos, leave_collab)
       }
     })
   })
@@ -1059,7 +1125,7 @@ fn connect_apps(m : comma_app_state::AppModel) -> Unit {
 // (`.comma-fp-daily`: `3xl` under the greeting on a 0.5px border-secondary rule; in two columns the middle groups
 // scroll between the top hairline and the pinned connected-apps footer; in one column (`<= 820`) the whole page
 // scrolls as one, groups `2xl` apart and two columns per row from 600 to 820)
-fn daily_lists(v : view::View, f : Frame, one : Bool, rw : () -> Double, meetings : () -> Array[DailyMeeting], todos : () -> Array[comma_app_state::TaskItem], loops : () -> Array[comma_app_state::TaskItem], collabs : () -> Array[DailyCollab], sources : () -> Array[String], logos : () -> Array[String]) -> Unit {
+fn daily_lists(v : view::View, f : Frame, one : Bool, rw : () -> Double, meetings : () -> Array[DailyMeeting], todos : () -> Array[comma_app_state::TaskItem], loops : () -> Array[comma_app_state::TaskItem], collabs : () -> Array[DailyCollab], sources : () -> Array[String], logos : () -> Array[String], leave_collab : (String, String) -> Unit) -> Unit {
   let _ = v.box(fn(d : view::View) -> Unit {
     if !one {
       let _ = d.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
@@ -1094,14 +1160,14 @@ fn daily_lists(v : view::View, f : Frame, one : Bool, rw : () -> Double, meeting
           if show_meetings {
             pair_row(fn(c) { meetings_group(c, f, meetings, sources) }, Some(fn(c) { todos_group(c, f, todos) }))
             if show_collabs {
-              pair_row(fn(c) { loops_group(c, f, loops) }, Some(fn(c) { collabs_group(c, f, collabs) }))
+              pair_row(fn(c) { loops_group(c, f, loops) }, Some(fn(c) { collabs_group(c, f, collabs, leave_collab) }))
             } else {
               pair_row(fn(c) { loops_group(c, f, loops) }, None)
             }
           } else {
             pair_row(fn(c) { todos_group(c, f, todos) }, Some(fn(c) { loops_group(c, f, loops) }))
             if show_collabs {
-              pair_row(fn(c) { collabs_group(c, f, collabs) }, None)
+              pair_row(fn(c) { collabs_group(c, f, collabs, leave_collab) }, None)
             }
           }
         } else {
@@ -1122,7 +1188,7 @@ fn daily_lists(v : view::View, f : Frame, one : Bool, rw : () -> Double, meeting
           if show_collabs {
             let _ = groups.box(fn(c : view::View) -> Unit {
               let _ = c.min_width(view::Live::Is(Some(0.0)))
-              collabs_group(c, f, collabs)
+              collabs_group(c, f, collabs, leave_collab)
             })
           }
         }
@@ -1434,9 +1500,12 @@ fn loops_group(g : view::View, f : Frame, loops : () -> Array[comma_app_state::T
 }
 
 // Collaborations: People collaborative Tasks (hosted active + joined/invited), invited first opening Inbox, active
-// opening the Task; none, No collaborations.
-fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab]) -> Unit {
+// opening the Task; active member collaborations also offer Leave task via context menu and trailing `⋯` (#7080);
+// none, No collaborations.
+fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], leave_collab : (String, String) -> Unit) -> Unit {
   let m = f.model
+  let confirming : signals::Signal[Bool] = signals::signal(false)
+  let leave_target : signals::Ref[(String, String)] = signals::ref_new(("", ""))
   group_head(g, msg("home_daily_collabs"), fn() { collabs().length() })
   g.switch_by(collabs, fn(v : view::View, cs : Array[DailyCollab]) -> Unit {
     if cs.length() == 0 {
@@ -1446,8 +1515,10 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab]) 
     daily_list(v, fn(list) {
       for r in cs {
         let tid = r.task_id
+        let cid = r.collab_id
         let invited = r.invited
         let status = r.status
+        let can_leave = cid != "" && !invited
         let press : Option[() -> Unit] = if invited {
           Some(fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox))) })
         } else if tid != "" {
@@ -1478,7 +1549,7 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab]) 
         } else {
           None
         }
-        daily_row(list, r.title, press, fn(gl) {
+        let draw_glyph = fn(gl : view::View) {
           if status == "invited" {
             let _ = comma_ui::icon_node(gl, ic("InviteIcon"), 14.0, fn() { comma_ui::colors().fg_warning_primary })
           } else if status == "in_progress" {
@@ -1489,9 +1560,67 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab]) 
           } else {
             let _ = status_glyph_node(gl, comma_app_state::TaskState::InProgress, 14.0, spins=false)
           }
-        }, r.title, meta_text, "", meta_view~)
+        }
+        if !can_leave {
+          daily_row(list, r.title, press, draw_glyph, r.title, meta_text, "", meta_view~)
+        } else {
+          let menu_open : signals::Signal[Bool] = signals::signal(false)
+          let build_items = fn() -> Array[comma_ui::MenuRow] {
+            [
+              comma_ui::menu_item(msg("people_member_leave"), fn() {
+                leave_target.v = (cid, tid)
+                comma_ui::cause(fn() { confirming.set(true) })
+              }, icon=ic("CircleMinusOutlineIcon"), danger=true),
+            ]
+          }
+          // `.comma-fp-daily-row-shell`: row + trailing hover/focus/menu-open `⋯` action (#7080).
+          let _ = list.box(fn(shell : view::View) -> Unit {
+            let _ = shell.min_width(view::Live::Is(Some(0.0)))
+            let cm = comma_ui::ContextMenu::new()
+            let row_node : signals::Ref[Option[view::View]] = signals::ref_new(None)
+            daily_row(shell, r.title, press, draw_glyph, r.title, meta_text, "", on_row=fn(b) {
+              row_node.v = Some(b)
+              let _ = comma_ui::context_menu_on(b, cm)
+              comma_ui::context_menu_node(f.layer, b, cm, fn() {
+                let out : Array[comma_ui::ContextEntry] = []
+                for item in build_items() {
+                  out.push(comma_ui::context_row(item))
+                }
+                out
+              }, label=msg("inbox_item_actions"), ground_first=true)
+            }, meta_view~)
+            let acts_node : signals::Ref[Option[view::View]] = signals::ref_new(None)
+            let more_node : signals::Ref[Option[view::View]] = signals::ref_new(None)
+            let shown = fn() {
+              let row_lit = match row_node.v { Some(rn) => rn.pointed(); None => false }
+              let acts_lit = match acts_node.v { Some(an) => an.pointed(); None => false }
+              let more_lit = match more_node.v { Some(mn) => mn.pointed(); None => false }
+              menu_open.get() || shell.pointed() || row_lit || acts_lit || more_lit || ui::pointing() == ui::Pointing::Finger
+            }
+            let _ = shell.box(fn(acts : view::View) -> Unit {
+              acts_node.v = Some(acts)
+              let _ = acts.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).points(view::Live::By(shown))
+              acts.show(shown, fn(holder : view::View) -> Unit {
+                let more = comma_ui::icon_button_node(holder, ic("MoreHorizontalIcon"), fn() { msg("inbox_item_actions") }, fn() {
+                  comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) })
+                }, size=comma_ui::Size::Xs)
+                more_node.v = Some(more)
+                let _ = holder.owns(fn() { more_node.v = None })
+              })
+              comma_ui::menu_node(f.layer, acts, menu_open, build_items, label=msg("inbox_item_actions"), width=comma_ui::tw(44.0), along=view::Along::End, ground_first=true)
+            })
+          })
+        }
       }
     })
+  })
+  comma_ui::dialog_node(f.layer, confirming, fn() { msg("people_member_leave_title") }, description=fn() { msg("people_member_leave_description") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { confirming.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_member_leave_confirm") }, fn() {
+      comma_ui::cause(fn() { confirming.set(false) })
+      let (cid, ctid) = leave_target.v
+      leave_collab(cid, ctid)
+    }, hierarchy=comma_ui::Hierarchy::Destructive)
   })
 }
 

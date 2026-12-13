@@ -3,8 +3,10 @@ import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_host"
+import "comma_net"
 import "comma_protocol"
 import "hostapi"
+import "json"
 import "signals"
 import "ui"
 
@@ -28,7 +30,7 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
     let native = hostapi::host()
     native.hotkey_set = fn(id, key) { if id == point_ask_hotkey { keys.push(key) }; true }
     native.hotkey_clear = fn(id) { if id == point_ask_hotkey { keys.push("clear") } }
-    let h = install_point_ask(b,app.host.core,fn(cmd) { app.host.cmd(cmd) },worker,AtomicInt::new(0),"Alt+Shift+Space")
+    let h = install_point_ask(b,app.host.core,fn(cmd) { app.host.cmd(cmd) },worker,AtomicInt::new(0),comma_app_state::point_to_ask_default)
     h.locked = fn() { locked.v }; h.revoked = h.locked; h.cursor = fn() { Some((120.0,80.0)) }; h.full = fn() { (0.0,0.0,440.0,360.0) }
     let (updates, _) : (ui::Worker[UpdateCmd,UpdateEv],ui::WorkerCtx[UpdateCmd,UpdateEv]) = ui::Worker::pair()
     let sh = install_shell(b,.Staging,"",updates,comma_host::install_mini_app_host(b,windows=false))
@@ -37,7 +39,7 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
   t.set_windows_in_process(true); t.frame(ms=16.0)
   let h = match shells[0].point_ask { Some(host) => host; None => panic("point host") }
   let emit = fn(pick : Bool, raw : String) {
-    h.accept(PointEv::{ gen: queue[queue.length()-1].gen,picking: pick,raw })
+    h.accept(PointEv::{ gen: queue[queue.length()-1].gen,picking: pick,region: false,fill_back: false,fill_msg_id: "",icon_bundle_id: "",raw })
     t.run_for(64.0)
   }
   let hit = fn(name : String, x : String, secret : Bool) {
@@ -69,7 +71,7 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
   }
   write(true); h.sync_from_core()
   debug_assert(shells[0].tray_extras_now().point_to_ask_enabled,"tray enabled")
-  debug_assert(keys.length() == 1 && keys[0] == "Alt+Shift+Space","register once after opt-in")
+  debug_assert(keys.length() == 1 && keys[0] == comma_app_state::point_to_ask_default,"register once after opt-in")
   shells[0].tray_action(.PointAsk)
   debug_assert(h.overlay > 0 && queue.length() == 1,"custom tray opens selection")
   hit("First","20",false)
@@ -103,6 +105,12 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
   h.enter_selection(); hit("Second","60",false); h.read(true); emit(true,snapshot)
   t.in_window(h.panel,fn() { t.key(ui::key_escape) }); t.run_for(64.0)
   debug_assert(h.panel == 0 && h.overlay == 0 && h.context.is_none(),"Escape closes both windows")
+  h.enter_selection(); hit("Second","60",false); h.read(true); emit(true,snapshot)
+  debug_assert(h.overlay > 0 && h.panel > 0,"anchored before blur")
+  h.on_blur(h.overlay)
+  debug_assert(h.panel > 0 && h.overlay > 0,"overlay blur when panel opens keeps anchored session")
+  h.on_blur(h.panel)
+  debug_assert(h.panel == 0 && h.overlay == 0 && h.context.is_none(),"blur closes unsubmitted anchored session")
   h.enter_selection(); hit("Second","60",false)
   let warm = h.warm
   debug_assert(warm > 0 && h.panel == 0,"eligible hover prepares a hidden panel")
@@ -118,7 +126,7 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
   h.enter_selection(); hit("Second","60",false); h.read(true)
   h.submit("abandon"); let old = h.latest.load()
   h.cancel(); h.enter_selection(); hit("Second","60",false); h.read(true)
-  h.accept(PointEv::{ gen:old, picking:true, raw:snapshot })
+  h.accept(PointEv::{ gen:old, picking:true, region:false, fill_back:false, fill_msg_id:"", icon_bundle_id: "", raw:snapshot })
   debug_assert(h.picking && h.context.is_none() && h.request == "","prior session cannot resolve the new pick")
   h.submit("locked"); locked.v = true; emit(true,snapshot); locked.v = false
   debug_assert(h.panel == 0 && h.context.is_none() && h.request == "","lock drops an early Enter")
@@ -128,6 +136,8 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
   debug_assert(h.picking && h.request == "" && h.state.untracked().question == "why","one pending question")
   emit(true,snapshot); h.sync_from_core()
   debug_assert(h.overlay == 0 && h.panel > 0,"sending retires only the highlight")
+  h.on_blur(h.panel)
+  debug_assert(h.panel > 0,"blur keeps panel open after submit")
   let req = h.request; let path = "/v1/comma/groups/g_demo/conversations/" + h.home + "/messages"
   h.submit("second")
   debug_assert(req != "" && h.request == req && h.state.untracked().question == "why", "one in flight")
@@ -161,6 +171,114 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
   debug_assert(keys.length() == registered+3 && keys[registered+2] == "clear","unregister on sign out")
   debug_assert(h.overlay == 0 && h.account == "", "sign out")
   h.shutdown(); debug_assert(!worker.send(queue[0]),"worker closed")
+  t.dispose()
+}
+
+test "point_ask: real LocalStationHost screenshot snapshot + /local-file-refs registration, fail-closed, blur, and async worker app-icon (#7495, #7502, #7509)" {
+  let tmp = "/tmp/comma-pa-e2e-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os())
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () },comma_app_state::Platform::MacOS,false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  // Real LocalStationHost + inline station worker (no mock prepare_screenshot!)
+  let sw : ui::Worker[StationCmd, StationEv] = ui::Worker::inline(fn(cmd : StationCmd, emit : (StationEv) -> Unit) { station_step_at(1000L, "", st, cmd, emit) })
+  let aw : ui::Worker[StationAuxCmd, StationEv] = ui::Worker::inline(fn(_c : StationAuxCmd, _e : (StationEv) -> Unit) { () })
+  let station_host = LocalStationHost::new(b, sw, aw)
+  // Write a real connected connector status file for ws_demo so LocalFileSnapshotStore -> /local-file-refs runs end-to-end.
+  let _ = fs_mkdir_private(tmp + "/station")
+  let _ = fs_mkdir_private(tmp + "/station/connector")
+  let _ = fs_mkdir_private(connector_instances_dir(tmp + "/station"))
+  let status_path = connector_instance_status_path(tmp + "/station", "ws_demo")
+  debug_assert(fs_write_atomic(status_path, "{\"state\":\"connected\",\"local_file_index_version\":2,\"connector_run_id\":\"run_pa_1\",\"device_id\":\"dev_pa_1\"}", mode_0600=true), "write connector status")
+
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd,PointEv] = ui::Worker::inline(fn(cmd,_) { queue.push(cmd) })
+  let hosts : Array[PointAskHost] = []
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let h = install_point_ask(b,app.host.core,fn(cmd) { app.host.cmd(cmd) },worker,AtomicInt::new(0),comma_app_state::point_to_ask_default)
+    h.attach_station_host(station_host)
+    h.locked = fn() { false }; h.revoked = fn() { false }; h.cursor = fn() { Some((120.0,80.0)) }; h.full = fn() { (0.0,0.0,800.0,600.0) }
+    hosts.push(h)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let h = hosts[0]
+  // Enable point_to_ask_enabled
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT","/v1/comma/me/desktop-flags",200,"{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "enable flag")
+  app.settle(); h.sync_from_core()
+  app.dispatch(.OpenHomeChat); app.settle()
+
+  // 0. P1: Background async app-icon fetch via PointCmd mode 4 never blocks UI thread or bumps latest gen.
+  let gen_before_icon = h.latest.load()
+  b.act(.More(.Fed(.ChatSources([
+    comma_app_state::ChatSource::{ message: "m_pa_icon", platform: "", screen_app_bundle_id: "com.apple.Notes", screen_app_name: "Notes", client_source: "" },
+  ]))))
+  h.sync_from_core()
+  debug_assert(queue.length() == 1 && queue[0].mode == 4 && queue[0].bundle_id == "com.apple.Notes", "icon read enqueued on background worker")
+  debug_assert(h.latest.load() == gen_before_icon, "icon read does not bump active hover/pick gen")
+  h.accept(PointEv::{ gen: 0, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "com.apple.Notes", raw: "AQID" })
+  let icons = signals::untracked(fn() { b.model.more.screen_app_icons.get() })
+  debug_assert(icons.length() == 1 && icons[0].0 == "com.apple.Notes" && icons[0].1.length() == 3, "icon PNG fed to model on worker reply")
+
+  // 1. Protected region fails closed and clears stale target state.
+  let q_before = queue.length()
+  h.enter_selection()
+  debug_assert(queue.length() == q_before + 1 && queue[queue.length()-1].mode == 0, "enter_selection triggers initial cursor hover (#7509)")
+  h.select_region((120.0, 140.0, 200.0, 120.0))
+  debug_assert(queue[queue.length()-1].mode == 3, "region command queued")
+  h.accept(PointEv::{ gen: queue[queue.length()-1].gen, picking: true, region: true, fill_back: false, fill_msg_id: "", icon_bundle_id: "", raw: "{\"aborted\":true,\"protected\":true}" })
+  t.run_for(32.0)
+  debug_assert(h.panel == 0 && h.overlay > 0 && h.state.untracked().protected_target && h.state.untracked().bw == 0.0, "protected region stays in picking with warning and clears bounds")
+
+  // 2. Empty screenshot fails closed even when aborted=false.
+  h.select_region((120.0, 140.0, 320.0, 180.0))
+  h.accept(PointEv::{ gen: queue[queue.length()-1].gen, picking: true, region: true, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"aborted\":false,\"protected\":false,\"screenshot_png_base64\":\"\",\"screen_context\":{\"app\":{\"bundle_id\":\"com.figma.Desktop\",\"name\":\"Figma\"},\"window\":{\"title\":\"Design\"},\"target\":{\"role\":\"AXRegion\",\"bounds\":{\"x\":120,\"y\":140,\"w\":320,\"h\":180}},\"siblings\":[]}}" })
+  t.run_for(32.0)
+  debug_assert(h.panel == 0 && !h.state.untracked().protected_target && h.state.untracked().bw == 0.0, "empty screenshot fails closed")
+
+  // 3. P0 E2E: Valid region -> real LocalFileSnapshotStore.snapshot_bytes -> POST /v1/comma/workspaces/ws_demo/local-file-refs -> submit with local_file + AXRegion.
+  h.select_region((120.0, 140.0, 320.0, 180.0))
+  h.accept(PointEv::{ gen: queue[queue.length()-1].gen, picking: true, region: true, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"aborted\":false,\"protected\":false,\"screenshot_png_base64\":\"AQID\",\"screen_context\":{\"app\":{\"bundle_id\":\"com.figma.Desktop\",\"name\":\"Figma\"},\"window\":{\"title\":\"Design\"},\"target\":{\"role\":\"AXRegion\",\"bounds\":{\"x\":120,\"y\":140,\"w\":320,\"h\":180}},\"siblings\":[]}}" })
+  t.run_for(64.0)
+  debug_assert(h.panel > 0 && h.state.untracked().summary == "320 × 180" && h.state.untracked().bundle_id == "com.figma.Desktop", "region locked into panel")
+  debug_assert(h.region_preparing, "screenshot registration in flight via LocalStationHost")
+
+  // Find the real POST /v1/comma/workspaces/ws_demo/local-file-refs request emitted by Core.
+  let reg_path = "/v1/comma/workspaces/ws_demo/local-file-refs"
+  let mut reg_ref = ""
+  for r in app.host.sent {
+    if r.req.method == "POST" && r.req.path == reg_path {
+      let body_j = json::parse(r.req.body.unwrap_or("")).unwrap_or(json::Json::Null)
+      reg_ref = body_j.get_str("local_file_ref").unwrap_or("")
+    }
+  }
+  debug_assert(comma_protocol::is_valid_local_file_ref(reg_ref), "real lfi1_ ref posted to /local-file-refs: " + reg_ref)
+  // User submits while registration is still in flight: held until 200 OK.
+  let sent_before_submit = app.host.sent.length()
+  h.submit("Explain this design")
+  h.sync_from_core()
+  debug_assert(app.host.sent.length() == sent_before_submit, "send waits for /local-file-refs registration")
+
+  // Server acknowledges /local-file-refs -> snapshot marked registered -> point question automatically posts!
+  debug_assert(app.host.respond("POST", reg_path, 200, "{\"local_file_ref\":\"" + reg_ref + "\",\"state\":\"registered\"}"), "register 200")
+  b.sync(); t.run_for(32.0)
+  debug_assert(!h.region_preparing && h.region_file.is_some(), "region_file populated after real registration")
+  match st.snapshots.read_entry(reg_ref) {
+    Some(e) => debug_assert(e.state == "registered" && e.display_name == "Selection.png" && e.media_type == "image/png" && e.size == 3L, "disk snapshot registered")
+    None => debug_assert(false, "snapshot entry missing on disk")
+  }
+  debug_assert(app.host.sent.length() > sent_before_submit, "region question posted automatically once registered")
+  let body = app.host.sent[app.host.sent.length()-1].req.body.unwrap_or("")
+  debug_assert(body.contains("\"AXRegion\"") && body.contains("\"local_file\"") && body.contains(reg_ref) && body.contains("\"Selection.png\""), "posted body includes AXRegion and registered local_file")
+  h.on_blur(h.panel)
+  debug_assert(h.panel > 0, "blur after submit keeps region panel open")
+  h.shutdown()
+  sw.close(); aw.close()
   t.dispose()
 }
 
@@ -216,4 +334,217 @@ test "point_ask: locked source stays clear of the composer at both screen edges"
       debug_assert(r.1+r.3 <= rect.1 || r.1 >= rect.1+rect.3,"label collides with anchored input")
     }
   }
+}
+
+test "point_ask: follow_hotkeys syncs preloaded pref after attach, clear to empty, unavailable, and env override" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(_, _) { () })
+  let refuse = signals::ref_new(false)
+  let keys : Array[String] = []
+  let shells : Array[Shell] = []
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let native = hostapi::host()
+    native.hotkey_set = fn(id, key) {
+      if id == point_ask_hotkey {
+        if refuse.v { return false }
+        keys.push(key)
+      }
+      true
+    }
+    native.hotkey_clear = fn(id) { if id == point_ask_hotkey { keys.push("clear") } }
+    let (updates, _) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+    let sh = install_shell(b, .Staging, "", updates, comma_host::install_mini_app_host(b, windows=false))
+    shells.push(sh)
+  })
+  let sh = shells[0]
+  let set_pref = fn(v : String) {
+    let _ = b.model.dispatch(.Settings(.Do(.SetPref(comma_app_state::point_to_ask_pref, v))))
+  }
+  // 1. Preloaded custom pref before point_ask attaches must not be swallowed by follow_hotkeys.
+  set_pref("Alt+Cmd+P")
+  sh.follow_hotkeys()
+  app.host.cmd(.Extra(.RequestsWatch("pa")))
+  debug_assert(app.host.respond("GET", "/v1/comma/workspaces", 200,
+    "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Smoke Workspace\",\"status\":\"ready\"}],\"point_to_ask_enabled\":true}"), "ws")
+  let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+  sh.point_ask = Some(h)
+  h.sync_from_core()
+  sh.follow_hotkeys()
+  debug_assert(h.shortcut == "Alt+Cmd+P" && b.model.pref("pointToAskShortcutStatus", "") == "registered", "preloaded pref applied after attach")
+
+  // 2. Clearing to empty string unregisters and marks unset.
+  set_pref("")
+  sh.follow_hotkeys()
+  debug_assert(h.shortcut == "" && b.model.pref("pointToAskShortcutStatus", "") == "unset", "cleared shortcut marks unset")
+
+  // 3. OS refusal marks unavailable.
+  refuse.v = true
+  set_pref("Alt+Cmd+K")
+  sh.follow_hotkeys()
+  debug_assert(b.model.pref("pointToAskShortcutStatus", "") == "unavailable", "refused shortcut marks unavailable")
+
+  // 4. Env override prevents follow_hotkeys from overwriting explicit COMMA_POINT_ASK shortcut.
+  refuse.v = false
+  sh.point_ask_env_override = true
+  let _ = h.set_shortcut("Alt+Shift+P")
+  set_pref("Alt+Cmd+Z")
+  sh.follow_hotkeys()
+  debug_assert(h.shortcut == "Alt+Shift+P" && b.model.pref("pointToAskShortcutStatus", "") == "registered", "env override preserved")
+  h.shutdown()
+  t.dispose()
+}
+
+test "point_ask: regionNotice zero-PII abort diagnostics and 3s hover jitter preservation (#7526)" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(cmd, _) { queue.push(cmd) })
+  let hosts : Array[PointAskHost] = []
+  let clock_ms = signals::ref_new(10000L)
+  let abort_logs : Array[(String, String)] = []
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+    h.locked = fn() { false }; h.revoked = fn() { false }; h.cursor = fn() { Some((120.0, 80.0)) }; h.full = fn() { (0.0, 0.0, 800.0, 600.0) }
+    h.now_ms = fn() { clock_ms.v }
+    h.on_region_abort_log = fn(reason, bundle_id) { abort_logs.push((reason, bundle_id)) }
+    hosts.push(h)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let h = hosts[0]
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT", "/v1/comma/me/desktop-flags", 200, "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "enable flag")
+  app.settle(); h.sync_from_core()
+
+  let cases : Array[(String, String, String)] = [
+    ("{\"aborted\":true,\"protected\":false,\"abortReason\":\"no_screen_recording\"}", "no_screen_recording", "no_screen_recording"),
+    ("{\"aborted\":true,\"protected\":false,\"abortReason\":\"occluded\"}", "occluded", "occluded"),
+    ("{\"aborted\":true,\"protected\":true,\"abortReason\":\"ax_protected\"}", "protected", "ax_protected"),
+    ("{\"aborted\":true,\"protected\":false,\"abortReason\":\"subtree_budget\"}", "capture_failed", "subtree_budget"),
+  ]
+  for c in cases {
+    let (raw, expected_notice, expected_reason) = c
+    abort_logs.clear()
+    h.enter_selection()
+    h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+      raw: "{\"pid\":12,\"window_id\":34,\"bundle_id\":\"com.example.App\",\"app_name\":\"Example\",\"summary\":\"Doc\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":20,\"y\":20,\"w\":300,\"h\":200}}" })
+    h.select_region((120.0, 140.0, 200.0, 120.0))
+    h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: true, fill_back: false, fill_msg_id: "", icon_bundle_id: "", raw })
+    t.run_for(32.0)
+    debug_assert(h.state.untracked().region_notice == expected_notice, "regionNotice mapped: " + expected_notice)
+    debug_assert(h.panel == 0 && h.overlay > 0 && !h.selecting_region && !h.picking, "clean non-dirty state after abort")
+    debug_assert(abort_logs.length() == 1 && abort_logs[0] == (expected_reason, "com.example.App"), "zero-PII abort log records only reason and bundle_id")
+  }
+
+  // Passive hover within 3000ms preserves regionNotice; hover at >= 3000ms clears it.
+  let failed_at = clock_ms.v
+  clock_ms.v = failed_at + 2999L
+  h.read(false)
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"pid\":12,\"window_id\":34,\"bundle_id\":\"com.example.App\",\"app_name\":\"Example\",\"summary\":\"Doc\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":20,\"y\":20,\"w\":300,\"h\":200}}" })
+  debug_assert(h.state.untracked().region_notice == "capture_failed", "regionNotice preserved during 3s hover jitter")
+
+  clock_ms.v = failed_at + 3010L
+  h.read(false)
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"pid\":12,\"window_id\":34,\"bundle_id\":\"com.example.App\",\"app_name\":\"Example\",\"summary\":\"Doc\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":20,\"y\":20,\"w\":300,\"h\":200}}" })
+  debug_assert(h.state.untracked().region_notice == "", "regionNotice cleared after 3s hover window")
+
+  h.shutdown()
+  t.dispose()
+}
+
+test "point_ask: one-click fill-back anchors editable target, guards re-entrancy & follow-ups, handles errors, and auto-closes at 1200ms" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(cmd, _) { queue.push(cmd) })
+  let hosts : Array[PointAskHost] = []
+  let clock_ms = signals::ref_new(10000L)
+  let scheduled : Array[Int64] = []
+  let fill_logs : Array[(String, String)] = []
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+    h.locked = fn() { false }; h.revoked = fn() { false }; h.cursor = fn() { Some((120.0, 80.0)) }; h.full = fn() { (0.0, 0.0, 800.0, 600.0) }
+    h.now_ms = fn() { clock_ms.v }
+    h.schedule_auto_close = fn(ms) { scheduled.push(ms) }
+    h.on_fill_failed_log = fn(err, bid) { fill_logs.push((err, bid)) }
+    hosts.push(h)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let h = hosts[0]
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT", "/v1/comma/me/desktop-flags", 200, "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "enable flag")
+  app.settle(); h.sync_from_core()
+  app.dispatch(.OpenHomeChat); app.settle()
+
+  // 1. Pick editable target with selection -> editable_mode == "replace".
+  h.enter_selection()
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"pid\":42,\"window_id\":77,\"bundle_id\":\"com.apple.Notes\",\"app_name\":\"Notes\",\"summary\":\"Draft\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":100,\"y\":120,\"w\":320,\"h\":160}}" })
+  h.read(true)
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"editable\":true,\"has_selection\":true,\"app\":{\"bundle_id\":\"com.apple.Notes\",\"name\":\"Notes\"},\"window\":{\"title\":\"Draft\"},\"target\":{\"role\":\"AXTextArea\",\"bounds\":{\"x\":100,\"y\":120,\"w\":320,\"h\":160}},\"siblings\":[]}" })
+  debug_assert(h.state.untracked().editable_mode == "replace", "replace mode anchored")
+
+  // Simulate an answered assistant reply on the panel.
+  h.answer_id = "msg_ans_1"
+  h.state.set(comma_app::PointAskUiState::{ ..h.state.untracked(), question: "Rewrite concisely", answer: "Concise rewrite.", answer_id: "msg_ans_1", awaiting: false })
+
+  // 2. Trigger fill_back -> queues mode 5 cmd; duplicate fill_back is blocked by re-entrancy guard.
+  let q0 = queue.length()
+  h.fill_back("msg_ans_1")
+  debug_assert(queue.length() == q0 + 1 && queue[queue.length() - 1].mode == 5 && queue[queue.length() - 1].text == "Concise rewrite.", "mode 5 fill cmd queued")
+  debug_assert(h.state.untracked().fill_back_status == "filling", "filling state")
+  h.fill_back("msg_ans_1")
+  debug_assert(queue.length() == q0 + 1, "re-entrant fill_back blocked")
+
+  // 3. Failure surfaces structured error, logs zero-PII diagnostic, does not auto-close, and allows retry.
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: true, fill_msg_id: "msg_ans_1", icon_bundle_id: "",
+    raw: "{\"ok\":false,\"error\":\"window_changed\",\"clipboard_restored\":true}" })
+  debug_assert(h.state.untracked().fill_back_status == "failed" && h.state.untracked().fill_back_error == "window_changed", "failed state recorded")
+  debug_assert(fill_logs.length() == 1 && fill_logs[0] == ("window_changed", "com.apple.Notes"), "failed log recorded")
+  clock_ms.v += 5000L; h.sync_from_core()
+  debug_assert(h.panel > 0, "failure never auto-closes")
+
+  // 4. Retry succeeds -> schedules 1200ms auto-close; stays open at +1199ms, closes at +1200ms.
+  h.fill_back("msg_ans_1")
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: true, fill_msg_id: "msg_ans_1", icon_bundle_id: "",
+    raw: "{\"ok\":true,\"clipboard_restored\":true}" })
+  debug_assert(h.state.untracked().fill_back_status == "filled", "filled state")
+  debug_assert(scheduled.length() == 1 && scheduled[0] == 1200L, "1200ms wake scheduled")
+  clock_ms.v += 1199L; h.sync_from_core()
+  debug_assert(h.panel > 0, "still open before 1200ms")
+  clock_ms.v += 1L; h.sync_from_core()
+  debug_assert(h.panel == 0, "auto-closed at 1200ms")
+
+  // 5. Follow-up question submitted while filling cancels fill result and never closes the panel.
+  h.enter_selection()
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"pid\":42,\"window_id\":77,\"bundle_id\":\"com.apple.Notes\",\"app_name\":\"Notes\",\"summary\":\"Draft\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":100,\"y\":120,\"w\":320,\"h\":160}}" })
+  h.read(true)
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"editable\":true,\"has_selection\":false,\"app\":{\"bundle_id\":\"com.apple.Notes\",\"name\":\"Notes\"},\"window\":{\"title\":\"Draft\"},\"target\":{\"role\":\"AXTextArea\",\"bounds\":{\"x\":100,\"y\":120,\"w\":320,\"h\":160}},\"siblings\":[]}" })
+  debug_assert(h.state.untracked().editable_mode == "insert", "insert mode anchored")
+  h.answer_id = "msg_ans_2"
+  h.state.set(comma_app::PointAskUiState::{ ..h.state.untracked(), question: "Draft reply", answer: "Hello there.", answer_id: "msg_ans_2", awaiting: false })
+  h.fill_back("msg_ans_2")
+  let fill_gen = queue[queue.length() - 1].gen
+  h.submit("Make it warmer")
+  h.accept(PointEv::{ gen: fill_gen, picking: false, region: false, fill_back: true, fill_msg_id: "msg_ans_2", icon_bundle_id: "",
+    raw: "{\"ok\":true,\"clipboard_restored\":true}" })
+  clock_ms.v += 5000L; h.sync_from_core()
+  debug_assert(h.panel > 0 && h.state.untracked().editable_mode == "insert" && h.state.untracked().fill_back_status == "", "follow-up cancels auto-close and keeps editable mode")
+
+  h.shutdown()
+  t.dispose()
 }

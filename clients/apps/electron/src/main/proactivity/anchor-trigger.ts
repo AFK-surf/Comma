@@ -13,6 +13,7 @@ export const ANCHOR_TYPES = [
   "drive",
   "gmail",
   "outlook",
+  "desktop_note",
 ] as const;
 export type AnchorType = (typeof ANCHOR_TYPES)[number];
 
@@ -126,8 +127,9 @@ function parseMailAnchor(raw: string, url: URL): AnchorParse {
 export type SlackChannel = { team: string; host: string; channel: string };
 
 export function slackThread(raw: string) {
+  if (raw.length > 2_048 || /[\\\s\p{Cc}]/u.test(raw)) return undefined;
   const web =
-    /^https:\/\/app\.slack\.com\/client\/(T[A-Z0-9]{6,31})\/(C[A-Z0-9]{6,31})\/thread\/\2-(\d{1,12}\.\d{6})$/.exec(
+    /^https:\/\/app\.slack\.com\/client\/(T[A-Z0-9]{6,31})\/(C[A-Z0-9]{6,31})\/thread\/\2-(\d{1,12}\.\d{6})\/?(?:[?#].*)?$/.exec(
       raw
     );
   if (web) return { team: web[1]!, channel: web[2]!, ts: web[3]! };
@@ -176,9 +178,11 @@ export function parseStrongAnchor(raw: string): AnchorParse {
       else if (path.startsWith(message + "om_")) id = path.slice(message.length);
       else return reject("bad_path");
     } else {
-      const slash = path.lastIndexOf("/");
-      const prefix = DISCUSSION_PREFIX.get(path.slice(0, slash));
-      id = path.slice(slash + 1);
+      const q = path.indexOf("?");
+      const clean = (q === -1 ? path : path.slice(0, q)).replace(/\/$/, "");
+      const slash = clean.lastIndexOf("/");
+      const prefix = DISCUSSION_PREFIX.get(clean.slice(0, slash));
+      id = clean.slice(slash + 1);
       if (prefix === undefined || !id.startsWith(prefix)) return reject("bad_path");
     }
     return SUITE_ID.test(id) ? accept(type, `${type}:${id}`) : reject("bad_path");
@@ -266,10 +270,13 @@ export function parseStrongAnchor(raw: string): AnchorParse {
   return reject("unknown_host");
 }
 
+export type LocalWritingPayload = { app_name: string; title?: string; text: string };
+
 export interface AnchorTriggerBody extends ClaimBody {
   breakpoint_kind: BreakpointKind;
   companion_anchors?: Companion[];
   local_docs?: LocalDoc[];
+  local_writing?: LocalWritingPayload;
 }
 
 export interface ClaimBody {
@@ -289,6 +296,7 @@ export function anchorTriggerBody(fields: AnchorTriggerBody): AnchorTriggerBody 
   return {
     ...(companions?.length ? { companion_anchors: companions } : {}),
     ...(docs.length ? { local_docs: docs } : {}),
+    ...(fields.local_writing ? { local_writing: fields.local_writing } : {}),
     ...claimBody(fields),
     breakpoint_kind: fields.breakpoint_kind,
   };
@@ -311,6 +319,13 @@ export interface AnchorObservation {
   windowId: number | null;
   url: string | null;
   frame: { x: number; y: number; width: number; height: number } | null;
+  localWriting?: {
+    bundleId: string;
+    appName: string;
+    title: string | null;
+    text: string;
+    elementHash: number | null;
+  } | null;
 }
 
 export interface Breakpoint {

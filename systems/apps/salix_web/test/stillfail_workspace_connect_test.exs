@@ -372,4 +372,88 @@ defmodule SalixWeb.StillfailWorkspaceConnectTest do
     assert Enum.count(results, &match?({:ok, _}, &1)) == 1
     assert Enum.count(results, &match?({:error, {:workspace_held, _}}, &1)) == 1
   end
+
+  test "link_swarm_station shares an owned station across same-tenant groups, unlinks safely, and cascades on owner disconnect",
+       %{tenant_id: tenant, group_id: owner_group} do
+    borrower_group = SalixStore.Ids.new_group_id(tenant)
+    third_group = SalixStore.Ids.new_group_id(tenant)
+    other_tenant = SalixStore.Ids.new_tenant_id()
+    other_group = SalixStore.Ids.new_group_id(other_tenant)
+
+    owner_token = token(owner_group, tenant)
+    assert {:ok, %{"device_id" => device_id}} = connect(owner_token, "ws_org_shared")
+
+    # A never-connected pending token in another group is excluded from list_tenant_owned.
+    {:ok, %{"group_id" => pending_group}} =
+      Salix.Control.Groups.create(%{"name" => "Pending"}, tenant)
+
+    assert {:ok, "comma " <> _} = StillfailDevices.connect_swarm_line(pending_group, tenant, %{})
+
+    # Tenant-wide owned listing returns only the connected/paired owner station, never the pending shell.
+    assert {:ok, [owned_item]} = StillfailDevices.list_tenant_owned(tenant)
+    assert owned_item["group_id"] == owner_group
+    assert owned_item["device_id"] == device_id
+    assert owned_item["workspace_id"] == "ws_org_shared"
+    assert owned_item["connected"] == true
+
+    # Cross-tenant reuse rejected.
+    assert {:error, :cross_tenant} =
+             StillfailDevices.link_swarm_station(tenant, other_group, owner_group, device_id)
+
+    # Link into borrower_group succeeds.
+    assert {:ok, linked} =
+             StillfailDevices.link_swarm_station(tenant, borrower_group, owner_group, device_id)
+
+    assert linked["id"] == device_id
+    assert linked["connected"] == true
+    assert linked["shared"] == true
+    assert linked["source_group_id"] == owner_group
+
+    # Borrower sees the shared station via exists?/list/get and resolves owner_group.
+    assert {:ok, true} = StillfailDevices.exists?(borrower_group)
+
+    assert {:ok,
+            [
+              %{
+                "id" => ^device_id,
+                "shared" => true,
+                "source_group_id" => ^owner_group,
+                "connected" => true
+              }
+            ]} =
+             StillfailDevices.list(borrower_group)
+
+    assert {:ok, %{"id" => ^device_id, "shared" => true}} =
+             StillfailDevices.get(borrower_group, device_id)
+
+    assert StillfailDevices.owner_group(tenant, borrower_group, device_id) == owner_group
+
+    # Chained borrowing (owner -> borrower -> third) is rejected.
+    assert {:error, :source_not_owned} =
+             StillfailDevices.link_swarm_station(tenant, third_group, borrower_group, device_id)
+
+    # Unlinking borrower removes ONLY borrower's link; owner's Device stays intact and connected.
+    assert :ok = StillfailDevices.remove(borrower_group, device_id)
+    assert {:ok, false} = StillfailDevices.exists?(borrower_group)
+    assert {:ok, []} = StillfailDevices.list(borrower_group)
+
+    assert {:ok, [%{"id" => ^device_id, "shared" => false, "connected" => true}]} =
+             StillfailDevices.list(owner_group)
+
+    assert {:ok, %{"status" => "connected"}} =
+             SalixEnv.Registry.get_device(tenant, owner_group, device_id)
+
+    # Re-link borrower and third_group, then disconnect owner -> cascades to all borrowers.
+    assert {:ok, _} =
+             StillfailDevices.link_swarm_station(tenant, borrower_group, owner_group, device_id)
+
+    assert {:ok, _} =
+             StillfailDevices.link_swarm_station(tenant, third_group, owner_group, device_id)
+
+    assert :ok = StillfailDevices.remove(owner_group, device_id)
+    assert {:ok, []} = StillfailDevices.list(owner_group)
+    assert {:ok, []} = StillfailDevices.list(borrower_group)
+    assert {:ok, []} = StillfailDevices.list(third_group)
+    assert {:error, :not_found} = SalixEnv.Registry.get_device(tenant, owner_group, device_id)
+  end
 end

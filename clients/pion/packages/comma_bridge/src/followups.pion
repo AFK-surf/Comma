@@ -66,6 +66,11 @@ struct FollowLink {
   mut review_seen : (String, Double)
   mut review_asked : (String, Double, Double)
   mut recs_open : Bool
+  // The empty Router chat's onboarding tasks (router_onboarding.pion): the topic shown (workspace, locale; "" none),
+  // the core's version read and what the model was told.
+  mut obt_shown : (String, String)
+  mut obt_ver : Int
+  mut obt_seen : Option[comma_app_state::OnboardingTasks]
   mut recs_seen : Option[comma_app_state::RoutinesFeed]
   mut recs_dismiss_failed_seen : Int
   mut recs_dismiss_settled_seen : Int
@@ -128,6 +133,9 @@ fn FollowLink::new() -> FollowLink {
     review_seen: ("", -1.0),
     review_asked: ("", -1.0, -1.0),
     recs_open: false,
+    obt_shown: ("", ""),
+    obt_ver: -1,
+    obt_seen: None,
     recs_seen: None,
     recs_dismiss_failed_seen: 0,
     recs_dismiss_settled_seen: 0,
@@ -177,6 +185,10 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.review_seen = ("", -1.0)
   self.review_asked = ("", -1.0, -1.0)
   self.recs_open = false
+  // (the core forgets what an account was shown: the next sync shows the topic now wanted afresh; what the model holds
+  // is told again)
+  self.obt_shown = ("", "")
+  self.obt_ver = -1
   self.recs_seen = None
   self.recs_dismiss_settled_seen = 0
   self.upcoming_open = false
@@ -740,7 +752,8 @@ fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -
   // (Routines read while Home is shown, on this device's time zone; keep f.recs_seen intact across
   // same-workspace re-entry so an unchanged cached feed triggers no redundant model write; workspace
   // switch / sign-out resets f.recs_seen in FollowLink::forget)
-  let home = route == comma_app_state::Route::Home && self.workspace_seen != ""
+  // (and wherever the empty Router chat's onboarding shows: its week's recommendations, RouterOnboardingThread.tsx)
+  let home = (route == comma_app_state::Route::Home || self.model.router_onboarding.get().shown) && self.workspace_seen != ""
   if home && !f.recs_open {
     f.recs_open = true
     send(comma_core::CoreCmd::OpenRecommendations("", ""))
@@ -750,6 +763,7 @@ fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FlushDeck))
     send(comma_core::CoreCmd::CloseRecommendations)
   }
+  self.router_onboarding_follow()
   // Upcoming meetings stay open across all signed-in routes (Home, Tasks, etc.) for the global reminder card (#6856).
   let signed_in_ws = self.workspace_seen != ""
   if signed_in_ws && !f.upcoming_open {
@@ -913,7 +927,8 @@ fn Bridge::followups_effect(self : Bridge, e : comma_app_state::Effect) -> Unit 
       self.analytics_send_dispatched(asked)
     }
     // (P2-2: onboarding `recommendations.start` issues the first workspace + timezone GET without force-refreshing)
-    comma_app_state::Effect::StartRecommendations => {
+    // (already read for the workspace: started once, nothing asked again)
+    comma_app_state::Effect::StartRecommendations => if !self.follow.recs_open {
       self.follow.recs_open = true
       self.follow.recs_seen = None
       send(comma_core::CoreCmd::OpenRecommendations("", ""))

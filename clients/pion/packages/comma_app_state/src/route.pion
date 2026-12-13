@@ -135,6 +135,7 @@ pub enum SettingsTab {
   UsageBilling
   Meeting
   Briefing
+  Proactivity
   Channels
   Browser
   Labels
@@ -168,7 +169,7 @@ pub enum SettingsTab {
 /// workspace: Preferences, Work, System, Archived, Shared, Advanced. A Team Workspace (`team`): the account's own
 /// (Account & General), the organization's (`settings_group_team_workspace`, named after it), then the workspace's
 /// own (Your workspace: what the workspace's grants offer a member).
-pub fn settings_groups(team~ : Bool = false, platform~ : Platform = Platform::MacOS, web~ : Bool = false, condensed~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
+pub fn settings_groups(team~ : Bool = false, platform~ : Platform = Platform::MacOS, web~ : Bool = false, condensed~ : Bool = false, proactivity~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
   if team {
     // Matches React workspace-capabilities.ts + useTeamWorkspaceSettings.tsx + AppSettingsRoute.tsx: Team Workspaces
     // grant `localComputers` and lack `personalLlmAccounts`, `personalBilling`, `voice`, `publicShares`.
@@ -181,7 +182,13 @@ pub fn settings_groups(team~ : Bool = false, platform~ : Platform = Platform::Ma
       acct.push(SettingsTab::About)
     }
     acct.push(SettingsTab::Debug)
-    let ws_tabs : Array[SettingsTab] = [SettingsTab::Meeting, SettingsTab::Briefing, SettingsTab::Channels, SettingsTab::Browser, SettingsTab::Labels]
+    let ws_tabs : Array[SettingsTab] = [SettingsTab::Meeting, SettingsTab::Briefing]
+    if proactivity {
+      ws_tabs.push(SettingsTab::Proactivity)
+    }
+    ws_tabs.push(SettingsTab::Channels)
+    ws_tabs.push(SettingsTab::Browser)
+    ws_tabs.push(SettingsTab::Labels)
     if condensed {
       ws_tabs.push(SettingsTab::CondensedWorkspace)
     }
@@ -197,7 +204,13 @@ pub fn settings_groups(team~ : Bool = false, platform~ : Platform = Platform::Ma
       ("settings_group_your_workspace", ws_tabs),
     ]
   }
-  let work_tabs : Array[SettingsTab] = [SettingsTab::Meeting, SettingsTab::Briefing, SettingsTab::Channels, SettingsTab::Browser, SettingsTab::Labels]
+  let work_tabs : Array[SettingsTab] = [SettingsTab::Meeting, SettingsTab::Briefing]
+  if proactivity {
+    work_tabs.push(SettingsTab::Proactivity)
+  }
+  work_tabs.push(SettingsTab::Channels)
+  work_tabs.push(SettingsTab::Browser)
+  work_tabs.push(SettingsTab::Labels)
   if condensed {
     work_tabs.push(SettingsTab::CondensedWorkspace)
   }
@@ -239,7 +252,7 @@ pub fn team_unavailable_redirect(t : SettingsTab) -> Option[SettingsTab] {
 pub fn settings_all_tabs() -> Array[SettingsTab] {
   let out : Array[SettingsTab] = []
   for team in [false, true] {
-    for g in settings_groups(team~, condensed=true) {
+    for g in settings_groups(team~, condensed=true, proactivity=true) {
       for t in g.1 {
         if !out.contains(t) {
           out.push(t)
@@ -272,6 +285,7 @@ pub fn SettingsTab::id(self : SettingsTab) -> String {
     SettingsTab::UsageBilling => "usage"
     SettingsTab::Meeting => "meeting"
     SettingsTab::Briefing => "briefing"
+    SettingsTab::Proactivity => "proactivity"
     SettingsTab::Channels => "channels"
     SettingsTab::Browser => "browser"
     SettingsTab::Labels => "labels"

@@ -291,7 +291,9 @@ defmodule SalixAgent.Schedules do
   defp run_disposition_projection("undeliverable"),
     do: {"undeliverable", "no session id and the target role cannot resolve one"}
 
-  defp run_disposition_projection("skipped_stale"), do: {"skipped", nil}
+  defp run_disposition_projection(skipped) when skipped in ["skipped_stale", "skipped_paused"],
+    do: {"skipped", nil}
+
   defp run_disposition_projection(_dispatch_or_nil), do: {"dispatched", nil}
 
   defp schedule_next_run_ms(rec, created_ms, last_run_ms) do

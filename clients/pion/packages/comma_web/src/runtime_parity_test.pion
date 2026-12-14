@@ -1,0 +1,286 @@
+// Wave 1 runtime parity & review regression tests:
+// - Web Cookie reconcile deadlock (P1-1) & network jitter non-disruption (P1-2)
+// - Explicit Store allowlist, honest StoreKept(false), in-batch op ordering, Dev ?api= merge, and legacy migration
+// - In-app #/apps/:ws/:app/run (no hardcoded prod origin), Drive reveal/space/path, version overflow guard
+// - Synchronous drag-drop context capture, clipboard paste, RFC 4122 v4 analytics UUID, and CFT cold-start link
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "hostapi"
+import "json"
+
+fn is_uuid_v4(s : String) -> Bool {
+  if s.length() != 36 {
+    return false
+  }
+  if s.code_unit_at(8) != 45 || s.code_unit_at(13) != 45 || s.code_unit_at(18) != 45 || s.code_unit_at(23) != 45 {
+    return false
+  }
+  if s.code_unit_at(14) != 52 {
+    return false
+  }
+  let v = s.code_unit_at(19)
+  v == 56 || v == 57 || v == 97 || v == 98
+}
+
+test "P1-1 regression: reconcile in-flight interrupted by product 401 never deadlocks sign-in or future reconcile" {
+  let f = fake_fetch()
+  let app = WebApp::new("https://salix-staging.comma.surf", 7L, fn(_ : comma_core::Settings) { () })
+  app.start()
+  debug_assert(answer(app, "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "initial sign-in")
+  debug_assert(app.core.session().phase_name() == "signed_in", "signed in")
+
+  // Passive reconcile starts while signed in.
+  app.on_lifecycle_message("{\"kind\":\"reconcile\"}")
+  let mut reconcile_id = -1
+  for id in app.reqs.keys() {
+    match app.reqs.get(id) {
+      Some(r) if r.path == "/v1/comma/auth/session" => reconcile_id = id
+      _ => ()
+    }
+  }
+  debug_assert(reconcile_id >= 0, "reconcile request in flight")
+
+  // Product request (/v1/comma/me/profile) returns 401 first, advancing epoch and signing out.
+  debug_assert(answer(app, "/v1/comma/me/profile", 401, "{\"error\":\"unauthorized\"}"), "product 401")
+  // Late reconcile 401 arrives under the stale epoch.
+  app.on_http(hostapi::HttpEvent::Meta(reconcile_id, 401, "{\"content-type\":\"application/json\"}"))
+  app.on_http(hostapi::HttpEvent::Chunk(reconcile_id, "{\"error\":\"unauthorized\"}".to_bytes()))
+  app.on_http(hostapi::HttpEvent::End(reconcile_id))
+  debug_assert(app.core.session().phase_name() == "signed_out", "signed out after 401")
+
+  // User must be able to initiate email sign-in immediately (not wedged by web_cookie_reconcile_in_flight).
+  let urls_before = f.urls.length()
+  app.dispatch(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  let mut login_sent = false
+  for i in urls_before..<f.urls.length() {
+    if f.urls[i].contains("/v1/comma/auth/email/login") {
+      login_sent = true
+    }
+  }
+  debug_assert(login_sent, "email sign-in must succeed immediately after interrupted reconcile")
+}
+
+test "P1-2 regression: reconcile network jitter (503 / offline) keeps SignedIn and gate_open without Indeterminate" {
+  let _ = fake_fetch()
+  let app = WebApp::new("https://salix-staging.comma.surf", 7L, fn(_ : comma_core::Settings) { () })
+  app.start()
+  debug_assert(answer(app, "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "initial sign-in")
+  debug_assert(app.core.session().phase_name() == "signed_in" && app.core.lease().is_some(), "signed in with open gate")
+
+  // 1) Network error during passive reconcile.
+  app.on_lifecycle_message("{\"kind\":\"reconcile\"}")
+  let mut req_id = -1
+  for id in app.reqs.keys() {
+    match app.reqs.get(id) {
+      Some(r) if r.path == "/v1/comma/auth/session" => req_id = id
+      _ => ()
+    }
+  }
+  debug_assert(req_id >= 0, "reconcile request sent")
+  app.on_http(hostapi::HttpEvent::Error(req_id, "offline"))
+  debug_assert(app.core.session().phase_name() == "signed_in" && app.core.lease().is_some(), "offline reconcile keeps SignedIn and lease")
+
+  // 2) Subsequent 503 during another passive reconcile also keeps SignedIn and schedules no reprobe storm.
+  app.on_lifecycle_message("{\"kind\":\"reconcile\"}")
+  debug_assert(answer(app, "/v1/comma/auth/session", 503, "{\"error\":\"unavailable\"}"), "reconcile 503")
+  debug_assert(app.core.session().phase_name() == "signed_in" && app.core.lease().is_some(), "503 reconcile keeps SignedIn and lease")
+}
+
+test "Store allowlist, honest StoreKept(false), sequential StoreBatch/StoreKeep ordering, Dev ?api= merge, and legacy migration" {
+  // 1) Allowlist rejects credentials, endpointKey, and unknown keys.
+  debug_assert(is_persistable_web_store_key(comma_core::SETTINGS_KEY), "settings allowed")
+  debug_assert(is_persistable_web_store_key(comma_core::PREFS_KEY), "prefs allowed")
+  debug_assert(is_persistable_web_store_key("acct:u_1:draft:home"), "account non-secret key allowed")
+  debug_assert(!is_persistable_web_store_key("stations.endpointKey"), "stations.endpointKey rejected")
+  debug_assert(!is_persistable_web_store_key("vault.active"), "vault key rejected")
+  debug_assert(!is_persistable_web_store_key("acct:u_1:secret_token"), "secret subkey rejected")
+  debug_assert(!is_persistable_web_store_key("unknown.key"), "unknown key rejected")
+
+  // 2) Legacy React localStorage["comma.client-settings"] migration.
+  let legacy = "{\"appearance\":{\"themeMode\":\"dark\"},\"localePreference\":\"zh-CN\",\"usageAnalyticsEnabled\":false}"
+  match migrate_legacy_web_settings(legacy) {
+    Some((s_json, p_opt)) => {
+      debug_assert(s_json.contains("\"theme\":\"dark\"") && s_json.contains("\"locale\":\"zh\""), "migrated theme + locale")
+      debug_assert(p_opt == Some("[[\"usageAnalyticsEnabled\",\"false\"]]"), "migrated usageAnalyticsEnabled")
+    }
+    None => debug_assert(false, "expected legacy React settings to migrate")
+  }
+  debug_assert(migrate_legacy_web_settings("{\"theme\":\"dark\",\"hue\":250,\"locale\":\"en\",\"devApi\":\"\"}") == None, "Pion settings not re-migrated")
+
+  // 3) Dev ?api= merges into hydrated settings without clobbering theme/hue/locale.
+  let _ = fake_fetch()
+  let mem = MemoryStore::new(keep_ok=true)
+  mem.entries.set(comma_core::SETTINGS_KEY, "{\"theme\":\"dark\",\"hue\":120,\"locale\":\"zh\",\"devApi\":\"\"}")
+  let dev_app = WebApp::new("http://127.0.0.1:4200", 7L, fn(_ : comma_core::Settings) { () }, page_origin="http://127.0.0.1:8080", store_port=Some(mem.port()))
+  dev_app.start()
+  debug_assert(dev_app.core.settings().theme == comma_core::Theme::Dark && dev_app.core.settings().locale == comma_core::LocalePref::Zh && dev_app.core.settings().hue == 120.0, "Dev ?api= preserved hydrated theme/hue/locale")
+  debug_assert(dev_app.core.config().api_base_url == "http://127.0.0.1:4200", "Dev ?api= applied")
+
+  // 4) Sequential StoreBatch: [Put, Delete, PutIfExists] must NOT resurrect deleted key.
+  dev_app.busy = true
+  dev_app.run(comma_core::Effect::StoreBatch([
+    comma_core::StoreOp::Put("acct:u_1:k", "1"),
+    comma_core::StoreOp::Delete("acct:u_1:k"),
+    comma_core::StoreOp::PutIfExists("acct:u_1:k", "2"),
+  ]))
+  debug_assert(mem.entries.get("acct:u_1:k").is_none(), "PutIfExists after Delete in same batch must not resurrect key")
+
+  // 5) Sequential StoreKeep: [DeletePrefix, Put] must preserve the Put key.
+  dev_app.run(comma_core::Effect::StorePut("acct:u_1:old", "v0"))
+  dev_app.run(comma_core::Effect::StoreKeep(81, [
+    comma_core::StoreOp::DeletePrefix("acct:u_1:"),
+    comma_core::StoreOp::Put("acct:u_1:fresh", "v1"),
+  ]))
+  debug_assert(mem.entries.get("acct:u_1:old").is_none() && mem.entries.get("acct:u_1:fresh") == Some("v1"), "DeletePrefix followed by Put kept fresh key")
+  match dev_app.inputs[dev_app.inputs.length() - 1] {
+    comma_core::Input::StoreKept(81, true) => ()
+    _ => debug_assert(false, "expected StoreKept(81, true)")
+  }
+
+  // 6) Disallowed key in StoreKeep reports StoreKept(id, false) honestly and is not written.
+  dev_app.run(comma_core::Effect::StoreKeep(82, [comma_core::StoreOp::Put("stations.endpointKey", "deadbeef")]))
+  debug_assert(mem.entries.get("stations.endpointKey").is_none(), "disallowed key not persisted")
+  match dev_app.inputs[dev_app.inputs.length() - 1] {
+    comma_core::Input::StoreKept(82, false) => ()
+    _ => debug_assert(false, "expected honest StoreKept(82, false) for disallowed key")
+  }
+}
+
+test "Remote settings hot-sync applies theme, locale, and hue without broadcast loop" {
+  let _ = fake_fetch()
+  let mem = MemoryStore::new()
+  let app = WebApp::new("https://salix-staging.comma.surf", 7L, fn(_ : comma_core::Settings) { () }, store_port=Some(mem.port()))
+  app.start()
+  mem.entries.remove(comma_core::SETTINGS_KEY)
+  app.on_lifecycle_message("{\"kind\":\"settings\",\"value\":\"{\\\"theme\\\":\\\"dark\\\",\\\"hue\\\":180,\\\"locale\\\":\\\"zh\\\",\\\"devApi\\\":\\\"\\\"}\"}")
+  debug_assert(app.core.settings().theme == comma_core::Theme::Dark && app.core.settings().locale == comma_core::LocalePref::Zh && app.core.settings().hue == 180.0, "remote settings synced theme, locale, and hue")
+  debug_assert(mem.entries.get(comma_core::SETTINGS_KEY).is_none(), "remote settings update suppressed re-write/re-broadcast")
+}
+
+test "CFT personal-link queued before lease is flushed on sign-in and records outcome" {
+  let f = fake_fetch()
+  let app = WebApp::new("https://salix-staging.comma.surf", 7L, fn(_ : comma_core::Settings) { () })
+  app.start()
+  // Dispatching CompleteCftLink before sign-in queues it in core instead of dropping.
+  app.dispatch(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CompleteCftLink("grant_cold", "verifier_cold")))
+  let mut sent_before = false
+  for u in f.urls {
+    if u.contains("/v1/comma/me/cft-personal-links") {
+      sent_before = true
+    }
+  }
+  debug_assert(!sent_before, "CFT personal-link waits until lease is ready")
+
+  debug_assert(answer(app, "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "sign in 200")
+  debug_assert(answer(app, "/v1/comma/me/cft-personal-links", 200, "{\"link\":{\"org_id\":\"o1\",\"org_name\":\"Acme\"}}"), "CFT link POST 200")
+  match app.core.cft_link_outcome() {
+    Some((seq, ok, _)) => debug_assert(seq == 1 && ok, "CFT link outcome recorded as ok")
+    None => debug_assert(false, "expected CFT link outcome")
+  }
+}
+
+test "set_web_drop_limit tells the host the 25 MiB per-file drop limit" {
+  let previous = hostapi::host()
+  let h = hostapi::Host::noop()
+  let told : Array[Int] = []
+  h.set_drop_inline_limit = fn(bytes : Int) { told.push(bytes) }
+  hostapi::set_host(h)
+  set_web_drop_limit()
+  hostapi::set_host(previous)
+  debug_assert(told.length() == 1 && told[0] == 25 * 1024 * 1024, "the host told 25 MiB once")
+}
+
+test "WebClipboardHost pastes PNG images and notifies on too_large without test-only counters" {
+  let b = start_app("home", Some(false), false)
+  let png_magic = Bytes::new(8)
+  png_magic[0] = 0x89.to_byte()
+  png_magic[1] = 0x50.to_byte()
+  png_magic[2] = 0x4E.to_byte()
+  png_magic[3] = 0x47.to_byte()
+  png_magic[4] = 0x0D.to_byte()
+  png_magic[5] = 0x0A.to_byte()
+  png_magic[6] = 0x1A.to_byte()
+  png_magic[7] = 0x0A.to_byte()
+  let clip = install_web_clipboard(
+    b,
+    port=fake_web_clip_port([
+      WebClipSaid::{ text: "", png: png_magic, files: [], picture_problem: "" },
+      WebClipSaid::{ text: "", png: Bytes::new(0), files: [], picture_problem: "too_large" },
+    ]),
+  )
+  debug_assert(clip.paste(), "paste starts clipboard read")
+  clip.pump()
+  debug_assert(clip.paste(), "second paste starts")
+  clip.pump()
+  match b.model.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed, "too_large emits failure notice")
+    None => debug_assert(false, "expected too_large notice")
+  }
+}
+
+test "Hash router handles #/apps/:ws/:app/run in-app (no prod redirect), bounds version, and preserves Drive path/space" {
+  debug_assert(parse_shell_hash("#/apps/ws_1/app_42") == Some(ShellHash::AppSettings("ws_1", "app_42")), "apps settings hash")
+  debug_assert(parse_shell_hash("#/apps/ws_1/app_42/run") == Some(ShellHash::AppRun("ws_1", "app_42", None)), "apps run hash")
+  debug_assert(parse_shell_hash("#/apps/ws_1/app_42/run?version=7") == Some(ShellHash::AppRun("ws_1", "app_42", Some(7L))), "apps run versioned hash")
+  debug_assert(parse_shell_hash("#/apps/ws_1/app_42/run?version=99999999999999999999") == Some(ShellHash::AppRun("ws_1", "app_42", None)), "oversized version ignored safely")
+
+  // Drive locate requires both space and path; reveal flag never overwrites path.
+  debug_assert(parse_shell_hash("#/drive?space=ws_drive&path=docs/a.md&reveal=1") == Some(ShellHash::DriveLocate("ws_drive", "docs/a.md")), "drive space+path+reveal preserves path")
+  debug_assert(parse_shell_hash("#/drive?path=docs/a.md&reveal=1") == Some(ShellHash::Drive), "missing space does not hardcode comma-drive")
+
+  // In-app #/apps/:ws/:app/run runs app in-place without calling open_url / external redirect.
+  let opened_urls : Array[String] = []
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { opened_urls.push(u) }, platform_now(), false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  debug_assert(apply_web_location(b, "/", "#/apps/ws_1/app_42/run"), "apply app run hash")
+  debug_assert(b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Apps), "navigated to Apps")
+  debug_assert(b.model.app_running.get() == Some("app_42"), "started app in-app")
+  debug_assert(opened_urls.length() == 0, "must never open external prod URL")
+}
+
+test "WebAnalyticsHost emits RFC 4122 v4 UUIDs and is no-op when unconfigured" {
+  let b = start_app("home", Some(false), false)
+  debug_assert(install_web_analytics(b).is_none(), "unconfigured analytics installs nothing")
+
+  let sent : Array[(String, String)] = []
+  let ah = match install_web_analytics(b, key="phc_test_key", host="https://posthog.example", channel="staging", send=fn(h : String, body : String) { sent.push((h, body)) }) {
+    Some(h) => h
+    None => {
+      debug_assert(false, "expected WebAnalyticsHost when key provided")
+      return
+    }
+  }
+  ah.sink(comma_app_state::AnalyticsRecord::{
+    who: comma_app_state::AnalyticsWho::Anonymous(1),
+    anon: 1,
+    generation: 2,
+    event: comma_app_state::AnalyticsEvent::{ name: "comma_client_opened", props: [("channel", json::Json::Str("staging"))] },
+  })
+  debug_assert(sent.length() == 1, "sent 1 event")
+  match json::parse(sent[0].1) {
+    Ok(v) => {
+      let ev_uuid = v.get_str("uuid").unwrap_or("")
+      let dist_id = v.get_str("distinct_id").unwrap_or("")
+      debug_assert(is_uuid_v4(ev_uuid), "event uuid must be RFC 4122 v4: " + ev_uuid)
+      debug_assert(is_uuid_v4(dist_id), "anonymous distinct_id must be RFC 4122 v4: " + dist_id)
+    }
+    Err(_) => debug_assert(false, "valid JSON body")
+  }
+
+  ah.stopped(2)
+  ah.sink(comma_app_state::AnalyticsRecord::{
+    who: comma_app_state::AnalyticsWho::Anonymous(1),
+    anon: 1,
+    generation: 2,
+    event: comma_app_state::AnalyticsEvent::{ name: "comma_client_opened", props: [] },
+  })
+  debug_assert(sent.length() == 1, "stopped generation drops events")
+}

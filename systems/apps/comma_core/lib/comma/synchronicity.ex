@@ -30,6 +30,10 @@ defmodule Comma.Synchronicity do
   alias Comma.Salix.Client, as: Salix
 
   @max_provision_limit 1_000
+  # Cooldown for automatic self-heal enqueues from read paths (`status/1` and
+  # hosted Drive browse), so a permanently failing Workspace cannot trigger a
+  # retry storm while still allowing explicit operator `enqueue/1` retries.
+  @auto_enqueue_cooldown_seconds 600
 
   # The name the minted key carries in the org's key list, beside keys people
   # minted in the dashboard.
@@ -174,15 +178,85 @@ defmodule Comma.Synchronicity do
     end
   end
 
-  @doc "Provision one Workspace by its Comma-owned id."
+  @doc """
+  Queues Drive provisioning for an active standard Workspace when automatic
+  self-heal detects missing Synchronicity ids or a missing Salix Drive binding.
+
+  Deduplicates against any in-flight job and cools down for 10 minutes after a
+  recent terminal attempt so read paths cannot cause a retry storm. Explicit
+  operator repair still uses `enqueue/1`, which retries immediately after a
+  cancelled or discarded job.
+  """
+  @spec ensure_enqueued(Workspace.t()) :: {:ok, Oban.Job.t() | :skipped} | {:error, term()}
+  def ensure_enqueued(%Workspace{id: workspace_id, status: "active", kind: "standard"}) do
+    if configured?() do
+      Oban.insert(
+        Comma.Oban,
+        Comma.Workers.SynchronicityProvision.new(
+          %{"workspace_id" => workspace_id},
+          unique: [
+            period: @auto_enqueue_cooldown_seconds,
+            fields: [:worker, :args],
+            states: :all,
+            timestamp: :scheduled_at
+          ]
+        )
+      )
+    else
+      {:ok, :skipped}
+    end
+  end
+
+  def ensure_enqueued(_workspace), do: {:ok, :skipped}
+
+  @doc """
+  Queues Drive provisioning for the active standard Workspace that owns
+  `group_id` when its Synchronicity ids or Salix Drive binding row are missing.
+  Respects existing operator-owned or disabled bindings.
+  """
+  @spec ensure_enqueued_for_group(String.t() | nil) ::
+          {:ok, Oban.Job.t() | :skipped} | {:error, term()}
+  def ensure_enqueued_for_group(group_id) when is_binary(group_id) and group_id != "" do
+    if configured?() do
+      case Repo.one(
+             from(w in Workspace,
+               where:
+                 w.salix_group_id == ^group_id and w.kind == "standard" and w.status == "active",
+               limit: 1
+             )
+           ) do
+        %Workspace{} = workspace ->
+          cond do
+            is_nil(workspace.sync_org_id) or is_nil(workspace.sync_network_id) ->
+              ensure_enqueued(workspace)
+
+            Salix.drive_binding(workspace_scope(workspace)) == {:error, :not_found} ->
+              ensure_enqueued(workspace)
+
+            true ->
+              {:ok, :skipped}
+          end
+
+        nil ->
+          {:ok, :skipped}
+      end
+    else
+      {:ok, :skipped}
+    end
+  end
+
+  def ensure_enqueued_for_group(_group_id), do: {:ok, :skipped}
+
+  @doc "Provision one Workspace by its Comma-owned id, including its Salix Drive binding."
   @spec provision_workspace_by_id(String.t()) ::
           Comma.Synchronicity.Client.ok()
           | Comma.Synchronicity.Client.error()
           | {:error, :owner_not_found}
           | {:error, :workspace_not_found}
+          | {:error, term()}
   def provision_workspace_by_id(workspace_id) when is_binary(workspace_id) do
     case Repo.get(Workspace, workspace_id) do
-      %Workspace{} = workspace -> provision_workspace(workspace)
+      %Workspace{} = workspace -> provision_and_bind(workspace)
       nil -> {:error, :workspace_not_found}
     end
   end
@@ -246,7 +320,7 @@ defmodule Comma.Synchronicity do
   defp provision_batch(workspaces) do
     {succeeded, failures} =
       Enum.reduce(workspaces, {0, []}, fn workspace, {succeeded, failures} ->
-        case provision_workspace(workspace) do
+        case provision_and_bind(workspace) do
           {:ok, _result} ->
             {succeeded + 1, failures}
 
@@ -266,6 +340,28 @@ defmodule Comma.Synchronicity do
 
     if failures == [], do: {:ok, summary}, else: {:error, summary}
   end
+
+  defp provision_and_bind(%Workspace{} = workspace) do
+    with {:ok, result} <- provision_workspace(workspace),
+         {:ok, _agent_key} <- maybe_ensure_agent_key(workspace) do
+      {:ok, result}
+    end
+  end
+
+  defp maybe_ensure_agent_key(
+         %Workspace{status: "active", kind: "standard", salix_group_id: group_id} = workspace
+       )
+       when is_binary(group_id) and group_id != "" do
+    case ensure_agent_key(workspace) do
+      {:error, {:retryable, {:drive_binding, :salix_client_not_configured}}} ->
+        {:ok, :skipped}
+
+      other ->
+        other
+    end
+  end
+
+  defp maybe_ensure_agent_key(_workspace), do: {:ok, :skipped}
 
   @doc """
   Enrolls the current user's device (its public node key `nk`) into their
@@ -333,16 +429,20 @@ defmodule Comma.Synchronicity do
     if configured?() do
       case workspace_for_owner(user_id) do
         {:ok, %Workspace{sync_network_id: network_id} = workspace} when is_binary(network_id) ->
+          if is_nil(workspace.sync_org_id), do: _ = ensure_enqueued(workspace)
+
           {:ok,
            %{
              configured: true,
              provisioned: true,
              status: "ready",
              network_id: network_id,
-             agent_access: agent_access?(workspace)
+             agent_access: agent_access_or_enqueue?(workspace)
            }}
 
-        {:ok, %Workspace{}} ->
+        {:ok, %Workspace{} = workspace} ->
+          _ = ensure_enqueued(workspace)
+
           {:ok,
            %{
              configured: true,
@@ -461,11 +561,18 @@ defmodule Comma.Synchronicity do
   end
 
   # The agent can reach the Drive: a stored binding that is enabled and
-  # carries a key, whoever wrote it.
-  defp agent_access?(workspace) do
+  # carries a key, whoever wrote it. When no binding row exists at all for an
+  # active standard Workspace, queue bounded background provisioning so legacy
+  # or previously failed Workspaces self-heal without touching operator-disabled
+  # or manual rows.
+  defp agent_access_or_enqueue?(workspace) do
     case Salix.drive_binding(workspace_scope(workspace)) do
       {:ok, %{"enabled" => enabled, "api_key" => api_key}} ->
         enabled != false and is_binary(api_key) and api_key != ""
+
+      {:error, :not_found} ->
+        _ = ensure_enqueued(workspace)
+        false
 
       _ ->
         false

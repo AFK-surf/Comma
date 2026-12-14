@@ -12,6 +12,7 @@
 import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
+import "comma_workspace"
 import "signals"
 
 // A file a composer holds, as it was given: its upload's key, name, bytes (empty for path-streamed files), local path,
@@ -84,7 +85,7 @@ pub fn Bridge::team(self : Bridge, c : comma_core::TeamCmd) -> Unit {
 
 fn Bridge::choice_of(self : Bridge, w : comma_protocol::Workspace) -> comma_app_state::WorkspaceChoice {
   let core = self.ports.core
-  comma_app_state::WorkspaceChoice::{ id: w.id, name: w.name, org_name: core.workspace_org_name(w.id), own: core.workspace_kind(w.id) == "standard" }
+  comma_app_state::WorkspaceChoice::{ id: w.id, name: w.name, org_name: core.workspace_org_name(w.id), own: comma_workspace::is_own(core.workspace_kind(w.id)) }
 }
 
 // The core's values these parts follow, each change once.
@@ -352,20 +353,14 @@ fn Bridge::attach_now(self : Bridge, thread : String, files : Array[(String, Str
   }
   if skipped_limit > 0 {
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-      comma_app::en_zh(
-        "Skipped " + skipped_limit.to_string() + (if skipped_limit == 1 { " file" } else { " files" }) + " (up to " + comma_app_state::ATTACHMENTS_MAX.to_string() + " files per message)",
-        "已跳过 " + skipped_limit.to_string() + " 个文件（每条消息最多 " + comma_app_state::ATTACHMENTS_MAX.to_string() + " 个附件）",
-      ),
+      comma_app::msg("chat_attach_skipped_limit", args=[("count", skipped_limit.to_string()), ("max", comma_app_state::ATTACHMENTS_MAX.to_string())]),
       "",
       comma_app_state::NoticeTone::NoticeFailed,
     )))
   }
   if skipped_mem > 0 {
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-      comma_app::en_zh(
-        "Skipped " + skipped_mem.to_string() + (if skipped_mem == 1 { " file" } else { " files" }) + " (in-memory attachment budget 128 MB exceeded)",
-        "已跳过 " + skipped_mem.to_string() + " 个文件（超出内存附件 128 MB 预算）",
-      ),
+      comma_app::msg("chat_attach_skipped_memory", args=[("count", skipped_mem.to_string())]),
       "",
       comma_app_state::NoticeTone::NoticeFailed,
     )))
@@ -412,10 +407,7 @@ pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(Strin
   }
   if skipped_limit > 0 {
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-      comma_app::en_zh(
-        "Skipped " + skipped_limit.to_string() + (if skipped_limit == 1 { " file" } else { " files" }) + " (up to " + comma_app_state::ATTACHMENTS_MAX.to_string() + " files per message)",
-        "已跳过 " + skipped_limit.to_string() + " 个文件（每条消息最多 " + comma_app_state::ATTACHMENTS_MAX.to_string() + " 个附件）",
-      ),
+      comma_app::msg("chat_attach_skipped_limit", args=[("count", skipped_limit.to_string()), ("max", comma_app_state::ATTACHMENTS_MAX.to_string())]),
       "",
       comma_app_state::NoticeTone::NoticeFailed,
     )))

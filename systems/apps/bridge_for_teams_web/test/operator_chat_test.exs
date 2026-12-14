@@ -2,9 +2,8 @@ defmodule BridgeForTeamsWeb.OperatorChatTest do
   @moduledoc """
   An AI colleague in chat, end to end through real Salix (Group, Router,
   schedules): its Day 1 starts when its first chat connect is ready, once;
-  its role reaches the Group description that group triage reads; and its
-  direct lead confirms or extends its probation by a private message
-  (`swarm.decide_probation`), which nobody else and no group chat can do.
+  its role reaches the Group description that group triage reads; and it
+  has no probation that a chat message could end or extend.
   The provider directory is scripted; everything else is real.
   """
   use BridgeForTeamsWeb.DashboardCase, async: false
@@ -19,7 +18,6 @@ defmodule BridgeForTeamsWeb.OperatorChatTest do
   alias BridgeForTeams.Salix.Erpc
   alias BridgeForTeams.Schema.{AuditLog, Project, ReconcileOutbox}
   alias BridgeForTeams.TestSupport.CanonicalAgentClient
-  alias SalixAgent.Tools.OperatorProbation, as: Tool
 
   @connect "imc_colleague"
 
@@ -301,120 +299,33 @@ defmodule BridgeForTeamsWeb.OperatorChatTest do
     end
   end
 
-  describe "the lead decides the probation in chat" do
-    test "the lead's private message confirms it, and the Router hears it", ctx do
-      %{project: project, lead: lead} = ctx
+  # A Router that kept a probation card of an earlier release in its history
+  # may still try to record the lead's answer to it: nothing changes.
+  test "the lead's answer to a probation card of an earlier release changes nothing", ctx do
+    %{project: project} = ctx
+    before = Repo.get!(Project, project.id)
 
-      assert %{"status" => "confirmed"} =
-               Jason.decode!(
-                 Tool.decide(%{"decision" => "confirm"}, tool_ctx(project, dm("ou_lead")))
-               )
-
-      confirmed = Repo.get!(Project, project.id)
-      assert confirmed.operator_probation_ends_at == nil
-
-      assert Repo.exists?(
-               from(a in AuditLog,
-                 where:
-                   a.actor_user_id == ^lead.id and a.resource_id == ^project.id and
-                     a.action == "project.operator_updated"
-               )
-             )
-
-      CanonicalAgentClient.drain()
-      org = Repo.get!(BridgeForTeams.Schema.Organization, project.org_id)
-      {:ok, router} = Erpc.get_agent(router(project), org.salix_tenant_id)
-      assert router["system_prompt"] =~ "You are confirmed in this role"
-    end
-
-    test "the lead extends it by some days", %{project: project} do
-      assert %{"status" => "extended"} =
-               Jason.decode!(
-                 Tool.decide(
-                   %{"decision" => "extend", "days" => 14},
-                   tool_ctx(project, dm("ou_lead"))
-                 )
-               )
-
-      ends_at = Repo.get!(Project, project.id).operator_probation_ends_at
-      days = DateTime.diff(ends_at, SystemsClock.utc_now(), :second) / 86_400
-      assert days > 13.9 and days <= 14
-    end
-
-    # The lead confirms in the dashboard while a chat extension waits on the
-    # lead's identity: the extension is refused, the probation stays ended.
-    test "a pending chat extension cannot reopen a probation that its lead just confirmed", ctx do
-      Process.put(:during_directory_read, fn ->
-        assert {:ok, %{operator_probation_ends_at: nil}} =
-                 Operators.update_operator(ctx.org, ctx.project, ctx.lead, %{"graduate" => true})
-      end)
-
-      assert_raise RuntimeError, ~r/probation_changed/, fn ->
-        Tool.decide(%{"decision" => "extend", "days" => 7}, tool_ctx(ctx.project, dm("ou_lead")))
-      end
-
-      assert Repo.get!(Project, ctx.project.id).operator_probation_ends_at == nil
-    end
-
-    # The other way round: the lead extends in the dashboard while a chat
-    # confirmation waits; the confirmation is refused, the extension stays.
-    test "a pending chat confirmation cannot end a probation that its lead just extended", ctx do
-      Process.put(:during_directory_read, fn ->
-        assert {:ok, %{operator_probation_ends_at: %DateTime{}}} =
-                 Operators.update_operator(ctx.org, ctx.project, ctx.lead, %{
-                   "probation_days" => 21
-                 })
-      end)
-
-      assert_raise RuntimeError, ~r/probation_changed/, fn ->
-        Tool.decide(%{"decision" => "confirm"}, tool_ctx(ctx.project, dm("ou_lead")))
-      end
-
-      ends_at = Repo.get!(Project, ctx.project.id).operator_probation_ends_at
-      assert DateTime.diff(ends_at, SystemsClock.utc_now(), :second) > 20 * 86_400
-    end
-
-    test "nobody else, no group chat and no schedule decides", %{project: project} do
-      before = Repo.get!(Project, project.id).operator_probation_ends_at
-
-      cases = [
-        {"not_lead", dm("ou_mallory")},
-        {"not_private", Map.put(dm("ou_lead"), "provider_context", group_context())},
-        {"only for your lead's own message",
-         Map.put(dm("ou_lead"), "source_actor_type", "schedule")}
-      ]
-
-      for {expected, origin} <- cases do
-        error =
-          assert_raise RuntimeError, fn ->
-            Tool.decide(%{"decision" => "confirm"}, tool_ctx(project, origin))
-          end
-
-        assert error.message =~ expected
-      end
-
-      assert Repo.get!(Project, project.id).operator_probation_ends_at == before
-    end
-  end
-
-  test "a CFT Swarm not marked operator cannot record a probation", %{project: project} do
-    before = Repo.get!(Project, project.id).operator_probation_ends_at
-    org = Repo.get!(BridgeForTeams.Schema.Organization, project.org_id)
-
-    {:ok, _group} =
-      Salix.Control.Groups.update(
-        project.salix_group_id,
-        %{"operator" => false},
-        org.salix_tenant_id
+    [result] =
+      SalixAgent.Tools.execute(
+        [
+          %{
+            "id" => "call_1",
+            "name" => "swarm.decide_probation",
+            "args" => %{"decision" => "confirm", "source_message_id" => "om_decide"}
+          }
+        ],
+        tool_ctx(project, dm("ou_lead"))
       )
 
-    error =
-      assert_raise RuntimeError, fn ->
-        Tool.decide(%{"decision" => "confirm"}, tool_ctx(project, dm("ou_lead")))
-      end
+    # Not callable here: the Router is told so, and nothing ran.
+    assert result.status == "guidance"
+    assert Repo.get!(Project, project.id) == before
 
-    assert error.message =~ "not available in this Swarm"
-    assert Repo.get!(Project, project.id).operator_probation_ends_at == before
+    refute Repo.exists?(
+             from(a in AuditLog,
+               where: a.resource_id == ^project.id and a.action == "project.operator_updated"
+             )
+           )
   end
 
   defp with_erpc(fun) do
@@ -458,14 +369,6 @@ defmodule BridgeForTeamsWeb.OperatorChatTest do
       }
     }
   end
-
-  defp group_context,
-    do: %{
-      "connect_id" => @connect,
-      "chat_id" => "oc_team",
-      "chat_type" => "group",
-      "message_id" => "om_decide"
-    }
 
   defp tool_ctx(project, origin) do
     org = Repo.get!(BridgeForTeams.Schema.Organization, project.org_id)

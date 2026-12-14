@@ -22,13 +22,20 @@ pub let MAX_REVOCATIONS_PER_PASS : Int = 32
 // stays open carries a `RequestMark` instead, and hands the answer to `on_product_alive`.
 enum Pending {
   Probe(Int, String)
+  // Passive Web Cookie reconcile (focus/online/BroadcastChannel): never advances epoch or disrupts SignedIn on network jitter.
+  WebReconcile(Int)
+  // The chat Task panel's dismissals sent (none: read), and the Account they went out in.
+  PanelDismissals(Int, Array[(String, Int64)], Int)
   // The person's presence told (activity.pion): its loop's number, the lease it went out under.
   Activity(Int, RequestMark)
+  // A loopback sign-in's provider request (sign_in_loopback.pion): its flow.
+  Loopback(Int)
   EmailLogin(Int)
   EmailVerify(Int)
   GoogleAttemptReq(Int)
   GoogleComplete(Int)
   LinkVerify(Int)
+  TelegramLogin(Int)
   Revoke(String)
   CookieSignOut(Int)
   GuestAvailability
@@ -87,6 +94,8 @@ enum Pending {
   VoiceCall(Int, VoiceCallReq)
   // Desktop host-only RPCs (local_station.pion): (generation, request).
   HostRpc(Int, HostRpcReq)
+  // A Comma device's Bluetooth setup (device_setup.pion): (generation, request).
+  DeviceSetup(Int, DsReq)
 }
 
 enum VaultPending {
@@ -119,6 +128,8 @@ enum Timer {
   StationFollow(String, Int)
   // The followed stations' rows written to the device.
   StationRowsWrite
+  // An open view of a Task's sandbox asks for its screen again (station_duplex.pion): the view's key and number.
+  SandboxScreen(String, Int)
   // A workspace's next ticket for its socket through Salix (station_relay.pion).
   StationRelay(String)
   Reprobe(Int, Int)
@@ -135,6 +146,10 @@ enum Timer {
   Live(LiveTimer)
   Conn(ConnTimer)
   ImClaimRetry(Int, Int)
+  // Slack's pace between a directory's pages (slack_directory.pion): (workspace, the read's number); a channel's
+  // members' next page: (workspace, channel).
+  SlackPace(String, Int)
+  SlackMembersPace(String, String)
   // The composers' unsent words typed since the last write go to the device's store (chat.pion `set_composer`).
   DraftFlush
   // The command palette's words stayed typed long enough to be asked (`search.ts` DEBOUNCE_MS); (the search state's epoch, its query's turn).
@@ -168,6 +183,11 @@ enum Timer {
   Meeting(MeetingTimer)
   // Desktop Voice Call timers (voice_call.pion).
   VoiceCall(VoiceCallTimer)
+  // A loopback sign-in's wait for its browser (sign_in_loopback.pion): its flow.
+  Loopback(Int)
+  // A Comma device setup's armed timer (setup, timer, generation) and its watch's next read (setup, try).
+  DeviceSetup(Int, SetupTimer, Int)
+  DeviceSetupWatch(Int, Int)
 }
 
 enum AttemptKind {
@@ -458,6 +478,8 @@ pub struct Core {
   mut drafts_timer : Option[Int]
   // Google window grants by attempt epoch (told how the sign-in ended).
   google_grant : Map[Int, String]
+  // Telegram Mini App sign-in outcome (web-lifecycle.ts `telegram`).
+  mut telegram_auth : TelegramAuthStatus
   mut reprobe_idx : Int
   // The lease the host's gate was last told (`Effect::Gate`).
   mut told_lease : Option[comma_protocol::SessionLease]
@@ -468,6 +490,8 @@ pub struct Core {
   live : LiveState
   // Stations reached over this device's mesh (stations.pion).
   stations : StationsState
+  // The chat Task panel's dismissals (task_panel_dismissals.pion).
+  panel : PanelDismissals
   // Mini Apps: the list, settings pages, opened apps and the broker (miniapps.pion).
   mut mini : MiniAppsState
   mut ver_mini : Int
@@ -478,6 +502,8 @@ pub struct Core {
   mut treq : TaskRequests
   // Settings › Devices (settings_devices.pion).
   mut sdev : SettingsDevicesState
+  // A Comma device's Bluetooth setup (device_setup.pion).
+  mut dsetup : DeviceSetupState
   // Follow-up suggestions (suggestions.pion), Home's Routines (recommendations.pion), the devices a new Task can run
   // on (task_places.pion).
   mut sug : SugState
@@ -649,17 +675,20 @@ pub fn Core::new(info : HostInfo) -> Core {
     drafts_unsaved: Map::new(),
     drafts_timer: None,
     google_grant: Map::new(),
+    telegram_auth: TelegramAuthStatus::TelegramNone,
     reprobe_idx: 0,
     told_lease: None,
     shield: None,
     captcha: None,
     live: new_live_state(),
     stations: new_stations_state(),
+    panel: new_panel_dismissals(),
     mini: new_mini_apps(),
     ver_mini: 0,
     extra: new_extra_state(),
     treq: new_task_requests(),
     sdev: new_settings_devices(),
+    dsetup: new_device_setup(),
     sug: new_sug_state(),
     obt: new_ob_tasks_state(),
     rec: new_rec_state(),
@@ -826,7 +855,7 @@ fn Core::auth_request(
     }
     self.push_web_cookie_headers(headers, expected)
     match p {
-      Pending::EmailVerify(_) | Pending::LinkVerify(_) | Pending::GoogleComplete(_) | Pending::GuestCreate(_, _) =>
+      Pending::EmailVerify(_) | Pending::LinkVerify(_) | Pending::GoogleComplete(_) | Pending::GuestCreate(_, _) | Pending::TelegramLogin(_) =>
         self.web_cookie_auth_in_flight = self.web_cookie_auth_in_flight + 1
       _ => ()
     }
@@ -946,6 +975,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::StreamEnded(id, reason) => self.on_stream_ended(id, reason)
     Input::TimerFired(id) => self.on_timer(id)
     Input::DownloadDone(id, r) => self.on_download_done(id, r)
+    Input::DownloadProgress(id, got, total) => self.on_download_progress(id, got, total)
     Input::VaultRead(id, r) => self.on_vault_read(id, r)
     Input::VaultChanged(id, a) => self.on_vault_changed(id, a)
     Input::GoogleGranted(id, r) => self.on_google(id, r)
@@ -966,6 +996,9 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::MeshCarried(id, r) => self.on_mesh_carried(id, r)
     Input::MeshCarryEnded(id) => self.on_mesh_carry_ended(id)
     Input::IdleRead(id, s) => self.on_idle_read(id, s)
+    Input::LoopbackOpened(id, r) => self.loop_opened(id, r)
+    Input::LoopbackVisit(id, visit, target) => self.loop_visited(id, visit, target)
+    Input::DeviceSetupDone(id, r) => self.on_device_setup_done(id, r)
   }
   self.legacy_settings_settle()
   // (the shown suggestions follow their conversation's tail and busy state, whatever moved it)
@@ -989,12 +1022,14 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::VerifyEmailCode(code) => self.verify_code(code, false)
     CoreCmd::SignInWithGoogle => self.sign_in_with_google()
     CoreCmd::VerifyGoogleLink(code) => self.verify_code(code, true)
+    CoreCmd::LoginTelegram(init_data, group_id) => self.sign_in_with_telegram(init_data, group_id)
     CoreCmd::CancelSignIn => self.cancel_sign_in()
     CoreCmd::SignOut => {
       self.voice_call_hang_up()
       self.sign_out()
     }
     CoreCmd::RetrySession => self.retry_session()
+    CoreCmd::ReconcileSession => self.reconcile_web_session()
     CoreCmd::RenameRouter(req_id, name) => self.rename_router(req_id, name)
     CoreCmd::CheckGuestAvailability => self.check_guest_availability()
     CoreCmd::StartGuestSession => self.start_guest_session()
@@ -1026,6 +1061,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::SetDevApi(u) => self.set_dev_api(u)
     CoreCmd::AnswerCaptcha(id, token) => self.answer_captcha(id, token)
     CoreCmd::Extra(x) => self.on_extra_cmd(x)
+    CoreCmd::DeviceSetup(x) => self.on_device_setup_cmd(x)
     CoreCmd::Connector(x) => self.on_conn_cmd(x)
     CoreCmd::ChatMore(x) => self.on_chatx_cmd(x)
     CoreCmd::FollowWorkers(asks) => self.follow_workers(asks.to_array())
@@ -1083,9 +1119,12 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::StationEvents(ws, id) => self.station_events_again(ws, id)
     Timer::StationFollow(station, attempt) => self.station_follow_again(station, attempt)
     Timer::StationRowsWrite => self.write_station_rows()
+    Timer::SandboxScreen(key, gen) => self.sandbox_again(key, gen)
     Timer::StationRelay(ws) => self.on_station_relay_timer(ws, id)
     Timer::Conn(t) => self.on_conn_timer(t)
     Timer::ImClaimRetry(gen, attempt) => self.on_im_claim_retry(gen, attempt)
+    Timer::SlackPace(ws, epoch) => self.on_slack_pace(ws, epoch)
+    Timer::SlackMembersPace(ws, channel) => self.on_slack_members_pace(ws, channel)
     Timer::DraftFlush => self.flush_drafts()
     Timer::PaletteSearch(epoch, gen) => self.on_palette_wait(epoch, gen)
     Timer::PullWatch(gen, task) => self.on_pull_watch(gen, task)
@@ -1100,6 +1139,9 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::DevicesExpiry(gen, visit) => self.on_devices_expiry(gen, visit)
     Timer::Meeting(t) => self.on_meeting_timer(t)
     Timer::VoiceCall(t) => self.on_voice_call_timer(t)
+    Timer::Loopback(n) => self.loop_waited(n)
+    Timer::DeviceSetup(n, t, gen) => self.on_device_setup_timer(n, t, gen)
+    Timer::DeviceSetupWatch(n, tries) => self.on_device_setup_watch_timer(n, tries)
   }
 }
 
@@ -1122,6 +1164,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
   self.pending.remove(id)
   match p {
     Pending::Probe(epoch, ref_) => self.on_probe(epoch, ref_, r)
+    Pending::WebReconcile(epoch) => self.on_web_reconcile(epoch, r)
     Pending::EmailLogin(epoch) =>
     match self.guard_answer(epoch, r) {
       GuardStep::Pass(r) => self.on_email_login(epoch, auth_answer(r))
@@ -1137,6 +1180,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
       GuardStep::Held => self.finish_web_cookie_auth_flight()
       GuardStep::Fail(e) => self.on_google_complete(epoch, Err(comma_protocol::remote_of(e)))
     }
+    Pending::TelegramLogin(epoch) => self.on_telegram_login(epoch, r)
     Pending::Revoke(ref_) => self.on_revoke(ref_, r)
     Pending::CookieSignOut(epoch) => self.on_cookie_sign_out(epoch, r)
     Pending::GuestAvailability => self.on_guest_availability(r)
@@ -1161,6 +1205,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::StationTaskList(gen, ws, ws_gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_station_task_list(ws, ws_gen, v) }, fn(_e : comma_protocol::ApiError) { self.on_station_task_list_error(ws, ws_gen) })
     Pending::Live(gen, req) => self.on_live_http(gen, req, r, timed_out)
     Pending::Stations(gen, req) => self.on_stations_http(gen, req, r, timed_out)
+    Pending::PanelDismissals(gen, sent, account) => self.on_panel_dismissals(gen, sent, account, r, timed_out)
     Pending::Mini(gen, req) => self.on_mini_http(gen, req, r, timed_out)
     Pending::Extra(gen, req) => self.on_extra_http(gen, req, r, timed_out)
     Pending::Conn(gen, req) => self.on_conn_http(gen, req, r, timed_out)
@@ -1176,6 +1221,8 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::VoiceCall(gen, req) => self.on_voice_call_http(gen, req, r, timed_out)
     Pending::HostRpc(gen, req) => self.on_host_rpc_http(gen, req, r, timed_out)
     Pending::Activity(gen, mark) => self.on_activity_http(gen, mark, r, timed_out)
+    Pending::Loopback(n) => self.loop_exchanged(n, r)
+    Pending::DeviceSetup(gen, req) => self.on_device_setup_http(gen, req, r, timed_out)
   }
 }
 
@@ -1468,6 +1515,11 @@ fn Core::on_start(self : Core, entries : Array[(String, String)]) -> Unit {
   self.config = comma_protocol::config_with_api_override(self.info.channel, self.settings.dev_api)
   self.extra_start(entries)
   self.legacy_settings_start(entries)
+  // (the mesh setting as the app starts with it, imported settings taken: `on` unless this device said otherwise, as
+  // Electron's default)
+  if self.extra.mesh_at_launch == "" {
+    self.extra.mesh_at_launch = self.extra.prefs.get("computerMesh").unwrap_or("on")
+  }
   self.stations_start(entries)
   self.meeting_start(entries)
   self.restore_cache(entries)

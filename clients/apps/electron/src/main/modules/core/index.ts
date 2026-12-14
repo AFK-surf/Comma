@@ -95,7 +95,12 @@ export interface CoreDesktopHost {
   saveDownload(input: {
     fileName: string;
     content: Uint8Array;
+    relativeDir?: string | undefined;
   }): Promise<FilesSaveDownloadResult>;
+  /** Allocates a unique directory inside Downloads for a batch Drive download. */
+  allocateDownloadDirectory(
+    folderName: string
+  ): Promise<{ downloadRef: string; dirName: string }>;
   /** Writes a file into the Downloads folder as its chunks arrive (a chat file of any size): its handle. */
   saveDownloadStream(input: {
     chunks: AsyncIterable<Uint8Array>;
@@ -648,6 +653,11 @@ export class CoreHostService {
               ? { downloadRef: saved.downloadRef, fileName: saved.fileName }
               : null
           );
+      case "allocateDownloadDir":
+        if (!this.#desktop) return Promise.reject(new Error("No Downloads folder."));
+        return this.#desktop
+          .allocateDownloadDirectory(message.input.folderName)
+          .catch(() => null);
       case "saveOpen": {
         const desktop = this.#desktop;
         if (!desktop) return Promise.reject(new Error("No Downloads folder."));

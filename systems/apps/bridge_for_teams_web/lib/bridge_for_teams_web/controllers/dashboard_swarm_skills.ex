@@ -3,7 +3,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSkills do
   Builds the Agent Swarm Skills page payload and applies its writes for
   `DashboardAPIController`: the custom skills of the swarm and the read-only
   system skills projected into it, one skill's `SKILL.md`, a new skill, an
-  uploaded `SKILL.md`, and deleting a custom skill.
+  uploaded `SKILL.md`, changing a custom skill in place, and deleting one.
 
   Skills live in Salix and reach the page through the swarm's Router agent
   (or its first agent when it has no Router), the same session projection
@@ -73,12 +73,22 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSkills do
     end
   end
 
-  @doc "One custom or system skill of the swarm with its `SKILL.md` content."
+  @doc """
+  One custom or system skill of the swarm with its `SKILL.md` content and
+  its `"revision"` (SHA-256 of that content), which a change names. A body
+  that cannot be read now answers 503, never an empty skill.
+  """
   def show(org, project, skill_id) do
     with {:ok, agent} <- readable_agent(project),
-         {:ok, entry} <- find_skill(org, agent, &(&1["skill_id"] == skill_id)) do
-      content = if is_binary(entry["content"]), do: entry["content"], else: ""
-      {:ok, %{"skill" => Map.put(skill(entry), "content", content)}}
+         {:ok, entry} <- find_skill(org, agent, &(&1["skill_id"] == skill_id)),
+         content when is_binary(content) <- entry["content"] || write_error(:unavailable) do
+      {:ok,
+       %{
+         "skill" =>
+           skill(entry)
+           |> Map.put("content", content)
+           |> Map.put("revision", Base.encode16(:crypto.hash(:sha256, content), case: :lower))
+       }}
     end
   end
 
@@ -120,13 +130,10 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSkills do
   @doc "Create a custom skill from a name, a description, instructions and an activation."
   def create(org, _user, project, role, params) do
     with :ok <- admin(role),
+         :ok <- live(project),
+         {:ok, text} <- skill_text(params),
          {:ok, agent} <- writable_agent(project) do
-      attrs = %{
-        "name" => string(params["name"]),
-        "description" => string(params["description"]),
-        "instructions" => string(params["instructions"]),
-        "activation" => string(params["activation"]) || "regular"
-      }
+      attrs = Map.put(text, "activation", string(params["activation"]) || "regular")
 
       case Skills.create_user_skill(org, agent, attrs) do
         {:ok, _file} ->
@@ -145,6 +152,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSkills do
   @doc "Store an uploaded `SKILL.md` as a custom skill after checking its frontmatter."
   def upload(org, _user, project, role, params) do
     with :ok <- admin(role),
+         :ok <- live(project),
          {:ok, body} <- upload_body(params),
          {:ok, agent} <- writable_agent(project) do
       case Skills.upload_user_skill(org, agent, body) do
@@ -161,16 +169,66 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSkills do
     end
   end
 
+  @doc """
+  Change a custom skill's name, description and instructions in place: only
+  one the swarm's agent lists as editable and deletable (an editable group
+  skill), never a system or Dreaming one, and not in an archived swarm. The
+  text is UTF-8 of at most 200 KB in all, with steps; `base_revision` is
+  the `revision` the editor opened (409 `skill_changed` when it changed).
+  """
+  def update(org, user, project, role, skill_id, params) do
+    with :ok <- admin(role),
+         :ok <- live(project),
+         {:ok, attrs} <- skill_text(params),
+         {:ok, agent} <- writable_agent(project),
+         {:ok, entry} <- editable_entry(org, agent, skill_id) do
+      attrs = Map.put(attrs, "base_revision", params["base_revision"])
+
+      case Skills.update_user_skill(org, agent, entry, attrs, audit_opts(user)) do
+        {:ok, _skill} ->
+          {:ok, %{"notice" => gettext("Skill saved.")}}
+
+        {:error, :invalid_name} ->
+          message = gettext("Give the skill a name.")
+          {:error, 422, "invalid_skill", message, %{"fields" => %{"name" => [message]}}}
+
+        {:error, :invalid_instructions} ->
+          message = gettext("Write the steps.")
+
+          {:error, 422, "invalid_skill", message, %{"fields" => %{"instructions" => [message]}}}
+
+        {:error, :invalid_base_revision} ->
+          {:error, 422, "invalid_skill", gettext("Reload the skill and try again."), %{}}
+
+        {:error, :skill_changed} ->
+          {:error, 409, "skill_changed",
+           gettext("It changed since you opened it. Close, reopen and make your change again."),
+           %{}}
+
+        {:error, "skill name already exists in this scope"} ->
+          write_error(:duplicate)
+
+        {:error, :not_found} ->
+          not_found()
+
+        {:error, reason} ->
+          write_error(reason)
+      end
+    end
+  end
+
   @doc "Delete a custom skill the swarm's agent lists as deletable."
   def delete(org, user, project, role, skill_id) do
     with :ok <-
            authorize(role, fn ->
              denied(org, user, project, %{"location_configured" => present?(skill_id)})
            end),
+         :ok <- live(project),
          {:ok, agent} <- writable_agent(project),
          {:ok, location} <- deletable_location(org, agent, skill_id) do
       case Skills.delete_user_skill(org, agent, location, audit_opts(user)) do
         {:ok, _result} -> {:ok, %{"notice" => gettext("Skill deleted.")}}
+        {:error, :not_found} -> not_found()
         {:error, reason} -> write_error(reason)
       end
     end
@@ -178,17 +236,41 @@ defmodule BridgeForTeamsWeb.DashboardSwarmSkills do
 
   # Only an editable skill the catalog marks deletable, as `deletable` on the page says.
   defp deletable_location(org, agent, skill_id) do
-    with {:ok, entry} <-
-           find_skill(
-             org,
-             agent,
-             &(&1["skill_id"] == skill_id and &1["editable"] == true and &1["deletable"] == true)
-           ) do
+    with {:ok, entry} <- editable_entry(org, agent, skill_id) do
       case entry do
         %{"location" => location} when is_binary(location) -> {:ok, location}
         _other -> not_found()
       end
     end
+  end
+
+  # A changed skill's text: UTF-8 strings (absent ones empty), together
+  # within the upload limit.
+  defp skill_text(params) do
+    attrs = Map.new(~w(name description instructions), &{&1, Map.get(params, &1) || ""})
+
+    cond do
+      not Enum.all?(Map.values(attrs), &(is_binary(&1) and String.valid?(&1))) ->
+        {:error, 422, "invalid_skill", gettext("Check the highlighted field."), %{}}
+
+      attrs |> Map.values() |> Enum.map(&byte_size/1) |> Enum.sum() > @max_bytes ->
+        {:error, 422, "file_too_large", gettext("SKILL.md must be smaller than 200 KB."), %{}}
+
+      true ->
+        {:ok, attrs}
+    end
+  end
+
+  # An archived swarm's skills are what it left: nothing writes them.
+  defp live(%{archived_at: nil}), do: :ok
+  defp live(_project), do: not_found()
+
+  defp editable_entry(org, agent, skill_id) do
+    find_skill(
+      org,
+      agent,
+      &(&1["skill_id"] == skill_id and &1["editable"] == true and &1["deletable"] == true)
+    )
   end
 
   defp upload_body(params) do

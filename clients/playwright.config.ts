@@ -128,6 +128,18 @@ export default defineConfig({
       testMatch: /apps\/[^/]+\/test\/.*\.spec\.ts/,
       use: { ...devices["Desktop Chrome"], ...offlineChromium },
     },
+    // Before app-shell: Playwright schedules projects in this order, so its
+    // fixture build and serial tests start at once beside app-shell instead
+    // of leaving one worker busy after the other is idle.
+    {
+      name: "app-shell-regression",
+      testMatch: /e2e\/app-shell\/.*\.spec\.ts/,
+      use: {
+        ...devices["Desktop Chrome"],
+        ...offlineChromium,
+        viewport: { width: 1280, height: 800 },
+      },
+    },
     {
       name: "app-shell",
       // Analytics owns its server.
@@ -136,15 +148,6 @@ export default defineConfig({
       // Specs split by test. A spec whose worker fixture builds or serves the
       // app keeps its tests on one worker, or shares one build across workers.
       fullyParallel: true,
-      use: {
-        ...devices["Desktop Chrome"],
-        ...offlineChromium,
-        viewport: { width: 1280, height: 800 },
-      },
-    },
-    {
-      name: "app-shell-regression",
-      testMatch: /e2e\/app-shell\/.*\.spec\.ts/,
       use: {
         ...devices["Desktop Chrome"],
         ...offlineChromium,

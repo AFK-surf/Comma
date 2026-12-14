@@ -122,12 +122,14 @@ test "drive local snapshot merge preserves loaded remote spaces and remote files
   let remote_f = comma_app_state::DriveFile::{
     id: "rf-remote-1", space: "remote-tasks", path: [], name: "spec.pdf", folder: false,
     size: 1024L, modified_ms: 100L, versions: 1, kind: comma_app_state::FileKind::KindPdf, body: "",
+    mime: "",
   }
   let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded([remote_sp], [remote_f]))
   let local_sp = comma_app_state::DriveSpace::{ id: "comma-drive", name: "Comma Drive", remote: false, synced: true, writable: true }
   let local_f = comma_app_state::DriveFile::{
     id: "synch:comma-drive:readme.md", space: "comma-drive", path: [], name: "readme.md", folder: false,
     size: 256L, modified_ms: 200L, versions: 2, kind: comma_app_state::FileKind::KindMarkdown, body: "# hi",
+    mime: "",
   }
   let _ = m.dispatch(comma_app_state::AppAction::DriveLocalSpacesLoaded([local_sp], [local_f], []))
   let spaces = m.drive_spaces.get()

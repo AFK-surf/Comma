@@ -1,0 +1,105 @@
+// Browser file download tests: Bridge::on_save(save_web_file) and WebApp Effect::Download streaming path.
+
+import "comma_app_state"
+import "comma_core"
+import "hostapi"
+
+test "save_web_file wires hostapi::save_file for browser downloads and Bridge completion notices" {
+  let native = hostapi::host()
+  let prior_save = native.save_file
+  let calls : Array[(String, Int)] = []
+  native.save_file = fn(name : String, data : Bytes) -> Bool {
+    calls.push((name, data.length()))
+    true
+  }
+  debug_assert(save_web_file("report.pdf", "hello".to_bytes()) == Ok("") && calls.length() == 1 && calls[0] == ("report.pdf", 5), "save_web_file returns Ok(\"\") on success")
+
+  native.save_file = fn(_name : String, _data : Bytes) -> Bool { false }
+  debug_assert(save_web_file("report.pdf", "hello".to_bytes()) == Err("download_failed"), "save_web_file returns Err(\"download_failed\") on failure")
+
+  let b = start_app("drive", Some(false), false)
+  b.on_save(save_web_file)
+  let files = b.model.files.get()
+  let mut file_id = ""
+  for f in files {
+    if !f.folder {
+      file_id = f.id
+      break
+    }
+  }
+  debug_assert(file_id != "", "demo drive has a downloadable file")
+
+  let before = calls.length()
+  native.save_file = fn(name : String, data : Bytes) -> Bool {
+    calls.push((name, data.length()))
+    true
+  }
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(file_id)))
+  debug_assert(calls.length() == before + 1 && calls[calls.length() - 1].1 > 0, "DownloadFile invoked hostapi::save_file")
+  match b.model.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "file_download_complete_title" && n.tone == comma_app_state::NoticeTone::NoticeDone && n.actions.length() == 0, "browser completion notice has no desktop Reveal action")
+    None => debug_assert(false, "expected browser download complete notice")
+  }
+
+  native.save_file = fn(_name : String, _data : Bytes) -> Bool { false }
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile(file_id)))
+  native.save_file = prior_save
+  match b.model.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "file_download_failed_title" && n.tone == comma_app_state::NoticeTone::NoticeFailed, "failed save_file emits failure notice")
+    None => debug_assert(false, "expected download failed notice")
+  }
+}
+
+test "WebApp Effect::Download streams from trusted API, triggers save_file, and reports DownloadDone outcomes" {
+  let _ = fake_fetch()
+  let native = hostapi::host()
+  let prior_save = native.save_file
+  let saved : Array[(String, String)] = []
+  native.save_file = fn(name : String, data : Bytes) -> Bool {
+    saved.push((name, data.to_string()))
+    true
+  }
+
+  let app = WebApp::new("https://salix-staging.comma.surf", 7L, fn(_ : comma_core::Settings) { () }, page_origin="https://app-staging.comma.surf")
+  app.start()
+  let req = comma_core::HttpRequest::{ method: "GET", path: "/v1/comma/media/m_1", headers: [], body: None, lease: None, credential: None }
+
+  // 1) 200 OK -> save_file succeeds -> DownloadDone(Ok(name))
+  app.busy = true
+  app.run(comma_core::Effect::Download(401, req, "photo.png"))
+  debug_assert(app.reqs.get(401) is Some(_), "download request tracked")
+  app.on_http(hostapi::HttpEvent::Meta(401, 200, "{\"content-type\":\"image/png\"}"))
+  app.on_http(hostapi::HttpEvent::Chunk(401, "PNGDATA".to_bytes()))
+  app.on_http(hostapi::HttpEvent::End(401))
+  debug_assert(saved.length() == 1 && saved[0] == ("photo.png", "PNGDATA"), "save_file received downloaded bytes")
+  match app.inputs[app.inputs.length() - 1] {
+    comma_core::Input::DownloadDone(401, Ok((n, sz))) => debug_assert(n == "photo.png" && sz == 7L, "DownloadDone Ok((name, size))")
+    _ => debug_assert(false, "expected DownloadDone(401, Ok)")
+  }
+
+  // 2) 404 -> DownloadDone(Err("http_404")) without calling save_file
+  app.run(comma_core::Effect::Download(402, req, "missing.png"))
+  app.on_http(hostapi::HttpEvent::Meta(402, 404, "{}"))
+  app.on_http(hostapi::HttpEvent::End(402))
+  debug_assert(saved.length() == 1, "404 must not trigger save_file")
+  match app.inputs[app.inputs.length() - 1] {
+    comma_core::Input::DownloadDone(402, Err(why)) => debug_assert(why == "http_404", "expected http_404, got " + why)
+    _ => debug_assert(false, "expected DownloadDone(402, Err)")
+  }
+
+  // 3) Network error -> DownloadDone(Err(why))
+  app.run(comma_core::Effect::Download(403, req, "net.png"))
+  app.on_http(hostapi::HttpEvent::Error(403, "network_error"))
+  match app.inputs[app.inputs.length() - 1] {
+    comma_core::Input::DownloadDone(403, Err(why)) => debug_assert(why == "network_error", "expected network_error, got " + why)
+    _ => debug_assert(false, "expected DownloadDone(403, Err)")
+  }
+
+  // 4) Abort cancels and removes tracked request
+  app.run(comma_core::Effect::Download(404, req, "abort.png"))
+  debug_assert(app.reqs.get(404) is Some(_), "download 404 tracked")
+  app.run(comma_core::Effect::Abort(404))
+  debug_assert(app.reqs.get(404).is_none(), "aborted download removed")
+
+  native.save_file = prior_save
+}

@@ -1,5 +1,4 @@
-// An inheriting Windows build's data folder (src/host_data.pion): the folder Invar's host settled on for this run (its
-// internal win_life.h mb_win_data_root, until Invar gives one of its API), a folder made and written to (a file of its
+// An inheriting Windows build's data folder (src/host_data.pion): a folder made and written to (a file of its
 // own made new and let go of, nothing there before touched), and the program's MBUI_DATA_DIR with its %NAMES%
 // expanded as the system expands them. Paths are UTF-8. Elsewhere none of it: no folder, nothing ready.
 
@@ -11,8 +10,6 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <shlobj.h>
-
-const wchar_t *mb_win_data_root(void);
 
 static wchar_t *hd_wide(const char *s) {
   int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
@@ -40,9 +37,6 @@ static uint8_t *hd_utf8(const wchar_t *w, int64_t *out_len) {
   *out_len = (int64_t)(n - 1);
   return out;
 }
-
-// The host's data folder for this run, UTF-8, malloc'd (*out_len its length; NULL where the host has none).
-uint8_t *comma_host_data_root(int64_t *out_len) { return hd_utf8(mb_win_data_root(), out_len); }
 
 // %LOCALAPPDATA% as the shell knows it (SHGetKnownFolderPath, whatever the environment says), UTF-8, malloc'd.
 uint8_t *comma_known_local_app_data(int64_t *out_len) {
@@ -113,10 +107,6 @@ int32_t comma_dir_ready(const char *path) {
 
 #else
 
-uint8_t *comma_host_data_root(int64_t *out_len) {
-  *out_len = 0;
-  return NULL;
-}
 uint8_t *comma_expand_env(const char *path, int64_t *out_len) {
   (void)path;
   *out_len = 0;

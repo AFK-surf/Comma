@@ -1,0 +1,280 @@
+// Behavioral and regression tests for `comma_web`'s WebView / sandboxed iframe slots and PDF/HTML preview (`web_views.pion`).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_ui"
+import "hostapi"
+import "ui"
+import "view"
+
+test "CaptchaSlot URL validation enforces https or loopback http only and post parsing fails closed" {
+  debug_assert(captcha_url_allowed("https://salix.comma.surf/v1/captcha?c=1"), "https allowed")
+  debug_assert(captcha_url_allowed("http://127.0.0.1:4200/v1/comma/auth/captcha"), "loopback 127.0.0.1 allowed")
+  debug_assert(captcha_url_allowed("http://localhost:4200/captcha"), "loopback localhost allowed")
+  debug_assert(captcha_url_allowed("http://[::1]:4200/captcha"), "loopback [::1] allowed")
+  debug_assert(!captcha_url_allowed("http://salix.comma.surf/v1/captcha"), "non-loopback http rejected")
+  debug_assert(!captcha_url_allowed("http://127.0.0.1.evil.com/captcha"), "spoofed loopback host rejected")
+  debug_assert(!captcha_url_allowed(""), "empty rejected")
+  debug_assert(!captcha_url_allowed("javascript:alert(1)"), "javascript scheme rejected")
+  debug_assert(!captcha_url_allowed("data:text/html,hi"), "data scheme rejected")
+  debug_assert(!captcha_url_allowed("https://example.com/\n{\"bridged\":false}"), "newline rejected")
+
+  debug_assert(parse_captcha_post("{\"challengeId\":\"ch-1\",\"token\":\"tok-abc\"}", "ch-1") == Some(("ch-1", "tok-abc")), "matching challengeId and token accepted")
+  debug_assert(parse_captcha_post("{\"challengeId\":\"ch-2\",\"token\":\"tok-abc\"}", "ch-1") == None, "mismatched challengeId rejected")
+  debug_assert(parse_captcha_post("{\"challengeId\":\"ch-1\",\"token\":\"\"}", "ch-1") == None, "empty token rejected")
+  debug_assert(parse_captcha_post("not-json", "ch-1") == None, "invalid JSON rejected")
+  debug_assert(parse_captcha_post("{\"challengeId\":\"ch-1\",\"token\":\"tok\"}", "") == None, "empty expected challengeId rejected")
+
+  let sb = StringBuilder::new()
+  for _ in 0..<2049 {
+    sb.write_string("a")
+  }
+  let over_tok = sb.to_string()
+  debug_assert(parse_captcha_post("{\"challengeId\":\"ch-1\",\"token\":\"" + over_tok + "\"}", "ch-1") == None, "token > 2048 chars rejected")
+}
+
+test "WebViewsHost CaptchaSlot mounts only when captcha is active" {
+  let b = start_app("login", Some(false), false)
+  let host = install_web_views(b)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(slot : view::View) {
+      let mounted = host.mount(slot, comma_app::WebSlot::CaptchaSlot)
+      debug_assert(!mounted, "CaptchaSlot returns false when no captcha is active")
+    })
+  }, w=800.0, h=600.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  debug_assert(!host.handle_captcha_message("{\"challengeId\":\"ch-1\",\"token\":\"tok\"}"), "message ignored when no captcha active")
+  set_web_views_step_hook(None)
+  comma_app::set_web_views(None)
+  t.dispose()
+}
+
+test "HtmlPreviewSlot stays DocLoading until rendered, falls back on timeout, rejects >10 MiB, cleans up mounts, and DocumentSlot ignores non-PDF" {
+  let b = start_app("drive", Some(false), false)
+  let host = install_web_views(b)
+  let html_file = comma_app_state::DriveFile::{
+    id: "f-html-doc",
+    name: "report.html",
+    kind: comma_app_state::FileKind::KindOther,
+    mime: "text/html",
+    space: "personal",
+    folder: false,
+    path: [],
+    size: 64L,
+    modified_ms: 1700000000000L,
+    body: "<!doctype html><html><body><h1>Hello</h1></body></html>",
+    versions: 1,
+  }
+  let md_file = comma_app_state::DriveFile::{
+    ..html_file,
+    id: "f-md-1",
+    name: "notes.md",
+    kind: comma_app_state::FileKind::KindMarkdown,
+    mime: "text/markdown",
+    body: "# Notes",
+  }
+  b.model.files.set([html_file, md_file])
+
+  let big_bytes = Bytes::new(html_preview_max_bytes + 1)
+  let mounted_small = [false]
+  let mounted_timeout = [false]
+  let mounted_big = [false]
+  let mounted_doc_html = [false]
+  let mounted_doc_md = [false]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(s1 : view::View) { mounted_small[0] = host.mount(s1, comma_app::WebSlot::HtmlPreviewSlot("f-html-1", "<!doctype html><html><body><h1>Hello</h1></body></html>".to_bytes())) })
+    let _ = root.box(fn(s2 : view::View) { mounted_timeout[0] = host.mount(s2, comma_app::WebSlot::HtmlPreviewSlot("f-html-timeout", "<!doctype html><html><body><p>Fallback source</p></body></html>".to_bytes())) })
+    let _ = root.box(fn(s3 : view::View) { mounted_big[0] = host.mount(s3, comma_app::WebSlot::HtmlPreviewSlot("f-html-big", big_bytes)) })
+    let _ = root.box(fn(s4 : view::View) { mounted_doc_html[0] = host.mount(s4, comma_app::WebSlot::DocumentSlot("f-html-doc")) })
+    let _ = root.box(fn(s5 : view::View) { mounted_doc_md[0] = host.mount(s5, comma_app::WebSlot::DocumentSlot("f-md-1")) })
+  }, w=1200.0, h=800.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  debug_assert(mounted_small[0] && mounted_timeout[0] && mounted_big[0], "HTML files handled by HtmlPreviewSlot")
+  debug_assert(!mounted_doc_html[0] && !mounted_doc_md[0], "DocumentSlot only handles PDF, not HTML or Markdown")
+
+  // Before `/html-preview-runtime/` posts `rendered`, phase MUST remain `DocLoading` (not fake `DocReady`).
+  debug_assert(host.html_phase("f-html-1") == Some(WebDocPhase::DocLoading), "small HTML starts in DocLoading")
+  debug_assert(host.html_phase("f-html-timeout") == Some(WebDocPhase::DocLoading), "timeout HTML starts in DocLoading")
+  debug_assert(host.html_phase("f-html-big") == Some(WebDocPhase::DocTooLarge), ">10 MiB HTML rejected as DocTooLarge")
+
+  // Explicit `rendered` transitions to `DocReady`.
+  debug_assert(host.handle_html_message("{\"t\":\"rendered\",\"docId\":\"f-html-1\"}"), "rendered message accepted")
+  debug_assert(host.html_phase("f-html-1") == Some(WebDocPhase::DocReady), "rendered transitions to DocReady")
+
+  // Startup timeout `error` transitions to `DocFailed` (which renders 256 KiB-capped highlighted source fallback).
+  debug_assert(host.handle_html_message("{\"t\":\"error\",\"docId\":\"f-html-timeout\",\"reason\":\"timeout\"}"), "timeout error accepted")
+  debug_assert(host.html_phase("f-html-timeout") == Some(WebDocPhase::DocFailed), "timeout transitions to DocFailed fallback")
+  t.frame()
+
+  set_web_views_step_hook(None)
+  comma_app::set_web_views(None)
+  t.dispose()
+  debug_assert(host.html_mounts.length() == 0, "unmounting HtmlPreviewSlot cleans up html_mounts")
+}
+
+test "P2: HTML source fallback truncates oversized text to 256 KiB" {
+  let short = "<h1>Short</h1>"
+  debug_assert(truncate_html_source_fallback(short) == short, "short HTML untouched")
+  let sb = StringBuilder::new()
+  let pad1k = StringBuilder::new()
+  for _ in 0..<1024 {
+    pad1k.write_string("a")
+  }
+  let s1k = pad1k.to_string()
+  for _ in 0..<300 {
+    sb.write_string(s1k)
+  }
+  let cut = truncate_html_source_fallback(sb.to_string())
+  debug_assert(cut.ends_with("\n…"), "oversized HTML fallback appends ellipsis")
+  debug_assert(cut.length() == html_source_fallback_max_chars + "\n…".length(), "oversized HTML fallback capped at 256 KiB + \\n…")
+}
+
+test "P1-2: MiniAppSlot rejects oversized >2 MiB call payload without leaking pending_ops and ignores stale messages" {
+  let b = start_app("apps", Some(false), false)
+  let host = install_web_views(b)
+  // Run the demo app so a real session and bundle open on DemoApp.
+  let apps = b.model.apps.get()
+  debug_assert(apps.length() > 0, "demo has at least one mini app")
+  let app_id = apps[0].id
+  b.act(comma_app_state::AppAction::RunApp(Some(app_id)))
+  b.sync()
+  let key = match b.mini_app_key(app_id) {
+    Some(k) => k
+    None => {
+      debug_assert(false, "demo mini app session key should exist")
+      ""
+    }
+  }
+  let mounted = [false]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(s : view::View) {
+      debug_assert(!host.mount(s, comma_app::WebSlot::MiniAppSlot("no-such-app")), "unopened app returns false")
+      mounted[0] = host.mount(s, comma_app::WebSlot::MiniAppSlot(app_id))
+    })
+  }, w=1200.0, h=800.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  debug_assert(mounted[0], "running demo mini app mounted")
+  debug_assert(!host.handle_miniapp_message("{\"t\":\"started\",\"appId\":\"no-such-app\",\"sessionKey\":\"k1\"}"), "stale started ignored")
+
+  // Construct an oversized > 2 MiB JSON args payload.
+  let sb = StringBuilder::new()
+  let pad1k = StringBuilder::new()
+  for _ in 0..<1024 {
+    pad1k.write_string("z")
+  }
+  let s1k = pad1k.to_string()
+  sb.write_string("{\"t\":\"call\",\"appId\":\"")
+  sb.write_string(app_id)
+  sb.write_string("\",\"sessionKey\":\"")
+  sb.write_string(key)
+  sb.write_string("\",\"id\":42,\"op\":\"storage.app.put\",\"args\":{\"key\":\"k\",\"value\":\"")
+  for _ in 0..<2060 {
+    sb.write_string(s1k)
+  }
+  sb.write_string("\"}}")
+  debug_assert(host.handle_miniapp_message(sb.to_string()), "oversized call handled immediately")
+  debug_assert(host.mini_pending_count(app_id) == 0, "oversized call must not leak into pending_ops")
+
+  set_web_views_step_hook(None)
+  comma_app::set_web_views(None)
+  t.dispose()
+}
+
+test "R3 P1: async MiniApp broker reply drains on step hook without calling t.frame()" {
+  let b = start_app("apps", Some(false), false)
+  let host = install_web_views(b)
+  let apps = b.model.apps.get()
+  debug_assert(apps.length() > 0, "demo has at least one mini app")
+  let app_id = apps[0].id
+  b.act(comma_app_state::AppAction::RunApp(Some(app_id)))
+  b.sync()
+  let key = match b.mini_app_key(app_id) {
+    Some(k) => k
+    None => {
+      debug_assert(false, "demo mini app session key should exist")
+      ""
+    }
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(s : view::View) {
+      debug_assert(host.mount(s, comma_app::WebSlot::MiniAppSlot(app_id)), "mini app mounts")
+    })
+  }, w=1200.0, h=800.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+
+  // Invoke a declared but ungranted op (`notify`, capability `notifications`) so a grant prompt holds it pending.
+  let call_msg = "{\"t\":\"call\",\"appId\":\"" + app_id + "\",\"sessionKey\":\"" + key + "\",\"id\":7,\"op\":\"notify\",\"args\":{\"title\":\"Hi\",\"body\":\"Shipped\"}}"
+  debug_assert(host.handle_miniapp_message(call_msg), "call accepted")
+  debug_assert(b.mini_app_prompt().is_some(), "ungranted notify triggers permission prompt")
+  debug_assert(host.mini_pending_count(app_id) == 1, "pending_ops tracks in-flight async call")
+  debug_assert(host.has_pending(), "has_pending is true while call awaits grant/reply")
+
+  // Answer the permission prompt asynchronously and fire the step hook (as `start_live`'s `app.on_step` does)
+  // WITHOUT calling `t.frame()`: `pending_ops` must drain to 0 immediately.
+  b.mini_app_answer_prompt(true)
+  notify_web_views_step()
+  debug_assert(host.mini_pending_count(app_id) == 0, "async MiniApp reply drained by step hook without t.frame()")
+  debug_assert(!host.has_pending(), "has_pending cleared after reply drained")
+
+  set_web_views_step_hook(None)
+  comma_app::set_web_views(None)
+  t.dispose()
+}
+
+test "R3 P1: async DocumentSlot ReadDriveFile settles via live WebApp on_step without calling t.frame()" {
+  let _f = fake_fetch()
+  let app = WebApp::new("https://salix-staging.comma.surf", 19L, fn(_s : comma_core::Settings) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, platform_now()))
+  app.on_step(fn() {
+    b.sync()
+    notify_web_views_step()
+  })
+  app.start()
+  let host = install_web_views(b)
+
+  // Sign in and populate a hosted Drive PDF file whose bytes have not been fetched yet.
+  debug_assert(answer(app, "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "probe 401")
+  let _ = answer(app, "/v1/comma/auth/guest", 200, "{\"enabled\":true}")
+  app.dispatch(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(answer(app, "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_doc\",\"expires_in\":600}"), "login code")
+  app.dispatch(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(answer(app, "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_doc\",\"user\":{\"id\":\"u_doc\",\"email\":\"lin@example.com\"}}"), "verify")
+  let _ = answer(app, "/v1/comma/me/profile", 200, "{\"id\":\"u_doc\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  debug_assert(answer(app, "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin\",\"status\":\"ready\"}]}"), "workspaces")
+  debug_assert(answer(app, "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin\"}}"), "bootstrap")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  debug_assert(answer(app, "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[{\"path\":\"async.pdf\",\"name\":\"async.pdf\",\"kind\":\"file\",\"size\":12,\"modified_at\":1700000000000}],\"truncated\":false}"), "drive tree answered")
+
+  let files = b.model.files.get()
+  let mut pdf_id = ""
+  for fl in files {
+    if fl.name == "async.pdf" {
+      pdf_id = fl.id
+      break
+    }
+  }
+  debug_assert(pdf_id != "", "hosted async.pdf present in model.files")
+
+  let mounted = [false]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(slot : view::View) {
+      mounted[0] = host.mount(slot, comma_app::WebSlot::DocumentSlot(pdf_id))
+    })
+  }, w=1000.0, h=700.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  debug_assert(mounted[0], "DocumentSlot mounted for async.pdf")
+  debug_assert(host.pending_doc_count() == 1, "pending_docs waits while ReadDriveFile is in flight")
+  debug_assert(host.has_pending(), "has_pending is true while waiting for PDF bytes")
+
+  // Answer the async ReadDriveFile HTTP response WITHOUT calling `t.frame()`:
+  // `app.on_http` -> `app.on_step` -> `b.sync()` -> `notify_web_views_step()` -> `h.pump()` must drain `pending_docs`.
+  debug_assert(answer(app, "/v1/comma/groups/g_1/drive/file", 200, "%PDF-1.4\n%%EOF"), "drive file bytes answered")
+  debug_assert(host.pending_doc_count() == 0, "pending_docs drained immediately on WebApp on_step without t.frame()")
+  debug_assert(!host.has_pending(), "has_pending cleared after DocumentSlot settled")
+
+  set_web_views_step_hook(None)
+  comma_app::set_web_views(None)
+  t.dispose()
+}

@@ -13,7 +13,17 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
   alias BridgeForTeams.Schema.Project
 
   setup %{conn: conn} do
+    prev_group_context = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
+    SystemsRuntime.put_env(:salix_agent, :group_context_mod, Salix.Bindings.AgentGroupContext)
+
+    on_exit(fn ->
+      if prev_group_context,
+        do: SystemsRuntime.put_env(:salix_agent, :group_context_mod, prev_group_context),
+        else: SystemsRuntime.delete_env(:salix_agent, :group_context_mod)
+    end)
+
     SalixStore.S3.Fake.reset()
+    bind_product_group_port!()
     %{conn: conn, user: owner, org: org} = register_and_log_in_user(%{conn: conn})
     drain_all()
 
@@ -71,7 +81,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     schedules |> Enum.map(& &1["id"]) |> MapSet.new()
   end
 
-  test "hire, bootstrap, badge, confirm and archive", ctx do
+  test "hire, bootstrap, badge and archive", ctx do
     %{conn: conn, org: org, lead: lead, lead_conn: lead_conn} = ctx
 
     assert %{"can_create" => true, "members" => members} =
@@ -86,6 +96,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
                "role_template" => "customer_support",
                "charter" => "Answer tickets. Never promise refunds.",
                "lead_user_id" => lead.id,
+               # Sent by a page opened before the probation was retired.
                "probation_days" => 7
              })
              |> json_response(201)
@@ -97,13 +108,11 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     project = Repo.get!(Project, id)
     ids = schedule_ids(project)
 
-    for kind <- ~w(beat digest probation) do
-      assert MapSet.member?(ids, Operators.schedule_id(project, kind)), kind
-    end
+    assert ids == MapSet.new(~w(beat digest), &Operators.schedule_id(project, &1))
 
     assert %{
              "operator" => %{
-               "operator" => %{"status" => "probation", "probation_days_left" => 7},
+               "operator" => %{"status" => "active", "day1_started" => false},
                "lead" => %{"email" => lead_email},
                "plan" => %{"status" => "pending"}
              }
@@ -115,21 +124,10 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
 
     assert lead_email == lead.email
 
-    assert %{"operator" => %{"operator" => %{"status" => "active"}}} =
-             lead_conn
-             |> patch(api(org, "/projects/#{id}/operator"), %{"graduate" => true})
-             |> json_response(200)
-             |> data()
-
-    drain_all()
-    refute MapSet.member?(schedule_ids(project), Operators.schedule_id(project, "probation"))
-
     {:ok, _archived} = Projects.archive_project(Repo.get!(Project, id))
     drain_all()
 
-    for kind <- ~w(beat digest probation day1) do
-      refute MapSet.member?(schedule_ids(project), Operators.schedule_id(project, kind)), kind
-    end
+    assert schedule_ids(project) == MapSet.new()
   end
 
   test "bad input is 422 and only a Swarm admin changes or pauses it", ctx do
@@ -157,17 +155,28 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
       |> json_response(201)
       |> data()
 
+    # A page opened before the probation was retired may still send a
+    # confirmation or a length: refused, and nothing changes.
+    for {field, value} <- [{"graduate", true}, {"probation_days", 14}] do
+      assert %{"error" => %{"code" => "invalid_operator", "details" => %{"fields" => fields}}} =
+               conn
+               |> patch(api(org, "/projects/#{id}/operator"), %{field => value})
+               |> json_response(422)
+
+      assert Map.keys(fields) == [field]
+    end
+
     # Not granted: the Swarm is not visible.
     assert %{"error" => %{"code" => "project_not_found"}} =
              bystander_conn
-             |> patch(api(org, "/projects/#{id}/operator"), %{"graduate" => true})
+             |> patch(api(org, "/projects/#{id}/operator"), %{"charter" => "Mine."})
              |> json_response(404)
 
     {:ok, _} = Memberships.put_project_member(id, bystander.id, "user")
 
     assert %{"error" => %{"code" => "forbidden"}} =
              bystander_conn
-             |> patch(api(org, "/projects/#{id}/operator"), %{"graduate" => true})
+             |> patch(api(org, "/projects/#{id}/operator"), %{"charter" => "Mine."})
              |> json_response(403)
 
     assert %{"error" => %{"code" => "forbidden"}} =
@@ -175,7 +184,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
              |> post(api(org, "/projects/#{id}/operator/pause"), %{"paused" => true})
              |> json_response(403)
 
-    assert Repo.get!(Project, id).operator_probation_ends_at != nil
+    assert Repo.get!(Project, id).operator_charter == "Watch the queue."
+    assert is_nil(Repo.get!(Project, id).operator_paused_at)
   end
 
   defp router_prompt(project) do
@@ -212,24 +222,21 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
 
     drain_all()
     project = Repo.get!(Project, id)
-    assert router_prompt(project) =~ "You are on probation"
+    assert router_prompt(project) =~ lead.email
 
     patch_ok = fn body ->
       lead_conn |> patch(api(org, "/projects/#{id}/operator"), body) |> json_response(200)
       drain_all()
     end
 
-    patch_ok.(%{"probation_days" => 21})
-    ends_at = Repo.get!(Project, id).operator_probation_ends_at
-    assert router_prompt(project) =~ Calendar.strftime(ends_at, "%Y-%m-%d %H:%M UTC")
+    patch_ok.(%{"charter" => "Answer tickets within four hours."})
+    assert router_prompt(project) =~ "Answer tickets within four hours."
 
     new_lead = user_fixture()
     {:ok, _} = Memberships.put_org_member(org.id, new_lead.id, "member")
     patch_ok.(%{"lead_user_id" => new_lead.id})
     assert router_prompt(project) =~ new_lead.email
-
-    patch_ok.(%{"graduate" => true})
-    assert router_prompt(project) =~ "You are confirmed"
+    refute router_prompt(project) =~ lead.email
 
     assert failed_rows() == []
   end
@@ -252,15 +259,15 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     |> json_response(200)
 
     drain_all()
-    # Beat, Friday report and probation review; Day 1 waits for a chat.
-    assert MapSet.size(schedule_ids(before_upgrade)) == 3
+    # Beat and daily review with its Friday report; Day 1 waits for a chat.
+    assert MapSet.size(schedule_ids(before_upgrade)) == 2
 
     {:ok, _} = Projects.archive_project(before_upgrade)
     drain_all()
     assert MapSet.size(schedule_ids(before_upgrade)) == 0
   end
 
-  # Day 1 and the probation review fire once each. A replay of the bootstrap
+  # Day 1 and its plan report fire once each. A replay of the bootstrap
   # row makes the same occurrence again (its time is a stored fact), and its
   # run claim answers the second firing without delivering.
   test "a one-shot that fired is not delivered again when its bootstrap row is replayed",
@@ -283,7 +290,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     :ok = BridgeForTeams.Operators.Reachability.connect_ready(project, "feishu")
     drain_all()
     project = Repo.get!(Project, id)
-    ids = for kind <- ~w(day1 probation), do: Operators.schedule_id(project, kind)
+    ids = for kind <- ~w(day1 day1_report), do: Operators.schedule_id(project, kind)
 
     fired =
       for schedule_id <- ids do
@@ -311,44 +318,6 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     end
 
     assert deliveries(project, fired) == 2
-  end
-
-  # The probation counts from Day 1: a review that fired at the provisional
-  # end (before any chat was connected) does not count; the first connect
-  # moves the end to Day 1 plus the probation days, and the review fires
-  # there and reaches the Router.
-  test "the probation review fires at the end counted from Day 1", ctx do
-    %{org: org, conn: conn} = ctx
-
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(api(org, "/operators/hire"), %{
-        "name" => "Late connect",
-        "role_template" => "custom",
-        "charter" => "Review tickets.",
-        "probation_days" => 3
-      })
-      |> json_response(201)
-      |> data()
-
-    drain_all()
-    project = Repo.get!(Project, id)
-    review = Operators.schedule_id(project, "probation")
-    {:ok, early} = Erpc.get_schedule(review)
-    assert {:ok, :fired} = fire(early)
-
-    :ok = BridgeForTeams.Operators.Reachability.connect_ready(project, "feishu")
-    drain_all()
-
-    project = Repo.get!(Project, id)
-
-    assert project.operator_probation_ends_at ==
-             DateTime.add(project.operator_greeted_at, 3 * 86_400, :second)
-
-    assert {:ok, %{"run_at" => run_at} = moved} = Erpc.get_schedule(review)
-    assert run_at == DateTime.to_unix(project.operator_probation_ends_at, :millisecond)
-    assert {:ok, :fired} = fire(moved)
-    assert deliveries(project, [moved]) == 1
   end
 
   # A one-shot occurrence its run claim records as fired is not made again by
@@ -421,7 +390,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     |> Enum.each(&assert({:ok, :converged} = Operators.bootstrap_from_outbox(&1.payload)))
   end
 
-  test "a strict hire has a single lead and takes the longest probation", ctx do
+  test "a strict hire has a single lead", ctx do
     %{org: org, conn: conn, owner: owner, lead: lead} = ctx
     {:ok, _} = BridgeForTeams.SwarmGovernance.set(org, true, actor_user_id: owner.id)
 
@@ -431,14 +400,12 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
         "name" => "Strict review",
         "role_template" => "custom",
         "charter" => "Review tickets.",
-        "probation_days" => 90,
         "lead_user_id" => lead.id
       })
       |> json_response(201)
       |> data()
 
     assert Memberships.explicit_project_admin_ids(id) == [lead.id]
-    assert Repo.get!(Project, id).operator_probation_days == 90
   end
 
   # The row of an earlier change arrives after a newer one: the Router keeps
@@ -526,7 +493,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
 
     drain_all()
     project = Repo.get!(Project, id)
-    assert MapSet.size(schedule_ids(project)) == 3
+    assert MapSet.size(schedule_ids(project)) == 2
     router = Enum.find(Repo.preload(project, :agents).agents, &(&1.role == "router"))
 
     {:ok, _} =

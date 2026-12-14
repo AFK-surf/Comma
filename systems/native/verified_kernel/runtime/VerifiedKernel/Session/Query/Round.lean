@@ -72,9 +72,6 @@ def messageOriginList (message : Term) : List Term :=
   | .list (x :: xs) => (x :: xs).filter Term.isMap
   | _ => (wrap (valueOf message "trusted_origin")).filter Term.isMap
 
-/-- `ToolCallProvenance.triage_origin?/1`. -/
-def triageOrigin (origin : Term) : Bool := origin.has (b "triage_delegation")
-
 /-- `ToolCallProvenance.message_origins/2`. -/
 def messageOrigins (message : Term) (sources : List Term) : List Term :=
   let member := fun (value : Term) => sources.any (· == value)
@@ -89,7 +86,7 @@ def messageOrigins (message : Term) (sources : List Term) : List Term :=
         (messageOriginList message).filter (fun origin =>
           let sourceId := textKey origin "source_message_id"
           if presentId sourceId then inherited.any (· == sourceId) && member sourceId
-          else !triageOrigin origin)
+          else true)
       else []
     else []
   | _ => []

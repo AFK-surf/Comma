@@ -140,7 +140,6 @@ defmodule SalixIM.SlackMessageMirror.Backfill do
          pace_ms: Keyword.get(opts, :pace_ms, @default_pace_ms),
          lease_ttl_ms: opts[:lease_ttl_ms] || @default_lease_ttl_ms,
          reader: opts[:reader] || __MODULE__.SlackReader,
-         channel_observer: opts[:channel_observer] || SalixIM.ProviderConnects,
          writer: opts[:writer] || SlackMessageMirror,
          ledger: opts[:ledger] || SlackMirrorBackfillLedger,
          sleep: opts[:sleep] || (&SystemsClock.sleep/1),
@@ -209,14 +208,7 @@ defmodule SalixIM.SlackMessageMirror.Backfill do
         Enum.map(channels, & &1["id"])
       )
 
-    case context.channel_observer.observe_slack_member_channels(context.connect, channels) do
-      :ok -> :ok
-      _error -> Logger.warning("Slack member channel listening projection unavailable")
-    end
-  rescue
-    _error -> Logger.warning("Slack member channel listening projection unavailable")
-  catch
-    :exit, _reason -> Logger.warning("Slack member channel listening projection unavailable")
+    :ok
   end
 
   defp visit_all(context, channels, outcome) do

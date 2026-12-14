@@ -1,0 +1,1015 @@
+// The `deviceSetup` topic (core device-setup/controller.ts): one Bluetooth setup of a Comma device per app, its
+// projection the only public part (`DeviceSetupView`). The host's Bluetooth is a port of JSON calls
+// (`Effect::DeviceSetup(id, op, input)`, answered by `Input::DeviceSetupDone`), the native addon's `call(op, input)`:
+// `start`, `next` (one event at a time, asked again after each), `stopScan`, `connect`, `read`, `notify`, `write`,
+// `disconnect`, and the paired-device records (`put`, `records`, `remove`) the host keeps by audience, account and
+// workspace (`DsOwner`). Each call carries its setup's `session`. Each scan (a start, a retry) is a round of its own:
+// a disconnect ends its reader, and an answer for an earlier round is dropped. A host without Bluetooth setup never
+// says `Supported(true)`: a start fails, and nothing is asked of it.
+//
+// The device's credentials are minted here (`connector.provisionDevice`: its Connector token, then a voice key named
+// after it) and never leave the core but to the device and the host's record. Minting survives a cancel, so late
+// credentials still reach the flow, which revokes them; an ended setup's mint never fails the next one, and its
+// credentials go in the workspace they were minted in. The records are written one job at a time (`records`
+// semaphore): a revocation marks its record `revoking`, waits for that, then deletes the token and the key (one
+// already gone is no failure), and removes the record once both went; a confirmation reads the record and writes it
+// back confirmed only while its owner is still the account signed in.
+//
+// The records still pending are settled where Settings › Devices reads its first page (`reconcile`, `devices.ts`
+// `#read`): one page of at most 20 kept for the account and workspace, each read on the server in turn; one connected
+// or that reported itself is confirmed, one absent or never connected 15 minutes after its record was kept is revoked,
+// as is one marked `revoking`; another answer ends the pass. A Comma device removed there (`deviceSetup.remove`) has
+// the credentials this app kept for it revoked and its record removed (`device_setup_forget`).
+//
+// Bounds: one setup at a time (a newer one cancels it); one `next` outstanding; the watch for the device online is one
+// request every 2 s, at most 45 (90 s); one record job at a time; the lease closing or another account cancels it; one
+// reconcile pass per account and workspace, a page of 20 records read one at a time.
+
+import "comma_protocol"
+import "json"
+
+let DS_WATCH_MS : Int64 = 2000L
+let DS_WATCH_TRIES : Int = 45
+// `DEVICE_REGISTRATION_SECONDS`: the device's first connection within ten minutes.
+let DS_REGISTRATION_S : Int64 = 600L
+// (`reconcile`: a page of pending records; one never seen online is revoked this long after it was kept)
+let DS_RECON_PAGE : Int = 20
+let DS_RECON_STALE_MS : Int64 = 900000L
+
+///|
+/// What the Add device wizard asks of the core.
+pub enum DeviceSetupCmd {
+  // Whether this host has Bluetooth setup (told once by the host).
+  Supported(Bool)
+  // A setup in this workspace ("" the current one); a setup under way is cancelled first. One that cannot start (no
+  // session, no workspace, no Bluetooth setup) fails, and Retry starts it again.
+  Start(String)
+  // A person's steps (`deviceSetup.event`): a device picked, its name, the network joined (ssid, password), Wi-Fi
+  // scanned again, the setup cancelled or tried again.
+  Pick(String)
+  Rename(String)
+  Join(String, String)
+  Rescan
+  Cancel
+  Retry
+}
+
+///|
+/// The topic's value (`SetupValue`): whether this app can set a device up, the Bluetooth radio's state as last said
+/// (`pending`, `on`, `off`, `denied`, `unsupported`), and the setup's state.
+pub struct DeviceSetupView {
+  pub supported : Bool
+  pub bluetooth : String
+  pub state : SetupState
+}
+
+// Whose a record is (the native store's index): the workspace, the account and its audience.
+#derive(Eq)
+struct DsOwner {
+  ws : String
+  account : String
+  audience : String
+}
+
+enum DsCall {
+  // (the round the answer is for)
+  Start(Int)
+  Next(Int)
+  Quiet(Int, String)
+  Connect(Int)
+  Info(Int)
+  Notify(Int, String, Bool)
+  // (a record job's answer: the job, its stage)
+  Rec(Int, Int)
+  // (a reconcile pass's page of pending records: its account and workspace)
+  Recon(String)
+  // (an answer nothing waits on)
+  Done
+}
+
+enum DsReq {
+  // (setup, its workspace, attempt, name)
+  Token(Int, String, Int, String)
+  // (setup, its workspace, attempt, the token's device, token, connect URL)
+  Key(Int, String, Int, String, String, String)
+  // (setup, try)
+  Watch(Int, Int)
+  // (the revocation's record job; whether it is the key's delete)
+  Revoke(Int, Bool)
+  // (a reconcile pass, the record of its page read on the server)
+  Recon(String, Int)
+  Quiet
+}
+
+enum RecJob {
+  // (owner, record; the setup and attempt told when it is written, -1 none)
+  Put(DsOwner, json::Json, Int, Int)
+  // (owner, device)
+  Confirm(DsOwner, String)
+  // (owner, credentials; the Settings removal told when it settles, -1 none)
+  Revoke(DsOwner, DeviceCredentials, Int)
+  // (a Comma device removed in Settings › Devices: owner, device, its removal; its record read first)
+  Forget(DsOwner, String, Int)
+  // (a reconcile pass's revocation: owner, the record as the pass read it; read again first, revoked only if unchanged)
+  Clean(DsOwner, json::Json)
+}
+
+// A reconcile pass: whose records, the page read, the next one to settle.
+struct DsRecon {
+  owner : DsOwner
+  rows : Array[json::Json]
+  mut at : Int
+}
+
+struct DeviceSetupState {
+  mut supported : Bool
+  mut bluetooth : String
+  // (the setup under way (0 none), its round, its owner; a start that could not start (its workspace asked))
+  mut setup : Int
+  mut round : Int
+  mut owner : DsOwner
+  mut unstarted : Option[String]
+  mut flow : SetupFlow
+  pages : WifiPages
+  calls : Map[Int, DsCall]
+  mut timer : Option[Int]
+  mut watch : Option[Int]
+  mut watching : String
+  mut reading : Bool
+  // (the record jobs waiting, the one under way (its number), its deletes still out and whether one failed)
+  jobs : Array[RecJob]
+  mut job : Option[(Int, RecJob)]
+  mut job_left : Int
+  mut job_bad : Bool
+  // (the reconcile passes under way, by account and workspace)
+  recons : Map[String, DsRecon]
+  mut ver : Int
+}
+
+fn new_device_setup() -> DeviceSetupState {
+  DeviceSetupState::{
+    supported: false,
+    bluetooth: "pending",
+    setup: 0,
+    round: 0,
+    owner: DsOwner::{ ws: "", account: "", audience: "" },
+    unstarted: None,
+    flow: SetupFlow::new(),
+    pages: WifiPages::new(),
+    calls: Map::new(),
+    timer: None,
+    watch: None,
+    watching: "",
+    reading: false,
+    jobs: [],
+    job: None,
+    job_left: 0,
+    job_bad: false,
+    recons: Map::new(),
+    ver: 0,
+  }
+}
+
+pub fn Core::device_setup(self : Core) -> DeviceSetupView {
+  DeviceSetupView::{ supported: self.dsetup.supported, bluetooth: self.dsetup.bluetooth, state: self.dsetup.flow.state }
+}
+
+pub fn Core::version_device_setup(self : Core) -> Int {
+  self.dsetup.ver
+}
+
+fn Core::ds_start(self : Core, asked : String) -> Unit {
+  let x = self.dsetup
+  // (a setup that never reached the host has nothing there to stop)
+  if x.unstarted is None {
+    self.ds_send(SetupEvent::Cancel)
+  }
+  let ws = if asked == "" { self.current_workspace().unwrap_or("") } else { asked }
+  x.setup = self.fresh_id()
+  x.flow = SetupFlow::new()
+  x.pages.reset()
+  x.reading = false
+  match self.lease() {
+    Some(l) if x.supported && ws != "" => {
+      x.unstarted = None
+      x.owner = DsOwner::{ ws, account: self.user_id(), audience: l.audience }
+      let fx = x.flow.start()
+      self.ds_run(fx)
+    }
+    _ => {
+      // (`deviceSetup.start` refused: said as the wizard says a failed call, and tried again by Retry)
+      x.unstarted = Some(asked)
+      x.flow.state = SetupState::Failed(if x.supported { "network" } else { "bluetooth" })
+      x.ver = x.ver + 1
+    }
+  }
+}
+
+fn Core::on_device_setup_cmd(self : Core, cmd : DeviceSetupCmd) -> Unit {
+  let x = self.dsetup
+  match cmd {
+    DeviceSetupCmd::Supported(on) => {
+      x.supported = on
+      x.ver = x.ver + 1
+    }
+    DeviceSetupCmd::Start(ws) => self.ds_start(ws)
+    DeviceSetupCmd::Pick(id) => self.ds_send(SetupEvent::Pick(id))
+    DeviceSetupCmd::Rename(n) => self.ds_send(SetupEvent::Rename(n))
+    DeviceSetupCmd::Join(ssid, pw) => self.ds_send(SetupEvent::Join(ssid, pw))
+    DeviceSetupCmd::Rescan => self.ds_send(SetupEvent::Rescan)
+    DeviceSetupCmd::Cancel => self.ds_send(SetupEvent::Cancel)
+    DeviceSetupCmd::Retry =>
+      match x.unstarted {
+        Some(ws) => self.ds_start(ws)
+        None => self.ds_send(SetupEvent::Retry)
+      }
+  }
+}
+
+// (the lease closed or another account: the setup under way is cancelled)
+fn Core::device_setup_cancel(self : Core) -> Unit {
+  self.dsetup.recons.clear()
+  self.ds_send(SetupEvent::Cancel)
+}
+
+fn Core::ds_send(self : Core, e : SetupEvent) -> Unit {
+  let x = self.dsetup
+  if x.setup == 0 {
+    return
+  }
+  if x.unstarted is Some(_) {
+    // (never started: a cancel only ends it, with nothing sent to the host)
+    if e is SetupEvent::Cancel {
+      x.unstarted = None
+      x.flow.state = SetupState::Cancelled
+      x.ver = x.ver + 1
+    }
+    return
+  }
+  let fx = self.dsetup.flow.handle(e)
+  self.ds_run(fx)
+}
+
+fn Core::ds_run(self : Core, fx : Array[SetupEffect]) -> Unit {
+  self.dsetup.ver = self.dsetup.ver + 1
+  for e in fx {
+    self.ds_effect(e)
+  }
+}
+
+// One call to the host's Bluetooth, of the setup under way, as `owner`'s (its own by default). Sent whether or not a
+// session is open now: a setup's own stop and disconnect reach the host after a sign-out (the host holds the gate).
+fn Core::ds_call(self : Core, op : String, fields : Array[(String, json::Json)], why : DsCall, owner? : DsOwner) -> Unit {
+  let x = self.dsetup
+  let o = owner.unwrap_or(x.owner)
+  let s = comma_protocol::jstr
+  let all = [("session", s(x.setup.to_string())), ("audience", s(o.audience)), ("account", s(o.account)), ("workspace", s(o.ws))]
+  for f in fields {
+    all.push(f)
+  }
+  let id = self.fresh_id()
+  x.calls.set(id, why)
+  self.emit(Effect::DeviceSetup(id, op, comma_protocol::encode(comma_protocol::jobj(all))))
+}
+
+fn Core::ds_record(self : Core, c : DeviceCredentials, name : String, revoking : Bool) -> json::Json {
+  let s = comma_protocol::jstr
+  let f = [
+    ("deviceId", s(c.device_id)),
+    ("connectorToken", s(c.connector_token)),
+    ("voiceKeyId", s(c.voice_key_id)),
+    ("name", s(name)),
+    ("createdAt", comma_protocol::jint(if revoking { 0L } else { self.now })),
+    ("confirmed", json::Json::Bool(false)),
+  ]
+  if revoking {
+    f.push(("revoking", json::Json::Bool(true)))
+  }
+  comma_protocol::jobj(f)
+}
+
+fn Core::ds_request(self : Core, method : String, path : String, body : Option[json::Json], req : DsReq) -> Bool {
+  self.api_request_within(method, path, body, Pending::DeviceSetup(self.lease_gen(), req), comma_protocol::CONNECTOR_TIMEOUT_MS).is_some()
+}
+
+// (a new round: the reader of the one before ends, its answers dropped)
+fn Core::ds_new_round(self : Core) -> Unit {
+  self.dsetup.round = self.fresh_id()
+  self.dsetup.reading = false
+}
+
+fn Core::ds_effect(self : Core, e : SetupEffect) -> Unit {
+  let x = self.dsetup
+  let s = comma_protocol::jstr
+  match e {
+    SetupEffect::Scan => {
+      self.ds_new_round()
+      self.ds_call("start", [], DsCall::Start(x.round))
+    }
+    SetupEffect::StopScan => self.ds_call("stopScan", [], DsCall::Done)
+    SetupEffect::Connect(d) => self.ds_call("connect", [("peripheral", s(d.id))], DsCall::Connect(x.round))
+    SetupEffect::Pair => self.ds_call("read", [("characteristic", s(GATT_INFO))], DsCall::Info(x.round))
+    SetupEffect::ScanWifi => {
+      x.pages.reset()
+      self.ds_call("write", [("characteristic", s(GATT_WIFI_SCAN)), ("value", s("{}"))], DsCall::Quiet(x.round, "scan_failed"))
+    }
+    SetupEffect::JoinWifi(net, password) =>
+      match wifi_json(net, password) {
+        Some(v) => self.ds_call("write", [("characteristic", s(GATT_WIFI_CREDENTIALS)), ("value", s(v))], DsCall::Quiet(x.round, "disconnected"))
+        None => self.ds_send(SetupEvent::Fail("disconnected", None))
+      }
+    SetupEffect::Mint(name, attempt) => {
+      let ws = x.owner.ws
+      let body = comma_protocol::jobj([("name", s(name)), ("registration_expires_in_seconds", comma_protocol::jint(DS_REGISTRATION_S))])
+      if !self.ds_request("POST", comma_protocol::connector_token_path(ws), Some(body), DsReq::Token(x.setup, ws, attempt, name)) {
+        self.ds_send(SetupEvent::Fail("server", Some(attempt)))
+      }
+    }
+    SetupEffect::Remember(c, name, attempt) => self.ds_job(RecJob::Put(x.owner, self.ds_record(c, name, false), x.setup, attempt))
+    SetupEffect::Write(c, name) =>
+      match credentials_json(c, x.owner.ws, name) {
+        Some(v) => self.ds_call("write", [("characteristic", s(GATT_CREDENTIALS)), ("value", s(v))], DsCall::Quiet(x.round, "rejected"))
+        None => self.ds_send(SetupEvent::Fail("rejected", None))
+      }
+    SetupEffect::Revoke(c) => self.ds_job(RecJob::Revoke(x.owner, c, -1))
+    SetupEffect::Confirm(id) => self.ds_job(RecJob::Confirm(x.owner, id))
+    SetupEffect::Watch(id) => {
+      x.watching = id
+      self.ds_watch(0)
+    }
+    SetupEffect::StopWatching => {
+      x.watching = ""
+      match x.watch {
+        Some(t) => self.cancel_timer(t)
+        None => ()
+      }
+      x.watch = None
+      for id in self.pending.keys() {
+        match self.pending.get(id) {
+          Some(Pending::DeviceSetup(_, DsReq::Watch(_, _))) => self.cancel_request(id)
+          _ => ()
+        }
+      }
+    }
+    SetupEffect::Disconnect => {
+      // (its reader ends with it, as `controller.ts` closes the events' scope)
+      self.ds_new_round()
+      self.ds_call("disconnect", [], DsCall::Done)
+    }
+    SetupEffect::RenameDevice(id, name) => {
+      let _ = self.ds_request("PUT", comma_protocol::device_path(x.owner.ws, id), Some(comma_protocol::device_rename_body(name)), DsReq::Quiet)
+    }
+    SetupEffect::Arm(t, gen) => {
+      match x.timer {
+        Some(old) => self.cancel_timer(old)
+        None => ()
+      }
+      x.timer = Some(self.set_timer(Timer::DeviceSetup(x.setup, t, gen), setup_timeout(t)))
+    }
+  }
+}
+
+fn Core::ds_watch(self : Core, tries : Int) -> Unit {
+  let x = self.dsetup
+  if x.watching == "" || tries >= DS_WATCH_TRIES {
+    return
+  }
+  let _ = self.ds_request("GET", comma_protocol::device_path(x.owner.ws, x.watching), None, DsReq::Watch(x.setup, tries))
+}
+
+fn Core::on_device_setup_timer(self : Core, setup : Int, t : SetupTimer, gen : Int) -> Unit {
+  if setup == self.dsetup.setup {
+    self.dsetup.timer = None
+    self.ds_send(SetupEvent::Timeout(t, gen))
+  }
+}
+
+fn Core::on_device_setup_watch_timer(self : Core, setup : Int, tries : Int) -> Unit {
+  if setup == self.dsetup.setup {
+    self.dsetup.watch = None
+    self.ds_watch(tries)
+  }
+}
+
+fn Core::on_device_setup_done(self : Core, id : Int, r : Result[String, String]) -> Unit {
+  match self.dsetup.calls.get(id) {
+    Some(why) => {
+      self.dsetup.calls.remove(id)
+      self.ds_answered(why, r)
+    }
+    None => ()
+  }
+}
+
+fn ds_parse(r : Result[String, String]) -> Option[json::Json] {
+  match r {
+    Ok(t) =>
+      match json::parse(t) {
+        Ok(v) => Some(v)
+        Err(_) => None
+      }
+    Err(_) => None
+  }
+}
+
+fn ds_str(v : json::Json, k : String) -> String {
+  match v.get(k) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+// (`infoSchema`: mac 1..64, name 1..63 (UTF-16 units), model and fw_version strings where said, provisioned a Bool)
+fn ds_info_name(v : json::Json) -> String {
+  let optional_str = fn(k : String) { match v.get(k) { None | Some(json::Json::Str(_)) => true; _ => false } }
+  let mac = comma_protocol::utf16_length(ds_str(v, "mac"))
+  let name = ds_str(v, "name")
+  let n = comma_protocol::utf16_length(name)
+  if mac < 1 || mac > 64 || n < 1 || n > 63 || !optional_str("model") || !optional_str("fw_version") || !(v.get("provisioned") is Some(json::Json::Bool(_))) {
+    return ""
+  }
+  name
+}
+
+fn Core::ds_answered(self : Core, why : DsCall, r : Result[String, String]) -> Unit {
+  let x = self.dsetup
+  let mine = fn(n : Int) { n == x.round && x.setup != 0 }
+  let failed = r is Err(_)
+  match why {
+    DsCall::Done => ()
+    DsCall::Rec(job, stage) => self.ds_job_answered(job, stage, r)
+    DsCall::Recon(key) => self.ds_recon_read(key, r)
+    DsCall::Start(n) if mine(n) => if failed { self.ds_send(SetupEvent::Fail("bluetooth", None)) } else { self.ds_next() }
+    DsCall::Next(n) if mine(n) => {
+      x.reading = false
+      // (an event out of shape is passed over; the reader failing is the link lost)
+      if failed {
+        self.ds_send(SetupEvent::Lost)
+      } else {
+        match ds_parse(r) {
+          Some(v) => self.ds_notification(v)
+          None => ()
+        }
+        self.ds_next()
+      }
+    }
+    DsCall::Quiet(n, problem) if mine(n) && failed => self.ds_send(SetupEvent::Fail(problem, None))
+    DsCall::Connect(n) if mine(n) => self.ds_send(if failed { SetupEvent::Fail("connect_failed", None) } else { SetupEvent::Connected })
+    DsCall::Info(n) if mine(n) => {
+      let name = match ds_parse(r) {
+        Some(json::Json::Str(t)) => match json::parse(t) { Ok(v) => ds_info_name(v); Err(_) => "" }
+        _ => ""
+      }
+      if name == "" {
+        return self.ds_send(SetupEvent::Fail("pairing_failed", None))
+      }
+      self.ds_call("notify", [("characteristic", comma_protocol::jstr(GATT_STATUS))], DsCall::Notify(n, name, false))
+    }
+    DsCall::Notify(n, name, second) if mine(n) =>
+      if failed {
+        self.ds_send(SetupEvent::Fail("pairing_failed", None))
+      } else if !second {
+        self.ds_call("notify", [("characteristic", comma_protocol::jstr(GATT_WIFI_SCAN))], DsCall::Notify(n, name, true))
+      } else {
+        self.ds_send(SetupEvent::Paired(name))
+      }
+    _ => ()
+  }
+}
+
+fn Core::ds_next(self : Core) -> Unit {
+  let x = self.dsetup
+  let live = match x.flow.state {
+    SetupState::Idle | SetupState::Done(_, _, _) | SetupState::Failed(_) | SetupState::Cancelled => false
+    _ => true
+  }
+  if x.reading || x.setup == 0 || !live {
+    return
+  }
+  x.reading = true
+  self.ds_call("next", [], DsCall::Next(x.round))
+}
+
+// One event of the host's Bluetooth (`notification`).
+fn Core::ds_notification(self : Core, v : json::Json) -> Unit {
+  let x = self.dsetup
+  match ds_str(v, "type") {
+    "state" => {
+      x.bluetooth = if ds_str(v, "state") == "" { "pending" } else { ds_str(v, "state") }
+      x.ver = x.ver + 1
+    }
+    "found" => {
+      let id = ds_str(v, "peripheral")
+      let bytes : Array[Int] = []
+      match v.get("manufacturer") {
+        Some(json::Json::Array(xs)) => {
+          for b in xs {
+            match b {
+              json::Json::Int(i) if i >= 0L && i <= 255L => bytes.push(i.to_int())
+              _ => return
+            }
+          }
+        }
+        _ => ()
+      }
+      let rssi = match v.get("rssi") {
+        Some(json::Json::Int(i)) => i.to_int()
+        Some(json::Json::Float(f)) => f.to_int()
+        _ => -100
+      }
+      let name = match setup_advertisement(bytes) {
+        Some((n, _)) => n
+        None => if ds_str(v, "name").starts_with("Comma-") { ds_str(v, "name") } else { "" }
+      }
+      if id != "" && name != "" {
+        self.ds_send(SetupEvent::Found(FoundDevice::{ id, name, rssi }))
+      }
+    }
+    "lost" => self.ds_send(SetupEvent::Lost)
+    "value" => {
+      let raw = ds_str(v, "value")
+      if raw == "" || raw.length() > 4096 {
+        return
+      }
+      let value = match json::parse(raw) {
+        Ok(j) => j
+        Err(_) => return
+      }
+      let ch = ds_str(v, "characteristic")
+      if ch == GATT_STATUS {
+        // (`statusSchema`: state a string; ssid and error strings where said)
+        let opt = fn(k : String) { match value.get(k) { None | Some(json::Json::Str(_)) => true; _ => false } }
+        match value.get("state") {
+          Some(json::Json::Str(st)) if opt("ssid") && opt("error") => self.ds_send(SetupEvent::Status(DeviceStatus::{ state: st, ssid: ds_str(value, "ssid"), error: ds_str(value, "error") }))
+          _ => ()
+        }
+      } else if ch == GATT_WIFI_SCAN {
+        match x.pages.accept(value) {
+          Some(Ok(nets)) => self.ds_send(SetupEvent::Networks(nets))
+          Some(Err(_)) => self.ds_send(SetupEvent::ScanFailed)
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+// --- The records, one job at a time -------------------------------------------------------------------------------
+
+fn Core::ds_job(self : Core, j : RecJob) -> Unit {
+  self.dsetup.jobs.push(j)
+  if self.dsetup.job is None {
+    self.ds_job_next()
+  }
+}
+
+fn Core::ds_job_next(self : Core) -> Unit {
+  let x = self.dsetup
+  if x.jobs.length() == 0 {
+    x.job = None
+    return
+  }
+  let j = x.jobs[0]
+  let rest : Array[RecJob] = []
+  for i in 1..<x.jobs.length() {
+    rest.push(x.jobs[i])
+  }
+  x.jobs.clear()
+  for r in rest {
+    x.jobs.push(r)
+  }
+  let n = self.fresh_id()
+  x.job = Some((n, j))
+  let s = comma_protocol::jstr
+  match j {
+    RecJob::Put(o, rec, _, _) => self.ds_call("put", [("record", rec)], DsCall::Rec(n, 0), owner=o)
+    RecJob::Confirm(o, device) => self.ds_call("records", [("deviceId", s(device))], DsCall::Rec(n, 0), owner=o)
+    // (marked first: a retry finds it even if this app ends before the deletes)
+    RecJob::Revoke(o, c, _) => self.ds_call("put", [("record", self.ds_record(c, c.device_id, true))], DsCall::Rec(n, 0), owner=o)
+    RecJob::Forget(o, device, _) => self.ds_call("records", [("deviceId", s(device))], DsCall::Rec(n, 0), owner=o)
+    RecJob::Clean(o, row) => self.ds_call("records", [("deviceId", s(ds_str(row, "deviceId")))], DsCall::Rec(n, 0), owner=o)
+  }
+}
+
+// (the account signed in now is the one `o` is)
+fn Core::ds_still(self : Core, o : DsOwner) -> Bool {
+  match self.lease() {
+    Some(l) => l.audience == o.audience && self.user_id() == o.account
+    None => false
+  }
+}
+
+// (a job for `device` of `o` waiting or under way: a reconcile pass adds none beside it)
+fn Core::ds_job_for(self : Core, o : DsOwner, device : String) -> Bool {
+  let x = self.dsetup
+  let about = fn(j : RecJob) {
+    match j {
+      RecJob::Confirm(jo, d) => jo == o && d == device
+      RecJob::Forget(jo, d, _) => jo == o && d == device
+      RecJob::Clean(jo, row) => jo == o && ds_str(row, "deviceId") == device
+      RecJob::Revoke(jo, c, _) => jo == o && c.device_id == device
+      RecJob::Put(jo, rec, _, _) => jo == o && ds_str(rec, "deviceId") == device
+    }
+  }
+  match x.job {
+    Some((_, j)) if about(j) => return true
+    _ => ()
+  }
+  for j in x.jobs {
+    if about(j) {
+      return true
+    }
+  }
+  false
+}
+
+// (a removal's revocation settled: Settings › Devices goes on with it, or says it failed)
+fn Core::ds_forget_settled(self : Core, op : Int, o : DsOwner, device : String, ok : Bool) -> Unit {
+  self.ds_job_done()
+  if op >= 0 {
+    self.sdev_forget_settled(op, o.ws, device, ok)
+  }
+}
+
+fn Core::ds_job_done(self : Core) -> Unit {
+  self.dsetup.job = None
+  self.ds_job_next()
+}
+
+fn Core::ds_job_answered(self : Core, n : Int, stage : Int, r : Result[String, String]) -> Unit {
+  let x = self.dsetup
+  let j = match x.job {
+    Some((m, j)) if m == n => j
+    _ => return
+  }
+  match (j, stage) {
+    (RecJob::Put(_, _, setup, attempt), _) => {
+      if attempt >= 0 && setup == x.setup {
+        self.ds_send(if r is Err(_) { SetupEvent::Fail("storage", Some(attempt)) } else { SetupEvent::Remembered(attempt) })
+      }
+      self.ds_job_done()
+    }
+    (RecJob::Confirm(o, device), 0) => {
+      // (written back only as it was read, for the account that is still signed in)
+      let same = self.ds_still(o)
+      match ds_parse(r) {
+        Some(json::Json::Array(rows)) if same && rows.length() > 0 && ds_str(rows[0], "deviceId") == device && !(rows[0].get("revoking") is Some(json::Json::Bool(true))) =>
+          self.ds_call("put", [("record", ds_confirmed(rows[0]))], DsCall::Rec(n, 1), owner=o)
+        _ => self.ds_job_done()
+      }
+    }
+    (RecJob::Forget(o, device, op), 0) =>
+      // (a store that cannot be read fails the removal; no record kept here lets it go on; one kept is revoked first)
+      match ds_parse(r) {
+        Some(json::Json::Array(rows)) if rows.length() == 0 => self.ds_forget_settled(op, o, device, true)
+        Some(json::Json::Array(rows)) if ds_kept(rows[0]) && ds_str(rows[0], "deviceId") == device => {
+          x.job = Some((n, RecJob::Revoke(o, ds_kept_credentials(rows[0]), op)))
+          self.ds_call("put", [("record", self.ds_record(ds_kept_credentials(rows[0]), device, true))], DsCall::Rec(n, 0), owner=o)
+        }
+        _ => self.ds_forget_settled(op, o, device, false)
+      }
+    (RecJob::Clean(o, seen), 0) =>
+      // (gone, confirmed or replaced since the pass read it, a removal's or a setup's meanwhile: left alone)
+      match ds_parse(r) {
+        Some(json::Json::Array(rows)) if rows.length() > 0 && ds_kept(rows[0]) && ds_same_kept(rows[0], seen) && rows[0].get("confirmed") is Some(json::Json::Bool(false)) => {
+          let c = ds_kept_credentials(rows[0])
+          x.job = Some((n, RecJob::Revoke(o, c, -1)))
+          self.ds_call("put", [("record", self.ds_record(c, c.device_id, true))], DsCall::Rec(n, 0), owner=o)
+        }
+        _ => self.ds_job_done()
+      }
+    (RecJob::Revoke(o, c, op), 0) => {
+      // (the mark written, or not: the deletes go either way, as `revoke` ignores it; but only for the account that
+      // minted them: another, or none, deletes nothing and the marked record is left for a later retry. A removal's
+      // goes on only once its mark is written)
+      if !self.ds_still(o) || (op >= 0 && r is Err(_)) {
+        return self.ds_forget_settled(op, o, c.device_id, false)
+      }
+      let a = self.ds_request("DELETE", comma_protocol::connector_token_path(o.ws), Some(comma_protocol::connector_token_revoke_body(c.connector_token)), DsReq::Revoke(n, false))
+      let b = self.ds_request("DELETE", comma_protocol::voice_key_path(o.ws, c.voice_key_id), None, DsReq::Revoke(n, true))
+      x.job_left = (if a { 1 } else { 0 }) + (if b { 1 } else { 0 })
+      x.job_bad = !a || !b
+      if x.job_left == 0 {
+        self.ds_forget_settled(op, o, c.device_id, false)
+      }
+    }
+    (RecJob::Revoke(o, c, op), 1) => {
+      if !x.job_bad {
+        self.ds_call("remove", [("deviceId", comma_protocol::jstr(c.device_id))], DsCall::Rec(n, 2), owner=o)
+      } else {
+        // (the record stays, marked, for a retry)
+        self.ds_forget_settled(op, o, c.device_id, false)
+      }
+    }
+    (RecJob::Revoke(o, c, op), 2) => self.ds_forget_settled(op, o, c.device_id, r is Ok(_))
+    _ => self.ds_job_done()
+  }
+}
+
+fn Core::on_device_setup_http(self : Core, gen : Int, req : DsReq, r : HttpResult, timed_out : Bool) -> Unit {
+  let x = self.dsetup
+  match req {
+    DsReq::Quiet => ()
+    DsReq::Token(n, ws, attempt, name) =>
+      self.on_product(gen, r, timed_out, fn(v : json::Json) {
+        match comma_protocol::decode_connector_token(v, "$") {
+          Ok(t) =>
+            match (t.device_id, t.connect_url) {
+              (Some(d), Some(u)) if d != "" && (u.starts_with("ws://") || u.starts_with("wss://")) && u.length() > 6 => {
+                let suffix = " (" + d + ")"
+                let keep = if 80 - suffix.length() > 0 { 80 - suffix.length() } else { 0 }
+                let base = name.trim().to_string()
+                let key_name = (if base.length() > keep { base.view(0, keep).trim().to_string() } else { base }) + suffix
+                // (a setup that ended meanwhile mints no key: its token goes)
+                if n != x.setup || !self.ds_request("POST", comma_protocol::voice_keys_path(ws), Some(comma_protocol::jobj([("name", comma_protocol::jstr(key_name))])), DsReq::Key(n, ws, attempt, d, t.token, u)) {
+                  self.ds_revoke_token(ws, t.token)
+                  self.ds_mint_failed(n, attempt)
+                }
+              }
+              _ => {
+                self.ds_revoke_token(ws, t.token)
+                self.ds_mint_failed(n, attempt)
+              }
+            }
+          Err(_) => self.ds_mint_failed(n, attempt)
+        }
+      }, fn(_e : comma_protocol::ApiError) { self.ds_mint_failed(n, attempt) })
+    DsReq::Key(n, ws, attempt, device, token, url) =>
+      self.on_product(gen, r, timed_out, fn(v : json::Json) {
+        match comma_protocol::decode_voice_key_created(v, "$") {
+          Ok(k) =>
+            match device_voice_server(k.readiness_url) {
+              Some((server, group)) => {
+                let c = DeviceCredentials::{ device_id: device, connector_token: token, connect_url: url, voice_key_id: k.key_id, voice_key: k.key, voice_server: server, voice_group: group }
+                // (late or another setup's: revoked where they were minted)
+                if n == x.setup {
+                  self.ds_send(SetupEvent::Minted(c, attempt))
+                } else {
+                  self.ds_job(RecJob::Revoke(DsOwner::{ ..x.owner, ws: ws }, c, -1))
+                }
+              }
+              None => {
+                let _ = self.ds_request("DELETE", comma_protocol::voice_key_path(ws, k.key_id), None, DsReq::Quiet)
+                self.ds_revoke_token(ws, token)
+                self.ds_mint_failed(n, attempt)
+              }
+            }
+          Err(_) => {
+            self.ds_revoke_token(ws, token)
+            self.ds_mint_failed(n, attempt)
+          }
+        }
+      }, fn(_e : comma_protocol::ApiError) {
+        self.ds_revoke_token(ws, token)
+        self.ds_mint_failed(n, attempt)
+      })
+    DsReq::Watch(n, tries) => {
+      if n != x.setup || x.watching == "" {
+        return
+      }
+      let mut online = false
+      self.on_product(gen, r, timed_out, fn(v : json::Json) {
+        match comma_protocol::decode_device_record(v, "$") {
+          Ok(d) => online = d.connected
+          Err(_) => ()
+        }
+      }, fn(_e : comma_protocol::ApiError) { () })
+      if online {
+        self.ds_send(SetupEvent::Online)
+      } else if tries + 1 < DS_WATCH_TRIES {
+        x.watch = Some(self.set_timer(Timer::DeviceSetupWatch(n, tries + 1), DS_WATCH_MS))
+      }
+    }
+    DsReq::Revoke(job, key) => {
+      match x.job {
+        Some((m, _)) if m == job => ()
+        _ => return
+      }
+      // (a voice key already gone is no failure: `deleteVoiceKey`; a token's revocation answers 200 even for one unknown,
+      // so its 404 is one)
+      let ok = gen == self.lease_gen() && (match self.product_answer(r, timed_out, false) {
+        Ok(_) => true
+        Err(e) => key && e.status == Some(404)
+      })
+      x.job_bad = x.job_bad || !ok
+      x.job_left = x.job_left - 1
+      if x.job_left <= 0 {
+        self.ds_job_answered(job, 1, Ok("null"))
+      }
+    }
+    DsReq::Recon(key, i) => {
+      let run = match x.recons.get(key) {
+        Some(run) if i < run.rows.length() => run
+        _ => return
+      }
+      // (1 seen online or reporting itself, 2 absent or never connected, 0 any other answer: the pass ends)
+      let mut seen = 0
+      self.on_product(gen, r, timed_out, fn(v : json::Json) {
+        match comma_protocol::decode_device_record(v, "$") {
+          Ok(d) => seen = if d.connected || v.get("system_info") is Some(json::Json::Object(_)) { 1 } else { 2 }
+          Err(_) => ()
+        }
+      }, fn(e : comma_protocol::ApiError) { if e.status == Some(404) { seen = 2 } })
+      let row = run.rows[i]
+      if seen == 0 {
+        x.recons.remove(key)
+        return
+      }
+      if self.ds_job_for(run.owner, ds_str(row, "deviceId")) {
+        // (a removal or another job of it came meanwhile: left to it)
+        ()
+      } else if seen == 1 {
+        // (read again when its turn comes: a record removed or being revoked meanwhile is not written back)
+        self.ds_job(RecJob::Confirm(run.owner, ds_str(row, "deviceId")))
+      } else if self.now - ds_created_at(row) > DS_RECON_STALE_MS {
+        self.ds_job(RecJob::Clean(run.owner, row))
+      }
+      self.ds_recon_next(key)
+    }
+  }
+}
+
+// --- Reconcile and remove -----------------------------------------------------------------------------------------
+
+///|
+/// Settles the records this app kept for the account signed in and `ws` and still pending (`reconcile`): asked when
+/// Settings › Devices reads its first page. A pass under way for them is not started again.
+fn Core::device_setup_reconcile(self : Core, ws : String) -> Unit {
+  let x = self.dsetup
+  let l = match self.lease() {
+    Some(l) => l
+    None => return
+  }
+  if !x.supported || ws == "" {
+    return
+  }
+  let o = DsOwner::{ ws, account: self.user_id(), audience: l.audience }
+  let key = o.account + "/" + ws
+  if x.recons.get(key) is Some(_) {
+    return
+  }
+  x.recons.set(key, DsRecon::{ owner: o, rows: [], at: 0 })
+  self.ds_call("records", [("pending", json::Json::Bool(true)), ("limit", comma_protocol::jint(DS_RECON_PAGE.to_int64()))], DsCall::Recon(key), owner=o)
+}
+
+///|
+/// Whether a Comma device's removal in Settings › Devices goes through `device_setup_forget` first: where this app keeps
+/// records (Bluetooth setup) and a session is open.
+fn Core::device_setup_forgets(self : Core) -> Bool {
+  self.dsetup.supported && self.lease() is Some(_)
+}
+
+///|
+/// A Comma device removed in Settings › Devices (`deviceSetup.remove`), before the server is asked: the record this app
+/// kept for it in `ws` read; one kept is marked, its token and key revoked and the record removed. Settings › Devices
+/// hears how it settled (`sdev_forget_settled`, removal `op`): a store that cannot be read, a mark not written or a
+/// revocation refused fail it (the mark kept for a later pass).
+fn Core::device_setup_forget(self : Core, ws : String, device : String, op : Int) -> Unit {
+  let l = match self.lease() {
+    Some(l) => l
+    None => return
+  }
+  self.ds_job(RecJob::Forget(DsOwner::{ ws, account: self.user_id(), audience: l.audience }, device, op))
+}
+
+fn Core::ds_recon_read(self : Core, key : String, r : Result[String, String]) -> Unit {
+  let x = self.dsetup
+  let run = match x.recons.get(key) {
+    Some(run) => run
+    None => return
+  }
+  match ds_parse(r) {
+    Some(json::Json::Array(rows)) if rows.length() <= DS_RECON_PAGE => {
+      for v in rows {
+        // (`recordSchema` refuses the page: the pass ends)
+        if !ds_kept(v) {
+          x.recons.remove(key)
+          return
+        }
+      }
+      for v in rows {
+        run.rows.push(v)
+      }
+      self.ds_recon_next(key)
+    }
+    _ => x.recons.remove(key)
+  }
+}
+
+// The pass's next record: a marked one revoked, one of the setup under way in its workspace passed over, another read
+// on the server.
+fn Core::ds_recon_next(self : Core, key : String) -> Unit {
+  let x = self.dsetup
+  let run = match x.recons.get(key) {
+    Some(run) => run
+    None => return
+  }
+  while run.at < run.rows.length() {
+    let i = run.at
+    let row = run.rows[i]
+    run.at = i + 1
+    // (one with a job of its own already, from this app's setup, a removal or a pass before: left to it)
+    if self.ds_job_for(run.owner, ds_str(row, "deviceId")) {
+      continue
+    }
+    if row.get("revoking") is Some(json::Json::Bool(true)) {
+      self.ds_job(RecJob::Clean(run.owner, row))
+      continue
+    }
+    let setting_up = match x.flow.state {
+      SetupState::Setup(_, _, _, _, _) => x.setup != 0 && x.owner.ws == run.owner.ws
+      _ => false
+    }
+    if setting_up {
+      continue
+    }
+    if self.ds_request("GET", comma_protocol::device_path(run.owner.ws, ds_str(row, "deviceId")), None, DsReq::Recon(key, i)) {
+      return
+    }
+    break
+  }
+  x.recons.remove(key)
+}
+
+// (`recordSchema`: the device, token and key ids, a name, when it was kept, whether confirmed, whether being revoked)
+fn ds_kept(v : json::Json) -> Bool {
+  let within = fn(k : String, lo : Int, hi : Int) {
+    match v.get(k) {
+      Some(json::Json::Str(s)) => {
+        let n = comma_protocol::utf16_length(s)
+        n >= lo && n <= hi
+      }
+      _ => false
+    }
+  }
+  let number = match v.get("createdAt") {
+    Some(json::Json::Int(_)) | Some(json::Json::Float(_)) => true
+    _ => false
+  }
+  let revoking = match v.get("revoking") {
+    None | Some(json::Json::Bool(_)) => true
+    _ => false
+  }
+  within("deviceId", 1, 160) && within("connectorToken", 1, 4096) && within("voiceKeyId", 1, 160) && within("name", 0, 200) && number && v.get("confirmed") is Some(json::Json::Bool(_)) && revoking
+}
+
+// (the same record: its device, token, key and when it was kept)
+fn ds_same_kept(a : json::Json, b : json::Json) -> Bool {
+  ds_str(a, "deviceId") == ds_str(b, "deviceId") && ds_str(a, "connectorToken") == ds_str(b, "connectorToken") && ds_str(a, "voiceKeyId") == ds_str(b, "voiceKeyId") && ds_created_at(a) == ds_created_at(b)
+}
+
+fn ds_kept_credentials(v : json::Json) -> DeviceCredentials {
+  DeviceCredentials::{ device_id: ds_str(v, "deviceId"), connector_token: ds_str(v, "connectorToken"), connect_url: "", voice_key_id: ds_str(v, "voiceKeyId"), voice_key: "", voice_server: "", voice_group: "" }
+}
+
+fn ds_created_at(v : json::Json) -> Int64 {
+  match v.get("createdAt") {
+    Some(json::Json::Int(i)) => i
+    Some(json::Json::Float(f)) => f.to_int64()
+    _ => 0L
+  }
+}
+
+// (a record written back confirmed: what it kept, as it was read)
+fn ds_confirmed(row : json::Json) -> json::Json {
+  let pairs : Array[(String, json::Json)] = []
+  for k in ["deviceId", "connectorToken", "voiceKeyId", "name", "createdAt"] {
+    match row.get(k) {
+      Some(v) => pairs.push((k, v))
+      None => ()
+    }
+  }
+  pairs.push(("confirmed", json::Json::Bool(true)))
+  comma_protocol::jobj(pairs)
+}
+
+fn Core::ds_revoke_token(self : Core, ws : String, token : String) -> Unit {
+  let _ = self.ds_request("DELETE", comma_protocol::connector_token_path(ws), Some(comma_protocol::connector_token_revoke_body(token)), DsReq::Quiet)
+}
+
+// (a mint's failure is its own setup's: an ended setup's never reaches the one after it)
+fn Core::ds_mint_failed(self : Core, setup : Int, attempt : Int) -> Unit {
+  if setup == self.dsetup.setup {
+    self.ds_send(SetupEvent::Fail("server", Some(attempt)))
+  }
+}
+
+///|
+/// The voice server and Group of a voice key's `readiness_url` (`https://host/v1/agent-groups/<group>/voice`): its
+/// origin, and the Group decoded from its path (its query and fragment no part of it).
+pub fn device_voice_server(readiness : String) -> Option[(String, String)] {
+  let scheme = if readiness.starts_with("https://") { 8 } else if readiness.starts_with("http://") { 7 } else { return None }
+  let mut end = readiness.length()
+  for i in scheme..<readiness.length() {
+    let c = readiness.code_unit_at(i)
+    if (c == 63 || c == 35) && end == readiness.length() {
+      end = i
+    }
+  }
+  let parts = readiness.view(scheme, end).to_string().split("/")
+  if parts.length() != 5 || parts[0] == "" || parts[1] != "v1" || parts[2] != "agent-groups" || parts[3] == "" || parts[4] != "voice" {
+    return None
+  }
+  Some((readiness.view(0, scheme).to_string() + parts[0], comma_protocol::percent_decode(parts[3], false)))
+}

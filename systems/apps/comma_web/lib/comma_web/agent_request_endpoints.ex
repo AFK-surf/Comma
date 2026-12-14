@@ -36,7 +36,7 @@ defmodule CommaWeb.AgentRequestEndpoints do
 
   alias SalixAgent.CapabilityRequests
 
-  @card_types ~w(oauth_authorization location computer_use_start plugin_install)
+  @card_types ~w(oauth_authorization location computer_use_start plugin_install task_create personal_im_send)
   @max_input_bytes 64 * 1024
 
   def list(conn, group_id, conversation_id) do
@@ -197,7 +197,7 @@ defmodule CommaWeb.AgentRequestEndpoints do
       with {:ok, tenant_id} <- scope(user, session, group_id, conversation_id),
            {:ok, request} <- CapabilityRequests.get(group_id, request_id, tenant_id),
            true <- shown_in?(request, conversation_id) || {:error, :not_found},
-           {:ok, declined} <- decline_request(request, group_id, tenant_id) do
+           {:ok, declined} <- decline_request(request, group_id, tenant_id, user, session) do
         end_login(group_id, conversation_id, request)
         json(conn, 200, project(declined))
       else
@@ -207,9 +207,42 @@ defmodule CommaWeb.AgentRequestEndpoints do
   end
 
   defp decline_request(
+         %{"request_type" => "personal_im_send", "request_id" => request_id} = request,
+         group_id,
+         tenant,
+         user,
+         session
+       ) do
+    send_spec = get_in(request, ["request_payload", "personal_im_send"]) || %{}
+    actor_principal = "comma_user|" <> user["id"]
+
+    with {:ok, _workspace} <- Comma.PersonalIM.authorize_sole_owner(user, session, group_id),
+         true <- send_spec["owner_principal"] == actor_principal || {:error, :forbidden},
+         {:ok, declined} <-
+           CapabilityRequests.decline_personal_im_send(group_id, request_id, tenant) do
+      case SalixAgent.PersonalIMSendPort.record_declined(
+             tenant,
+             group_id,
+             actor_principal,
+             Map.put(send_spec, "request_id", request_id)
+           ) do
+        :ok ->
+          :ok
+
+        {:error, reason} ->
+          Logger.error("personal_im_send declined audit failed: #{inspect(reason)}")
+      end
+
+      {:ok, declined}
+    end
+  end
+
+  defp decline_request(
          %{"request_type" => "location", "request_id" => request_id},
          group_id,
-         tenant
+         tenant,
+         _user,
+         _session
        ) do
     CapabilityRequests.share_location(
       group_id,
@@ -222,11 +255,22 @@ defmodule CommaWeb.AgentRequestEndpoints do
   defp decline_request(
          %{"request_type" => "plugin_install", "request_id" => request_id},
          group_id,
-         tenant
+         tenant,
+         _user,
+         _session
        ),
        do: CapabilityRequests.decline_plugin_install(group_id, request_id, tenant)
 
-  defp decline_request(%{"request_id" => request_id}, group_id, tenant),
+  defp decline_request(
+         %{"request_type" => "task_create", "request_id" => request_id},
+         group_id,
+         tenant,
+         _user,
+         _session
+       ),
+       do: CapabilityRequests.decline_task_create(group_id, request_id, tenant)
+
+  defp decline_request(%{"request_id" => request_id}, group_id, tenant, _user, _session),
     do: CapabilityRequests.decline_oauth_authorization(group_id, request_id, tenant)
 
   @doc "A person's device position, shared once for a location request."
@@ -305,6 +349,342 @@ defmodule CommaWeb.AgentRequestEndpoints do
 
   defp approved(%{"approved" => approved}) when is_boolean(approved), do: {:ok, approved}
   defp approved(_body), do: {:error, {:bad_request, "approved must be true or false"}}
+
+  @doc "A person completes a New task card after creating the Task, request, or collaborative Task."
+  def complete_task_create(conn, group_id, conversation_id, request_id) do
+    with_user(conn, fn user, session ->
+      with {:ok, tenant_id} <- scope(user, session, group_id, conversation_id),
+           {:ok, %{"status" => "pending", "request_type" => "task_create"} = request} <-
+             CapabilityRequests.get(group_id, request_id, tenant_id),
+           true <- shown_in?(request, conversation_id) || {:error, :not_found},
+           {:ok, completed} <-
+             CapabilityRequests.complete_task_create(
+               group_id,
+               request_id,
+               conn.body_params || %{},
+               tenant_id
+             ) do
+        json(conn, 200, project(completed))
+      else
+        {:ok, %{"request_type" => "task_create"}} ->
+          error(conn, {:error, {:conflict, :not_pending}})
+
+        {:ok, _other} ->
+          error(conn, {:error, :not_found})
+
+        error ->
+          error(conn, error)
+      end
+    end)
+  end
+
+  @doc """
+  Approves or declines a pending `personal_im_send` confirmation card.
+  Body: `%{"approved" => bool, "trust_target" => bool (optional), "content_sha256" => string (optional)}`.
+  """
+  def answer_personal_im_send(conn, group_id, conversation_id, request_id) do
+    with_user(conn, fn user, session ->
+      body = conn.body_params || %{}
+      actor_principal = "comma_user|" <> user["id"]
+
+      with {:ok, approved?} <- approved(body),
+           {:ok, trust_target?} <- optional_bool_param(body, "trust_target", false),
+           {:ok, tenant_id} <- scope(user, session, group_id, conversation_id),
+           {:ok, workspace} <- Comma.PersonalIM.authorize_sole_owner(user, session, group_id),
+           {:ok, %{"request_type" => "personal_im_send"} = request} <-
+             CapabilityRequests.get(group_id, request_id, tenant_id),
+           true <- shown_in?(request, conversation_id) || {:error, :not_found},
+           send_spec = get_in(request, ["request_payload", "personal_im_send"]) || %{},
+           true <- send_spec["owner_principal"] == actor_principal || {:error, :forbidden},
+           :ok <-
+             verify_client_digest(approved?, body["content_sha256"], send_spec["content_sha256"]) do
+        if approved? do
+          execute_approved_personal_im_send(
+            conn,
+            tenant_id,
+            group_id,
+            request_id,
+            workspace,
+            actor_principal,
+            send_spec,
+            trust_target?
+          )
+        else
+          case CapabilityRequests.decline_personal_im_send(group_id, request_id, tenant_id) do
+            {:ok, declined} ->
+              case SalixAgent.PersonalIMSendPort.record_declined(
+                     tenant_id,
+                     group_id,
+                     actor_principal,
+                     Map.put(send_spec, "request_id", request_id)
+                   ) do
+                :ok ->
+                  :ok
+
+                {:error, reason} ->
+                  Logger.error("personal_im_send declined audit failed: #{inspect(reason)}")
+              end
+
+              json(conn, 200, project(declined))
+
+            err ->
+              error(conn, err)
+          end
+        end
+      else
+        {:ok, _other} ->
+          error(conn, {:error, :not_found})
+
+        err ->
+          error(conn, err)
+      end
+    end)
+  end
+
+  defp execute_approved_personal_im_send(
+         conn,
+         tenant_id,
+         group_id,
+         request_id,
+         workspace,
+         actor_principal,
+         send_spec,
+         trust_target?
+       ) do
+    case CapabilityRequests.claim_personal_im_send(group_id, request_id, tenant_id) do
+      {:ok, _claimed} ->
+        exec_spec =
+          send_spec
+          |> Map.put("approval_mode", "card")
+          |> Map.put("request_id", request_id)
+          |> Map.put("idempotency_key", "#{group_id}:#{request_id}")
+
+        exec_result =
+          try do
+            SalixAgent.PersonalIMSendPort.execute_send(
+              tenant_id,
+              group_id,
+              actor_principal,
+              exec_spec
+            )
+          rescue
+            e ->
+              Logger.error(
+                "personal_im_send execute_send raised: #{Exception.format(:error, e, __STACKTRACE__)}"
+              )
+
+              {:exception, "unknown_delivery_outcome_do_not_retry"}
+          end
+
+        case exec_result do
+          {:ok, sent} ->
+            trusted_added? =
+              if trust_target? and send_spec["target_label_verified"] == true do
+                _ =
+                  Comma.PersonalIM.add_trusted_target(workspace.id, %{
+                    "provider" => send_spec["provider"],
+                    "target_type" => send_spec["target_type"],
+                    "target_id" => send_spec["target_id"],
+                    "label" => send_spec["target_label"] || ""
+                  })
+
+                true
+              else
+                false
+              end
+
+            response_payload = %{
+              "status" => "sent",
+              "message_id" => sent["message_id"],
+              "trusted_target_added" => trusted_added?
+            }
+
+            result =
+              CapabilityRequests.personal_im_send_completed_result(%{
+                "status" => "sent",
+                "approval_mode" => "card",
+                "provider" => send_spec["provider"],
+                "target_type" => send_spec["target_type"],
+                "target_id" => send_spec["target_id"],
+                "message_id" => sent["message_id"],
+                "content_sha256" => send_spec["content_sha256"],
+                "attribution_applied" => send_spec["attribution_applied"] == true,
+                "message" =>
+                  "The owner approved and the message was sent. Confirm briefly and do not resend."
+              })
+
+            case CapabilityRequests.finish_personal_im_send(
+                   group_id,
+                   request_id,
+                   response_payload,
+                   result,
+                   tenant_id
+                 ) do
+              {:ok, finished} -> json(conn, 200, project(finished))
+              err -> error(conn, err)
+            end
+
+          {:exception, code} ->
+            response_payload = %{"status" => "failed", "error" => code}
+
+            result =
+              CapabilityRequests.personal_im_send_failed_result(
+                code,
+                "Delivery outcome is unknown due to an internal error; do NOT automatically retry sending this message.",
+                %{"status" => "failed", "error" => code},
+                "Message delivery outcome is unknown; please check Feishu/Lark before retrying."
+              )
+
+            case CapabilityRequests.finish_personal_im_send(
+                   group_id,
+                   request_id,
+                   response_payload,
+                   result,
+                   tenant_id
+                 ) do
+              {:ok, finished} -> json(conn, 200, project(finished))
+              err -> error(conn, err)
+            end
+
+          {:error, reason} ->
+            err_msg = safe_personal_im_error(reason)
+            response_payload = %{"status" => "failed", "error" => err_msg}
+
+            result =
+              CapabilityRequests.personal_im_send_failed_result(
+                "personal_im_send_failed",
+                err_msg,
+                %{"status" => "failed", "error" => err_msg},
+                "Failed to send the personal IM message."
+              )
+
+            case CapabilityRequests.finish_personal_im_send(
+                   group_id,
+                   request_id,
+                   response_payload,
+                   result,
+                   tenant_id
+                 ) do
+              {:ok, finished} -> json(conn, 200, project(finished))
+              err -> error(conn, err)
+            end
+        end
+
+      err ->
+        error(conn, err)
+    end
+  end
+
+  @doc "GET /v1/comma/groups/:group_id/personal-im/settings"
+  def get_personal_im_settings(conn, group_id) do
+    with_user(conn, fn user, session ->
+      case Comma.PersonalIM.get_settings_for_group(user, session, group_id) do
+        {:ok, settings} -> json(conn, 200, %{data: settings})
+        err -> error(conn, err)
+      end
+    end)
+  end
+
+  @doc "PUT /v1/comma/groups/:group_id/personal-im/settings"
+  def update_personal_im_settings(conn, group_id) do
+    with_user(conn, fn user, session ->
+      case Comma.PersonalIM.update_settings(user, session, group_id, conn.body_params || %{}) do
+        {:ok, settings} -> json(conn, 200, %{data: settings})
+        err -> error(conn, err)
+      end
+    end)
+  end
+
+  @doc "DELETE /v1/comma/groups/:group_id/personal-im/trusted-targets"
+  def delete_personal_im_trusted_target(conn, group_id) do
+    with_user(conn, fn user, session ->
+      params = Map.merge(conn.query_params || %{}, conn.body_params || %{})
+
+      case Comma.PersonalIM.remove_trusted_target(user, session, group_id, params) do
+        {:ok, settings} -> json(conn, 200, %{data: settings})
+        err -> error(conn, err)
+      end
+    end)
+  end
+
+  @doc "GET /v1/comma/groups/:group_id/personal-im/audits"
+  def list_personal_im_audits(conn, group_id) do
+    with_user(conn, fn user, session ->
+      opts = [
+        limit: conn.query_params["limit"],
+        offset: conn.query_params["offset"]
+      ]
+
+      case Comma.PersonalIM.list_send_audits(user, session, group_id, opts) do
+        {:ok, audits} -> json(conn, 200, %{data: audits})
+        err -> error(conn, err)
+      end
+    end)
+  end
+
+  defp optional_bool_param(body, key, default) do
+    case Map.get(body, key) do
+      nil -> {:ok, default}
+      val when is_boolean(val) -> {:ok, val}
+      _ -> {:error, {:bad_request, "#{key} must be a boolean"}}
+    end
+  end
+
+  defp safe_personal_im_error(:not_sole_owner),
+    do: "Only the sole Workspace owner can send personal IM messages."
+
+  defp safe_personal_im_error(:privacy_group_forbidden),
+    do: "Personal IM sending is not allowed in privacy Groups."
+
+  defp safe_personal_im_error(:member_account_not_connected),
+    do: "Personal IM account is no longer connected."
+
+  defp safe_personal_im_error(:account_reauthorization_required),
+    do: "Personal IM account requires reauthorization."
+
+  defp safe_personal_im_error(:directory_email_verification_required),
+    do: "Organization policy requires directory email verification."
+
+  defp safe_personal_im_error(:org_policy_unavailable),
+    do: "Organization IM policy could not be verified right now."
+
+  defp safe_personal_im_error(:sender_account_changed),
+    do: "Connected personal IM account changed; resend was blocked."
+
+  defp safe_personal_im_error({:missing_scope, _provider, _scopes}),
+    do: "Missing send permission; reauthorize your account first."
+
+  defp safe_personal_im_error(reason) when is_binary(reason) do
+    trimmed = String.trim(reason)
+
+    if trimmed == "" do
+      "personal_im_send_failed"
+    else
+      String.slice(trimmed, 0, 300)
+    end
+  end
+
+  defp safe_personal_im_error(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp safe_personal_im_error(_reason), do: "personal_im_send_failed"
+
+  defp verify_client_digest(false, nil, _expected), do: :ok
+  defp verify_client_digest(false, "", _expected), do: :ok
+
+  defp verify_client_digest(true, nil, _expected),
+    do: {:error, {:bad_request, "content_sha256_required"}}
+
+  defp verify_client_digest(true, "", _expected),
+    do: {:error, {:bad_request, "content_sha256_required"}}
+
+  defp verify_client_digest(_approved?, client_digest, expected)
+       when is_binary(client_digest) and is_binary(expected) do
+    if client_digest == expected,
+      do: :ok,
+      else: {:error, {:conflict, :content_sha256_mismatch}}
+  end
+
+  defp verify_client_digest(_approved?, _client_digest, _expected),
+    do: {:error, {:conflict, :content_sha256_mismatch}}
 
   # A declined CLI login's command stops in its sandbox. Stopped or not, the card has ended.
   defp end_login(group_id, conversation_id, request) do
@@ -637,6 +1017,51 @@ defmodule CommaWeb.AgentRequestEndpoints do
     )
   end
 
+  defp project(%{"request_type" => "task_create"} = request) do
+    task = get_in(request, ["request_payload", "task_create"]) || %{}
+    result = get_in(request, ["response_payload", "result"])
+
+    payload =
+      %{"prompt" => task["prompt"] || ""}
+      |> put_present("title", task["title"])
+      |> then(fn map ->
+        if is_map(result) and map_size(result) > 0, do: Map.put(map, "result", result), else: map
+      end)
+
+    request
+    |> project_common()
+    |> Map.put("task_create", payload)
+  end
+
+  defp project(%{"request_type" => "personal_im_send"} = request) do
+    send_spec = get_in(request, ["request_payload", "personal_im_send"]) || %{}
+    response = request["response_payload"] || %{}
+    common = project_common(request)
+
+    card =
+      %{
+        "provider" => send_spec["provider"],
+        "sender_open_id" => send_spec["sender_open_id"],
+        "sender_name" => send_spec["sender_name"],
+        "target_type" => send_spec["target_type"],
+        "target_id" => send_spec["target_id"],
+        "target_label" => send_spec["target_label"],
+        "target_label_verified" => send_spec["target_label_verified"] == true,
+        "reply_to_message_id" => send_spec["reply_to_message_id"],
+        "reply_in_thread" => send_spec["reply_in_thread"] == true,
+        "text" => send_spec["text"],
+        "text_preview" => send_spec["text_preview"],
+        "content_sha256" => send_spec["content_sha256"],
+        "attribution_applied" => send_spec["attribution_applied"] == true,
+        "attribution_text" => send_spec["attribution_text"],
+        "outcome" => common["outcome"]
+      }
+      |> put_present("message_id", response["message_id"])
+      |> put_present("error", response["error"])
+
+    Map.put(common, "personal_im_send", card)
+  end
+
   defp project(request) do
     oauth = get_in(request, ["request_payload", "oauth_authorization"]) || %{}
     response = request["response_payload"] || %{}
@@ -690,6 +1115,9 @@ defmodule CommaWeb.AgentRequestEndpoints do
   defp status(_request), do: "pending"
 
   defp outcome("completed", %{"status" => "installed"}), do: "installed"
+  defp outcome("completed", %{"status" => "created"}), do: "created"
+  defp outcome("completed", %{"status" => "sent"}), do: "sent"
+  defp outcome("completed", %{"status" => "failed"}), do: "failed"
   defp outcome("completed", %{"status" => "connected"}), do: "connected"
   defp outcome("completed", %{"status" => "declined"}), do: "declined"
   defp outcome("completed", %{"status" => "confirmed"}), do: "connected"

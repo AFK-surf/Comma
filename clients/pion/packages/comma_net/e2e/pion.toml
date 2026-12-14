@@ -5,11 +5,11 @@ version = "0.1.0"
 # The whole chain over real sockets on 127.0.0.1: the core, the native driver (threads, vault, gate, HTTP/1.1 and
 # SSE parsing), and a scripted Comma API on loopback. No outside network.
 [dependencies]
-comma_protocol = { path = "../../comma_protocol" }
-comma_core = { path = "../../comma_core" }
-comma_store = { path = "../../comma_store" }
-comma_net = { path = ".." }
-comma_tls = { path = "../../comma_tls" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.1", subdir = "packages/crypto" }
+comma_protocol = { workspace = true }
+comma_core = { workspace = true }
+comma_store = { workspace = true }
+comma_net = { workspace = true }
+comma_tls = { workspace = true }
+crypto = { workspace = true }
 # Pion's std/os at the rev comma_desktop takes std/proc from: `SSL_CERT_FILE` set for the web picture checks.
-os = { git = "https://github.com/AFK-surf/pion.git", rev = "5ce344985b67f6bfa312951ac6c9618674e11ed7", subdir = "std/os" }
+os = { workspace = true }

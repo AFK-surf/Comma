@@ -19,10 +19,15 @@ defmodule SalixIM.OperatorAudience do
   * **Slack (Operator path)**:
     - Inbound (`admit_inbound` / `admit_connect_inbound`): verifies the sender
       live via `users.info` without the 60-second positive placement cache
-      (`classify_slack_user/3`). Missing `user_id` (including external webhooks
+      (`classify_slack_user/3`). Missing `user_id` (including direct webhooks
       with `app_authored == true` and no valid `user_id`), guests
       (`is_restricted`, `is_ultra_restricted`, `is_stranger`), deleted, or
-      invited users fail closed.
+      invited users fail closed. Only top-level Slack channel `message`
+      handoffs originating from `GroupTriage` (`im_provider:slack:<connect_id>:triage:<batch_id>`)
+      with `app_authored == true` may be verified via
+      `classify_slack_app_sender/3` (live `users.info` for modern apps with a
+      `U…`/`W…` bot user ID, or live `bots.info` plus unshared-channel
+      verification for classic `B…` webhooks).
     - Outbound / delivery (`authorize_outbound` / `authorize_delivery`):
       direct person targets (`slack.send_dm`, `slack.invite_users`,
       `slack.set_canvas_access`) verify each user live via `users.info`.
@@ -62,6 +67,8 @@ defmodule SalixIM.OperatorAudience do
 
   @member_limit 1000
   @slack_user_lookup_concurrency 8
+  @slack_user_id_regex ~r/\A[UW][A-Z0-9]{2,30}\z/
+  @slack_bot_id_regex ~r/\AB[A-Z0-9]{2,30}\z/
 
   @managed_im_providers ~w(slack feishu lark telegram wecom qq wechat line signal imessage voice discord)
 
@@ -280,6 +287,121 @@ defmodule SalixIM.OperatorAudience do
   def classify_slack_users(_connect, _user_ids, _opts), do: :unknown
 
   @doc """
+  Classifies a Slack bot/app sender live (never using a positive cache) for
+  Operator group triage and triage-to-Router handoffs.
+
+  `app_info` accepts optional `:bot_id`, `:bot_user_id`, `:bot_team_id`, and
+  `:channel_id` (atom or string keys). Non-Enterprise-Grid team mismatches fast-fail
+  as `:external`; event-supplied matching `bot_team_id` is never treated as
+  positive proof. Modern apps with a `U…`/`W…` `bot_user_id` delegate to
+  `classify_slack_user/3`. Classic `B…` webhooks verify live via `bots.info`
+  and, when `bots.info` returns neither a `user_id` nor a matching `team_id`,
+  require the target channel to be an unshared regular channel of the workspace.
+  """
+  @spec classify_slack_app_sender(map(), map(), keyword()) :: audience()
+  def classify_slack_app_sender(connect, app_info, opts \\ [])
+
+  def classify_slack_app_sender(connect, app_info, opts)
+      when is_map(connect) and is_map(app_info) do
+    bot_id = app_field(app_info, :bot_id, "bot_id")
+    bot_user_id = app_field(app_info, :bot_user_id, "bot_user_id")
+    bot_team_id = app_field(app_info, :bot_team_id, "bot_team_id")
+    channel_id = app_field(app_info, :channel_id, "channel_id")
+
+    workspace_id = trim(connect["workspace_id"])
+    enterprise_id = trim(connect["enterprise_id"])
+
+    cond do
+      enterprise_id == "" and workspace_id != "" and bot_team_id != "" and
+          bot_team_id != workspace_id ->
+        :external
+
+      Regex.match?(@slack_user_id_regex, bot_user_id) ->
+        classify_slack_user(connect, bot_user_id, opts)
+
+      Regex.match?(@slack_bot_id_regex, bot_id) ->
+        classify_slack_classic_bot(
+          connect,
+          bot_id,
+          channel_id,
+          workspace_id,
+          enterprise_id,
+          opts
+        )
+
+      true ->
+        :unknown
+    end
+  end
+
+  def classify_slack_app_sender(_connect, _app_info, _opts), do: :unknown
+
+  defp classify_slack_classic_bot(connect, bot_id, channel_id, workspace_id, enterprise_id, opts) do
+    deadline_ms = Keyword.get(opts, :deadline_ms)
+    lookup_bot = Keyword.get(opts, :lookup_bot, &live_slack_bot(connect, &1, deadline_ms))
+
+    case lookup_bot.(bot_id) do
+      {:ok, %{"id" => ^bot_id} = bot} ->
+        resolved_user_id = trim(bot["user_id"])
+        resolved_team_id = trim(bot["team_id"])
+
+        cond do
+          bot["deleted"] == true ->
+            :unknown
+
+          Regex.match?(@slack_user_id_regex, resolved_user_id) ->
+            classify_slack_user(connect, resolved_user_id, opts)
+
+          resolved_team_id != "" and workspace_id != "" and resolved_team_id == workspace_id ->
+            :internal_only
+
+          resolved_team_id != "" and workspace_id != "" and resolved_team_id != workspace_id ->
+            if(enterprise_id == "", do: :external, else: :unknown)
+
+          resolved_team_id == "" ->
+            classify_slack_unshared_channel(connect, channel_id, opts)
+
+          true ->
+            :unknown
+        end
+
+      _unavailable_or_mismatch ->
+        :unknown
+    end
+  end
+
+  defp classify_slack_unshared_channel(_connect, "", _opts), do: :unknown
+
+  defp classify_slack_unshared_channel(connect, channel_id, opts) do
+    deadline_ms = Keyword.get(opts, :deadline_ms)
+
+    fetch_channel =
+      Keyword.get(opts, :fetch_channel, fn -> slack_channel(connect, channel_id, deadline_ms) end)
+
+    case fetch_channel.() do
+      %{"id" => _} = channel ->
+        if (channel["is_channel"] == true or channel["is_group"] == true) and
+             channel["is_im"] != true and channel["is_mpim"] != true and
+             channel["is_ext_shared"] == false and channel["is_shared"] == false and
+             channel["is_org_shared"] == false do
+          :internal_only
+        else
+          :unknown
+        end
+
+      _unavailable ->
+        :unknown
+    end
+  end
+
+  defp app_field(map, atom_key, string_key) do
+    case Map.fetch(map, atom_key) do
+      {:ok, val} when not is_nil(val) -> trim(val)
+      _ -> trim(Map.get(map, string_key))
+    end
+  end
+
+  @doc """
   Classifies a Slack channel / MPIM / DM for an Operator Group outbound or
   delivery target.
 
@@ -439,14 +561,14 @@ defmodule SalixIM.OperatorAudience do
           :ok | {:error, {:ignored, ignore_reason()}}
   def admit_inbound(group, metadata, source_message_id, opts \\ [])
 
-  def admit_inbound(%{"operator" => true} = group, metadata, _source_message_id, opts)
+  def admit_inbound(%{"operator" => true} = group, metadata, source_message_id, opts)
       when is_map(metadata) do
     provider = trim(metadata["provider"])
 
     if provider in @managed_im_providers do
       with {:ok, connect} <- resolve_inbound_connect(group, provider, metadata, opts),
            :ok <- verify_inbound_sender(provider, connect, metadata, opts) do
-        admit_inbound_sender(provider, connect, metadata, opts)
+        admit_inbound_sender(provider, connect, metadata, source_message_id, opts)
       else
         {:error, {:ignored, _reason}} = ignored -> ignored
         _unavailable -> {:error, {:ignored, :audience_unknown}}
@@ -458,13 +580,26 @@ defmodule SalixIM.OperatorAudience do
 
   def admit_inbound(_group, _metadata, _source_message_id, _opts), do: :ok
 
-  defp admit_inbound_sender("slack", connect, metadata, opts) do
+  defp admit_inbound_sender("slack", connect, metadata, source_message_id, opts) do
     sender_id = slack_inbound_sender_id(metadata)
     event_type = trim(metadata["event_type"])
 
     cond do
       sender_id != "" ->
         case classify_slack_user(connect, sender_id, opts) do
+          :internal_only -> :ok
+          other -> {:error, {:ignored, ignore_reason(other)}}
+        end
+
+      slack_triage_app_handoff?(connect, metadata, source_message_id) ->
+        app_info = %{
+          bot_id: metadata["source_bot_id"],
+          bot_user_id: metadata["source_bot_user_id"],
+          bot_team_id: metadata["source_bot_team_id"],
+          channel_id: metadata["channel_id"]
+        }
+
+        case classify_slack_app_sender(connect, app_info, opts) do
           :internal_only -> :ok
           other -> {:error, {:ignored, ignore_reason(other)}}
         end
@@ -489,7 +624,7 @@ defmodule SalixIM.OperatorAudience do
     end
   end
 
-  defp admit_inbound_sender(provider, connect, metadata, opts)
+  defp admit_inbound_sender(provider, connect, metadata, _source_message_id, opts)
        when provider in ["feishu", "lark"] do
     sender_open_id = lark_inbound_sender_open_id(metadata)
 
@@ -503,8 +638,31 @@ defmodule SalixIM.OperatorAudience do
     end
   end
 
-  defp admit_inbound_sender(_provider, _connect, _metadata, _opts),
+  defp admit_inbound_sender(_provider, _connect, _metadata, _source_message_id, _opts),
     do: {:error, {:ignored, :audience_unknown}}
+
+  defp slack_triage_app_handoff?(connect, metadata, source_message_id) do
+    message_ts = trim(metadata["message_ts"])
+    thread_ts = trim(metadata["thread_ts"])
+
+    metadata["app_authored"] == true and
+      trim(metadata["channel_type"]) == "channel" and
+      trim(metadata["event_type"]) == "message" and
+      slack_triage_handoff_source?(connect, source_message_id) and
+      message_ts != "" and thread_ts == message_ts
+  end
+
+  defp slack_triage_handoff_source?(connect, source_message_id)
+       when is_binary(source_message_id) do
+    connect_id = trim(connect["connect_id"])
+    prefix = "im_provider:slack:" <> connect_id <> ":triage:"
+
+    connect_id != "" and
+      String.starts_with?(source_message_id, prefix) and
+      byte_size(source_message_id) > byte_size(prefix)
+  end
+
+  defp slack_triage_handoff_source?(_connect, _source_message_id), do: false
 
   @doc """
   Convenience wrapper for channel entrypoints (e.g. WeCom before `open_stream`,
@@ -673,7 +831,11 @@ defmodule SalixIM.OperatorAudience do
 
       {:ok, true, _group} ->
         params = if is_map(params), do: params, else: %{}
-        authorize_operator_outbound(connect, provider, api, params, opts)
+
+        with :ok <-
+               authorize_digest_schedule_outbound(scope, connect, provider, api, params, opts) do
+          authorize_operator_outbound(connect, provider, api, params, opts)
+        end
 
       {:error, _reason} ->
         {:error, :audience_unknown}
@@ -697,6 +859,116 @@ defmodule SalixIM.OperatorAudience do
         _unknown ->
           {:error, :audience_unknown}
       end
+    end
+  end
+
+  # Hard outbound fence during a pure `operator_digest_schedule` turn:
+  # - Read operations and non-IM workspace writes remain allowed.
+  # - On all working days, generic public channel/thread/card writes and DMs to
+  #   non-lead colleagues are forbidden.
+  # - Monday–Thursday (in the schedule's timezone): all generic Slack outbound
+  #   writes/DMs are forbidden (the only legal DM path is `swarm.slack_lead_briefing`).
+  # - Friday (in the schedule's timezone): `slack.send_dm` is admitted ONLY when
+  #   server-side verification proves the target `user_id` is the current direct lead.
+  # Ordinary human turns and non-digest schedules are untouched.
+  defp authorize_digest_schedule_outbound(scope, connect, provider, api, params, opts) do
+    tool_context = Keyword.get(opts, :tool_context) || SalixIM.Provider.current_tool_context()
+
+    case pure_digest_schedule_origin(tool_context, scope.group_id) do
+      :none ->
+        :ok
+
+      {:ok, origin} ->
+        if read_only_or_non_im_outbound?(provider, api, params) do
+          :ok
+        else
+          authorize_digest_write(scope, connect, provider, api, params, origin, opts)
+        end
+    end
+  end
+
+  defp authorize_digest_write(scope, connect, "slack", "slack.send_dm", params, origin, opts) do
+    with {:ok, 5} <- digest_day_of_week(origin),
+         user_id when user_id != "" <- trim(params["user_id"]),
+         connect_id when connect_id != "" <- trim(connect["connect_id"] || connect["id"]),
+         true <- digest_lead_user?(scope.tenant_id, scope.group_id, connect_id, user_id, opts) do
+      :ok
+    else
+      _ -> {:error, :digest_outbound_forbidden}
+    end
+  end
+
+  defp authorize_digest_write(_scope, _connect, "slack", _api, _params, _origin, _opts),
+    do: {:error, :digest_outbound_forbidden}
+
+  defp authorize_digest_write(_scope, _connect, _provider, _api, _params, _origin, _opts),
+    do: :ok
+
+  defp pure_digest_schedule_origin(context, group_id) when is_map(context) do
+    origins =
+      case context[:trusted_origins] || context["trusted_origins"] do
+        list when is_list(list) and list != [] -> Enum.filter(list, &is_map/1)
+        _ -> List.wrap(SalixStore.ActingPerson.origin(context))
+      end
+
+    source_ids =
+      (context[:activation_source_message_ids] || context["activation_source_message_ids"] ||
+         context[:source_message_ids] || context["source_message_ids"] || [])
+      |> List.wrap()
+      |> Enum.map(&trim/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+
+    case origins do
+      [%{"provider" => "operator_digest_schedule"} = origin] ->
+        if trim(origin["group_id"]) == group_id and length(source_ids) <= 1 do
+          {:ok, origin}
+        else
+          :none
+        end
+
+      _ ->
+        :none
+    end
+  end
+
+  defp pure_digest_schedule_origin(_context, _group_id), do: :none
+
+  defp digest_day_of_week(%{"scheduled_for_ms" => ms} = origin) when is_integer(ms) do
+    tz =
+      case trim(origin["timezone"]) do
+        "" -> "UTC"
+        value -> value
+      end
+
+    with {:ok, utc} <- DateTime.from_unix(ms, :millisecond) do
+      local =
+        case tz do
+          "UTC" -> utc
+          zone -> match_or_utc(DateTime.shift_zone(utc, zone), utc)
+        end
+
+      {:ok, Date.day_of_week(DateTime.to_date(local))}
+    end
+  end
+
+  defp digest_day_of_week(_origin), do: :error
+
+  defp match_or_utc({:ok, dt}, _utc), do: dt
+  defp match_or_utc(_, utc), do: utc
+
+  defp digest_lead_user?(tenant_id, group_id, connect_id, user_id, opts) do
+    case Keyword.get(opts, :lead_checker) do
+      fun when is_function(fun, 4) ->
+        fun.(tenant_id, group_id, connect_id, user_id) == true
+
+      _default ->
+        module = SystemsRuntime.get_env(:salix_agent, :operator_digest_mod)
+
+        is_atom(module) and not is_nil(module) and
+          SystemsRuntime.Proc.ensure_loaded?(module) and
+          function_exported?(module, :lead_slack_user?, 4) and
+          module.lead_slack_user?(tenant_id, group_id, connect_id, user_id) == true
     end
   end
 
@@ -1153,6 +1425,30 @@ defmodule SalixIM.OperatorAudience do
       nil
   catch
     _kind, _reason -> nil
+  end
+
+  defp live_slack_bot(connect, bot_id, deadline_ms) do
+    case slack_deadline_opts(deadline_ms) do
+      :expired ->
+        :error
+
+      req_opts ->
+        case SlackAPI.request_form(
+               SlackAPI.installation(connect),
+               "bots.info",
+               [bot: bot_id],
+               req_opts
+             ) do
+          %{"bot" => %{} = bot} -> {:ok, bot}
+          _other -> :error
+        end
+    end
+  rescue
+    exception in [SlackAPI.Error, ArgumentError] ->
+      Logger.debug("operator audience: slack bots.info failed: #{Exception.message(exception)}")
+      :error
+  catch
+    _kind, _reason -> :error
   end
 
   defp slack_channel(connect, channel_id, deadline_ms) do

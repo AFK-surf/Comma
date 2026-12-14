@@ -3,14 +3,16 @@
 // signed in. The bundle must also stay within MAX_BUNDLE_BYTES: what the phones load before the core can start.
 //
 //   node scripts/mobile-check.ts
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { bundle, hermesTools } from "./mobile-bundle.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
+const execFileAsync = promisify(execFile);
 /**
  * The bundle's size now (1.75 MB on 2026-11-14), with a little room: a change that needs more raises it, saying why.
  * Raised from 1_750_000 when `main` had 251 bytes of it left and a Markdown rule of 300 bytes no longer fitted.
@@ -55,8 +57,12 @@ const here = dirname(fileURLToPath(import.meta.url));
  * failed-upload retry byte budgeting in `drive/index.ts` / `drive/transfers.ts` (~2,002 KB).
  * Raised to 2_025_000 for immediate leave/decline eviction and mutation-epoch stale-GET fencing
  * in `collaborations.ts`, which pushed the bundle to 2,015,274 bytes.
+ * Raised to 2_035_000 for `drive.downloadBatch` folder-preserving batch downloads and Store-mode
+ * ZIP archiving in `drive/transfers.ts` / `drive/zip.ts`, which pushed the bundle to 2,027,236 bytes.
+ * Raised to 2_050_000 for personal IM send confirmation digest (`personalImDigest.ts`), request decoding,
+ * and settings/audit core calls (`personal-im.ts`), which added ~5.1 KB (2,040,073 bytes).
  */
-const MAX_BUNDLE_BYTES = 2_025_000;
+const MAX_BUNDLE_BYTES = 2_050_000;
 const dir = mkdtempSync(join(tmpdir(), "comma-mobile-check-"));
 try {
   const script = join(dir, "core.js");
@@ -66,22 +72,49 @@ try {
     throw new Error(
       `the phones' core bundle is ${bytes} bytes, above MAX_BUNDLE_BYTES (${MAX_BUNDLE_BYTES}): load less at start, or raise it saying why`
     );
-  for (const platform of ["android", "ios"]) {
-    const whole = join(dir, `check-${platform}.js`);
-    writeFileSync(
-      whole,
-      [
-        `var checkPlatform = ${JSON.stringify(platform)};`,
-        readFileSync(join(here, "mobile-check-native.js"), "utf8"),
-        readFileSync(script, "utf8"),
-        readFileSync(join(here, "mobile-check-run.js"), "utf8"),
-      ].join("\n;\n")
-    );
-    const out = execFileSync(
-      hermesTools().hermes,
-      ["-w", "-block-scoping", "-Xmicrotask-queue", whole],
-      { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }
-    );
+  // Both platforms run at once, each from its own file, and both settle before the finally removes their files.
+  // Each report prints in this order once both have ended, Hermes's stderr first, so one platform's failure cannot
+  // hide the other's.
+  const platforms = ["android", "ios"];
+  const settled = await Promise.allSettled(
+    platforms.map(async (platform) => {
+      const whole = join(dir, `check-${platform}.js`);
+      writeFileSync(
+        whole,
+        [
+          `var checkPlatform = ${JSON.stringify(platform)};`,
+          readFileSync(join(here, "mobile-check-native.js"), "utf8"),
+          readFileSync(script, "utf8"),
+          readFileSync(join(here, "mobile-check-run.js"), "utf8"),
+        ].join("\n;\n")
+      );
+      try {
+        const { stdout, stderr } = await execFileAsync(
+          hermesTools().hermes,
+          ["-w", "-block-scoping", "-Xmicrotask-queue", whole],
+          { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }
+        );
+        return { out: stdout, stderr, error: undefined };
+      } catch (error) {
+        const { stdout, stderr } = error as { stdout?: string; stderr?: string };
+        return { out: stdout ?? "", stderr: stderr ?? "", error };
+      }
+    })
+  );
+  const errors: unknown[] = [];
+  for (const [i, result] of settled.entries()) {
+    const platform = platforms[i];
+    if (result.status === "rejected") {
+      errors.push(result.reason);
+      continue;
+    }
+    const { out, stderr, error } = result.value;
+    process.stderr.write(stderr);
+    if (error !== undefined) {
+      process.stderr.write(out);
+      errors.push(error);
+      continue;
+    }
     const said = out
       .split("\n")
       .filter((line) => line.startsWith("SAID "))
@@ -92,14 +125,19 @@ try {
     const phases = said.filter((m) => m.id === 1).map((m) => m.value?.phase);
     if (out.includes("FATAL ") || phases.at(-1) !== "signed_out") {
       process.stderr.write(out);
-      throw new Error(
-        `the core did not reach signed_out in Hermes as ${platform} starts it (it said: ${phases.join(", ")})`
+      errors.push(
+        new Error(
+          `the core did not reach signed_out in Hermes as ${platform} starts it (it said: ${phases.join(", ")})`
+        )
       );
+      continue;
     }
     process.stdout.write(
       `the core started in Hermes as ${platform} starts it: session ${phases.join(" → ")}\n`
     );
   }
+  for (const error of errors.slice(1)) process.stderr.write(`${String(error)}\n`);
+  if (errors.length > 0) throw errors[0];
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

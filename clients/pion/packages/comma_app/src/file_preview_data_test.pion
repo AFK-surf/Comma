@@ -1,0 +1,294 @@
+// The structured previews' readers (archive.ts, csv.ts, jsonPreview.ts): a ZIP's directory, a TAR's headers, a
+// gzip's header, the archive's tree and the folders it opens closed; a CSV's decoding, delimiter, quoted fields, cut
+// and number columns; a JSON tree's rows for the branches open and its cap; JSON Lines as a table or records.
+
+import "ooxml_zip"
+
+fn fpd_zip(parts : Array[(String, String)]) -> Bytes {
+  let z = ooxml_zip::ZipWriter::new()
+  for p in parts {
+    match z.add_file_stored(p.0, p.1.to_bytes()) {
+      Ok(_) => ()
+      Err(_) => ()
+    }
+  }
+  match z.finish() {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+// (a TAR of `files` (name, body), each a USTAR header and its blocks, then two zero blocks)
+fn fpd_tar(files : Array[(String, String, Int)]) -> Bytes {
+  let out : Array[Byte] = []
+  for f in files {
+    let (name, body, kind) = f
+    let h : Array[Byte] = []
+    for _i in 0..<512 {
+      h.push((0).to_byte())
+    }
+    let put = fn(at : Int, s : String) { for i in 0..<s.length() { h[at + i] = s.code_unit_at(i).to_byte() } }
+    put(0, name)
+    let octal = fn(v : Int, width : Int) -> String {
+      let sb = StringBuilder::new()
+      let mut x = v
+      let digits : Array[Int] = []
+      while x > 0 {
+        digits.push(x % 8)
+        x = x / 8
+      }
+      for _k in digits.length()..<(width - 1) {
+        sb.write_string("0")
+      }
+      let mut i = digits.length() - 1
+      while i >= 0 {
+        sb.write_string("\{digits[i]}")
+        i -= 1
+      }
+      sb.to_string()
+    }
+    put(124, octal(body.length(), 12))
+    put(136, octal(1700000000, 12))
+    h[156] = (if kind == 5 { 0x35 } else { 0x30 }).to_byte()
+    put(257, "ustar")
+    for b in h {
+      out.push(b)
+    }
+    for i in 0..<body.length() {
+      out.push(body.code_unit_at(i).to_byte())
+    }
+    let pad = (512 - body.length() % 512) % 512
+    for _i in 0..<pad {
+      out.push((0).to_byte())
+    }
+  }
+  for _i in 0..<1024 {
+    out.push((0).to_byte())
+  }
+  let b = Bytes::new(out.length())
+  for i, x in out {
+    b[i] = x
+  }
+  b
+}
+
+fn fpd_names(ns : Array[ArchiveNode]) -> Array[String] {
+  let out : Array[String] = []
+  for n in ns {
+    out.push(n.name)
+  }
+  out
+}
+
+test "Archive: a ZIP's directory read without taking anything out; its tree folders first, sizes and counts totalled" {
+  let z = fpd_zip([("proj/src/b10.txt", "0123456789"), ("proj/src/b2.txt", "ab"), ("proj/README.md", "# r"), ("proj/docs/", "")])
+  match archive_read_all(z, "bundle.zip") {
+    Ok(p) => {
+      debug_assert(p.format == ArchiveFormat::FormatZip && p.files == 3 && p.folders == 3 && p.unpacked == 15L && !p.truncated, "3 files, 3 folders (proj, proj/src, proj/docs): \{p.files} \{p.folders} \{p.unpacked}")
+      let tree = archive_tree(p.entries)
+      debug_assert(tree.length() == 1 && tree[0].name == "proj" && tree[0].file_count == 3 && tree[0].size == 15L, "one top folder holding all")
+      let kids = fpd_names(tree[0].children)
+      debug_assert(kids == ["docs", "src", "README.md"], "folders first, then files")
+      let src = fpd_names(tree[0].children[1].children)
+      debug_assert(src == ["b2.txt", "b10.txt"], "numbers in names by their value")
+      let rows = archive_rows(tree, Map::new())
+      debug_assert(rows.length() == 6 && rows[2].depth == 1 && rows[3].depth == 2 && rows[3].parent == "proj/src", "every row of a small tree open")
+      let shut : Map[String, Bool] = Map::new()
+      shut.set("proj/src", true)
+      debug_assert(archive_rows(tree, shut).length() == 4, "a closed folder's rows hidden")
+      debug_assert(archive_closed_at_first(tree).length() == 0, "a small archive opens whole")
+    }
+    Err(_) => debug_assert(false, "read")
+  }
+  debug_assert(archive_read_all("not an archive at all".to_bytes(), "x.zip") is Err(ArchiveError::ArchiveUnread), "no directory: unread")
+  match archive_read_all(fpd_zip([("a.txt", "x")]), "a.zip", ) {
+    Ok(p) => {
+      let some = zip_entries(fpd_zip([("1", ""), ("2", ""), ("3", "")]), most=2)
+      match some { Ok(q) => debug_assert(q.entries.length() == 2 && q.truncated && q.files == 3, "past the bound: counted, said"); Err(_) => debug_assert(false, "bounded read") }
+      debug_assert(p.entries[0].modified >= 0L, "a DOS time read")
+    }
+    Err(_) => debug_assert(false, "small zip")
+  }
+}
+
+test "Archive: a TAR's headers and a .gz of one file by its header" {
+  let t = fpd_tar([("pkg/", "", 5), ("pkg/a.txt", "hello", 0), ("pkg/lib/b.bin", "0123456789abcdef", 0)])
+  match archive_read_all(t, "pkg.tar") {
+    Ok(p) => {
+      debug_assert(p.format == ArchiveFormat::FormatTar && p.files == 2 && p.folders == 2 && p.unpacked == 21L, "two files under two folders: \{p.files} \{p.folders} \{p.unpacked}")
+      debug_assert(p.entries[1].modified == 1700000000000L, "its time, in ms")
+    }
+    Err(_) => debug_assert(false, "tar read")
+  }
+  // (a gzip header naming notes.txt, ISIZE 42, no data needed for a single file)
+  let gz = Bytes::new(30)
+  let hdr = [0x1F, 0x8B, 8, 0x08, 0, 0, 0, 0, 0, 3]
+  for i, x in hdr {
+    gz[i] = x.to_byte()
+  }
+  let name = "notes.txt"
+  for i in 0..<name.length() {
+    gz[10 + i] = name.code_unit_at(i).to_byte()
+  }
+  gz[26] = (42).to_byte()
+  match archive_read_all(gz, "notes.txt.gz") {
+    Ok(p) => debug_assert(p.format == ArchiveFormat::FormatGz && p.entries.length() == 1 && p.entries[0].path == "notes.txt" && p.entries[0].size == 42L, "the file it holds")
+    Err(_) => debug_assert(false, "gz header")
+  }
+  debug_assert(archive_stamp(0L, true, false) == "Jan 1, 1970, 12:00 AM" && archive_stamp(0L, true, true) == "1970年1月1日 00:00", "dates as Intl writes them: \{archive_stamp(0L, true, false)}")
+}
+
+test "CSV: decoded with its BOM, its delimiter found, quoted fields whole, number columns found, cut said" {
+  let bom = Bytes::new(3 + 4)
+  bom[0] = (0xEF).to_byte()
+  bom[1] = (0xBB).to_byte()
+  bom[2] = (0xBF).to_byte()
+  for i in 0..<4 {
+    bom[3 + i] = "a,b\n".code_unit_at(i).to_byte()
+  }
+  debug_assert(decode_text_bytes(bom) == "a,b\n", "the BOM dropped")
+  debug_assert(csv_delimiter("a;b;c\n1;2;3\n", "x.csv") == 0x3B && csv_delimiter("a,b\n", "x.csv") == 0x2C && csv_delimiter("a,b", "x.tsv") == 0x09, "semicolons found, tabs by name")
+  let t = csv_parse("Region,\"Q4, total\",Note\nNorth,\"1,200\",\"said \"\"hi\"\"\"\nSouth,980,\"two\nlines\"\n")
+  debug_assert(t.headers == ["Region", "Q4, total", "Note"] && t.rows.length() == 2, "the header row and two rows")
+  debug_assert(t.rows[0][2] == "said \"hi\"" && t.rows[1][2] == "two\nlines", "doubled quotes and a line break in a quoted field")
+  debug_assert(t.numeric == [false, true, false], "the number column found (1,200 and 980)")
+  debug_assert(table_fill_column(t) == 2, "the last text column takes the slack")
+  let many = StringBuilder::new()
+  many.write_string("h\n")
+  for i in 0..<600 {
+    many.write_string("\{i}\n")
+  }
+  let cut = csv_parse(many.to_string())
+  debug_assert(cut.rows.length() == csv_rows_max && cut.rows_cut, "500 rows, cut said")
+  let wide = csv_parse("a,b,c\n1,2,3\n", columns_max=2)
+  debug_assert(wide.column_count == 2 && wide.columns_cut, "columns cut at the bound")
+  let partial = csv_parse("a,b\n1,2\n3,4\n5,", truncated=true)
+  debug_assert(partial.rows.length() == 2 && partial.rows_cut, "a cut file's last row left out")
+  debug_assert(csv_parse("").column_count == 0, "an empty file: no table")
+  debug_assert(csv_numeric("$1,234.5") == false && csv_numeric("-12.5%") && csv_numeric("€ 30") && !csv_numeric("1,23") && !csv_numeric("abc"), "numbers as csv.ts finds them")
+  debug_assert(cell_url("https://example.com/x") && cell_url("mailto:a@example.com") && !cell_url("javascript:alert(1)") && !cell_url("https://a b"), "links that open in the browser")
+}
+
+test "JSON tree: rows for the branches open, the default depth, closing brackets, the cap said" {
+  let v = json_read("{\"name\":\"comma\",\"n\":12345678901234567890,\"tags\":[1,{\"x\":null}],\"empty\":{}}").unwrap_or(JsonValue::JNull)
+  let (rows, capped) = json_tree_rows(v, fn(_p : String, depth : Int) { depth < 2 })
+  debug_assert(!capped, "not cut")
+  // ($ open, name, n, tags open, 1, {x} closed (depth 2), ], empty, })
+  debug_assert(rows.length() == 9, "9 rows: \{rows.length()}")
+  match rows[2] {
+    JsonRow::JsonLeaf(_, 1, Some(l), JsonValue::JNum(raw)) => debug_assert(l.text == "n" && raw == "12345678901234567890", "a 64-bit number as written")
+    _ => debug_assert(false, "the number row")
+  }
+  match rows[5] {
+    JsonRow::JsonOpen(_, 2, Some(l), _, false, 1) => debug_assert(l.index && l.text == "1", "the nested object closed at depth 2, its index its label")
+    _ => debug_assert(false, "the closed branch")
+  }
+  match rows[7] {
+    JsonRow::JsonLeaf(_, 1, Some(l), JsonValue::JObj(xs)) => debug_assert(l.text == "empty" && xs.length() == 0, "an empty container a value")
+    _ => debug_assert(false, "the empty object")
+  }
+  let (all, _) = json_tree_rows(v, fn(_p : String, _d : Int) { true })
+  debug_assert(all.length() == 11, "all open: \{all.length()}")
+  let (few, cut) = json_tree_rows(v, fn(_p : String, _d : Int) { true }, most=5)
+  debug_assert(few.length() == 5 && cut, "cut at the bound, said")
+  debug_assert(json_copy_text(JsonValue::JStr("a\"b")) == "a\"b" && json_copy_text(JsonValue::JNum("1e3")) == "1e3", "a string copied as itself, a number as written")
+  debug_assert(json_copy_text(json_read("{\"a\":[1]}").unwrap_or(JsonValue::JNull)) == "{\n  \"a\": [\n    1\n  ]\n}", "a container laid out")
+  debug_assert(json_read("{\"a\":1,}") is None && json_read("[1] x") is None, "no JSON: none")
+}
+
+test "JSON Lines: objects as a table (keys as first seen), mixed records as records, a broken line as source" {
+  let p = json_lines_parse("{\"id\":1,\"name\":\"a\"}\n\n{\"id\":2,\"tags\":[1,2]}\n")
+  match p.table {
+    Some(t) => {
+      debug_assert(t.headers == ["id", "name", "tags"] && t.rows.length() == 2, "columns as first seen")
+      debug_assert(t.rows[1] == ["2", "", "[1, 2]"] && t.numeric == [true, false, false], "a nested value on one line; the id column a number")
+    }
+    None => debug_assert(false, "a table")
+  }
+  let mixed = json_lines_parse("1\n\"two\"\n")
+  debug_assert(mixed.table is None && mixed.records.length() == 2 && !mixed.invalid, "records, no table")
+  debug_assert(json_lines_parse("{\"a\":1}\n{oops\n").invalid, "a broken line: the source instead")
+  let cut = json_lines_parse("{\"a\":1}\n{\"a\":2}\n{\"a\":", truncated=true)
+  debug_assert(!cut.invalid && cut.records.length() == 2 && cut.rows_cut, "a cut file's last line left out")
+}
+
+// (bytes from a list of byte values)
+fn fpd_bytes(xs : Array[Int]) -> Bytes {
+  let b = Bytes::new(xs.length())
+  for i, x in xs {
+    b[i] = x.to_byte()
+  }
+  b
+}
+
+fn fpd_le(out : Array[Int], v : Int64, n : Int) -> Unit {
+  for k in 0..<n {
+    out.push(((v >> (8 * k)) & 0xFFL).to_int())
+  }
+}
+
+test "Archive: forged ZIP64, TAR, PAX and gzip bytes are refused or bounded, never a panic or an endless read" {
+  // (an end record whose ZIP64 locator points past any offset: the locator's huge offset must not wrap)
+  let z64 : Array[Int] = []
+  fpd_le(z64, 0x07064B50L, 4)
+  fpd_le(z64, 0L, 4)
+  fpd_le(z64, 0x7FFFFFFFFFFFFFF0L, 8)
+  fpd_le(z64, 1L, 4)
+  fpd_le(z64, 0x06054B50L, 4)
+  fpd_le(z64, 0L, 4)
+  fpd_le(z64, 0xFFFFL, 2)
+  fpd_le(z64, 0xFFFFL, 2)
+  fpd_le(z64, 0xFFFFFFFFL, 4)
+  fpd_le(z64, 0xFFFFFFFFL, 4)
+  fpd_le(z64, 0L, 2)
+  debug_assert(zip_entries(fpd_bytes(z64)) is Err(_), "a forged ZIP64 locator: refused")
+  // (a central directory said to start and run past the file)
+  let cd : Array[Int] = []
+  fpd_le(cd, 0x06054B50L, 4)
+  fpd_le(cd, 0L, 4)
+  fpd_le(cd, 1L, 2)
+  fpd_le(cd, 1L, 2)
+  fpd_le(cd, 0x7FFFFFF0L, 4)
+  fpd_le(cd, 0x7FFFFFF0L, 4)
+  fpd_le(cd, 0L, 2)
+  debug_assert(zip_entries(fpd_bytes(cd)) is Err(_), "a directory past the file: refused")
+  // (a TAR header whose GNU base-256 size is enormous: no entry, the read ends)
+  let tar : Array[Int] = []
+  for _i in 0..<1536 {
+    tar.push(0)
+  }
+  tar[0] = 0x61
+  tar[124] = 0xFF
+  for k in 125..<136 {
+    tar[k] = 0xFF
+  }
+  tar[156] = 0x30
+  debug_assert(tar_entries(fpd_bytes(tar)) is Err(_), "a forged huge size: no entry, no endless read")
+  // (a PAX record whose length digits overflow)
+  let pax : Array[Int] = []
+  for _i in 0..<2048 {
+    pax.push(0)
+  }
+  let put = fn(at : Int, s : String) { for i in 0..<s.length() { pax[at + i] = s.code_unit_at(i) } }
+  put(0, "PaxHeaders/x")
+  put(124, "00000000040")
+  pax[156] = 0x78
+  put(512, "99999999999999999999 path=evil\n")
+  put(1024, "real.txt")
+  put(1024 + 124, "00000000000")
+  pax[1024 + 156] = 0x30
+  match tar_entries(fpd_bytes(pax)) {
+    Ok(p) => debug_assert(p.entries.length() == 1 && p.entries[0].path == "real.txt", "the overflowing PAX record ignored, the entry under its own name")
+    Err(_) => ()
+  }
+  // (a gzip header whose name runs into the trailer)
+  let gz = [0x1F, 0x8B, 8, 0x08, 0, 0, 0, 0, 0, 3]
+  for _i in 0..<10 {
+    gz.push(0x61)
+  }
+  gz.push(0)
+  for _i in 0..<5 {
+    gz.push(0)
+  }
+  debug_assert(archive_read_all(fpd_bytes(gz), "x.tar.gz") is Err(_) && archive_read_all(fpd_bytes(gz), "notes.gz") is Err(_), "a name over the trailer: refused")
+}

@@ -1,0 +1,123 @@
+// Files let go on the window from outside, as the host says them (`mbui.drop`: Tester::drop_files, its reading
+// answered by hand), on a surface that takes them (`drop_on_surface`: New task's here): they go with its message; a
+// file the host held (over its read limit) is let go and said too large, never sent empty; a drop whose place changed
+// while it was read is let go unsent.
+
+import "comma_app_state"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+// (the Tasks board with New task open, in workspace ws-1)
+fn dr_new_task() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  m.ui.workspace_id.set("ws-1")
+  let fx = effects_of(m)
+  let t = page(m)
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_for(400.0)
+  (m, fx, t)
+}
+
+fn dr_mid(r : (Double, Double, Double, Double)) -> (Double, Double) {
+  (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+}
+
+// (the threads files were asked to be attached to, one entry per ask)
+fn dr_attached(fx : Array[comma_app_state::Effect]) -> Array[String] {
+  let out : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Attach(th, files, _)) => {
+        for f in files {
+          out.push(th + ":" + f.1 + ":" + f.2.length().to_string())
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn dr_failed_notice(m : comma_app_state::AppModel) -> Bool {
+  match signals::untracked(fn() { m.ui.notice.get() }) {
+    Some(n) => n.tone == comma_app_state::NoticeTone::NoticeFailed
+    None => false
+  }
+}
+
+// (the middle of New task's window)
+fn dr_new_task_at(t : ui::Tester) -> (Double, Double) {
+  dr_mid(t.get(view::Role::Dialog, label=msg("station_task_new")).rect)
+}
+
+test "drop routing: files let go on New task go with its first message" {
+  let (_m, fx, t) = dr_new_task()
+  let (x, y) = dr_new_task_at(t)
+  t.drop_files(x, y, [("plan.md", "# plan".to_bytes())])
+  t.run_for(300.0)
+  let got = dr_attached(fx)
+  debug_assert(got == [comma_app_state::new_task_thread + ":plan.md:6"], "New task's: \{joined(got)}")
+  t.dispose()
+}
+
+test "drop routing: a file the host held (over 25 MiB) is let go and said too large, never sent empty" {
+  let (m, fx, t) = dr_new_task()
+  let (bx, by) = dr_new_task_at(t)
+  t.picks_by_hand()
+  t.drop_files(bx, by, [("big.bin", "".to_bytes())])
+  t.picks_held([("big.bin", "0123456789".to_bytes(), "")])
+  t.run_for(100.0)
+  t.pick_answer(t.pick_asks().length())
+  t.run_for(200.0)
+  debug_assert(dr_attached(fx).length() == 0, "nothing sent: \{joined(dr_attached(fx))}")
+  debug_assert(t.picked_release_calls() == [1], "the held file let go: \{t.picked_release_calls().length()}")
+  debug_assert(dr_failed_notice(m), "said too large")
+  t.dispose()
+}
+
+test "drop routing: a drop read while the workspace changes is let go unsent, what the host held let go" {
+  let (m, fx, t) = dr_new_task()
+  let (bx, by) = dr_new_task_at(t)
+  t.picks_by_hand()
+  t.drop_files(bx, by, [("a.txt", "a".to_bytes())])
+  t.run_for(100.0)
+  m.ui.workspace_id.set("ws-2")
+  t.run_for(100.0)
+  t.picks_held([("big.bin", "0123456789".to_bytes(), "")])
+  t.pick_answer(t.pick_asks().length())
+  t.run_for(200.0)
+  debug_assert(dr_attached(fx).length() == 0, "nothing sent after the switch: \{joined(dr_attached(fx))}")
+  debug_assert(t.picked_release_calls() == [1], "the held file let go: \{t.picked_release_calls().length()}")
+  debug_assert(!dr_failed_notice(m), "no too-large notice for a drop let go")
+  t.dispose()
+}
+
+test "drop routing: New task closed before its drop is read: nothing sent, what the host held let go once" {
+  let (m, fx, t) = dr_new_task()
+  let (x, y) = dr_new_task_at(t)
+  t.picks_by_hand()
+  t.drop_files(x, y, [("a.txt", "a".to_bytes()), ("big.bin", "".to_bytes())])
+  t.run_for(100.0)
+  m.act(comma_app_state::AppAction::CloseNewTask)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("station_task_new")) is None, "New task closed")
+  t.picks_held([("a.txt", "a".to_bytes(), ""), ("big.bin", "0123456789".to_bytes(), "")])
+  t.pick_answer(t.pick_asks().length())
+  t.run_for(300.0)
+  debug_assert(dr_attached(fx).length() == 0, "nothing sent: \{joined(dr_attached(fx))}")
+  debug_assert(t.picked_release_calls() == [1, 2], "each held file let go once: \{t.picked_release_calls().length()}")
+  debug_assert(!dr_failed_notice(m), "nothing said")
+  t.dispose()
+}
+
+test "dropped_files: folders left out, at most `most`, every held file let go and the first named" {
+  hostapi::test_picked_clear()
+  let p = fn(name : String, held : Int) { hostapi::Picked::{ name, bytes: name.to_bytes(), held, size: 1.0, src: "" } }
+  let (files, too_large) = dropped_files([p("dir/", 0), p("a", 0), p("big", 7), p("b", 0), p("c", 0), p("huge", 9)], most=2)
+  debug_assert(files.length() == 2 && files[0].0 == "a" && files[1].0 == "b", "two files, no folder: \{files.length()}")
+  debug_assert(too_large == "big", "the first held named: \{too_large}")
+  let released = hostapi::test_picked_release_calls()
+  debug_assert(released == [7, 9], "both held let go: \{released.length()}")
+}

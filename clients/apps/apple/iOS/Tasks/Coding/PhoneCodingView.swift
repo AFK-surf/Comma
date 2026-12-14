@@ -24,7 +24,9 @@ struct PhoneNewTaskView: View {
         .task { _ = try? await model.models.scope.call("models.refresh", [:], workspaceParameter: false) }
         .task { await model.followEnvironments() }
         .task(id: model.environmentID) {
-            await model.loadEnvironment()
+            if !(model.profilesLoaded && model.profilesStation == model.environmentID) {
+                await model.loadEnvironment()
+            }
             if model.inCoding, !model.reposLoaded { await model.loadRepos() }
         }
         .task(id: model.repoID) { await model.loadBranches() }

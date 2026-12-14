@@ -75,7 +75,8 @@ defmodule SalixIM.GroupTriage.Adapter do
   evaluation; `{:ok, state}` gives the evaluator that work's state (`nil`
   for none) — for ordinary `:triage`, only in a chat without outside
   members; for an AI colleague (`:lead`/`:operator`), whenever all
-  triggering human senders in the batch prove `:internal_only` (internal
+  triggering senders in the batch prove `:internal_only` (human senders,
+  plus live-verified workspace root bots/apps on Slack; internal
   evaluation and Router-handoff input only, never posted directly to the
   chat).
   """

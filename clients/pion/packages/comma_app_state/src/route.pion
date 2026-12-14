@@ -169,7 +169,24 @@ pub enum SettingsTab {
 /// workspace: Preferences, Work, System, Archived, Shared, Advanced. A Team Workspace (`team`): the account's own
 /// (Account & General), the organization's (`settings_group_team_workspace`, named after it), then the workspace's
 /// own (Your workspace: what the workspace's grants offer a member).
-pub fn settings_groups(team~ : Bool = false, platform~ : Platform = Platform::MacOS, web~ : Bool = false, condensed~ : Bool = false, proactivity~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
+pub fn settings_groups(team~ : Bool = false, guest~ : Bool = false, platform~ : Platform = Platform::MacOS, web~ : Bool = false, condensed~ : Bool = false, proactivity~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
+  // (AppSettingsRoute.tsx `guestSettingsCategoryIds`: a guest's session keeps only this device's preferences and its
+  // account row, each group keeping those of its categories, a group left with none gone)
+  if guest {
+    let out : Array[(String, Array[SettingsTab])] = []
+    for g in settings_groups(team~, platform~, web~, condensed~, proactivity~) {
+      let kept : Array[SettingsTab] = []
+      for t in g.1 {
+        if guest_settings_tab(t) {
+          kept.push(t)
+        }
+      }
+      if kept.length() > 0 {
+        out.push((g.0, kept))
+      }
+    }
+    return out
+  }
   if team {
     // Matches React workspace-capabilities.ts + useTeamWorkspaceSettings.tsx + AppSettingsRoute.tsx: Team Workspaces
     // grant `localComputers` and lack `personalLlmAccounts`, `personalBilling`, `voice`, `publicShares`.
@@ -232,6 +249,16 @@ pub fn settings_groups(team~ : Bool = false, platform~ : Platform = Platform::Ma
     ("settings_group_shared", [SettingsTab::SharedTasks, SettingsTab::TaskRequests, SettingsTab::MiniApps]),
     ("settings_group_advanced", [SettingsTab::InboundApi, SettingsTab::Devices, SettingsTab::Tailscale, SettingsTab::Debug]),
   ]
+}
+
+///|
+/// Whether a guest's session shows a category (AppSettingsRoute.tsx `guestSettingsCategoryIds`): General, Privacy,
+/// Profile, Appearance, Notifications, Keyboard shortcuts and About.
+pub fn guest_settings_tab(t : SettingsTab) -> Bool {
+  match t {
+    SettingsTab::General | SettingsTab::Privacy | SettingsTab::Profile | SettingsTab::Appearance | SettingsTab::Notifications | SettingsTab::KeyboardShortcuts | SettingsTab::About => true
+    _ => false
+  }
 }
 
 ///|

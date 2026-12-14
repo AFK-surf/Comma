@@ -1,0 +1,34 @@
+// A Task none of the lists read so far holds (an older one the command palette found, beyond the board's first page)
+// opened through the bridge over the demo core: its detail and messages are read in the open workspace's Group
+// (AppCommandPalette.tsx:675-686 navigates with the scope's group), never a page left Loading task for good.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+test "P0 ⌘K: a Task beyond the lists opens in the workspace's Group, its messages read, Loading task let go" {
+  let r = signed_in()
+  let m = r.b.model
+  r.app.settle()
+  r.b.sync()
+  debug_assert(comma_app_state::find_task(signals::untracked(fn() { m.tasks.get() }), "t-old") is None, "t-old is in none of the lists")
+  r.b.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteTask("t-old")))
+  r.app.settle()
+  r.b.sync()
+  debug_assert(sent(r, "OpenTask") >= 1, "the Task asked to open")
+  debug_assert(asked_detail(r, "g_demo", "t-old") >= 1, "its detail read in the workspace's Group (old behavior: never asked, Loading task for good)")
+  debug_assert(signals::untracked(fn() { m.chat_loading.get() }), "loading while its detail is read")
+  let detail = "{\"group_id\":\"g_demo\",\"id\":\"t-old\",\"title\":\"Old launch notes\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[" +
+    "{\"message_id\":\"m-o1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":1719990000,\"content\":[{\"type\":\"text\",\"text\":\"Draft the launch notes\"}]}," +
+    "{\"message_id\":\"m-o2\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_demo\",\"created_at\":1719990010,\"content\":[{\"type\":\"text\",\"text\":\"The launch notes are ready.\"}]}]}"
+  debug_assert(r.app.host.respond("GET", "/v1/comma/groups/g_demo/conversations/t-old", 200, detail), "its detail answered")
+  r.app.settle()
+  r.b.sync()
+  match r.app.host.core.chat_view("t-old") {
+    Some(v) => debug_assert(v.group_id == "g_demo" && v.history_known && v.error is None, "its conversation read, no error")
+    None => debug_assert(false, "its conversation open")
+  }
+  let thread = signals::untracked(fn() { m.thread_messages("t-old") })
+  debug_assert(thread.length() == 2, "both its messages in the thread: \{thread.length()}")
+  debug_assert(!signals::untracked(fn() { m.chat_loading.get() }), "Loading task let go")
+}

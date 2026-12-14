@@ -1,0 +1,23 @@
+{
+  "$schema": "../../../../node_modules/wrangler/config-schema.json",
+  "name": "cue-web-static-staging",
+  "main": "../../../apps/web/wrangler.worker.ts",
+  "account_id": "0367b0648b476f564267fd6f4c2d515e",
+  "compatibility_date": "2026-06-17",
+  "preview_urls": true,
+  "vars": {
+    "PION_SPA": "1",
+  },
+  "assets": {
+    "binding": "ASSETS",
+    "directory": "./dist-staging",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": true,
+  },
+  "routes": [
+    {
+      "pattern": "app-staging.comma.surf",
+      "custom_domain": true,
+    },
+  ],
+}

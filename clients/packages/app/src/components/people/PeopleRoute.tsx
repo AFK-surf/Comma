@@ -1,7 +1,7 @@
 import { getWorkspaceCapabilities } from "@comma/core/contract";
 import { useCall, useTopic, type TaskRequestContact } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
-import { Button } from "@comma/ui/components/Button";
+import { Button, CloseButton } from "@comma/ui/components/Button";
 import { ContentHeader } from "@comma/ui/components/content-header";
 import { Dialog } from "@comma/ui/components/dialog";
 import { PageLoading } from "@comma/ui/components/PageLoading";
@@ -11,7 +11,6 @@ import {
   LoadingCircleIcon,
   MoreHorizontalIcon,
   PlusIcon,
-  XIcon,
 } from "@comma/ui/components/icons";
 import {
   Menu,
@@ -713,14 +712,11 @@ function StartTogether({
             >
               <ExclamationTriangleIcon aria-hidden className="size-3.5 shrink-0" />
               <span className="min-w-0 flex-1">{error}</span>
-              <Button
+              <CloseButton
                 aria-label={m.people_close()}
                 className="text-error-primary"
-                hierarchy="tertiary-gray"
-                iconLeading={<XIcon />}
-                iconOnly
                 onPress={() => setError(undefined)}
-                size="xs"
+                size="md"
               />
             </div>
           ) : null}

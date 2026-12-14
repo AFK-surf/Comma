@@ -7,8 +7,11 @@ license = "UNLICENSED"
 
 [dependencies]
 comma_app_state = { workspace = true }
+comma_workspace = { workspace = true }
 comma_ui = { workspace = true }
 utf16 = { workspace = true }
+# (a picture's path in a reply as written, its `%xx` read: `decodeURI`)
+codec = { workspace = true }
 comma_tokens = { workspace = true }
 comma_icons = { workspace = true }
 comma_i18n = { workspace = true }

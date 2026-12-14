@@ -120,10 +120,10 @@ defmodule SalixIM.AgentDeliveryPayload do
     metadata = Map.put(metadata, "source_message_id", source_message_id)
     trusted_source_text = Keyword.get(opts, :trusted_source_text)
 
-    with {:ok, session_id} <- group_router_session_id(group, router_agent),
-         {:ok, trusted_origin} <-
-           provider_router_trusted_origin(group, metadata, source_message_id, trusted_source_text)
-           |> bind_triage_handoff(Keyword.get(opts, :trusted_triage_handoff), router_agent) do
+    with {:ok, session_id} <- group_router_session_id(group, router_agent) do
+      trusted_origin =
+        provider_router_trusted_origin(group, metadata, source_message_id, trusted_source_text)
+
       {:ok,
        %{
          "participant_payload" => %{"session_id" => session_id},
@@ -131,11 +131,7 @@ defmodule SalixIM.AgentDeliveryPayload do
          "content" => router_message_content(group, content, metadata),
          "trusted_origin" => trusted_origin,
          "source_sent_at_ms" => provider_source_time(metadata),
-         "provider_reply_obligation" =>
-           if(is_map(trusted_origin["triage_delegation"]),
-             do: nil,
-             else: provider_reply_obligation(metadata)
-           ),
+         "provider_reply_obligation" => provider_reply_obligation(metadata),
          "delivery_billing_context" =>
            Keyword.get(opts, :billing_context) ||
              provider_router_billing_context(group, router_agent, metadata, opts)
@@ -166,39 +162,6 @@ defmodule SalixIM.AgentDeliveryPayload do
       _ -> nil
     end
   end
-
-  # This option is supplied by the product port after checking current Router
-  # authority. Provider metadata and source text cannot introduce it. The Task
-  # tool later rereads the immutable obligation and rechecks current authority.
-  defp bind_triage_handoff(origin, nil, _router_agent), do: {:ok, origin}
-
-  defp bind_triage_handoff(%{} = origin, %{} = handoff, router_agent) do
-    expected_keys =
-      ~w(schema namespace_key obligation_id index request_id router_agent_id group_id)
-
-    index = handoff["index"]
-    obligation_id = handoff["obligation_id"]
-
-    valid? =
-      Enum.sort(Map.keys(handoff)) == Enum.sort(expected_keys) and
-        handoff["schema"] == "comma.triage-delegation-origin.v1" and index in 0..1 and
-        is_binary(obligation_id) and
-        Regex.match?(~r/\Atriage-product-[0-9a-f]{64}\z/, obligation_id) and
-        is_binary(handoff["namespace_key"]) and
-        Regex.match?(~r/\A[0-9a-f]{64}\z/, handoff["namespace_key"]) and
-        handoff["request_id"] == "triage-delegation:#{obligation_id}:#{index}" and
-        handoff["request_id"] == origin["source_message_id"] and
-        handoff["group_id"] == origin["agent_group_id"] and
-        handoff["router_agent_id"] == router_agent["agent_id"] and
-        origin["provider"] == "slack" and origin["source_actor_type"] == "provider_system"
-
-    if valid?,
-      do: {:ok, Map.put(origin, "triage_delegation", handoff)},
-      else: {:error, :invalid_triage_delegation_origin}
-  end
-
-  defp bind_triage_handoff(_origin, _handoff, _router_agent),
-    do: {:error, :invalid_triage_delegation_origin}
 
   # Provider ingress seals its checked source before Conversation append.
   # Seal the already-verified ingress source here so Router-owned tools can

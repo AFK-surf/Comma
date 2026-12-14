@@ -1304,7 +1304,7 @@ defmodule SalixIM.LarkDocsTest do
 
       assert worker_apis ==
                Enum.sort(~w(lark.get_chat_history lark.get_thread_replies lark.get_message
-                            lark.search_messages lark.list_chat_files
+                            lark.search_messages lark.search_user_messages lark.list_chat_files
                             lark.fetch_message_resource lark.list_reactions lark.list_pins
                             lark.list_chats lark.search_chats lark.get_chat lark.list_chat_members lark.get_user
                             lark.list_observed_chats lark.list_observed_users

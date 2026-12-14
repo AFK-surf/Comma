@@ -2304,6 +2304,91 @@ defmodule CommaWeb.CommaEventsContractTest do
              409
   end
 
+  test "a New task parameter card: listed, completed with created result, or declined" do
+    %{workspace: workspace, session: session, conversation: conversation} =
+      create_fixture("task-create-card@example.com")
+
+    group = workspace["default_group_id"]
+    {:ok, %{"salix_tenant_id" => tenant}} = Comma.Workspaces.get_by_group(group)
+
+    agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant, group, %{
+        "role" => "router",
+        "runtime_config" => %{"kind" => "internal"}
+      })
+
+    make_req! = fn prompt ->
+      {:ok, request} =
+        SalixAgent.CapabilityRequests.create_capability_request(%{
+          "source_agent_id" => agent["agent_id"],
+          "source_session_id" => SalixStore.Ids.new_session_id(),
+          "tool_call_id" =>
+            "call-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive])),
+          "request_type" => "task_create",
+          "group_id" => group,
+          "tenant_id" => tenant,
+          "surface_kind" => "conversation",
+          "surface_ref" => %{"conversation_id" => conversation["id"]},
+          "expires_at" => SystemsClock.system_time(:second) + 600,
+          "request_payload" => %{
+            "task_create" => %{
+              "prompt" => prompt,
+              "title" => "Fix login",
+              "tool_name" => "task.request_create"
+            }
+          }
+        })
+
+      request["request_id"]
+    end
+
+    path = "/v1/comma/groups/#{group}/conversations/#{conversation["id"]}/requests"
+    first = make_req!.("Fix the login page")
+    second = make_req!.("Check billing metrics")
+
+    assert %{"data" => listed} = user_req(session["token"], :get, path) |> expect_status(200)
+
+    assert %{
+             "type" => "task_create",
+             "status" => "pending",
+             "task_create" => %{"prompt" => "Fix the login page", "title" => "Fix login"}
+           } = Enum.find(listed, &(&1["id"] == first))
+
+    assert user_req(session["token"], :post, "#{path}/#{first}/task-create", json: %{}).status ==
+             400
+
+    assert %{
+             "status" => "completed",
+             "outcome" => "created",
+             "task_create" => %{
+               "result" => %{
+                 "kind" => "task",
+                 "conversation_id" => "cnv_new_1",
+                 "target_label" => "zanwei.guo",
+                 "model_label" => "claude-fable-5-2"
+               }
+             }
+           } =
+             user_req(session["token"], :post, "#{path}/#{first}/task-create",
+               json: %{
+                 "kind" => "task",
+                 "conversation_id" => "cnv_new_1",
+                 "group_id" => group,
+                 "target_label" => "zanwei.guo",
+                 "model_label" => "claude-fable-5-2"
+               }
+             )
+             |> expect_status(200)
+
+    assert user_req(session["token"], :post, "#{path}/#{first}/task-create",
+             json: %{"kind" => "task"}
+           ).status == 409
+
+    assert %{"status" => "completed", "outcome" => "declined"} =
+             user_req(session["token"], :post, "#{path}/#{second}/decline", json: %{})
+             |> expect_status(200)
+  end
+
   test "a simulator's consent card: shown in its Conversation, only the computer's owner allows it" do
     %{workspace: workspace, session: session, user: user, conversation: conversation} =
       create_fixture("simulator-consent@example.com")

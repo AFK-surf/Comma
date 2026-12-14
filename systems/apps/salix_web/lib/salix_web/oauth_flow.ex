@@ -43,6 +43,7 @@ defmodule SalixWeb.OAuthFlow do
   alias Salix.Control.{OAuthApps, OAuthBindings}
   alias SalixStore.OAuth, as: Connections
   alias SalixStore.OAuth.{Adapters, AuthState, LarkDevice}
+  alias SalixStore.OAuth.LarkSuite.{AppScopes, OrgPolicy, ScopeCatalog}
   alias SalixStore.PrivacyCftBindings
 
   @auth_state_ttl_ms 600_000
@@ -73,8 +74,16 @@ defmodule SalixWeb.OAuthFlow do
          {:ok, alias_name} <- require_alias(params),
          {:ok, fields} <- secret_fields(provider, params["fields"]),
          :ok <- app_source_owner(opts),
-         {:ok, app} <- require_app(tenant_id, provider, Keyword.get(opts, :app_source)) do
-      scopes = clean_scopes(params["scopes"])
+         {:ok, app} <- require_app(tenant_id, provider, Keyword.get(opts, :app_source)),
+         {:ok, scopes, exact_scopes?} <-
+           resolve_authorization_scopes(
+             provider,
+             group_id,
+             alias_name,
+             app,
+             params,
+             opts
+           ) do
       state = new_token()
       verifier = new_token()
       redirect_uri = callback_url(provider)
@@ -83,6 +92,7 @@ defmodule SalixWeb.OAuthFlow do
         "redirect_uri" => redirect_uri,
         "state" => state,
         "scopes" => scopes,
+        "exact_scopes" => exact_scopes?,
         "code_challenge" => code_challenge_s256(verifier)
       }
 
@@ -105,6 +115,7 @@ defmodule SalixWeb.OAuthFlow do
             "redirect_after" => blank_to_nil(params["redirect_after"]),
             "origin" => "web",
             "comma_member" => Keyword.get(opts, :comma_member),
+            "workspace_name" => blank_to_nil(Keyword.get(opts, :workspace_name)),
             "bft_member" => Keyword.get(opts, :bft_member),
             "app_source" => Keyword.get(opts, :app_source),
             "owner" => Keyword.get(opts, :owner),
@@ -282,6 +293,7 @@ defmodule SalixWeb.OAuthFlow do
          %{
            "binding_id" => nil,
            "connection_id" => connection_id,
+           "provider_account_id" => account["provider_account_id"],
            "provider_account_name" => account["provider_account_name"]
          }}
 
@@ -291,47 +303,105 @@ defmodule SalixWeb.OAuthFlow do
   end
 
   defp persist_group_connection(auth, provider, tokens, account, connection_id, record) do
-    record = preserve_member_provenance(record, auth, provider)
+    with :ok <- verify_member_account_match(auth, provider, account) do
+      record =
+        record
+        |> preserve_member_provenance(auth, provider)
+        |> merge_incremental_lark_suite_scopes(auth, provider, account)
 
-    case Connections.put(connection_id, record) do
-      :ok ->
-        case OAuthBindings.put(
-               auth["tenant"],
-               auth["group_id"],
-               provider,
-               auth["alias"],
-               connection_id
-             ) do
-          {:ok, binding, previous_connection_id} ->
-            # V1 keeps one connection per binding: re-authorizing an alias
-            # repointed the binding above, so the previous connection is now
-            # unreferenced and must be revoked + deleted — unless the provider
-            # re-issued the same token material (Slack additive grants,
-            # classic GitHub OAuth Apps), in which case revoking it would kill
-            # the token the new binding depends on.
-            if previous_connection_id do
-              cleanup_orphaned_connection(auth["tenant"], previous_connection_id, tokens)
-            end
+      case Connections.put(connection_id, record) do
+        :ok ->
+          case OAuthBindings.put(
+                 auth["tenant"],
+                 auth["group_id"],
+                 provider,
+                 auth["alias"],
+                 connection_id
+               ) do
+            {:ok, binding, previous_connection_id} ->
+              # V1 keeps one connection per binding: re-authorizing an alias
+              # repointed the binding above, so the previous connection is now
+              # unreferenced and must be revoked + deleted — unless the provider
+              # re-issued the same token material (Slack additive grants,
+              # classic GitHub OAuth Apps), in which case revoking it would kill
+              # the token the new binding depends on.
+              if previous_connection_id do
+                cleanup_orphaned_connection(auth["tenant"], previous_connection_id, tokens)
+              end
 
-            {:ok,
-             %{
-               "binding_id" => binding["binding_id"],
-               "connection_id" => connection_id,
-               "provider_account_name" => account["provider_account_name"]
-             }}
+              {:ok,
+               %{
+                 "binding_id" => binding["binding_id"],
+                 "connection_id" => connection_id,
+                 "provider_account_id" => account["provider_account_id"],
+                 "provider_account_name" => account["provider_account_name"]
+               }}
 
-          {:error, reason} ->
-            # A Comma reauthorization can commit its binding even when the
-            # response is lost. Preserve that credential for the fenced retry.
-            if is_nil(auth["comma_operation"]) do
-              _ = delete_connection_record(connection_id)
-            end
+            {:error, reason} ->
+              # A Comma reauthorization can commit its binding even when the
+              # response is lost. Preserve that credential for the fenced retry.
+              if is_nil(auth["comma_operation"]) do
+                _ = delete_connection_record(connection_id)
+              end
 
-            {:error, "persist binding: " <> format_reason(reason)}
+              {:error, "persist binding: " <> format_reason(reason)}
+          end
+
+        {:error, reason} ->
+          {:error, "persist connection: " <> format_reason(reason)}
+      end
+    end
+  end
+
+  defp verify_member_account_match(auth, provider, account) do
+    actual_id = blank_to_nil(account["provider_account_id"])
+    expected_id = blank_to_nil(auth["expected_open_id"])
+
+    cond do
+      is_binary(expected_id) and actual_id != expected_id ->
+        {:error, "signed-in account does not match the verified member account"}
+
+      is_nil(auth["comma_member"]) ->
+        with {:ok, %{"connection_id" => prev_id}}
+             when is_binary(prev_id) and prev_id != "" <-
+               OAuthBindings.get_by_alias(auth["group_id"], provider, auth["alias"]),
+             {:ok,
+              %{
+                "comma_member" => %{"user_id" => uid, "workspace_id" => wid},
+                "provider_account_id" => prev_open_id
+              }}
+             when is_binary(uid) and uid != "" and is_binary(wid) and wid != "" and
+                    is_binary(prev_open_id) and prev_open_id != "" <-
+               Connections.get(prev_id) do
+          if actual_id == prev_open_id,
+            do: :ok,
+            else: {:error, "signed-in account does not match the verified member account"}
+        else
+          _ -> :ok
         end
 
-      {:error, reason} ->
-        {:error, "persist connection: " <> format_reason(reason)}
+      true ->
+        # Even for Plugins browser OAuth fallback (`comma_member` present),
+        # refuse silently overwriting an existing directory-email-verified
+        # connection with a different open_id; the member must disconnect first.
+        with {:ok, %{"connection_id" => prev_id}}
+             when is_binary(prev_id) and prev_id != "" <-
+               OAuthBindings.get_by_alias(auth["group_id"], provider, auth["alias"]),
+             {:ok,
+              %{
+                "verification_method" => "device_directory_email",
+                "provider_account_id" => prev_open_id
+              }}
+             when is_binary(prev_open_id) and prev_open_id != "" <-
+               Connections.get(prev_id) do
+          if actual_id == prev_open_id,
+            do: :ok,
+            else:
+              {:error,
+               "signed-in account does not match the verified member account; disconnect the existing account first"}
+        else
+          _ -> :ok
+        end
     end
   end
 
@@ -345,6 +415,18 @@ defmodule SalixWeb.OAuthFlow do
     extra_metadata =
       account
       |> Map.drop(["provider_account_id", "provider_account_name"])
+
+    verification_method =
+      cond do
+        is_binary(auth["verification_method"]) and auth["verification_method"] != "" ->
+          auth["verification_method"]
+
+        is_map(auth["comma_member"]) ->
+          "browser_oauth"
+
+        true ->
+          nil
+      end
 
     tokens
     |> Map.merge(%{
@@ -363,6 +445,11 @@ defmodule SalixWeb.OAuthFlow do
       "created_at" => now,
       "updated_at" => now
     })
+    |> then(fn rec ->
+      if verification_method,
+        do: Map.put(rec, "verification_method", verification_method),
+        else: rec
+    end)
   end
 
   defp preserve_member_provenance(
@@ -381,11 +468,21 @@ defmodule SalixWeb.OAuthFlow do
           %{
             "tenant" => ^tenant,
             "provider" => ^provider,
+            "provider_account_id" => prev_open_id,
             "comma_member" => %{"user_id" => ^user_id, "workspace_id" => workspace_id} = member
-          }}
-         when is_binary(workspace_id) and workspace_id != "" <-
-           Connections.get(prev_id) do
-      Map.put(record, "comma_member", member)
+          } = prev_conn}
+         when is_binary(workspace_id) and workspace_id != "" and is_binary(prev_open_id) and
+                prev_open_id != "" <-
+           Connections.get(prev_id),
+         true <- record["provider_account_id"] == prev_open_id do
+      verification_method =
+        blank_to_nil(prev_conn["verification_method"]) ||
+          blank_to_nil(record["verification_method"]) ||
+          "browser_oauth"
+
+      record
+      |> Map.put("comma_member", member)
+      |> Map.put("verification_method", verification_method)
     else
       _ -> record
     end
@@ -613,14 +710,18 @@ defmodule SalixWeb.OAuthFlow do
     with {:ok, %{"status" => "pending", "tenant" => tenant, "provider" => provider} = auth} <-
            AuthState.get(state),
          {:ok, app} <- own_app(tenant, provider, client_id, client_secret),
-         {:ok, adapter} <- lookup_adapter(provider) do
+         {:ok, adapter} <- lookup_adapter(provider),
+         {:ok, scopes, exact_scopes?} <- negotiate_submitted_app_scopes(provider, app, auth) do
+      if exact_scopes?, do: _ = AuthState.update_scopes(state, scopes)
+
       challenge =
         Base.url_encode64(:crypto.hash(:sha256, auth["code_verifier"]), padding: false)
 
       adapter.authorization_url(app, %{
         "redirect_uri" => auth["redirect_uri"],
         "state" => state,
-        "scopes" => auth["scopes"],
+        "scopes" => scopes,
+        "exact_scopes" => exact_scopes?,
         "code_challenge" => challenge
       })
     end
@@ -727,10 +828,33 @@ defmodule SalixWeb.OAuthFlow do
   tenant's provider app and never the deployment default, with the member's
   `member_email`). The answer has the link the member confirms.
   """
-  def begin_member_device(tenant_id, provider, scopes, source)
+  def begin_member_device(tenant_id, provider, scopes, source, opts \\ [])
       when provider in ~w(feishu lark) and is_map(source) do
-    with {:ok, app} <- require_app(tenant_id, provider, source) do
-      SalixStore.OAuth.LarkDevice.begin(provider, app, scopes)
+    group_id = Keyword.get(opts, :group_id) || source["group_id"]
+
+    with {:ok, app} <- require_app(tenant_id, provider, source),
+         {:ok, disabled_caps} <- member_disabled_capabilities(group_id, source),
+         {:ok, desired} <- member_device_desired_scopes(scopes, disabled_caps),
+         disabled_only = ScopeCatalog.disabled_only_scopes(disabled_caps),
+         baseline = ScopeCatalog.member_baseline_scopes() -- disabled_only,
+         {:ok, %{effective: effective}} <-
+           AppScopes.negotiate_user_scopes(provider, app, desired,
+             baseline: baseline,
+             fallback_mode: :baseline_cap,
+             include_offline_access: false
+           ) do
+      case SalixStore.OAuth.LarkDevice.begin(provider, app, effective) do
+        {:error, {:device_refused, _}} = refused ->
+          if effective -- baseline != [] do
+            AppScopes.invalidate(provider, app["client_id"])
+            SalixStore.OAuth.LarkDevice.begin(provider, app, baseline)
+          else
+            refused
+          end
+
+        other ->
+          other
+      end
     end
   end
 
@@ -770,6 +894,7 @@ defmodule SalixWeb.OAuthFlow do
               "alias" => alias_name,
               "scopes" => [],
               "comma_member" => comma_member,
+              "verification_method" => "device_directory_email",
               "owner" => SalixAgent.Principal.encode!({:comma_user, comma_member["user_id"]}),
               "app_source" => Map.delete(source, "member_email")
             }
@@ -927,14 +1052,27 @@ defmodule SalixWeb.OAuthFlow do
 
       true ->
         status = if error_message, do: 400, else: 200
-        {:page, status, result_page(provider, auth, error_message)}
+        {:page, status, result_page(provider, auth, completion, error_message)}
     end
   end
 
-  defp result_page("secret", %{"alias" => alias_name}, nil) when is_binary(alias_name),
-    do: SalixWeb.OAuthCallbackPage.render_secret_saved(alias_name)
+  defp result_page("secret", %{"alias" => alias_name}, _completion, nil)
+       when is_binary(alias_name),
+       do: SalixWeb.OAuthCallbackPage.render_secret_saved(alias_name)
 
-  defp result_page(provider, _auth, error_message),
+  defp result_page(provider, auth, completion, nil)
+       when provider in ~w(feishu lark) and is_map(completion) do
+    account_summary = %{
+      "name" => completion["provider_account_name"],
+      "open_id" => completion["provider_account_id"],
+      "alias" => if(is_map(auth), do: auth["alias"]),
+      "workspace_name" => if(is_map(auth), do: auth["workspace_name"])
+    }
+
+    SalixWeb.OAuthCallbackPage.render(provider, nil, account_summary)
+  end
+
+  defp result_page(provider, _auth, _completion, error_message),
     do: SalixWeb.OAuthCallbackPage.render(provider, error_message)
 
   # A Comma conversation's request card for this account ends here, and the
@@ -1232,6 +1370,201 @@ defmodule SalixWeb.OAuthFlow do
 
   defp normalize_provider(provider),
     do: provider |> to_string() |> String.trim() |> String.downcase()
+
+  defp resolve_authorization_scopes(provider, group_id, alias_name, app, params, opts)
+       when provider in ~w(feishu lark) do
+    owner = Keyword.get(opts, :owner)
+    existing = existing_lark_granted_scopes(group_id, provider, alias_name, owner)
+
+    with {:ok, disabled_caps} <-
+           if(alias_name == "#{provider}-member",
+             do: team_disabled_capabilities(group_id),
+             else: {:ok, []}
+           ) do
+      negotiate_opts =
+        [
+          scopes: clean_scopes(params["scopes"]),
+          capabilities: clean_scopes(params["capabilities"]),
+          disabled_capabilities: disabled_caps,
+          existing_scopes: existing
+        ]
+        |> then(fn list ->
+          case Keyword.fetch(opts, :baseline) do
+            {:ok, baseline} -> Keyword.put(list, :baseline, baseline)
+            :error -> list
+          end
+        end)
+        |> then(fn list ->
+          case Keyword.fetch(opts, :desired_default) do
+            {:ok, desired_default} -> Keyword.put(list, :desired_default, desired_default)
+            :error -> list
+          end
+        end)
+        |> then(fn list ->
+          case Keyword.fetch(opts, :fallback_mode) do
+            {:ok, mode} -> Keyword.put(list, :fallback_mode, mode)
+            :error -> list
+          end
+        end)
+
+      case AppScopes.resolve_and_negotiate(provider, app, negotiate_opts) do
+        {:ok, %{effective: effective}} -> {:ok, effective, true}
+        {:error, _} = err -> err
+      end
+    end
+  end
+
+  defp resolve_authorization_scopes(_provider, _group_id, _alias_name, _app, params, _opts) do
+    {:ok, clean_scopes(params["scopes"]), false}
+  end
+
+  defp negotiate_submitted_app_scopes(provider, app, auth) when provider in ~w(feishu lark) do
+    existing =
+      existing_lark_granted_scopes(auth["group_id"], provider, auth["alias"], auth["owner"])
+
+    req_caps = clean_scopes(auth["requested_capabilities"])
+
+    req_scopes =
+      case auth["negotiation_mode"] do
+        "default" -> []
+        "explicit" when req_caps != [] -> []
+        _ -> clean_scopes(auth["scopes"])
+      end
+
+    with {:ok, disabled_caps} <-
+           if(auth["alias"] == "#{provider}-member",
+             do: team_disabled_capabilities(auth["group_id"]),
+             else: {:ok, []}
+           ) do
+      case AppScopes.resolve_and_negotiate(provider, app,
+             scopes: req_scopes,
+             capabilities: req_caps,
+             disabled_capabilities: disabled_caps,
+             existing_scopes: existing
+           ) do
+        {:ok, %{effective: effective}} -> {:ok, effective, true}
+        {:error, {_kind, msg}} -> {:error, msg}
+      end
+    else
+      {:error, {_kind, msg}} -> {:error, msg}
+    end
+  end
+
+  defp negotiate_submitted_app_scopes(_provider, _app, auth),
+    do: {:ok, auth["scopes"], false}
+
+  defp team_disabled_capabilities(group_id) do
+    case OrgPolicy.for_group(group_id) do
+      {:ok, :not_team} ->
+        {:ok, []}
+
+      {:ok, {:team, policy}} ->
+        {:ok, policy.disabled_personal_im_capabilities}
+
+      {:error, :org_policy_unavailable} ->
+        {:error,
+         {:precondition_failed,
+          "organization member IM policy is currently unavailable; try again later"}}
+    end
+  end
+
+  defp member_disabled_capabilities(group_id, _source)
+       when is_binary(group_id) and group_id != "",
+       do: team_disabled_capabilities(group_id)
+
+  defp member_disabled_capabilities(_group_id, _source), do: {:ok, []}
+
+  defp member_device_desired_scopes(scopes, disabled_caps) do
+    cleaned = clean_scopes(scopes)
+    baseline = ScopeCatalog.member_baseline_scopes()
+    desired = ScopeCatalog.desired_member_scopes()
+    disabled_only = ScopeCatalog.disabled_only_scopes(disabled_caps)
+
+    cond do
+      cleaned == [] or cleaned == baseline or cleaned == desired ->
+        {:ok, desired -- disabled_only}
+
+      true ->
+        case ScopeCatalog.normalize_user_scopes(cleaned) do
+          {:ok, valid} ->
+            case ScopeCatalog.blocked_scopes_by_disabled_capabilities(valid, disabled_caps) do
+              {[], _} ->
+                {:ok, (valid -- ["offline_access"]) -- disabled_only}
+
+              {blocked_scopes, owning_caps} ->
+                {:error,
+                 {:precondition_failed,
+                  "organization policy disables capability #{Enum.join(owning_caps, ", ")} (requested scopes: #{Enum.join(blocked_scopes, ", ")})"}}
+            end
+
+          {:error, {:invalid_user_scopes, details}} ->
+            {:error, {:bad_request, ScopeCatalog.format_invalid_user_scopes(details)}}
+        end
+    end
+  end
+
+  defp existing_lark_granted_scopes(group_id, provider, alias_name, owner) do
+    with {:ok, %{"connection_id" => prev_id}} when is_binary(prev_id) and prev_id != "" <-
+           OAuthBindings.get_by_alias(group_id, provider, alias_name),
+         {:ok, prev} <- Connections.get(prev_id),
+         true <- prev["status"] in [nil, "active"],
+         true <- prev["owner"] == owner do
+      prev["scopes"]
+      |> clean_scopes()
+      |> Enum.filter(&ScopeCatalog.user_grantable?/1)
+    else
+      _ -> []
+    end
+  end
+
+  defp merge_incremental_lark_suite_scopes(record, auth, provider, account)
+       when provider in ~w(feishu lark) do
+    with {:ok, %{"connection_id" => prev_id}} when is_binary(prev_id) and prev_id != "" <-
+           OAuthBindings.get_by_alias(auth["group_id"], provider, auth["alias"]),
+         {:ok, prev} <- Connections.get(prev_id),
+         true <- prev["status"] in [nil, "active"],
+         true <- same_lark_owner_or_account?(prev, auth, account) do
+      prev_scopes =
+        prev["scopes"]
+        |> clean_scopes()
+        |> Enum.filter(&ScopeCatalog.user_grantable?/1)
+
+      new_scopes = clean_scopes(record["scopes"])
+      Map.put(record, "scopes", Enum.uniq(prev_scopes ++ new_scopes))
+    else
+      _ -> record
+    end
+  end
+
+  defp merge_incremental_lark_suite_scopes(record, _auth, _provider, _account), do: record
+
+  defp same_lark_owner_or_account?(prev, auth, account) do
+    same_account? =
+      present?(account["provider_account_id"]) and
+        prev["provider_account_id"] == account["provider_account_id"]
+
+    same_owner? =
+      if present?(auth["owner"]) or present?(prev["owner"]),
+        do: prev["owner"] == auth["owner"],
+        else: true
+
+    same_app_source? =
+      normalize_app_source(prev["app_source"]) == normalize_app_source(auth["app_source"])
+
+    same_account? and same_owner? and same_app_source?
+  end
+
+  defp normalize_app_source(nil), do: nil
+
+  defp normalize_app_source(source) when is_map(source) do
+    %{
+      "kind" => source["kind"],
+      "group_id" => source["group_id"],
+      "connect_id" => source["connect_id"]
+    }
+  end
+
+  defp normalize_app_source(other), do: other
 
   defp clean_scopes(scopes) when is_list(scopes) do
     scopes

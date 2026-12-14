@@ -14,7 +14,7 @@ import "ui"
 import "view"
 
 fn dg_file(id : String, name : String, size~ : Int64 = 2048L, modified~ : Int64 = comma_app_state::fixture_now_ms, path~ : Array[String] = [], kind~ : comma_app_state::FileKind = comma_app_state::FileKind::KindOther) -> comma_app_state::DriveFile {
-  comma_app_state::DriveFile::{ id, space: "s-smoke", path, name, folder: false, size, modified_ms: modified, versions: 1, kind, body: "" }
+  comma_app_state::DriveFile::{ id, space: "s-smoke", path, name, folder: false, size, modified_ms: modified, versions: 1, kind, body: "", mime: "" }
 }
 
 // (Drive on `files` alone in the writable space, `w` × `h`)
@@ -623,4 +623,102 @@ test "Drive copy image: copied as the system takes it, failed as it refuses it" 
   }
   t.clipboard_refuses(false)
   t.dispose()
+}
+
+test "Drive copy video: the file saved to Downloads, then that file put on the clipboard as itself" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let fl = dg_file("clip", "clip.mp4")
+  m.act(comma_app_state::AppAction::DriveLoaded(comma_app_state::fixture_spaces(), [fl]))
+  let fx = effects_of(m)
+  let t = ui::Tester::tree(fn(_root : view::View) { () }, w=400.0, h=300.0)
+  t.clipboard_files_supported(true)
+  drive_media_act(m, fl, None, "copy")
+  let mut tid = -1
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SaveFile(id, "clip", _)) => tid = id
+      _ => ()
+    }
+  }
+  debug_assert(tid >= 0 && m.copies_after_save(tid), "saved as a download made to be copied")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, comma_app_state::TransferStage::Moved("/Users/lin/Downloads/clip.mp4"))))
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::CopyFiles(["/Users/lin/Downloads/clip.mp4"], "clip.mp4"))), "the saved file put on the clipboard")
+  // (a plain download is no copy)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFile("clip")))
+  let mut plain = -1
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::SaveFile(id, "clip", _)) => if id != tid { plain = id }
+      _ => ()
+    }
+  }
+  debug_assert(plain >= 0 && !m.copies_after_save(plain), "a download stays a download")
+  t.dispose()
+}
+
+test "Drive multi-select: clicking a folder row toggles its selection instead of opening it" {
+  let alpha_a = dg_file("a1", "a.txt", path=["alpha"])
+  let beta_b = dg_file("b1", "b.txt", path=["beta"])
+  let beta_c = dg_file("b2", "c.txt", path=["beta"])
+  let (_m, _fx, t) = dg_drive([alpha_a, beta_b, beta_c])
+
+  // Enter multi-select via alpha's checkbox.
+  let fr = t.get(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "alpha")])).rect
+  t.move_to(fr.0 + 60.0, fr.1 + fr.3 / 2.0)
+  t.run_shown(200.0)
+  t.click(view::Role::Checkbox, label=msg("drive_select_folder", args=[("name", "alpha")]))
+  t.run_shown(300.0)
+  debug_assert(t.get(view::Role::Checkbox, label=msg("drive_select_folder", args=[("name", "alpha")])).check == Some(view::Check::On), "alpha checked")
+  debug_assert(shows(t, msg("drive_selected_count", args=[("count", "1")])), "1 selected")
+
+  // Clicking beta's row selects beta instead of navigating into it.
+  t.click(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "beta")]))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "alpha")])) is Some(_), "still at root after selecting beta")
+  debug_assert(t.get(view::Role::Checkbox, label=msg("drive_select_folder", args=[("name", "beta")])).check == Some(view::Check::On), "beta checked")
+  debug_assert(shows(t, msg("drive_selected_count", args=[("count", "3")])), "3 selected")
+
+  // Clicking beta's row again deselects it instead of navigating into it.
+  t.click(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "beta")]))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "alpha")])) is Some(_), "still at root after deselecting beta")
+  debug_assert(t.get(view::Role::Checkbox, label=msg("drive_select_folder", args=[("name", "beta")])).check == Some(view::Check::Off), "beta unchecked")
+  debug_assert(shows(t, msg("drive_selected_count", args=[("count", "1")])), "1 selected again")
+
+  // Deselecting alpha leaves multi-select; clicking alpha now opens it.
+  t.click(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "alpha")]))
+  t.run_shown(300.0)
+  debug_assert(t.get(view::Role::Checkbox, label=msg("drive_select_folder", args=[("name", "alpha")])).check == Some(view::Check::Off), "alpha unchecked")
+  t.click(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "alpha")]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "a.txt"), "opened alpha once selection cleared")
+  t.dispose()
+}
+
+test "P-59 Drive list: a column hidden at the list's width takes no room nor gap: Versions ends where the actions start, as DriveFileList's `hidden @sm:flex`" {
+  let files = [dg_file("f-a", "a.txt"), dg_file("f-b", "b.txt")]
+  let versions_label = msg("drive_sort_by", args=[("column", msg("drive_column_versions"))])
+  let size_label = msg("drive_sort_by", args=[("column", msg("drive_column_size"))])
+  let mut checked = 0
+  for w in [900.0, 960.0, 1000.0, 1040.0, 1080.0, 1120.0, 1160.0] {
+    let (_m, _fx, t) = dg_drive(files, w~)
+    // (only Versions shown: the list `@sm`, under `@lg`)
+    match (t.query(view::Role::Button, label=versions_label), t.query(view::Role::Button, label=size_label)) {
+      (Some(v), None) => {
+        let head = t.get(view::Role::Group, label="drive-list-header").rect
+        // (the header: `px-md`, then Versions' column, `gap-md`, the actions' 56)
+        let want = head.0 + head.2 - comma_tokens::space_md - drive_action_width - comma_tokens::space_md - drive_versions_width
+        debug_assert((v.rect.0 - want).abs() < 0.5, "Versions at \{v.rect.0}, its column from \{want} (list \{head.2} wide)")
+        // (each row's "-" in the same column)
+        match dg_drawn(t, "-") {
+          Some(d) => debug_assert(d.x >= want - 0.5 && d.x + d.w <= want + drive_versions_width + 0.5, "the row's Versions under its header: \{d.x}")
+          None => debug_assert(false, "a row's Versions drawn")
+        }
+        checked = checked + 1
+      }
+      _ => ()
+    }
+    t.dispose()
+  }
+  debug_assert(checked > 0, "a width with Versions alone")
 }

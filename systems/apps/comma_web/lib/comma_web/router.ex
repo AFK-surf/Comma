@@ -6063,6 +6063,10 @@ defmodule CommaWeb.Router do
                 |> put_resp_header("cache-control", "private, no-store")
                 |> send_json(200, tree)
 
+              {:error, :not_configured} ->
+                _ = Comma.Synchronicity.ensure_enqueued_for_group(group_id)
+                drive_error(conn, :not_configured)
+
               {:error, reason} ->
                 drive_error(conn, reason)
             end
@@ -6089,8 +6093,15 @@ defmodule CommaWeb.Router do
 
           :not_team ->
             case CommaWeb.DriveBrowse.open_file(group_id, conn.query_params["path"]) do
-              {:ok, stream, _size} -> send_drive_file(conn, stream)
-              {:error, reason} -> drive_error(conn, reason)
+              {:ok, stream, _size} ->
+                send_drive_file(conn, stream)
+
+              {:error, :not_configured} ->
+                _ = Comma.Synchronicity.ensure_enqueued_for_group(group_id)
+                drive_error(conn, :not_configured)
+
+              {:error, reason} ->
+                drive_error(conn, reason)
             end
         end
       else
@@ -6809,6 +6820,40 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/groups/:group_id/conversations/:conversation_id/requests/:request_id/decision" do
     CommaWeb.AgentRequestEndpoints.decide(conn, group_id, conversation_id, request_id)
+  end
+
+  post "/v1/comma/groups/:group_id/conversations/:conversation_id/requests/:request_id/task-create" do
+    CommaWeb.AgentRequestEndpoints.complete_task_create(
+      conn,
+      group_id,
+      conversation_id,
+      request_id
+    )
+  end
+
+  post "/v1/comma/groups/:group_id/conversations/:conversation_id/requests/:request_id/personal-im-send" do
+    CommaWeb.AgentRequestEndpoints.answer_personal_im_send(
+      conn,
+      group_id,
+      conversation_id,
+      request_id
+    )
+  end
+
+  get "/v1/comma/groups/:group_id/personal-im/settings" do
+    CommaWeb.AgentRequestEndpoints.get_personal_im_settings(conn, group_id)
+  end
+
+  put "/v1/comma/groups/:group_id/personal-im/settings" do
+    CommaWeb.AgentRequestEndpoints.update_personal_im_settings(conn, group_id)
+  end
+
+  delete "/v1/comma/groups/:group_id/personal-im/trusted-targets" do
+    CommaWeb.AgentRequestEndpoints.delete_personal_im_trusted_target(conn, group_id)
+  end
+
+  get "/v1/comma/groups/:group_id/personal-im/audits" do
+    CommaWeb.AgentRequestEndpoints.list_personal_im_audits(conn, group_id)
   end
 
   get "/v1/comma/groups/:group_id/conversations/:conversation_id/participants/:participant_id/history/events" do

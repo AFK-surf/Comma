@@ -1,0 +1,62 @@
+// Wave 4.4B's wire: the cloud meeting bot's settings (personal-meetings.ts `settingsWireSchema`, `wireBody`) and a Team
+// Workspace member's pool in the billing summary (comma/schemas.ts `billingTeamPoolSchema`, `.catch(null)` fields).
+
+import "json"
+
+fn w4b_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json in test: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+fn w4b_text(v : json::Json) -> String {
+  match json::stringify(v) {
+    Ok(s) => s
+    Err(_) => ""
+  }
+}
+
+test "meeting bot settings: defaults as the schema's, an unknown autojoin mode is off, a negative revision refused" {
+  match decode_personal_meeting_settings(w4b_json("{}"), "$") {
+    Ok(s) => debug_assert(!s.enabled && s.bot_name is None && s.effective_bot_name == "Comma" && s.caption_language == "auto" && s.autojoin == "off" && s.prefer_local && s.retain_audio && s.revision == 0, "defaults")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_personal_meeting_settings(w4b_json("{\"bot_name\":\"Notes\",\"calendar_autojoin_mode\":\"sometimes\",\"revision\":7}"), "$") {
+    Ok(s) => debug_assert(s.bot_name == Some("Notes") && s.autojoin == "off" && s.revision == 7, "named; an unknown mode caught as off")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_personal_meeting_settings(w4b_json("{\"revision\":-1}"), "$") is Err(_), "a negative revision")
+  debug_assert(decode_personal_meeting_settings(w4b_json("{\"retain_audio\":\"yes\"}"), "$") is Err(_), "a switch not a boolean")
+}
+
+test "meeting bot settings: one field per change, snake_case, with its revision" {
+  debug_assert(w4b_text(personal_meetings_patch_body("retain_audio", "false", 3)) == "{\"retain_audio\":false,\"revision\":3}", "a switch")
+  debug_assert(w4b_text(personal_meetings_patch_body("caption_language", "ja-JP", 0)) == "{\"caption_language\":\"ja-JP\",\"revision\":0}", "a language")
+  debug_assert(w4b_text(personal_meetings_patch_body("bot_name", " Lin's notes ", 1)) == "{\"bot_name\":\"Lin's notes\",\"revision\":1}", "a name trimmed")
+  debug_assert(w4b_text(personal_meetings_patch_body("bot_name", "", 1)) == "{\"bot_name\":null,\"revision\":1}", "none: the default")
+}
+
+test "billing summary: a member's pool read whole; a field that is not credits is none, never the whole summary refused" {
+  let raw = "{\"billing_account_id\":\"ba\",\"current_credits\":5,\"managed_by_org\":true,\"org_name\":\"Acme Inc\",\"team_pool\":{\"status\":\"active\",\"org_name\":\"Acme\",\"purchased_seats\":5,\"pool_total_credits\":100000000,\"pool_used_credits\":\"40000000\",\"pool_remaining_credits\":60000000,\"pool_prepaid_credits\":-3,\"cft_billed_separately\":false,\"member_cap_credits\":20000000,\"member_used_credits\":25000000,\"member_remaining_credits\":0,\"period_start\":\"2026-12-01T00:00:00Z\",\"period_end\":\"2027-01-01T00:00:00Z\"}}"
+  match decode_billing_summary(w4b_json(raw), "$") {
+    Ok(s) =>
+      match s.team_pool {
+        Some(tp) => {
+          debug_assert(s.managed_by_org && tp.org_name == "Acme" && tp.purchased_seats == Some(5L), "the organization and its seats")
+          debug_assert(tp.pool_total == Some(100000000L) && tp.pool_used == Some(40000000L) && tp.pool_remaining == Some(60000000L) && tp.pool_prepaid is None, "the pool, digits read, a negative none")
+          debug_assert(tp.member_cap == Some(20000000L) && tp.member_used == Some(25000000L) && tp.member_remaining == Some(0L) && tp.cft_billed_separately == Some(false), "the member")
+          debug_assert(tp.period_start == "2026-12-01T00:00:00Z" && tp.period_end == "2027-01-01T00:00:00Z", "the period")
+        }
+        None => debug_assert(false, "the pool")
+      }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_billing_summary(w4b_json("{\"billing_account_id\":\"ba\",\"current_credits\":5,\"team_pool\":7}"), "$") {
+    Ok(s) => debug_assert(s.team_pool is None, "a pool not an object is none")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}

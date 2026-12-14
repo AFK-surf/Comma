@@ -428,6 +428,44 @@
   color: var(--color-yellow-500);
 }
 
+.comma-chat-dock-popover-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-xs);
+}
+
+.comma-chat-dock-popover-dismiss-all {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  block-size: var(--spacing-3xl);
+  padding-inline: var(--spacing-sm);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-xs--line-height);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out);
+}
+
+.comma-chat-dock-popover-dismiss-all:hover {
+  background: var(--color-bg-quaternary);
+  color: var(--color-text-primary);
+}
+
+.comma-chat-dock-popover-dismiss-all[data-focus-visible] {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
+}
+
 .comma-chat-dock-popover-close {
   display: inline-flex;
   align-items: center;

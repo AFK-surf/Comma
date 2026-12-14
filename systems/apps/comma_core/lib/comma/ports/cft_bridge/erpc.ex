@@ -223,6 +223,9 @@ defmodule Comma.Ports.CftBridge.Erpc do
   def lookup_swarm_task_request(request),
     do: rpc(BridgeForTeams.SwarmTaskRequests, :lookup, [request])
 
+  @impl true
+  def member_im_policy(org_id), do: rpc(:member_im_policy, [org_id])
+
   defp rpc(fun, args), do: rpc(@target_mod, fun, args)
 
   defp rpc(mod, fun, args) do

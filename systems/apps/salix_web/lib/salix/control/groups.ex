@@ -4,7 +4,7 @@ defmodule Salix.Control.Groups do
   """
 
   alias Salix.Control.{PluginCatalogCache, Store, Tenants}
-  alias SalixStore.{Ids, Keys, SlackTriageChannelCutover}
+  alias SalixStore.{Ids, Keys}
 
   @generated_id_retries 5
   @writable_fields ~w(
@@ -540,20 +540,12 @@ defmodule Salix.Control.Groups do
   end
 
   defp update_group_record(id, attrs) do
-    write = fn ->
+    result =
       Store.update_record(Keys.ctl_group(id), fn group ->
         group
         |> Map.merge(attrs)
         |> without_legacy_fields()
       end)
-    end
-
-    result =
-      if Map.has_key?(attrs, "router_agent_id") do
-        SlackTriageChannelCutover.with_authority_write(write)
-      else
-        write.()
-      end
 
     if match?({:ok, _}, result) and Map.has_key?(attrs, "hidden") do
       _ = PluginCatalogCache.invalidate_group(id)

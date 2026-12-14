@@ -103,6 +103,7 @@ export function TaskMembers({
   conversationId,
   done = false,
   groupId,
+  onCloseCollaboration,
   together,
   workspaceId,
 }: {
@@ -110,6 +111,8 @@ export function TaskMembers({
   changes?: number;
   conversationId: string;
   groupId: string | undefined;
+  /** Host action to close (cancel) an open hosted collaborative Task. */
+  onCloseCollaboration?: (() => Promise<void> | void) | undefined;
   /** The Task's summary says it was started with people: only then has it people to show. */
   together: boolean;
   /** The Task is done or in review: its host can start the next one with the same people from here. */
@@ -125,6 +128,7 @@ export function TaskMembers({
   // A Task together in a Team Workspace bills its host's workspace and counts toward the host's monthly cap.
   const teamWorkspace = useIsTeamWorkspace();
   const [leaving, setLeaving] = useState(false);
+  const [closing, setClosing] = useState(false);
   const [listOpen, setListOpen] = useState(false);
   // The list shows the picker of people to add instead (the host of a Task that takes people after it starts).
   const [adding, setAdding] = useState(false);
@@ -345,6 +349,13 @@ export function TaskMembers({
     );
   };
 
+  const canCloseCollaboration = !membership && Boolean(onCloseCollaboration);
+  const closeCollaboration = () => {
+    if (!onCloseCollaboration) return;
+    setClosing(false);
+    void onCloseCollaboration();
+  };
+
   return (
     <section className="comma-task-panel-section" data-testid="task-panel-members">
       <h2 className="comma-task-panel-heading">{m.people_members()}</h2>
@@ -399,7 +410,7 @@ export function TaskMembers({
                   className="max-h-80"
                   contentClassName={cx(
                     "px-md pt-md",
-                    membership || openRoom ? "pb-sm" : "pb-md"
+                    membership || openRoom || canCloseCollaboration ? "pb-sm" : "pb-md"
                   )}
                   edgeEffect="mask"
                   orientation="vertical"
@@ -527,7 +538,12 @@ export function TaskMembers({
                 ) : null}
                 {openRoom ? (
                   // The host of a Task that takes people after it starts: more from People, while there is room.
-                  <div className="mx-md mb-md flex items-center gap-sm border-t border-secondary pt-sm">
+                  <div
+                    className={cx(
+                      "mx-md flex items-center gap-sm border-t border-secondary pt-sm",
+                      canCloseCollaboration ? "mb-sm" : "mb-md"
+                    )}
+                  >
                     <Button
                       data-testid="task-members-add"
                       hierarchy="tertiary-gray"
@@ -549,6 +565,22 @@ export function TaskMembers({
                             limit: openRoom.limit,
                           })}
                     </span>
+                  </div>
+                ) : null}
+                {canCloseCollaboration ? (
+                  <div className="mx-md mb-md border-t border-secondary pt-sm">
+                    <Button
+                      className="w-full justify-start text-error-primary [--comma-button-hover-bg:var(--color-bg-error-primary)] [--comma-button-hover-fg:var(--color-text-error-primary)]"
+                      data-testid="task-members-close"
+                      hierarchy="tertiary-gray"
+                      onPress={() => {
+                        setListOpen(false);
+                        setClosing(true);
+                      }}
+                      size="xs"
+                    >
+                      {m.people_collab_close()}
+                    </Button>
                   </div>
                 ) : null}
               </>
@@ -583,6 +615,28 @@ export function TaskMembers({
             if (!open) setLeaving(false);
           }}
           title={m.people_member_leave_title()}
+        />
+      ) : null}
+      {closing ? (
+        <Dialog
+          actions={[
+            {
+              hierarchy: "secondary-gray",
+              label: m.people_cancel(),
+              onPress: () => setClosing(false),
+            },
+            {
+              hierarchy: "destructive",
+              label: m.people_collab_close_confirm(),
+              onPress: closeCollaboration,
+            },
+          ]}
+          description={m.people_collab_close_description()}
+          isOpen
+          onOpenChange={(open) => {
+            if (!open) setClosing(false);
+          }}
+          title={m.people_collab_close_title()}
         />
       ) : null}
       {!membership && done && sameTeam.length > 0 ? (

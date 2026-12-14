@@ -1592,7 +1592,7 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     {:ok, _, _} = OAuthBindings.put("tenant", "group", "linear", "linear", "conn-2")
 
     assert {:error, {:missing_oauth, "OAuth binding connection changed"}} =
-             Salix.Bindings.MCPCredentials.resolve(%{
+             Salix.Bindings.MCPCredentials.resolve_internal(%{
                "tenant_id" => "tenant",
                "group_id" => "group",
                "oauth_binding_refs" => %{
@@ -3440,6 +3440,90 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     }
   end
 
+  test "RecommendationOAuthSource couples Feishu/Lark Routine reads with im_read and calendar org policies",
+       ctx do
+    defmodule RoutineCapCftBridge do
+      def member_im_policy(_org_id) do
+        {:ok,
+         %{
+           require_directory_email_match: false,
+           personal_im_attribution_suffix: false,
+           disabled_personal_im_capabilities: :persistent_term.get({__MODULE__, :disabled}, [])
+         }}
+      end
+    end
+
+    prev_cft = SystemsRuntime.get_env(:comma_core, :cft_bridge_mod)
+    SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, RoutineCapCftBridge)
+
+    on_exit(fn ->
+      :persistent_term.erase({RoutineCapCftBridge, :disabled})
+
+      if is_nil(prev_cft),
+        do: SystemsRuntime.delete_env(:comma_core, :cft_bridge_mod),
+        else: SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, prev_cft)
+    end)
+
+    team_ws = Map.merge(ctx.workspace, %{"kind" => "team", "org_id" => "org-routine-cap"})
+
+    for provider <- ["feishu", "lark"] do
+      source = lark_source(ctx, provider)
+
+      # Disabling im_read blocks own_lark_messages and member_lark_get on /im/ paths
+      :persistent_term.put({RoutineCapCftBridge, :disabled}, ["im_read"])
+
+      assert {:error, :capability_disabled_by_org_policy} ==
+               RecommendationOAuthSource.own_lark_messages(team_ws, "user", source)
+
+      assert {:error, :capability_disabled_by_org_policy} ==
+               RecommendationOAuthSource.member_lark_get(
+                 team_ws,
+                 "user",
+                 source,
+                 %{},
+                 "/im/v1/messages/om_1",
+                 []
+               )
+
+      # Disabling calendar blocks member_lark_get on /calendar/ paths
+      :persistent_term.put({RoutineCapCftBridge, :disabled}, ["calendar"])
+
+      assert {:error, :capability_disabled_by_org_policy} ==
+               RecommendationOAuthSource.member_lark_get(
+                 team_ws,
+                 "user",
+                 source,
+                 %{},
+                 "/calendar/v4/calendars/primary/events",
+                 []
+               )
+
+      # Disabling both im_read and calendar skips both in RecommendationLarkMemberSource.read/5
+      hits = :atomics.new(1, signed: false)
+
+      assert {:ok, %{"messages" => %{"matches" => []}}} =
+               CommaWeb.RecommendationLarkMemberSource.read(
+                 provider,
+                 fn
+                   :get, "/authen/v1/user_info", _opts ->
+                     {:ok, %{"open_id" => "ou_me"}}
+
+                   _method, path, _opts ->
+                     :atomics.add(hits, 1, 1)
+
+                     flunk(
+                       "unexpected upstream read to #{path} when im_read and calendar are disabled"
+                     )
+                 end,
+                 SystemsClock.utc_now(),
+                 %{"provider_user_id" => "ou_me"},
+                 disabled_capabilities: ["im_read", "calendar"]
+               )
+
+      assert :atomics.get(hits, 1) == 0
+    end
+  end
+
   defp stub_im(provider, reply, auth \\ %{"open_id" => "ou_me", "tenant_key" => "tk"}) do
     Req.Test.stub(__MODULE__, fn conn ->
       assert conn.method == "GET"
@@ -3498,6 +3582,95 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     :ok = SalixStore.OAuth.put("github-1", connection)
     {:ok, binding, nil} = OAuthBindings.put("tenant", "group", "github", "github", "github-1")
     %{"appId" => "github", "kind" => "managed_oauth", "connectionId" => binding["binding_id"]}
+  end
+
+  defmodule RendezvousBarrier do
+    use SystemsRuntime.Server
+
+    def start_link(_), do: SystemsRuntime.Server.start_link(__MODULE__, nil)
+    def arrive(pid), do: SystemsRuntime.Server.call(pid, :arrive, 5_000)
+
+    @impl true
+    def init(_), do: {:ok, nil}
+
+    @impl true
+    def handle_call(:arrive, from, nil), do: {:noreply, from}
+
+    def handle_call(:arrive, _from, waiting) do
+      SystemsRuntime.Server.reply(waiting, :ok)
+      {:reply, :ok, nil}
+    end
+  end
+
+  test "GitHub issue and comments read concurrently on :thread and issue-only on :access", ctx do
+    alias CommaWeb.ProactiveAnchorRead.Provider
+
+    gh_src = Map.put(github_source(ctx), "enabled", true)
+    gh_grants = CommaWeb.ProactiveTr.default_grants(ctx.workspace, "user", %{sources: [gh_src]})
+
+    gh_scope = %{
+      owner_id: "user",
+      workspace: ctx.workspace,
+      workspace_id: "workspace",
+      grants: gh_grants
+    }
+
+    {:ok, gh_anchor} =
+      SalixStore.ProactiveKernel.anchor_from_key("github", "github:acme/repo/issues/7")
+
+    barrier = start_supervised!(RendezvousBarrier)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      :ok = RendezvousBarrier.arrive(barrier)
+
+      case conn.request_path do
+        "/repos/acme/repo/issues/7" ->
+          Req.Test.json(conn, %{
+            "id" => 7,
+            "title" => "Fix bug",
+            "body" => "details",
+            "state" => "open",
+            "html_url" => "https://github.com/acme/repo/issues/7",
+            "comments" => 1,
+            "created_at" => "2026-12-10T10:00:00Z",
+            "updated_at" => "2026-12-10T10:00:00Z",
+            "user" => %{"id" => 42, "type" => "User"},
+            "assignees" => []
+          })
+
+        "/repos/acme/repo/issues/7/comments" ->
+          Req.Test.json(conn, [
+            %{
+              "id" => 101,
+              "body" => "comment",
+              "created_at" => "2026-12-10T10:01:00Z",
+              "updated_at" => "2026-12-10T10:01:00Z",
+              "user" => %{"id" => 99, "type" => "User"}
+            }
+          ])
+      end
+    end)
+
+    assert {:ok, %{"messages" => [_, _]}} = Provider.read(:thread, gh_anchor, gh_scope)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      assert conn.request_path == "/repos/acme/repo/issues/7"
+
+      Req.Test.json(conn, %{
+        "id" => 7,
+        "title" => "Fix bug",
+        "body" => "details",
+        "state" => "open",
+        "html_url" => "https://github.com/acme/repo/issues/7",
+        "comments" => 1,
+        "created_at" => "2026-12-10T10:00:00Z",
+        "updated_at" => "2026-12-10T10:00:00Z",
+        "user" => %{"id" => 42, "type" => "User"},
+        "assignees" => []
+      })
+    end)
+
+    assert {:ok, %{"subject" => _}} = Provider.read(:access, gh_anchor, gh_scope)
   end
 
   defp github_issue(id, assignee),

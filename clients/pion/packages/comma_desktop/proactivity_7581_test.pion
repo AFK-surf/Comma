@@ -1,0 +1,115 @@
+// #7581 (`ec1461f5dd`) on this host: a screenshot's on-device text read while a decision is in flight is not lost.
+// The moment is judged again once that decision settles without a card, in the same auth and context epochs and for
+// the same text; a card shown, a cancelled decision or the pending reads let go forget it.
+
+// (a host with its sensor up in Slack and a ranked decision in flight for the moment typed, a screenshot copied into
+// the pool and being read: what `h7559` starts, then the moment, the file and the read asked)
+fn h7581(now_ms : signals::Ref[Int64]) -> (ProactivityHost, ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv], Array[String], String) {
+  let (h, sctx, api_ctx, _fc, diags) = h7559(now_ms)
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line()))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  now_ms.v += 2_000L
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\"]}"))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  debug_assert(h.lane_f.t1_in_flight() == 1 && h.active_eval_seq.is_some(), "a ranked decision in flight")
+  let req = match h.ocr.request_ocr("/Users/lin/Desktop/shot.png", h.service.governance.auth_epoch, Some("Slack"), now_ms.v) {
+    Some((id, _)) => id
+    None => ""
+  }
+  debug_assert(req != "", "the screenshot's read asked")
+  (h, sctx, api_ctx, diags, req)
+}
+
+// (the ranked decision in flight answered: `pick` the candidate shown, or nothing above the bar)
+fn h7581_answer(h : ProactivityHost, api_ctx : ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv], show : Bool) -> Unit {
+  let cmd = match h7559_next_decide(api_ctx) {
+    Some(c) => c
+    None => {
+      debug_assert(false, "a file-decide was asked")
+      return
+    }
+  }
+  let body = if show { "{\"need_bp\":8200,\"pick\":\"c0\",\"top1_bp\":9100,\"margin_bp\":3400}" } else { "{\"need_bp\":9900,\"pick\":null,\"top1_bp\":1200,\"margin_bp\":0}" }
+  match interpret_proactivity_api_response(cmd, 200, body) {
+    Some(ev) => api_ctx.emit(ev)
+    None => ()
+  }
+}
+
+test "#7581: text read during a decision that shows nothing judges the same moment again once it settles" {
+  let now_ms = signals::ref_new(10_000L)
+  let (h, _sctx, api_ctx, diags, req) = h7581(now_ms)
+  let before = diags.length()
+  // (the read lands while the decision is in flight: kept for later, nothing judged now)
+  debug_assert(h.handle_ocr_result_event(req, Some("Invoice Q4 total")), "the text set in the pool")
+  debug_assert(h.pending_ocr_reeval is Some(_), "the read is kept for the decision's end")
+  now_ms.v += 250L
+  h.drain()
+  debug_assert(diags.length() == before && h.lane_f.t1_in_flight() == 1, "not judged while in flight")
+  // (the decision settles without a card: the moment is judged once more after the stable delay)
+  h7581_answer(h, api_ctx, false)
+  now_ms.v += 50L
+  h.drain()
+  debug_assert(h.visible_card() is None && diags.length() == before + 1 && diags[before].starts_with("abstain:"), "the decision abstained")
+  debug_assert(h.pending_ocr_reeval is None, "the read is used once")
+  now_ms.v += 250L
+  h.drain()
+  debug_assert(diags.length() > before + 1 || h.lane_f.t1_in_flight() == 1, "judged again with the screenshot's text")
+}
+
+test "#7581: no second look when a card was shown, the text changed, or the decision was cancelled" {
+  // (a card shown for the decision: the kept read is forgotten)
+  let now_ms = signals::ref_new(10_000L)
+  let (h, _sctx, api_ctx, diags, req) = h7581(now_ms)
+  let _ = h.handle_ocr_result_event(req, Some("Invoice Q4 total"))
+  h7581_answer(h, api_ctx, true)
+  now_ms.v += 50L
+  h.drain()
+  debug_assert(h.visible_card() is Some(_) && h.pending_ocr_reeval is None, "a card shown: nothing kept")
+  let shown = diags.length()
+  now_ms.v += 500L
+  h.drain()
+  debug_assert(diags.length() == shown, "not judged again under the card")
+  // (the person typed on: the decision in flight is cancelled, and the kept read with it)
+  let now2 = signals::ref_new(10_000L)
+  let (h2, sctx2, api2, diags2, req2) = h7581(now2)
+  let _ = h2.handle_ocr_result_event(req2, Some("Invoice Q4 total"))
+  debug_assert(h2.pending_ocr_reeval is Some(_), "kept")
+  sctx2.emit(SensorWorkerEv::Line(1, pe_focus_line(value="sending the invoice now")))
+  h2.drain()
+  debug_assert(h2.pending_ocr_reeval is None, "a newer moment forgets it")
+  let _ = api2
+  let _ = diags2
+  // (the reads let go, as when the card host exits or the account changes: forgotten too)
+  let now3 = signals::ref_new(10_000L)
+  let (h3, _sctx3, api3, diags3, req3) = h7581(now3)
+  let _ = h3.handle_ocr_result_event(req3, Some("Invoice Q4 total"))
+  h3.clear_pending_ocr()
+  debug_assert(h3.pending_ocr_reeval is None && h3.ocr.pending_count() == 0, "cleared with the pending reads")
+  let before3 = diags3.length()
+  h7581_answer(h3, api3, false)
+  now3.v += 50L
+  h3.drain()
+  now3.v += 500L
+  h3.drain()
+  debug_assert(diags3.length() == before3 + 1, "only the decision itself is said: no second look")
+}
+
+test "#7581: a read with no decision in flight judges the moment at once, as before" {
+  let now_ms = signals::ref_new(10_000L)
+  let (h, _sctx, api_ctx, diags, req) = h7581(now_ms)
+  h7581_answer(h, api_ctx, false)
+  now_ms.v += 50L
+  h.drain()
+  debug_assert(h.active_eval_seq is None, "settled")
+  let before = diags.length()
+  let _ = h.handle_ocr_result_event(req, Some("Invoice Q4 total"))
+  debug_assert(h.pending_ocr_reeval is None, "nothing kept")
+  now_ms.v += 250L
+  h.drain()
+  debug_assert(diags.length() > before || h.lane_f.t1_in_flight() == 1, "judged again on the fresh evidence")
+}

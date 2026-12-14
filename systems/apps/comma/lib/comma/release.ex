@@ -57,6 +57,9 @@ defmodule Comma.Release do
         is_map(decoded) and decoded["stage"] == "workspace_provisioning" ->
           retry_workspace_provisioning_page(decoded["source"])
 
+        is_map(decoded) and decoded["stage"] == "operator_prompt_refresh" ->
+          operator_prompt_refresh_page(decoded["source"])
+
         true ->
           with {:ok, phase} <- apply(rollout, :state, []) do
             if phase == :complete do
@@ -1034,7 +1037,8 @@ defmodule Comma.Release do
          SystemsRuntime.Proc.whereis(repo) != nil do
       case apply(workspaces, :retry_failed_provisioning_page, [cursor]) do
         {:ok, %{next_cursor: nil} = summary} ->
-          {:ok, summary}
+          {:ok,
+           %{summary | next_cursor: %{"stage" => "operator_prompt_refresh", "source" => nil}}}
 
         {:ok, %{next_cursor: next} = summary} ->
           {:ok,
@@ -1042,6 +1046,45 @@ defmodule Comma.Release do
 
         {:error, reason} ->
           {:error, {:workspace_provisioning, reason}}
+      end
+    else
+      {:ok,
+       %{processed: 0, next_cursor: %{"stage" => "operator_prompt_refresh", "source" => nil}}}
+    end
+  end
+
+  # Queue one bounded page of AI colleague instruction and default-schedule
+  # refreshes after core rollout so existing Operators converge idempotently.
+  defp operator_prompt_refresh_page(cursor) do
+    operators =
+      SystemsRuntime.get_env(
+        :comma,
+        :operator_prompt_refresh_module,
+        Module.concat([BridgeForTeams, Operators])
+      )
+
+    repo =
+      SystemsRuntime.get_env(
+        :comma_core,
+        :cmft_control_bft_repo,
+        Module.concat([BridgeForTeams, Repo])
+      )
+
+    if enabled?(:bridge_for_teams, enabled_subsystems()) and Code.ensure_loaded?(operators) and
+         SystemsRuntime.Proc.whereis(repo) != nil do
+      case apply(operators, :enqueue_prompt_refresh, [[after: cursor]]) do
+        {:ok, %{enqueued: enqueued, next: nil}} ->
+          {:ok, %{processed: enqueued, next_cursor: nil}}
+
+        {:ok, %{enqueued: enqueued, next: next}} ->
+          {:ok,
+           %{
+             processed: enqueued,
+             next_cursor: %{"stage" => "operator_prompt_refresh", "source" => next}
+           }}
+
+        {:error, reason} ->
+          {:error, {:operator_prompt_refresh, reason}}
       end
     else
       {:ok, %{processed: 0, next_cursor: nil}}

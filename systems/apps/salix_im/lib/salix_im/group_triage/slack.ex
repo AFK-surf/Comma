@@ -1,15 +1,8 @@
 defmodule SalixIM.GroupTriage.Slack do
   @moduledoc """
-  The Slack adapter of group triage (`SalixIM.GroupTriage.Adapter`), on for
-  the tenants named in Postgres (`SalixStore.SlackGroupTriage.rollout_status/1`;
-  `enable_tenant/2` and `disable_tenant/1` move one). None is on by default.
-
-  For such a tenant the older Slack triage (`SalixIM.Triage.*`) is off: its
-  one authority, `SalixIM.ProviderConnects.get_slack_triage_authority/4`,
-  refuses the tenant, so its patrol, admission and every effect of it stop,
-  and the two engines never both speak in one organization. Every node reads
-  the same fact, and each write to a channel checks it again when it is
-  granted (`confirm_send_authority/2`), so a tenant taken off stops at once.
+  The Slack adapter of group triage (`SalixIM.GroupTriage.Adapter`), active for
+  all Slack tenants. The older Slack triage engine (`SalixIM.Triage.*`) is
+  retired and permanently disabled.
 
   * `observe_slack/2` is called by `SalixIM.ProviderHTTP` for a verified
     channel message that no Router lane took: no command, no bound Task
@@ -23,9 +16,11 @@ defmodule SalixIM.GroupTriage.Slack do
     (`already_handled`) unless people ask about its progress or for help;
     then the batch is evaluated with the session's state — for ordinary
     `:triage`, only in a chat without outside members; for an AI colleague
-    (`:lead`/`:operator`), whenever all triggering human senders in the batch
-    prove `:internal_only` (internal evaluation and Router-handoff input
-    only, never posted directly to the chat).
+    (`:lead`/`:operator`), whenever every sender in the batch — human senders
+    and, for root channel messages only, workspace bots/apps verified live via
+    `SalixIM.OperatorAudience.classify_slack_app_sender/3` — proves
+    `:internal_only` (internal evaluation and Router-handoff input only, never
+    posted directly to the chat).
   * Every read before a write is live (`conversations.*`), never the mirror:
     a reply or reaction goes out only while the target is unchanged and
     nobody, person or bot, wrote after it, in its thread included
@@ -45,16 +40,17 @@ defmodule SalixIM.GroupTriage.Slack do
 
   alias SalixIM.{
     ConversationAudience,
+    CredentialRedaction,
     ExpressionContext,
-    GroupDirectory,
     GroupTriage,
-    ProviderConnects,
-    ProviderRecipientIdentity
+    ProviderRecipientIdentity,
+    SlackMessageMirror
   }
 
   alias SalixIM.GroupTriage.LarkSuite.TaskDelegator
   alias SalixIM.Provider.Slack, as: Provider
   alias SalixIM.Provider.Slack.{API, Addressee, AudiencePlacement, InboundEvent}
+  alias SalixIM.SlackMessageMirror.Reader, as: MirrorReader
   alias SalixStore.SlackGroupTriage, as: Store
   alias SalixStore.SlackRouterThreadParticipations
 
@@ -62,8 +58,14 @@ defmodule SalixIM.GroupTriage.Slack do
   @ts ~r/\A([0-9]{1,12})\.([0-9]{1,6})\z/
   @channel_id ~r/\A[CG][A-Z0-9]{2,30}\z/
   @user_id ~r/\A[UW][A-Z0-9]{2,30}\z/
+  @bot_id ~r/\AB[A-Z0-9]{2,30}\z/
   @max_context_messages 10
   @max_context_text_bytes 500
+  @max_file_attachments 10
+  @max_attachment_name_bytes 128
+  @user_name_cache_table :salix_im_group_triage_slack_user_names
+  @user_name_cache_ttl_ms 5 * 60_000
+  @user_name_cache_max_entries 4_096
   @context_page 20
   # A thread page is read oldest first; its newest messages are wanted.
   @thread_page 200
@@ -76,130 +78,11 @@ defmodule SalixIM.GroupTriage.Slack do
   @impl true
   def capabilities, do: %{thread_escalation: :task_thread}
 
-  ## Rollout
-
-  @doc """
-  Whether Slack group triage serves `tenant_id`, and the older Slack triage
-  is off for it: `{:ok, boolean}`, or `{:error, :unavailable}` when that
-  cannot be read, which every caller treats as neither.
-  """
-  @spec rollout_status(term()) :: {:ok, boolean()} | {:error, :unavailable}
-  def rollout_status(tenant_id), do: Store.rollout_status(tenant_id)
-
-  @doc "`true` only when `rollout_status/1` reads `{:ok, true}`."
-  @spec enabled_for?(term()) :: boolean()
-  def enabled_for?(tenant_id), do: rollout_status(tenant_id) == {:ok, true}
-
-  @doc """
-  Moves `tenant_id` (one tenant, named) to Slack group triage. Unless `copy: false`,
-  the sources and channels it watched with the older Slack triage come along,
-  in the same transaction, with their switches (`older_triage_config/2`;
-  `:groups` adds Groups whose connects predate the channel table). Records
-  that exist are kept. `:updated_by` names who moved it.
-  """
-  @spec enable_tenant(String.t(), keyword()) :: :ok | {:error, term()}
-  def enable_tenant(tenant_id, opts \\ [])
-
-  def enable_tenant(tenant_id, opts) when is_binary(tenant_id) and tenant_id not in ["", "*"] do
-    with {:ok, config} <-
-           if(Keyword.get(opts, :copy, true),
-             do: older_triage_config(tenant_id, Keyword.get(opts, :groups, [])),
-             else: {:ok, %{sources: [], chats: []}}
-           ) do
-      Store.enable_tenant(
-        tenant_id,
-        Map.put(config, :updated_by, Keyword.get(opts, :updated_by)),
-        Keyword.take(opts, [:now])
-      )
-    end
-  end
-
-  def enable_tenant(_tenant_id, _opts), do: {:error, :invalid_tenant}
-
-  @doc "Takes `tenant_id` off Slack group triage; its unsettled batches end unanswered."
-  @spec disable_tenant(String.t(), keyword()) :: :ok | {:error, term()}
-  def disable_tenant(tenant_id, opts \\ []), do: Store.disable_tenant(tenant_id, opts)
-
-  @doc """
-  The tenant's Slack connects and channels as the older Slack triage has
-  them (`ProviderConnects.list_configured_slack_triage_channels/3`): a source
-  per connect, on when its triage is, and a chat per channel, on or paused.
-  A Group or connect that is gone, or a connect the older triage cannot use,
-  is left out; any other failed read, or a channel list it could not read
-  whole, is an error, so the tenant is not moved with part of its channels.
-  """
-  def older_triage_config(tenant_id, groups) do
-    with {:ok, pairs} <- Store.older_triage_connects(tenant_id),
-         {:ok, listed} <- listed_group_connects(groups) do
-      Enum.reduce_while(Enum.uniq(pairs ++ listed), {:ok, %{sources: [], chats: []}}, fn
-        {group_id, connect_id}, {:ok, acc} ->
-          case older_connect(tenant_id, group_id, connect_id) do
-            {:ok, source, chats} ->
-              {:cont, {:ok, %{sources: [source | acc.sources], chats: chats ++ acc.chats}}}
-
-            :skip ->
-              {:cont, {:ok, acc}}
-
-            {:error, _reason} = error ->
-              {:halt, error}
-          end
-      end)
-    end
-  end
-
-  # The Slack connects of the Groups named, read whole: a Group that is gone
-  # is left out, and any other failed read stops the move.
-  defp listed_group_connects(groups) do
-    Enum.reduce_while(groups, {:ok, []}, fn group_id, {:ok, acc} ->
-      case ProviderConnects.list_group_im_connects(group_id, "slack") do
-        {:ok, connects} ->
-          {:cont, {:ok, acc ++ Enum.map(connects, &{group_id, &1["connect_id"]})}}
-
-        {:error, :not_found} ->
-          {:cont, {:ok, acc}}
-
-        {:error, reason} ->
-          {:halt, {:error, reason}}
-
-        _unreadable ->
-          {:halt, {:error, :unavailable}}
-      end
-    end)
-  end
-
-  defp older_connect(tenant_id, group_id, connect_id) do
-    with {:ok, %{"router_agent_id" => router}} <- GroupDirectory.get_group(group_id, tenant_id),
-         {:ok, %{"tenant_id" => ^tenant_id} = connect} <-
-           ProviderConnects.get_active_connect_by_id(group_id, connect_id, "slack"),
-         {:ok, %{channels: channels} = listed} <-
-           ProviderConnects.list_configured_slack_triage_channels(tenant_id, group_id, connect_id),
-         true <- listed[:scan_complete] == true || {:error, :incomplete_channel_scan} do
-      base = %{tenant_id: tenant_id, group_id: group_id, connect_id: connect_id}
-
-      {:ok,
-       Map.merge(base, %{router_agent_id: router, enabled: connect["triage_enabled"] == true}),
-       for(
-         channel <- channels,
-         do:
-           Map.merge(base, %{
-             chat_id: channel.channel_id,
-             chat_name: channel.channel_name,
-             enabled: channel.enabled
-           })
-       )}
-    else
-      {:error, reason} when reason in [:not_found, :slack_triage_authority_ineligible] -> :skip
-      {:ok, _other_group_or_tenant} -> :skip
-      {:error, reason} -> {:error, reason}
-      _unreadable -> {:error, :unavailable}
-    end
-  end
-
   ## Intake
 
   @doc """
-  Stores one Slack channel message for triage when the tenant is on Slack
-  group triage and the channel is watched. Best effort: always `:ok`.
+  Stores one Slack channel message for triage when the channel is watched.
+  Best effort: always `:ok`.
   """
   @spec observe_slack(map(), map()) :: :ok
   def observe_slack(connect, event) when is_map(connect) and is_map(event) do
@@ -223,22 +106,21 @@ defmodule SalixIM.GroupTriage.Slack do
          true <- not left_thread?(connect, channel, thread_ts, ts),
          sender_id when sender_id != "" <-
            if(bot?, do: bot_actor_id(event), else: InboundEvent.user_id(event)),
-         body when body != "" <- message_text(event),
-         {:ok, true} <- rollout_status(tenant_id) do
+         attachments = extract_file_attachments(event),
+         body when body != "" <- message_text_with_attachments(event, attachments) do
+      message =
+        ambient_message(event, ts, sender_id, body, sent_at_ms, bot?)
+        |> then(fn map ->
+          if attachments != [], do: Map.put(map, :file_attachments, attachments), else: map
+        end)
+
       GroupTriage.store_ambient(
         "slack",
         tenant_id,
         connect_id,
         channel,
         if(thread_ts == ts, do: "", else: thread_ts),
-        %{
-          message_id: ts,
-          sender_id: sender_id,
-          sender_name: if(bot?, do: bot_name(event), else: ""),
-          text: body,
-          sent_at_ms: sent_at_ms,
-          sender_type: if(bot?, do: "app", else: "user")
-        }
+        message
       )
     else
       _not_watched -> :ok
@@ -287,12 +169,51 @@ defmodule SalixIM.GroupTriage.Slack do
     )
   end
 
+  defp ambient_message(event, ts, sender_id, body, sent_at_ms, bot?) do
+    base = %{
+      message_id: ts,
+      sender_id: sender_id,
+      sender_name: if(bot?, do: bot_name(event), else: ""),
+      text: body,
+      sent_at_ms: sent_at_ms,
+      sender_type: if(bot?, do: "app", else: "user")
+    }
+
+    if bot? do
+      base
+      |> Map.put(:bot_user_id, bot_user_id(event))
+      |> Map.put(:bot_team_id, bot_team_id(event))
+    else
+      base
+    end
+  end
+
   defp bot_name(event) do
     profile = if is_map(event["bot_profile"]), do: event["bot_profile"], else: %{}
 
     bounded(
       text(profile["name"]) |> then(&if(&1 == "", do: text(event["username"]), else: &1)),
       256
+    )
+  end
+
+  defp bot_user_id(event) do
+    profile = if is_map(event["bot_profile"]), do: event["bot_profile"], else: %{}
+
+    Enum.find_value(
+      [InboundEvent.user_id(event), profile["user_id"]],
+      "",
+      &if(text(&1) != "", do: text(&1))
+    )
+  end
+
+  defp bot_team_id(event) do
+    profile = if is_map(event["bot_profile"]), do: event["bot_profile"], else: %{}
+
+    Enum.find_value(
+      [event["source_team"], profile["team_id"], event["team"]],
+      "",
+      &if(text(&1) != "", do: text(&1))
     )
   end
 
@@ -482,6 +403,31 @@ defmodule SalixIM.GroupTriage.Slack do
   end
 
   defp user_name(batch, connect, user_id, opts) do
+    use_cache? =
+      Keyword.get(opts, :user_name_cache, is_nil(Keyword.get(opts, :provider_call)))
+
+    if use_cache? do
+      cache_scope =
+        text(connect["workspace_id"]) |> then(&if(&1 == "", do: batch.connect_id, else: &1))
+
+      case lookup_cached_user_name(batch.tenant_id, cache_scope, user_id) do
+        {:ok, cached} ->
+          cached
+
+        :miss ->
+          resolved = fetch_live_user_name(batch, connect, user_id, opts)
+
+          if resolved != "",
+            do: put_cached_user_name(batch.tenant_id, cache_scope, user_id, resolved)
+
+          resolved
+      end
+    else
+      fetch_live_user_name(batch, connect, user_id, opts)
+    end
+  end
+
+  defp fetch_live_user_name(batch, connect, user_id, opts) do
     case call(batch, connect, "users.info", %{"user" => user_id}, opts) do
       {:ok, %{} = user} ->
         profile = if is_map(user["profile"]), do: user["profile"], else: %{}
@@ -495,6 +441,66 @@ defmodule SalixIM.GroupTriage.Slack do
       _unreadable ->
         ""
     end
+  end
+
+  @doc false
+  def create_user_name_cache_table! do
+    case SystemsRuntime.ETS.whereis(@user_name_cache_table) do
+      :undefined ->
+        try do
+          SystemsRuntime.ETS.new(@user_name_cache_table, [
+            :named_table,
+            :public,
+            :set,
+            read_concurrency: true
+          ])
+        rescue
+          ArgumentError -> @user_name_cache_table
+        end
+
+      _existing ->
+        @user_name_cache_table
+    end
+  end
+
+  @doc false
+  def clear_user_name_cache do
+    table = create_user_name_cache_table!()
+    SystemsRuntime.ETS.delete_all_objects(table)
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp lookup_cached_user_name(tenant_id, scope, user_id) do
+    table = create_user_name_cache_table!()
+    now = SystemsClock.monotonic_time(:millisecond)
+    key = {tenant_id, scope, user_id}
+
+    case SystemsRuntime.ETS.lookup(table, key) do
+      [{^key, name, expires_at}] when expires_at > now -> {:ok, name}
+      _other -> :miss
+    end
+  rescue
+    ArgumentError -> :miss
+  end
+
+  defp put_cached_user_name(tenant_id, scope, user_id, name) do
+    table = create_user_name_cache_table!()
+    now = SystemsClock.monotonic_time(:millisecond)
+
+    if SystemsRuntime.ETS.info(table, :size) >= @user_name_cache_max_entries do
+      SystemsRuntime.ETS.delete_all_objects(table)
+    end
+
+    SystemsRuntime.ETS.insert(
+      table,
+      {{tenant_id, scope, user_id}, name, now + @user_name_cache_ttl_ms}
+    )
+
+    :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   @impl true
@@ -514,7 +520,7 @@ defmodule SalixIM.GroupTriage.Slack do
     |> context_page(connect, earliest, opts)
     |> Enum.filter(&is_map/1)
     |> Enum.reject(&(text(&1["subtype"]) in ["tombstone", "message_deleted"]))
-    |> Enum.map(&context_message/1)
+    |> Enum.map(&context_message(&1, connect))
     |> Enum.reject(fn message ->
       message["message_id"] == "" or MapSet.member?(batch_ids, message["message_id"]) or
         message["text"] == "" or
@@ -529,13 +535,19 @@ defmodule SalixIM.GroupTriage.Slack do
   end
 
   defp context_page(%{thread_key: ""} = batch, connect, earliest, opts) do
-    params =
-      %{"channel" => batch.chat_id, "limit" => @context_page, "inclusive" => false}
-      |> put_present("latest", earliest["message_id"])
+    case mirror_context_page(batch, connect, earliest, opts) do
+      {:ok, messages} ->
+        messages
 
-    case page(call(batch, connect, "conversations.history", params, opts)) do
-      {:ok, messages, _cursor} -> Enum.reverse(messages)
-      :unreadable -> []
+      :fallback ->
+        params =
+          %{"channel" => batch.chat_id, "limit" => @context_page, "inclusive" => false}
+          |> put_present("latest", earliest["message_id"])
+
+        case page(call(batch, connect, "conversations.history", params, opts)) do
+          {:ok, messages, _cursor} -> Enum.reverse(messages)
+          :unreadable -> []
+        end
     end
   end
 
@@ -543,12 +555,90 @@ defmodule SalixIM.GroupTriage.Slack do
   # message; only the last pages' messages are kept. A thread too long to
   # reach that point in five pages gives no context rather than its start.
   defp context_page(batch, connect, earliest, opts) do
-    params =
-      %{"channel" => batch.chat_id, "ts" => batch.thread_key, "limit" => @thread_page}
-      |> put_present("latest", earliest["message_id"])
-      |> Map.put("inclusive", false)
+    case mirror_context_page(batch, connect, earliest, opts) do
+      {:ok, [_ | _] = messages} ->
+        messages
 
-    thread_pages(batch, connect, params, opts, @max_thread_pages, [])
+      _empty_or_fallback ->
+        params =
+          %{"channel" => batch.chat_id, "ts" => batch.thread_key, "limit" => @thread_page}
+          |> put_present("latest", earliest["message_id"])
+          |> Map.put("inclusive", false)
+
+        thread_pages(batch, connect, params, opts, @max_thread_pages, [])
+    end
+  end
+
+  defp mirror_context_page(batch, connect, earliest, opts) do
+    explicit_reader = Keyword.get(opts, :mirror_reader)
+    provider_stubbed? = is_function(Keyword.get(opts, :provider_call), 5)
+
+    cond do
+      is_nil(explicit_reader) and provider_stubbed? ->
+        :fallback
+
+      is_nil(explicit_reader) and not SlackMessageMirror.enabled?() ->
+        :fallback
+
+      true ->
+        reader = explicit_reader || MirrorReader.impl()
+        kind = if(batch.thread_key == "", do: :history, else: :replies)
+        arity = if(kind == :history, do: 2, else: 3)
+
+        if is_atom(reader) and not is_nil(reader) and Code.ensure_loaded?(reader) and
+             function_exported?(reader, kind, arity) do
+          scope = %{
+            "tenant_id" => text(connect["tenant_id"]),
+            "workspace_id" => text(connect["workspace_id"]),
+            "channel_id" => batch.chat_id
+          }
+
+          read_opts =
+            [limit: @context_page, inclusive: false]
+            |> then(fn o ->
+              case text(earliest["message_id"]) do
+                "" -> o
+                latest -> Keyword.put(o, :latest, latest)
+              end
+            end)
+
+          result =
+            case kind do
+              :history -> reader.history(scope, read_opts)
+              :replies -> reader.replies(scope, batch.thread_key, read_opts)
+            end
+
+          case result do
+            # `Reader.replies/3` returns ascending pages from the thread root;
+            # when a long thread exceeds one page (`has_more?: true`), fall back
+            # to live `conversations.replies` so the newest pre-batch replies
+            # are not truncated.
+            {:ok, %{messages: _messages, has_more?: true}} when kind == :replies ->
+              :fallback
+
+            {:ok, %{messages: messages}} when is_list(messages) ->
+              ordered =
+                if kind == :history, do: Enum.reverse(messages), else: messages
+
+              {:ok, ordered}
+
+            {:ok, messages} when is_list(messages) ->
+              ordered =
+                if kind == :history, do: Enum.reverse(messages), else: messages
+
+              {:ok, ordered}
+
+            _error ->
+              :fallback
+          end
+        else
+          :fallback
+        end
+    end
+  rescue
+    _exception -> :fallback
+  catch
+    _kind, _reason -> :fallback
   end
 
   defp thread_pages(_batch, _connect, _params, _opts, 0, _kept), do: []
@@ -582,8 +672,8 @@ defmodule SalixIM.GroupTriage.Slack do
 
   defp page(_unreadable), do: :unreadable
 
-  defp context_message(message) do
-    ts = text(message["ts"])
+  defp context_message(message, connect) do
+    ts = text(message["ts"] || message["message_ts"])
 
     sent_at_ms =
       case ts_ms(ts) do
@@ -595,18 +685,125 @@ defmodule SalixIM.GroupTriage.Slack do
 
     sender_name =
       Enum.find_value(
-        [profile["display_name"], profile["real_name"], message["username"]],
+        [
+          profile["display_name"],
+          profile["real_name"],
+          message["actor_label"],
+          message["username"]
+        ],
         "",
         &if(text(&1) != "", do: text(&1))
       )
       |> then(&if(&1 == "", do: bot_name(message), else: &1))
 
-    %{
+    attachments = extract_file_attachments(message)
+
+    entry = %{
       "message_id" => ts,
       "sender_name" => sender_name,
-      "text" => message |> message_text() |> Store.redact() |> bounded(@max_context_text_bytes),
+      "speaker_role" => context_speaker_role(message, connect),
+      "text" =>
+        message
+        |> message_text_with_attachments(attachments)
+        |> Store.redact()
+        |> bounded(@max_context_text_bytes),
       "sent_at_ms" => sent_at_ms
     }
+
+    if attachments != [], do: Map.put(entry, "file_attachments", attachments), else: entry
+  end
+
+  defp context_speaker_role(message, connect) do
+    bot_user_id = text(connect["bot_user_id"])
+    bot_id = text(connect["bot_id"])
+    msg_user = text(message["user"] || message["user_id"])
+    msg_bot_id = text(message["bot_id"])
+    actor_kind = text(message["actor_kind"])
+
+    cond do
+      (bot_user_id != "" and msg_user == bot_user_id) or
+          (bot_id != "" and msg_bot_id == bot_id) ->
+        "self_bot"
+
+      msg_bot_id != "" or text(message["app_id"]) != "" or
+        text(message["subtype"]) == "bot_message" or
+          actor_kind in ["bot", "app", "agent"] ->
+        "other_bot"
+
+      true ->
+        "human"
+    end
+  end
+
+  defp extract_file_attachments(message) when is_map(message) do
+    message
+    |> Map.get("files")
+    |> List.wrap()
+    |> Enum.take(@max_file_attachments)
+    |> Enum.flat_map(fn
+      %{} = file ->
+        raw_name = text(file["name"]) |> then(&if(&1 == "", do: text(file["title"]), else: &1))
+
+        redacted_name =
+          raw_name
+          |> CredentialRedaction.redact_untrusted_text()
+          |> bounded(@max_attachment_name_bytes)
+
+        if redacted_name != "" do
+          [%{"name" => redacted_name, "kind" => classify_file_kind(file)}]
+        else
+          []
+        end
+
+      _other ->
+        []
+    end)
+  end
+
+  defp extract_file_attachments(_message), do: []
+
+  defp classify_file_kind(file) do
+    mime = file["mimetype"] |> text() |> String.downcase()
+    filetype = file["filetype"] |> text() |> String.downcase()
+
+    cond do
+      String.starts_with?(mime, "image/") or filetype in ~w(png jpg jpeg gif webp bmp svg heic) ->
+        "image"
+
+      mime == "application/pdf" or filetype == "pdf" ->
+        "pdf"
+
+      String.starts_with?(mime, "text/") or
+          filetype in ~w(txt md csv json log yaml yml xml html) ->
+        "text"
+
+      String.starts_with?(mime, "audio/") or filetype in ~w(mp3 wav m4a ogg flac) ->
+        "audio"
+
+      String.starts_with?(mime, "video/") or filetype in ~w(mp4 mov webm mkv avi) ->
+        "video"
+
+      true ->
+        "file"
+    end
+  end
+
+  defp message_text_with_attachments(message, attachments) do
+    body = message_text(message)
+
+    case attachments do
+      [] ->
+        body
+
+      _non_empty ->
+        summary =
+          attachments
+          |> Enum.take(3)
+          |> Enum.map_join(", ", fn %{"kind" => kind, "name" => name} -> "#{kind}: #{name}" end)
+
+        tag = "[attached #{summary}]"
+        if body == "", do: tag, else: body <> "\n" <> tag
+    end
   end
 
   @impl true
@@ -659,15 +856,41 @@ defmodule SalixIM.GroupTriage.Slack do
 
   @doc false
   def operator_audience(batch, connect, opts) do
-    case extract_operator_human_senders(List.wrap(batch.messages_json)) do
-      {:ok, [_ | _] = human_ids} ->
-        SalixIM.OperatorAudience.classify_slack_users(
-          connect,
-          Enum.uniq(human_ids),
-          audience_reads(batch, connect, opts)
-        )
+    case extract_operator_senders(List.wrap(batch.messages_json)) do
+      {:ok, human_ids, app_messages} when human_ids != [] or app_messages != [] ->
+        if app_messages != [] and batch.thread_key != "" do
+          :unknown
+        else
+          reads = audience_reads(batch, connect, opts)
 
-      _invalid_or_bot_only ->
+          human_results =
+            if human_ids == [] do
+              []
+            else
+              [
+                SalixIM.OperatorAudience.classify_slack_users(
+                  connect,
+                  Enum.uniq(human_ids),
+                  reads
+                )
+              ]
+            end
+
+          app_results =
+            app_messages
+            |> Enum.uniq()
+            |> Enum.map(fn app_info ->
+              SalixIM.OperatorAudience.classify_slack_app_sender(
+                connect,
+                Map.put(app_info, :channel_id, batch.chat_id),
+                reads
+              )
+            end)
+
+          merge_operator_audiences(human_results ++ app_results)
+        end
+
+      _invalid ->
         :unknown
     end
   rescue
@@ -676,23 +899,37 @@ defmodule SalixIM.GroupTriage.Slack do
     _kind, _reason -> :unknown
   end
 
-  defp extract_operator_human_senders([]), do: :error
+  defp merge_operator_audiences([]), do: :unknown
 
-  defp extract_operator_human_senders(messages) do
-    Enum.reduce_while(messages, {:ok, []}, fn
-      %{} = msg, {:ok, acc} ->
+  defp merge_operator_audiences(results) do
+    cond do
+      :external in results -> :external
+      Enum.all?(results, &(&1 == :internal_only)) -> :internal_only
+      true -> :unknown
+    end
+  end
+
+  defp extract_operator_senders([]), do: :error
+
+  defp extract_operator_senders(messages) do
+    Enum.reduce_while(messages, {:ok, [], []}, fn
+      %{} = msg, {:ok, human_ids, app_messages} ->
         sender_id = text(msg["sender_id"])
         sender_type = text(msg["sender_type"])
 
         cond do
-          sender_type == "app" ->
-            {:cont, {:ok, acc}}
+          sender_type == "app" or
+              (sender_type == "" and sender_id != "" and not Regex.match?(@user_id, sender_id)) ->
+            app_info = %{
+              bot_id: if(Regex.match?(@bot_id, sender_id), do: sender_id, else: ""),
+              bot_user_id: text(msg["bot_user_id"]),
+              bot_team_id: text(msg["bot_team_id"])
+            }
 
-          sender_type == "" and sender_id != "" and not Regex.match?(@user_id, sender_id) ->
-            {:cont, {:ok, acc}}
+            {:cont, {:ok, human_ids, [app_info | app_messages]}}
 
-          Regex.match?(@user_id, sender_id) ->
-            {:cont, {:ok, [sender_id | acc]}}
+          sender_type in ["", "user"] and Regex.match?(@user_id, sender_id) ->
+            {:cont, {:ok, [sender_id | human_ids], app_messages}}
 
           true ->
             {:halt, :error}
@@ -781,7 +1018,10 @@ defmodule SalixIM.GroupTriage.Slack do
     end
   end
 
-  defp stored_text(message), do: message |> message_text() |> Store.stored_text()
+  defp stored_text(message) do
+    attachments = extract_file_attachments(message)
+    message |> message_text_with_attachments(attachments) |> Store.stored_text()
+  end
 
   defp changed?(message),
     do: message["edited"] != nil or text(message["subtype"]) in ["tombstone", "message_deleted"]
@@ -825,6 +1065,12 @@ defmodule SalixIM.GroupTriage.Slack do
             {:ok, %{} = user} -> AudiencePlacement.classify_user(connect, user)
             _unreadable -> nil
           end
+        end,
+        lookup_bot: fn bot_id ->
+          case call(batch, connect, "bots.info", %{"bot" => bot_id}, opts) do
+            {:ok, %{} = bot} -> {:ok, bot}
+            _unreadable -> :error
+          end
         end
       ]
     else
@@ -855,13 +1101,62 @@ defmodule SalixIM.GroupTriage.Slack do
   def reply(batch, connect, reply, opts) do
     thread = if batch.thread_key == "", do: batch.target_message_id, else: batch.thread_key
 
-    call(
-      batch,
-      connect,
-      "chat.postMessage",
-      %{"channel" => batch.chat_id, "thread_ts" => thread, "text" => reply},
-      opts
-    )
+    case call(
+           batch,
+           connect,
+           "chat.postMessage",
+           %{"channel" => batch.chat_id, "thread_ts" => thread, "text" => reply},
+           opts
+         ) do
+      {:ok, _sent} = ok ->
+        maybe_mark_participating(batch, connect, thread, opts)
+        ok
+
+      other ->
+        other
+    end
+  end
+
+  defp maybe_mark_participating(batch, connect, thread, opts) do
+    recorder = Keyword.get(opts, :participation_recorder)
+    provider_stubbed? = is_function(Keyword.get(opts, :provider_call), 5)
+
+    cond do
+      is_function(recorder, 6) ->
+        recorder.(
+          batch.group_id,
+          batch.connect_id,
+          text(connect["workspace_id"]),
+          text(connect["bot_user_id"]),
+          batch.chat_id,
+          thread
+        )
+
+      not provider_stubbed? ->
+        _ =
+          SlackRouterThreadParticipations.mark_participating(
+            batch.group_id,
+            batch.connect_id,
+            text(connect["workspace_id"]),
+            text(connect["bot_user_id"]),
+            batch.chat_id,
+            thread
+          )
+
+      true ->
+        :ok
+    end
+  rescue
+    exception ->
+      Logger.debug(
+        "group_triage_mark_participating_failed class=#{inspect(exception.__struct__)}"
+      )
+
+      :ok
+  catch
+    kind, _reason ->
+      Logger.debug("group_triage_mark_participating_failed kind=#{inspect(kind)}")
+      :ok
   end
 
   @impl true
@@ -891,7 +1186,7 @@ defmodule SalixIM.GroupTriage.Slack do
       "event_type" => "message",
       "event_id" => "triage:" <> batch.id
     }
-    |> Map.merge(author(text(target["sender_id"])))
+    |> Map.merge(author(target))
     |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
     |> Map.new()
     |> ProviderRecipientIdentity.put(connect)
@@ -899,15 +1194,31 @@ defmodule SalixIM.GroupTriage.Slack do
 
   # A person is a Slack user id; an alert's author is an app or bot, which
   # Slack ingress marks `app_authored` and never passes as a person.
-  defp author(""), do: %{}
+  defp author(%{} = target) do
+    sender_id = text(target["sender_id"])
+    sender_type = text(target["sender_type"])
 
-  defp author("A" <> _ = app_id), do: %{"app_authored" => true, "source_app_id" => app_id}
+    cond do
+      sender_id == "" ->
+        %{}
 
-  defp author(sender_id) do
-    if Regex.match?(@user_id, sender_id),
-      do: %{"user_id" => sender_id},
-      else: %{"app_authored" => true, "source_bot_id" => sender_id}
+      sender_type != "app" and Regex.match?(@user_id, sender_id) ->
+        %{"user_id" => sender_id}
+
+      true ->
+        base =
+          case sender_id do
+            "A" <> _ = app_id -> %{"app_authored" => true, "source_app_id" => app_id}
+            bot_id -> %{"app_authored" => true, "source_bot_id" => bot_id}
+          end
+
+        base
+        |> put_present("source_bot_user_id", text(target["bot_user_id"]))
+        |> put_present("source_bot_team_id", text(target["bot_team_id"]))
+    end
   end
+
+  defp author(_target), do: %{}
 
   @impl true
   def router_allowed?(_batch, _connect), do: true
@@ -939,6 +1250,9 @@ defmodule SalixIM.GroupTriage.Slack do
       case operation do
         "users.info" ->
           API.user_info(token, params["user"])
+
+        "bots.info" ->
+          API.bot_info(token, params["bot"])
 
         "emoji.list" ->
           API.request_form(token, "emoji.list", %{})["emoji"]

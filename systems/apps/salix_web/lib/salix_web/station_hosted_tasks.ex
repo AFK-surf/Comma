@@ -82,6 +82,32 @@ defmodule SalixWeb.StationHostedTasks do
     end
   end
 
+  # Every unenrolled computer with Tasks in the Group's index is checked
+  # against its owner, so no page of the Group's devices hides one.
+  @impl true
+  def owned_device_ids(%{tenant_id: tenant_id, group_id: group_id} = scope, viewer_user_id)
+      when is_binary(tenant_id) and is_binary(group_id) and is_binary(viewer_user_id) and
+             viewer_user_id != "" do
+    owned_among(scope, viewer_user_id, StationTaskIndex.unenrolled_device_ids(group_id))
+  end
+
+  def owned_device_ids(_scope, _viewer_user_id), do: []
+
+  defp owned_among(%{tenant_id: tenant_id, group_id: group_id}, viewer_user_id, device_ids)
+       when is_binary(tenant_id) and is_binary(group_id) and is_binary(viewer_user_id) and
+              viewer_user_id != "" do
+    device_ids
+    |> Enum.reject(&SalixStore.CodingSandboxes.device?/1)
+    |> Enum.filter(fn device_id ->
+      match?(
+        {:ok, _},
+        SalixEnv.Control.get_owned_environment(device_id, group_id, tenant_id, viewer_user_id)
+      )
+    end)
+  end
+
+  defp owned_among(_scope, _viewer_user_id, _device_ids), do: []
+
   # Who writes, as people see it where several Groups write in one place (a
   # still.fail workspace connected to several Comma workspaces and Agent
   # Swarms): the Group, by its name; "Comma" when it still has the default
@@ -118,7 +144,7 @@ defmodule SalixWeb.StationHostedTasks do
 
   defp ask(scope, station_id, thread, method, params) do
     with %StationTaskIndex.Row{} = row <-
-           StationTaskIndex.get(scope.group_id, station_id, thread) || {:error, :not_found},
+           find_row(scope, station_id, thread) || {:error, :not_found},
          run_id when is_binary(run_id) <-
            online_run(scope.tenant_id, scope.group_id, row.device_id) || {:error, :device_offline} do
       case connector().request(run_id, method, params.(row.task), timeout: @timeout_ms) do
@@ -128,6 +154,25 @@ defmodule SalixWeb.StationHostedTasks do
         {:error, reason} -> {:error, {:station_refused, reason(reason)}}
       end
     end
+  end
+
+  # A row of an enrolled or connected station first; only when the thread is
+  # on an unenrolled personal desktop is that one device checked against the
+  # viewer, so other Tasks never read the owner of every device of the Group.
+  defp find_row(scope, station_id, thread) do
+    StationTaskIndex.get(scope.group_id, station_id, thread) ||
+      case StationTaskIndex.unenrolled_device_id(scope.group_id, station_id, thread) do
+        device_id when is_binary(device_id) ->
+          viewer = scope[:viewer_user_id] || scope["viewer_user_id"]
+
+          case owned_among(scope, viewer, [device_id]) do
+            [] -> nil
+            owned -> StationTaskIndex.get(scope.group_id, station_id, thread, owned)
+          end
+
+        nil ->
+          nil
+      end
   end
 
   defp online_run(tenant, group, device) do

@@ -1,0 +1,369 @@
+// Regression tests for standalone HTML preview (sidebar chat attachments + Drive files) and collaborative task
+// member name & avatar resolution in chat rows and reply previews.
+
+test "HTML preview: file kind detection and inert external resource detection" {
+  debug_assert(is_html_preview("game.html", ""), "html ext")
+  debug_assert(is_html_preview("index.HTM", "application/octet-stream"), "htm ext")
+  debug_assert(is_html_preview("preview", "text/html; charset=utf-8"), "text/html mime without ext")
+  debug_assert(!is_html_preview("notes.txt", "text/html"), "known non-html ext wins over mime")
+  debug_assert(!is_html_preview("photo.png", "image/png"), "image is not html")
+
+  let self_contained = "<!DOCTYPE html><html lang=\"zh-CN\"><head><link rel=\"icon\" href=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>\"><style>body{margin:0}</style></head><body><canvas></canvas><script>const s = '<script src=\"https://not-real.example/x.js\">';</script><!-- <script src=\"https://commented.example/y.js\"></script> --></body></html>".to_bytes()
+  debug_assert(!detect_blocked_external_resources(self_contained), "self-contained html has no blocked external resources")
+
+  let ext_script = "<!doctype html><html><head><script src=\"https://cdn.example/app.js\"></script></head><body></body></html>".to_bytes()
+  debug_assert(detect_blocked_external_resources(ext_script), "external script src detected")
+
+  let rel_script = "<!doctype html><html><head><script src=\"./app.js\"></script></head><body></body></html>".to_bytes()
+  debug_assert(detect_blocked_external_resources(rel_script), "relative script src detected")
+
+  let data_script = "<!doctype html><html><head><script src=\"blob:null/123\"></script></head><body></body></html>".to_bytes()
+  debug_assert(!detect_blocked_external_resources(data_script), "blob script is allowed offline")
+
+  let ext_link = "<!doctype html><html><head><link href=\"./chapter.css\" rel=\"stylesheet\"></head><body></body></html>".to_bytes()
+  debug_assert(detect_blocked_external_resources(ext_link), "external stylesheet link detected")
+
+  let css_import = "<!doctype html><html><head><style>@import url(\"https://fonts.example/a.css\");</style></head><body></body></html>".to_bytes()
+  debug_assert(detect_blocked_external_resources(css_import), "css @import detected")
+
+  // Multi-block document with many inline scripts/styles stays linear and detects final external @import.
+  let multi = StringBuilder::new()
+  for _ in 0..<200 {
+    multi.write_string("<script>var s = '<script src=\"https://nope.example/a.js\"></script>';</script><style>body{color:#111}</style>")
+  }
+  debug_assert(!detect_blocked_external_resources(multi.to_string().to_bytes()), "multi-block inline scripts/styles without external refs")
+  multi.write_string("<style>@import url('https://fonts.example/a.css');</style>")
+  debug_assert(detect_blocked_external_resources(multi.to_string().to_bytes()), "multi-block external @import detected")
+}
+
+test "HTML preview: a tag's quoted attribute values and RCDATA text are never read as tags (P1-3)" {
+  // (as Electron's DOMParser reads them: an attribute's value and a textarea's or title's words are text)
+  let in_attr = "<!doctype html><html><body><div data-demo=\"<script src='https://cdn.example/a.js'></script>\">x</div></body></html>".to_bytes()
+  debug_assert(!detect_blocked_external_resources(in_attr), "a script tag inside a double-quoted attribute value")
+  let in_single = "<!doctype html><html><body><a title='<link rel=\"stylesheet\" href=\"https://cdn.example/a.css\">'>x</a></body></html>".to_bytes()
+  debug_assert(!detect_blocked_external_resources(in_single), "a link tag inside a single-quoted attribute value")
+  let in_textarea = "<!doctype html><html><body><textarea><link rel=\"stylesheet\" href=\"https://cdn.example/a.css\"></textarea></body></html>".to_bytes()
+  debug_assert(!detect_blocked_external_resources(in_textarea), "a link tag inside a textarea")
+  let in_title = "<!doctype html><html><head><TITLE><script src=\"https://cdn.example/a.js\"></script></TITLE></head><body></body></html>".to_bytes()
+  debug_assert(!detect_blocked_external_resources(in_title), "a script tag inside the title")
+  // (a real one after them is still found)
+  let after = "<div data-demo=\"<script src='https://cdn.example/a.js'>\"></div><textarea><script src=\"https://x.example/b.js\"></script></textarea><script src=\"https://cdn.example/real.js\"></script>".to_bytes()
+  debug_assert(detect_blocked_external_resources(after), "a real external script after them")
+  // (an unclosed textarea swallows the rest, as the parser does)
+  let unclosed = "<textarea><script src=\"https://cdn.example/a.js\"></script>".to_bytes()
+  debug_assert(!detect_blocked_external_resources(unclosed), "an unclosed textarea's words")
+}
+
+test "HTML preview: the source shown without a web view stops on a character boundary and says it was cut (P2-2)" {
+  // (`中` is 3 bytes: one starting a byte before the limit is left out whole, never cut in two)
+  let b = StringBuilder::new()
+  for _ in 0..<(text_preview_max - 1) {
+    b.write_string("a")
+  }
+  b.write_string("中中")
+  let (text, cut) = html_source_head(b.to_string().to_bytes())
+  debug_assert(cut, "longer than text_preview_max: cut")
+  debug_assert(text.to_bytes().length() == text_preview_max - 1 && !text.contains("\u{FFFD}"), "ends before the character the limit falls in: \{text.to_bytes().length()}")
+  let (short, short_cut) = html_source_head("<p>中文</p>".to_bytes())
+  debug_assert(!short_cut && short == "<p>中文</p>", "a short file whole")
+}
+
+test "HTML preview: without a mounted web view the source grows with its lines instead of the room's fixed height (P1-1)" {
+  let lines = StringBuilder::new()
+  lines.write_string("<!doctype html>\n<html><body>\n")
+  for i in 0..<80 {
+    lines.write_string("<p>line \{i}</p>\n")
+  }
+  lines.write_string("</body></html>\n")
+  let html = lines.to_string().to_bytes()
+  // (a host that has web views but mounts none for this one: the desktop's Shell when the system has no web view)
+  set_web_views(Some(fn(_slot : view::View, _what : WebSlot) -> Bool { false }))
+  comma_ui::set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    html_preview_panel(root, "f-long", "long.html", html, fill_height=fn() { 120.0 })
+    let _ = root.box(fn(after : view::View) {
+      let _ = after.height(view::Live::Is(Some(20.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label="after-preview"))))
+    })
+  }, w=900.0, h=4000.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  let src = match t.query(view::Role::Group, label="file-preview-html-source:f-long") { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  let next = match t.query(view::Role::Group, label="after-preview") { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  debug_assert(src.3 > 120.0, "the source is taller than the web view's room: \{src.3}")
+  debug_assert(next.1 >= src.1 + src.3 - 0.5, "what follows starts below the source, never under it: \{next.1} vs \{src.1 + src.3}")
+  set_web_views(None)
+  t.dispose()
+}
+
+test "HTML preview: chat sidebar attachment mounts WebSlot::HtmlPreviewSlot instead of source code and surfaces offline notice when external resources exist" {
+  let html_self = "<!DOCTYPE html><html><head><title>Fish</title></head><body><h1>Play</h1></body></html>".to_bytes()
+  let html_ext = "<!DOCTYPE html><html><head><script src=\"https://cdn.example/a.js\"></script></head><body><h1>Ext</h1></body></html>".to_bytes()
+
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-html")),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-html", title: "Fish Game" }],
+    threads=[("t-html", [
+      comma_app_state::Message::{ id: "m-1", from: "Comma", at_ms: 1796880000000L, parts: [comma_app_state::Part::Markdown("Done")] },
+    ])],
+  )
+  let cf_self = comma_app_state::ChatFile::{ message: "m-1", index: 0, kind: "file", name: "game.html", mime: "text/html", size: html_self.length().to_int64(), local: false, path: "", hosted: false }
+  let cf_ext = comma_app_state::ChatFile::{ message: "m-1", index: 1, kind: "file", name: "ext.html", mime: "text/html", size: html_ext.length().to_int64(), local: false, path: "", hosted: false }
+  let key_self = comma_app_state::chat_file_key(cf_self)
+  let key_ext = comma_app_state::chat_file_key(cf_ext)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([cf_self, cf_ext]))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key_self, comma_app_state::MediaState::MediaHere(html_self, "text/html")))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key_ext, comma_app_state::MediaState::MediaHere(html_ext, "text/html")))))
+  preview_in_sidebar(m, key_self)
+
+  let mounted : Array[(String, Int)] = []
+  set_web_views(Some(fn(slot : view::View, what : WebSlot) -> Bool {
+    match what {
+      WebSlot::HtmlPreviewSlot(id, b) => {
+        mounted.push((id, b.length()))
+        let _ = slot.words(view::Live::Is("sandboxed html webview"), look=view::words_plain)
+        true
+      }
+      _ => false
+    }
+  }))
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  debug_assert(mounted.length() == 1 && mounted[0].0 == key_self && mounted[0].1 == html_self.length(), "self-contained chat attachment mounted HtmlPreviewSlot")
+  debug_assert(shows(t, "sandboxed html webview"), "webview shown instead of code block")
+  debug_assert(!shows(t, "<!DOCTYPE html>"), "raw html source not shown when webview mounts")
+  debug_assert(!shows(t, msg("file_preview_html_external_blocked")), "no offline notice for self-contained html")
+
+  // Switch to the attachment with external <script src>: offline notice banner must show.
+  preview_in_sidebar(m, key_ext)
+  t.run_for(300.0)
+  debug_assert(mounted.length() == 2 && mounted[1].0 == key_ext, "external html attachment mounted HtmlPreviewSlot")
+  debug_assert(shows(t, msg("file_preview_html_external_blocked")), "offline notice shown for external script")
+
+  // Oversized HTML refused via MediaRefused("too_large") renders file_preview_too_large, never generic unavailable.
+  let cf_refused = comma_app_state::ChatFile::{ message: "m-1", index: 3, kind: "file", name: "refused.html", mime: "text/html", size: 0L, local: false, path: "", hosted: false }
+  let key_refused = comma_app_state::chat_file_key(cf_refused)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([cf_self, cf_ext, cf_refused]))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key_refused, comma_app_state::MediaState::MediaRefused("too_large")))))
+  preview_in_sidebar(m, key_refused)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="file-preview-html-too-large") is Some(_) && shows(t, msg("file_preview_too_large")), "too_large refusal shows file_preview_too_large")
+
+  // Oversized HTML (> 10 MiB) shows file_preview_too_large and does not mount webview.
+  let chunk = "                                                                "
+  let sb = StringBuilder::new()
+  let need = (html_preview_max_bytes / chunk.length()) + 2
+  for _i in 0..<need {
+    sb.write_string(chunk)
+  }
+  let big = sb.to_string().to_bytes()
+  let cf_big = comma_app_state::ChatFile::{ message: "m-1", index: 2, kind: "file", name: "huge.html", mime: "text/html", size: big.length().to_int64(), local: false, path: "", hosted: false }
+  let key_big = comma_app_state::chat_file_key(cf_big)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([cf_self, cf_ext, cf_big, cf_refused]))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key_big, comma_app_state::MediaState::MediaHere(big, "text/html")))))
+  preview_in_sidebar(m, key_big)
+  t.run_for(300.0)
+  debug_assert(mounted.length() == 2 && shows(t, msg("file_preview_too_large")), "oversized html rejected without webview")
+
+  set_web_views(None)
+  t.dispose()
+}
+
+test "HTML preview: Drive HTML file (by extension and by MIME-only text/html) mounts WebSlot::HtmlPreviewSlot when web views exist" {
+  let html = "<!doctype html><html><body><h1>Drive Page</h1></body></html>".to_bytes()
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let fl = comma_app_state::DriveFile::{ id: "f-html", space: m.drive.get().space, path: [], name: "report.html", folder: false, kind: comma_app_state::FileKind::KindOther, size: html.length().to_int64(), modified_ms: 1796880000000L, versions: 1, body: "", mime: "text/html" }
+  let fl_mime = comma_app_state::DriveFile::{ id: "f-mime", space: m.drive.get().space, path: [], name: "report", folder: false, kind: comma_app_state::FileKind::KindOther, size: html.length().to_int64(), modified_ms: 1796880000000L, versions: 1, body: "", mime: "text/html; charset=utf-8" }
+  debug_assert(comma_app_state::preview_reads_bytes("report", mime="text/html; charset=utf-8"), "MIME-only text/html Drive file reads bytes")
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), [fl, fl_mime]))
+  set_file_reader(Some(fn(id : String) { if id == "f-html" || id == "f-mime" { Some(Ok(html)) } else { None } }))
+
+  let mounted : Array[String] = []
+  set_web_views(Some(fn(slot : view::View, what : WebSlot) -> Bool {
+    match what {
+      WebSlot::HtmlPreviewSlot(id, _) => {
+        mounted.push(id)
+        let _ = slot.words(view::Live::Is("drive html webview:" + id), look=view::words_plain)
+        true
+      }
+      _ => false
+    }
+  }))
+  let t = page(m, w=1280.0, h=800.0)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-html")))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
+  t.run_for(300.0)
+  debug_assert(mounted.contains("f-html") && shows(t, "drive html webview:f-html"), "Drive HTML preview mounted webview")
+  debug_assert(!shows(t, "<!doctype html>"), "Drive HTML preview does not show raw source when webview mounts")
+
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-mime")))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FilesRead))
+  t.run_for(300.0)
+  debug_assert(mounted.contains("f-mime") && shows(t, "drive html webview:f-mime"), "MIME-only Drive HTML preview mounted webview")
+
+  set_web_views(None)
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "HTML preview: a Drive HTML file known past 10 MiB is said too large without its bytes being read (P2-1)" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let big = comma_app_state::DriveFile::{ id: "f-big-html", space: m.drive.get().space, path: [], name: "dump", folder: false, kind: comma_app_state::FileKind::KindOther, size: 20971520L, modified_ms: 1796880000000L, versions: 1, body: "", mime: "text/html" }
+  let edge = comma_app_state::DriveFile::{ ..big, id: "f-edge-html", name: "edge.html", size: comma_app_state::html_preview_max_bytes.to_int64(), mime: "" }
+  debug_assert(comma_app_state::html_preview_too_large(big) && !comma_app_state::html_preview_too_large(edge), "past 10 MiB only; exactly 10 MiB still previews")
+  debug_assert(!comma_app_state::html_preview_too_large(comma_app_state::DriveFile::{ ..big, name: "dump.bin", mime: "" }), "only HTML previews")
+  m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), [big]))
+  let asked : Array[String] = []
+  set_file_reader(Some(fn(id : String) { asked.push(id); None }))
+  set_web_views(Some(fn(_slot : view::View, _what : WebSlot) -> Bool { true }))
+  let t = page(m, w=1280.0, h=800.0)
+  m.act(comma_app_state::AppAction::PreviewFile(Some("f-big-html")))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("file_preview_too_large")), "said too large")
+  debug_assert(!asked.contains("f-big-html"), "its bytes never asked for")
+  set_web_views(None)
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "Collaborative chat: a reply's preview of the account's own message takes its new picture once the account changes it (P2-3)" {
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-own")),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-own", title: "Own face" }],
+    threads=[("t-own", [
+      comma_app_state::Message::{ id: "m-me", from: "", at_ms: 1796880000000L, parts: [comma_app_state::Part::Said("Check the build")] },
+      comma_app_state::Message::{ id: "m-w", from: "Comma", at_ms: 1796880010000L, parts: [comma_app_state::Part::Markdown("Green.")] },
+    ])],
+  )
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), avatar_id: "av-1" })))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatSenders([
+    comma_app_state::ChatSender::{ message: "m-me", role: "self", actor: "u-me", participant: "", name: "", platform: false, root: "m-me" },
+    comma_app_state::ChatSender::{ message: "m-w", role: "worker", actor: "ag-1", participant: "p-1", name: "", platform: false, root: "m-me" },
+  ]))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "m-w", reply_to: "m-me", thread_root: "m-me" },
+  ]))))
+  let asked : Array[String] = []
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) => asked.push(k)
+      _ => ()
+    }
+  })
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  debug_assert(asked.contains(own_avatar_key("av-1")), "the preview asks for the account's picture: \{asked.join(",")}")
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), avatar_id: "av-2" })))
+  t.run_for(300.0)
+  debug_assert(asked.contains(own_avatar_key("av-2")), "its new picture asked for once changed: \{asked.join(",")}")
+  t.dispose()
+}
+
+test "Collaborative chat member resolves host name and avatar from TaskPeople without falling back to User or dashed PlaceholderIcon" {
+  let av_key = collab_avatar_key("g-host", "t-collab", "u-host", "av-1")
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-collab")),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-collab", title: "Fish Game" }],
+    threads=[("t-collab", [
+      comma_app_state::Message::{ id: "m-u1", from: "", at_ms: 1796880000000L, parts: [comma_app_state::Part::Said("Make a fish game")] },
+      comma_app_state::Message::{ id: "m-w1", from: "Comma", at_ms: 1796880010000L, parts: [comma_app_state::Part::Markdown("Game is ready!")] },
+    ])],
+  )
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatSenders([
+    comma_app_state::ChatSender::{ message: "m-u1", role: "member", actor: "u-host", participant: "", name: "", platform: false, root: "m-u1" },
+    comma_app_state::ChatSender::{ message: "m-w1", role: "worker", actor: "ag-1", participant: "p-1", name: "", platform: false, root: "m-u1" },
+  ]))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "m-w1", reply_to: "m-u1", thread_root: "m-u1" },
+  ]))))
+  let asked_media : Array[String] = []
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) => asked_media.push(k)
+      _ => ()
+    }
+  })
+
+  // 1. Even before TaskPeople arrives, unnamed member avatar uses user silhouette ("@"), NEVER empty-name PlaceholderIcon ("").
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Image, label=comma_ui::email_seat_name) is Some(_), "unnamed member avatar falls back to user silhouette")
+  debug_assert(shows(t, "User"), "unnamed member falls back to User label before TaskPeople arrives")
+
+  // 2. Once TaskPeople arrives (joined membership with host name + collab-avatar key), row label updates to host's name and requests avatar media.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::People([
+    comma_app_state::TaskPeople::{
+      task: "t-collab",
+      role: "member",
+      membership: "mem-1",
+      people: [
+        comma_app_state::TaskPerson::{ id: "u-host", name: "Lin Host", email: "", seat: "", at_sign: false, guest: false, role: "host", avatar: av_key },
+      ],
+      open: false,
+      limit: 0,
+      count: 0,
+    },
+  ])))))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Lin Host"), "host name resolved from TaskPeople when roster is empty")
+  debug_assert(t.query(view::Role::Image, label="Lin Host") is Some(_), "host avatar updates to host name")
+  debug_assert(t.query(view::Role::Image, label=comma_ui::email_seat_name) is None, "host avatar no longer falls back to unnamed silhouette")
+  debug_assert(asked_media.contains(av_key), "host collaboration avatar requested via LoadMedia")
+
+  // 3. Once avatar image bytes arrive, avatar renders the image node.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(av_key, comma_app_state::MediaState::MediaHere(sample_png(), "image/png")))))
+  t.run_for(300.0)
+  let mut saw_avatar_img = false
+  for d in t.drawn() {
+    match d.image {
+      Some((src, _, _)) => if src.contains(av_key) { saw_avatar_img = true }
+      None => ()
+    }
+  }
+  debug_assert(saw_avatar_img, "host avatar image rendered once bytes arrive")
+  t.dispose()
+}
+
+test "Collaborative chat member who left the task still resolves name and avatar from People contacts" {
+  let contact_av = person_avatar_key("u-left", "av_past")
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-past")),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-past", title: "History" }],
+    threads=[("t-past", [
+      comma_app_state::Message::{ id: "m-p1", from: "", at_ms: 1796880000000L, parts: [comma_app_state::Part::Said("Left earlier")] },
+    ])],
+  )
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatSenders([
+    comma_app_state::ChatSender::{ message: "m-p1", role: "member", actor: "u-left", participant: "", name: "", platform: false, root: "m-p1" },
+  ]))))
+  let asked_media : Array[String] = []
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) => asked_media.push(k)
+      _ => ()
+    }
+  })
+  // No TaskPeople or collabs entry for u-left; only People contact row carries name + avatar key.
+  let feed = m.settings_feed.get()
+  m.settings_feed.set(comma_app_state::SettingsFeed::{
+    ..feed,
+    people: Some([
+      comma_app_state::PersonRow::{ id: "u-left", name: "Mina Contact", email: "mina@example.com", sends: None, receives: "gr_past", blocked: false, avatar: contact_av },
+    ]),
+  })
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  debug_assert(shows(t, "Mina Contact"), "departed member name resolved from People contacts")
+  debug_assert(asked_media.contains(contact_av), "departed member avatar requested via People target-avatar key")
+
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(contact_av, comma_app_state::MediaState::MediaHere(sample_png(), "image/png")))))
+  t.run_for(300.0)
+  let mut saw_contact_img = false
+  for d in t.drawn() {
+    match d.image {
+      Some((src, _, _)) => if src.contains(contact_av) { saw_contact_img = true }
+      None => ()
+    }
+  }
+  debug_assert(saw_contact_img, "departed member People avatar image rendered")
+  t.dispose()
+}

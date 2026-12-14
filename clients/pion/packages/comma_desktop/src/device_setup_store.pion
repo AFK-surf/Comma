@@ -1,0 +1,184 @@
+// The Comma devices this app set up, kept where the credential vault is (`SecureDeviceStore`,
+// apps/electron/src/main/secure-device-store.ts): their Connector token and voice key id, never on disk in the clear.
+// One item of the platform's secret store per owner (audience, account, workspace: another account's records are
+// never read or written under this one's), holding its records as JSON; each read is of one item, never of every
+// owner's. Calls (core device_setup.pion, through the desktop's host): `put` (a record written over the one of its
+// device), `remove` (one device's), `records` (one device's, by `deviceId`; else the next page of at most 20 still
+// pending, by device id after the page before, from the start again once a page is short: the cursor is this
+// process's, as the native store's is).
+//
+// Bounds: 200 records an owner (a put beyond refused); a record as `recordSchema` bounds it.
+
+import "comma_net"
+import "comma_protocol"
+import "json"
+
+let DEVICE_STORE_PREFIX : String = "comma-paired-devices:"
+let DEVICE_STORE_MAX : Int = 200
+let DEVICE_STORE_PAGE : Int = 20
+
+pub struct DeviceRecordStore {
+  secrets : dyn comma_net::SecretStore
+  cursors : Map[String, String]
+}
+
+pub fn DeviceRecordStore::new(secrets : dyn comma_net::SecretStore) -> DeviceRecordStore {
+  DeviceRecordStore::{ secrets, cursors: Map::new() }
+}
+
+fn dstore_str(v : json::Json, k : String) -> String {
+  match v.get(k) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+// (`recordSchema`)
+fn dstore_valid(v : json::Json) -> Bool {
+  let within = fn(k : String, lo : Int, hi : Int) {
+    match v.get(k) {
+      Some(json::Json::Str(s)) => {
+        let n = comma_protocol::utf16_length(s)
+        n >= lo && n <= hi
+      }
+      _ => false
+    }
+  }
+  let number = match v.get("createdAt") {
+    Some(json::Json::Int(_)) | Some(json::Json::Float(_)) => true
+    _ => false
+  }
+  let revoking = match v.get("revoking") {
+    None | Some(json::Json::Bool(_)) => true
+    _ => false
+  }
+  within("deviceId", 1, 160) && within("connectorToken", 1, 4096) && within("voiceKeyId", 1, 160) && within("name", 0, 200) && number && v.get("confirmed") is Some(json::Json::Bool(_)) && revoking
+}
+
+// (only what `recordSchema` keeps)
+fn dstore_clean(v : json::Json) -> json::Json {
+  let pairs : Array[(String, json::Json)] = []
+  for k in ["deviceId", "connectorToken", "voiceKeyId", "name", "createdAt", "confirmed", "revoking"] {
+    match v.get(k) {
+      Some(x) => pairs.push((k, x))
+      None => ()
+    }
+  }
+  comma_protocol::jobj(pairs)
+}
+
+// The item an owner's records are kept in.
+fn dstore_key(input : json::Json) -> String {
+  DEVICE_STORE_PREFIX + comma_protocol::encode(json::Json::Array([comma_protocol::jstr(dstore_str(input, "audience")), comma_protocol::jstr(dstore_str(input, "account")), comma_protocol::jstr(dstore_str(input, "workspace"))]))
+}
+
+fn DeviceRecordStore::read(self : DeviceRecordStore, key : String) -> Result[Array[json::Json], String] {
+  match self.secrets.get(key) {
+    Ok(None) => Ok([])
+    Ok(Some(text)) =>
+      match json::parse(text) {
+        Ok(json::Json::Array(rows)) => {
+          for r in rows {
+            if !dstore_valid(r) {
+              return Err("Paired devices are unreadable")
+            }
+          }
+          Ok(rows)
+        }
+        _ => Err("Paired devices are unreadable")
+      }
+    Err(e) => Err(e)
+  }
+}
+
+fn DeviceRecordStore::write(self : DeviceRecordStore, key : String, rows : Array[json::Json]) -> Result[Unit, String] {
+  if rows.length() == 0 {
+    return self.secrets.delete(key)
+  }
+  self.secrets.set(key, comma_protocol::encode(json::Json::Array(rows)))
+}
+
+///|
+/// One call of the core's (`put`, `remove`, `records`) with its JSON input: the JSON answer, or why not.
+pub fn DeviceRecordStore::call(self : DeviceRecordStore, op : String, input_text : String) -> Result[String, String] {
+  let input = match json::parse(input_text) {
+    Ok(v) => v
+    Err(_) => return Err("Invalid device record input")
+  }
+  if !(input is json::Json::Object(_)) {
+    return Err("Invalid device record input")
+  }
+  if dstore_str(input, "account") == "" || dstore_str(input, "audience") == "" || dstore_str(input, "workspace") == "" {
+    return Err("Invalid device record owner")
+  }
+  let key = dstore_key(input)
+  let rows = self.read(key)?
+  let device = dstore_str(input, "deviceId")
+  match op {
+    "put" => {
+      let rec = match input.get("record") {
+        Some(r) if dstore_valid(r) => dstore_clean(r)
+        _ => return Err("Invalid device record")
+      }
+      let id = dstore_str(rec, "deviceId")
+      let next : Array[json::Json] = []
+      for r in rows {
+        if dstore_str(r, "deviceId") != id {
+          next.push(r)
+        }
+      }
+      if next.length() >= DEVICE_STORE_MAX {
+        return Err("Too many paired devices")
+      }
+      next.push(rec)
+      self.write(key, next)?
+      Ok("null")
+    }
+    "remove" => {
+      let next : Array[json::Json] = []
+      for r in rows {
+        if dstore_str(r, "deviceId") != device {
+          next.push(r)
+        }
+      }
+      if next.length() != rows.length() {
+        self.write(key, next)?
+      }
+      Ok("null")
+    }
+    "records" => {
+      let out : Array[json::Json] = []
+      if device != "" {
+        for r in rows {
+          if dstore_str(r, "deviceId") == device {
+            out.push(r)
+          }
+        }
+        return Ok(comma_protocol::encode(json::Json::Array(out)))
+      }
+      let after = self.cursors.get(key).unwrap_or("")
+      let ids : Array[String] = []
+      for r in rows {
+        let id = dstore_str(r, "deviceId")
+        if r.get("confirmed") is Some(json::Json::Bool(false)) && id > after {
+          ids.push(id)
+        }
+      }
+      ids.sort()
+      for id in ids {
+        if out.length() >= DEVICE_STORE_PAGE {
+          break
+        }
+        for r in rows {
+          if dstore_str(r, "deviceId") == id {
+            out.push(r)
+            break
+          }
+        }
+      }
+      self.cursors.set(key, if out.length() == DEVICE_STORE_PAGE { dstore_str(out[DEVICE_STORE_PAGE - 1], "deviceId") } else { "" })
+      Ok(comma_protocol::encode(json::Json::Array(out)))
+    }
+    _ => Err("Unknown secure device operation")
+  }
+}

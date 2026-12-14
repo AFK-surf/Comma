@@ -372,6 +372,38 @@ pub fn menu_commands() -> Array[MenuCommand] {
 }
 
 ///|
+/// A menu command's id as the application menu names it (`ApplicationMenuCommand`, application-menu.ts).
+pub fn MenuCommand::id(self : MenuCommand) -> String {
+  match self {
+    MenuCommand::CheckUpdates => "check-updates"
+    MenuCommand::RecordStart => "record-start"
+    MenuCommand::RecordPause => "record-pause"
+    MenuCommand::RecordResume => "record-resume"
+    MenuCommand::RecordStop => "record-stop"
+    MenuCommand::DriveUpload => "drive-upload"
+    MenuCommand::DriveUploadFolder => "drive-upload-folder"
+    MenuCommand::DriveAddFolder => "drive-add-folder"
+    MenuCommand::DriveDownload => "drive-download"
+    MenuCommand::BrowserNewTab => "browser-new-tab"
+    MenuCommand::BrowserCloseTab => "browser-close-tab"
+    MenuCommand::GoRoutines => "go-routines"
+    MenuCommand::GoShortcuts => "go-shortcuts"
+    MenuCommand::GoRecordingSettings => "go-recording-settings"
+  }
+}
+
+///|
+/// The menu command an application menu id names (`MenuCommand::id`); None for any other.
+pub fn menu_command_of(id : String) -> Option[MenuCommand] {
+  for c in menu_commands() {
+    if c.id() == id {
+      return Some(c)
+    }
+  }
+  None
+}
+
+///|
 /// The i18n key of a menu command's title in the palette.
 pub fn MenuCommand::title_key(self : MenuCommand) -> String {
   match self {
@@ -1375,6 +1407,8 @@ pub struct DriveFile {
   versions : Int
   kind : FileKind
   body : String
+  // Media type declared by core/storage (`""` unknown).
+  mime : String
 }
 
 ///|
@@ -1408,13 +1442,13 @@ pub fn fixture_spaces() -> Array[DriveSpace] {
 /// The fixture's Drive entries.
 pub fn fixture_files() -> Array[DriveFile] {
   [
-    DriveFile::{ id: "f-reports", space: "s-smoke", path: [], name: "reports", folder: true, size: 0L, modified_ms: fixture_now_ms - 3600000L, versions: 1, kind: FileKind::KindOther, body: "" },
-    DriveFile::{ id: "f-brief", space: "s-smoke", path: [], name: "smoke-brief.md", folder: false, size: 2140L, modified_ms: fixture_now_ms - 30000L, versions: 1, kind: FileKind::KindMarkdown, body: smoke_report },
-    DriveFile::{ id: "f-greet", space: "s-smoke", path: [], name: "greet.ts", folder: false, size: 412L, modified_ms: fixture_now_ms - 120000L, versions: 2, kind: FileKind::KindCode, body: "export function greet(name: string): string {\n  const now = new Date().toISOString();\n  return `Hello, ${name} (${now})`;\n}\n" },
-    DriveFile::{ id: "f-shot", space: "s-smoke", path: [], name: "home-1440x900.png", folder: false, size: 286720L, modified_ms: fixture_now_ms - 600000L, versions: 1, kind: FileKind::KindImage, body: "" },
-    DriveFile::{ id: "f-plan", space: "s-smoke", path: [], name: "release-plan.pdf", folder: false, size: 1048576L, modified_ms: fixture_now_ms - 7200000L, versions: 1, kind: FileKind::KindPdf, body: "" },
-    DriveFile::{ id: "f-q4", space: "s-smoke", path: ["reports"], name: "Q4-report.docx", folder: false, size: 53248L, modified_ms: fixture_now_ms - 86400000L, versions: 1, kind: FileKind::KindOffice, body: "" },
-    DriveFile::{ id: "f-notes", space: "s-docs", path: [], name: "notes.md", folder: false, size: 980L, modified_ms: fixture_now_ms - 172800000L, versions: 1, kind: FileKind::KindMarkdown, body: "# Notes\n\n- Ask Kai about the desktop build\n- Mia books the trip\n" },
+    DriveFile::{ id: "f-reports", space: "s-smoke", path: [], name: "reports", folder: true, size: 0L, modified_ms: fixture_now_ms - 3600000L, versions: 1, kind: FileKind::KindOther, body: "", mime: "" },
+    DriveFile::{ id: "f-brief", space: "s-smoke", path: [], name: "smoke-brief.md", folder: false, size: 2140L, modified_ms: fixture_now_ms - 30000L, versions: 1, kind: FileKind::KindMarkdown, body: smoke_report, mime: "" },
+    DriveFile::{ id: "f-greet", space: "s-smoke", path: [], name: "greet.ts", folder: false, size: 412L, modified_ms: fixture_now_ms - 120000L, versions: 2, kind: FileKind::KindCode, body: "export function greet(name: string): string {\n  const now = new Date().toISOString();\n  return `Hello, ${name} (${now})`;\n}\n", mime: "" },
+    DriveFile::{ id: "f-shot", space: "s-smoke", path: [], name: "home-1440x900.png", folder: false, size: 286720L, modified_ms: fixture_now_ms - 600000L, versions: 1, kind: FileKind::KindImage, body: "", mime: "" },
+    DriveFile::{ id: "f-plan", space: "s-smoke", path: [], name: "release-plan.pdf", folder: false, size: 1048576L, modified_ms: fixture_now_ms - 7200000L, versions: 1, kind: FileKind::KindPdf, body: "", mime: "" },
+    DriveFile::{ id: "f-q4", space: "s-smoke", path: ["reports"], name: "Q4-report.docx", folder: false, size: 53248L, modified_ms: fixture_now_ms - 86400000L, versions: 1, kind: FileKind::KindOffice, body: "", mime: "" },
+    DriveFile::{ id: "f-notes", space: "s-docs", path: [], name: "notes.md", folder: false, size: 980L, modified_ms: fixture_now_ms - 172800000L, versions: 1, kind: FileKind::KindMarkdown, body: "# Notes\n\n- Ask Kai about the desktop build\n- Mia books the trip\n", mime: "" },
   ]
 }
 
@@ -1457,7 +1491,7 @@ pub enum PreviewAs {
   AsOffice
   // A Jupyter notebook (`.ipynb`): its cells, Markdown drawn and code highlighted.
   AsNotebook
-  // A ZIP archive: what it holds, listed.
+  // An archive (`.zip`, `.tar`, `.tar.gz`, `.tgz`, `.gz`): what it holds, as a tree.
   AsArchive
   AsNone
 }
@@ -1476,8 +1510,32 @@ fn extension_of(name : String) -> String {
 }
 
 ///|
-/// The preview a file named `name` has.
-pub fn preview_as(name : String) -> PreviewAs {
+/// Largest HTML file rendered inline in the preview pane (10 MiB, `htmlPreviewMaxBytes`).
+pub let html_preview_max_bytes : Int = 10485760
+
+fn normalized_mime(mime : String) -> String {
+  let raw = lower(mime)
+  let semi = raw.index_of(";")
+  (if semi >= 0 { raw.slice(0, semi) } else { raw }).trim().to_string()
+}
+
+///|
+/// Whether a file with `name` and declared `mime` should preview as standalone HTML (`FilePreviewContent.tsx`):
+/// `.html`/`.htm` extension, or `text/html` MIME when the extension does not already name another known preview kind.
+pub fn is_html_preview(name : String, mime : String) -> Bool {
+  let ext = extension_of(name)
+  if ext == "html" || ext == "htm" {
+    return true
+  }
+  if ext != "" && preview_as(name) != PreviewAs::AsNone {
+    return false
+  }
+  normalized_mime(mime) == "text/html"
+}
+
+///|
+/// The preview a file named `name` (with optional declared `mime`) has.
+pub fn preview_as(name : String, mime~ : String = "") -> PreviewAs {
   match kind_of_name(name) {
     FileKind::KindMarkdown => return PreviewAs::AsMarkdown
     FileKind::KindImage => return PreviewAs::AsImage
@@ -1501,21 +1559,30 @@ pub fn preview_as(name : String) -> PreviewAs {
     PreviewAs::AsVideo
   } else if ext == "ipynb" {
     PreviewAs::AsNotebook
-  } else if ext == "zip" {
+  } else if ext == "zip" || ext == "tar" || ext == "tgz" || ext == "gz" {
     PreviewAs::AsArchive
   } else if ["yaml", "yml", "toml", "xml", "ini", "cfg", "conf", "env", "jsonl", "ndjson", "jsonc", "css", "scss", "mjs", "cjs", "jsx", "go", "java", "kt", "swift", "c", "h", "cc", "cpp", "hpp", "rb", "php", "lua", "sql", "graphql", "proto", "tf", "diff", "patch", "bash", "zsh"].contains(ext) {
     PreviewAs::AsCode
+  } else if normalized_mime(mime) == "text/html" {
+    PreviewAs::AsHtml
   } else {
     PreviewAs::AsNone
   }
 }
 
 ///|
+/// Whether a file previewed as standalone HTML is known to be past `html_preview_max_bytes`: said too large at once,
+/// its bytes never read.
+pub fn html_preview_too_large(f : DriveFile) -> Bool {
+  !f.folder && f.size > html_preview_max_bytes.to_int64() && preview_as(f.name, mime=f.mime) == PreviewAs::AsHtml
+}
+
+///|
 /// Whether a file's preview is drawn from its bytes as the core reads them (not its text in the model's listing: only
 /// Markdown and the code files `kind_of_name` names are read as text there).
-pub fn preview_reads_bytes(name : String) -> Bool {
+pub fn preview_reads_bytes(name : String, mime~ : String = "") -> Bool {
   let k = kind_of_name(name)
-  k != FileKind::KindMarkdown && k != FileKind::KindCode && preview_as(name) != PreviewAs::AsNone
+  k != FileKind::KindMarkdown && k != FileKind::KindCode && preview_as(name, mime~) != PreviewAs::AsNone
 }
 
 fn same_path(a : Array[String], b : Array[String]) -> Bool {
@@ -1644,7 +1711,7 @@ pub fn drive_rows(files : Array[DriveFile], space : String, path : Array[String]
         for x in path {
           p.push(x)
         }
-        folders.push(DriveFile::{ id: "dir:" + space + ":" + (p.join("/") + (if depth > 0 { "/" } else { "" }) + head), space, path: p, name: head, folder: true, size: 0L, modified_ms: f.modified_ms, versions: 1, kind: FileKind::KindOther, body: "" })
+        folders.push(DriveFile::{ id: "dir:" + space + ":" + (p.join("/") + (if depth > 0 { "/" } else { "" }) + head), space, path: p, name: head, folder: true, size: 0L, modified_ms: f.modified_ms, versions: 1, kind: FileKind::KindOther, body: "", mime: "" })
         under.push([f.id])
       }
     }
@@ -1942,6 +2009,42 @@ pub fn size_label(bytes : Int64) -> String {
   let tenths = if bytes < 1048576L { bytes * 10L / 1024L } else { bytes * 10L / 1048576L }
   let unit = if bytes < 1048576L { "KB" } else { "MB" }
   "\{tenths / 10L}.\{tenths % 10L} \{unit}"
+}
+
+///|
+/// An attachment's size as a Task's files list it (attachmentLabels.ts `formatAttachmentSize`): whole bytes under
+/// 1 KB, whole KB (rounded) under 1 MB, else MB to at most one decimal; the whole part grouped by thousands
+/// ("976 KB", "1,000 KB", "1.5 MB", "2 MB").
+pub fn attachment_size_label(bytes : Int64) -> String {
+  if bytes < 0L {
+    return ""
+  }
+  if bytes < 1024L {
+    return group_thousands(bytes) + " B"
+  }
+  if bytes < 1048576L {
+    return group_thousands((bytes * 2L + 1024L) / 2048L) + " KB"
+  }
+  let tenths = (bytes * 20L + 1048576L) / 2097152L
+  let whole = group_thousands(tenths / 10L)
+  if tenths % 10L == 0L { whole + " MB" } else { whole + ".\{tenths % 10L} MB" }
+}
+
+// (a whole number grouped by thousands, as Intl's number format writes it in English and Chinese: "1,000")
+fn group_thousands(n : Int64) -> String {
+  let digits = n.to_string()
+  if digits.length() <= 3 {
+    return digits
+  }
+  let sb = StringBuilder::new()
+  let lead = digits.length() % 3
+  for i in 0..<digits.length() {
+    if i > 0 && (i - lead) % 3 == 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(digits.slice(i, i + 1).to_string())
+  }
+  sb.to_string()
 }
 
 ///|
@@ -2346,8 +2449,17 @@ pub fn person_task_rows(id : String, tasks : Array[TaskItem], metas : Array[Task
     match task_meta(metas, t.id) {
       Some(x) =>
         if x.together.contains(id) {
+          let can_close = (t.state == TaskState::InProgress || t.state == TaskState::NeedsReview) && !t.id.starts_with("station:")
           let can_archive = t.state != TaskState::InProgress
-          out.push(PersonTaskRow::{ key: "host:" + t.id, together: true, title: t.title, bucket: Some(t.state), waiting: false, asked: false, at_ms: t.updated_ms, word: "", action: if can_archive { "archive_task" } else { "" }, actions: if can_archive { ["archive_task"] } else { [] }, task_id: t.id, request: "", open: PersonOpen::PersonTask(t.id) })
+          let actions : Array[String] = []
+          if can_close {
+            actions.push("close_collab")
+          }
+          if can_archive {
+            actions.push("archive_task")
+          }
+          let first_action = if actions.length() > 0 { actions[0] } else { "" }
+          out.push(PersonTaskRow::{ key: "host:" + t.id, together: true, title: t.title, bucket: Some(t.state), waiting: false, asked: false, at_ms: t.updated_ms, word: "", action: first_action, actions, task_id: t.id, request: "", open: PersonOpen::PersonTask(t.id) })
         }
       None => ()
     }
@@ -2359,7 +2471,7 @@ pub fn person_task_rows(id : String, tasks : Array[TaskItem], metas : Array[Task
         key: "member:" + c.id,
         together: true,
         title: c.title,
-        bucket: None,
+        bucket: if c.task_status != "" { Some(status_bucket(c.task_status)) } else { None },
         waiting: c.invited,
         asked: false,
         at_ms: c.at_ms,
@@ -2603,7 +2715,8 @@ pub fn card_image_files(s : CardState, images : Attachments) -> Array[(String, S
 /// What an Agent's request asks of the person: values filled in on the card (a secret or its named fields; `FillPaste`
 /// a code pasted back from the page; `FillApp` an app's id and secret), an account connected on the provider's page
 /// (`form`: a secret filled in on Comma's own form; `code`: the device code entered there, "" none), this device's
-/// position, a phone (`simulator`: a computer's iOS Simulator), or a plugin (its id and workspace).
+/// position, a phone (`simulator`: a computer's iOS Simulator), a plugin (its id and workspace), or a New task's choices
+/// (`/new-task`: once made, what it made (task | request | together), whom or where and on what model; "" before).
 #derive(Eq)
 pub enum AskKind {
   AskFill(Array[RequestField], AskFill)
@@ -2611,6 +2724,9 @@ pub enum AskKind {
   AskLocation
   AskPhone(Bool)
   AskPlugin(String, String)
+  AskTaskCreate(String, String, String)
+  // A Feishu or Lark message to send as the owner's own account (personal_im.pion).
+  AskPersonalIm(PersonalImAsk)
 }
 
 ///|
@@ -2738,7 +2854,8 @@ pub fn AgentAsk::end(self : AgentAsk, now_ms : Int64) -> AskEnd {
   if self.status == "expired" || (pending && self.seconds_left(now_ms) == Some(0)) {
     return AskEnd::AskExpired
   }
-  if pending {
+  // (a personal IM send the server claimed and is sending is still the card's: PersonalImSendRequestCard `active`)
+  if pending || self.status == "executing" {
     return AskEnd::AskOpen
   }
   if self.status == "completed" {
@@ -2746,6 +2863,8 @@ pub fn AgentAsk::end(self : AgentAsk, now_ms : Int64) -> AskEnd {
       AskKind::AskLocation => "shared"
       AskKind::AskPhone(_) => "allowed"
       AskKind::AskPlugin(_, _) => "installed"
+      AskKind::AskTaskCreate(_, _, _) => "created"
+      AskKind::AskPersonalIm(_) => "sent"
       _ => "connected"
     }
     if self.outcome == granted {
@@ -2814,8 +2933,15 @@ pub enum AskAct {
   // A plugin added, as the Plugins page adds it; its scan given up.
   AskInstall(AgentAsk)
   AskCancelScan(AgentAsk)
+  // A New task card takes the New task window's draft as its choices (its prompt the words), or lets it go once ended.
+  AskTaskBind(AgentAsk)
+  AskTaskRelease(String)
+  // Its Task made with its choices (what its place and model say), remembered for `/new-task` or not.
+  AskTaskCreate(AgentAsk, String, String, Bool)
   // The host's clock now (Unix ms), told while a request with a deadline waits: what its countdown starts from.
   AskClock(Int64)
+  // A personal IM send confirmed (whether its target is trusted from now on) or declined.
+  AskImSend(AgentAsk, Bool, Bool)
 }
 
 ///|
@@ -2834,6 +2960,11 @@ pub enum AskFx {
   // A plugin added in its workspace, or its scan given up (plugin, workspace).
   Install(String, String)
   CancelInstall(String, String)
+  // What a New task card made (the card, the key it was made under, task | request | together, then each of
+  // conversation_id, target_label, model_label said): the request completed with it.
+  CompleteTaskCreate(String, String, String, Array[(String, String)])
+  // A personal IM send decided (the card, approved, trust its target, the digest approved: "" when declined).
+  PersonalImSend(String, Bool, Bool, String)
 }
 
 ///|

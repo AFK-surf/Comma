@@ -152,7 +152,6 @@ config :salix_store,
   runtime_bundle_root: Path.expand("../apps/salix_store/test/fixtures/runtime-bundle", __DIR__),
   s3_bucket: "salix-test" <> partition,
   s3_backend: live_llm_s3_backend,
-  triage_record_backend: SalixStore.TriageRecords,
   snowflake_worker_id: 0
 
 # Control-plane Postgres repo (docs/storage-search.md).
@@ -203,7 +202,7 @@ config :salix_im, :mention_reply_latency, false
 config :salix_im, :directory_sync, false
 # Collaborative Task pre-wake gate timers run only when a test opts in.
 config :salix_im, :collaboration_wake_gate_enabled, false
-config :salix_im, :triage_intake_gate, nil
+config :salix_im, :group_triage_intake_gate, nil
 # The meeting projection's drift audit lists the shared S3 fake every 5 minutes
 # beside every test, and a SystemsSim world that hosts the fake fails on a call
 # from outside it. A test starts its own auditor (salix_meet_test.exs).
@@ -401,14 +400,6 @@ config :bridge_for_teams_core,
 
 config :salix_web,
   site_rate_limit_redis_url: System.get_env("REDIS_TEST_URL", "redis://127.0.0.1:6379/14")
-
-# The node runs none of the deployment's triage processes (the review Runtime,
-# ReceiptRecovery and the product-effect workers). Started on the node, they
-# scan, claim and lock the triage tables other tests write, reset and read back
-# (a TRUNCATE in a test's setup deadlocked against them). A test starts the
-# triage processes it exercises (`SalixIM.Triage.Runtime`,
-# `ProductEffectWorker.process_once/1`).
-config :salix_web, native_triage: false
 
 # The services below do their work on a timer, on tables, buckets and
 # processes that every test of the node shares. The test node runs none of
@@ -613,6 +604,14 @@ config :salix_store, :oauth_endpoint_overrides, %{
     "token_url" => "http://127.0.0.1:1/oauth/token",
     "revoke_url" => "http://127.0.0.1:1/oauth/revoke",
     "api_url" => "http://127.0.0.1:1/graphql"
+  },
+  "feishu" => %{
+    "tenant_token_url" => "http://127.0.0.1:1/open-apis/auth/v3/tenant_access_token/internal",
+    "app_scopes_url" => "http://127.0.0.1:1/open-apis/application/v6/scopes"
+  },
+  "lark" => %{
+    "tenant_token_url" => "http://127.0.0.1:1/open-apis/auth/v3/tenant_access_token/internal",
+    "app_scopes_url" => "http://127.0.0.1:1/open-apis/application/v6/scopes"
   }
 }
 

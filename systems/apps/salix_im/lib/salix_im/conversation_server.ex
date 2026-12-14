@@ -567,20 +567,6 @@ defmodule SalixIM.ConversationServer do
     end
   end
 
-  def record_triage_source(group_id, conversation_id, agent_id, snapshot),
-    do: call(group_id, conversation_id, {:record_triage_source, agent_id, snapshot})
-
-  def escalate_triage_command_delivery(group_id, conversation_id, record),
-    do: call(group_id, conversation_id, {:escalate_triage_command_delivery, record})
-
-  def complete_triage_investigation(group_id, conversation_id, agent_id, source_id, decision),
-    do:
-      call(
-        group_id,
-        conversation_id,
-        {:complete_triage_investigation, agent_id, source_id, decision}
-      )
-
   def send_provider_participant_message(group_id, conversation_id, participant_id, attrs)
       when is_map(attrs) do
     send_provider_participant_message(group_id, conversation_id, participant_id, attrs, [])
@@ -637,12 +623,6 @@ defmodule SalixIM.ConversationServer do
 
   def fail_desktop_meeting_delivery(group_id, conversation_id, message, reason),
     do: call(group_id, conversation_id, {:fail_desktop_meeting_delivery, message, reason})
-
-  def join_triage_investigation(group_id, conversation_id, source_id),
-    do: call(group_id, conversation_id, {:join_triage_investigation, source_id})
-
-  def settle_triage_investigation(group_id, conversation_id, source_id, effect),
-    do: call(group_id, conversation_id, {:settle_triage_investigation, source_id, effect})
 
   def reserve_task_conversation_id(group_id, delegator_agent_id, target_agent_id, attrs)
       when is_map(attrs) do

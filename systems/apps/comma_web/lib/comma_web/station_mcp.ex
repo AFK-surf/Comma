@@ -55,14 +55,11 @@ defmodule CommaWeb.StationMcp do
       none is bound (a station call without a token, a token without signed
       ids, or no common id), however they are reached.
 
-  Product-authored Triage handoffs (`provider_system`, non-person) and
-  non-person inputs in a mixed Router turn are selected from the authenticated
+  Non-person inputs in a mixed Router turn are selected from the authenticated
   station's `_meta.source_message_ids` intersected with this Session's
   admitted dedupe rows rather than requiring the latest dispatch token to sign
   them. Turn membership on CMFT is a station declaration; Comma does not track
-  external turn boundaries independently, and downstream
-  `SalixIM.Triage.DelegationAuthorization` remains the authority for PG
-  obligations, target ownership, Slack freshness and `request_id` idempotency.
+  external turn boundaries independently.
   If `_meta.source_message_ids` exceeds the gateway's cap (`@max_source_ids`)
   and is truncated, mixed-turn `own_work` fails closed.
 
@@ -102,7 +99,6 @@ defmodule CommaWeb.StationMcp do
   @core_priority ~w(
     im_api.internal.send_message
     im_api.internal.read_conversation
-    im_api.internal.triage.complete
     im_api.internal.task.create
     im_api.internal.task.update
     im_api.internal.task.list

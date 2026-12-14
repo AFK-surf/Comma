@@ -25,10 +25,12 @@ pub struct DevicesBridge {
   mut local_scope_async : Option[(String, String) -> Unit]
   mut local_access_err : String
   mut local_access_ws : String
+  // The core's Bluetooth setup's version last seen (device_setup_wire.pion).
+  mut setup_seen : Int
 }
 
 pub fn DevicesBridge::new() -> DevicesBridge {
-  DevicesBridge::{ seen: -1, open: false, ws: "", local: "", local_resolving: false, local_scope: None, local_scope_async: None, local_access_err: "", local_access_ws: "" }
+  DevicesBridge::{ seen: -1, open: false, ws: "", local: "", local_resolving: false, local_scope: None, local_scope_async: None, local_access_err: "", local_access_ws: "", setup_seen: -1 }
 }
 
 fn DevicesBridge::forget(self : DevicesBridge) -> Unit {

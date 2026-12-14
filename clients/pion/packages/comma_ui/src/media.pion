@@ -1371,19 +1371,84 @@ pub enum MediaKind {
 
 // (a control of the bar (`.chat-panel-media-control`): `h-3xl min-w-3xl p-xxs rounded-sm`, its glyph `size-2xl`; under
 // the pointer `--chat-panel-media-control-hover` and, on video, its glyph `bg-tracker`; pressed to `pressed` scale; at 45%
-// while it cannot be pressed)
-fn media_control(parent : view::View, icons : Array[comma_icons::Icon], which : () -> Int, label : () -> String, press : () -> Unit, video~ : Bool = false, disabled~ : () -> Bool = fn() { false }) -> view::View {
-  headless::button(parent, label, fn(_v : view::View) { press() }, disabled=disabled, fn(b : view::View, _h : headless::Button) -> Unit {
-    let hand = eased_by(b, fn() { lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+// while it cannot be pressed; `busy` (`aria-busy`): not pressed, at full strength, its glyph `spins` turning; `tint`: its
+// glyph's own ink (`data-download-state`))
+fn media_control(parent : view::View, icons : Array[comma_icons::Icon], which : () -> Int, label : () -> String, press : () -> Unit, video~ : Bool = false, disabled~ : () -> Bool = fn() { false }, busy~ : () -> Bool = fn() { false }, spins~ : Int = -1, tint~ : () -> Option[Int64] = fn() { None }) -> view::View {
+  let off = fn() { disabled() || busy() }
+  headless::button(parent, label, fn(_v : view::View) { press() }, disabled=off, fn(b : view::View, _h : headless::Button) -> Unit {
+    let hand = eased_by(b, fn() { lit(b, fn() { !off() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = b.min_width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
     .ground(view::Live::By(fn() { let c = colors(); alpha(if video { c.markdown_sound_video_bg_hover } else { c.markdown_image_hover }, hand.shown(b)) }))
     .alpha(view::Live::By(fn() { if disabled() { 0.45 } else { 1.0 } }))
     b.pick(which, fn(g : view::View, i : Int) {
-      let _ = icon_node(g, icons[i], comma_tokens::space_2xl, fn() { let c = colors(); if video { mix(c.markdown_sound_video_bg_tracker, hand.shown(b), c.markdown_sound_video_icon_primary) } else { c.markdown_audio_control_primary } })
+      let glyph = icon_node(g, icons[i], comma_tokens::space_2xl, fn() {
+        let c = colors()
+        match tint() {
+          Some(t) => if video { mix(c.markdown_sound_video_bg_tracker, hand.shown(b), t) } else { t }
+          None => if video { mix(c.markdown_sound_video_bg_tracker, hand.shown(b), c.markdown_sound_video_icon_primary) } else { c.markdown_audio_control_primary }
+        }
+      })
+      // (`motion-safe:animate-spin`: a whole turn a second, linear; still where motion is reduced)
+      if i == spins {
+        let _ = glyph.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * glyph.cycle(1000.0) } }))
+      }
     })
-    press_scale(b, comma_tokens::motion_scale_pressed, on=fn() { !disabled() })
+    press_scale(b, comma_tokens::motion_scale_pressed, on=fn() { !off() })
     ring_node(b, ink=focus_ink_gray())
   })
+}
+
+///|
+/// How a player's Download stands (ChatPanelMediaDownloadControl.tsx `ChatPanelMediaDownloadState`): none asked, under
+/// way, saved, or refused (whether pressing again may try again: `retryable`).
+#derive(Eq)
+pub enum MediaDownloadState {
+  Idle
+  Downloading
+  Downloaded
+  Failed(Bool)
+}
+
+// (Download's words for `noun` as it stands (`getDownloadCopy`'s label))
+fn media_download_label(noun : String, st : MediaDownloadState) -> String {
+  match st {
+    MediaDownloadState::Idle => "Download " + noun
+    MediaDownloadState::Downloading => "Downloading " + noun
+    MediaDownloadState::Downloaded => "Downloaded " + noun
+    MediaDownloadState::Failed(true) => "Download " + noun + " failed. Try again"
+    MediaDownloadState::Failed(false) => "Download " + noun + " failed"
+  }
+}
+
+// (Download in the bar `b` (ChatPanelMediaDownloadControl.tsx): pressed while it is not under way (nor refused for
+// good); under way its glyph the turning LoadingCircle at full strength; saved, its glyph `fg-success-primary` for
+// `successFeedbackDuration` then as before; refused, `fg-error-primary`; its words and tooltip saying which)
+fn media_download_control(b : view::View, layer : Layer, noun : String, video : Bool, press : () -> Unit, state : () -> MediaDownloadState) -> Unit {
+  // (a save seen as it happens shows for a moment; one there already as the player was made is not shown again)
+  let fresh = signals::signal(false)
+  let first = signals::ref_new(true)
+  let cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  b.reacts(state, fn(st : MediaDownloadState) {
+    (cancel.v)()
+    let seen = !first.v
+    first.v = false
+    if seen && st == MediaDownloadState::Downloaded {
+      cause(fn() { fresh.set(true) })
+      cancel.v = ui::after(b, comma_tokens::ms_feedback_out * 8.0 + comma_tokens::ms_state_change, fn() { cause(fn() { fresh.set(false) }) })
+    } else if fresh.get() {
+      cause(fn() { fresh.set(false) })
+    }
+  })
+  let shown = fn() { let st = state(); if st == MediaDownloadState::Downloaded && !fresh.get() { MediaDownloadState::Idle } else { st } }
+  let busy = fn() { state() == MediaDownloadState::Downloading }
+  let d = media_control(b, [comma_icons::filled_arrow_inbox, comma_icons::outlined_loading_circle], fn() { if busy() { 1 } else { 0 } }, fn() { media_download_label(noun, shown()) }, fn() { if !busy() { press() } }, video~, disabled=fn() { state() == MediaDownloadState::Failed(false) }, busy~, spins=1, tint=fn() {
+    match shown() {
+      MediaDownloadState::Downloaded => Some(colors().fg_success_primary)
+      MediaDownloadState::Failed(_) => Some(colors().fg_error_primary)
+      _ => None
+    }
+  })
+  media_tip(layer, d, fn() { let st = shown(); if st == MediaDownloadState::Idle { "Download" } else { media_download_label(noun, st) } })
 }
 
 ///|
@@ -1397,7 +1462,8 @@ fn media_control(parent : view::View, icons : Array[comma_icons::Icon], which : 
 /// and `px-md` narrower than `container-xs`, the speed then left out): play/pause, the volume (a press opens its slider
 /// above it, a press again mutes, M mutes anywhere in the player), where it is (`mm:ss`), the timeline (its track
 /// `markdown-sound-video-bg-progress`, played `markdown-text-primary`, its thumb while it plays or under the pointer),
-/// its length, the speed (a menu of 0.25x to 2x; `<` `>` step it), Download where `download` is given, and for video
+/// its length, the speed (a menu of 0.25x to 2x; `<` `>` step it), Download where `download` is given (as `download_state`
+/// says it stands), and for video
 /// Full window (the picture over the window, the bar under it) and picture in picture: the picture moved to a window of
 /// its own `xl` from the window's top right corner (`pip`), dragged by any of it that is not a control and kept `md`
 /// inside the window, its controls slid in under the pointer (Full window, `return_label` (`return_to` given: what it
@@ -1413,6 +1479,7 @@ pub fn media_player_node(
   label~ : String = "Media player",
   pip? : signals::Signal[Bool],
   download? : () -> Unit,
+  download_state~ : () -> MediaDownloadState = fn() { MediaDownloadState::Idle },
   return_to? : () -> Unit,
   return_label~ : String = "Back to video",
   inline~ : Bool = false,
@@ -1564,10 +1631,7 @@ pub fn media_player_node(
         rows
       }, label="Playback speed", width=comma_tokens::space_10xl, side=view::Side::Top)
       match download {
-        Some(f) => {
-          let d = media_control(b, [comma_icons::filled_arrow_inbox], fn() { 0 }, fn() { "Download " + noun }, f, video~)
-          media_tip(layer, d, fn() { "Download" })
-        }
+        Some(f) => media_download_control(b, layer, noun, video, f, download_state)
         None => ()
       }
       if video && !in_window {

@@ -6,6 +6,7 @@ import {
   ChevronTopSmallIcon,
   GlobeIcon,
   HelpCircleIcon,
+  ListChecksIcon,
   LoaderIcon,
   MapPinIcon,
   PhoneDynamicIslandIcon,
@@ -90,6 +91,10 @@ function cardKindIcon(kind: ChatAttentionCardKind) {
       );
     case "plugin":
       return <PuzzleIcon aria-hidden className="comma-chat-dock-card-icon-warn" />;
+    case "task_create":
+      return <ListChecksIcon aria-hidden className="comma-chat-dock-card-icon-brand" />;
+    case "personal_im_send":
+      return <BubbleAlertIcon aria-hidden className="comma-chat-dock-card-icon-warn" />;
     case "labels":
       return <TagLabelIcon aria-hidden className="comma-chat-dock-card-icon-brand" />;
   }
@@ -147,6 +152,7 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
   items,
   onArchive,
   onDismiss,
+  onDismissAll,
   onOpen,
   onReveal,
   onRevealCard,
@@ -155,6 +161,7 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
   /** Optional initial open popover for deterministic tests. */
   defaultOpenPopover?: ChatDockPopoverKind | null | undefined;
   items: readonly ChatCreatedTask[];
+  onDismissAll?: ((tasks: readonly ChatCreatedTask[]) => void) | undefined;
   onRevealCard?: ((card: ChatAttentionCard) => void) | undefined;
 }) {
   const messages = useCommaMessages();
@@ -283,6 +290,18 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
     [onReveal]
   );
 
+  const handleDismissAll = useCallback(() => {
+    if (attentionTasks.length === 0) return;
+    if (onDismissAll) {
+      onDismissAll(attentionTasks);
+    } else {
+      for (const task of attentionTasks) onDismiss(task);
+    }
+    if (attentionCards.length <= 1) {
+      setOpenPopover(null);
+    }
+  }, [attentionCards.length, attentionTasks, onDismiss, onDismissAll]);
+
   if (attentionCount === 0 && activeCount === 0) return null;
 
   const restAttentionCount = Math.max(0, attentionCount - 1);
@@ -355,14 +374,29 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
                 })}
               </span>
             </div>
-            <AriaButton
-              aria-label={messages.chat_dock_close()}
-              className="comma-chat-dock-popover-close"
-              data-no-press-feedback
-              onPress={() => setOpenPopover(null)}
-            >
-              <XIcon aria-hidden />
-            </AriaButton>
+            <div className="comma-chat-dock-popover-actions">
+              {attentionTasks.length > 1 ? (
+                <AriaButton
+                  aria-label={messages.chat_task_dismiss_all_aria({
+                    formattedCount: formatNumber(attentionTasks.length, locale),
+                  })}
+                  className="comma-chat-dock-popover-dismiss-all"
+                  data-no-press-feedback
+                  data-testid="chat-dock-attention-dismiss-all"
+                  onPress={handleDismissAll}
+                >
+                  {messages.chat_task_dismiss_all()}
+                </AriaButton>
+              ) : null}
+              <AriaButton
+                aria-label={messages.chat_dock_close()}
+                className="comma-chat-dock-popover-close"
+                data-no-press-feedback
+                onPress={() => setOpenPopover(null)}
+              >
+                <XIcon aria-hidden />
+              </AriaButton>
+            </div>
           </div>
           {attentionCards.length > 0 ? (
             <div className="comma-chat-dock-section">
@@ -578,6 +612,7 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
             expanded={effectivePopover === "attention"}
             onArchive={onArchive}
             onDismiss={onDismiss}
+            onDismissAll={handleDismissAll}
             onOpen={onOpen}
             onReveal={onReveal}
             onTogglePopover={() =>
@@ -626,6 +661,7 @@ const FocusTaskBubble = memo(function FocusTaskBubble({
   expanded,
   onArchive,
   onDismiss,
+  onDismissAll,
   onOpen,
   onReveal,
   onTogglePopover,
@@ -637,6 +673,7 @@ const FocusTaskBubble = memo(function FocusTaskBubble({
 }: ChatTaskActions & {
   arriving: boolean;
   expanded: boolean;
+  onDismissAll: () => void;
   onTogglePopover: () => void;
   popoverId: string;
   restCount: number;
@@ -737,6 +774,19 @@ const FocusTaskBubble = memo(function FocusTaskBubble({
               </div>
             ) : (
               <div className="comma-chat-dock-focus-actions">
+                {!expanded ? (
+                  <AriaButton
+                    aria-label={messages.chat_task_dismiss_all_aria({
+                      formattedCount: formatNumber(totalAttentionCount, locale),
+                    })}
+                    className="comma-chat-dock-popover-dismiss-all"
+                    data-no-press-feedback
+                    data-testid="chat-dock-focus-dismiss-all"
+                    onPress={onDismissAll}
+                  >
+                    {messages.chat_task_dismiss_all()}
+                  </AriaButton>
+                ) : null}
                 <AriaButton
                   {...(expanded ? { "aria-controls": popoverId } : {})}
                   aria-expanded={expanded}

@@ -1,0 +1,1318 @@
+// Share as Image (TextShareImageDialog.tsx, renderShareCardCanvas.ts, shareTextLayout.ts, shareQrCode.ts,
+// textShareImageDialog.css): words picked in a message, shared as a card in the International Typographic Style. The
+// card is a 440pt page of fixed light sh_paper and near-black sh_ink whatever the theme (an exported picture has none): the
+// address and the date on one line, the words picked in sh_ink with a little of what comes before and after them fading
+// toward the sh_paper, then the Task's title, the Comma lockup and the two stores' codes on one raised plate. Its body's
+// type grows as the passage shortens. The dialog shows the card, Copy image (Copied, with a check, for 1.8 s) and Save
+// image; both take the card as a PNG at three times its size (1320 px wide), drawn off the screen by the host.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "markdown"
+import "hostapi"
+import "qrcode"
+import "signals"
+import "text"
+import "ui"
+import "ui_svg"
+import "view"
+
+// --- What is shared ----------------------------------------------------------------------------------------------------
+
+///|
+/// How the picked words meet the words round them (ChatSelectionShareJoin): run on, run on after a space, or a
+/// paragraph apart.
+#derive(Eq)
+pub enum ShareJoin {
+  JoinInline
+  JoinSpace
+  JoinParagraph
+}
+
+///|
+/// The words picked and what comes before and after them, each meeting them as `before_join` / `after_join` says
+/// (ChatSelectionSharePayload).
+#derive(Eq)
+pub struct SharePayload {
+  selected : String
+  before : String
+  after : String
+  before_join : ShareJoin
+  after_join : ShareJoin
+}
+
+///|
+/// The most visible characters one card holds (`MAX_SHARE_CHARS`); more says so in a toast instead.
+pub let max_share_chars : Int = 600
+
+// (the context shown above and below the words picked, about two lines (`CONTEXT_MAX_UNITS`); a paragraph's gap and a
+// line break in CJK-wide units)
+let sh_context_max_units : Double = 42.0
+
+let sh_paragraph_break_units : Double = 22.0
+
+let sh_single_break_units : Double = 10.0
+
+// (a string's characters, a pair of surrogates one)
+fn sh_chars_of(s : String) -> Array[String] {
+  // (a string's UTF-8 bytes: each scalar its lead byte's length)
+  let out : Array[String] = []
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    let n = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    let end = if i + n > s.length() { s.length() } else { i + n }
+    out.push(s.slice(i, end).to_string())
+    i = end
+  }
+  out
+}
+
+fn sh_code_of(ch : String) -> Int {
+  let n = ch.length()
+  if n == 0 {
+    return 0
+  }
+  let b0 = ch.code_unit_at(0)
+  if b0 < 0x80 || n == 1 {
+    b0
+  } else if b0 < 0xE0 {
+    ((b0 & 0x1F) << 6) | (ch.code_unit_at(1) & 0x3F)
+  } else if b0 < 0xF0 || n < 4 {
+    ((b0 & 0x0F) << 12) | ((ch.code_unit_at(1) & 0x3F) << 6) | (ch.code_unit_at(2) & 0x3F)
+  } else {
+    ((b0 & 0x07) << 18) | ((ch.code_unit_at(1) & 0x3F) << 12) | ((ch.code_unit_at(2) & 0x3F) << 6) | (ch.code_unit_at(3) & 0x3F)
+  }
+}
+
+fn sh_is_space(ch : String) -> Bool {
+  ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "\u{3000}" || ch == "\u{00A0}"
+}
+
+fn sh_is_wide(c : Int) -> Bool {
+  (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe10 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0x20000 && c <= 0x3ffff)
+}
+
+fn sh_char_units(ch : String) -> Double {
+  if ch == "" {
+    0.0
+  } else if ch == "\n" {
+    sh_single_break_units
+  } else if sh_is_wide(sh_code_of(ch)) {
+    1.0
+  } else if sh_is_space(ch) {
+    0.35
+  } else {
+    0.55
+  }
+}
+
+// (`text` split at each run of two or more line breaks)
+fn sh_paragraphs_of(text : String) -> Array[String] {
+  let out : Array[String] = []
+  let cur = StringBuilder::new()
+  let cs = sh_chars_of(text)
+  let mut i = 0
+  while i < cs.length() {
+    if cs[i] == "\n" && i + 1 < cs.length() && cs[i + 1] == "\n" {
+      out.push(cur.to_string())
+      cur.reset()
+      while i < cs.length() && cs[i] == "\n" {
+        i += 1
+      }
+      continue
+    }
+    cur.write_string(cs[i])
+    i += 1
+  }
+  out.push(cur.to_string())
+  out
+}
+
+///|
+/// A text's visual length in CJK-wide units, a paragraph's gap counted (`measureShareUnits`).
+pub fn share_units(text : String) -> Double {
+  if text == "" {
+    return 0.0
+  }
+  let mut total = 0.0
+  for i, p in sh_paragraphs_of(text) {
+    if i > 0 {
+      total += sh_paragraph_break_units
+    }
+    for ch in sh_chars_of(p) {
+      total += sh_char_units(ch)
+    }
+  }
+  total
+}
+
+///|
+/// Its visible characters (`countDisplayChars`).
+pub fn display_chars(text : String) -> Int {
+  let mut n = 0
+  for ch in sh_chars_of(text) {
+    if !sh_is_space(ch) {
+      n += 1
+    }
+  }
+  n
+}
+
+///|
+/// Whether `text` is more than one card holds (`exceedsShareCardLimit`).
+pub fn exceeds_share_limit(text : String) -> Bool {
+  display_chars(text.trim(" \t\r\n").to_string()) > max_share_chars
+}
+
+fn sh_strong_break(ch : String) -> Bool {
+  ["。", "！", "？", ".", "!", "?", "\n"].contains(ch)
+}
+
+fn sh_soft_break(ch : String) -> Bool {
+  ["，", "；", "：", "、", ",", ";", ":"].contains(ch) || sh_is_space(ch)
+}
+
+fn sh_latin_word_char(ch : String) -> Bool {
+  let c = sh_code_of(ch)
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || ch == "_" || ch == "'" || ch == "-"
+}
+
+fn sh_joined(cs : Array[String], from : Int, to : Int) -> String {
+  let sb = StringBuilder::new()
+  for i in from..<to {
+    sb.write_string(cs[i])
+  }
+  sb.to_string()
+}
+
+fn sh_trim_end_ws(s : String) -> String {
+  sh_rtrim(s, " \t\r\n")
+}
+
+// (`s` without the characters of `cut` at its end / at its start)
+// (`cut` ASCII: a byte of a character past ASCII is never one of them, so no character is cut in two)
+fn sh_rtrim(s : String, cut : String) -> String {
+  let mut end = s.length()
+  while end > 0 && sh_cut_has(cut, s.code_unit_at(end - 1)) {
+    end -= 1
+  }
+  s.slice(0, end).to_string()
+}
+
+fn sh_ltrim(s : String, cut : String) -> String {
+  let mut start = 0
+  while start < s.length() && sh_cut_has(cut, s.code_unit_at(start)) {
+    start += 1
+  }
+  s.slice(start, s.length()).to_string()
+}
+
+fn sh_cut_has(cut : String, c : Int) -> Bool {
+  for i in 0..<cut.length() {
+    if cut.code_unit_at(i) == c {
+      return true
+    }
+  }
+  false
+}
+
+// (the head of `text` within `max_units`, cut at a paragraph, a sentence, a soft break or a word's end near the
+// limit (`takePrefixByUnits`))
+fn sh_take_prefix(text : String, max_units : Double) -> String {
+  let cs = sh_chars_of(text)
+  let mut units = 0.0
+  let mut cut = cs.length()
+  for i, ch in cs {
+    let next = units + (if ch == "\n" && i + 1 < cs.length() && cs[i + 1] == "\n" { sh_paragraph_break_units } else { sh_char_units(ch) })
+    if next > max_units && i > 0 {
+      cut = i
+      break
+    }
+    units = next
+  }
+  if cut >= cs.length() {
+    return text
+  }
+  let min_window = { let w = (cut.to_double() * 0.72).floor().to_int(); if w < 1 { 1 } else { w } }
+  let mut best_paragraph = -1
+  let mut best_sentence = -1
+  let mut best_soft = -1
+  let mut i = cut
+  while i >= min_window {
+    let prev = if i >= 1 { cs[i - 1] } else { "" }
+    let curr = if i < cs.length() { cs[i] } else { "" }
+    if prev == "\n" && i >= 2 && cs[i - 2] == "\n" && best_paragraph == -1 {
+      best_paragraph = i
+    }
+    if sh_strong_break(prev) && best_sentence == -1 {
+      best_sentence = i
+    }
+    if sh_soft_break(prev) && best_soft == -1 {
+      best_soft = i
+    }
+    if best_soft == -1 && sh_latin_word_char(prev) && !sh_latin_word_char(curr) {
+      best_soft = i
+    }
+    i -= 1
+  }
+  let mut resolved = if best_paragraph != -1 { best_paragraph } else if best_sentence != -1 { best_sentence } else if best_soft != -1 { best_soft } else { cut }
+  if resolved > 1 && resolved < cs.length() && sh_latin_word_char(cs[resolved - 1]) && sh_latin_word_char(cs[resolved]) {
+    let mut walk = resolved
+    while walk > min_window && sh_latin_word_char(cs[walk - 1]) {
+      walk -= 1
+    }
+    if walk > min_window {
+      resolved = walk
+    }
+  }
+  sh_trim_end_ws(sh_joined(cs, 0, resolved))
+}
+
+///|
+/// The tail of the context before the words picked, about `max_units`, cut clean on its left (`trimBeforeContext`).
+pub fn trim_before_context(before : String, max_units~ : Double = sh_context_max_units) -> String {
+  let trimmed = before.trim(" \t\r\n").to_string()
+  if trimmed == "" {
+    return ""
+  }
+  if share_units(trimmed) <= max_units {
+    return trimmed
+  }
+  let cs = sh_chars_of(trimmed)
+  let mut units = 0.0
+  let mut start = 0
+  let mut i = cs.length() - 1
+  while i >= 0 {
+    units += if cs[i] == "\n" && i >= 1 && cs[i - 1] == "\n" { sh_paragraph_break_units } else { sh_char_units(cs[i]) }
+    if units >= max_units {
+      start = i
+      break
+    }
+    i -= 1
+  }
+  // (never from the middle of a Latin word: on to the next clean place)
+  if start > 0 && sh_latin_word_char(cs[start - 1]) && sh_latin_word_char(cs[start]) {
+    let mut walk = start
+    let limit = if cs.length() - 1 < start + 18 { cs.length() - 1 } else { start + 18 }
+    while walk < limit && sh_latin_word_char(cs[walk]) {
+      walk += 1
+    }
+    while walk < limit && cs[walk] == " " {
+      walk += 1
+    }
+    if walk < cs.length() {
+      start = walk
+    }
+  }
+  // (no punctuation or line break left at its start)
+  while start < cs.length() - 1 && (sh_is_space(cs[start]) || ["，", "。", "！", "？", "；", "：", "、", ".", ",", "!", "?", ";", ":"].contains(cs[start])) {
+    start += 1
+  }
+  sh_ltrim(sh_joined(cs, start, cs.length()), " \t\r\n")
+}
+
+///|
+/// The head of the context after the words picked, about `max_units`, cut clean on its right (`trimAfterContext`).
+pub fn trim_after_context(after : String, max_units~ : Double = sh_context_max_units) -> String {
+  let trimmed = after.trim(" \t\r\n").to_string()
+  if trimmed == "" {
+    return ""
+  }
+  if share_units(trimmed) <= max_units {
+    return trimmed
+  }
+  sh_take_prefix(trimmed, max_units)
+}
+
+///|
+/// One card's words (`planShareCard`): the words picked, and a bounded context round them.
+pub fn plan_share_card(p : SharePayload) -> SharePayload {
+  let before = trim_before_context(p.before)
+  let after = trim_after_context(p.after)
+  SharePayload::{
+    selected: p.selected.trim(" \t\r\n").to_string(),
+    before,
+    after,
+    before_join: if before != "" { p.before_join } else { ShareJoin::JoinParagraph },
+    after_join: if after != "" { p.after_join } else { ShareJoin::JoinParagraph },
+  }
+}
+
+///|
+/// What is shared of a message whose words read `words` when `picked` of them is picked (resolveChatMessageSelectionShare
+/// over the words as they read): the first place they are, the words before and after it and how they meet it; None
+/// where nothing visible is picked or it is not in the words.
+pub fn share_payload_of(words : String, picked : String) -> Option[SharePayload] {
+  let sel = picked.trim(" \t\r\n").to_string()
+  if sel == "" {
+    return None
+  }
+  let at = words.index_of(sel)
+  if at < 0 {
+    return None
+  }
+  let before_raw = words.slice(0, at).to_string()
+  let after_raw = words.slice(at + sel.length(), words.length()).to_string()
+  let before = before_raw.trim(" \t\r\n").to_string()
+  let after = after_raw.trim(" \t\r\n").to_string()
+  let ends_nl = sh_rtrim(before_raw, " \t").ends_with("\n")
+  let starts_nl = sh_ltrim(after_raw, " \t").starts_with("\n")
+  let space_before = before_raw.ends_with(" ") || before_raw.ends_with("\t")
+  let space_after = after_raw.starts_with(" ") || after_raw.starts_with("\t")
+  Some(SharePayload::{
+    selected: sel,
+    before,
+    after,
+    before_join: if before == "" || ends_nl { ShareJoin::JoinParagraph } else if space_before { ShareJoin::JoinSpace } else { ShareJoin::JoinInline },
+    after_join: if after == "" || starts_nl { ShareJoin::JoinParagraph } else if space_after { ShareJoin::JoinSpace } else { ShareJoin::JoinInline },
+  })
+}
+
+
+///|
+/// A message's words as they read (`textContent` of its blocks): its Markdown's markup taken away, its blocks a
+/// paragraph apart, a list's items and a code block's lines a line apart.
+pub fn message_plain_words(msg_ : comma_app_state::Message) -> String {
+  let out : Array[String] = []
+  for p in msg_.parts {
+    match p {
+      comma_app_state::Part::Said(w) => out.push(w)
+      comma_app_state::Part::Markdown(src) => {
+        let blocks : Array[String] = []
+        sh_plain_blocks(comma_ui::parse_chat_markdown(src).blocks, blocks)
+        out.push(blocks.join("\n\n"))
+      }
+      _ => ()
+    }
+  }
+  out.join("\n\n")
+}
+
+fn sh_plain_inline(inl : Array[markdown::Inline]) -> String {
+  let runs : Array[text::Run] = []
+  inline_runs(inl, runs, comma_tokens::weight_regular, false, false)
+  let sb = StringBuilder::new()
+  for r in runs {
+    sb.write_string(r.text)
+  }
+  sb.to_string()
+}
+
+fn sh_plain_blocks(blocks : Array[markdown::Block], out : Array[String]) -> Unit {
+  for b in blocks {
+    match b {
+      markdown::Block::Paragraph(inl) | markdown::Block::Heading(_, inl) => out.push(sh_plain_inline(inl))
+      markdown::Block::CodeBlock(_, _, code) => out.push(sh_rtrim(code, "\n"))
+      markdown::Block::BlockQuote(bs) => sh_plain_blocks(bs, out)
+      markdown::Block::List(_, _, items) => {
+        let lines : Array[String] = []
+        for it in items {
+          let inner : Array[String] = []
+          sh_plain_blocks(it.blocks, inner)
+          lines.push(inner.join("\n"))
+        }
+        out.push(lines.join("\n"))
+      }
+      _ => ()
+    }
+  }
+}
+
+// --- The card's layout ---------------------------------------------------------------------------------------------
+
+// (the page: 440pt, 40pt margins, four 78pt columns on 16pt gutters; 560pt at least)
+let sh_page_width : Double = 440.0
+
+let sh_page_margin : Double = 40.0
+
+let sh_content_width : Double = 360.0
+
+let sh_column_width : Double = 78.0
+
+let sh_gutter : Double = 16.0
+
+let sh_min_page_height : Double = 560.0
+
+let sh_header_baseline : Double = 48.0
+
+let sh_qr_side : Double = 68.0
+
+let sh_qr_plate_pad : Double = 8.0
+
+let sh_qr_gap : Double = 8.0
+
+let sh_footer_gap : Double = 17.0
+
+let sh_plate_width : Double = 8.0 * 2.0 + 68.0 * 2.0 + 8.0
+
+let sh_plate_height : Double = 8.0 * 2.0 + 68.0
+
+let sh_footer_chrome : Double = 17.0 + 84.0 + 40.0
+
+// (the palette: the client's neutral greys' light values, fixed)
+let sh_paper : Int64 = 0xF5F5F5FFL
+
+let sh_ink : Int64 = 0x1A1B1EFFL
+
+let sh_ink_secondary : Int64 = 0x4A4C50FFL
+
+let sh_meta_ink : Int64 = 0x7F8286FFL
+
+let sh_context_ink : Int64 = 0xB6B8BBFFL
+
+///|
+/// One styled character of the body: its character and whether it is of the words picked.
+pub struct StyledChar {
+  ch : String
+  picked : Bool
+}
+
+///|
+/// A laid out line: its runs (words, picked), whether it holds words picked, and whether a paragraph ends with it.
+pub struct ShareLine {
+  runs : Array[(String, Bool)]
+  has_picked : Bool
+  paragraph_end : Bool
+}
+
+///|
+/// The body's type for the passage (`chooseBodyType`): size, line, paragraph gap; a short one reads as a headline.
+pub fn share_body_type(selected : String) -> (Double, Double, Double) {
+  let u = share_units(selected)
+  if u <= 16.0 {
+    (22.0, 36.0, 14.0)
+  } else if u <= 48.0 {
+    (20.0, 34.0, 14.0)
+  } else if u <= 120.0 {
+    (19.0, 33.0, 14.0)
+  } else if u <= 320.0 {
+    (17.5, 31.0, 13.0)
+  } else {
+    (16.0, 28.5, 12.0)
+  }
+}
+
+// (the body's characters by paragraph (`buildStyledParagraphs`): before, the words picked, after, sh_joined as said;
+// split at each run of two or more line breaks)
+fn sh_styled_paragraphs(s : SharePayload) -> Array[Array[StyledChar]] {
+  let raw : Array[StyledChar] = []
+  let push = fn(t : String, picked : Bool) { for ch in sh_chars_of(t) { raw.push(StyledChar::{ ch, picked }) } }
+  if s.before != "" {
+    push(s.before, false)
+    match s.before_join {
+      ShareJoin::JoinParagraph => push("\n\n", false)
+      ShareJoin::JoinSpace => push(" ", false)
+      ShareJoin::JoinInline => ()
+    }
+  }
+  push(s.selected, true)
+  if s.after != "" {
+    match s.after_join {
+      ShareJoin::JoinParagraph => push("\n\n", false)
+      ShareJoin::JoinSpace => push(" ", false)
+      ShareJoin::JoinInline => ()
+    }
+    push(s.after, false)
+  }
+  let out : Array[Array[StyledChar]] = []
+  let mut cur : Array[StyledChar] = []
+  let mut i = 0
+  while i < raw.length() {
+    if raw[i].ch == "\n" && i + 1 < raw.length() && raw[i + 1].ch == "\n" {
+      if cur.length() > 0 {
+        out.push(cur)
+        cur = []
+      }
+      while i + 1 < raw.length() && raw[i + 1].ch == "\n" {
+        i += 1
+      }
+      i += 1
+      continue
+    }
+    cur.push(raw[i])
+    i += 1
+  }
+  if cur.length() > 0 {
+    out.push(cur)
+  }
+  out
+}
+
+fn sh_no_line_start(ch : String) -> Bool {
+  ["，", "。", "！", "？", "；", "：", "、", "）", "》", "」", "』", "】", "”", "’", "…", "—", ".", ",", "!", "?", ";", ":", ")", "]", "}"].contains(ch)
+}
+
+fn sh_no_line_end(ch : String) -> Bool {
+  ["（", "《", "「", "『", "【", "“", "‘", "(", "[", "{"].contains(ch)
+}
+
+fn sh_latin_token(ch : String) -> Bool {
+  sh_latin_word_char(ch) || ["@", "#", "%", "&", "+", "/"].contains(ch)
+}
+
+fn sh_is_letter(ch : String) -> Bool {
+  let c = sh_code_of(ch)
+  sh_latin_word_char(ch) && ch != "_" && ch != "'" && ch != "-" || c >= 0x80 && !sh_is_space(ch) && !sh_no_line_start(ch) && !sh_no_line_end(ch)
+}
+
+// (a line's text)
+fn sh_line_text(line : Array[StyledChar]) -> String {
+  let sb = StringBuilder::new()
+  for c in line {
+    sb.write_string(c.ch)
+  }
+  sb.to_string()
+}
+
+///|
+/// The body laid out in lines `max_width` wide by `measure` (`layoutStyledParagraphs`): Latin words kept whole (one
+/// wider than the line broken by its characters), a short passage of words picked kept on one line, closing marks
+/// hung at a line's end, an opening mark moved down with what it opens, and no paragraph ending on fewer than three
+/// letters (`avoidShortLastLine`).
+pub fn layout_share_lines(s : SharePayload, max_width : Double, measure : (String) -> Double) -> Array[ShareLine] {
+  let keep_picked = share_units(s.selected) <= 16.0
+  let paragraphs = sh_styled_paragraphs(s)
+  let out : Array[ShareLine] = []
+  for p_index, para in paragraphs {
+    // (tokens: a line break; the words picked whole where short; a run of spaces as one; a Latin word; one character)
+    let tokens : Array[(Array[StyledChar], Bool, Bool)] = []
+    let mut i = 0
+    while i < para.length() {
+      let c = para[i]
+      if c.ch == "\n" {
+        tokens.push(([c], false, true))
+        i += 1
+      } else if keep_picked && c.picked {
+        let g : Array[StyledChar] = []
+        while i < para.length() && para[i].picked && para[i].ch != "\n" {
+          g.push(para[i])
+          i += 1
+        }
+        tokens.push((g, false, false))
+      } else if c.ch == " " || c.ch == "\t" {
+        let first = StyledChar::{ ch: " ", picked: c.picked }
+        while i < para.length() && (para[i].ch == " " || para[i].ch == "\t") {
+          i += 1
+        }
+        tokens.push(([first], true, false))
+      } else if sh_latin_token(c.ch) {
+        let g : Array[StyledChar] = []
+        while i < para.length() && sh_latin_token(para[i].ch) {
+          g.push(para[i])
+          i += 1
+        }
+        tokens.push((g, false, false))
+      } else {
+        tokens.push(([c], false, false))
+        i += 1
+      }
+    }
+    let lines : Array[Array[StyledChar]] = []
+    let mut line : Array[StyledChar] = []
+    let mut width = 0.0
+    let flush = fn() {
+      while line.length() > 0 && line[line.length() - 1].ch == " " {
+        let _ = line.pop()
+      }
+      if line.length() > 0 {
+        lines.push(line)
+      }
+      line = []
+      width = 0.0
+    }
+    let push_token = fn(t : Array[StyledChar], tw : Double) {
+      if tw > max_width && t.length() > 1 {
+        for ch in t {
+          let cw = measure(ch.ch)
+          if width + cw > max_width && line.length() > 0 {
+            flush()
+          }
+          line.push(ch)
+          width += cw
+        }
+        return
+      }
+      for ch in t {
+        line.push(ch)
+      }
+      width += tw
+    }
+    for t in tokens {
+      let (chars, space, newline) = t
+      if newline {
+        flush()
+        continue
+      }
+      if space && line.length() == 0 {
+        continue
+      }
+      let tw = measure(sh_line_text(chars))
+      if width + tw <= max_width || line.length() == 0 {
+        push_token(chars, tw)
+        continue
+      }
+      // (closing punctuation hangs at the line's end)
+      if chars.length() == 1 && sh_no_line_start(chars[0].ch) {
+        line.push(chars[0])
+        flush()
+        continue
+      }
+      // (an opening mark moves down with what it opens)
+      let mut carry : Option[StyledChar] = None
+      if line.length() > 1 && sh_no_line_end(line[line.length() - 1].ch) {
+        carry = line.pop()
+      }
+      flush()
+      match carry {
+        Some(c) => {
+          line.push(c)
+          width = measure(c.ch)
+        }
+        None => ()
+      }
+      if !space {
+        push_token(chars, tw)
+      }
+    }
+    flush()
+    sh_avoid_short_last_line(lines, max_width, measure)
+    for l_index, l in lines {
+      let runs : Array[(String, Bool)] = []
+      for c in l {
+        if runs.length() > 0 && runs[runs.length() - 1].1 == c.picked {
+          let (t, k) = runs[runs.length() - 1]
+          runs[runs.length() - 1] = (t + c.ch, k)
+        } else {
+          runs.push((c.ch, c.picked))
+        }
+      }
+      let mut has = false
+      for c in l {
+        if c.picked {
+          has = true
+        }
+      }
+      out.push(ShareLine::{ runs, has_picked: has, paragraph_end: l_index == lines.length() - 1 && p_index < paragraphs.length() - 1 })
+    }
+  }
+  out
+}
+
+fn sh_letters_in(line : Array[StyledChar]) -> Int {
+  let mut n = 0
+  for c in line {
+    if sh_is_letter(c.ch) {
+      n += 1
+    }
+  }
+  n
+}
+
+// (a paragraph never ends on fewer than three letters: the line before gives its last ones, never a Latin word's)
+fn sh_avoid_short_last_line(lines : Array[Array[StyledChar]], max_width : Double, measure : (String) -> Double) -> Unit {
+  if lines.length() < 2 {
+    return
+  }
+  let prev = lines[lines.length() - 2]
+  let last = lines[lines.length() - 1].copy()
+  let first_len = last.length()
+  if sh_letters_in(last) >= 3 {
+    return
+  }
+  for c in last {
+    if sh_latin_token(c.ch) {
+      return
+    }
+  }
+  let keep = prev.length()
+  while sh_letters_in(last) < 3 || (last.length() > 0 && sh_no_line_start(last[0].ch)) {
+    if prev.length() == 0 || prev.length() <= keep - 4 || prev.length() < 6 {
+      break
+    }
+    let moved = prev[prev.length() - 1]
+    if sh_latin_token(moved.ch) || moved.ch == " " {
+      break
+    }
+    let _ = prev.pop()
+    last.insert(0, moved)
+  }
+  let settled = sh_letters_in(last) >= 3 && !(last.length() > 0 && sh_no_line_start(last[0].ch)) && measure(sh_line_text(last)) <= max_width
+  if !settled {
+    // (what moved goes back: the break as it was stands)
+    for k in 0..<(last.length() - first_len) {
+      prev.push(last[k])
+    }
+    return
+  }
+  lines[lines.length() - 1] = last
+}
+
+///|
+/// A title on at most `max_lines` lines `max_width` wide, the last cut with "…" (`wrapPlainText`).
+pub fn wrap_title(text : String, max_width : Double, max_lines : Int, measure : (String) -> Double) -> Array[String] {
+  // (its spaces one)
+  let sb = StringBuilder::new()
+  let mut space = false
+  for ch in sh_chars_of(text.trim(" \t\r\n").to_string()) {
+    if sh_is_space(ch) {
+      space = true
+    } else {
+      if space && sb.to_string() != "" {
+        sb.write_string(" ")
+      }
+      space = false
+      sb.write_string(ch)
+    }
+  }
+  let cleaned = sb.to_string()
+  let out : Array[String] = []
+  if cleaned == "" {
+    return out
+  }
+  let mut cur = ""
+  for ch in sh_chars_of(cleaned) {
+    let next = cur + ch
+    if measure(next) <= max_width || cur == "" {
+      cur = next
+      continue
+    }
+    if out.length() == max_lines - 1 {
+      let mut cut = sh_trim_end_ws(cur)
+      while sh_chars_of(cut).length() > 1 && measure(cut + "…") > max_width {
+        let cs = sh_chars_of(cut)
+        cut = sh_trim_end_ws(sh_joined(cs, 0, cs.length() - 1))
+      }
+      out.push(cut + "…")
+      return out
+    }
+    out.push(sh_trim_end_ws(cur))
+    cur = if ch == " " { "" } else { ch }
+  }
+  if cur.trim(" ").to_string() != "" {
+    out.push(cur.trim(" ").to_string())
+  }
+  out
+}
+
+///|
+/// A day as the card's header says it (`formatSwissDate`): `YYYY.MM.DD` in the device's time of day.
+pub fn swiss_date(ms : Int64) -> String {
+  let local = ms + ui::utc_offset_min(ms.to_double()).to_int64() * 60000L
+  let days = if local >= 0L { local / 86400000L } else { (local - 86399999L) / 86400000L }
+  // (days since 1970 as a civil date: Howard Hinnant's `civil_from_days`)
+  let z = days + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let y = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = if mp < 10L { mp + 3L } else { mp - 9L }
+  let year = if m <= 2L { y + 1L } else { y }
+  let two = fn(n : Int64) { if n < 10L { "0" + n.to_string() } else { n.to_string() } }
+  "\{year}.\{two(m)}.\{two(d)}"
+}
+
+// --- The stores' codes ---------------------------------------------------------------------------------------------
+
+///|
+/// The stores' addresses the card's codes open (`COMMA_IOS_STORE_URL`, `COMMA_ANDROID_STORE_URL`).
+pub let comma_ios_store_url : String = "https://apps.apple.com/app/id6817786267"
+
+pub let comma_android_store_url : String = "https://play.google.com/store/apps/details?id=surf.comma.android"
+
+// (version 7 (45 × 45) holds either address at level H; 11 modules cleared round the middle for the mark, which spans
+// 9; the data's dots 0.42 of a module across)
+let sh_share_qr_version : Int = 7
+
+let sh_center_clear_modules : Int = 11
+
+let sh_center_logo_modules : Int = 9
+
+let sh_dot_radius : Double = 0.42
+
+let sh_apple_logo_path : String = "M15.0993 3.35783C14.3953 4.21083 13.2038 4.8472 12.256 4.8472C12.1477 4.8472 12.0394 4.83366 11.9717 4.82012C11.9581 4.76596 11.931 4.60348 11.931 4.44101C11.931 3.35783 12.4862 2.27466 13.0819 1.59768C13.8401 0.704062 15.1129 0.040619 16.1689 0C16.196 0.121857 16.2096 0.270793 16.2096 0.419729C16.2096 1.5029 15.7492 2.57253 15.0993 3.35783ZM15.844 5.07737C16.4397 5.07737 18.5925 5.13153 20.0007 7.16248C19.8788 7.25725 17.7395 8.46228 17.7395 11.1567C17.7395 14.2708 20.461 15.381 20.5423 15.4081C20.5287 15.4758 20.109 16.911 19.107 18.3868C18.2134 19.6731 17.2657 20.9729 15.844 20.9729C14.4088 20.9729 14.0432 20.1335 12.4049 20.1335C10.7937 20.1335 10.225 21 8.92523 21C7.61188 21 6.70473 19.795 5.66217 18.3327C4.44361 16.5996 3.46875 13.9188 3.46875 11.3733C3.46875 7.29787 6.12252 5.13153 8.73567 5.13153C10.1167 5.13153 11.2676 6.03868 12.1477 6.03868C12.9736 6.03868 14.2599 5.07737 15.844 5.07737Z"
+
+let sh_android_head_path : String = "M1 18.5a11 11 0 0 1 22 0zm6.4-3a1.3 1.3 0 1 0 0-2.6 1.3 1.3 0 0 0 0 2.6zm9.2 0a1.3 1.3 0 1 0 0-2.6 1.3 1.3 0 0 0 0 2.6z"
+
+let sh_android_antennae_path : String = "M6.9 11.3 4.3 6.6M17.1 11.3 19.7 6.6"
+
+let sh_comma_lockup_path : String = "M400.649 0.147461C457.655 0.147521 499.325 35.814 508.326 89.4805H460.988C453.988 57.814 430.319 40.1475 398.982 40.1475C361.646 40.1475 332.643 70.4811 332.643 124.814C332.643 179.481 361.312 209.814 399.649 209.814C429.319 209.814 455.322 195.147 462.322 160.48H509.993C500.659 215.48 456.655 250.147 398.649 250.147C325.643 250.147 281.972 200.814 281.972 124.814C281.972 48.8145 327.976 0.147461 400.649 0.147461ZM606.402 62.1475C653.073 62.1475 698.077 90.8146 698.077 155.814C698.077 220.814 653.073 250.147 606.402 250.147C559.398 250.147 514.394 220.814 514.394 155.814C514.394 90.8145 559.398 62.1475 606.402 62.1475ZM124.909 0C193.894 0.000251386 249.818 55.9233 249.818 124.908C249.818 134.197 248.785 143.244 246.852 151.952C246.237 154.719 242.335 154.927 241.038 152.407C235.349 141.355 226.536 131.748 214.972 125.071C182.859 106.533 141.781 117.545 123.241 149.657C104.708 181.768 115.719 222.834 147.827 241.374C148.123 241.545 148.421 241.713 148.719 241.879C151.196 243.255 150.87 247.133 148.085 247.657C140.575 249.072 132.829 249.817 124.909 249.817C55.9246 249.817 0.00102882 193.893 0 124.908C0.000299707 55.9232 55.9241 6.01473e-05 124.909 0ZM1389.85 61.1133C1413.4 61.1133 1431.81 66.6014 1445.08 77.5771C1458.34 88.5528 1464.97 103.473 1464.97 122.337V245.814H1422.44V220.262H1421.75C1417.41 228.265 1411.12 235.01 1402.88 240.498C1394.65 245.986 1383.16 248.729 1368.41 248.729C1350.34 248.729 1335.37 244.214 1323.47 235.182C1311.7 226.035 1305.81 212.429 1305.81 194.365C1305.81 180.646 1309.12 170.07 1315.76 162.639C1322.5 155.093 1331.25 149.605 1342 146.175C1352.86 142.745 1364.52 140.401 1376.99 139.144C1393.79 137.2 1405.51 135.485 1412.15 133.999C1418.78 132.513 1422.09 128.683 1422.09 122.509V121.137C1422.09 113.362 1419.12 107.017 1413.17 102.101C1407.34 97.1844 1399.28 94.7266 1388.99 94.7266C1378.47 94.7266 1369.9 97.1845 1363.26 102.101C1356.75 107.017 1353.2 113.305 1352.63 120.965H1310.95C1311.98 103.015 1319.47 88.5528 1333.42 77.5771C1347.37 66.6015 1366.18 61.1133 1389.85 61.1133ZM928.888 62.8145C973.559 62.8145 988.56 90.1475 988.56 136.147V245.814H942.556V148.147C942.556 121.481 939.889 99.4805 910.886 99.4805C887.217 99.4805 874.883 116.814 874.883 151.147V245.814H828.878V148.147C828.878 121.481 826.211 99.4805 797.208 99.4805C773.539 99.4806 761.205 116.814 761.205 151.147V245.814H715.2V66.4805H761.205V91.4805C769.873 76.8139 788.208 62.8145 815.21 62.8145C843.546 62.8145 859.881 74.1478 868.215 93.8145C881.883 72.8144 903.885 62.8145 928.888 62.8145ZM1228.09 62.8145C1272.76 62.8145 1287.76 90.1475 1287.76 136.147V245.814H1241.75V148.147C1241.75 121.481 1239.09 99.4805 1210.08 99.4805C1186.42 99.4806 1174.08 116.814 1174.08 151.147V245.814H1128.08V148.147C1128.08 121.481 1125.41 99.4805 1096.41 99.4805C1072.74 99.4806 1060.4 116.814 1060.4 151.147V245.814H1014.4V66.4805H1060.4V91.4805C1069.07 76.8139 1087.41 62.8145 1114.41 62.8145C1142.75 62.8145 1159.08 74.1478 1167.41 93.8145C1181.08 72.8144 1203.08 62.8145 1228.09 62.8145ZM146.76 160.349C159.134 138.917 186.538 131.574 207.971 143.947C228.525 155.814 236.12 181.505 225.794 202.495C225.819 202.52 225.846 202.545 225.871 202.569C225.514 203.23 225.107 203.933 224.651 204.669C224.56 204.833 224.467 204.996 224.373 205.159C222.057 209.171 219.213 212.69 215.98 215.678C205.54 226.629 188.228 238.797 164.241 242.181C163.308 242.312 162.781 241.18 163.479 240.548C167.851 236.593 172.981 231.907 178.058 226.942C172.951 226.075 167.909 224.302 163.16 221.561C141.728 209.186 134.386 181.781 146.76 160.349ZM1422.26 159.209C1419.63 160.924 1414.55 162.524 1407 164.011C1399.45 165.383 1391.22 166.755 1382.3 168.127C1373.04 169.499 1364.98 172.128 1358.12 176.016C1351.37 179.789 1348 185.791 1348 194.022C1348 201.111 1350.8 206.656 1356.4 210.657C1362.01 214.659 1369.55 216.66 1379.04 216.66C1393.22 216.66 1403.97 213.002 1411.29 205.685C1418.61 198.253 1422.26 189.278 1422.26 178.76V159.209ZM606.402 98.8145C582.4 98.8145 561.731 114.481 561.731 155.814C561.732 197.148 582.067 213.48 606.402 213.48C630.404 213.48 650.739 197.147 650.739 155.814C650.739 114.481 630.071 98.8145 606.402 98.8145Z"
+
+fn sh_finder_module(size : Int, r : Int, c : Int) -> Bool {
+  let top = r < 7
+  let left = c < 7
+  let bottom = r >= size - 7
+  let right = c >= size - 7
+  (top && left) || (top && right) || (bottom && left)
+}
+
+// (the alignment patterns' centres of `version` (ISO/IEC 18004, Annex E))
+fn sh_alignment_centers(version : Int, size : Int) -> Array[Int] {
+  if version == 1 {
+    return []
+  }
+  let count = version / 7 + 2
+  let step = ((version * 8 + count * 3 + 5) / (count * 4 - 4)) * 2
+  let centers = [6]
+  let mut pos = size - 7
+  while centers.length() < count {
+    centers.insert(1, pos)
+    pos -= step
+  }
+  centers
+}
+
+fn sh_num(x : Double) -> String {
+  let r = (x * 1000.0).round() / 1000.0
+  r.to_string()
+}
+
+// (a rounded square as a path, `x`, `y` its corner, `side` and corner `radius`)
+fn sh_rounded_square(x : Double, y : Double, side : Double, radius : Double) -> String {
+  "M\{sh_num(x + radius)} \{sh_num(y)}H\{sh_num(x + side - radius)}A\{sh_num(radius)} \{sh_num(radius)} 0 0 1 \{sh_num(x + side)} \{sh_num(y + radius)}V\{sh_num(y + side - radius)}A\{sh_num(radius)} \{sh_num(radius)} 0 0 1 \{sh_num(x + side - radius)} \{sh_num(y + side)}H\{sh_num(x + radius)}A\{sh_num(radius)} \{sh_num(radius)} 0 0 1 \{sh_num(x)} \{sh_num(y + side - radius)}V\{sh_num(y + radius)}A\{sh_num(radius)} \{sh_num(radius)} 0 0 1 \{sh_num(x + radius)} \{sh_num(y)}Z"
+}
+
+///|
+/// The store code of `url` as an SVG in module units (`drawShareQr`): its data as round dots, its finders and
+/// alignment patterns as concentric rounded squares, its middle cleared for the platform's mark (`apple` or not:
+/// Android's), all in `color`; None where the address does not fit version 7.
+pub fn share_qr_svg(url : String, apple : Bool, color : String) -> Option[String] {
+  let qr = match qrcode::encode_with_options(url.to_bytes(), qrcode::EncodeOptions::fixed(sh_share_qr_version, qrcode::EcLevel::H, -1)) {
+    Ok(q) => q
+    Err(_) => return None
+  }
+  let size = qr.width()
+  let clear_start = (size - sh_center_clear_modules) / 2
+  let clear_end = clear_start + sh_center_clear_modules
+  let in_center = fn(r : Int, c : Int) { r >= clear_start && r < clear_end && c >= clear_start && c < clear_end }
+  let centers = sh_alignment_centers((size - 17) / 4, size)
+  let aligns : Array[(Int, Int)] = []
+  for r in centers {
+    for c in centers {
+      if !sh_finder_module(size, r - 2, c - 2) && !sh_finder_module(size, r + 2, c + 2) && !sh_finder_module(size, r - 2, c + 2) && !sh_finder_module(size, r + 2, c - 2) && !in_center(r, c) {
+        aligns.push((r, c))
+      }
+    }
+  }
+  let in_align = fn(r : Int, c : Int) {
+    for a in aligns {
+      if (r - a.0).abs() <= 2 && (c - a.1).abs() <= 2 {
+        return true
+      }
+    }
+    false
+  }
+  let sb = StringBuilder::new()
+  sb.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 \{size} \{size}\">")
+  sb.write_string("<g fill=\"\{color}\">")
+  for r in 0..<size {
+    for c in 0..<size {
+      if qr.get(c, r) && !sh_finder_module(size, r, c) && !in_center(r, c) && !in_align(r, c) {
+        sb.write_string("<circle cx=\"\{sh_num(c.to_double() + 0.5)}\" cy=\"\{sh_num(r.to_double() + 0.5)}\" r=\"\{sh_num(sh_dot_radius)}\"/>")
+      }
+    }
+  }
+  let finders = StringBuilder::new()
+  for corner in [(0, 0), (size - 7, 0), (0, size - 7)] {
+    let fx = corner.0.to_double()
+    let fy = corner.1.to_double()
+    finders.write_string(sh_rounded_square(fx, fy, 7.0, 2.0))
+    finders.write_string(sh_rounded_square(fx + 1.0, fy + 1.0, 5.0, 1.4))
+    finders.write_string(sh_rounded_square(fx + 2.0, fy + 2.0, 3.0, 0.9))
+  }
+  for a in aligns {
+    let (r, c) = a
+    finders.write_string(sh_rounded_square(c.to_double() - 2.0, r.to_double() - 2.0, 5.0, 1.4))
+    finders.write_string(sh_rounded_square(c.to_double() - 1.0, r.to_double() - 1.0, 3.0, 0.9))
+    finders.write_string(sh_rounded_square(c.to_double(), r.to_double(), 1.0, 0.5))
+  }
+  sb.write_string("<path fill-rule=\"evenodd\" d=\"\{finders.to_string()}\"/>")
+  // (the platform's mark, 9 modules across in the cleared middle, its 24-unit box scaled to them)
+  let start = (size - sh_center_logo_modules).to_double() / 2.0
+  let k = sh_center_logo_modules.to_double() / 24.0
+  sb.write_string("<g transform=\"translate(\{sh_num(start)} \{sh_num(start)}) scale(\{sh_num(k)})\">")
+  if apple {
+    sb.write_string("<path d=\"\{sh_apple_logo_path}\"/>")
+  } else {
+    sb.write_string("<path fill-rule=\"evenodd\" d=\"\{sh_android_head_path}\"/>")
+    sb.write_string("<path d=\"\{sh_android_antennae_path}\" fill=\"none\" stroke=\"\{color}\" stroke-width=\"2\" stroke-linecap=\"round\"/>")
+  }
+  sb.write_string("</g></g></svg>")
+  Some(sb.to_string())
+}
+
+fn sh_hex6(c : Int64) -> String {
+  let digits = "0123456789ABCDEF"
+  let sb = StringBuilder::new()
+  sb.write_string("#")
+  let mut shift = 28
+  while shift >= 8 {
+    let d = ((c >> shift) & 0xFL).to_int()
+    sb.write_string(digits.slice(d, d + 1).to_string())
+    shift -= 4
+  }
+  sb.to_string()
+}
+
+// --- The card ------------------------------------------------------------------------------------------------------
+
+// (the body's words measured at `size` and weight 450, as the canvas lays them out)
+fn sh_body_measure(size : Double) -> (String) -> Double {
+  fn(t : String) { ui::measure_text_width(t, size, weight=450) }
+}
+
+// (an eased ramp's value at `t` (0…1): `easedRamp`'s cubic in-out)
+fn sh_ease_in_out_cubic(t : Double) -> Double {
+  let x = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+  if x < 0.5 { 4.0 * x * x * x } else { let y = -2.0 * x + 2.0; 1.0 - y * y * y / 2.0 }
+}
+
+///|
+/// The card's height in points for `s` (its body laid out, 560 at least).
+pub fn share_card_height(s : SharePayload) -> Double {
+  let (size, line, gap) = share_body_type(s.selected)
+  let lines = layout_share_lines(s, sh_content_width, sh_body_measure(size))
+  let mut body = 0.0
+  for l in lines {
+    body += line + (if l.paragraph_end { gap } else { 0.0 })
+  }
+  let body_top = sh_header_baseline + 4.0 + (if s.before != "" { 34.0 } else { 42.0 })
+  let natural = body_top + body + 36.0 + sh_footer_chrome
+  let h = if natural > sh_min_page_height { natural } else { sh_min_page_height }
+  h.ceil()
+}
+
+// (words in the card: `size`, `weight`, `sh_ink`, their baseline at `baseline`, from `x` (or ending at `x` where `right`),
+// all at `k` points a point; Inter's ascent 0.969 em over its 1.21 em line)
+fn sh_card_words(parent : view::View, words : String, size : Double, weight : Int, ink_ : Int64, x : Double, baseline : Double, k : Double, right~ : Bool = false, tracking~ : Double = 0.0, mono~ : Bool = false) -> Unit {
+  let line = size * 1.21
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    let top = (baseline - size * 0.969) * k
+    let _ = w.over(view::Live::Is(true), edges=(if right { None } else { Some(x * k) }, Some(top), if right { Some(sh_page_width * k - x * k) } else { None }, None))
+    let look = view::WordsLook::{ size: size * k, weight, line: line * k, wrap: false, tracking: view::Spacing::Points(tracking * k), balance: false, max_lines: 1, tabular: None, diagonal_fractions: false }
+    if mono {
+      let _ = w.words_runs(view::Live::Is([text::span(words, mono=true, color=ink_)]), look~)
+    } else {
+      let _ = w.words(view::Live::Is(words), look~).ink(view::Live::Is(ink_))
+    }
+  })
+}
+
+///|
+/// The card of `s` in `parent` at `k` points a point (440·k wide): the page as renderShareCardToCanvas paints it, from
+/// the Task `title` ("" leaves its place blank) on `date`. The node.
+pub fn share_card_node(parent : view::View, s : SharePayload, title : String, date : String, k : Double) -> view::View {
+  let h = share_card_height(s)
+  let (size, line_h, gap) = share_body_type(s.selected)
+  let lines = layout_share_lines(s, sh_content_width, sh_body_measure(size))
+  parent.box(fn(page : view::View) -> Unit {
+    let _ = page.width(view::Live::Is(Some(sh_page_width * k))).height(view::Live::Is(Some(h * k))).shrink(view::Live::Is(0.0)).ground(view::Live::Is(sh_paper))
+    // (the header on one baseline: the address on the left, the date on the right in Geist Mono, 0.4pt apart)
+    sh_card_words(page, "comma.surf", 10.0, 500, sh_ink_secondary, sh_page_margin, sh_header_baseline, k)
+    sh_card_words(page, date, 9.5, 500, sh_meta_ink, sh_page_margin + sh_content_width, sh_header_baseline, k, right=true, tracking=0.4, mono=true)
+    // (the body, a short passage just above the optical centre of the space it leaves)
+    let mut body = 0.0
+    for l in lines {
+      body += line_h + (if l.paragraph_end { gap } else { 0.0 })
+    }
+    let body_top = sh_header_baseline + 4.0 + (if s.before != "" { 34.0 } else { 42.0 })
+    let natural = body_top + body + 36.0 + sh_footer_chrome
+    let shift = (h - natural) * 0.42
+    let tops : Array[Double] = []
+    let mut y = body_top + shift
+    for l in lines {
+      tops.push(y)
+      y += line_h + (if l.paragraph_end { gap } else { 0.0 })
+    }
+    let text_bottom = y
+    let mut first = -1
+    let mut last = -1
+    for i, l in lines {
+      if l.has_picked {
+        if first < 0 {
+          first = i
+        }
+        last = i
+      }
+    }
+    // (the context's sh_ink: from the sh_paper to grey toward the words picked, and back after them, as each line's middle
+    // lies on the ramp)
+    let context_alpha = fn(i : Int) -> Double {
+      let mid = tops[i] + line_h / 2.0
+      if first < 0 {
+        1.0
+      } else if i <= first && first > 0 {
+        let t = (mid - tops[0]) / (tops[first] - tops[0])
+        0.12 + (1.0 - 0.12) * sh_ease_in_out_cubic(t)
+      } else if i >= last && last < lines.length() - 1 {
+        let from = tops[last] + line_h
+        let t = (mid - from) / (text_bottom - from)
+        1.0 - sh_ease_in_out_cubic(t)
+      } else {
+        1.0
+      }
+    }
+    for i, l in lines {
+      let baseline = tops[i] + line_h / 2.0 + size * 0.36
+      let a = context_alpha(i)
+      let runs : Array[text::Run] = []
+      for r in l.runs {
+        runs.push(text::span(r.0, color=if r.1 { sh_ink } else { comma_ui::alpha(sh_context_ink, a) }))
+      }
+      let _ = page.box(fn(w : view::View) -> Unit {
+        let _ = w.over(view::Live::Is(true), edges=(Some(sh_page_margin * k), Some((baseline - size * 0.969) * k), None, None))
+        let look = view::WordsLook::{ size: size * k, weight: 450, line: size * 1.21 * k, wrap: false, tracking: view::Spacing::Points(0.0), balance: false, max_lines: 1, tabular: None, diagonal_fractions: false }
+        let _ = w.words_runs(view::Live::Is(runs), look~)
+      })
+    }
+    // (the footer on the same sh_paper, no rule: the title top left, the lockup bottom left, the codes on columns 3–4)
+    let footer_top = h - sh_footer_chrome + sh_footer_gap
+    let qr_y = footer_top + sh_qr_plate_pad
+    let brand = sh_column_width * 2.0 + sh_gutter
+    let ttl = title.trim(" \t\r\n").to_string()
+    if ttl != "" {
+      let mut tb = footer_top + 12.0
+      for t in wrap_title(ttl, brand, 2, fn(x : String) { ui::measure_text_width(x, 12.0, weight=500) }) {
+        sh_card_words(page, t, 12.0, 500, sh_ink, sh_page_margin, tb, k)
+        tb += 17.0
+      }
+    }
+    let lockup_h = 16.0
+    let _ = page.box(fn(lk : view::View) -> Unit {
+      let w = 1465.0 * lockup_h / 251.0
+      let _ = lk.over(view::Live::Is(true), edges=(Some(sh_page_margin * k), Some((qr_y + sh_qr_side - lockup_h) * k), None, None)).width(view::Live::Is(Some(w * k))).height(view::Live::Is(Some(lockup_h * k)))
+      let _ = ui_svg::svg_node(lk, view::Live::Is("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1465 251\"><path fill=\"\{sh_hex6(sh_ink)}\" d=\"\{sh_comma_lockup_path}\"/></svg>"), width=w * k, height=lockup_h * k)
+    })
+    // (the codes' plate: white, rounded 6, a 0.5 hairline of sh_ink at 8%)
+    let plate_x = sh_page_margin + sh_content_width - sh_plate_width
+    let _ = page.box(fn(pl : view::View) -> Unit {
+      let _ = pl.over(view::Live::Is(true), edges=(Some(plate_x * k), Some(footer_top * k), None, None)).width(view::Live::Is(Some(sh_plate_width * k))).height(view::Live::Is(Some(sh_plate_height * k))).radius(view::Live::Is(6.0 * k)).ground(view::Live::Is(0xFFFFFFFFL)).edge(view::Live::Is((0.5 * k, 0x1A1B1E14L)))
+    })
+    for apple in [true, false] {
+      let x = if apple { plate_x + sh_qr_plate_pad } else { sh_page_margin + sh_content_width - sh_qr_plate_pad - sh_qr_side }
+      match share_qr_svg(if apple { comma_ios_store_url } else { comma_android_store_url }, apple, sh_hex6(sh_ink)) {
+        Some(svg) => {
+          let _ = page.box(fn(q : view::View) -> Unit {
+            let _ = q.over(view::Live::Is(true), edges=(Some(x * k), Some(qr_y * k), None, None)).width(view::Live::Is(Some(sh_qr_side * k))).height(view::Live::Is(Some(sh_qr_side * k)))
+            let _ = ui_svg::svg_node(q, view::Live::Is(svg), width=sh_qr_side * k, height=sh_qr_side * k)
+          })
+        }
+        None => ()
+      }
+    }
+  })
+}
+
+// --- The dialog ----------------------------------------------------------------------------------------------------
+
+let sh_share_image_open : signals::Signal[Bool] = signals::signal(false)
+
+// (what is shared, the Task's title and the day, kept through the dialog's way out)
+let sh_share_image_payload : signals::Signal[Option[(SharePayload, String, String)]] = signals::signal(None)
+
+// (Copy image said Copied (with its check) till this moment)
+let sh_share_image_copied : signals::Signal[Bool] = signals::signal(false)
+
+let sh_share_image_saving : signals::Signal[Bool] = signals::signal(false)
+
+///|
+/// Share as Image opened for `p` from the Task `title` ("" none) on the day of `now_ms` (ConversationView.tsx's
+/// `forward` action: one card's worth at most, else a toast says how much one holds).
+pub fn open_share_image(m : comma_app_state::AppModel, p : SharePayload, title : String, now_ms : Int64) -> Unit {
+  if exceeds_share_limit(p.selected) {
+    m.say(msg("chat_share_image_too_long", args=[("max", max_share_chars.to_string())]), tone=comma_app_state::NoticeTone::NoticeWarning)
+    return
+  }
+  sh_share_image_payload.set(Some((plan_share_card(p), title, swiss_date(now_ms))))
+  sh_share_image_copied.set(false)
+  comma_ui::cause(fn() { sh_share_image_open.set(true) })
+}
+
+///|
+/// The share dialog closed and forgotten (a page let go).
+pub fn reset_share_image() -> Unit {
+  sh_copy_gen.v = sh_copy_gen.v + 1
+  if signals::untracked(fn() { sh_share_image_copied.get() }) {
+    sh_share_image_copied.set(false)
+  }
+  if signals::untracked(fn() { sh_share_image_open.get() }) {
+    sh_share_image_open.set(false)
+  }
+}
+
+// (each Copy image pressed, and the dialog each time closed: a copy's answer or its Copied's end from before is not taken)
+let sh_copy_gen : signals::Ref[Int] = signals::ref_new(0)
+
+// (the least the preview is drawn at: a window shrunk to nothing still draws a card, and its export at 3 / k stays bounded)
+let sh_least_scale : Double = 0.05
+
+// (the card as a PNG at three times its size (1320 px wide), drawn off the screen from `card`: None where the host
+// draws nothing off the screen)
+fn sh_card_png(card : view::View, k : Double) -> Option[Bytes] {
+  match ui::capture_node_snapshot(card, scale=3.0 / k) {
+    Some(snap) => {
+      let png = snap.encode_png()
+      snap.release()
+      png
+    }
+    None => None
+  }
+}
+
+///|
+/// Share as Image in `layer` (TextShareImageDialog): `min(560, the window)` wide and `min(820, the window)` tall less
+/// `xl` round it, `rounded-2xl` on popup-primary with its `0.5` ring and `shadow-3xl`; its title and Close, the stage
+/// (`mx-xl`, `rounded-lg`, the window's ground in dark) with the card fitted in it `2xl` in (at most 440 wide, its ring
+/// and shadows), then Copy image and Save image at its foot's end. Escape or a press round it closes it.
+pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> Unit {
+  let card_ref : signals::Ref[Option[(view::View, Double)]] = signals::ref_new(None)
+  let close = fn() {
+    card_ref.v = None
+    sh_copy_gen.v = sh_copy_gen.v + 1
+    comma_ui::cause(fn() {
+      sh_share_image_open.set(false)
+      sh_share_image_copied.set(false)
+    })
+  }
+  let _ = layer.node().box(fn(h : view::View) -> Unit {
+    let _ = h.over(view::Live::Is(true))
+    h.show(fn() { sh_share_image_open.get() }, leave=comma_tokens::ms_dialog_exit, fn(s : view::View) -> Unit {
+      let fade = comma_ui::Eased::new(0.0)
+      signals::untracked(fn() { fade.go(s, 1.0, comma_tokens::ms_dialog_enter, comma_tokens::ease_surface_smooth_out) })
+      let _ = s.over(view::Live::Is(true)).modal(view::Live::By(fn() { sh_share_image_open.get() }))
+      let _ = s.on_key(fn(k : view::Key) -> Bool {
+        if k.code == ui::key_escape {
+          close()
+          true
+        } else {
+          false
+        }
+      })
+      let _ = s.focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
+      // (the scrim: a press on it closes)
+      let _ = headless::button(s, fn() { msg("common_close") }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+        let _ = c.over(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_overlay, 0.7) })).alpha(view::Live::By(fn() { fade.shown(c) }))
+      })
+      let _ = s.box(fn(wrap : view::View) -> Unit {
+        let _ = wrap.over(view::Live::Is(true), edges=(Some(comma_tokens::space_xl), Some(comma_tokens::space_xl), Some(comma_tokens::space_xl), Some(comma_tokens::space_xl))).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = wrap.box(fn(surf : view::View) -> Unit {
+          let _ = surf
+          .width(view::Live::By(fn() { let (ww, _) = s.window(); let room = ww - comma_tokens::space_xl * 2.0; Some(if room < 560.0 { room } else { 560.0 }) }))
+          .height(view::Live::By(fn() { let (_, wh) = s.window(); let room = wh - comma_tokens::space_xl * 2.0; Some(if room < 820.0 { room } else { 820.0 }) }))
+          .clips(view::Live::Is(true))
+          .points(view::Live::Is(true))
+          .on_press(fn() { () })
+          .alpha(view::Live::By(fn() { fade.shown(surf) }))
+          .scale(view::Live::By(fn() { 0.97 + 0.03 * fade.shown(surf) }))
+          .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("chat_share_image_dialog_title")))))
+          comma_ui::face(surf, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_3xl, comma_tokens::shadow_dark_3xl) })
+          // (the header: `pt-lg px-xl pb-md`, its title `text-md font-semibold`, Close tertiary-gray md at its end)
+          let _ = surf.box(fn(hd : view::View) -> Unit {
+            let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl - comma_tokens::space_xs, comma_tokens::space_md))).shrink(view::Live::Is(0.0))
+            let _ = hd.box(fn(t : view::View) -> Unit {
+              let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = words_node(t, fn() { msg("chat_share_image_dialog_title") }, comma_tokens::type_scale_text_md, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1)
+            })
+            let _ = comma_ui::close_button_node(hd, fn() { msg("common_close") }, close, size=comma_ui::CloseSize::CloseLg)
+          })
+          // (the stage: `mx-xl rounded-lg`, popup-primary, the window's ground with a secondary ring in dark; the card
+          // fitted `2xl` in, at most 440 wide)
+          let _ = surf.box(fn(stage : view::View) -> Unit {
+            let _ = stage.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0))).margin(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).radius(view::Live::Is(comma_tokens::radius_lg)).clips(view::Live::Is(true))
+            .ground(view::Live::By(fn() { let c = comma_ui::colors(); if comma_ui::is_dark() { c.bg_window } else { c.bg_popup_primary } }))
+            .edge(view::Live::By(fn() { if comma_ui::is_dark() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) } else { (0.0, 0L) } }))
+            let _ = stage.by_room(fn(desk : view::View, room : view::Room) -> Unit {
+              let _ = desk.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+              // (the card's scale as the room now is, drawn again as the window changes; never under the least)
+              let scale_of = fn(payload : SharePayload) -> Double {
+                let ch = share_card_height(payload)
+                let rw = room.width() - comma_tokens::space_2xl * 2.0
+                let rh = match room.height() { Some(v) => v - comma_tokens::space_2xl * 2.0; None => ch }
+                let kw = if rw < sh_page_width { rw / sh_page_width } else { 1.0 }
+                let kh = if rh < ch { rh / ch } else { 1.0 }
+                let k = if kw < kh { kw } else { kh }
+                if k > sh_least_scale { k } else { sh_least_scale }
+              }
+              desk.switch_by(fn() { match sh_share_image_payload.get() { Some(p) => Some((p, scale_of(p.0))); None => None } }, fn(d : view::View, pk : Option[((SharePayload, String, String), Double)]) -> Unit {
+                let (pp, k) = match pk { Some(x) => x; None => return }
+                let (payload, title, date) = pp
+                let _ = d.box(fn(fr : view::View) -> Unit {
+                  let _ = fr.radius(view::Live::Is(comma_tokens::radius_xxs)).clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Image, label=msg("chat_share_image_preview_label")))))
+                  comma_ui::face(fr, fn() { comma_tokens::radius_xxs }, fn() { sh_paper }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::palette_alpha_black10) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xl, comma_tokens::shadow_dark_xl) })
+                  let card = share_card_node(fr, payload, title, date, k)
+                  card_ref.v = Some((card, k))
+                })
+              })
+            })
+          })
+          // (the footer: `px-xl py-lg`, its actions `gap-md` at the end: Copy image (secondary-gray sm, Copied with the
+          // check for 1.8 s), Save image (primary sm, Saving… while it saves))
+          let _ = surf.box(fn(ft : view::View) -> Unit {
+            let _ = ft.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).shrink(view::Live::Is(0.0))
+            ft.switch_by(fn() { sh_share_image_copied.get() }, fn(cb : view::View, on : Bool) -> Unit {
+              let _ = comma_ui::button_node(cb, fn() { msg(if on { "chat_share_image_copied" } else { "chat_share_image_copy" }) }, fn() {
+                sh_copy_gen.v = sh_copy_gen.v + 1
+                let g = sh_copy_gen.v
+                match card_ref.v {
+                  Some((card, k)) =>
+                    match sh_card_png(card, k) {
+                      Some(png) => ui::clipboard_set_image_then(png, fn(ok : Bool) {
+                        // (an answer to a copy pressed before, or from a dialog closed since: not taken)
+                        if g != sh_copy_gen.v {
+                          return
+                        }
+                        if ok {
+                          comma_ui::cause(fn() { sh_share_image_copied.set(true) })
+                          // (Copied for 1.8 s from the last copy: an earlier copy's end does not cut it short)
+                          let _ = ft.at_moment(ft.cause_at() + 1800.0, fn() {
+                            if g == sh_copy_gen.v {
+                              sh_share_image_copied.set(false)
+                            }
+                          })
+                          m.say(msg("chat_share_image_copied_toast"), tone=comma_app_state::NoticeTone::NoticeDone)
+                        } else {
+                          m.say(msg("chat_share_image_copy_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+                        }
+                      })
+                      None => m.say(msg("chat_share_image_copy_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+                    }
+                  None => ()
+                }
+              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic(if on { "CheckIcon" } else { "CopyIcon" }))
+            })
+            let _ = comma_ui::button_node(ft, fn() { msg(if sh_share_image_saving.get() { "chat_share_image_saving" } else { "chat_share_image_save" }) }, fn() {
+              if signals::untracked(fn() { sh_share_image_saving.get() }) {
+                return
+              }
+              let date = match signals::untracked(fn() { sh_share_image_payload.get() }) { Some((_, _, d)) => d; None => "" }
+              let name = "comma-share-" + sh_without_dots(date) + ".png"
+              comma_ui::cause(fn() { sh_share_image_saving.set(true) })
+              let saved = match card_ref.v {
+                Some((card, k)) => match sh_card_png(card, k) { Some(png) => hostapi::save_file(name, png); None => false }
+                None => false
+              }
+              comma_ui::cause(fn() { sh_share_image_saving.set(false) })
+              if !saved {
+                m.say(msg("chat_share_image_save_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+              }
+            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, leading=ic("DownloadIcon"), disabled=fn() { sh_share_image_saving.get() })
+          })
+        })
+      })
+    })
+  })
+}
+
+fn sh_without_dots(s : String) -> String {
+  let sb = StringBuilder::new()
+  for part in s.split(".") {
+    sb.write_string(part.to_string())
+  }
+  sb.to_string()
+}

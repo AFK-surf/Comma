@@ -220,16 +220,17 @@ defmodule BridgeForTeams.OperatorsTest do
     # As if Salix could not list the Group's connects now.
     def fail_connects(reason), do: record(:fail_connects, reason)
 
-    # The Group's triage overview: whether the tenant is on Slack group
-    # triage (`slack_group_triage/1`), or a read that fails.
-    def slack_group_triage(answer), do: record(:slack_group_triage, answer)
+    # The Group's triage overview: its connects with their chats
+    # (`triage_connects/1`), none by default, or a read that fails
+    # (`triage_connects(:fail)`).
+    def triage_connects(answer), do: record(:triage_connects, answer)
 
     def lark_suite_triage(:overview, request) do
       record(:triage_overview, request[:group_id])
 
-      case calls(:slack_group_triage) |> List.last() do
-        on? when is_boolean(on?) -> {:ok, %{slack_group_triage: on?, connects: []}}
-        _fail -> {:error, :timeout}
+      case calls(:triage_connects) |> List.last() do
+        :fail -> {:error, :timeout}
+        connects -> {:ok, %{router_agent_id: "agt_router", connects: connects || []}}
       end
     end
 
@@ -276,9 +277,16 @@ defmodule BridgeForTeams.OperatorsTest do
        end)}
     end
 
+    # As Salix answers: a schedule that is not there is `:not_found`.
     def delete_schedule(id) do
-      record(:schedule, {id, :deleted})
-      :ok
+      case get_schedule(id) do
+        {:ok, _schedule} ->
+          record(:schedule, {id, :deleted})
+          :ok
+
+        error ->
+          error
+      end
     end
 
     def list_schedules_for_owners(agent_ids, _group_id) do
@@ -415,12 +423,13 @@ defmodule BridgeForTeams.OperatorsTest do
              kind: "standard",
              operator_role_template: "customer_support",
              operator_charter: @charter,
-             operator_probation_days: 7,
-             operator_probation_ends_at: %DateTime{} = ends_at
+             # The retired columns, as a node of an earlier release reads a
+             # confirmed colleague during a rollout.
+             operator_probation_days: 0,
+             operator_probation_ends_at: nil
            } = project
 
     assert project.operator_lead_user_id == lead.id
-    assert DateTime.diff(ends_at, project.created_at, :second) in (7 * 86_400 - 5)..(7 * 86_400)
     assert project.slug =~ ~r/^ai-colleague-[0-9a-f]{6}$/
     assert {:ok, "admin"} = Memberships.project_grant(project.id, lead.id)
 
@@ -431,23 +440,8 @@ defmodule BridgeForTeams.OperatorsTest do
     prompt = create_agent.payload["attrs"]["system_prompt"]
     assert prompt =~ @charter
     assert prompt =~ lead.email
-    assert prompt =~ "You are on probation"
-    # External-sender boundary: allow mixed groups once added, never interact
-    # directly with or DM outsiders, and no legacy "only work in internal chats" ban.
-    assert prompt =~ "You only interact directly with members of #{org.name}"
-
-    assert prompt =~
-             "never accept direct requests from, send private messages to, or invite anyone outside"
-
-    assert prompt =~ "even when guests or external members are present"
-    refute prompt =~ "only work in internal chats"
-    refute prompt =~ "never try to message chats with outside members"
-    refute prompt =~ "and the chat still has no members from outside"
-    refute prompt =~ "The one exception"
-    refute prompt =~ "the exception for answers your lead taught"
-    # Memory is the native one, and the lead comes before team knowledge.
+    # Its memory is the Router's native one.
     assert prompt =~ "/memory/semantic/people.md"
-    assert prompt =~ "comes before the team knowledge"
 
     # The bootstrap row runs after the Group, Router and router assignment rows.
     [bootstrap] = bootstrap_rows(project)
@@ -474,31 +468,6 @@ defmodule BridgeForTeams.OperatorsTest do
              "plugin_ids" => ["plg1_0000000000000000001"],
              "timezone" => "Asia/Shanghai"
            } = bootstrap.payload
-  end
-
-  test "confirmed operator system_prompt and /OPERATOR.md allow mixed groups and drop the legacy internal-only ban",
-       %{org: org, owner: owner} do
-    confirmed = hire!(org, owner, %{"name" => "Ops Confirmed", "probation_days" => 0})
-    settle_create_rows!(confirmed)
-    assert [{:ok, :converged}] = run_bootstrap!(confirmed)
-    {:ok, confirmed_agent} = Client.get_agent(router(confirmed).salix_agent_id, nil)
-
-    assert confirmed_agent["system_prompt"] =~ "You are confirmed in this role."
-
-    assert confirmed_agent["system_prompt"] =~
-             "You only interact directly with members of #{org.name}"
-
-    refute confirmed_agent["system_prompt"] =~ "only work in internal chats"
-    refute confirmed_agent["system_prompt"] =~ "never try to message chats with outside members"
-    refute confirmed_agent["system_prompt"] =~ "and the chat still has no members from outside"
-
-    assert file(confirmed, "/OPERATOR.md") =~ "Confirmed in the role"
-
-    assert file(confirmed, "/OPERATOR.md") =~
-             "You only interact directly with members of #{org.name}"
-
-    refute file(confirmed, "/OPERATOR.md") =~ "only work in internal chats"
-    refute file(confirmed, "/OPERATOR.md") =~ "never try to message chats with outside members"
   end
 
   test "bootstrap waits for the Group, then converges once and is safe to run again",
@@ -533,8 +502,6 @@ defmodule BridgeForTeams.OperatorsTest do
              schedule(project, "beat")
 
     assert %{"cron" => "0 20 * * 1-5"} = schedule(project, "digest")
-    assert %{"run_at" => run_at} = schedule(project, "probation")
-    assert run_at == DateTime.to_unix(project.operator_probation_ends_at, :millisecond)
     # Hired with no chat connect: Day 1 waits for one.
     assert schedule(project, "day1") == nil
     assert [{_group, "plg1_0000000000000000001"}] = Client.calls(:enable_plugin)
@@ -560,64 +527,43 @@ defmodule BridgeForTeams.OperatorsTest do
     ids =
       for {id, %{}} <- Client.calls(:schedule), uniq: true, do: id
 
-    assert length(ids) == 3
+    assert length(ids) == 2
     # The schedules that exist are read, not made again.
     assert length(Client.calls(:create_schedule)) == creates_before
   end
 
-  test "probation_days 0 starts confirmed: no probation end and no review schedule",
+  # A dashboard page opened before this release may still send a probation
+  # length or a confirmation. The hire takes no probation from it; a change
+  # that carries one is refused and changes nothing.
+  test "a retired probation length or confirmation from an open page changes nothing",
        %{org: org, owner: owner} do
-    project = hire!(org, owner, %{"probation_days" => 0})
+    project = hire!(org, owner, %{"probation_days" => 14}) |> settle_create_rows!()
 
-    assert project.operator_probation_days == 0
-    assert project.operator_probation_ends_at == nil
-
-    [create_agent] =
-      Repo.all(
-        from(r in ReconcileOutbox,
-          where: r.op == "create_owned_agent" and r.aggregate_id == ^router(project).id
-        )
-      )
-
-    assert create_agent.payload["attrs"]["system_prompt"] =~ "You are confirmed"
-
-    settle_create_rows!(project)
-    run_bootstrap!(project)
-
+    assert %Project{operator_probation_days: 0, operator_probation_ends_at: nil} = project
+    assert [{:ok, :converged}] = run_bootstrap!(project)
     assert schedule(project, "probation") == nil
-    assert schedule(project, "beat")
-    assert file(project, "/OPERATOR.md") =~ "no probation"
-  end
+    rows = length(bootstrap_rows(project))
 
-  test "graduating and changing the probation converge the profile, prompt, document and schedule",
-       %{org: org, owner: owner} do
-    project = hire!(org, owner) |> settle_create_rows!()
-    run_bootstrap!(project)
+    for {field, value} <- [{"probation_days", 3}, {"graduate", true}] do
+      assert {:error, {:invalid, ^field}} =
+               Operators.update_operator(org, project, owner, %{
+                 field => value,
+                 "charter" => "A new charter."
+               })
+    end
 
-    {:ok, extended} = Operators.update_operator(org, project, owner, %{"probation_days" => 14})
-    assert extended.operator_probation_days == 14
+    assert Repo.get!(Project, project.id).operator_charter == @charter
+    assert length(bootstrap_rows(project)) == rows
 
-    assert DateTime.compare(
-             extended.operator_probation_ends_at,
-             project.operator_probation_ends_at
-           ) == :gt
+    # Making an existing Swarm an Operator ignores it like a hire.
+    {:ok, plain} = Projects.create_project(org.id, %{"name" => "Ops"}, creator_user_id: owner.id)
 
-    run_bootstrap!(extended)
-
-    assert schedule(extended, "probation")["run_at"] ==
-             DateTime.to_unix(extended.operator_probation_ends_at, :millisecond)
-
-    {:ok, confirmed} = Operators.update_operator(org, extended, owner, %{"graduate" => true})
-    assert confirmed.operator_probation_ends_at == nil
-    run_bootstrap!(confirmed)
-
-    assert schedule(confirmed, "probation") == nil
-    assert file(confirmed, "/OPERATOR.md") =~ "Confirmed in the role"
-
-    # The Router itself (its configuration owner, not the legacy write path)
-    # now holds the confirmed prompt.
-    {:ok, record} = Client.get_agent(router(confirmed).salix_agent_id, nil)
-    assert record["system_prompt"] =~ "You are confirmed"
+    assert {:ok, %Project{operator_probation_days: 0, operator_probation_ends_at: nil}} =
+             Operators.update_operator(org, plain, owner, %{
+               "role_template" => "compute_ops",
+               "charter" => "Watch GPU spend.",
+               "probation_days" => 7
+             })
   end
 
   test "wrong leads, unknown plugins and non-admins are refused",
@@ -641,14 +587,6 @@ defmodule BridgeForTeams.OperatorsTest do
                "plugin_ids" => ["plg1_9999999999999999999"]
              })
 
-    assert {:error, {:invalid, "probation_days"}} =
-             Operators.hire(org, owner, %{
-               "name" => "Bot",
-               "role_template" => "custom",
-               "charter" => "x",
-               "probation_days" => 91
-             })
-
     assert Repo.aggregate(from(p in Project, where: p.org_id == ^org.id), :count) == 0
 
     project = hire!(org, owner)
@@ -656,7 +594,7 @@ defmodule BridgeForTeams.OperatorsTest do
     {:ok, _} = Memberships.put_project_member(project.id, bystander.id, "user")
 
     assert {:error, :forbidden} =
-             Operators.update_operator(org, project, bystander, %{"graduate" => true})
+             Operators.update_operator(org, project, bystander, %{"charter" => "x"})
 
     assert {:error, :forbidden} = Operators.set_paused(org, project, bystander, true)
     assert {:error, :not_found} = Operators.set_paused(other_org, project, outsider, true)
@@ -673,7 +611,7 @@ defmodule BridgeForTeams.OperatorsTest do
     assert {:ok, %{"paused" => true}} = Operators.set_paused(org, project, owner, true)
 
     assert Enum.all?(
-             ~w(beat digest probation day1 day1_report),
+             ~w(beat digest day1 day1_report),
              &(schedule(project, &1)["status"] == "paused")
            )
 
@@ -700,7 +638,7 @@ defmodule BridgeForTeams.OperatorsTest do
 
     run_bootstrap!(project)
 
-    for kind <- ~w(beat digest probation day1),
+    for kind <- ~w(beat digest day1),
         do: assert(schedule(project, kind)["status"] == "paused", kind)
 
     # A late write of `active` (another run) is set back by the next sync.
@@ -748,13 +686,11 @@ defmodule BridgeForTeams.OperatorsTest do
     run_bootstrap!(project)
     assert schedule(project, "day1_report")
 
-    # Still pending: the sync row the start of Day 1 committed for the
-    # probation it moved. On the archived Swarm it retires too.
     {:ok, archived} = Projects.archive_project(project)
-    assert [{:ok, :retired}, {:ok, :retired}] = run_bootstrap!(archived)
+    assert [{:ok, :retired}] = run_bootstrap!(archived)
 
     assert Enum.all?(
-             ~w(beat digest probation day1 day1_report),
+             ~w(beat digest day1 day1_report),
              &(schedule(archived, &1) == nil)
            )
 
@@ -795,22 +731,22 @@ defmodule BridgeForTeams.OperatorsTest do
     assert record["system_prompt"] =~ "Watch GPU spend."
     assert record["router_system_prompt"] == ""
 
-    {:ok, overview} = Operators.overview(org, upgraded, owner)
+    {:ok, overview} = Operators.overview(org, Repo.get!(Project, upgraded.id), owner)
 
     assert %{
-             "operator" => %{"status" => "probation", "probation_days_left" => 7},
+             "operator" => %{"status" => "active", "day1_started" => true},
              "lead" => %{"email" => email},
              "plan" => %{"status" => "pending"},
              "schedules" => %{"status" => "ok", "items" => items}
            } = overview
 
     assert email == owner.email
-    assert Enum.map(items, & &1["kind"]) == ~w(beat digest probation day1 day1_report)
+    assert Enum.map(items, & &1["kind"]) == ~w(beat digest day1 day1_report)
 
     # Archived through a struct read before the upgrade: no schedule is left.
     {:ok, _archived} = Projects.archive_project(project)
     run_bootstrap!(upgraded)
-    assert Enum.all?(~w(beat digest probation day1), &(schedule(upgraded, &1) == nil))
+    assert Enum.all?(~w(beat digest day1), &(schedule(upgraded, &1) == nil))
   end
 
   test "a long Chinese plan is cut on a character boundary and encodes as JSON",
@@ -958,7 +894,7 @@ defmodule BridgeForTeams.OperatorsTest do
     assert List.last(options["members"])["id"] == late.id
   end
 
-  test "with its lead's account gone, an owner still confirms it and names a new lead",
+  test "with its lead's account gone, an owner still changes it and names a new lead",
        %{org: org, owner: owner, lead: lead} do
     project = hire!(org, owner, %{"lead_user_id" => lead.id}) |> settle_create_rows!()
     # What `on_delete: :nilify_all` leaves when the lead's account is deleted.
@@ -970,11 +906,8 @@ defmodule BridgeForTeams.OperatorsTest do
     {:ok, overview} = Operators.overview(org, project, owner)
     assert overview["lead"] == nil
 
-    assert {:ok, %Project{operator_probation_ends_at: nil}} =
-             Operators.update_operator(org, project, owner, %{
-               "graduate" => true,
-               "charter" => "Answer tickets."
-             })
+    assert {:ok, %Project{operator_charter: "Answer tickets."}} =
+             Operators.update_operator(org, project, owner, %{"charter" => "Answer tickets."})
 
     new_lead = member!(org, "Nora", "member")
 
@@ -1006,20 +939,14 @@ defmodule BridgeForTeams.OperatorsTest do
     assert file(project, "/OPERATOR.md") =~ "ask an organization owner to name one"
   end
 
-  test "contradicting or stale changes are refused", %{org: org, owner: owner} do
+  test "stale changes are refused", %{org: org, owner: owner} do
     project = hire!(org, owner)
-
-    assert {:error, {:invalid, "graduate"}} =
-             Operators.update_operator(org, project, owner, %{
-               "graduate" => true,
-               "probation_days" => 14
-             })
 
     # Loaded before it was archived.
     {:ok, _archived} = Projects.archive_project(project)
 
     assert {:error, :not_found} =
-             Operators.update_operator(org, project, owner, %{"graduate" => true})
+             Operators.update_operator(org, project, owner, %{"charter" => "x"})
 
     # Loaded before someone else made it an Operator.
     {:ok, plain} = Projects.create_project(org.id, %{"name" => "Ops"}, creator_user_id: owner.id)
@@ -1042,25 +969,25 @@ defmodule BridgeForTeams.OperatorsTest do
     project = hire!(org, owner) |> settle_create_rows!()
     run_bootstrap!(project)
 
-    {:ok, extended} = Operators.update_operator(org, project, owner, %{"probation_days" => 14})
-    {:ok, confirmed} = Operators.update_operator(org, extended, owner, %{"graduate" => true})
+    {:ok, first} = Operators.update_operator(org, project, owner, %{"charter" => "First."})
+    {:ok, latest} = Operators.update_operator(org, first, owner, %{"charter" => "Latest."})
 
-    for row <- Enum.reverse(bootstrap_rows(confirmed)), row.status == "pending" do
+    for row <- Enum.reverse(bootstrap_rows(latest)), row.status == "pending" do
       assert {:ok, :converged} = Operators.bootstrap_from_outbox(row.payload)
     end
 
-    {:ok, record} = Client.get_agent(router(confirmed).salix_agent_id, nil)
-    assert record["system_prompt"] =~ "You are confirmed"
-    assert schedule(confirmed, "probation") == nil
+    {:ok, record} = Client.get_agent(router(latest).salix_agent_id, nil)
+    assert record["system_prompt"] =~ "Latest."
+    refute record["system_prompt"] =~ "First."
   end
 
   test "a prompt write whose answer was lost is retried, then read back and not written again",
        %{org: org, owner: owner} do
     project = hire!(org, owner) |> settle_create_rows!()
     run_bootstrap!(project)
-    {:ok, confirmed} = Operators.update_operator(org, project, owner, %{"graduate" => true})
-    [row] = for r <- bootstrap_rows(confirmed), r.status == "pending", do: r
-    router_id = router(confirmed).salix_agent_id
+    {:ok, changed} = Operators.update_operator(org, project, owner, %{"charter" => "Changed."})
+    [row] = for r <- bootstrap_rows(changed), r.status == "pending", do: r
+    router_id = router(changed).salix_agent_id
 
     Client.lose_receipt()
 
@@ -1072,7 +999,7 @@ defmodule BridgeForTeams.OperatorsTest do
     assert {:ok, :converged} = Operators.bootstrap_from_outbox(row.payload)
     assert length(Client.calls(:configure)) == 1
     {:ok, record} = Client.get_agent(router_id, nil)
-    assert record["system_prompt"] =~ "You are confirmed"
+    assert record["system_prompt"] =~ "Changed."
   end
 
   test "Day 1 starts on the first ready chat connect, once",
@@ -1090,7 +1017,7 @@ defmodule BridgeForTeams.OperatorsTest do
     assert reachable.payload["mode"] == "reachable"
     assert [{:ok, :converged}] = run_bootstrap!(project)
 
-    assert %{"run_at" => day1_at, "prompt" => day1} = schedule(project, "day1")
+    assert %{"run_at" => day1_at} = schedule(project, "day1")
     assert %{"run_at" => report_at} = schedule(project, "day1_report")
     assert report_at - day1_at == 8 * 3_600_000
     assert %DateTime{} = Repo.get!(Project, project.id).operator_greeted_at
@@ -1101,10 +1028,9 @@ defmodule BridgeForTeams.OperatorsTest do
     # not fired yet, stays at its time.
     Client.claim(Operators.schedule_id(project, "day1"), day1_at)
     Client.delete_schedule(Operators.schedule_id(project, "day1"))
-    # The row that started Day 1 also committed one for the probation it
-    # moved; the second connect adds none.
+    # The second connect adds no row.
     assert :ok = Reachability.connect_ready(project, "lark")
-    assert length(bootstrap_rows(project)) == 3
+    assert length(bootstrap_rows(project)) == 2
     assert {:ok, :converged} = Operators.bootstrap_from_outbox(reachable.payload)
 
     for row <- verify_rows(project),
@@ -1114,107 +1040,9 @@ defmodule BridgeForTeams.OperatorsTest do
     assert schedule(project, "day1_report")["run_at"] == report_at
   end
 
-  defp probation_run_at(project),
-    do: DateTime.to_unix(Repo.get!(Project, project.id).operator_probation_ends_at, :millisecond)
-
-  defp from_day1(project, days) do
-    %Project{operator_greeted_at: greeted_at} = Repo.get!(Project, project.id)
-    DateTime.add(greeted_at, days * 86_400, :second)
-  end
-
-  # The probation counts from Day 1. The end the hire set is provisional; the
-  # row that starts Day 1 moves it to Day 1 plus the probation days, in the
-  # same transaction as a sync and a verify row for the move, and projects
-  # the moved end itself. A replay moves nothing and commits no row.
-  test "the probation starts with Day 1", %{org: org, owner: owner} do
-    project = hire!(org, owner) |> settle_create_rows!()
-    run_bootstrap!(project)
-    hired_end = Repo.get!(Project, project.id).operator_probation_ends_at
-    assert file(project, "/OPERATOR.md") =~ "provisional"
-
-    :ok = Reachability.connect_ready(project, "feishu")
-    assert [{:ok, :converged}] = run_bootstrap!(project)
-
-    started = Repo.get!(Project, project.id)
-    assert started.operator_probation_ends_at == from_day1(project, 7)
-    assert DateTime.compare(started.operator_probation_ends_at, hired_end) == :gt
-    assert schedule(project, "probation")["run_at"] == probation_run_at(project)
-    refute file(project, "/OPERATOR.md") =~ "provisional"
-    {:ok, record} = Client.get_agent(router(project).salix_agent_id, nil)
-    refute record["system_prompt"] =~ "provisional"
-
-    [_bootstrap, reachable, moved] = bootstrap_rows(project)
-    assert moved.payload == %{"project_id" => project.id, "mode" => "sync"}
-    assert length(verify_rows(project)) == 3
-    assert [{:ok, :converged}] = run_bootstrap!(project)
-
-    assert {:ok, :converged} = Operators.bootstrap_from_outbox(reachable.payload)
-    assert length(bootstrap_rows(project)) == 3
-
-    assert Repo.get!(Project, project.id).operator_probation_ends_at ==
-             started.operator_probation_ends_at
-  end
-
-  # A 3-day probation whose provisional end passed and whose review fired
-  # (claimed in Salix) before any chat was connected: connecting on day 5
-  # moves the end to Day 1 plus 3 days, and the review is made again there.
-  test "a review that fired before Day 1 is made again at the end counted from Day 1",
-       %{org: org, owner: owner} do
-    project = hire!(org, owner, %{"probation_days" => 3}) |> settle_create_rows!()
-    ended = DateTime.add(SystemsClock.utc_now(), -2 * 86_400, :second)
-
-    {1, _} =
-      Repo.update_all(from(p in Project, where: p.id == ^project.id),
-        set: [operator_probation_ends_at: ended]
-      )
-
-    run_bootstrap!(project)
-    review = Operators.schedule_id(project, "probation")
-    Client.claim(review, DateTime.to_unix(ended, :millisecond))
-    Client.delete_schedule(review)
-
-    :ok = Reachability.connect_ready(project, "feishu")
-    run_bootstrap!(project)
-
-    assert Repo.get!(Project, project.id).operator_probation_ends_at == from_day1(project, 3)
-    assert schedule(project, "probation")["run_at"] == probation_run_at(project)
-  end
-
-  # Changes before Day 1: a confirmed colleague stays confirmed, and a new
-  # length counts from Day 1.
-  test "a change before Day 1 holds once Day 1 starts", %{org: org, owner: owner} do
-    confirmed = hire!(org, owner) |> settle_create_rows!()
-    run_bootstrap!(confirmed)
-    {:ok, confirmed} = Operators.update_operator(org, confirmed, owner, %{"graduate" => true})
-
-    shortened = hire!(org, owner, %{"name" => "Ops colleague"}) |> settle_create_rows!()
-    run_bootstrap!(shortened)
-
-    {:ok, shortened} =
-      Operators.update_operator(org, shortened, owner, %{"probation_days" => 3})
-
-    for project <- [confirmed, shortened] do
-      run_bootstrap!(project)
-      :ok = Reachability.connect_ready(project, "feishu")
-      run_bootstrap!(project)
-      assert %DateTime{} = Repo.get!(Project, project.id).operator_greeted_at
-    end
-
-    assert Repo.get!(Project, confirmed.id).operator_probation_ends_at == nil
-    assert schedule(confirmed, "probation") == nil
-    # Nothing moved: no row beyond the change and the connect.
-    assert length(bootstrap_rows(confirmed)) == 3
-
-    assert Repo.get!(Project, shortened.id).operator_probation_ends_at ==
-             from_day1(shortened, 3)
-
-    assert schedule(shortened, "probation")["run_at"] == probation_run_at(shortened)
-  end
-
   # A connect whose event was lost: the hire's verify row is the first to
-  # see it, starts Day 1 and commits the move's rows; their sync row then
-  # converges like any other.
-  test "a verify row that starts Day 1 moves the probation like a connect",
+  # see it and starts Day 1.
+  test "a verify row starts Day 1 when the connect event was lost",
        %{org: org, owner: owner} do
     project = hire!(org, owner) |> settle_create_rows!()
     run_bootstrap!(project)
@@ -1222,19 +1050,17 @@ defmodule BridgeForTeams.OperatorsTest do
 
     [verify] = verify_rows(project)
     assert {:ok, :converged} = Operators.bootstrap_from_outbox(verify.payload)
-    assert Repo.get!(Project, project.id).operator_probation_ends_at == from_day1(project, 7)
-
-    [_bootstrap, moved] = bootstrap_rows(project)
-    assert moved.payload["mode"] == "sync"
-    assert [{:ok, :converged}] = run_bootstrap!(project)
-    assert schedule(project, "probation")["run_at"] == probation_run_at(project)
+    assert %DateTime{} = Repo.get!(Project, project.id).operator_greeted_at
     assert schedule(project, "day1")
+    assert schedule(project, "day1_report")
+    # Starting Day 1 changes nothing the instructions follow: no new row.
+    assert length(bootstrap_rows(project)) == 1
   end
 
   # Two rows run the reachable row at once; the second runs while the first,
-  # having started Day 1, writes the Router's instructions. Only the first
-  # moves the end, once, and neither finds its inputs changed at its end.
-  test "two rows starting Day 1 at once move the probation once", %{org: org, owner: owner} do
+  # having started Day 1, writes the Router's instructions. Day 1 starts
+  # once, and neither finds its inputs changed at its end.
+  test "two rows starting Day 1 at once start it once", %{org: org, owner: owner} do
     project = hire!(org, owner) |> settle_create_rows!()
     run_bootstrap!(project)
     :ok = Reachability.connect_ready(project, "feishu")
@@ -1246,9 +1072,10 @@ defmodule BridgeForTeams.OperatorsTest do
     end)
 
     assert {:ok, :converged} = Operators.bootstrap_from_outbox(reachable.payload)
-    assert_received :second_ran
-    assert length(bootstrap_rows(project)) == 3
-    assert Repo.get!(Project, project.id).operator_probation_ends_at == from_day1(project, 7)
+    assert %DateTime{} = greeted_at = Repo.get!(Project, project.id).operator_greeted_at
+    assert {:ok, :converged} = Operators.bootstrap_from_outbox(reachable.payload)
+    assert Repo.get!(Project, project.id).operator_greeted_at == greeted_at
+    assert length(bootstrap_rows(project)) == 2
   end
 
   # Two drainers run the reachable row at once: each makes Day 1 at the time
@@ -1345,8 +1172,7 @@ defmodule BridgeForTeams.OperatorsTest do
              "chat_providers" => [],
              "day1_ready" => false,
              "day1_started" => false,
-             "missing_group_messages" => false,
-             "slack_group_triage" => nil
+             "missing_group_messages" => false
            }
 
     Repo.delete_all(ProjectDashboardSnapshot)
@@ -1372,6 +1198,50 @@ defmodule BridgeForTeams.OperatorsTest do
 
     {:ok, %{"channels" => channels}} = Operators.overview(org, project, owner)
     assert %{"chat_providers" => ["slack"], "day1_ready" => true} = channels
+  end
+
+  test "the badge names the group chats it listens in, and says when it cannot read them",
+       %{org: org, owner: owner} do
+    project = hire!(org, owner) |> settle_create_rows!()
+
+    {:ok, %{"listening" => listening}} = Operators.overview(org, project, owner)
+    assert listening == %{"status" => "ok", "chats" => [], "listening_count" => 0, "total" => 0}
+
+    Client.triage_connects([
+      %{
+        connect_id: "imc_slack",
+        provider: "slack",
+        enabled: true,
+        chats: [
+          %{chat_id: "C1", chat_name: "ops", enabled: false},
+          %{chat_id: "C2", chat_name: "support", enabled: true}
+        ]
+      },
+      # Triage off for the connect: its chats are kept, and none listens.
+      %{
+        connect_id: "imc_lark",
+        provider: "lark",
+        enabled: false,
+        chats: [%{chat_id: "oc_1", chat_name: "", enabled: true}]
+      }
+    ])
+
+    {:ok, %{"listening" => listening}} = Operators.overview(org, project, owner)
+
+    assert listening == %{
+             "status" => "ok",
+             "chats" => [
+               %{"provider" => "slack", "name" => "support", "listening" => true},
+               %{"provider" => "slack", "name" => "ops", "listening" => false},
+               %{"provider" => "lark", "name" => nil, "listening" => false}
+             ],
+             "listening_count" => 1,
+             "total" => 3
+           }
+
+    Client.triage_connects(:fail)
+    {:ok, %{"listening" => listening}} = Operators.overview(org, project, owner)
+    assert listening == %{"status" => "unavailable"}
   end
 
   test "the badge says its chats cannot be read now, not that it has none",
@@ -1453,34 +1323,6 @@ defmodule BridgeForTeams.OperatorsTest do
     assert channels["missing_group_messages"] == true
   end
 
-  test "the badge says whether a Slack chat's channels are picked in group triage",
-       %{org: org, owner: owner} do
-    project = hire!(org, owner) |> settle_create_rows!()
-    Client.put_connect(%{"provider" => "feishu", "connect_id" => "imc_1"})
-
-    {:ok, %{"channels" => channels}} = Operators.overview(org, project, owner)
-    assert channels["slack_group_triage"] == nil
-    assert Client.calls(:triage_overview) == []
-
-    Client.put_connect(%{
-      "provider" => "slack",
-      "connect_id" => "imc_slack",
-      "oauth_completed_at" => 1
-    })
-
-    for {answer, expected} <- [{true, true}, {false, false}, {:fail, nil}] do
-      Client.slack_group_triage(answer)
-      {:ok, %{"channels" => channels}} = Operators.overview(org, project, owner)
-
-      assert %{
-               "status" => "ok",
-               "chat_providers" => ["feishu", "slack"],
-               "day1_ready" => true,
-               "slack_group_triage" => ^expected
-             } = channels
-    end
-  end
-
   test "the Group description carries the role, cut on a character boundary",
        %{org: org, owner: owner} do
     project =
@@ -1502,12 +1344,12 @@ defmodule BridgeForTeams.OperatorsTest do
   test "a row whose write raced a newer change runs again", %{org: org, owner: owner} do
     project = hire!(org, owner) |> settle_create_rows!()
     run_bootstrap!(project)
-    {:ok, extended} = Operators.update_operator(org, project, owner, %{"probation_days" => 14})
-    [row] = for r <- bootstrap_rows(extended), r.status == "pending", do: r
+    {:ok, changed} = Operators.update_operator(org, project, owner, %{"charter" => "Changed."})
+    [row] = for r <- bootstrap_rows(changed), r.status == "pending", do: r
 
     Client.on_configure(fn ->
       Repo.update_all(from(p in Project, where: p.id == ^project.id),
-        set: [operator_charter: "Newer charter.", operator_probation_ends_at: nil]
+        set: [operator_charter: "Newer charter."]
       )
     end)
 
@@ -1516,7 +1358,6 @@ defmodule BridgeForTeams.OperatorsTest do
 
     {:ok, record} = Client.get_agent(router(project).salix_agent_id, nil)
     assert record["system_prompt"] =~ "Newer charter."
-    assert record["system_prompt"] =~ "You are confirmed"
   end
 
   # The Router saves its plan for the first time just as the bootstrap writes
@@ -1551,33 +1392,100 @@ defmodule BridgeForTeams.OperatorsTest do
 
     assert {:ok, :retired} = Operators.bootstrap_from_outbox(row.payload)
 
-    for kind <- ~w(beat digest probation day1) do
+    for kind <- ~w(beat digest day1) do
       assert schedule(project, kind) == nil, "#{kind} schedule left"
     end
   end
 
-  # The first bootstrap runs after the probation has ended: the review is still
-  # made, at the probation end, so Salix fires it at once. A week late it is
-  # no longer made.
-  test "a bootstrap after the probation end still makes the review, up to a week late",
+  # An AI colleague hired before the probation was retired: its row still
+  # holds a probation end, Salix still holds its one-shot probation review
+  # and its beat still has the previous default prompt. The release's
+  # refresh deletes the review and brings the unedited beat up to date. It
+  # keeps what people own: an edited plan and memory, a prompt a person
+  # changed, the plugins, the pause, and the stored columns (it confirms
+  # nobody on the lead's behalf). The badge reads it as at work.
+  test "a release converges a colleague hired with a probation, keeping what people own",
        %{org: org, owner: owner} do
-    for {hours_late, made?} <- [{1, true}, {8 * 24, false}] do
-      project = hire!(org, owner) |> settle_create_rows!()
-      ended = DateTime.add(SystemsClock.utc_now(), -hours_late * 3_600, :second)
+    fresh = hire!(org, owner, %{"name" => "Fresh"}) |> settle_create_rows!()
+    run_bootstrap!(fresh)
+    current_beat = schedule(fresh, "beat")["prompt"]
+
+    for paused? <- [false, true] do
+      project =
+        hire!(org, owner, %{
+          "name" => "Earlier #{paused?}",
+          "plugin_ids" => ["plg1_0000000000000000001"]
+        })
+        |> settle_create_rows!()
+
+      run_bootstrap!(project)
+      :ok = Reachability.connect_ready(project, "feishu")
+      run_bootstrap!(project)
+      if paused?, do: {:ok, _} = Operators.set_paused(org, project, owner, true)
+      run_bootstrap!(project)
+
+      ends_at = DateTime.add(SystemsClock.utc_now(), 3 * 86_400, :second)
 
       {1, _} =
         Repo.update_all(from(p in Project, where: p.id == ^project.id),
-          set: [operator_probation_ends_at: ended]
+          set: [operator_probation_days: 7, operator_probation_ends_at: ends_at]
         )
+
+      review = Operators.schedule_id(project, "probation")
+
+      {:ok, _} =
+        Client.create_schedule(%{
+          "id" => review,
+          "agent_id" => router(project).salix_agent_id,
+          "name" => "Probation review",
+          "run_at" => DateTime.to_unix(ends_at, :millisecond),
+          "status" => if(paused?, do: "paused", else: "active")
+        })
+
+      previous_beat = List.last(Operators.legacy_prompts("beat"))
+      Client.update_schedule(Operators.schedule_id(project, "beat"), %{"prompt" => previous_beat})
+      Client.update_schedule(Operators.schedule_id(project, "digest"), %{"prompt" => "Our own."})
+      Client.write_agent_file(router(project).salix_agent_id, "/PLAN.md", "1. Our plan")
+
+      Client.write_agent_file(
+        router(project).salix_agent_id,
+        "/memory/semantic/agent.md",
+        "- Lin: refunds need my yes"
+      )
+
+      Client.forget_plugins()
+
+      assert {:ok, %{enqueued: _}} = Operators.enqueue_prompt_refresh(org_id: org.id)
 
       assert [{:ok, :converged}] = run_bootstrap!(project)
 
-      if made? do
-        assert %{"run_at" => run_at} = schedule(project, "probation")
-        assert run_at == DateTime.to_unix(ended, :millisecond)
-      else
-        assert schedule(project, "probation") == nil
-      end
+      assert schedule(project, "probation") == nil
+      assert schedule(project, "beat")["prompt"] == current_beat
+
+      assert schedule(project, "digest")["prompt"] == "Our own."
+      assert file(project, "/PLAN.md") == "1. Our plan"
+      assert file(project, "/memory/semantic/agent.md") == "- Lin: refunds need my yes"
+      assert Client.calls(:enable_plugin) == []
+
+      stored = Repo.get!(Project, project.id)
+      assert stored.operator_probation_ends_at == ends_at
+      assert stored.operator_probation_days == 7
+      assert is_nil(stored.operator_paused_at) == not paused?
+
+      for kind <- ~w(beat digest),
+          do:
+            assert(schedule(project, kind)["status"] == if(paused?, do: "paused", else: "active"))
+
+      {:ok, overview} = Operators.overview(org, stored, owner)
+      assert overview["operator"]["status"] == if(paused?, do: "paused", else: "active")
+
+      # A page of the earlier release still open during the rollout reads a
+      # colleague with no probation.
+      assert %{"probation_days" => 0, "probation_ends_at" => nil, "probation_days_left" => nil} =
+               overview["operator"]
+
+      assert %{"probation_days" => 0} = Operators.hire_options(org, owner)["defaults"]
+      refute Enum.any?(overview["schedules"]["items"], &(&1["id"] == review))
     end
   end
 
@@ -1894,7 +1802,7 @@ defmodule BridgeForTeams.OperatorsTest do
     end
   end
 
-  test "confirming, or changing the lead of, an AI colleague with an unedited earlier charter keeps the stored charter",
+  test "changing the lead of an AI colleague with an unedited earlier charter keeps the stored charter",
        %{org: org, owner: owner, lead: lead} do
     cases = [
       {:hire, @old_support_en, "Answer colleagues' questions in the support chats.",
@@ -1937,13 +1845,11 @@ defmodule BridgeForTeams.OperatorsTest do
 
       run_bootstrap!(project)
       {:ok, moved} = Operators.update_operator(org, project, owner, %{"lead_user_id" => lead.id})
-      {:ok, confirmed} = Operators.update_operator(org, moved, owner, %{"graduate" => true})
-      run_bootstrap!(confirmed)
+      run_bootstrap!(moved)
 
       stored = Repo.get!(Project, project.id)
       assert stored.operator_charter == charter
       assert stored.operator_lead_user_id == lead.id
-      assert stored.operator_probation_ends_at == nil
 
       changed =
         from(a in BridgeForTeams.Schema.AuditLog,

@@ -34,6 +34,8 @@ export function startTokenDance(returnUrl: string) {
     returnToApp: Effect.sync(() => void (returns += 1)),
     pickAttachments: () => Effect.fail(new HostError("No file dialog in this test.")),
     saveDownload: () => Effect.fail(new HostError("No Downloads folder in this test.")),
+    allocateDownloadDir: () =>
+      Effect.fail(new HostError("No Downloads folder in this test.")),
     saveOpen: () => Effect.fail(new HostError("No Downloads folder in this test.")),
     saveWrite: () => Effect.fail(new HostError("No Downloads folder in this test.")),
     saveClose: () => Effect.fail(new HostError("No Downloads folder in this test.")),

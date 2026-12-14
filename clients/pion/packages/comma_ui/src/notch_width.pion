@@ -1,0 +1,291 @@
+// Comma's NotchWidthSetting (components/settings: NotchWidthSetting.tsx, NotchWidthSetting.css): Settings › General ›
+// Notch's live preview of the compact Notch over a menu bar, and the slider field that sizes it (SettingsSliderField,
+// `settings_slider_field_node`) with Preview on notch after its Reset. The preview's geometry is NotchKit's, in points,
+// drawn at one point of screen as a share of the stage's width (`--notch-pt`), so it keeps its proportions at any width.
+
+import "comma_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "view"
+
+///|
+/// The compact Notch as NotchKit lays it out, in points (NotchWidthSetting.tsx `notch`): the physical notch's width
+/// and height, `compactContentInsets`, the shell's top flare (compact corner 12 × top ratio 0.5), the activity mark (20)
+/// with its spacing (10) ahead of the title, and the least room a title is shown in (NotchHost drops it below that).
+pub let notch_physical_width : Double = 185.0
+
+///|
+pub let notch_height : Double = 32.0
+
+///|
+pub let notch_inset : Double = 8.0
+
+///|
+pub let notch_shoulder : Double = 6.0
+
+///|
+pub let notch_mark : Double = 30.0
+
+///|
+pub let notch_minimum_title : Double = 36.0
+
+///|
+/// The screen the preview shows at rest, in points (`restingViewPoints`), the menu bar kept beside the widest Notch once
+/// the view pulls back (`viewMargin`), and the stage's height at rest (`stageHeight`).
+pub let notch_resting_view : Double = 640.0
+
+///|
+pub let notch_view_margin : Double = 14.0
+
+///|
+pub let notch_stage_height : Double = 120.0
+
+///|
+/// The shell's whole width in points for `side` points past each side of the physical notch: `(width + inset) · 2 +
+/// notch width` (NotchWidthSetting.tsx `paint`).
+pub fn notch_outer_width(side : Double) -> Double {
+  (side + notch_inset) * 2.0 + notch_physical_width
+}
+
+///|
+/// How many points of screen the stage shows for a shell `side` points past each side: the resting 640, or wider so
+/// the whole shell keeps its shoulders and a margin of menu bar beside it (a camera keeping its subject in frame).
+pub fn notch_view_points(side : Double) -> Double {
+  let need = notch_outer_width(side) + 2.0 * (notch_shoulder + notch_view_margin)
+  if need > notch_resting_view { need } else { notch_resting_view }
+}
+
+///|
+/// Whether a shell `side` points past each side has room for its title beside the mark (`data-titled`).
+pub fn notch_titled(side : Double) -> Bool {
+  side - notch_mark >= notch_minimum_title
+}
+
+///|
+/// Settings › General › Notch's width setting in `parent`: the preview over the slider field (`flex flex-col gap-md
+/// w-full`). `value` the saved width (points past each side), `default_val`/`least`/`most` its range
+/// (`notchSideWidthRange`); `on_commit` once a change settles (release, Reset, keys at rest); `on_preview` with the
+/// width shown when Preview on notch is pressed (none: no such button); `mark` draws the activity mark (CommaLogoAnimation,
+/// white, its nested aperture the Notch's ink) `side` across; `title` the running Task the preview shows.
+pub fn notch_width_setting_node(
+  parent : view::View,
+  value : () -> Double,
+  default_val : Double,
+  least : Double,
+  most : Double,
+  on_commit : (Double) -> Unit,
+  label : () -> String,
+  reset_label : () -> String,
+  value_text : (Double) -> String,
+  title : () -> String,
+  mark : (view::View, Double) -> Unit,
+  on_preview? : (Double) -> Unit,
+  preview_label~ : () -> String = fn() { "" },
+  disabled~ : () -> Bool = fn() { false },
+) -> view::View {
+  // (the width the field shows as it moves, the preview following it on the field's own spring: NotchWidthSetting's
+  // `onPaint`)
+  let shown : signals::Signal[Double] = signals::signal(signals::untracked(value))
+  let side = motion::Eased::new(signals::untracked(value))
+  parent.box(fn(col : view::View) -> Unit {
+    let _ = col
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .fills_across(view::Live::Is(true))
+    // (`[data-disabled="true"] { opacity: var(--opacity-disabled) }`)
+    .alpha(view::Live::By(fn() { if disabled() { comma_tokens::opacity_disabled } else { 1.0 } }))
+    col.reacts(fn() { shown.get() }, fn(w : Double) -> Unit {
+      let spec = motion::spring(ratio=settings_slider_spring_ratio, stiffness=settings_slider_spring_stiffness, threshold=settings_slider_spring_threshold)
+      side.go_by(col, w, spec)
+    }, at_start=false)
+    col.reacts(value, fn(w : Double) -> Unit { shown.set(w) }, at_start=false)
+    notch_stage_node(col, fn() { side.shown(col) }, title, mark)
+    let _ = settings_slider_field_node(
+      col,
+      label,
+      reset_label,
+      value,
+      default_val,
+      fn(w : Double) { shown.set(w) },
+      on_commit,
+      least~,
+      most~,
+      key_step=4.0,
+      key_page_step=16.0,
+      // (`formatValue = String`: the number alone; its spoken value says the points on each side)
+      format_value=fn(v : Double) { "\{v.round().to_int()}" },
+      spoken_value=value_text,
+      disabled~,
+      trailing?=match on_preview {
+        Some(preview) =>
+          Some(fn(row : view::View) {
+            // (`<Button hierarchy="secondary-gray" size="sm">`: the real Notch shows the width the reader sees here)
+            let _ = button_node(row, preview_label, fn() { preview(signals::untracked(fn() { shown.get() }).round()) }, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, disabled=disabled)
+          })
+        None => None
+      },
+    )
+  })
+}
+
+///|
+/// The preview's stage in `parent` for a shell `side()` points past each side: a screen at `640 / 120` (`aspect-ratio`),
+/// `rounded-xl`, `bg-tertiary` to `bg-secondary` down it inside a hairline `border-primary` ring, its idle window, its
+/// menu bar and the Notch's shell over it with the mark, the title (gone below the least room), the camera and the count.
+/// The screen is laid out in points and drawn at `--notch-pt` (the stage's width over the points it shows), so only
+/// what the width moves follows it.
+pub fn notch_stage_node(parent : view::View, side : () -> Double, title : () -> String, mark : (view::View, Double) -> Unit) -> view::View {
+  // (its room's width, as the layout gives it: `100cqw`, the stage a container of its own)
+  parent.by_room(fn(stage : view::View, room : view::Room) -> Unit {
+    let _ = stage
+    .height(view::Live::By(fn() { Some(room.width() * notch_stage_height / notch_resting_view) }))
+    .clips(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    // (`aria-hidden`: it only shows what the field says)
+    .hides(view::Live::Is(true))
+    face(stage, fn() { comma_tokens::radius_xl }, fn() { colors().bg_secondary }, gradient=fn() { let c = colors(); Some(paint::linear_gradient(from=c.bg_tertiary, to=c.bg_secondary)) })
+    let view_pts = fn() { notch_view_points(side()) }
+    let pill = fn() { colors().fg_disabled }
+    let pill_strong = fn() { colors().fg_quaternary }
+    let _ = stage.box(fn(screen : view::View) -> Unit {
+      // (`.comma-notch-width__screen`: the stage's whole, `view-points` across; one point of it `100cqw / view-points`)
+      let _ = screen
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .width(view::Live::By(fn() { Some(view_pts()) }))
+      .height(view::Live::By(fn() { Some(view_pts() * notch_stage_height / notch_resting_view) }))
+      .scale(view::Live::By(fn() { room.width() / view_pts() }), about=view::Pivot::At(0.0, 0.0))
+      // (`.comma-notch-width__window`: 460 wide in the middle, from `notch-height + 30` down past the foot by 12, rounded
+      // 10, `bg-primary` in a hairline and `shadow-lg`; its lights 9 across, 6 apart, at 11 / 10)
+      let _ = screen.box(fn(win : view::View) -> Unit {
+        let _ = win.over_at(view::Live::By(fn() { let inset = view_pts() / 2.0 - 230.0; (Some(inset), Some(notch_height + 30.0), Some(inset), Some(-12.0)) }))
+        face(win, fn() { 10.0 }, fn() { colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+        let _ = win.box(fn(lights : view::View) -> Unit {
+          let _ = lights.over(view::Live::Is(true), edges=(Some(11.0), Some(10.0), None, None)).row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+          for _i in 0..<3 {
+            let _ = lights.box(fn(l : view::View) -> Unit {
+              let _ = l.width(view::Live::Is(Some(9.0))).height(view::Live::Is(Some(9.0))).radius(view::Live::Is(4.5)).ground(view::Live::By(fn() { colors().border_primary }))
+            })
+          }
+        })
+      })
+      // (`.comma-notch-width__menubar`: `notch-height` tall across the top, `padding-inline: 18`, `bg-quaternary` with
+      // a hairline under it; the app's menus at its start, the status items at its end, 14 apart)
+      let pill_node = fn(parent : view::View, w : Double, h : Double, r : Double, ink : () -> Int64) {
+        let _ = parent.box(fn(b : view::View) -> Unit {
+          let _ = b.shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(w))).height(view::Live::Is(Some(h))).radius(view::Live::Is(if r < 0.0 { h / 2.0 } else { r })).ground(view::Live::By(ink))
+        })
+      }
+      let _ = screen.box(fn(bar : view::View) -> Unit {
+        let _ = bar
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        .height(view::Live::Is(Some(notch_height)))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Between))
+        .padding(view::Live::Is((18.0, 0.0, 18.0, 0.0)))
+        .ground(view::Live::By(fn() { colors().bg_quaternary }))
+        let _ = bar.box(fn(rule : view::View) -> Unit {
+          let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { colors().border_primary }))
+        })
+        let _ = bar.box(fn(menus : view::View) -> Unit {
+          let _ = menus.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(14.0))
+          // (the Apple glyph, round and strong; the app's name 34 strong; its menus 30, 24, 38, 30, 26)
+          pill_node(menus, 11.0, 11.0, -1.0, pill_strong)
+          pill_node(menus, 34.0, 6.0, -1.0, pill_strong)
+          for w in [30.0, 24.0, 38.0, 30.0, 26.0] {
+            pill_node(menus, w, 6.0, -1.0, pill)
+          }
+        })
+        let _ = bar.box(fn(status : view::View) -> Unit {
+          let _ = status.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(14.0))
+          // (two status glyphs 11 rounded 3, the battery 20 × 9 rounded 2.5, the clock 44 strong)
+          pill_node(status, 11.0, 11.0, 3.0, pill)
+          pill_node(status, 11.0, 11.0, 3.0, pill)
+          pill_node(status, 20.0, 9.0, 2.5, pill)
+          pill_node(status, 44.0, 6.0, -1.0, pill_strong)
+        })
+      })
+      // (`.comma-notch-width__shell`: `--color-base-black`, its outer width in the middle at the top, `notch-height`
+      // tall, its foot rounded 12; its shoulders the flare NotchShellShape draws: a quarter circle cut from each outer
+      // corner, the menu bar showing in it (`radial-gradient(circle at 0 100%` / `at 100% 100%, transparent …)`))
+      let ink = fn() { comma_tokens::palette_base_black }
+      let outer = fn() { notch_outer_width(side()) }
+      for left in [true, false] {
+        let _ = screen.box(fn(s : view::View) -> Unit {
+          let _ = s
+          .over_at(view::Live::By(fn() {
+            let x = if left { view_pts() / 2.0 - outer() / 2.0 - notch_shoulder } else { view_pts() / 2.0 + outer() / 2.0 }
+            (Some(x), Some(0.0), None, None)
+          }))
+          .width(view::Live::Is(Some(notch_shoulder)))
+          .height(view::Live::Is(Some(notch_shoulder)))
+          .clips(view::Live::Is(true))
+          .ground(view::Live::By(ink))
+          let _ = s.box(fn(cut : view::View) -> Unit {
+            let _ = cut
+            .over(view::Live::Is(true), edges=(Some(if left { -notch_shoulder } else { 0.0 }), Some(0.0), None, None))
+            .width(view::Live::Is(Some(2.0 * notch_shoulder)))
+            .height(view::Live::Is(Some(2.0 * notch_shoulder)))
+            .radius(view::Live::Is(notch_shoulder))
+            .ground(view::Live::By(fn() { colors().bg_quaternary }))
+          })
+        })
+      }
+      let _ = screen.box(fn(shell : view::View) -> Unit {
+        let _ = shell
+        .over_at(view::Live::By(fn() { (Some(view_pts() / 2.0 - outer() / 2.0), Some(0.0), None, None) }))
+        .width(view::Live::By(fn() { Some(outer()) }))
+        .height(view::Live::Is(Some(notch_height)))
+        .corners(view::Live::Is(Some((0.0, 0.0, 12.0, 12.0))))
+        .ground(view::Live::By(ink))
+        // (`.comma-notch-width__leading`: from the inset to the physical notch, the mark (14, 3 each side) then the
+        // title 10 after it: `text-[12pt] font-semibold leading-[18pt]`, `alpha-white-60`, one line cut with an
+        // ellipsis, gone (`opacity: 0` over state-change) where the title has too little room)
+        let title_alpha = eased_by(shell, fn() { notch_titled(side()) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+        let _ = shell.box(fn(lead : view::View) -> Unit {
+          let _ = lead
+          .over_at(view::Live::By(fn() { (Some(notch_inset), Some(0.0), Some(outer() / 2.0 + notch_physical_width / 2.0), Some(0.0)) }))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(10.0))
+          .clips(view::Live::Is(true))
+          let _ = lead.box(fn(mk : view::View) -> Unit {
+            let _ = mk.shrink(view::Live::Is(0.0)).padding(view::Live::Is((3.0, 0.0, 3.0, 0.0)))
+            mark(mk, 14.0)
+          })
+          let _ = lead.box(fn(t : view::View) -> Unit {
+            let _ = t
+            .grow(view::Live::Is(1.0))
+            .shrink(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
+            .alpha(view::Live::By(fn() { title_alpha.shown(shell) }))
+            .words(view::Live::By(title), look=words_in(comma_tokens::TypeRole::{ size: 12.0, line: 18.0, tracking: 0.0 }, weight=comma_tokens::weight_semibold, max_lines=1))
+            .ink(view::Live::Is(comma_tokens::palette_alpha_white60))
+            .allow_ellipsis(view::Live::Is(true))
+          })
+        })
+        // (`.comma-notch-width__camera`: 6 across in the middle, `alpha-white-10` in a hairline of it)
+        let _ = shell.box(fn(cam : view::View) -> Unit {
+          let _ = cam
+          .over_at(view::Live::By(fn() { (Some(outer() / 2.0 - 3.0), Some(notch_height / 2.0 - 3.0), None, None) }))
+          .width(view::Live::Is(Some(6.0)))
+          .height(view::Live::Is(Some(6.0)))
+          .radius(view::Live::Is(3.0))
+          .ground(view::Live::Is(comma_tokens::palette_alpha_white10))
+          .edge(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::palette_alpha_white10)))
+        })
+        // (`.comma-notch-width__count`: "1" at the inset from its end, `text-[13pt] font-semibold tabular-nums`,
+        // `alpha-white-90`)
+        let _ = shell.box(fn(n : view::View) -> Unit {
+          let _ = n.over(view::Live::Is(true), edges=(None, Some(0.0), Some(notch_inset), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = n.box(fn(w : view::View) -> Unit {
+            let _ = w
+            .words(view::Live::Is("1"), look=words_in(comma_tokens::TypeRole::{ size: 13.0, line: 18.0, tracking: 0.0 }, weight=comma_tokens::weight_semibold, max_lines=1))
+            .words_tabular(view::Live::Is(Some(true)))
+            .ink(view::Live::Is(comma_tokens::palette_alpha_white90))
+          })
+        })
+      })
+    })
+  })
+}

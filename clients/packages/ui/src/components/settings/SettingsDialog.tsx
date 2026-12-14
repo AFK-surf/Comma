@@ -7,9 +7,8 @@ import {
   type ReactNode,
 } from "react";
 import { Dialog as RacDialog, Modal, ModalOverlay } from "react-aria-components";
-import { Button } from "../Button";
+import { CloseButton } from "../Button";
 import { dialogOverlay } from "../dialog/styles";
-import { XIcon } from "../icons";
 import { NativeSurfaceSuppressor } from "../native-surface/NativeSurfaceSuppressor";
 import { OverlayPortalProvider } from "../portal";
 import { useLatestCallback } from "../settings-panel/settingsIdentity";
@@ -104,19 +103,16 @@ const SettingsDialogFrame = memo(function SettingsDialogFrame({
         >
           <OverlayPortalProvider getContainer={() => modalElement}>
             {children}
-            {/* In the tab row the close control shares the row's 48px: its 40px
-                box sits an xs inset from the top, on the tabs' centre line. The
+            {/* In the tab row the close control shares the row's 48px: its 28px
+                box sits 10px from the top, on the tabs' centre line. The
                 standing rail keeps it on the card's lg inset. */}
-            <Button
+            <CloseButton
               aria-label={closeLabel}
-              className="absolute right-lg top-lg z-[1] data-[layout=tabs]:top-xs [&_.comma-icon-slot]:size-6"
+              className="absolute right-lg top-lg z-[1] data-[layout=tabs]:top-2.5"
               data-layout={layout}
               data-slot="settings-close"
-              hierarchy="tertiary-gray"
-              iconLeading={<XIcon />}
-              iconOnly
               onPress={onClose}
-              size="md"
+              size="lg"
               style={
                 {
                   "--comma-button-hover-bg": "var(--color-sidebar-bg-item)",

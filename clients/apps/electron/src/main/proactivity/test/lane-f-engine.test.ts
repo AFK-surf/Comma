@@ -797,6 +797,7 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
     expect(t.requests[0]!.input_text).toBe("send report to [email] with [secret]");
     expect(t.requests[0]!.local_date).toBe(localDate(t.clock.now()));
     expect(appCategory("com.tinyspeck.slackmacgap")).toBe("chat");
+    expect(appCategory("org.telegram.desktop")).toBe("chat");
     expect(appCategory("com.apple.mail")).toBe("mail");
     expect(appCategory("com.linear")).toBe("issue");
     expect(fileDecideIntent("spotlight_recent")).toBe("recent_doc");
@@ -873,21 +874,37 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
       expect(requests[0]!.remaining_budget_ms).toBe(T1_BUDGET_MS - 100);
     }
 
-    // 3. Monotonic clock advances past T1_BUDGET_MS during ranker call -> abstains t1_late.
+    // 3. Already-arrived valid answer with intact guard is shown even if monotonic clock passed T1_BUDGET_MS;
+    // only an unanswered deadline expiry abstains with t1_timeout.
     let mono = 1_000;
-    const late = setup({
+    const lateArrived = setup({
       monotonic: () => mono,
       answer: async () => {
         mono += T1_BUDGET_MS + 1;
         return sure;
       },
     });
-    late.add("a.pdf");
+    lateArrived.add("a.pdf");
     expect(
-      await late.engine.decide(late.input("发你", { settledAtMonoMs: mono }))
-    ).toEqual({
+      await lateArrived.engine.decide(
+        lateArrived.input("发你", { settledAtMonoMs: mono })
+      )
+    ).toMatchObject({
+      kind: "show",
+      via: "T1",
+    });
+
+    const neverAnswered = setup({
+      answer: () => new Promise<FileDecideResponse | null>(() => undefined),
+    });
+    neverAnswered.add("a.pdf");
+    const pendingTimeout = neverAnswered.engine.decide(neverAnswered.input("发你"));
+    await neverAnswered.clock.advanceTo(neverAnswered.clock.now());
+    await neverAnswered.clock.advanceTo(neverAnswered.clock.now() + T1_BUDGET_MS);
+    expect(await pendingTimeout).toEqual({
       kind: "abstain",
-      reason: "t1_late",
+      reason: "t1_timeout",
+      timedOut: true,
     });
   });
 

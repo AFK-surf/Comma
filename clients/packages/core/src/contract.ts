@@ -745,6 +745,16 @@ export interface PluginSource {
   mcpIds?: string[];
   /** The scopes a member's own Lark or Feishu bot lacks; Reconnect scans again to update the app. */
   missingScopes?: string[];
+  /** Bound personal IM identity metadata (4A directory-email verification status). */
+  account?:
+    | {
+        name?: string | null | undefined;
+        openId?: string | null | undefined;
+        verificationMethod?: string | null | undefined;
+        workspaceName?: string | null | undefined;
+      }
+    | null
+    | undefined;
   metadata?: {
     ccuBalance?: number | null | undefined;
     consumptionRateHourly?: number | null | undefined;
@@ -1842,6 +1852,8 @@ export interface Collaboration {
   /** Its invited and active people besides its host. */
   member_count?: number | undefined;
   invited_at: number | null;
+  /** The underlying Task's status (e.g. "active", "completed", "cancelled", "archived"), when reported by the server. */
+  task_status?: string | null | undefined;
 }
 
 /** How many people one add to a Task together names at most (`collaborations.add`; the server's own bound). */
@@ -2035,12 +2047,14 @@ export type AgentRequest =
   | AgentOAuthRequest
   | AgentLocationRequest
   | AgentPhoneRequest
-  | AgentPluginRequest;
+  | AgentPluginRequest
+  | AgentTaskCreateRequest
+  | AgentPersonalImSendRequest;
 
 interface AgentRequestBase {
   id: string;
-  /** `expired`: its deadline passed with no decision. `cancelled`: the Agent withdrew it. */
-  status: "pending" | "completed" | "expired" | "cancelled" | "failed";
+  /** `executing`: server claimed the request and is sending. `expired`: its deadline passed with no decision. `cancelled`: the Agent withdrew it. */
+  status: "pending" | "executing" | "completed" | "expired" | "cancelled" | "failed";
   /** Unix milliseconds. */
   expiresAt: number | null;
   createdAt: number | null;
@@ -2093,6 +2107,93 @@ export interface AgentPluginRequest extends AgentRequestBase {
     /** The Workspace it goes into. */
     workspace: string;
   };
+}
+
+/** What a New task card created when the person confirmed it. */
+export interface AgentTaskCreateResult {
+  kind: "task" | "request" | "together";
+  conversationId?: string;
+  groupId?: string;
+  requestId?: string;
+  targetLabel?: string;
+  modelLabel?: string;
+}
+
+/**
+ * A Router asks the person to pick parameters (machine or recipient, kind, and model) for a new Task
+ * (`task.request_create`, e.g. from `/new-task`). The card creates it and reports completion so the Router resumes.
+ */
+export interface AgentTaskCreateRequest extends AgentRequestBase {
+  type: "task_create";
+  outcome: "created" | "declined" | null;
+  taskCreate: {
+    prompt: string;
+    title: string | null;
+    result: AgentTaskCreateResult | null;
+  };
+}
+
+/**
+ * A Router asks the sole Workspace owner to confirm sending a Feishu or Lark
+ * message as their own signed-in user account (`personal_im.send_message`).
+ */
+export interface AgentPersonalImSendRequest extends AgentRequestBase {
+  type: "personal_im_send";
+  outcome: "sent" | "declined" | "failed" | null;
+  personalImSend: {
+    provider: "feishu" | "lark";
+    senderOpenId: string | null;
+    senderName: string | null;
+    targetType: "chat_id" | "open_id";
+    targetId: string;
+    targetLabel: string | null;
+    targetLabelVerified: boolean;
+    replyToMessageId: string | null;
+    replyInThread: boolean;
+    text: string;
+    textPreview: string | null;
+    contentSha256: string;
+    /** Whether the synchronously recomputed 9-key SHA-256 matches `contentSha256`. */
+    digestMatches: boolean;
+    attributionApplied: boolean;
+    attributionText: string | null;
+    messageId?: string | null | undefined;
+    error?: string | null | undefined;
+  };
+}
+
+export interface PersonalImTrustedTarget {
+  provider: "feishu" | "lark";
+  targetType: "chat_id" | "open_id";
+  targetId: string;
+  label: string;
+  addedAt: string;
+}
+
+export interface PersonalImSettings {
+  attributionSuffixEnabled: boolean;
+  orgAttributionSuffixForced: boolean;
+  orgPolicyUnavailable: boolean;
+  effectiveAttributionSuffix: boolean;
+  attributionLocale: "zh_Hans" | "en";
+  trustedTargets: PersonalImTrustedTarget[];
+}
+
+export interface PersonalImSendAudit {
+  id: string;
+  provider: "feishu" | "lark";
+  senderOpenId: string | null;
+  targetType: "chat_id" | "open_id";
+  targetId: string;
+  replyToMessageId: string | null;
+  contentSha256: string;
+  attributionApplied: boolean;
+  approvalMode: string;
+  requestId: string | null;
+  status: string;
+  providerMessageId: string | null;
+  errorCode: string | null;
+  insertedAt: string;
 }
 
 export interface AgentOAuthRequest extends AgentRequestBase {
@@ -5615,6 +5716,20 @@ export interface Calls {
     result: boolean;
   };
   /**
+   * Ends an open Task by hand as `completed` or `cancelled` at `version`. Staged on every list at once and rolled back
+   * if refused; a conflict (409) reads the Task again. One at a time per Task: another while one is under way does
+   * nothing and answers false.
+   */
+  "tasks.setStatus": {
+    params: {
+      group: string;
+      conversation: string;
+      status: "completed" | "cancelled";
+      version: number;
+    };
+    result: boolean;
+  };
+  /**
    * Quick Chat sends `text` to the Home of `workspace`, else the Workspace in focus. A retry keeps the selected
    * Workspace, `client_request_id` and original text. The accepted message is returned without waiting for the
    * Router to answer or create a Task. A 5xx, timeout or network failure retries once with the same Home and request.
@@ -6325,6 +6440,18 @@ export interface Calls {
    * web. Fails as the transfer does.
    */
   "drive.download": { params: { file: string }; result: DriveDownloaded };
+  /**
+   * Downloads a selection of files preserving their folder structure: on desktop into a single folder inside
+   * Downloads (with an opaque handle to reveal it); on web as a single `.zip` archive containing the folder tree.
+   */
+  "drive.downloadBatch": {
+    params: {
+      files: readonly string[];
+      baseFolderPath?: string;
+      rootFolderName?: string;
+    };
+    result: DriveBatchDownloaded;
+  };
   /**
    * Uploads files into a space, at `folderPath` and each file's `relativeDir` under it, each as a transfer; answers
    * once all have ended. Local-node uploads carry a `ref` staged with Main (Electron); hosted writable spaces (such as
@@ -7154,6 +7281,63 @@ export interface Calls {
   /** The computer's owner allows or denies an Agent's use of their phone; the Agent's waiting call returns it. */
   "agentRequests.decide": {
     params: { group: string; conversation: string; request: string; approved: boolean };
+    result: null;
+  };
+  /** The sole Workspace owner approves or declines a pending personal IM send confirmation card. */
+  "agentRequests.decidePersonalImSend": {
+    params: {
+      group: string;
+      conversation: string;
+      request: string;
+      approved: boolean;
+      trustTarget?: boolean;
+      contentSha256?: string;
+    };
+    result: null;
+  };
+  /** Reads the sole owner's personal IM settings (3A attribution suffix & 1A trusted target allowlist). */
+  "personalIm.getSettings": {
+    params: { group: string };
+    result: PersonalImSettings;
+  };
+  /** Updates the sole owner's personal IM settings. */
+  "personalIm.updateSettings": {
+    params: {
+      group: string;
+      attributionSuffixEnabled?: boolean;
+      attributionLocale?: "zh_Hans" | "en";
+      trustedTargets?: PersonalImTrustedTarget[];
+    };
+    result: PersonalImSettings;
+  };
+  /** Atomically removes a single trusted target from the sole owner's allowlist. */
+  "personalIm.removeTrustedTarget": {
+    params: {
+      group: string;
+      provider: "feishu" | "lark";
+      targetType: "chat_id" | "open_id";
+      targetId: string;
+    };
+    result: PersonalImSettings;
+  };
+  /** Lists immutable personal IM send audit records for the sole owner's group. */
+  "personalIm.listAudits": {
+    params: { group: string; limit?: number };
+    result: PersonalImSendAudit[];
+  };
+  /** Records the Task, request, or collaborative Task created from a New task card; the Agent's waiting call returns it. */
+  "agentRequests.completeTaskCreate": {
+    params: {
+      group: string;
+      conversation: string;
+      request: string;
+      kind: "task" | "request" | "together";
+      conversationId?: string;
+      groupId?: string;
+      requestId?: string;
+      targetLabel?: string;
+      modelLabel?: string;
+    };
     result: null;
   };
   /** What the person filled in on a request's card, passed straight to the server and kept nowhere here. */
@@ -9005,6 +9189,16 @@ export interface DriveTransfer {
 export type DriveDownloaded =
   | { transfer: string; saved: { downloadRef: string; fileName: string } }
   | { transfer: string; bytes: Uint8Array; mediaType: string };
+
+/** A finished batch download: a folder in Downloads (desktop) or a `.zip` archive (web). */
+export interface DriveBatchDownloaded {
+  saved: number;
+  failed: number;
+  /** Desktop: the created folder in Downloads containing the downloaded tree. */
+  folder?: { downloadRef: string; folderName: string };
+  /** Web: a single `.zip` archive containing the downloaded folder tree. */
+  archive?: { bytes: Uint8Array; fileName: string };
+}
 
 /** `driveSearch`'s value. `revision` grows when the index changed; `more`: there are matches past `limit`. */
 export interface DriveSearchValue {

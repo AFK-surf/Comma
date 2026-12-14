@@ -1,0 +1,39 @@
+// Blender's state held to Blender.tsx `useBlender` and `status`: only newer snapshots win, one local ask at a time,
+// what Open Blender could not do said, the install for this computer's device, and the plugin's one line.
+
+import "signals"
+
+fn bl_snap(revision : Int, enabled~ : Bool = true, installs~ : Array[BlenderInstall] = [], instances~ : Array[BlenderWindow] = [], waiting~ : Int = 0) -> BlenderSnapshot {
+  BlenderSnapshot::{ revision, enabled, installs, versions: [], instances, waiting }
+}
+
+test "blender: the plugin's line says what Agents can do on this computer" {
+  let one = [BlenderInstall::{ path: "/Applications/Blender.app/Contents/MacOS/Blender", version: "4.2" }]
+  let win = [BlenderWindow::{ id: "a", version: "4.2.3", file: "/w/robot.blend", dirty: Some(true) }]
+  debug_assert(blender_status(bl_snap(1, enabled=false, installs=one), true).0 == "plugins_blender_off", "off once installed")
+  debug_assert(blender_status(bl_snap(1), true).0 == "plugins_blender_none", "none found")
+  debug_assert(blender_status(bl_snap(1, installs=one, instances=win), true) == ("plugins_blender_connected", [("count", "1"), ("formattedCount", "1")]), "connected windows counted")
+  debug_assert(blender_status(bl_snap(1, installs=one), true).0 == "plugins_blender_no_windows", "on, no window")
+  debug_assert(blender_status(bl_snap(1, installs=one, waiting=1), true) == ("plugins_blender_found_versions", [("versions", "4.2")]), "a window waiting: the versions found")
+  debug_assert(blender_status(bl_snap(1, enabled=false, installs=[BlenderInstall::{ path: "/x/blender", version: "" }]), false).0 == "plugins_blender_found", "not installed: found, no version")
+  debug_assert(blender_window_name("C:\\w\\robot.blend") == "robot.blend" && blender_window_name("/w/robot.blend") == "robot.blend", "a window's file name")
+}
+
+test "blender: newer snapshots win, one ask at a time, its end said" {
+  let m = AppModel::new()
+  debug_assert(!signals::untracked(fn() { m.blender.available() }), "no host said it serves Blender: not served here")
+  let _ = m.dispatch(AppAction::Blender(BlenderAct::BlenderSupported))
+  let _ = m.dispatch(AppAction::Blender(BlenderAct::BlenderSaid(bl_snap(3))))
+  let _ = m.dispatch(AppAction::Blender(BlenderAct::BlenderSaid(bl_snap(2, enabled=false))))
+  debug_assert(signals::untracked(fn() { m.blender.snapshot.get() }) == Some(bl_snap(3)), "an older snapshot never wins")
+  debug_assert(m.dispatch(AppAction::Blender(BlenderAct::BlenderSetEnabled(false))) == [Effect::Blender(BlenderFx::BlenderSwitch(false))], "the switch asked of the host")
+  debug_assert(m.dispatch(AppAction::Blender(BlenderAct::BlenderOpen)).length() == 0, "nothing more while it is asked")
+  let _ = m.dispatch(AppAction::Blender(BlenderAct::BlenderDone))
+  debug_assert(m.dispatch(AppAction::Blender(BlenderAct::BlenderOpen)) == [Effect::Blender(BlenderFx::BlenderStart)], "free again")
+  let _ = m.dispatch(AppAction::Blender(BlenderAct::BlenderNotOpened("start_failed", "/x/Blender")))
+  let n = signals::untracked(fn() { m.ui.notice.get() })
+  debug_assert(match n { Some(x) => x.said == "plugins_blender_start_failed" && x.said_args == [("path", "/x/Blender")]; None => false }, "why it did not start, with the path")
+  debug_assert(!signals::untracked(fn() { m.blender.pending.get() }), "and free")
+  debug_assert(m.dispatch(AppAction::SetPlugin(blender_plugin_id, true, "ws1")) == [Effect::Blender(BlenderFx::BlenderInstallOn("ws1"))], "installed for this computer's device")
+  debug_assert(m.dispatch(AppAction::SetPlugin(blender_plugin_id, false, "ws1")) == [Effect::UninstallPlugin(blender_plugin_id, "ws1")], "uninstalled from the workspace only")
+}

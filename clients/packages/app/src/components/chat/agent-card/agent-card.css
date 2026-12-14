@@ -326,3 +326,68 @@
 .comma-agent-card-time[data-soon] {
   color: var(--color-text-warning-primary);
 }
+
+/* A compact card holds a few short choices: a question's width would leave them in empty space. */
+.comma-agent-card[data-compact] {
+  width: var(--container-xs);
+}
+
+/* A New task card is a small property list under its title. The title is what it makes, a choice as the New task
+   window's title is; the list's labels are quiet (text-tertiary) and its values start on one line, so the card reads
+   as a sentence of choices rather than a form to fill. A coding session adds its repository and base branch; a request
+   or a Task together has one line, whom it goes to. No hairlines or fills: the triggers show their bounds on hover. */
+.comma-agent-card-task-head {
+  display: flex;
+  min-width: 0;
+  padding: var(--spacing-lg) var(--spacing-xl) 0;
+}
+
+.comma-agent-card-task-head .comma-agent-card-title {
+  padding-block: var(--spacing-xs);
+}
+
+.comma-agent-card-task-form {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--spacing-xxs) var(--spacing-xl);
+  padding: var(--spacing-xs) var(--spacing-xl) 0;
+}
+
+.comma-select-field {
+  display: contents;
+}
+
+.comma-select-field-label {
+  padding-block: var(--spacing-xs);
+  color: var(--color-text-tertiary);
+  white-space: nowrap;
+}
+
+.comma-select-field-value {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.comma-select-field-hint {
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+/* The same choices as Settings › General › /new-task's editor: the settings row is their inset, at the card's text size. */
+.comma-new-task-choices {
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-new-task-choices .comma-agent-card-task-head,
+.comma-new-task-choices .comma-agent-card-task-form {
+  padding-inline: 0;
+}
+
+.comma-new-task-choices .comma-agent-card-task-head {
+  padding-top: 0;
+}

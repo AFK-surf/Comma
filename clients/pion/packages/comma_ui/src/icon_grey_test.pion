@@ -1,0 +1,11 @@
+// A brand logo drawn grey, as CSS `filter: grayscale(1)` draws it (Home's connected apps at rest).
+
+test "grayscale_svg: each hex paint its Rec. 709 luma grey; references and named colours kept" {
+  let svg = "<svg><path fill=\"#ff0000\"/><path stroke=\"#0F0\"/><stop stop-color=\"#0000ff\"/><path fill=\"url(#abcdef)\"/><path fill=\"white\"/></svg>"
+  let g = grayscale_svg(svg)
+  debug_assert(g.contains("fill=\"#363636\""), "red: luma 54 (\{g})")
+  debug_assert(g.contains("stroke=\"#B6B6B6\""), "green: luma 182")
+  debug_assert(g.contains("stop-color=\"#121212\""), "blue: luma 18")
+  debug_assert(g.contains("url(#abcdef)") && g.contains("fill=\"white\""), "a reference and a named colour kept")
+  debug_assert(grayscale_svg("<svg/>") == "<svg/>", "nothing to change")
+}

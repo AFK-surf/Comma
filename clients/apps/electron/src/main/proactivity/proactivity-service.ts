@@ -277,6 +277,7 @@ interface VisibleCard {
   lastKeyAtMs: number;
   anchorRect: FileCardShow["anchorRect"];
   placement?: FileCardPlacement | undefined;
+  moment?: { contextEpoch: number; inputTextHash: string } | undefined;
   cancelTimer?: (() => void) | undefined;
 }
 
@@ -378,6 +379,9 @@ export class ProactivityService implements ProactivityProvider {
   // Even identical text can belong to a newer decision.
   #decisionSeq = 0;
   #activeEvalSeq: number | undefined;
+  #pendingOcrReeval:
+    | { authEpoch: number; contextEpoch: number; inputTextHash: string }
+    | undefined;
   #shownMoment: { contextEpoch: number; inputTextHash: string } | undefined;
   // A number is the monotonic retry time for a failed lookup. Map order tracks last use.
   readonly #slack = new Map<string, SlackChannel | number | "pending">();
@@ -458,6 +462,7 @@ export class ProactivityService implements ProactivityProvider {
     this.#policyEpoch++;
     if (admission) this.#admissionEpoch++;
     this.#shownMoment = undefined;
+    if (this.#card) this.#card.moment = undefined;
     this.#docReads.abort();
     this.#docReads = new AbortController();
     this.#cancelInFlightDecision();
@@ -466,6 +471,7 @@ export class ProactivityService implements ProactivityProvider {
   #cancelInFlightDecision() {
     this.#pendingSlack = undefined;
     this.#activeEvalSeq = undefined;
+    this.#pendingOcrReeval = undefined;
     this.#decisionSeq++;
     this.#decisionAbort.abort();
     this.#decisionAbort = new AbortController();
@@ -879,6 +885,7 @@ export class ProactivityService implements ProactivityProvider {
   #clearPendingOcr() {
     for (const item of this.#ocrPending.values()) item.cancel();
     this.#ocrPending.clear();
+    this.#pendingOcrReeval = undefined;
   }
 
   #logAdmit(source: HotFileSource, admitted: boolean, reason: string) {
@@ -1451,8 +1458,7 @@ export class ProactivityService implements ProactivityProvider {
         decision.via === "T1"
           ? T1_BUDGET_MS - (this.#monotonicNow() - settledAtMonoMs)
           : THUMBNAIL_TIMEOUT_MS;
-      if (decision.via === "T1" && remainingMs <= 0) return abstain("t1_late");
-      const thumbBudgetMs = Math.min(THUMBNAIL_TIMEOUT_MS, remainingMs);
+      const thumbBudgetMs = Math.max(0, Math.min(THUMBNAIL_TIMEOUT_MS, remainingMs));
       const { candidate } = decision;
       const { file } = candidate;
       const isImage = isThumbnailCandidate(file.ext);
@@ -1521,7 +1527,21 @@ export class ProactivityService implements ProactivityProvider {
         thumbnailPngBase64: thumbnail,
       });
     } finally {
-      if (this.#activeEvalSeq === seq) this.#activeEvalSeq = undefined;
+      if (this.#activeEvalSeq === seq) {
+        this.#activeEvalSeq = undefined;
+        const pendingOcr = this.#pendingOcrReeval;
+        this.#pendingOcrReeval = undefined;
+        if (
+          pendingOcr &&
+          !this.#card &&
+          !this.#cancelDebounce &&
+          pendingOcr.authEpoch === this.#governance.authEpoch &&
+          pendingOcr.contextEpoch === this.#tracker.epoch &&
+          pendingOcr.inputTextHash === inputTextHash(this.#lastText)
+        ) {
+          this.#maybeReevaluateForFreshEvidence();
+        }
+      }
     }
   }
 
@@ -1537,9 +1557,10 @@ export class ProactivityService implements ProactivityProvider {
     }
   ) {
     const { source, ageMs, ext, fileKind, thumbnailPngBase64 } = details;
+    this.#pendingOcrReeval = undefined;
     this.#card = card;
     if (!card.preview)
-      this.#shownMoment = {
+      card.moment = {
         contextEpoch: this.#tracker.epoch,
         inputTextHash: inputTextHash(this.#lastText),
       };
@@ -1609,7 +1630,20 @@ export class ProactivityService implements ProactivityProvider {
       );
       if (summary) {
         this.#pool.setContext(pending.path, summary);
-        this.#maybeReevaluateForFreshEvidence();
+        if (
+          this.#activeEvalSeq !== undefined &&
+          this.#lastText &&
+          !this.#card &&
+          laneFEntry(this.#lastText, false).kind === "evaluate"
+        ) {
+          this.#pendingOcrReeval = {
+            authEpoch: this.#governance.authEpoch,
+            contextEpoch: this.#tracker.epoch,
+            inputTextHash: inputTextHash(this.#lastText),
+          };
+        } else {
+          this.#maybeReevaluateForFreshEvidence();
+        }
       }
       return;
     }
@@ -1631,6 +1665,7 @@ export class ProactivityService implements ProactivityProvider {
         card.cancelTimer?.();
         card.cancelTimer = undefined;
         if (card.preview) return;
+        if (card.moment) this.#shownMoment = card.moment;
         // Charge only an unoccluded receipt. A receipt does not prove hardware frame presentation.
         const now = this.#clock.now();
         const key = JSON.stringify([

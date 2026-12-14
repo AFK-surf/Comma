@@ -1,0 +1,169 @@
+// The Slack channels and people a message can name (the composer's `@` menu), 1:1 with `clients/packages/core/src`
+// `slack-directory.ts` and `slack-channel-members.ts` over `comma/api-schemas.ts` (`commaSlackChannelPageSchema`,
+// `commaSlackPersonPageSchema`, `commaSlackMemberPageSchema`): a workspace's Slack grant's channels and people, one page
+// of each list at a time (`?cursor=`), and who is in one channel, by Slack user id.
+
+import "json"
+
+///|
+/// How long a complete directory and a channel's members are kept (`SLACK_DIRECTORY_KEEP_MS`,
+/// `SLACK_MEMBERS_KEEP_MS`), how long a failed read keeps what it got, how many failures in a row start a read over
+/// (Slack's cursors expire), the pace of the directory's pages (`SLACK_DIRECTORY_PACE_MS`: two requests per 7 s) and
+/// of a channel's (`SLACK_MEMBERS_PACE_MS`), and how many workspaces and channels are kept.
+pub let SLACK_DIRECTORY_KEEP_MS : Int64 = 300000L
+
+pub let SLACK_MEMBERS_KEEP_MS : Int64 = 300000L
+
+pub let SLACK_FAILED_KEEP_MS : Int64 = 30000L
+
+pub let SLACK_MAX_FAILURES : Int = 3
+
+pub let SLACK_DIRECTORY_PACE_MS : Int64 = 7000L
+
+pub let SLACK_MEMBERS_PACE_MS : Int64 = 1000L
+
+pub let SLACK_DIRECTORY_MAX_KEPT : Int = 16
+
+pub let SLACK_MEMBERS_MAX_KEPT : Int = 32
+
+///|
+/// A channel the `@` menu lists: its id, name, whether the person joined it, its team.
+#derive(Eq)
+pub struct SlackChannel {
+  id : String
+  name : String
+  member : Bool
+  team_id : String
+}
+
+///|
+/// A person in Slack the `@` menu lists: id, name, handle, the ref their avatar is read through (None: none), team.
+#derive(Eq)
+pub struct SlackPerson {
+  id : String
+  name : String
+  handle : String
+  avatar_ref : Option[String]
+  team_id : String
+}
+
+///|
+/// One page of a Slack list: its rows and the cursor of the next (None: the list read to its end).
+pub struct SlackPage[T] {
+  data : Array[T]
+  next_cursor : Option[String]
+}
+
+///|
+/// The path of a list's page (`channels` or `people`) of workspace `ws`'s Slack grant, from `cursor` ("" the first).
+pub fn slack_list_path(ws : String, list : String, cursor : String) -> String {
+  let base = "/v1/comma/workspaces/" + enc(ws) + "/plugins/slack/" + list
+  if cursor == "" { base } else { base + "?cursor=" + enc(cursor) }
+}
+
+///|
+/// The path of a page of who is in channel `channel` of workspace `ws`'s Slack grant, from `cursor` ("" the first).
+pub fn slack_members_path(ws : String, channel : String, cursor : String) -> String {
+  let base = "/v1/comma/workspaces/" + enc(ws) + "/plugins/slack/channels/" + enc(channel) + "/members"
+  if cursor == "" { base } else { base + "?cursor=" + enc(cursor) }
+}
+
+// (`next_cursor`: a string, or null at the list's end; missing is no page)
+fn slack_cursor(v : json::Json, path : String) -> Result[Option[String], DecodeError] {
+  match v.get("next_cursor") {
+    Some(json::Json::Null) => Ok(None)
+    Some(json::Json::Str(s)) => Ok(Some(s))
+    _ => Err(DecodeError::new(path + ".next_cursor", "string or null"))
+  }
+}
+
+// (a string that is there and not empty: `z.string().min(1)`)
+fn slack_text(v : json::Json, key : String, path : String) -> Result[String, DecodeError] {
+  let s = req_str(v, key, path)?
+  if s == "" {
+    return Err(DecodeError::new(path + "." + key, "non-empty string"))
+  }
+  Ok(s)
+}
+
+///|
+/// A page of channels (`commaSlackChannelPageSchema`).
+pub fn slack_channel_page(v : json::Json, path : String) -> Result[SlackPage[SlackChannel], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[SlackChannel] = []
+  for i, r in req_array(v, "data", path)? {
+    let p = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    out.push(SlackChannel::{ id: slack_text(r, "id", p)?, name: slack_text(r, "name", p)?, member: req_bool(r, "member", p)?, team_id: slack_text(r, "team_id", p)? })
+  }
+  Ok(SlackPage::{ data: out, next_cursor: slack_cursor(v, path)? })
+}
+
+///|
+/// A page of people (`commaSlackPersonPageSchema`; `avatar_ref` nullish).
+pub fn slack_person_page(v : json::Json, path : String) -> Result[SlackPage[SlackPerson], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[SlackPerson] = []
+  for i, r in req_array(v, "data", path)? {
+    let p = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let avatar = match r.get("avatar_ref") {
+      Some(json::Json::Str(s)) => Some(s)
+      None | Some(json::Json::Null) => None
+      _ => return Err(DecodeError::new(p + ".avatar_ref", "string or null"))
+    }
+    out.push(SlackPerson::{ id: slack_text(r, "id", p)?, name: slack_text(r, "name", p)?, handle: slack_text(r, "handle", p)?, avatar_ref: avatar, team_id: slack_text(r, "team_id", p)? })
+  }
+  Ok(SlackPage::{ data: out, next_cursor: slack_cursor(v, path)? })
+}
+
+///|
+/// A page of a channel's members, by Slack user id (`commaSlackMemberPageSchema`).
+pub fn slack_member_page(v : json::Json, path : String) -> Result[SlackPage[String], DecodeError] {
+  let _ = obj_of(v, path)?
+  let out : Array[String] = []
+  for i, r in req_array(v, "data", path)? {
+    match r {
+      json::Json::Str(s) if s != "" => out.push(s)
+      _ => return Err(DecodeError::new(path + ".data[" + i.to_string() + "]", "non-empty string"))
+    }
+  }
+  Ok(SlackPage::{ data: out, next_cursor: slack_cursor(v, path)? })
+}
+
+// (a before b by name, any case (`byName`))
+fn slack_name_before(a : String, b : String) -> Bool {
+  ascii_lower(a) < ascii_lower(b)
+}
+
+///|
+/// The directory as the menu shows it (`directoryOf`): channels the person joined first, then by name; people by name.
+/// Equal names keep the order they came in.
+pub fn slack_directory_order(channels : Array[SlackChannel], people : Array[SlackPerson]) -> (Array[SlackChannel], Array[SlackPerson]) {
+  let cs : Array[SlackChannel] = []
+  for c in channels {
+    cs.push(c)
+    let mut j = cs.length() - 1
+    while j > 0 {
+      let prev = cs[j - 1]
+      let after = (!prev.member && c.member) || (prev.member == c.member && slack_name_before(c.name, prev.name))
+      if !after {
+        break
+      }
+      cs[j] = prev
+      j = j - 1
+    }
+    cs[j] = c
+  }
+  let ps : Array[SlackPerson] = []
+  for p in people {
+    ps.push(p)
+    let mut j = ps.length() - 1
+    while j > 0 && slack_name_before(p.name, ps[j - 1].name) {
+      ps[j] = ps[j - 1]
+      j = j - 1
+    }
+    ps[j] = p
+  }
+  (cs, ps)
+}

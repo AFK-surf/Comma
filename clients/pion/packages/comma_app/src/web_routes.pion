@@ -211,7 +211,7 @@ pub fn document_window_page(parent : view::View, m : comma_app_state::AppModel, 
           Some(x) => file_preview_body(v, x, model=m)
           None => {
             let _ = v.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm))
-            let gone = en_zh("This document isn't available here.", "这里找不到这个文档。")
+            let gone = msg("doc_not_available_here")
             let _ = v.says(view::Live::Is(Some(view::said(view::Role::Status, label=gone))))
             // (the header's close leaves it)
             let _ = words_node(v, fn() { gone }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })

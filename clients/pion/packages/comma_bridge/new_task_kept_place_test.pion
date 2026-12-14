@@ -65,3 +65,27 @@ test "New task kept place: on the desktop, the machines read late (the network u
   debug_assert(r.app.host.core.station_profiles_here("st_lab") is Some(_), "its runs asked once settled")
   t.dispose()
 }
+
+test "New task kept place: replacing a card draft with OpenNewTask in the same frame triggers NewTaskRestore for the new draft key" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  r.app.host.core.set_station_mesh(true)
+  let (t, _) = nt_window(r)
+  // Remember `salix` in core so NewTaskRestore settles `new_task_remembered_place_holds_for` to the active draft key.
+  r.app.host.cmd(comma_core::CoreCmd::KeepNewTaskChoice("", "salix", ""))
+  // Open first draft (simulating a card holding `new_task_for`), sync so Bridge records its draft key.
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.model.new_task_for.set("rq:card-1")
+  r.b.sync()
+  let key1 = match r.b.model.new_task.get() { Some(d) => d.key; None => "" }
+  debug_assert(key1 != "" && r.b.model.new_task_remembered_place_holds_for.get() == key1, "first draft restored")
+
+  // In the same frame (without an intermediate closed sync), OpenNewTask replaces the card draft with a new key.
+  let _ = r.b.model.dispatch(comma_app_state::AppAction::OpenNewTask)
+  let key2 = match r.b.model.new_task.get() { Some(d) => d.key; None => "" }
+  debug_assert(key2 != "" && key2 != key1, "new draft key created")
+  debug_assert(r.b.model.new_task_remembered_place_holds_for.get() == "", "holds_for cleared before Bridge restore")
+  r.b.sync()
+  debug_assert(r.b.model.new_task_remembered_place_holds_for.get() == key2, "Bridge triggered NewTaskRestore for the new draft key")
+  t.dispose()
+}

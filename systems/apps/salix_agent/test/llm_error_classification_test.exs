@@ -92,4 +92,52 @@ defmodule SalixAgent.LLMErrorClassificationTest do
               }} = Error.provider_quota({:error, meta})
     end
   end
+
+  # Google AI Studio answers a model that the free tier does not include with a
+  # 429 whose quota limit is 0. Retries cannot succeed.
+  @google_zero_quota %{
+    "error" => %{
+      "code" => 429,
+      "message" =>
+        "You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits.\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-4-neon\nPlease retry in 7.5s.",
+      "status" => "RESOURCE_EXHAUSTED"
+    }
+  }
+
+  test "a Google quota with a zero limit stops like an exhausted account" do
+    for body <- [Jason.encode!([@google_zero_quota]), Jason.encode!(@google_zero_quota)] do
+      assert {:error, meta} = Error.http("gemini", 429, body)
+      assert Error.provider_quota_exhausted?(meta)
+
+      assert {:error,
+              %{
+                "error_class" => "billing_unavailable",
+                "reason" => "provider_quota_exhausted",
+                "retryable" => false
+              }} = Error.provider_quota({:error, meta})
+
+      assert {:ok, "provider_quota_exhausted", nil} = Error.account_provider_error(meta)
+    end
+  end
+
+  test "a Google quota with a nonzero limit stays a retryable rate limit" do
+    message = @google_zero_quota["error"]["message"]
+
+    for message <- [
+          String.replace(message, "limit: 0,", "limit: 15,"),
+          String.replace(message, "limit: 0,", "limit: 0.5,"),
+          "You exceeded your current quota, please check your plan and billing details."
+        ] do
+      body = Jason.encode!(put_in(@google_zero_quota, ["error", "message"], message))
+      assert {:error, meta} = Error.http("gemini", 429, body)
+      refute Error.provider_quota_exhausted?(meta)
+      assert {:error, ^meta} = Error.provider_quota({:error, meta})
+    end
+
+    # Only a quota refusal status means the zero limit is the provider's answer.
+    for status <- [400, 500] do
+      assert {:error, meta} = Error.http("gemini", status, "quota exceeded limit: 0")
+      refute Error.provider_quota_exhausted?(meta)
+    end
+  end
 end

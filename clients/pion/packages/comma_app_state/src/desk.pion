@@ -8,6 +8,7 @@
 // the notices (toasts) all of them say. All of it changes through `AppAction::Surface`; what the host is asked
 // comes back as `Effect::Surface`.
 
+import "comma_workspace"
 import "signals"
 import "url"
 
@@ -193,6 +194,12 @@ pub struct Notice {
   tertiary : Array[Int]
   key : String
   stays : Bool
+  // Its description as a message key, said in the app's language ("" none: `detail`).
+  said_detail : String
+  // The file it is about (its chip, "" none) and how far it got (`0.0..1.0`, its bar; None none): said again under
+  // its `key`, in place.
+  file_name : String
+  progress : Option[Double]
 }
 
 ///|
@@ -217,7 +224,7 @@ pub struct WorkspaceRef {
 /// Whether a Team Workspace is in use (ForwardToCollaborationDialog.tsx `isActiveTeamWorkspace`): a team's, ready,
 /// and its organization active or saying nothing (a status said empty is not active).
 pub fn is_active_team_workspace(w : WorkspaceRef) -> Bool {
-  w.kind == "team" && w.status == "" && (w.org_status is None || w.org_status == Some("active"))
+  comma_workspace::is_team(w.kind) && w.status == "" && (w.org_status is None || w.org_status == Some("active"))
 }
 
 ///|
@@ -301,6 +308,9 @@ pub enum SurfaceAct {
   // Files picked explicitly bound to `thread` (never relying on the route open when the picker resolves).
   PickedFor(String, PickFor, Array[PickedFile])
   DownloadFile(String)
+  // A file copied as itself (useMediaContextMenu.tsx "copy", fileClipboard.ts `copySavedFile`): saved to Downloads as a
+  // download is, then that saved file put on the clipboard (`SurfaceFx::CopyFiles`).
+  CopyDriveFile(String)
   // Several files downloaded as one (DriveRoute.tsx `downloadSelected`): the panel opened, one notice for all of them.
   DownloadFiles(Array[String])
   // A transfer's stage as the host says it.
@@ -431,6 +441,8 @@ pub enum SurfaceFx {
   OpenUrl(String)
   // A task's link onto the clipboard (its id).
   CopyTaskLink(String)
+  // Saved files put on the clipboard as files (paths; the name the notice says), said as the system answers.
+  CopyFiles(Array[String], String)
   SelectWorkspace(String)
   // Desktop local Drive node commands carried out by the Synchronicity host.
   LocalDriveSync(Array[(String, Bool)])
@@ -461,6 +473,8 @@ pub struct SurfaceState {
   transfers_open : signals::Signal[Bool]
   // Whether the panel was closed by its X: its finished rows go as it next opens.
   mut transfers_dismissed : Bool
+  // The downloads made to be copied (`SurfaceAct::CopyDriveFile`): saved, their file goes on the clipboard.
+  mut copy_after_save : Array[Int]
   // Drive's listing: being read, failed, cut short.
   drive_load : signals::Signal[DriveLoad]
   // Desktop local Drive node (Synchronicity) state projection.
@@ -541,6 +555,7 @@ pub fn SurfaceState::new() -> SurfaceState {
     transfers: signals::signal([]),
     transfers_open: signals::signal(false),
     transfers_dismissed: false,
+    copy_after_save: [],
     drive_load: signals::signal(DriveLoad::{ loading: false, error: "", truncated: false }),
     drive_local: signals::signal(drive_local_off()),
     reads: signals::signal(0),
@@ -680,8 +695,8 @@ pub fn task_link(scheme : String, id : String) -> String {
 
 ///|
 /// A notice said now.
-pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "", said~ : String = "", said_args~ : Array[(String, String)] = [], actions~ : Array[(String, AppAction)] = [], tertiary~ : Array[Int] = [], key~ : String = "", stays~ : Bool = false) -> Unit {
-  let n = Notice::{ serial: self.ui.next(), title, title_zh, detail, tone, said, said_args, actions, tertiary, key, stays }
+pub fn AppModel::say(self : AppModel, title : String, detail~ : String = "", tone~ : NoticeTone = NoticeTone::NoticeInfo, title_zh~ : String = "", said~ : String = "", said_args~ : Array[(String, String)] = [], actions~ : Array[(String, AppAction)] = [], tertiary~ : Array[Int] = [], key~ : String = "", stays~ : Bool = false, said_detail~ : String = "", file_name~ : String = "", progress? : Double) -> Unit {
+  let n = Notice::{ serial: self.ui.next(), title, title_zh, detail, tone, said, said_args, actions, tertiary, key, stays, said_detail, file_name, progress }
   self.ui.notice.set(Some(n))
   let q = signals::untracked(fn() { self.ui.notice_queue.get() }).copy()
   q.push(n)
@@ -841,6 +856,13 @@ fn AppModel::open_transfers(self : AppModel, adding~ : Array[Transfer] = []) -> 
   }
   // (the rows there before the panel opens: it opens on the tab under way)
   ui.transfers_open.set(true)
+}
+
+///|
+/// Whether the download `tid` was made to be copied (`SurfaceAct::CopyDriveFile`): its saved file goes on the clipboard,
+/// said by the copy, never as a download of its own.
+pub fn AppModel::copies_after_save(self : AppModel, tid : Int) -> Bool {
+  self.ui.copy_after_save.contains(tid)
 }
 
 fn AppModel::set_transfer(self : AppModel, id : Int, stage : TransferStage) -> Unit {
@@ -1241,7 +1263,27 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
     }
     SurfaceAct::TransferSaid(id, stage) => {
       self.set_transfer(id, stage)
+      if ui.copy_after_save.contains(id) {
+        match stage {
+          TransferStage::Moved(at) if at != "" =>
+            match find_transfer(signals::untracked(fn() { ui.transfers.get() }), id) {
+              Some(t) => return [Effect::Surface(SurfaceFx::CopyFiles([at], t.name))]
+              None => ()
+            }
+          _ => ()
+        }
+      }
       none
+    }
+    SurfaceAct::CopyDriveFile(fid) => {
+      let out = self.surface(SurfaceAct::DownloadFile(fid))
+      for e in out {
+        match e {
+          Effect::Surface(SurfaceFx::SaveFile(tid, _, _)) => ui.copy_after_save.push(tid)
+          _ => ()
+        }
+      }
+      out
     }
     SurfaceAct::ClearTransfers => {
       let keep : Array[Transfer] = []
@@ -1799,4 +1841,145 @@ fn starts_with_scheme(s : String) -> Bool {
     i += 1
   }
   false
+}
+
+// --- A download of several files as one folder (transfers.ts `planBatchDownload`, downloads.ts) --------------------
+
+// (a download's name's longest in UTF-8 bytes, and the longest extension kept as it is cut: downloads.ts
+// `MAX_FILE_NAME_BYTES`; the folders a file is under, at most: `MAX_RELATIVE_DIR_SEGMENTS`)
+let download_name_max : Int = 200
+
+let download_ext_max : Int = 16
+
+let download_dirs_max : Int = 32
+
+// (a name Windows keeps for a device, whatever follows its stem: `CON`, `NUL.txt`, `COM1`, `LPT9 .log`)
+fn download_device_name(name : String) -> Bool {
+  let mut i = 0
+  while i < name.length() && name.code_unit_at(i) != 0x20 && name.code_unit_at(i) != 0x2E {
+    i += 1
+  }
+  let stem = ascii_lower(name.slice(0, i).to_string())
+  if ["con", "prn", "aux", "nul", "conin$", "conout$"].contains(stem) {
+    return true
+  }
+  if !stem.starts_with("com") && !stem.starts_with("lpt") {
+    return false
+  }
+  ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"].contains(stem.slice(3, stem.length()).to_string())
+}
+
+///|
+/// A file's or a folder's name made safe to write where downloads go (downloads.ts `sanitizeDownloadFileName`):
+/// control characters dropped, a path's separators (`/`, `\`, `:`) a space, what Windows refuses in a name
+/// (`*?"<>|`) `_`, the dots and spaces at its ends trimmed (so `..` is nothing), a Windows device name (`CON`, `COM1`)
+/// led by `_`, cut to 200 UTF-8 bytes between whole characters keeping its extension; nothing left: `download`.
+pub fn download_safe_name(name : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c < 0x20 || c == 0x7F {
+      continue
+    }
+    if c == 0x2F || c == 0x5C || c == 0x3A {
+      sb.write_string(" ")
+    } else if c == 0x2A || c == 0x3F || c == 0x22 || c == 0x3C || c == 0x3E || c == 0x7C {
+      sb.write_string("_")
+    } else {
+      sb.write_string(name.slice(i, i + 1))
+    }
+  }
+  let t = sb.to_string().trim(" .").to_string()
+  if t == "" {
+    return "download"
+  }
+  let fitted = if t.length() <= download_name_max {
+    t
+  } else {
+    let mut dot = -1
+    for i in 0..<t.length() {
+      if t.code_unit_at(i) == 0x2E {
+        dot = i
+      }
+    }
+    let ext = if dot > 0 && t.length() - dot <= download_ext_max { t.slice(dot, t.length()).to_string() } else { "" }
+    let mut end = download_name_max - ext.length()
+    while end > 0 && (t.code_unit_at(end) & 0xC0) == 0x80 {
+      end -= 1
+    }
+    let head = t.slice(0, end).to_string().trim(" .").to_string()
+    (if head == "" { "download" } else { head }) + ext
+  }
+  if download_device_name(fitted) { "_" + fitted } else { fitted }
+}
+
+///|
+/// The folders a downloaded file is written under, each made safe (downloads.ts `sanitizeDownloadRelativeDir`): an
+/// empty part, `.` and `..` dropped (never a way up out of where downloads go), at most 32 of them.
+pub fn download_safe_dirs(dirs : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for d in dirs {
+    if out.length() >= download_dirs_max {
+      break
+    }
+    if d == "" || d == "." || d == ".." {
+      continue
+    }
+    out.push(download_safe_name(d))
+  }
+  out
+}
+
+///|
+/// Where each file of a download of several files goes in the one folder made for it (transfers.ts
+/// `planBatchDownload`): each file's folders read from the folder open (`base`); where every file is under one same
+/// folder there (a folder picked whole), that folder is the download's own, never nested in another; else the
+/// download's folder is `root` (the folder open's name or the space's; that of `base`, then "Drive", where it is
+/// blank) with each file's folders kept under it. The folder's name and each file's folders under it (in `files`'
+/// order), all made safe (`download_safe_name`, `download_safe_dirs`).
+pub fn plan_batch_download(files : Array[DriveFile], base : Array[String], root : String) -> (String, Array[Array[String]]) {
+  let rels : Array[Array[String]] = []
+  for f in files {
+    let mut under = f.path.length() >= base.length()
+    if under {
+      for i in 0..<base.length() {
+        if f.path[i] != base[i] {
+          under = false
+          break
+        }
+      }
+    }
+    let rel : Array[String] = []
+    let from = if under { base.length() } else { 0 }
+    for i in from..<f.path.length() {
+      rel.push(f.path[i])
+    }
+    rels.push(rel)
+  }
+  let mut top = ""
+  let mut one = rels.length() > 0
+  for r in rels {
+    if r.length() == 0 || (top != "" && r[0] != top) {
+      one = false
+      break
+    }
+    top = r[0]
+  }
+  let subs : Array[Array[String]] = []
+  if one {
+    for r in rels {
+      let rest : Array[String] = []
+      for i in 1..<r.length() {
+        rest.push(r[i])
+      }
+      subs.push(download_safe_dirs(rest))
+    }
+    return (download_safe_name(top), subs)
+  }
+  for r in rels {
+    subs.push(download_safe_dirs(r))
+  }
+  let named = root.trim(" ").to_string()
+  let folder = if named != "" { named } else if base.length() > 0 { base[base.length() - 1] } else { "Drive" }
+  (download_safe_name(folder), subs)
 }

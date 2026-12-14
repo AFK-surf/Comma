@@ -1,0 +1,347 @@
+// The Slack channels and people a message can name (the composer's `@` menu), 1:1 with `slack-directory.ts`: those a
+// workspace's Slack grant of this person can see, read when the menu first shows them, one page of each list at a time
+// at Slack's pace, and shown as they come; a complete answer is kept for this account for five minutes, and a later
+// read shows it until the new one is complete, so typing in the menu and opening it again ask Slack nothing. The menu
+// asks again as it is used (`slackDirectory.reread`): that reads only once what is kept ran out. A failed read keeps
+// what was shown and its place for 30 seconds, then goes on from there; after three failures in a row it starts over,
+// since Slack's cursors expire. And who is in one channel (`slack-channel-members.ts`), read while its list is open,
+// page by page, kept five minutes (a failed read keeps what it got for 30 seconds).
+//
+// Bounds: one read in flight per workspace, two requests per 7 s; at most 16 workspaces kept (the least recently
+// shown go first, never the one shown now); one channel's members read at a time, one request a second, at most 32
+// channels kept.
+
+import "comma_protocol"
+import "json"
+
+// (a workspace's directory: what is shown, whether it is a complete answer, the read to go on with (None: nothing is
+// left to read), until when it is kept, and its read under way)
+struct SlackKept {
+  mut channels : Array[comma_protocol::SlackChannel]
+  mut people : Array[comma_protocol::SlackPerson]
+  mut complete : Bool
+  mut progress : Option[SlackProgress]
+  mut expires : Int64
+  mut reading : Bool
+  // (the round's two answers waited on, and whether one of them failed)
+  mut waiting : Int
+  mut failed : Bool
+  // (the read's number: a read let go of (another account) drops its answers)
+  mut epoch : Int
+}
+
+// (how far a read got: each list's rows so far and its next page ("" the first, None read to its end), and its
+// failures in a row)
+struct SlackProgress {
+  channels : Array[comma_protocol::SlackChannel]
+  people : Array[comma_protocol::SlackPerson]
+  mut channels_cursor : Option[String]
+  mut people_cursor : Option[String]
+  mut failures : Int
+}
+
+fn slack_start() -> SlackProgress {
+  SlackProgress::{ channels: [], people: [], channels_cursor: Some(""), people_cursor: Some(""), failures: 0 }
+}
+
+// (a channel's members: who so far, until when kept, whether a read is under way, its next page)
+struct SlackMembersKept {
+  members : Array[String]
+  mut expires : Int64
+  mut reading : Bool
+  mut cursor : String
+}
+
+///|
+/// The directory of workspace `ws` as the menu shows it now (channels the person joined first, then by name; people
+/// by name); None while nothing of it is here.
+pub fn Core::slack_directory(self : Core, ws : String) -> Option[(Array[comma_protocol::SlackChannel], Array[comma_protocol::SlackPerson])] {
+  match self.chatx.slack.get(ws) {
+    Some(k) => if k.channels.length() + k.people.length() > 0 || k.complete { Some((k.channels, k.people)) } else { None }
+    None => None
+  }
+}
+
+///|
+/// Who is in channel `channel` of workspace `ws`, by Slack user id, as read so far; None while nothing is.
+pub fn Core::slack_members(self : Core, ws : String, channel : String) -> Option[Array[String]] {
+  match self.chatx.slack_members.get(ws + " " + channel) {
+    Some(k) => Some(k.members)
+    None => None
+  }
+}
+
+// The menu shows the directory of `ws` (first, or again as it is used): read where what is kept ran out and no read
+// is under way; shown, it goes to the back of the line.
+fn Core::slack_directory_shown(self : Core, ws : String) -> Unit {
+  if ws == "" {
+    return
+  }
+  let x = self.chatx
+  x.slack_shown = ws
+  match x.slack.get(ws) {
+    Some(k) => {
+      x.slack_order = slack_without(x.slack_order, ws)
+      x.slack_order.push(ws)
+      if k.expires > self.now || k.reading {
+        return
+      }
+      self.slack_round(ws)
+    }
+    None => {
+      x.slack.set(ws, SlackKept::{ channels: [], people: [], complete: false, progress: None, expires: 0L, reading: false, waiting: 0, failed: false, epoch: 0 })
+      x.slack_order.push(ws)
+      self.slack_evict()
+      self.slack_round(ws)
+    }
+  }
+}
+
+fn slack_without(xs : Array[String], v : String) -> Array[String] {
+  let out : Array[String] = []
+  for x in xs {
+    if x != v {
+      out.push(x)
+    }
+  }
+  out
+}
+
+// (one round of the read of `ws`: the next page of each list not read to its end, both asked at once)
+fn Core::slack_round(self : Core, ws : String) -> Unit {
+  let x = self.chatx
+  let k = match x.slack.get(ws) {
+    Some(k) => k
+    None => return
+  }
+  let p = match k.progress {
+    Some(p) => p
+    None => {
+      let p = slack_start()
+      k.progress = Some(p)
+      p
+    }
+  }
+  k.reading = true
+  k.waiting = 0
+  k.failed = false
+  match p.channels_cursor {
+    Some(c) =>
+      if self.chatx_json("GET", comma_protocol::slack_list_path(ws, "channels", c), None, ChatXReq::SlackPage(ws, true, k.epoch)) {
+        k.waiting += 1
+      }
+    None => ()
+  }
+  match p.people_cursor {
+    Some(c) =>
+      if self.chatx_json("GET", comma_protocol::slack_list_path(ws, "people", c), None, ChatXReq::SlackPage(ws, false, k.epoch)) {
+        k.waiting += 1
+      }
+    None => ()
+  }
+  if k.waiting == 0 {
+    // (no session to ask with: nothing read, asked again as the menu is used)
+    k.reading = false
+  }
+  self.bump_chatx()
+}
+
+// (a page of `ws`'s list (`channels`) answered: its rows kept and its next cursor; the round over once both are, the
+// next one after Slack's pace or the read done, kept or failed)
+fn Core::on_slack_page(self : Core, ws : String, channels : Bool, epoch : Int, r : Result[json::Json, (String, Int)]) -> Unit {
+  let x = self.chatx
+  let k = match x.slack.get(ws) {
+    Some(k) if k.epoch == epoch && k.reading => k
+    _ => return
+  }
+  let p = match k.progress {
+    Some(p) => p
+    None => return
+  }
+  k.waiting -= 1
+  match r {
+    Ok(v) =>
+      if channels {
+        match comma_protocol::slack_channel_page(v, "$") {
+          Ok(page) => {
+            for c in page.data {
+              p.channels.push(c)
+            }
+            p.channels_cursor = page.next_cursor
+          }
+          Err(_) => k.failed = true
+        }
+      } else {
+        match comma_protocol::slack_person_page(v, "$") {
+          Ok(page) => {
+            for c in page.data {
+              p.people.push(c)
+            }
+            p.people_cursor = page.next_cursor
+          }
+          Err(_) => k.failed = true
+        }
+      }
+    Err(_) => k.failed = true
+  }
+  if k.waiting > 0 {
+    return
+  }
+  k.reading = false
+  if k.failed {
+    p.failures += 1
+    // (kept 30 s; after three failures in a row it starts over)
+    k.expires = self.now + comma_protocol::SLACK_FAILED_KEEP_MS
+    k.progress = if p.failures < comma_protocol::SLACK_MAX_FAILURES { Some(p) } else { None }
+    if !k.complete {
+      let (cs, ps) = comma_protocol::slack_directory_order(p.channels, p.people)
+      k.channels = cs
+      k.people = ps
+    }
+    return
+  }
+  p.failures = 0
+  let done = p.channels_cursor is None && p.people_cursor is None
+  // (a complete answer stays shown until the new one is complete; otherwise the lists grow as they come)
+  if done || !k.complete {
+    let (cs, ps) = comma_protocol::slack_directory_order(p.channels, p.people)
+    k.channels = cs
+    k.people = ps
+  }
+  if done {
+    k.complete = true
+    k.progress = None
+    k.expires = self.now + comma_protocol::SLACK_DIRECTORY_KEEP_MS
+    return
+  }
+  k.expires = 0L
+  k.reading = true
+  let _ = self.set_timer(Timer::SlackPace(ws, epoch), comma_protocol::SLACK_DIRECTORY_PACE_MS)
+}
+
+// (Slack's pace waited: the read of `ws` goes on where it is still the same read)
+fn Core::on_slack_pace(self : Core, ws : String, epoch : Int) -> Unit {
+  match self.chatx.slack.get(ws) {
+    Some(k) if k.epoch == epoch && k.reading && k.waiting == 0 => self.slack_round(ws)
+    _ => ()
+  }
+}
+
+// (beyond 16 kept, the least recently shown go first, never the one shown now)
+fn Core::slack_evict(self : Core) -> Unit {
+  let x = self.chatx
+  while x.slack_order.length() > comma_protocol::SLACK_DIRECTORY_MAX_KEPT {
+    let mut gone = -1
+    for i, ws in x.slack_order {
+      if ws != x.slack_shown {
+        gone = i
+        break
+      }
+    }
+    if gone < 0 {
+      return
+    }
+    let ws = x.slack_order[gone]
+    x.slack.remove(ws)
+    x.slack_order.remove(gone) |> ignore
+  }
+}
+
+// The list of channel `channel` of `ws` open ("" none open): read where what is kept ran out.
+fn Core::slack_members_shown(self : Core, ws : String, channel : String) -> Unit {
+  let x = self.chatx
+  x.slack_channel = if channel == "" { "" } else { ws + " " + channel }
+  if channel == "" || ws == "" {
+    return
+  }
+  let key = ws + " " + channel
+  match x.slack_members.get(key) {
+    Some(k) => {
+      x.slack_members_order = slack_without(x.slack_members_order, key)
+      x.slack_members_order.push(key)
+      if k.expires > self.now || k.reading {
+        return
+      }
+      k.members.clear()
+      k.cursor = ""
+      self.slack_members_page(ws, channel)
+    }
+    None => {
+      x.slack_members.set(key, SlackMembersKept::{ members: [], expires: 0L, reading: false, cursor: "" })
+      x.slack_members_order.push(key)
+      while x.slack_members_order.length() > comma_protocol::SLACK_MEMBERS_MAX_KEPT {
+        let mut gone = -1
+        for i, kk in x.slack_members_order {
+          if kk != x.slack_channel {
+            gone = i
+            break
+          }
+        }
+        if gone < 0 {
+          break
+        }
+        x.slack_members.remove(x.slack_members_order[gone])
+        x.slack_members_order.remove(gone) |> ignore
+      }
+      self.slack_members_page(ws, channel)
+    }
+  }
+}
+
+fn Core::slack_members_page(self : Core, ws : String, channel : String) -> Unit {
+  let key = ws + " " + channel
+  match self.chatx.slack_members.get(key) {
+    Some(k) => {
+      k.reading = self.chatx_json("GET", comma_protocol::slack_members_path(ws, channel, k.cursor), None, ChatXReq::SlackMembers(ws, channel))
+      self.bump_chatx()
+    }
+    None => ()
+  }
+}
+
+fn Core::on_slack_members(self : Core, ws : String, channel : String, r : Result[json::Json, (String, Int)]) -> Unit {
+  let key = ws + " " + channel
+  let k = match self.chatx.slack_members.get(key) {
+    Some(k) if k.reading => k
+    _ => return
+  }
+  k.reading = false
+  let page = match r {
+    Ok(v) => comma_protocol::slack_member_page(v, "$")
+    Err(_) => Err(comma_protocol::DecodeError::new("$", "failed"))
+  }
+  match page {
+    Ok(pg) => {
+      for id in pg.data {
+        k.members.push(id)
+      }
+      match pg.next_cursor {
+        None => k.expires = self.now + comma_protocol::SLACK_MEMBERS_KEEP_MS
+        Some(c) => {
+          k.cursor = c
+          k.expires = 0L
+          // (the next page a second later, while the channel's list is still open)
+          if self.chatx.slack_channel == key {
+            k.reading = true
+            let _ = self.set_timer(Timer::SlackMembersPace(ws, channel), comma_protocol::SLACK_MEMBERS_PACE_MS)
+          }
+        }
+      }
+    }
+    Err(_) => k.expires = self.now + comma_protocol::SLACK_FAILED_KEEP_MS
+  }
+}
+
+fn Core::on_slack_members_pace(self : Core, ws : String, channel : String) -> Unit {
+  let key = ws + " " + channel
+  match self.chatx.slack_members.get(key) {
+    Some(k) if k.reading => {
+      if self.chatx.slack_channel != key {
+        k.reading = false
+        return
+      }
+      self.slack_members_page(ws, channel)
+    }
+    _ => ()
+  }
+}

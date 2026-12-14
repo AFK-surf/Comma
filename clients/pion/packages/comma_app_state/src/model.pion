@@ -279,6 +279,8 @@ pub enum Effect {
   WatchCreditWarning(Bool)
   // What the Mac apps ask of the host (mac_apps.pion).
   MacApps(MacAppsFx)
+  // What Blender asks of the host and the bridge (blender.pion).
+  Blender(BlenderFx)
   // What nearby and AirDrop ask of the desktop host (nearby_state.pion).
   Nearby(NearbyFx)
   // What Quick Chat asks of the core and desktop host (quick_chat.pion).
@@ -304,6 +306,9 @@ pub enum AppAction {
   // analytics' `billing_entry`); OpenSettings(UsageBilling) alone is from Settings itself.
   OpenBilling(String)
   CloseSettings
+  // A command of the desktop's application menu chosen (its id, application-menu.ts `ApplicationMenuCommand`): New Task
+  // as its shortcut does, the others as the palette runs them, each only while it is enabled (`palette_menus`).
+  AppMenu(String)
   Key(KeyPress, Double, Bool)
   // A shortcut's Clear pressed while its keys are recorded (Settings › Keyboard shortcuts).
   ClearShortcut(String)
@@ -500,6 +505,8 @@ pub enum AppAction {
   ReloadPlugins
   // The Mac apps plugin of Comma on a Mac (mac_apps.pion).
   MacApps(MacAppsAct)
+  // Blender on this computer (blender.pion).
+  Blender(BlenderAct)
   // Nearby and AirDrop as the desktop host says them, and the pages' asks (nearby_state.pion).
   Nearby(NearbyAct)
   // Quick Chat overlay state and actions (quick_chat.pion).
@@ -524,6 +531,9 @@ pub enum AppAction {
   NewTaskKind(String)
   NewTaskRecipient(String, String)
   NewTaskPerson(String, String)
+  // Settings › General › `/new-task`'s editor of the choices it remembers shown (it holds the draft as its card does,
+  // from what is remembered, and each pick is remembered at once) or let go (new_task.pion `new_task_choices_for`).
+  NewTaskChoices(Bool)
   NewTaskModel(String)
   // The cloud model and reasoning effort chosen (`id`, `effort`: "" = model default).
   NewTaskModelEffort(String, String)
@@ -595,6 +605,8 @@ pub enum AppAction {
   OauthHandleCaptured(String)
   // The core's remaining capabilities and the app's lifecycles (more_state.pion).
   More(MoreAct)
+  // A person's edits of a chat's document (document_versions.pion).
+  DocEdit(DocEditAct)
   // Chat rich cards, staged selection quotes, and quota reminders (chat_rich_cards.pion).
   Rich(RichCardAct)
   // Remote Agent Browser (agent_browser.pion).
@@ -639,6 +651,10 @@ let app_model_seq : signals::Ref[Int] = signals::ref_new(0)
 pub struct AppModel {
   pub id : Int
   pub mut pending_send_files : Option[(String, String, Array[(String, String)])]
+  // A person's edits of documents as this session saved them (None: as the device kept them, `doc_edits_pref`), and the
+  // versions whose edits went with a message of a thread, until it is in or let go (document_versions.pion).
+  doc_edits_held : signals::Signal[Option[Array[DocEdit]]]
+  mut doc_carried : Array[(String, String)]
   attachment_order : Map[String, Int]
   mut attachment_order_seq : Int
   route : signals::Signal[Route]
@@ -761,7 +777,12 @@ pub struct AppModel {
   settings_net : signals::Signal[SettingsNet]
   // Settings › Devices as the core read it (devices_state.pion).
   devices : signals::Signal[DevicesFeed]
+  // Add device's Bluetooth setup of a Comma device (device_setup.pion).
+  device_setup : signals::Signal[DeviceSetupFeed]
   local_models : signals::Signal[LocalModelsFeed]
+  // Settings › Proactive suggestions: what this Mac's suggestions report, as the desktop's host said it last
+  // (proactivity_settings.pion).
+  proactivity : signals::Signal[ProactivityRuntime]
   // This computer's data not yet this app's this launch, as the desktop's host said it (local_hold.pion): the station's
   // code and Drive's ("" each that runs), and when the host said it, as it writes it.
   local_hold : signals::Signal[(String, String, String)]
@@ -819,6 +840,13 @@ pub struct AppModel {
   new_task_roster : signals::Signal[Option[Array[(String, Bool)]]]
   new_task_devices_known : signals::Signal[Bool]
   new_task_kept : signals::Signal[Option[NewTaskKept]]
+  // Draft key for which a remembered place has settled and still holds ("" until `NewTaskRestore` settles, or when
+  // a remembered place fell back to another machine or cloud, preventing `/new-task` card auto-submit).
+  pub new_task_remembered_place_holds_for : signals::Signal[String]
+  // The station auto-picked by default in a personal workspace ("" when user-selected or remembered online), and
+  // stations already tried and found to have no runnable profiles during this New task window.
+  mut new_task_auto_computer : String
+  new_task_exhausted_auto : Array[String]
   // The computer's runs the window shows, and the one chosen ("" its first).
   new_task_computer : signals::Signal[NewTaskComputerRuns]
   new_task_computer_pick : signals::Signal[String]
@@ -836,6 +864,12 @@ pub struct AppModel {
   new_task_pending : signals::Signal[Array[NewTaskPending]]
   new_task_sandbox_run : signals::Signal[String]
   mut new_task_stays : Bool
+  // The Agent request card (`rq:<request>`) the draft is the choices of ("" the window's own), each Task a card asked
+  // for (its key, the card, task | request | together, where or whom, the model), and the cards whose remembered
+  // choices made their Task by themselves (`autoCreatedRequests`).
+  new_task_for : signals::Signal[String]
+  mut new_task_asks : Array[(String, String, String, String, String)]
+  mut new_task_auto : Array[String]
   // The station chosen per device (device, station), the least recently chosen first.
   station_choices : Array[(String, String)]
   mut oauth_held : Option[String]
@@ -843,6 +877,8 @@ pub struct AppModel {
   more : MoreState
   // The Mac apps plugin of Comma on a Mac (mac_apps.pion).
   mac : MacAppsModel
+  // Blender on this computer (blender.pion).
+  blender : BlenderModel
   // Nearby and AirDrop (nearby_state.pion).
   nearby : NearbyModel
   // Kept accounts on this device (`(user_id, email)`), available even while signed out on the login screen.
@@ -911,6 +947,8 @@ pub fn AppModel::new(
   let m = AppModel::{
     id: app_model_seq.v,
     pending_send_files: None,
+    doc_edits_held: signals::signal(None),
+    doc_carried: [],
     attachment_order: Map::new(),
     attachment_order_seq: 0,
     route: signals::signal(route),
@@ -1000,7 +1038,9 @@ pub fn AppModel::new(
     settings_feed: signals::signal(settings_feed_empty),
     settings_net: signals::signal(settings_net_empty),
     devices: signals::signal(devices_feed_empty),
+    device_setup: signals::signal(device_setup_empty),
     local_models: signals::signal(local_models_feed_empty),
+    proactivity: signals::signal(proactivity_runtime_none),
     local_hold: signals::signal(("", "", "")),
     prefs: signals::signal([]),
     pref_by: Map::new(),
@@ -1038,6 +1078,9 @@ pub fn AppModel::new(
     new_task_roster: signals::signal(None),
     new_task_devices_known: signals::signal(false),
     new_task_kept: signals::signal(None),
+    new_task_remembered_place_holds_for: signals::signal(""),
+    new_task_auto_computer: "",
+    new_task_exhausted_auto: [],
     new_task_computer: signals::signal(new_task_computer_none),
     new_task_computer_pick: signals::signal(""),
     new_task_computer_devices: signals::signal([]),
@@ -1048,11 +1091,15 @@ pub fn AppModel::new(
     new_task_pending: signals::signal([]),
     new_task_sandbox_run: signals::signal(""),
     new_task_stays: false,
+    new_task_for: signals::signal(""),
+    new_task_asks: [],
+    new_task_auto: [],
     station_choices: [],
     oauth_held: None,
     thread_titles: signals::signal([]),
     more: MoreState::new(),
     mac: MacAppsModel::new(),
+    blender: BlenderModel::new(),
     nearby: NearbyModel::new(),
     kept_accounts: signals::signal([]),
     switching_account: signals::signal(""),
@@ -1268,6 +1315,31 @@ fn AppModel::palette_let_go(self : AppModel, words : String) -> Array[Effect] {
 }
 
 ///|
+/// The shortcuts the application menu enables now (useAppProductShortcutListener's `useApplicationMenu` items): none
+/// signed out (the menu's items come from the signed-in shell); a guest's Session none of Search, New Task, the right
+/// sidebar or the floating Comma chat (`guestUnavailableShortcutIds`); Back and Forward while there is somewhere to go.
+pub fn AppModel::menu_shortcuts(self : AppModel) -> Array[Shortcut] {
+  let out : Array[Shortcut] = []
+  if self.route.get() == Route::Login {
+    return out
+  }
+  let guest = self.more.guest_session.get()
+  for s in shortcuts() {
+    let on = match s {
+      Shortcut::GoSearch | Shortcut::NewTask | Shortcut::ToggleRightSidebar | Shortcut::ToggleCommaChat => !guest
+      // (the history moves with the route: read with it, so the menu follows)
+      Shortcut::HistoryBack => self.can_back()
+      Shortcut::HistoryForward => self.can_forward()
+      _ => true
+    }
+    if on {
+      out.push(s)
+    }
+  }
+  out
+}
+
+///|
 /// The application menu's commands enabled now, in the palette's order (useEnabledApplicationMenuCommands): none
 /// where the host has no application menu (`app_menu`: the desktop app's). Each as its owner enables it: Check for
 /// Updates while no check is under way (AutomaticUpdates); the recorder's by its state (MeetingRecorderHost); Upload
@@ -1304,6 +1376,16 @@ pub fn AppModel::palette_menus(self : AppModel) -> Array[MenuCommand] {
     }
   }
   out
+}
+
+// (Settings › Voice left, for another category or Settings closed: the sample playing stops, as the page's unmounting
+// stops it (useVoicePreview.ts))
+fn AppModel::voice_sample_left(self : AppModel, to : Option[SettingsTab]) -> Array[Effect] {
+  if to != Some(SettingsTab::Voice) && signals::untracked(fn() { self.more.voice_sample.get() }) == VoiceSample::SamplePlaying {
+    [Effect::Settings(SettingsCmd::VoiceSampleStop)]
+  } else {
+    []
+  }
 }
 
 // (a menu command run as choosing it in the menu does: its owner's action)
@@ -1513,6 +1595,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       if resolved == SettingsTab::About && signals::untracked(fn() { self.can(web_sign_in) }) {
         resolved = SettingsTab::General
       }
+      // (AppSettingsRoute.tsx: a guest's session opens only its own categories, any other link lands on General)
+      if signals::untracked(fn() { self.more.guest_session.get() }) && !guest_settings_tab(resolved) {
+        resolved = SettingsTab::General
+      }
       if resolved == SettingsTab::CondensedWorkspace && !signals::untracked(fn() { self.condensed_workspace_visible() }) {
         resolved = SettingsTab::General
       }
@@ -1520,12 +1606,28 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         resolved = SettingsTab::General
       }
       self.settings.set(Some(resolved))
-      none
+      // (General's editor of `/new-task`'s choices lets the draft go with its page)
+      if resolved != SettingsTab::General {
+        let _ = self.new_task_choices(false)
+      }
+      self.voice_sample_left(Some(resolved))
     }
+    AppAction::AppMenu(id) =>
+      match shortcut_of_slug(id) {
+        // (a shortcut's command (useAppProductShortcutListener's `useApplicationMenu` items): run as its keys run it,
+        // only while the menu enables it)
+        Some(s) => if signals::untracked(fn() { self.menu_shortcuts() }).contains(s) { shortcut_effect(self, s) } else { none }
+        None =>
+          match menu_command_of(id) {
+            Some(c) if signals::untracked(fn() { self.palette_menus() }).contains(c) => self.run_menu_command(c)
+            _ => none
+          }
+      }
     AppAction::CloseSettings => {
       self.settings.set(None)
       self.settings_dialog.set(SettingsDialog::NoDialog)
-      none
+      let _ = self.new_task_choices(false)
+      self.voice_sample_left(None)
     }
     AppAction::Settings(sa) => {
       let fx = self.apply_settings(sa)
@@ -1636,9 +1738,11 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::ToggleRightSidebar => {
       let opening = !signals::untracked(fn() { self.right_sidebar_open.get() })
-      // (ChatSidebarContext.tsx `toggleActive`: a host with nothing in its sidebar yet opens on a blank browser page,
-      // its New tab with the address bar, not on nothing open)
-      let fx = if opening && self.sidebar_now().panel == SidebarPanel::PanelEmpty {
+      // (ChatSidebarContext.tsx `toggleActive`: a host with no sidebar session yet opens on a blank browser page, its New
+      // tab with the address bar (a Task's too: not its Context report, which is no session of its own), and so does one
+      // with nothing open)
+      let now = self.sidebar_now()
+      let fx = if opening && (now.panel == SidebarPanel::PanelEmpty || (now.items.length() == 0 && !self.sidebar_has_session())) {
         self.surface(SurfaceAct::OpenBrowserTab(""))
       } else {
         []
@@ -2191,6 +2295,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.account.set(a)
       none
     }
+    AppAction::DocEdit(d) => self.apply_doc_edit(d)
     AppAction::SendsMade(n) => {
       if signals::untracked(fn() { self.sends_made.get() }) != n {
         self.sends_made.set(n)
@@ -2389,10 +2494,11 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
             Some(h) =>
               if h.message != "" && words != "" {
                 let _ = self.apply_more(MoreAct::SearchOpen(id))
-                self.more.search_reveal.set(h.message)
                 for x in self.apply_more(MoreAct::SearchType(words)) {
                   more.push(x)
                 }
+                // (after the words, which let go of any Message shown before: the find's search answers after this)
+                self.more.search_reveal.set(h.message)
               }
             None => ()
           }
@@ -2591,6 +2697,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     // (the plugin stays where it is until the server answers: the host says what it is at, then lists it as it is)
     // (the Mac apps are the Mac's own: PluginsRoute.tsx `mutatePlugin`)
     AppAction::SetPlugin(id, on, ws) if id == mac_apps_plugin_id => self.mac_apps(if on { MacAppsAct::MacInstall } else { MacAppsAct::MacUninstall(ws) })
+    // (Blender on a computer that serves it: installed for this computer's device, Blender.tsx `install`)
+    AppAction::SetPlugin(id, true, ws) if id == blender_plugin_id && signals::untracked(fn() { self.blender.available() }) =>
+      if signals::untracked(fn() { self.plugins_feed.get() }).pending(id) { none } else { self.blender_act(BlenderAct::BlenderInstall(ws)) }
     AppAction::SetPlugin(id, on, ws) =>
       if signals::untracked(fn() { self.plugins_feed.get() }).pending(id) {
         none
@@ -2756,6 +2865,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
           self.say("", said="home_workspace_preparing", actions=retry, key=home_resolution_notice)
         } else if status == "failed" {
           self.say("", said="chat_unavailable", tone=NoticeTone::NoticeFailed, actions=retry, key=home_resolution_notice)
+        } else if status == "hidden" {
+          // (no workspace to hold Home's chat: `home_no_workspace`, with Retry)
+          self.say("", said="home_no_workspace", tone=NoticeTone::NoticeFailed, actions=retry, key=home_resolution_notice)
+        } else if status == "unauthorized" {
+          // (the account may not read it: said until another notice takes its place (`duration: Infinity`), no Retry)
+          self.say("", said="chat_unauthorized", tone=NoticeTone::NoticeFailed, key=home_resolution_notice, stays=true)
         }
       }
       none
@@ -2861,13 +2976,17 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     // (the catalog's read is the channels' too)
     AppAction::ReloadPlugins => [Effect::RefreshChannels]
     AppAction::MacApps(x) => self.mac_apps(x)
+    AppAction::Blender(x) => self.blender_act(x)
     AppAction::Nearby(x) => self.nearby_act(x)
     AppAction::AppsLoaded(xs) => {
       self.apps.set(xs)
       none
     }
     AppAction::OpenNewTask => {
-      // (signed in only; one already open stays as it is)
+      // (a chat card's choices give the draft up to the window; signed in only; a window already open stays as it is)
+      if signals::untracked(fn() { self.new_task_for.get() }) != "" {
+        let _ = self.apply(AppAction::CloseNewTask)
+      }
       if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn || signals::untracked(fn() { self.new_task.get() }) != None {
         return none
       }
@@ -2888,6 +3007,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }))
       self.new_task_open.set(true)
       self.new_task_kept.set(None)
+      self.new_task_remembered_place_holds_for.set("")
+      self.new_task_computer.set(new_task_computer_none)
+      self.new_task_auto_computer = ""
+      self.new_task_exhausted_auto.clear()
       none
     }
     AppAction::OpenCollaborationTask(workspace, person_id, person_name) => {
@@ -2914,7 +3037,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::CloseNewTask => {
       self.new_task.set(None)
+      self.new_task_for.set("")
       self.new_task_kept.set(None)
+      self.new_task_remembered_place_holds_for.set("")
+      self.new_task_computer.set(new_task_computer_none)
+      self.new_task_auto_computer = ""
+      self.new_task_exhausted_auto.clear()
       self.new_task_open.set(false)
       // (its files go with the window)
       self.let_go_new_task_files()
@@ -2932,7 +3060,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::NewTaskSubmit => self.submit_new_task()
     AppAction::NewTaskStarted(key, conv) => self.new_task_made(key, conv)
     AppAction::NewTaskFailed(key, why) => self.new_task_refused(key, why)
-    AppAction::NewTaskKind(_) | AppAction::NewTaskRecipient(_, _) | AppAction::NewTaskPerson(_, _) | AppAction::NewTaskModel(_) |
+    AppAction::NewTaskChoices(on) => self.new_task_choices(on)
+    AppAction::NewTaskKind(_) | AppAction::NewTaskRecipient(_, _) | AppAction::NewTaskPerson(_, _) => self.new_task_pick(a)
+    AppAction::NewTaskModel(_) |
     AppAction::NewTaskModelEffort(_, _) | AppAction::NewTaskStillfailModel(_, _) | AppAction::NewTaskModelsLoaded(_) | AppAction::NewTaskModelsLoading(_) | AppAction::NewTaskRestore(_, _) | AppAction::NewTaskStillfailRunsRestore(_) | AppAction::NewTaskRetry(_) | AppAction::NewTaskEdit(_) =>
     self.new_task_act(a)
     AppAction::Surface(sa) => self.surface(sa)
@@ -3317,6 +3447,10 @@ fn AppModel::ask(self : AppModel, act : AskAct) -> Array[Effect] {
         AskKind::AskPlugin(plugin, workspace) => [Effect::Ask(AskFx::CancelInstall(plugin, workspace))]
         _ => none
       }
+    AskAct::AskTaskBind(a) => if open(a) { self.bind_task_card(a) } else { none }
+    AskAct::AskTaskRelease(id) => self.release_task_card(id)
+    AskAct::AskTaskCreate(a, target, model, remember) => if open(a) && !a.busy { self.create_from_card(a, target, model, remember) } else { none }
+    AskAct::AskImSend(a, approved, trust) => self.decide_personal_im(a, approved, trust, now)
   }
 }
 

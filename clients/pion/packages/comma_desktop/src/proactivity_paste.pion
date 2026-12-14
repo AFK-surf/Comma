@@ -808,6 +808,13 @@ pub fn ProactivityGovernance::record_shown(self : ProactivityGovernance, now_ms 
 }
 
 ///|
+/// Today's suggestions shown and the day's limit (`stats`'s `shownCount`, `dailyShowLimit`).
+pub fn ProactivityGovernance::shown_stats(self : ProactivityGovernance, now_ms : Int64) -> (Int, Int) {
+  self.roll_day(now_ms)
+  (self.shown_today, DAILY_SHOW_LIMIT)
+}
+
+///|
 pub fn ProactivityGovernance::take_t1_call(self : ProactivityGovernance, now_ms : Int64) -> Bool {
   self.roll_day(now_ms)
   if self.t1_today >= DAILY_T1_LIMIT {

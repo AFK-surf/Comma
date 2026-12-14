@@ -40,6 +40,7 @@ fn nt_task(
     pull_request: None,
     runs_on: None,
     station_host: None,
+    run_started_at: None,
   }
 }
 

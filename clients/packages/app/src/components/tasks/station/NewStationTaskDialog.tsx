@@ -23,7 +23,8 @@ import {
   DialogShortcutIcon,
   dialogComposeShell,
 } from "@comma/ui/components/dialog";
-import { Button } from "@comma/ui/components/Button";
+import { Button, CloseButton } from "@comma/ui/components/Button";
+import { Checkbox } from "@comma/ui/components/checkbox";
 import type { DropdownItem } from "@comma/ui/components/dropdown";
 import {
   BranchIcon,
@@ -34,7 +35,6 @@ import {
   LoadingCircleIcon,
   MacbookIcon,
   PaperclipIcon,
-  XIcon,
 } from "@comma/ui/components/icons";
 import {
   Menu,
@@ -55,6 +55,7 @@ import { useNavigate } from "@tanstack/react-router";
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useId,
   useMemo,
   useRef,
@@ -91,6 +92,7 @@ import { openTaskTarget } from "../openTaskTarget";
 import {
   readNewTaskChoice,
   updateNewTaskChoice,
+  useNewTaskChoice,
   type NewTaskChoice,
 } from "./newTaskChoice";
 import { CodingRepoPicker, codingRepoKey as repoKey } from "./CodingRepoPicker";
@@ -99,7 +101,10 @@ import { RequestPersonAvatar } from "../RequestPersonAvatar";
 import { useWorkspaceCapabilityInScope, usePeopleEnabled } from "../../activeWorkspace";
 import { startFailure } from "../../people/startFailure";
 import { useCommaSettingsOverlay } from "../../settingsOverlay";
+import { useOptionalCommaClientSettingsOwner } from "../../commaClientSettings";
+import { AgentCard, AgentCardFoot } from "../../chat/agent-card/AgentCard";
 import { deviceShortId } from "../../devices/deviceShortId";
+import { SelectField, SelectFieldTrigger } from "./SelectField";
 import { swarmRequestFailure } from "./swarmRequestFailure";
 import {
   taskCreateBillingFailure,
@@ -114,6 +119,30 @@ export interface TaskRequestCard {
   sender?: ReactNode;
   content: string;
 }
+
+/** Inline Agent request card mode: renders inside `AgentCard` in a chat thread and reports the created target back. */
+export interface AgentTaskCreateCardOptions {
+  titleId: string;
+  /** The Agent request the card answers: with its choices remembered, the card makes the Task for it once. */
+  requestId: string;
+  onCancel: () => void;
+  cancelling?: boolean | undefined;
+  cancelError?: string | undefined;
+  onCompleted: (result: {
+    kind: "task" | "request" | "together";
+    conversationId?: string | undefined;
+    groupId?: string | undefined;
+    requestId?: string | undefined;
+    targetLabel?: string | undefined;
+    modelLabel?: string | undefined;
+  }) => Promise<void>;
+}
+
+/**
+ * The `/new-task` requests whose remembered choices this app has already made a Task for: each is made once, whatever
+ * renders its card again (StrictMode, a remount). One entry per such request in this run of the app.
+ */
+const autoCreatedRequests = new Set<string>();
 
 /** A choice of what to run: a profile of the machine's station, and one of its models (null: the profile's own). */
 type Run = { profile: StationProfile; model: string | null };
@@ -568,6 +597,8 @@ function groupModelFamilyItems(
  */
 function PropertyChip({
   disabled = false,
+  field = false,
+  hint,
   items,
   label,
   loading = false,
@@ -578,6 +609,10 @@ function PropertyChip({
   value,
 }: {
   disabled?: boolean;
+  /** A form field instead of a chip: the label over a select trigger as wide as its form, as on the chat's card. */
+  field?: boolean;
+  /** What the field's choice means, under it. */
+  hint?: ReactNode;
   items: PropertyChipItem[];
   label: string;
   loading?: boolean;
@@ -590,6 +625,7 @@ function PropertyChip({
   value: string | undefined;
 }) {
   const shown = findLeafItem(items, value);
+  const labelId = useId();
   const chipText = (
     <>
       {shown?.chipLabel ?? shown?.label ?? label}
@@ -754,13 +790,28 @@ function PropertyChip({
       </MenuItem>
     );
   };
-  return (
-    <span className={cx("inline-flex", truncate ? "min-w-0" : "shrink-0")}>
-      <MenuTrigger
-        onOpenChange={(open) => {
-          if (!open) setHinted(null);
-        }}
-      >
+  const leading =
+    loading && !shown ? (
+      <LoadingCircleIcon className="animate-spin" />
+    ) : (
+      (shown?.chipLeading ?? shown?.leading)
+    );
+  const menu = (
+    <MenuTrigger
+      onOpenChange={(open) => {
+        if (!open) setHinted(null);
+      }}
+    >
+      {field ? (
+        <SelectFieldTrigger
+          isDisabled={disabled}
+          labelId={labelId}
+          leading={leading}
+          onKeyDown={onKeyDown}
+        >
+          {chipText}
+        </SelectFieldTrigger>
+      ) : (
         <Button
           aria-label={label}
           className={cx(
@@ -768,55 +819,31 @@ function PropertyChip({
             truncate && "max-w-full min-w-0 shrink"
           )}
           hierarchy="secondary-gray"
-          iconLeading={
-            loading && !shown ? (
-              <LoadingCircleIcon className="animate-spin" />
-            ) : (
-              (shown?.chipLeading ?? shown?.leading)
-            )
-          }
+          iconLeading={leading}
           isDisabled={disabled}
           {...(onKeyDown ? { onKeyDown } : {})}
           size="xs"
         >
           {truncate ? <span className="block truncate">{chipText}</span> : chipText}
         </Button>
-        <MenuPopover closeSubmenusOnPointerLeave={hasSubmenus} placement="bottom start">
-          {!hasSubmenus &&
-          !groups &&
-          items.length > VIRTUALIZE_PROPERTY_MENU_THRESHOLD ? (
-            <Virtualizer
-              layout={ListLayout}
-              layoutOptions={virtualizedPropertyMenuLayoutOptions}
-            >
-              <Menu
-                aria-label={label}
-                className={
-                  items.some((item) => !!item.subtitle)
-                    ? virtualizedPropertyMenuWidthWithNotesClass
-                    : virtualizedPropertyMenuWidthClass
-                }
-                disallowEmptySelection
-                items={items}
-                onSelectionChange={(keys) => {
-                  if (keys === "all") return;
-                  const [key] = Array.from(keys);
-                  if (key === undefined) return;
-                  const next = String(key);
-                  if (items.some((item) => !item.children && item.id === next))
-                    onChange(next);
-                }}
-                selectedKeys={leafSelected ? [value] : []}
-                selectionMode="single"
-              >
-                {renderItem}
-              </Menu>
-            </Virtualizer>
-          ) : (
+      )}
+      <MenuPopover closeSubmenusOnPointerLeave={hasSubmenus} placement="bottom start">
+        {!hasSubmenus &&
+        !groups &&
+        items.length > VIRTUALIZE_PROPERTY_MENU_THRESHOLD ? (
+          <Virtualizer
+            layout={ListLayout}
+            layoutOptions={virtualizedPropertyMenuLayoutOptions}
+          >
             <Menu
               aria-label={label}
-              className={propertyMenuMaxWidthClass}
+              className={
+                items.some((item) => !!item.subtitle)
+                  ? virtualizedPropertyMenuWidthWithNotesClass
+                  : virtualizedPropertyMenuWidthClass
+              }
               disallowEmptySelection
+              items={items}
               onSelectionChange={(keys) => {
                 if (keys === "all") return;
                 const [key] = Array.from(keys);
@@ -828,44 +855,69 @@ function PropertyChip({
               selectedKeys={leafSelected ? [value] : []}
               selectionMode="single"
             >
-              {groups
-                ? groups.map((group) => {
-                    const rows = items
-                      .filter((item) => item.group === group)
-                      .map(renderItem);
-                    return group === undefined ? (
-                      rows
-                    ) : (
-                      <MenuSection id={`group:${group}`} key={group}>
-                        <Header className={menuSectionHeaderClasses}>{group}</Header>
-                        {rows}
-                      </MenuSection>
-                    );
-                  })
-                : items.map(renderItem)}
+              {renderItem}
             </Menu>
-          )}
-          {hinted?.description ? (
-            <TooltipTriggerStateContext.Provider value={hintState}>
-              <AriaTooltip
-                className="comma-tooltip outline-none"
-                data-side="right"
-                offset={spacing.lg}
-                placement="right"
-                triggerRef={hintedRowRef}
-              >
-                <TooltipBubble
-                  content={
-                    // A sentence, not a label: it wraps within the bubble.
-                    <span className="whitespace-normal">{hinted.description}</span>
-                  }
-                />
-              </AriaTooltip>
-            </TooltipTriggerStateContext.Provider>
-          ) : null}
-        </MenuPopover>
-      </MenuTrigger>
-    </span>
+          </Virtualizer>
+        ) : (
+          <Menu
+            aria-label={label}
+            className={propertyMenuMaxWidthClass}
+            disallowEmptySelection
+            onSelectionChange={(keys) => {
+              if (keys === "all") return;
+              const [key] = Array.from(keys);
+              if (key === undefined) return;
+              const next = String(key);
+              if (items.some((item) => !item.children && item.id === next))
+                onChange(next);
+            }}
+            selectedKeys={leafSelected ? [value] : []}
+            selectionMode="single"
+          >
+            {groups
+              ? groups.map((group) => {
+                  const rows = items
+                    .filter((item) => item.group === group)
+                    .map(renderItem);
+                  return group === undefined ? (
+                    rows
+                  ) : (
+                    <MenuSection id={`group:${group}`} key={group}>
+                      <Header className={menuSectionHeaderClasses}>{group}</Header>
+                      {rows}
+                    </MenuSection>
+                  );
+                })
+              : items.map(renderItem)}
+          </Menu>
+        )}
+        {hinted?.description ? (
+          <TooltipTriggerStateContext.Provider value={hintState}>
+            <AriaTooltip
+              className="comma-tooltip outline-none"
+              data-side="right"
+              offset={spacing.lg}
+              placement="right"
+              triggerRef={hintedRowRef}
+            >
+              <TooltipBubble
+                content={
+                  // A sentence, not a label: it wraps within the bubble.
+                  <span className="whitespace-normal">{hinted.description}</span>
+                }
+              />
+            </AriaTooltip>
+          </TooltipTriggerStateContext.Provider>
+        ) : null}
+      </MenuPopover>
+    </MenuTrigger>
+  );
+  return field ? (
+    <SelectField hint={hint} label={label} labelId={labelId}>
+      {menu}
+    </SelectField>
+  ) : (
+    <span className={cx("inline-flex", truncate ? "min-w-0" : "shrink-0")}>{menu}</span>
   );
 }
 
@@ -943,6 +995,8 @@ export function dismissTaskToasts() {
 }
 
 export function NewStationTaskDialog({
+  agentCard,
+  choiceEditor = false,
   initialText,
   onAccepted,
   onClose,
@@ -952,6 +1006,13 @@ export function NewStationTaskDialog({
   requestTo,
   workspace,
 }: {
+  /** Renders as an inline Agent request card inside the chat thread instead of a modal dialog. */
+  agentCard?: AgentTaskCreateCardOptions | undefined;
+  /**
+   * Renders only the `/new-task` card's choices, for Settings › General › /new-task: each change is remembered at once
+   * as what `/new-task` makes (`comma.newTaskChoice`), and nothing is made.
+   */
+  choiceEditor?: boolean;
   /** With a request: where its Task goes once made, instead of opening it among the Tasks. */
   onAccepted?: ((task: { id: string; group_id: string }) => void) | undefined;
   /** The words the window opens with: those of a Task that failed, for the person to change. */
@@ -1061,15 +1122,18 @@ export function NewStationTaskDialog({
     void call("models.refresh", {}).catch(() => null);
   }, [call]);
   const [chosen, setChosen] = useState<string>();
+  const [autoPickedStation, setAutoPickedStation] = useState<string | null>(null);
+  const [profilesStation, setProfilesStation] = useState<string | null>(null);
+  const exhaustedAutoStations = useRef(new Set<string>());
   const [profiles, setProfiles] = useState<StationProfile[] | null>(null);
   const [profilesFailed, setProfilesFailed] = useState<string>();
   const [run, setRun] = useState<string>();
   const [text, setText] = useState(request?.content ?? initialText ?? "");
-  // The message is where the person starts.
+  // The message is where the person starts (except inline in chat, where stealing composer focus is disruptive).
   const messageRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
-    messageRef.current?.focus();
-  }, []);
+    if (!agentCard) messageRef.current?.focus();
+  }, [agentCard]);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const [key, setKey] = useState(newKey);
@@ -1088,12 +1152,25 @@ export function NewStationTaskDialog({
     }))
   );
   const peopleEnabled = usePeopleEnabled();
-  const [kind, setKind] = useState<Kind>(requestTo ? "request" : "task");
+  // With `/new-task`'s choices remembered (Settings › General › /new-task), its card starts from them, and so does the
+  // settings' editor of them; read once, as the window reads the place and the model.
+  const clientSettings = useOptionalCommaClientSettingsOwner();
+  const rememberChoices = clientSettings?.settings.slashNewTaskRemember === true;
+  const [slashChoice] = useState(() =>
+    choiceEditor || (agentCard && rememberChoices)
+      ? readNewTaskChoice(workspace)
+      : undefined
+  );
+  const [kind, setKind] = useState<Kind>(
+    requestTo ? "request" : (slashChoice?.slashKind ?? "task")
+  );
   const asking = kind === "request";
   // A Task together, started here as from People: with one of the person's People, its first message, no files.
   const together = peopleEnabled && kind === "together";
   const people = targetsTopic.value?.people ?? null;
-  const [personId, setPerson] = useState<string>();
+  const [personId, setPerson] = useState<string | undefined>(
+    slashChoice?.slashPersonId
+  );
   const person = people?.find((p) => p.id === personId) ?? people?.[0];
   const personItems: DropdownItem[] = (people ?? []).map((p) => ({
     id: p.id,
@@ -1117,6 +1194,15 @@ export function NewStationTaskDialog({
         content: body,
         key,
       });
+      if (agentCard) {
+        await agentCard.onCompleted({
+          kind: "together",
+          conversationId: task.id,
+          groupId: task.group_id,
+          targetLabel: person.name || person.email || undefined,
+        });
+        return;
+      }
       created({ conversationId: task.id, groupId: task.group_id });
     } catch (failure) {
       setError(startFailure(failure, messages));
@@ -1127,7 +1213,15 @@ export function NewStationTaskDialog({
   // The recipient the person chose (or the window was opened for) stays chosen, also once it can take no more
   // requests (Send waits until they choose another); without one, the first who can take one is chosen.
   const [chosenId, setTarget] = useState(requestTo);
-  const target = chosenId ?? targets?.find((t) => !targetFull(t))?.grant_id;
+  // A remembered recipient leads while it can still take a request.
+  const rememberedTarget = slashChoice?.slashTargetGrantId;
+  const target =
+    chosenId ??
+    (rememberedTarget &&
+    (targets?.some((t) => t.grant_id === rememberedTarget && !targetFull(t)) ||
+      swarms.some((swarm) => swarm.key === rememberedTarget))
+      ? rememberedTarget
+      : targets?.find((t) => !targetFull(t))?.grant_id);
   const chosenTarget = targets?.find((t) => t.grant_id === target);
   const chosenSwarm = swarms.find((swarm) => swarm.key === target);
   const canSend = !!chosenSwarm || (!!chosenTarget && !targetFull(chosenTarget));
@@ -1394,8 +1488,10 @@ export function NewStationTaskDialog({
     const saved = request ? undefined : readNewTaskChoice(workspace);
     const preferred = saved?.machine;
     let resolved: string;
+    let autoPicked = false;
     if (!preferred) {
       resolved = firstReached;
+      autoPicked = true;
     } else if (preferred === SALIX || preferred === SANDBOX) {
       resolved = preferred;
     } else if (preferred === RETIRED_PLAIN_SANDBOX) {
@@ -1405,17 +1501,32 @@ export function NewStationTaskDialog({
       const { deviceId, stationId } = stillfailMachineOf(preferred)!;
       const stillfailStation = stillfailStations.find((s) => s.id === deviceId);
       // A station no longer among the workspace's leaves the workspace chosen, on the station Comma reaches it through.
-      resolved =
-        stillfailStation && stillfailStation.connected && stillfailStation.connectedAt
-          ? stationId &&
-            stillfailStationChoices(stillfailStation)?.some((s) => s.id === stationId)
+      if (
+        stillfailStation &&
+        stillfailStation.connected &&
+        stillfailStation.connectedAt
+      ) {
+        resolved =
+          stationId &&
+          stillfailStationChoices(stillfailStation)?.some((s) => s.id === stationId)
             ? preferred
-            : stillfailMachineKey(deviceId)
-          : firstReached;
+            : stillfailMachineKey(deviceId);
+      } else {
+        resolved = firstReached;
+        autoPicked = true;
+      }
+    } else if (reached.some((s) => s.id === preferred)) {
+      resolved = preferred;
     } else {
-      resolved = reached.some((s) => s.id === preferred) ? preferred : firstReached;
+      resolved = firstReached;
+      autoPicked = true;
     }
     setChosen(resolved);
+    setAutoPickedStation(
+      autoPicked && personalLlmAccounts !== false && resolved !== SALIX
+        ? resolved
+        : null
+    );
     if (
       saved &&
       (resolved === preferred ||
@@ -1429,6 +1540,7 @@ export function NewStationTaskDialog({
     chosen,
     firstReached,
     known,
+    personalLlmAccounts,
     reached,
     request,
     restoreSelections,
@@ -1439,11 +1551,17 @@ export function NewStationTaskDialog({
   ]);
   useEffect(() => {
     setProfiles(null);
+    setProfilesStation(null);
     setProfilesFailed(undefined);
     if (chosen === undefined || inCloud || inSandbox || inStillfail) return undefined;
     let live = true;
-    call("stations.profiles", { station: chosen, workspace }).then(
-      (answer) => live && setProfiles(answer),
+    const requestedStation = chosen;
+    call("stations.profiles", { station: requestedStation, workspace }).then(
+      (answer) => {
+        if (!live) return;
+        setProfiles(answer);
+        setProfilesStation(requestedStation);
+      },
       (failure: unknown) => live && setProfilesFailed((failure as Error).message)
     );
     return () => {
@@ -1458,6 +1576,7 @@ export function NewStationTaskDialog({
         openSettings("devices");
         return;
       }
+      setAutoPickedStation(null);
       setChosen(next);
       if (request) {
         setRun(undefined);
@@ -1472,6 +1591,22 @@ export function NewStationTaskDialog({
     },
     [onClose, openSettings, request, restoreSelections, workspace]
   );
+
+  // The settings' editor follows `/new-task`'s choices as a card or another window remembers them; its own picks come
+  // back to it unchanged.
+  const liveChoice = useNewTaskChoice(choiceEditor ? workspace : "");
+  const firstLiveChoice = useRef(liveChoice);
+  useEffect(() => {
+    if (!choiceEditor || !liveChoice || liveChoice === firstLiveChoice.current) return;
+    if (liveChoice.slashKind) setKind(liveChoice.slashKind);
+    if (liveChoice.slashTargetGrantId) setTarget(liveChoice.slashTargetGrantId);
+    if (liveChoice.slashPersonId) setPerson(liveChoice.slashPersonId);
+    if (liveChoice.machine) {
+      setAutoPickedStation(null);
+      setChosen(liveChoice.machine);
+      restoreSelections(liveChoice.machine, liveChoice);
+    }
+  }, [choiceEditor, liveChoice, restoreSelections]);
 
   const selectCloudModel = useCallback(
     (next: string) => {
@@ -1561,6 +1696,39 @@ export function NewStationTaskDialog({
   );
 
   const runs = useMemo(() => runsOf(profiles ?? []), [profiles]);
+  useEffect(() => {
+    if (
+      autoPickedStation === null ||
+      chosen !== autoPickedStation ||
+      profilesStation !== chosen ||
+      profiles === null ||
+      profilesFailed !== undefined ||
+      runs.length > 0
+    ) {
+      return;
+    }
+    exhaustedAutoStations.current.add(chosen);
+    const nextStation = reached.find(
+      (s) => s.id !== chosen && !exhaustedAutoStations.current.has(s.id)
+    );
+    if (nextStation) {
+      setProfiles(null);
+      setProfilesStation(null);
+      setAutoPickedStation(nextStation.id);
+      setChosen(nextStation.id);
+    } else {
+      setAutoPickedStation(null);
+      setChosen(SALIX);
+    }
+  }, [
+    autoPickedStation,
+    chosen,
+    profiles,
+    profilesFailed,
+    profilesStation,
+    reached,
+    runs.length,
+  ]);
   const profileCount = new Set(runs.map((r) => r.profile.id)).size;
   const chosenRun = runs.find((r) => runKey(r) === run) ?? runs[0];
   const availableEfforts: readonly string[] = inSandbox
@@ -1837,9 +2005,17 @@ export function NewStationTaskDialog({
   // The files go where the Task runs, each as it is added, as the composer's go up. A sandbox Task's (a coding
   // session's or a plain one's) or a Monoid workspace Task's go up as the cloud's do, to the Router chat: its
   // station fetches those its first message names.
+  // Hold attachment uploads while an auto-picked local computer is still being probed for runnable profiles
+  // so files are never uploaded to a candidate station that gets skipped or falls back to Cloud computer.
+  const probingAutoStation =
+    autoPickedStation !== null &&
+    chosen === autoPickedStation &&
+    (profilesStation !== chosen ||
+      profiles === null ||
+      (profilesFailed === undefined && runs.length === 0));
   const files = useTaskAttachments({
     cloud: SALIX,
-    place: inSandbox || inStillfail ? SALIX : chosen,
+    place: inSandbox || inStillfail ? SALIX : probingAutoStation ? undefined : chosen,
     workspace,
   });
   // While the Task is being made, its files are those it goes with: none is added or taken away.
@@ -1977,6 +2153,14 @@ export function NewStationTaskDialog({
           key,
           workspace,
         });
+      }
+      if (agentCard) {
+        await agentCard.onCompleted({
+          kind: "request",
+          targetLabel:
+            chosenSwarm?.name ?? (chosenTarget ? targetLabel(chosenTarget) : undefined),
+        });
+        return;
       }
       onClose();
       toast.success(
@@ -2192,6 +2376,17 @@ export function NewStationTaskDialog({
             });
           }
         };
+        if (agentCard) {
+          const made = await call("coding.start", { ...start, key });
+          await agentCard.onCompleted({
+            kind: "task",
+            conversationId: made.taskId,
+            groupId: made.groupId,
+            targetLabel: selectedMachineLabel,
+            modelLabel: selectedRunLabel,
+          });
+          return;
+        }
         onClose();
         void attempt(key);
         return;
@@ -2218,6 +2413,16 @@ export function NewStationTaskDialog({
             ? { uploads: uploads.map(({ name, path }) => ({ name, path })) }
             : {}),
         });
+        if (agentCard) {
+          await agentCard.onCompleted({
+            kind: "task",
+            conversationId: made.conversationId,
+            groupId: made.groupId,
+            targetLabel: selectedMachineLabel,
+            modelLabel: selectedRunLabel,
+          });
+          return;
+        }
         created({ conversationId: made.conversationId, groupId: made.groupId });
         return;
       }
@@ -2243,6 +2448,16 @@ export function NewStationTaskDialog({
             ? { uploads: uploads.map(({ name, path }) => ({ name, path })) }
             : {}),
         });
+        if (agentCard) {
+          await agentCard.onCompleted({
+            kind: "task",
+            conversationId: made.conversationId,
+            groupId: made.groupId,
+            targetLabel: selectedMachineLabel,
+            modelLabel: selectedRunLabel,
+          });
+          return;
+        }
         created({ conversationId: made.conversationId, groupId: made.groupId });
         return;
       }
@@ -2258,6 +2473,16 @@ export function NewStationTaskDialog({
         ...(chosenEffort ? { effort: chosenEffort } : {}),
         ...(uploads.length > 0 ? { attachments: uploads } : {}),
       });
+      if (agentCard) {
+        await agentCard.onCompleted({
+          kind: "task",
+          conversationId: made.conversationId,
+          groupId: made.groupId,
+          targetLabel: selectedMachineLabel,
+          modelLabel: selectedRunLabel,
+        });
+        return;
+      }
       created({ conversationId: made.conversationId, groupId: made.groupId });
     } catch (failure) {
       const { message, freshKey } = createFailure(failure);
@@ -2276,86 +2501,244 @@ export function NewStationTaskDialog({
     if (event.target instanceof Node && !event.currentTarget.contains(event.target))
       return;
     event.preventDefault();
+    submit();
+  };
+
+  const selectedMachineValue =
+    chosenStillfail && chosenStillfailStation
+      ? stillfailMachineKey(chosenStillfail.id, chosenStillfailStation.id)
+      : chosen;
+  const selectedMachineItem = findLeafItem(machineItems, selectedMachineValue);
+  const selectedMachineLabel =
+    selectedMachineItem?.chipLabel ?? selectedMachineItem?.label;
+  const selectedRunValue = inSandbox
+    ? chosenSandboxRun
+      ? withEffortId(sandboxRunKey(chosenSandboxRun), chosenEffort)
+      : undefined
+    : inCloud
+      ? chosenCloudModel
+        ? withEffortId(cloudModelKey(chosenCloudModel), chosenEffort)
+        : undefined
+      : inStillfail
+        ? chosenStillfailRun
+          ? stillfailRunKey(chosenStillfailRun)
+          : undefined
+        : chosenRun
+          ? withEffortId(runKey(chosenRun), chosenEffort)
+          : undefined;
+  const selectedRunItem = findLeafItem(runItems, selectedRunValue);
+  const selectedRunLabel = selectedRunItem?.chipLabel ?? selectedRunItem?.label;
+
+  // `/new-task` remembers what its card makes and where and on what it runs, as the window remembers a place and a model
+  // once they are picked: the card when the person keeps its box ticked, the settings' editor at each pick (its place
+  // and model as the window's are; what it makes and whom it goes to below).
+  const [remember, setRemember] = useState(rememberChoices);
+  const onMachine = !asking && !together;
+  const rememberCurrentChoice = () => {
+    updateNewTaskChoice(workspace, {
+      slashKind: together ? "together" : asking ? "request" : "task",
+      ...(asking && target ? { slashTargetGrantId: target } : {}),
+      ...(together && person ? { slashPersonId: person.id } : {}),
+      ...(onMachine && selectedMachineValue ? { machine: selectedMachineValue } : {}),
+      ...(onMachine && inSandbox && chosenSandboxRun
+        ? {
+            sandboxRun: sandboxRunKey(chosenSandboxRun),
+            sandboxEffort: chosenEffort ?? null,
+            ...(chosenRepo ? { repo: repoKey(chosenRepo) } : {}),
+            base: chosenBase ?? null,
+          }
+        : {}),
+      ...(onMachine && !inSandbox && inCloud && chosenCloudModel
+        ? {
+            cloudModel: cloudModelKey(chosenCloudModel),
+            cloudEffort: chosenEffort ?? null,
+          }
+        : {}),
+      ...(onMachine && inStillfail && stillfailDeviceId && chosenStillfailRun
+        ? {
+            stillfailRuns: { [stillfailDeviceId]: stillfailRunKey(chosenStillfailRun) },
+          }
+        : {}),
+      ...(onMachine && !inSandbox && !inCloud && !inStillfail && chosen && chosenRun
+        ? {
+            stationRuns: { [chosen]: runKey(chosenRun) },
+            stationEfforts: { [chosen]: chosenEffort ?? null },
+          }
+        : {}),
+    });
+  };
+  // Making it from the card: a ticked box remembers these choices, and turns remembering on; an unticked one turns it off.
+  const submit = () => {
+    // The settings' editor makes nothing.
+    if (choiceEditor) return;
+    if (agentCard && !submitDisabled) {
+      if (remember !== rememberChoices)
+        void clientSettings?.update({ slashNewTaskRemember: remember });
+      if (remember) rememberCurrentChoice();
+    }
     void create();
   };
 
+  // The settings' editor of `/new-task`'s choices remembers whom it goes to as it is picked.
+  const pickTarget = (next: string) => {
+    setTarget(next);
+    if (choiceEditor) updateNewTaskChoice(workspace, { slashTargetGrantId: next });
+  };
+  const pickPerson = (next: string) => {
+    setPerson(next);
+    if (choiceEditor) updateNewTaskChoice(workspace, { slashPersonId: next });
+  };
   // Where it runs leads the title, as the team leads Linear's New issue; a request's, whom it goes to.
   // The place leads as a chip as the title does, and a long name is cut short rather than widening the window.
-  const titleLeading = together ? (
-    <PropertyChip
-      disabled={pending || personItems.length === 0}
-      items={personItems}
-      label={messages.people_add_people()}
-      loading={people === null}
-      onChange={setPerson}
-      onKeyDown={submitOnModEnter}
-      truncate
-      value={person?.id}
-    />
-  ) : asking ? (
-    // With company Swarms, the person's own recipients and each organization's Swarms are listed under their names.
-    <PropertyChip
-      disabled={pending || targetItems.length === 0}
-      items={targetItems}
-      label={messages.task_requests_recipient()}
-      loading={targets === null}
-      onChange={setTarget}
-      onKeyDown={submitOnModEnter}
-      truncate
-      value={target}
-    />
-  ) : (
-    <PropertyChip
-      disabled={pending}
-      items={machineItems}
-      label={messages.station_task_machine()}
-      loading={!known || chosen === undefined}
-      onChange={selectMachine}
-      onKeyDown={submitOnModEnter}
-      truncate
-      value={
-        chosenStillfail && chosenStillfailStation
-          ? stillfailMachineKey(chosenStillfail.id, chosenStillfailStation.id)
-          : chosen
-      }
-    />
-  );
+  // On the chat's New task card each choice is a form field instead: its label over a select trigger.
+  const placeChip = (field: boolean) =>
+    together ? (
+      <PropertyChip
+        disabled={pending || personItems.length === 0}
+        items={personItems}
+        label={
+          field
+            ? messages.agent_request_task_create_with()
+            : messages.people_add_people()
+        }
+        loading={people === null}
+        onChange={pickPerson}
+        onKeyDown={submitOnModEnter}
+        field={field}
+        truncate
+        value={person?.id}
+      />
+    ) : asking ? (
+      // With company Swarms, the person's own recipients and each organization's Swarms are listed under their names.
+      <PropertyChip
+        disabled={pending || targetItems.length === 0}
+        items={targetItems}
+        label={messages.task_requests_recipient()}
+        loading={targets === null}
+        onChange={pickTarget}
+        onKeyDown={submitOnModEnter}
+        field={field}
+        hint={field ? chosenSwarm?.group : undefined}
+        truncate
+        value={target}
+      />
+    ) : (
+      <PropertyChip
+        disabled={pending}
+        items={machineItems}
+        label={messages.station_task_machine()}
+        loading={!known || chosen === undefined}
+        onChange={selectMachine}
+        onKeyDown={submitOnModEnter}
+        field={field}
+        truncate
+        value={selectedMachineValue}
+      />
+    );
+  const titleLeading = placeChip(false);
   // Where the person may send requests, the title is a chip as the place's is: it switches what the window makes.
-  const title =
+  const canSwitchKind =
     !request &&
     (asking ||
       together ||
       (targets?.length ?? 0) > 0 ||
       swarms.length > 0 ||
-      (peopleEnabled && (people?.length ?? 0) > 0)) ? (
-      <PropertyChip
+      (peopleEnabled && (people?.length ?? 0) > 0));
+  const kindItems: { id: Kind; label: string }[] = [
+    { id: "task", label: messages.station_task_new() },
+    { id: "request", label: messages.station_task_new_request() },
+    ...(peopleEnabled
+      ? [{ id: "together" as const, label: messages.people_task_together() }]
+      : []),
+  ];
+  const selectKind = (next: string) => {
+    if (next !== "task" && next !== "request" && next !== "together") return;
+    // From a request to its person: the Task together is with them.
+    if (next === "together" && kind === "request" && chosenTarget?.workspace.owner)
+      setPerson(chosenTarget.workspace.owner.id);
+    setKind(next);
+    setError(undefined);
+    if (choiceEditor)
+      updateNewTaskChoice(workspace, {
+        slashKind: next,
+        ...(next === "request" && target ? { slashTargetGrantId: target } : {}),
+        ...(next === "together"
+          ? {
+              slashPersonId:
+                kind === "request" && chosenTarget?.workspace.owner
+                  ? chosenTarget.workspace.owner.id
+                  : person?.id,
+            }
+          : {}),
+      });
+  };
+  const title = canSwitchKind ? (
+    <PropertyChip
+      disabled={pending}
+      onKeyDown={submitOnModEnter}
+      items={kindItems}
+      label={messages.station_task_kind()}
+      onChange={selectKind}
+      value={kind}
+    />
+  ) : (
+    messages.station_task_new()
+  );
+  // What runs it: a coding session's repository and base branch, and the model. Raised in the window's footer.
+  const repoChips = (field: boolean) => (
+    <>
+      <CodingRepoPicker
         disabled={pending}
-        onKeyDown={submitOnModEnter}
-        items={[
-          { id: "task", label: messages.station_task_new() },
-          { id: "request", label: messages.station_task_new_request() },
-          ...(peopleEnabled
-            ? [{ id: "together", label: messages.people_task_together() }]
-            : []),
-        ]}
-        label={messages.station_task_kind()}
-        onChange={(next) => {
-          if (next !== "task" && next !== "request" && next !== "together") return;
-          // From a request to its person: the Task together is with them.
-          if (
-            next === "together" &&
-            kind === "request" &&
-            chosenTarget?.workspace.owner
-          )
-            setPerson(chosenTarget.workspace.owner.id);
-          setKind(next);
-          setError(undefined);
-        }}
-        value={kind}
+        hasMoreRepos={moreRepos}
+        loadMoreReposFailed={loadMoreReposFailed}
+        loading={repos === null && !reposFailed}
+        loadingMoreRepos={loadingMoreRepos}
+        onChange={selectRepo}
+        onLoadMoreRepos={loadMoreRepos}
+        field={field}
+        repos={repos}
+        triggerClassName={propertyChipClass(true)}
+        value={chosenRepo}
+        workspace={workspace}
       />
-    ) : (
-      messages.station_task_new()
-    );
+      <PropertyChip
+        disabled={pending || branchItems.length === 0}
+        items={branchItems}
+        label={messages.coding_base_branch()}
+        loading={!!branchRepo && branches === null}
+        field={field}
+        onChange={selectBase}
+        raised={!field}
+        value={chosenBase}
+      />
+    </>
+  );
+  const runChip = (field: boolean) => (
+    <PropertyChip
+      disabled={pending || runItems.length === 0}
+      field={field}
+      items={runItems}
+      label={messages.station_task_model()}
+      loading={
+        chosen === undefined || inStillfail
+          ? false
+          : inSandbox || inCloud
+            ? !shownModels?.catalog && !shownModels?.error
+            : profiles === null && !profilesFailed
+      }
+      onChange={
+        inSandbox
+          ? selectSandboxRun
+          : inCloud
+            ? selectCloudModel
+            : inStillfail
+              ? selectStillfailRun
+              : selectRun
+      }
+      raised={!field}
+      value={selectedRunValue}
+    />
+  );
   const decline = () => {
     if (!request || pending) return;
     setPending(true);
@@ -2374,6 +2757,47 @@ export function NewStationTaskDialog({
   const togetherDisabled = pending || !person || body === "";
   const sendDisabled = pending || !canSend || body === "";
   const createDisabled = pending || !ready || !hasContent || files.anyFailed;
+  const submitDisabled = together
+    ? togetherDisabled
+    : asking
+      ? sendDisabled
+      : createDisabled;
+
+  // With `/new-task`'s choices remembered, its card makes the Task by itself once they all hold here: the kind, whom it
+  // goes to, the machine (online, or the cloud or a sandbox) and its model. Until then, or when one is gone (an offline
+  // machine, a person no longer listed), it is the card to answer, as is one the person has touched; a failure shows
+  // on it. Each request is made at most once (`autoCreatedRequests`).
+  const autoStopped = useRef(false);
+  const autoRequest =
+    agentCard && rememberChoices && slashChoice ? agentCard.requestId : undefined;
+  const rememberedRunHolds = inSandbox
+    ? !sandboxRun ||
+      (!!chosenSandboxRun && sandboxRunKey(chosenSandboxRun) === sandboxRun)
+    : inCloud
+      ? !cloudModel ||
+        (!!chosenCloudModel && cloudModelKey(chosenCloudModel) === cloudModel)
+      : inStillfail
+        ? !stillfailRun ||
+          (!!chosenStillfailRun && stillfailRunKey(chosenStillfailRun) === stillfailRun)
+        : !run || (!!chosenRun && runKey(chosenRun) === run);
+  const rememberedHolds =
+    !!slashChoice &&
+    !submitDisabled &&
+    (slashChoice.slashKind ?? "task") ===
+      (together ? "together" : asking ? "request" : "task") &&
+    (together
+      ? person?.id === slashChoice.slashPersonId
+      : asking
+        ? target === slashChoice.slashTargetGrantId
+        : (!slashChoice.machine || selectedMachineValue === slashChoice.machine) &&
+          rememberedRunHolds);
+  const autoCreate = useEffectEvent(() => void create());
+  useEffect(() => {
+    if (!autoRequest || !rememberedHolds || autoStopped.current) return;
+    if (autoCreatedRequests.has(autoRequest)) return;
+    autoCreatedRequests.add(autoRequest);
+    autoCreate();
+  }, [autoRequest, rememberedHolds]);
   const form = (
     <>
       {/* Not positioned: the drop overlay covers the whole window, inset as on the composer. */}
@@ -2414,17 +2838,14 @@ export function NewStationTaskDialog({
             <span aria-hidden className="flex h-4xl shrink-0 items-center">
               <ExclamationTriangleIcon className="size-3.5" />
             </span>
-            <span className="min-w-0 flex-1 py-[calc((var(--spacing-4xl)-1lh)/2)]">
+            <span className="min-w-0 flex-1 py-[calc((var(--spacing-3xl)-1lh)/2)]">
               {error}
             </span>
-            <Button
+            <CloseButton
               aria-label={messages.people_close()}
               className="text-error-primary"
-              hierarchy="tertiary-gray"
-              iconLeading={<XIcon />}
-              iconOnly
               onPress={() => setError(undefined)}
-              size="xs"
+              size="md"
             />
           </div>
         ) : !asking &&
@@ -2506,71 +2927,8 @@ export function NewStationTaskDialog({
                 </AriaButton>
               )}
               {/* A coding session picks its repository. */}
-              {inSandbox ? (
-                <>
-                  <CodingRepoPicker
-                    disabled={pending}
-                    hasMoreRepos={moreRepos}
-                    loadMoreReposFailed={loadMoreReposFailed}
-                    loading={repos === null && !reposFailed}
-                    loadingMoreRepos={loadingMoreRepos}
-                    onChange={selectRepo}
-                    onLoadMoreRepos={loadMoreRepos}
-                    repos={repos}
-                    triggerClassName={propertyChipClass(true)}
-                    value={chosenRepo}
-                    workspace={workspace}
-                  />
-                  <PropertyChip
-                    disabled={pending || branchItems.length === 0}
-                    items={branchItems}
-                    label={messages.coding_base_branch()}
-                    loading={!!branchRepo && branches === null}
-                    onChange={selectBase}
-                    raised
-                    value={chosenBase}
-                  />
-                </>
-              ) : null}
-              <PropertyChip
-                disabled={pending || runItems.length === 0}
-                items={runItems}
-                label={messages.station_task_model()}
-                loading={
-                  chosen === undefined || inStillfail
-                    ? false
-                    : inSandbox || inCloud
-                      ? !shownModels?.catalog && !shownModels?.error
-                      : profiles === null && !profilesFailed
-                }
-                onChange={
-                  inSandbox
-                    ? selectSandboxRun
-                    : inCloud
-                      ? selectCloudModel
-                      : inStillfail
-                        ? selectStillfailRun
-                        : selectRun
-                }
-                raised
-                value={
-                  inSandbox
-                    ? chosenSandboxRun
-                      ? withEffortId(sandboxRunKey(chosenSandboxRun), chosenEffort)
-                      : undefined
-                    : inCloud
-                      ? chosenCloudModel
-                        ? withEffortId(cloudModelKey(chosenCloudModel), chosenEffort)
-                        : undefined
-                      : inStillfail
-                        ? chosenStillfailRun
-                          ? stillfailRunKey(chosenStillfailRun)
-                          : undefined
-                        : chosenRun
-                          ? withEffortId(runKey(chosenRun), chosenEffort)
-                          : undefined
-                }
-              />
+              {inSandbox ? repoChips(false) : null}
+              {runChip(false)}
               {request ? (
                 <>
                   {/* Declining is the quiet choice: no stroke or shadow, its hover only. */}
@@ -2619,6 +2977,162 @@ export function NewStationTaskDialog({
       </div>
     </>
   );
+
+  // What `/new-task` makes and where and on what it runs, as its card and the settings' editor of its choices list them:
+  // the kind as their title, then a quiet label and a menu for each choice.
+  const slashChoices = (
+    <>
+      <div className="comma-agent-card-task-head">
+        {canSwitchKind ? (
+          <MenuTrigger>
+            <SelectFieldTrigger
+              aria-label={messages.station_task_kind()}
+              isDisabled={pending}
+              onKeyDown={submitOnModEnter}
+              title
+            >
+              {kindItems.find((item) => item.id === kind)?.label}
+            </SelectFieldTrigger>
+            <MenuPopover placement="bottom start">
+              <Menu
+                aria-label={messages.station_task_kind()}
+                className={propertyMenuMaxWidthClass}
+                disallowEmptySelection
+                onSelectionChange={(keys) => {
+                  if (keys === "all") return;
+                  const [chosenKind] = Array.from(keys);
+                  if (chosenKind !== undefined) selectKind(String(chosenKind));
+                }}
+                selectedKeys={[kind]}
+                selectionMode="single"
+              >
+                {kindItems.map((item) => (
+                  <MenuItem
+                    id={item.id}
+                    key={item.id}
+                    selectionIndicator="check"
+                    textValue={item.label}
+                  >
+                    <span className="text-primary">{item.label}</span>
+                  </MenuItem>
+                ))}
+              </Menu>
+            </MenuPopover>
+          </MenuTrigger>
+        ) : (
+          <span className="comma-agent-card-title">{messages.station_task_new()}</span>
+        )}
+      </div>
+      <div className="comma-agent-card-task-form">
+        {placeChip(true)}
+        {!asking && !together && inSandbox ? repoChips(true) : null}
+        {!asking && !together ? runChip(true) : null}
+      </div>
+    </>
+  );
+
+  if (choiceEditor)
+    return (
+      <div className="comma-new-task-choices" data-testid="new-task-choices">
+        {slashChoices}
+      </div>
+    );
+
+  if (agentCard) {
+    // In the conversation the card is a small property list under its title, narrower than a question's card: its few
+    // short values need no more. Its title is what it makes, a choice as the New task window's title is; under it,
+    // where it goes (or to whom) and what runs it, each a quiet label and its value's menu. The person's message right
+    // above holds the words, so they name the card without being shown twice. Nothing counts down: the person asked.
+    const inlineError =
+      error ??
+      agentCard.cancelError ??
+      (!asking && !together
+        ? noSandboxRun
+          ? messages.coding_no_sandbox_runtime()
+          : inSandbox
+            ? reposFailed
+            : profilesFailed
+        : undefined);
+    const inlineDisabled = together
+      ? togetherDisabled
+      : asking
+        ? sendDisabled
+        : createDisabled;
+    return (
+      <AgentCard
+        compact
+        state="pending"
+        testId="agent-request-card"
+        titleId={agentCard.titleId}
+      >
+        {/* oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- ⌘↵ / Ctrl+↵ submits the card from any control inside it */}
+        <div
+          className="comma-agent-card-task"
+          data-testid="new-station-task"
+          onKeyDown={submitOnModEnter}
+          // The person's own touch makes the card theirs: remembered choices no longer make the Task by themselves.
+          onKeyDownCapture={() => {
+            autoStopped.current = true;
+          }}
+          onPointerDownCapture={() => {
+            autoStopped.current = true;
+          }}
+        >
+          <p className="sr-only" id={agentCard.titleId}>
+            {body || messages.agent_request_task_create_title()}
+          </p>
+          {slashChoices}
+          {inlineError ? (
+            <p className="comma-agent-card-note text-error-primary" role="alert">
+              {inlineError}
+            </p>
+          ) : null}
+          <AgentCardFoot
+            lead={
+              <Checkbox
+                checked={remember}
+                disabled={pending}
+                label={
+                  <span className="text-xs font-normal">
+                    {messages.agent_request_task_create_remember()}
+                  </span>
+                }
+                onChange={(event) => setRemember(event.target.checked)}
+                size="sm"
+              />
+            }
+            actions={
+              <>
+                <Button
+                  hierarchy="tertiary-gray"
+                  isDisabled={pending || agentCard.cancelling === true}
+                  onPress={agentCard.onCancel}
+                  size="xs"
+                >
+                  {messages.agent_request_task_create_cancel()}
+                </Button>
+                <Button
+                  hierarchy="primary"
+                  {...(pending
+                    ? { iconLeading: <LoadingCircleIcon className="animate-spin" /> }
+                    : {})}
+                  isDisabled={inlineDisabled}
+                  onPress={submit}
+                  size="xs"
+                >
+                  {together
+                    ? messages.station_task_together_start()
+                    : asking
+                      ? messages.task_requests_send()
+                      : messages.station_task_create()}
+                </Button>
+              </>
+            }
+          />
+        </div>
+      </AgentCard>
+    );
+  }
 
   if (request)
     return (

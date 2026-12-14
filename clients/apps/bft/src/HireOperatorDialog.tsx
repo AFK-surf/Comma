@@ -9,10 +9,9 @@ import {
   hireRequest,
   initialHireForm,
   operatorTemplates,
-  parseProbationDays,
   personLabel,
+  pluginGroups,
   personMatches,
-  probationPresets,
   type HireForm,
   type HireFormError,
   type HireOptions,
@@ -31,11 +30,10 @@ import {
 import { ErrorState, Skeleton } from "./states";
 
 const t = messages.operators;
-const customPreset = "custom";
 const beatHours = [7, 8, 9, 10, 11];
 
 /**
- * The one-screen hire: role, name and charter, lead, probation, company tools
+ * The one-screen hire: role, name and charter, lead and mentor, company tools
  * and the work beat. A hire goes straight to the new colleague's badge.
  */
 export function HireOperatorDialog({
@@ -104,14 +102,13 @@ function HireForm({
 }) {
   const api = useApi();
   const write = useWrite();
-  const ids = { template: useId(), probation: useId(), plugins: useId() };
+  const ids = { template: useId(), plugins: useId() };
   const [form, setForm] = useState<HireForm>(() =>
     initialHireForm(
       options.members.some((member) => member.id === viewerId) ? viewerId : "",
       template
     )
   );
-  const [customDays, setCustomDays] = useState<string | null>(null);
   const [error, setError] = useState<HireFormError | null>(null);
   const set = (change: Partial<HireForm>) =>
     setForm((current) => ({ ...current, ...change }));
@@ -189,6 +186,7 @@ function HireForm({
         disabled={write.busy}
         display={lead ? personLabel(lead) : t.leadPick}
         emptyText={t.leadNone}
+        hint={t.leadHint}
         items={(query) =>
           options.members
             .filter((member) => personMatches(member, query))
@@ -226,65 +224,15 @@ function HireForm({
         onChange={(id) => set({ mentorUserId: id || null })}
         value={form.mentorUserId ?? ""}
       />
-      <div className="bft-form-field">
-        <p className="bft-field-label" id={ids.probation}>
-          {t.probationLabel}
-        </p>
-        <ChoiceList
-          disabled={write.busy}
-          labelledBy={ids.probation}
-          name="bft-operator-probation"
-          onChange={([next]) => {
-            if (next === customPreset) {
-              setCustomDays(String(form.probationDays));
-            } else if (next !== undefined) {
-              setCustomDays(null);
-              set({ probationDays: Number(next) });
-            }
-          }}
-          options={[
-            ...probationPresets.map((days) => ({
-              id: String(days),
-              label: t.probationPresets[String(days)] ?? String(days),
-            })),
-            { id: customPreset, label: t.probationCustom },
-          ]}
-          value={[customDays === null ? String(form.probationDays) : customPreset]}
-        />
-        {customDays !== null ? (
-          <TextField
-            disabled={write.busy}
-            inputMode="numeric"
-            label={t.daysLabel}
-            onChange={(text) => {
-              setCustomDays(text);
-              set({ probationDays: parseProbationDays(text) ?? -1 });
-            }}
-            value={customDays}
-          />
-        ) : null}
-        <p className="bft-quiet bft-quiet-inline">{t.probationHint}</p>
-        <FieldError message={fieldError("probation", write.fields.probation_days)} />
-      </div>
       {options.plugins.length > 0 ? (
-        <div className="bft-form-field">
-          <p className="bft-field-label" id={ids.plugins}>
-            {t.pluginsLabel}
-          </p>
-          <ChoiceList
-            disabled={write.busy}
-            labelledBy={ids.plugins}
-            multiple
-            name="bft-operator-plugins"
-            onChange={(pluginIds) => set({ pluginIds })}
-            options={options.plugins.map((plugin) => ({
-              id: plugin.plugin_id,
-              label: plugin.name ?? plugin.plugin_id,
-              ...(plugin.description ? { description: plugin.description } : {}),
-            }))}
-            value={form.pluginIds}
-          />
-        </div>
+        <HirePlugins
+          disabled={write.busy}
+          labelId={ids.plugins}
+          onChange={(pluginIds) => set({ pluginIds })}
+          plugins={options.plugins}
+          recommended={options.recommended_plugins[form.template] ?? []}
+          value={form.pluginIds}
+        />
       ) : null}
       {options.can_assign_department && options.departments.length > 0 ? (
         <Dropdown
@@ -354,5 +302,86 @@ function HireForm({
         />
       </details>
     </FormDialog>
+  );
+}
+
+/** The hire form's tools as choices, each with what it gives. */
+const pluginChoices = (list: HireOptions["plugins"]) =>
+  list.map((plugin) => ({
+    id: plugin.plugin_id,
+    label: plugin.name ?? plugin.plugin_id,
+    ...(plugin.description ? { description: plugin.description } : {}),
+  }));
+
+/**
+ * The company tools a hire may turn on: where the role's real data lives
+ * first, with what it gives the colleague, and every other tool of the
+ * organization folded away below.
+ */
+function HirePlugins({
+  plugins,
+  recommended,
+  value,
+  disabled,
+  labelId,
+  onChange,
+}: {
+  plugins: HireOptions["plugins"];
+  recommended: string[];
+  value: string[];
+  disabled: boolean;
+  labelId: string;
+  onChange: (pluginIds: string[]) => void;
+}) {
+  const groups = pluginGroups(plugins, recommended);
+  // Each list changes only its own ids; the others stay picked.
+  const pick = (list: HireOptions["plugins"]) => (ids: string[]) => {
+    const own = new Set(list.map((plugin) => plugin.plugin_id));
+    onChange([
+      ...value.filter((id) => !own.has(id)),
+      ...ids.filter((id) => own.has(id)),
+    ]);
+  };
+  const othersPicked = groups.others.filter((plugin) =>
+    value.includes(plugin.plugin_id)
+  );
+  return (
+    <div className="bft-form-field bft-hire-plugins">
+      <p className="bft-field-label" id={labelId}>
+        {groups.recommended.length > 0 ? t.pluginsRecommendedLabel : t.pluginsLabel}
+      </p>
+      {groups.recommended.length > 0 ? (
+        <>
+          <p className="bft-quiet bft-quiet-inline">{t.pluginsRecommendedHint}</p>
+          <ChoiceList
+            disabled={disabled}
+            labelledBy={labelId}
+            multiple
+            name="bft-operator-recommended-plugins"
+            onChange={pick(groups.recommended)}
+            options={pluginChoices(groups.recommended)}
+            value={value}
+          />
+        </>
+      ) : null}
+      {groups.others.length > 0 ? (
+        <details open={othersPicked.length > 0 || undefined}>
+          <summary id={`${labelId}-others`}>
+            {groups.recommended.length > 0
+              ? t.pluginsOthers(groups.others.length)
+              : t.pluginsAll(groups.others.length)}
+          </summary>
+          <ChoiceList
+            disabled={disabled}
+            labelledBy={`${labelId}-others`}
+            multiple
+            name="bft-operator-plugins"
+            onChange={pick(groups.others)}
+            options={pluginChoices(groups.others)}
+            value={value}
+          />
+        </details>
+      ) : null}
+    </div>
   );
 }

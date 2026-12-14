@@ -610,6 +610,7 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       if signals::untracked(fn() { self.recommendations.get() }) != next {
         self.recommendations.set(next)
       }
+      self.briefing_credit_notice(next)
       none
     }
     AppAction::UpcomingMeetingsLoaded(u) => {
@@ -727,6 +728,7 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
           if d.stage != NewTaskStage::NewTaskStarting && d.collaborator_id == "" {
             // (the person's choice: no list read after moves it)
             self.new_task_kept.set(None)
+            self.new_task_auto_computer = ""
             match t {
               NewTaskTarget::TargetStation(device, station) => self.remember_station(device, station)
               _ => ()
@@ -742,6 +744,7 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       }
     AppAction::NewTaskComputerRunsLoaded(r) => {
       self.new_task_computer.set(r)
+      self.maybe_fallback_auto_computer()
       none
     }
     AppAction::NewTaskComputerRun(key) => {
@@ -833,6 +836,9 @@ fn AppModel::forget_followups(self : AppModel) -> Unit {
   self.new_task_roster.set(None)
   self.new_task_devices_known.set(false)
   self.new_task_kept.set(None)
+  self.new_task_remembered_place_holds_for.set("")
+  self.new_task_auto_computer = ""
+  self.new_task_exhausted_auto.clear()
   self.new_task_computer.set(new_task_computer_none)
   self.new_task_computer_pick.set("")
   self.new_task_computer_devices.set([])
@@ -946,9 +952,46 @@ pub fn AppModel::new_task_place_now(self : AppModel) -> NewTaskPlaceNow {
 }
 
 ///|
+/// Advances an auto-picked local computer with 0 runnable profiles to the next online computer or `TargetCloud`
+/// without persisting the fallback. Called on `NewTaskComputerRunsLoaded` and when switching back to a plain Task.
+fn AppModel::maybe_fallback_auto_computer(self : AppModel) -> Unit {
+  let r = signals::untracked(fn() { self.new_task_computer.get() })
+  if r.loading || r.failed != "" || r.runs.length() != 0 || self.new_task_auto_computer == "" || r.station != self.new_task_auto_computer || signals::untracked(fn() { self.workspace_team.get() }) {
+    return
+  }
+  match signals::untracked(fn() { self.new_task.get() }) {
+    Some(d) if d.stage != NewTaskStage::NewTaskStarting && d.collaborator_id == "" && !d.asking && d.target == NewTaskTarget::TargetComputer(r.station) => {
+      if !self.new_task_exhausted_auto.contains(r.station) {
+        self.new_task_exhausted_auto.push(r.station)
+      }
+      let mut next_id = ""
+      match signals::untracked(fn() { self.new_task_roster.get() }) {
+        Some(roster) => {
+          for x in roster {
+            if x.1 && x.0 != r.station && !self.new_task_exhausted_auto.contains(x.0) && next_id == "" {
+              next_id = x.0
+            }
+          }
+        }
+        None => ()
+      }
+      if next_id != "" {
+        self.new_task_auto_computer = next_id
+        self.new_task.set(Some(NewTaskDraft::{ ..d, target: NewTaskTarget::TargetComputer(next_id) }))
+      } else {
+        self.new_task_auto_computer = ""
+        self.new_task.set(Some(NewTaskDraft::{ ..d, target: NewTaskTarget::TargetCloud }))
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
 /// A place put back that is now settled (`new_task_place_now`) becomes the window's place.
 pub fn AppModel::settle_new_task_place(self : AppModel) -> Unit {
-  if signals::untracked(fn() { self.new_task_kept.get() }) is None {
+  let kept = signals::untracked(fn() { self.new_task_kept.get() })
+  if kept is None {
     return
   }
   match signals::untracked(fn() { self.new_task_place_now() }) {
@@ -956,9 +999,29 @@ pub fn AppModel::settle_new_task_place(self : AppModel) -> Unit {
       match signals::untracked(fn() { self.new_task.get() }) {
         Some(d) => {
           self.new_task_kept.set(None)
+          let holds = match kept {
+            Some(NewTaskKept::KeptPlace(k)) =>
+              match (k, t) {
+                (NewTaskTarget::TargetStation(dev_k, st_k), NewTaskTarget::TargetStation(dev_t, st_t)) =>
+                  dev_k == dev_t && (st_k == "" || st_k == st_t)
+                _ => t == k
+              }
+            _ => true
+          }
+          let auto_picked = match kept {
+            Some(NewTaskKept::KeptNothing) => true
+            Some(NewTaskKept::KeptPlace(k)) => t != k
+            None => false
+          }
+          self.new_task_auto_computer = match t {
+            NewTaskTarget::TargetComputer(id) if auto_picked && !signals::untracked(fn() { self.workspace_team.get() }) => id
+            _ => ""
+          }
           if t != d.target {
             self.new_task.set(Some(NewTaskDraft::{ ..d, target: t }))
           }
+          // Publish `holds_for` AFTER `new_task` has its settled target so `view.reacts` never reads a stale target.
+          self.new_task_remembered_place_holds_for.set(if holds { d.key } else { "" })
         }
         None => ()
       }
@@ -2464,3 +2527,30 @@ pub fn is_plain_prose(p : Prose) -> Bool {
   }
 }
 
+
+///|
+/// The briefing could not be made for want of credits (RouteScreens.tsx: its envelope `error` or `stale` with
+/// `lastError: insufficient_credits`): the shared out-of-credits notice (`out-of-credits`, outOfCredits.ts
+/// `showOutOfCreditsToast`), once a workspace until the briefing stops saying it; a team's workspace says the team's
+/// words, a person's the briefing's own (`recommendations_out_of_credits_*`), Add credits or View usage opening Usage &
+/// billing (`out_of_credits`).
+fn AppModel::briefing_credit_notice(self : AppModel, f : RoutinesFeed) -> Unit {
+  let out = f.workspace != "" && (f.state == "error" || f.state == "stale") && f.last_error == "insufficient_credits"
+  if !out {
+    self.rich.briefing_credit_ws = ""
+    return
+  }
+  if self.rich.briefing_credit_ws == f.workspace {
+    return
+  }
+  self.rich.briefing_credit_ws = f.workspace
+  let team = signals::untracked(fn() { self.workspace_team.get() })
+  self.say(
+    "",
+    said=if team { "billing_team_out_of_credits_title" } else { "recommendations_out_of_credits_title" },
+    said_detail=if team { "billing_team_out_of_credits_detail" } else { "recommendations_out_of_credits_detail" },
+    tone=NoticeTone::NoticeFailed,
+    actions=[(if team { "chat_view_usage" } else { "chat_add_credits" }, AppAction::OpenBilling("out_of_credits"))],
+    key="out-of-credits",
+  )
+}

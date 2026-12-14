@@ -1,0 +1,783 @@
+// What a delimited table and a JSON document are, read as csv.ts and jsonPreview.ts read them: the bytes decoded
+// (BOMs, UTF-16, a cut character left out), a CSV or TSV split as RFC 4180 splits it (quotes, doubled quotes, a
+// semicolon file found), its columns sized and its number columns found; a JSON document's tree as rows (each
+// container's opening line, its values, its closing bracket) for the branches open, at most `json_tree_max_rows`;
+// JSON Lines as a table where every record is an object, else as records.
+
+import "comma_app_state"
+
+///|
+/// The most of a delimited file or a JSON file's structure the preview reads (`csvPreviewMaxBytes`,
+/// `jsonPreviewMaxBytes`: 2 MB); a longer file shows its start, said.
+pub let data_preview_max : Int = 2097152
+
+///|
+/// The most of a JSON file its source view shows (`jsonSourceMaxBytes`: 256 KB).
+pub let json_source_max : Int = 262144
+
+///|
+/// What a table draws of a file: the first `csv_rows_max` rows and `csv_columns_max` columns (`csvPreviewRows`,
+/// `csvPreviewColumns`); more is cut, said.
+pub let csv_rows_max : Int = 500
+
+///|
+pub let csv_columns_max : Int = 50
+
+///|
+/// The most rows the JSON tree draws (`jsonTreeMaxRows`).
+pub let json_tree_max_rows : Int = 2500
+
+// --- Text from bytes ---------------------------------------------------------------------------------------------
+
+// (bytes `start`..`end` without a trailing multi-byte sequence a cut left incomplete)
+fn utf8_whole_end(b : Bytes, start : Int, end : Int) -> Int {
+  let len = end - start
+  if len == 0 {
+    return end
+  }
+  let mut cont = 0
+  while cont < 3 && cont < len && (b[end - 1 - cont].to_int() & 0xC0) == 0x80 {
+    cont += 1
+  }
+  let lead_at = end - 1 - cont
+  if lead_at < start {
+    return end - cont
+  }
+  let lead = b[lead_at].to_int()
+  let expected = if (lead & 0x80) == 0 { 1 } else if (lead & 0xE0) == 0xC0 { 2 } else if (lead & 0xF0) == 0xE0 { 3 } else if (lead & 0xF8) == 0xF0 { 4 } else { return end }
+  if cont + 1 < expected { lead_at } else { end }
+}
+
+// (UTF-16 code units from `start` to `end`, little- or big-endian, as text; a lone surrogate as U+FFFD)
+fn utf16_text(b : Bytes, start : Int, end : Int, little : Bool) -> String {
+  let sb = StringBuilder::new()
+  let unit = fn(at : Int) -> Int { if little { b[at].to_int() | (b[at + 1].to_int() << 8) } else { (b[at].to_int() << 8) | b[at + 1].to_int() } }
+  let mut i = start
+  while i + 1 < end {
+    let u = unit(i)
+    i += 2
+    if u >= 0xD800 && u < 0xDC00 && i + 1 < end {
+      let lo = unit(i)
+      if lo >= 0xDC00 && lo < 0xE000 {
+        i += 2
+        put_code_point(sb, 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00))
+        continue
+      }
+    }
+    put_code_point(sb, if u >= 0xD800 && u < 0xE000 { 0xFFFD } else { u })
+  }
+  sb.to_string()
+}
+
+///|
+/// A delimited file's or a JSON file's bytes as text (csv.ts `decodeCsvBytes`): a UTF-8 BOM dropped, UTF-16 by its
+/// BOM, else UTF-8; where `truncated`, the character the cut fell in left out. (csv.ts falls back to GB18030 for bytes
+/// that are no UTF-8; here they are read as UTF-8, what they cannot say replaced.)
+pub fn decode_text_bytes(b : Bytes, truncated~ : Bool = false) -> String {
+  let n = b.length()
+  if n == 0 {
+    return ""
+  }
+  if n >= 3 && b[0].to_int() == 0xEF && b[1].to_int() == 0xBB && b[2].to_int() == 0xBF {
+    let end = if truncated { utf8_whole_end(b, 3, n) } else { n }
+    return b.slice(3, end).to_string()
+  }
+  if n >= 2 && ((b[0].to_int() == 0xFF && b[1].to_int() == 0xFE) || (b[0].to_int() == 0xFE && b[1].to_int() == 0xFF)) {
+    let little = b[0].to_int() == 0xFF
+    let pay = n - 2
+    let end = if truncated && pay % 2 == 1 { n - 1 } else { n }
+    return utf16_text(b, 2, end, little)
+  }
+  let end = if truncated { utf8_whole_end(b, 0, n) } else { n }
+  b.slice(0, end).to_string()
+}
+
+// --- CSV ---------------------------------------------------------------------------------------------------------
+
+///|
+/// A parsed table: its header row, its rows (each as many cells as the widest row), its columns' widths (px) and
+/// which hold numbers, and whether rows or columns were cut.
+pub struct ParsedTable {
+  headers : Array[String]
+  rows : Array[Array[String]]
+  column_count : Int
+  widths : Array[Double]
+  numeric : Array[Bool]
+  rows_cut : Bool
+  columns_cut : Bool
+}
+
+fn empty_table(rows_cut : Bool, columns_cut : Bool) -> ParsedTable {
+  ParsedTable::{ headers: [], rows: [], column_count: 0, widths: [], numeric: [], rows_cut, columns_cut }
+}
+
+// (how many times `d` is in a line outside quotes)
+fn count_unquoted(line : String, d : Int) -> Int {
+  let mut quoted = false
+  let mut count = 0
+  let mut i = 0
+  while i < line.length() {
+    let c = line.code_unit_at(i)
+    if quoted {
+      if c == 0x22 {
+        if i + 1 < line.length() && line.code_unit_at(i + 1) == 0x22 {
+          i += 1
+        } else {
+          quoted = false
+        }
+      }
+    } else if c == 0x22 {
+      quoted = true
+    } else if c == d {
+      count += 1
+    }
+    i += 1
+  }
+  count
+}
+
+// (the first `most` lines of `text`, empty ones left out)
+fn first_lines(text : String, most : Int) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let mut i = 0
+  let mut seen = 0
+  while i <= text.length() && seen < most {
+    let c = if i < text.length() { text.code_unit_at(i) } else { 0x0A }
+    if c == 0x0A || c == 0x0D {
+      seen += 1
+      if i > start {
+        out.push(text.slice(start, i))
+      }
+      if c == 0x0D && i + 1 < text.length() && text.code_unit_at(i + 1) == 0x0A {
+        i += 1
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  out
+}
+
+///|
+/// The delimiter of a delimited file (csv.ts `detectCsvDelimiter`): a tab for `.tsv` or its media type; a semicolon
+/// where the first line has none of the commas and as many semicolons as the second; else a comma.
+pub fn csv_delimiter(text : String, name : String, mime~ : String = "") -> Int {
+  let lower = comma_app_state::ascii_lower(name)
+  let media = comma_app_state::ascii_lower(mime)
+  if lower.ends_with(".tsv") || media.starts_with("text/tab-separated-values") {
+    return 0x09
+  }
+  let lines = first_lines(text, 6)
+  if lines.length() == 0 {
+    return 0x2C
+  }
+  if count_unquoted(lines[0], 0x2C) > 0 {
+    return 0x2C
+  }
+  let semis = count_unquoted(lines[0], 0x3B)
+  if semis > 0 && lines.length() >= 2 && count_unquoted(lines[1], 0x2C) == 0 && count_unquoted(lines[1], 0x3B) == semis {
+    return 0x3B
+  }
+  0x2C
+}
+
+// (a column's width as its first line reads: a wide character (U+1100 and up) as 1.85 ASCII ones)
+fn display_length(v : String) -> Double {
+  let mut total = 0.0
+  let mut i = 0
+  while i < v.length() {
+    let c = v.code_unit_at(i)
+    if c == 0x0A || c == 0x0D {
+      break
+    }
+    if c < 0x80 {
+      total += 1.0
+      i += 1
+    } else {
+      // (a lead byte: E1 84 80 is U+1100; every 4-byte character is past it, 2-byte ones before)
+      let n = if (c & 0xE0) == 0xC0 { 2 } else if (c & 0xF0) == 0xE0 { 3 } else { 4 }
+      let wide = n == 4 || (n == 3 && (c > 0xE1 || (c == 0xE1 && i + 1 < v.length() && v.code_unit_at(i + 1) >= 0x84)))
+      total += if wide { 1.85 } else { 1.0 }
+      i += n
+    }
+  }
+  total
+}
+
+// (whether a cell's text is a number as the table sets it to the right: `[+-]`, a currency sign, digits with commas
+// every three or a fraction, a percent sign (csv.ts `numericValue`))
+pub fn csv_numeric(v0 : String) -> Bool {
+  let v = v0
+  let n = v.length()
+  let mut i = 0
+  if i < n && (v.code_unit_at(i) == 0x2B || v.code_unit_at(i) == 0x2D) {
+    i += 1
+  }
+  // (a currency sign: $ or the UTF-8 of € £ ¥, then spaces)
+  if i < n && v.code_unit_at(i) == 0x24 {
+    i += 1
+  } else if v.slice(i, n).starts_with("€") {
+    i += "€".length()
+  } else if v.slice(i, n).starts_with("£") {
+    i += "£".length()
+  } else if v.slice(i, n).starts_with("¥") {
+    i += "¥".length()
+  } else {
+    let j = i
+    let _ = j
+  }
+  while i < n && v.code_unit_at(i) == 0x20 {
+    i += 1
+  }
+  let mut end = n
+  if end > i && v.code_unit_at(end - 1) == 0x25 {
+    end -= 1
+  }
+  let body = v.slice(i, end)
+  if body.length() == 0 {
+    return false
+  }
+  let digit = fn(c : Int) -> Bool { c >= 0x30 && c <= 0x39 }
+  // (0, or 0.digits)
+  if body.code_unit_at(0) == 0x30 {
+    if body.length() == 1 {
+      return true
+    }
+    if body.code_unit_at(1) != 0x2E || body.length() == 2 {
+      return false
+    }
+    for k in 2..<body.length() {
+      if !digit(body.code_unit_at(k)) {
+        return false
+      }
+    }
+    return true
+  }
+  if !digit(body.code_unit_at(0)) {
+    return false
+  }
+  // (1-3 digits then ,ddd groups, at least one)
+  let mut k = 0
+  while k < body.length() && digit(body.code_unit_at(k)) {
+    k += 1
+  }
+  if k < body.length() && body.code_unit_at(k) == 0x2C {
+    if k > 3 {
+      return false
+    }
+    let mut groups = 0
+    while k < body.length() {
+      if body.code_unit_at(k) != 0x2C || k + 4 > body.length() {
+        return false
+      }
+      for q in 1..=3 {
+        if !digit(body.code_unit_at(k + q)) {
+          return false
+        }
+      }
+      k += 4
+      groups += 1
+    }
+    return groups > 0
+  }
+  // (digits, then an optional .digits)
+  if k == body.length() {
+    return true
+  }
+  if body.code_unit_at(k) != 0x2E || k + 1 == body.length() {
+    return false
+  }
+  for q in (k + 1)..<body.length() {
+    if !digit(body.code_unit_at(q)) {
+      return false
+    }
+  }
+  true
+}
+
+// (columns' widths from the header and the first 50 rows: `min(320, max(72, widest × 7.5 + 24))`)
+fn column_widths(headers : Array[String], rows : Array[Array[String]]) -> Array[Double] {
+  let out : Array[Double] = []
+  let sample = if rows.length() < 50 { rows.length() } else { 50 }
+  for c in 0..<headers.length() {
+    let mut widest = display_length(headers[c]) * 1.05
+    for r in 0..<sample {
+      let l = display_length(rows[r][c])
+      if l > widest {
+        widest = l
+      }
+    }
+    let w = widest * 7.5 + 24.0
+    out.push((if w < 72.0 { 72.0 } else if w > 320.0 { 320.0 } else { w }).round())
+  }
+  out
+}
+
+///|
+/// A delimited file's table (csv.ts `parseCsv`): RFC 4180 (a quoted field holds delimiters, line breaks and doubled
+/// quotes), the first row its header, at most `rows_max` rows and `columns_max` columns; where `truncated` (a cut of
+/// the bytes), the last row, which may be a part of one, left out.
+pub fn csv_parse(text : String, delimiter~ : Int = 0x2C, rows_max~ : Int = csv_rows_max, columns_max~ : Int = csv_columns_max, truncated~ : Bool = false) -> ParsedTable {
+  if text.length() == 0 {
+    return empty_table(false, false)
+  }
+  let limit = rows_max + 1
+  let all : Array[Array[String]] = []
+  let mut row : Array[String] = []
+  let field = StringBuilder::new()
+  let mut quoted = false
+  let mut started = false
+  let mut cols = 0
+  let mut rows_cut = false
+  let mut columns_cut = false
+  let mut i = 0
+  let n = text.length()
+  // (a field finished: kept where its column is within the bound)
+  let finish_field = fn(row : Array[String], cols : Int) -> Bool {
+    if cols < columns_max {
+      row.push(field.to_string())
+      false
+    } else {
+      true
+    }
+  }
+  let mut run = 0
+  while i < n {
+    let c = text.code_unit_at(i)
+    if quoted {
+      if c == 0x22 {
+        field.write_string(text.slice(run, i))
+        if i + 1 < n && text.code_unit_at(i + 1) == 0x22 {
+          field.write_string("\"")
+          i += 2
+          run = i
+          continue
+        }
+        quoted = false
+        i += 1
+        run = i
+        continue
+      }
+      i += 1
+      continue
+    }
+    if !started && c == 0x22 {
+      quoted = true
+      started = true
+      i += 1
+      run = i
+      continue
+    }
+    if c == delimiter {
+      field.write_string(text.slice(run, i))
+      if finish_field(row, cols) {
+        columns_cut = true
+      }
+      field.reset()
+      cols += 1
+      started = false
+      i += 1
+      run = i
+      continue
+    }
+    if c == 0x0D || c == 0x0A {
+      field.write_string(text.slice(run, i))
+      if c == 0x0D && i + 1 < n && text.code_unit_at(i + 1) == 0x0A {
+        i += 1
+      }
+      if finish_field(row, cols) {
+        columns_cut = true
+      }
+      field.reset()
+      started = false
+      if all.length() >= limit {
+        rows_cut = true
+        cols = 0
+        row = []
+        i += 1
+        run = i
+        break
+      }
+      all.push(row)
+      row = []
+      cols = 0
+      i += 1
+      run = i
+      continue
+    }
+    started = true
+    i += 1
+  }
+  if !rows_cut {
+    field.write_string(text.slice(run, if i < n { i } else { n }))
+    if started || cols > 0 || field.to_string() != "" {
+      if finish_field(row, cols) {
+        columns_cut = true
+      }
+      if all.length() >= limit {
+        rows_cut = true
+      } else {
+        all.push(row)
+      }
+    }
+  }
+  if truncated && !rows_cut {
+    if all.length() > 1 {
+      let _ = all.pop()
+    }
+    rows_cut = true
+  }
+  if all.length() == 0 || (all.length() == 1 && all[0].length() == 1 && all[0][0] == "") {
+    return empty_table(rows_cut, columns_cut)
+  }
+  let mut count = 0
+  for r in all {
+    if r.length() > count {
+      count = r.length()
+    }
+  }
+  for r in all {
+    while r.length() < count {
+      r.push("")
+    }
+  }
+  let headers = all[0]
+  let rows : Array[Array[String]] = []
+  for k in 1..<all.length() {
+    rows.push(all[k])
+  }
+  let numeric : Array[Bool] = []
+  let sample = if rows.length() < 100 { rows.length() } else { 100 }
+  for c in 0..<count {
+    let mut seen = 0
+    let mut ok = true
+    for r in 0..<sample {
+      let v = rows[r][c].trim(" \t").to_string()
+      if v.length() == 0 {
+        continue
+      }
+      if !csv_numeric(v) {
+        ok = false
+        break
+      }
+      seen += 1
+    }
+    numeric.push(ok && seen > 0)
+  }
+  ParsedTable::{ headers, rows, column_count: count, widths: column_widths(headers, rows), numeric, rows_cut, columns_cut }
+}
+
+///|
+/// The column that takes the panel's room beyond the table's own width (csv.ts `csvTableLayout`): the last text column,
+/// else the last; -1 for no columns.
+pub fn table_fill_column(t : ParsedTable) -> Int {
+  let mut c = t.widths.length() - 1
+  while c >= 0 {
+    if !t.numeric[c] {
+      return c
+    }
+    c -= 1
+  }
+  t.widths.length() - 1
+}
+
+///|
+/// The digits the row numbers' column fits: the largest row number's, at least two.
+pub fn table_number_digits(t : ParsedTable) -> Int {
+  let d = "\{t.rows.length()}".length()
+  if d < 2 { 2 } else { d }
+}
+
+///|
+/// Whether a cell's whole text is a web or mail link that opens in the browser (csv.ts `isCellUrl`).
+pub fn cell_url(v : String) -> Bool {
+  let t = v.trim(" \t\r\n").to_string()
+  let lower = comma_app_state::ascii_lower(t)
+  if !(lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")) {
+    return false
+  }
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i)
+    if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D {
+      return false
+    }
+  }
+  t.length() > (if lower.starts_with("mailto:") { 7 } else if lower.starts_with("https://") { 8 } else { 7 })
+}
+
+// --- JSON tree ---------------------------------------------------------------------------------------------------
+
+///|
+/// A key or an index a value has in its container.
+pub struct JsonLabel {
+  text : String
+  index : Bool
+}
+
+///|
+/// A row of the JSON tree: a container's opening line (open, how many keys or items), a value (a primitive or an empty
+/// container), or a container's closing bracket. `path` names it across renders.
+pub enum JsonRow {
+  JsonOpen(String, Int, Option[JsonLabel], JsonValue, Bool, Int)
+  JsonLeaf(String, Int, Option[JsonLabel], JsonValue)
+  JsonClose(String, Int, Bool)
+}
+
+fn json_container(v : JsonValue) -> Int {
+  match v {
+    JsonValue::JArr(xs) => xs.length()
+    JsonValue::JObj(xs) => xs.length()
+    _ => -1
+  }
+}
+
+///|
+/// The rows the tree shows for the branches `open` opens (jsonPreview.ts `flattenJsonTree`), at most `most`; whether
+/// it was cut, so the tree says so rather than ending without its closing brackets.
+pub fn json_tree_rows(root : JsonValue, open : (String, Int) -> Bool, most~ : Int = json_tree_max_rows) -> (Array[JsonRow], Bool) {
+  let rows : Array[JsonRow] = []
+  let capped = json_visit(rows, root, "$", 0, None, open, most)
+  (rows, !capped)
+}
+
+// (false once the bound is reached)
+fn json_visit(rows : Array[JsonRow], v : JsonValue, path : String, depth : Int, label : Option[JsonLabel], open : (String, Int) -> Bool, most : Int) -> Bool {
+  let push = fn(r : JsonRow) -> Bool {
+    if rows.length() >= most {
+      false
+    } else {
+      rows.push(r)
+      true
+    }
+  }
+  let count = json_container(v)
+  if count <= 0 {
+    return push(JsonRow::JsonLeaf(path, depth, label, v))
+  }
+  let expanded = open(path, depth)
+  if !push(JsonRow::JsonOpen(path, depth, label, v, expanded, count)) {
+    return false
+  }
+  if !expanded {
+    return true
+  }
+  let array = match v { JsonValue::JArr(_) => true; _ => false }
+  match v {
+    JsonValue::JArr(xs) => {
+      for i, x in xs {
+        // (keys joined by a unit separator, which keys almost never hold)
+        if !json_visit(rows, x, path + "\u{1f}" + "\{i}", depth + 1, Some(JsonLabel::{ text: "\{i}", index: true }), open, most) {
+          return false
+        }
+      }
+    }
+    JsonValue::JObj(xs) => {
+      for kv in xs {
+        if !json_visit(rows, kv.1, path + "\u{1f}" + kv.0, depth + 1, Some(JsonLabel::{ text: kv.0, index: false }), open, most) {
+          return false
+        }
+      }
+    }
+    _ => ()
+  }
+  push(JsonRow::JsonClose(path, depth, array))
+}
+
+///|
+/// A JSON value's text as its preview copies it (JsonFilePreview.tsx `copyText`): a string as itself, a number as
+/// written, a container laid out with two spaces.
+pub fn json_copy_text(v : JsonValue) -> String {
+  match v {
+    JsonValue::JStr(s) => s
+    JsonValue::JNum(n) => n
+    JsonValue::JNull => "null"
+    JsonValue::JBool(b) => if b { "true" } else { "false" }
+    _ => {
+      let sb = StringBuilder::new()
+      json_write(sb, v, 0)
+      sb.to_string()
+    }
+  }
+}
+
+///|
+/// A string value as JSON writes it (`JSON.stringify`): quoted, escaped.
+pub fn json_quoted(s : String) -> String {
+  let sb = StringBuilder::new()
+  json_quote(sb, s)
+  sb.to_string()
+}
+
+// (a value on one line, a space after each `,` and `:` (jsonPreview.ts `inlineJson`))
+fn json_inline(sb : StringBuilder, v : JsonValue) -> Unit {
+  match v {
+    JsonValue::JArr(xs) => {
+      sb.write_string("[")
+      for i, x in xs {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        json_inline(sb, x)
+      }
+      sb.write_string("]")
+    }
+    JsonValue::JObj(xs) => {
+      sb.write_string("{")
+      for i, kv in xs {
+        if i > 0 {
+          sb.write_string(", ")
+        }
+        json_quote(sb, kv.0)
+        sb.write_string(": ")
+        json_inline(sb, kv.1)
+      }
+      sb.write_string("}")
+    }
+    JsonValue::JStr(s) => json_quote(sb, s)
+    JsonValue::JNum(n) => sb.write_string(n)
+    JsonValue::JBool(b) => sb.write_string(if b { "true" } else { "false" })
+    JsonValue::JNull => sb.write_string("null")
+  }
+}
+
+// (a record's value in a cell: nothing for none or null, a string as itself, the rest on one line)
+fn json_cell(v : Option[JsonValue]) -> String {
+  match v {
+    None | Some(JsonValue::JNull) => ""
+    Some(JsonValue::JStr(s)) => s
+    Some(JsonValue::JNum(n)) => n
+    Some(JsonValue::JBool(b)) => if b { "true" } else { "false" }
+    Some(x) => {
+      let sb = StringBuilder::new()
+      json_inline(sb, x)
+      sb.to_string()
+    }
+  }
+}
+
+///|
+/// JSON Lines read (jsonPreview.ts `parseJsonLines`): each line's value (blank lines skipped), at most `rows_max`; a
+/// table where every record is an object with keys (its columns the keys in the order first seen, at most
+/// `columns_max`); `invalid` where a line is no JSON, so the source shows instead.
+pub struct ParsedJsonLines {
+  table : Option[ParsedTable]
+  records : Array[JsonValue]
+  rows_cut : Bool
+  invalid : Bool
+}
+
+///|
+pub fn json_lines_parse(text : String, rows_max~ : Int = csv_rows_max, columns_max~ : Int = csv_columns_max, truncated~ : Bool = false) -> ParsedJsonLines {
+  let lines : Array[String] = []
+  let mut start = if text.starts_with("\u{feff}") { "\u{feff}".length() } else { 0 }
+  let mut i = start
+  while i <= text.length() {
+    let c = if i < text.length() { text.code_unit_at(i) } else { 0x0A }
+    if c == 0x0A || c == 0x0D {
+      lines.push(text.slice(start, if i < text.length() { i } else { text.length() }))
+      if c == 0x0D && i + 1 < text.length() && text.code_unit_at(i + 1) == 0x0A {
+        i += 1
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  let mut rows_cut = false
+  if truncated {
+    if lines.length() > 1 {
+      let _ = lines.pop()
+    }
+    rows_cut = true
+  }
+  let records : Array[JsonValue] = []
+  for l in lines {
+    let t = l.trim(" \t").to_string()
+    if t == "" {
+      continue
+    }
+    if records.length() >= rows_max {
+      rows_cut = true
+      break
+    }
+    match json_read(t) {
+      Some(v) => records.push(v)
+      None => return ParsedJsonLines::{ table: None, records: [], rows_cut, invalid: true }
+    }
+  }
+  if records.length() == 0 {
+    return ParsedJsonLines::{ table: None, records, rows_cut, invalid: false }
+  }
+  for r in records {
+    match r {
+      JsonValue::JObj(_) => ()
+      _ => return ParsedJsonLines::{ table: None, records, rows_cut, invalid: false }
+    }
+  }
+  let headers : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  let mut columns_cut = false
+  for r in records {
+    match r {
+      JsonValue::JObj(kvs) => {
+        for kv in kvs {
+          if seen.contains(kv.0) {
+            continue
+          }
+          if headers.length() >= columns_max {
+            columns_cut = true
+            continue
+          }
+          seen.set(kv.0, true)
+          headers.push(kv.0)
+        }
+      }
+      _ => ()
+    }
+  }
+  if headers.length() == 0 {
+    return ParsedJsonLines::{ table: None, records, rows_cut, invalid: false }
+  }
+  let field_of = fn(r : JsonValue, k : String) -> Option[JsonValue] {
+    match r {
+      JsonValue::JObj(kvs) => {
+        // (a key written twice: its last value, as JSON.parse keeps it)
+        let mut found : Option[JsonValue] = None
+        for kv in kvs {
+          if kv.0 == k {
+            found = Some(kv.1)
+          }
+        }
+        found
+      }
+      _ => None
+    }
+  }
+  let rows : Array[Array[String]] = []
+  for r in records {
+    let cells : Array[String] = []
+    for h in headers {
+      cells.push(json_cell(field_of(r, h)))
+    }
+    rows.push(cells)
+  }
+  let numeric : Array[Bool] = []
+  let sample = if records.length() < 100 { records.length() } else { 100 }
+  for h in headers {
+    let mut seen_n = 0
+    let mut ok = true
+    for q in 0..<sample {
+      match field_of(records[q], h) {
+        None | Some(JsonValue::JNull) => ()
+        Some(JsonValue::JNum(_)) => seen_n += 1
+        Some(_) => {
+          ok = false
+          break
+        }
+      }
+    }
+    numeric.push(ok && seen_n > 0)
+  }
+  let table = ParsedTable::{ headers, rows, column_count: headers.length(), widths: column_widths(headers, rows), numeric, rows_cut, columns_cut }
+  ParsedJsonLines::{ table: Some(table), records, rows_cut, invalid: false }
+}

@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BftApiError, createBftApi } from "../src/api";
@@ -20,10 +20,15 @@ const options = {
   ],
   members_complete: true,
   departments: [],
-  plugins: [{ plugin_id: "plg1_1", name: "Linear", description: null }],
+  plugins: [
+    { plugin_id: "plg1_1", name: "Linear", description: null },
+    { plugin_id: "hubspot", name: "HubSpot", description: "CRM records" },
+    { plugin_id: "blender", name: "Blender", description: null },
+  ],
   plugins_status: "ok" as const,
+  recommended_plugins: { customer_support: ["hubspot"], compute_ops: ["plg1_1"] },
   handover_sources: [],
-  defaults: { probation_days: 7, timezone: "UTC", work_beat_cron: "0 9 * * 1-5" },
+  defaults: { timezone: "UTC", work_beat_cron: "0 9 * * 1-5" },
 };
 
 function setup(canCreate = true, membersComplete = true) {
@@ -46,30 +51,27 @@ function setup(canCreate = true, membersComplete = true) {
 }
 
 describe("HireOperatorDialog", () => {
-  it("hires with the template defaults, the viewer as lead and a one-week probation", async () => {
+  it("hires with the template defaults and the viewer as lead, who rules on risky actions", async () => {
     const { hire, user } = setup();
 
     await screen.findByDisplayValue(t.templates.customer_support.name);
-    expect(
-      screen.getByRole("radio", { name: t.probationPresets["7"] ?? "" })
-    ).toBeChecked();
     expect(screen.getByText("Maya Chen · maya@example.com")).toBeInTheDocument();
+    expect(screen.getByText(t.leadHint)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: t.hireConfirm }));
 
     await waitFor(() => expect(hire).toHaveBeenCalledTimes(1));
     expect(hire.mock.calls[0]?.[0]).toBe("acme");
-    expect(hire.mock.calls[0]?.[1]).toMatchObject({
+    // The whole request: no mentor unless one is picked.
+    expect(hire.mock.calls[0]?.[1]).toEqual({
       name: t.templates.customer_support.name,
       role_template: "customer_support",
       charter: templateCharter("customer_support"),
       lead_user_id: "usr_maya",
-      probation_days: 7,
       plugin_ids: [],
+      timezone: expect.any(String),
       work_beat_cron: "0 9 * * 1-5",
     });
-    // No mentor unless one is picked.
-    expect(hire.mock.calls[0]?.[1]).not.toHaveProperty("mentor_user_id");
   });
 
   it("hires with an optional mentor, never offering the lead, and says when it is refused", async () => {
@@ -105,7 +107,7 @@ describe("HireOperatorDialog", () => {
     expect(hire.mock.calls[1]?.[1]).not.toHaveProperty("mentor_user_id");
   });
 
-  it("takes another probation and a tool, and refuses a length over 90 days", async () => {
+  it("takes another role and a tool", async () => {
     const { hire, user } = setup();
     await screen.findByDisplayValue(t.templates.customer_support.name);
 
@@ -114,25 +116,48 @@ describe("HireOperatorDialog", () => {
     );
     expect(screen.getByDisplayValue(t.templates.compute_ops.name)).toBeInTheDocument();
     await user.click(screen.getByRole("checkbox", { name: "Linear" }));
-
-    await user.click(screen.getByRole("radio", { name: t.probationCustom }));
-    const days = screen.getByRole("textbox", { name: t.daysLabel });
-    await user.clear(days);
-    await user.type(days, "91");
-    await user.click(screen.getByRole("button", { name: t.hireConfirm }));
-    expect(await screen.findByText(t.errors.probation)).toBeInTheDocument();
-    expect(hire).not.toHaveBeenCalled();
-
-    await user.click(
-      screen.getByRole("radio", { name: t.probationPresets["0"] ?? "" })
-    );
     await user.click(screen.getByRole("button", { name: t.hireConfirm }));
 
     await waitFor(() => expect(hire).toHaveBeenCalledTimes(1));
     expect(hire.mock.calls[0]?.[1]).toMatchObject({
       role_template: "compute_ops",
-      probation_days: 0,
+      name: t.templates.compute_ops.name,
       plugin_ids: ["plg1_1"],
+    });
+  });
+
+  it("offers the role's data sources first, folds the other tools away and keeps picks across roles", async () => {
+    const { hire, user } = setup();
+    await screen.findByDisplayValue(t.templates.customer_support.name);
+
+    const sources = screen.getByRole("group", { name: t.pluginsRecommendedLabel });
+    expect(
+      within(sources)
+        .getAllByRole("checkbox")
+        .map((box) => box.getAttribute("name"))
+    ).toHaveLength(1);
+    await user.click(within(sources).getByRole("checkbox", { name: /HubSpot/ }));
+
+    await user.click(screen.getByText(t.pluginsOthers(2)));
+    await user.click(screen.getByRole("checkbox", { name: "Blender" }));
+
+    // Another role recommends other sources; what was picked stays picked.
+    await user.click(
+      screen.getByRole("radio", { name: new RegExp(t.templates.compute_ops.title) })
+    );
+    expect(
+      within(screen.getByRole("group", { name: t.pluginsRecommendedLabel })).getByRole(
+        "checkbox",
+        { name: "Linear" }
+      )
+    ).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /HubSpot/ })).toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: t.hireConfirm }));
+    await waitFor(() => expect(hire).toHaveBeenCalledTimes(1));
+    expect(hire.mock.calls[0]?.[1]).toMatchObject({
+      role_template: "compute_ops",
+      plugin_ids: ["hubspot", "blender"],
     });
   });
 

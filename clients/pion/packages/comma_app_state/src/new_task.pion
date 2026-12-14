@@ -379,7 +379,11 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
       self.new_task_pending.set(now)
       self.new_task.set(None)
       self.new_task_open.set(false)
-      self.say_new_task_making(p)
+      // (a chat card's Task: its card stands for it while it is made)
+      if signals::untracked(fn() { self.new_task_for.get() }) == "" {
+        self.say_new_task_making(p)
+      }
+      self.new_task_for.set("")
       let out = [Effect::StartTaskAt(d.key, sent, d.target)]
       for e in self.let_go_new_task_files() {
         out.push(e)
@@ -424,6 +428,10 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
 // The Task (or the request) asked for under `key` made: `conv` its conversation (a request's id).
 fn AppModel::new_task_made(self : AppModel, key : String, conv : String) -> Array[Effect] {
   let none : Array[Effect] = []
+  match self.take_task_ask(key) {
+    Some(x) => return self.card_task_made(key, conv, x)
+    None => ()
+  }
   match signals::untracked(fn() { self.new_task.get() }) {
     Some(d) =>
       if d.key == key {
@@ -499,6 +507,8 @@ fn AppModel::new_task_refused(self : AppModel, key : String, why : String) -> Ar
   }
   match failed {
     Some(p) => {
+      // (a chat card's: its card asks again)
+      let _ = self.take_task_ask(key)
       self.new_task_pending.set(next)
       self.say(why, detail=new_task_preview(p.text), tone=NoticeTone::NoticeFailed, actions=[("common_retry", AppAction::NewTaskRetry(key)), ("station_task_edit", AppAction::NewTaskEdit(key))], key=new_task_toast_key(key))
     }
@@ -520,6 +530,9 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
             let back = NewTaskDraft::{ ..d, asking: false, collaborator_id: "", collaborator_name: "", collaborator_workspace: "", stage: NewTaskStage::NewTaskEditing }
             // (a Task together takes its person next: `NewTaskPerson`)
             self.new_task.set(Some(if kind == "request" { NewTaskDraft::{ ..back, asking: true } } else { back }))
+            if kind != "request" {
+              self.maybe_fallback_auto_computer()
+            }
             none
           } else {
             none
@@ -606,25 +619,37 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::NewTaskRestore(place, model) =>
       match draft {
         Some(d) =>
-          if editing && d.collaborator_id == "" && !d.asking {
+          if editing {
+            if d.collaborator_id != "" || d.asking {
+              self.new_task_remembered_place_holds_for.set(d.key)
+              return none
+            }
             // (a computer or a still.fail station is kept, waiting on what it depends on, and so is nothing kept ("": the
             // host has none for the workspace); Comma's cloud and Code at once: `settle_new_task_place`)
             let target = new_task_place_of(place)
-            self.new_task_kept.set(match target {
+            let kept = match target {
               Some(t) =>
                 match t {
                   NewTaskTarget::TargetComputer(_) | NewTaskTarget::TargetStation(_, _) => Some(NewTaskKept::KeptPlace(t))
                   _ => None
                 }
               None => if place == "" { Some(NewTaskKept::KeptNothing) } else { None }
-            })
+            }
+            self.new_task_kept.set(kept)
             let restored_model = new_task_model_of(model)
             let restored_effort = new_task_effort_of(model)
             if restored_effort != "" || model == "" || model == "builtin" {
               self.new_task_cloud_effort.set(restored_effort)
             }
+            self.new_task_remembered_place_holds_for.set("")
+            self.new_task_auto_computer = ""
+            self.new_task_exhausted_auto.clear()
             self.new_task.set(Some(NewTaskDraft::{ ..d, target: target.unwrap_or(d.target), model: restored_model }))
-            self.settle_new_task_place()
+            if kept is None {
+              self.new_task_remembered_place_holds_for.set(d.key)
+            } else {
+              self.settle_new_task_place()
+            }
             none
           } else {
             none
@@ -701,4 +726,222 @@ pub fn AppModel::target_full(self : AppModel, grant : String) -> Bool {
     }
   }
   false
+}
+
+// --- `/new-task`'s card (AgentRequestCard.tsx `TaskCreateRequestCard`) ----------------------------------------------
+// The card's choices are the New task window's own, drawn in the chat: while its request asks, the card holds the
+// window's draft (`new_task_for`), its prompt the words; the Task it makes goes as the window's does, and once made its
+// request is completed with what was made (`agentRequests.completeTaskCreate`) rather than a toast told.
+
+///|
+/// The device's choice that `/new-task` makes its Task by itself with the choices it last made (`slashNewTaskRemember`).
+pub let slash_new_task_remember_pref : String = "slashNewTaskRemember"
+
+// (what `/new-task` last made and for whom, a line each: the kind, the recipient's grant and name, the person's id and
+// name: `slashKind`, `slashTargetGrantId`, `slashPersonId` of newTaskChoice.ts)
+let slash_new_task_choice_pref : String = "slashNewTaskChoice"
+
+///|
+/// Whether the Task the card `id` asked for is on its way, or made.
+pub fn AppModel::new_task_asked(self : AppModel, id : String) -> Bool {
+  for x in self.new_task_asks {
+    if x.1 == id {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Whether the card `id` made its Task by itself once already (and so never again), noting it did if `mark`.
+pub fn AppModel::new_task_auto_made(self : AppModel, id : String, mark~ : Bool = false) -> Bool {
+  if self.new_task_auto.contains(id) {
+    return true
+  }
+  if mark {
+    self.new_task_auto.push(id)
+  }
+  false
+}
+
+fn AppModel::take_task_ask(self : AppModel, key : String) -> Option[(String, String, String, String)] {
+  let rest : Array[(String, String, String, String, String)] = []
+  let mut got = None
+  for x in self.new_task_asks {
+    if x.0 == key {
+      got = Some((x.1, x.2, x.3, x.4))
+    } else {
+      rest.push(x)
+    }
+  }
+  self.new_task_asks = rest
+  got
+}
+
+fn AppModel::bind_task_card(self : AppModel, a : AgentAsk) -> Array[Effect] {
+  let none : Array[Effect] = []
+  if signals::untracked(fn() { self.new_task.get() }) != None || self.new_task_asked(a.id) {
+    return none
+  }
+  let _ = self.apply(AppAction::OpenNewTask)
+  let d = match signals::untracked(fn() { self.new_task.get() }) {
+    Some(d) => d
+    None => return none
+  }
+  // (the window is not open: the card is)
+  self.new_task_open.set(false)
+  self.new_task_for.set(a.id)
+  self.new_task.set(Some(NewTaskDraft::{ ..d, text: a.reason }))
+  if signals::untracked(fn() { self.pref_on(slash_new_task_remember_pref, false) }) {
+    self.restore_slash_choice()
+  }
+  none
+}
+
+// (the draft takes what `/new-task` remembers it last made and for whom (`readNewTaskChoice`))
+fn AppModel::restore_slash_choice(self : AppModel) -> Unit {
+  let lines : Array[String] = []
+  for x in signals::untracked(fn() { self.pref(slash_new_task_choice_pref, "") }).split("\n") {
+    lines.push(x.to_string())
+  }
+  if lines.length() == 5 {
+    if lines[0] == "request" && lines[1] != "" {
+      let _ = self.new_task_act(AppAction::NewTaskKind("request"))
+      let _ = self.new_task_act(AppAction::NewTaskRecipient(lines[1], lines[2]))
+    } else if lines[0] == "together" && lines[3] != "" {
+      let _ = self.new_task_act(AppAction::NewTaskPerson(lines[3], lines[4]))
+    }
+  }
+}
+
+// (what `/new-task` remembers of the draft `d`: what it makes and for whom (`updateNewTaskChoice`'s `slashKind`,
+// `slashTargetGrantId`, `slashPersonId`))
+fn AppModel::remember_slash_choice(self : AppModel, d : NewTaskDraft) -> Array[Effect] {
+  let kind = if d.collaborator_id != "" { "together" } else if d.asking { "request" } else { "task" }
+  self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(slash_new_task_choice_pref, [kind, d.recipient, d.recipient_name, d.collaborator_id, d.collaborator_name].join("\n"))))
+}
+
+///|
+/// What `new_task_for` holds while Settings › General's editor of `/new-task`'s choices holds the draft
+/// (AppSettingsRoute.tsx `NewStationTaskDialog choiceEditor`).
+pub let new_task_choices_for : String = "settings:new-task"
+
+// (what the draft makes, or for whom, picked; in the editor, remembered at once: its picks are `/new-task`'s choices)
+fn AppModel::new_task_pick(self : AppModel, a : AppAction) -> Array[Effect] {
+  let out = self.new_task_act(a)
+  if signals::untracked(fn() { self.new_task_for.get() }) == new_task_choices_for {
+    match signals::untracked(fn() { self.new_task.get() }) {
+      Some(d) => {
+        for e in self.remember_slash_choice(d) {
+          out.push(e)
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+// (the editor shown: it takes the draft as a card does, while no window or card holds it, starting from what is
+// remembered; gone: it lets the draft go. It makes nothing: `submit` is the card's and the window's.)
+fn AppModel::new_task_choices(self : AppModel, on : Bool) -> Array[Effect] {
+  let none : Array[Effect] = []
+  let holds = signals::untracked(fn() { self.new_task_for.get() }) == new_task_choices_for
+  if !on {
+    return if holds { self.apply(AppAction::CloseNewTask) } else { none }
+  }
+  // (only while Settings shows General: a page let go with Settings never takes the draft again on its way out)
+  if holds || signals::untracked(fn() { self.new_task.get() }) != None || signals::untracked(fn() { self.settings.get() }) != Some(SettingsTab::General) {
+    return none
+  }
+  let _ = self.apply(AppAction::OpenNewTask)
+  if signals::untracked(fn() { self.new_task.get() }) is None {
+    return none
+  }
+  self.new_task_open.set(false)
+  self.new_task_for.set(new_task_choices_for)
+  self.restore_slash_choice()
+  none
+}
+
+fn AppModel::release_task_card(self : AppModel, id : String) -> Array[Effect] {
+  if signals::untracked(fn() { self.new_task_for.get() }) == id { self.apply(AppAction::CloseNewTask) } else { [] }
+}
+
+fn AppModel::create_from_card(self : AppModel, a : AgentAsk, target : String, model : String, remember : Bool) -> Array[Effect] {
+  let none : Array[Effect] = []
+  if signals::untracked(fn() { self.new_task_for.get() }) != a.id {
+    return none
+  }
+  let d = match signals::untracked(fn() { self.new_task.get() }) {
+    Some(d) => d
+    None => return none
+  }
+  let kind = if d.collaborator_id != "" { "together" } else if d.asking { "request" } else { "task" }
+  let rest : Array[(String, String, String, String, String)] = []
+  for x in self.new_task_asks {
+    if x.0 != d.key {
+      rest.push(x)
+    }
+  }
+  rest.push((d.key, a.id, kind, target, model))
+  self.new_task_asks = rest
+  let made = self.submit_new_task()
+  if made.length() == 0 {
+    let _ = self.take_task_ask(d.key)
+    return none
+  }
+  // (a ticked box remembers these choices and turns remembering on; an unticked one turns it off)
+  let out : Array[Effect] = []
+  let set = fn(k : String, v : String) {
+    for e in self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(k, v))) {
+      out.push(e)
+    }
+  }
+  if remember != signals::untracked(fn() { self.pref_on(slash_new_task_remember_pref, false) }) {
+    set(slash_new_task_remember_pref, if remember { "true" } else { "false" })
+  }
+  if remember {
+    for e in self.remember_slash_choice(d) {
+      out.push(e)
+    }
+  }
+  for e in made {
+    out.push(e)
+  }
+  out
+}
+
+fn AppModel::card_task_made(self : AppModel, key : String, conv : String, x : (String, String, String, String)) -> Array[Effect] {
+  let (id, kind, target, model) = x
+  // (its card never takes a draft again: its Task is made, and its request is told so)
+  self.new_task_asks.push(("", id, kind, target, model))
+  let out : Array[Effect] = []
+  match signals::untracked(fn() { self.new_task.get() }) {
+    Some(d) =>
+      if d.key == key {
+        self.new_task.set(None)
+        self.new_task_for.set("")
+        for e in self.let_go_new_task_files() {
+          out.push(e)
+        }
+      }
+    None => ()
+  }
+  let rest : Array[NewTaskPending] = []
+  for p in signals::untracked(fn() { self.new_task_pending.get() }) {
+    if p.key != key {
+      rest.push(p)
+    }
+  }
+  self.new_task_pending.set(rest)
+  // (a request says which request it is and whom it went to; a Task its conversation, where and on what; a Task
+  // together whom it is with)
+  let parts = if kind == "request" {
+    [("request_id", conv), ("target_label", target)]
+  } else {
+    [("conversation_id", conv), ("target_label", target), ("model_label", if kind == "together" { "" } else { model })]
+  }
+  out.push(Effect::Ask(AskFx::CompleteTaskCreate(id, key, kind, parts)))
+  out
 }

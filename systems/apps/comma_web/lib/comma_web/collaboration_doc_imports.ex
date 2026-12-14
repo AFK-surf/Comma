@@ -357,9 +357,10 @@ defmodule CommaWeb.CollaborationDocImports do
            true <- organization_grant?(connection, tenant, provider, owner),
            :ok <- active(connection, provider),
            {:ok, %{"TOKEN" => token}} when is_binary(token) and token != "" <-
-             Salix.Bindings.MCPCredentials.resolve(%{
+             Salix.Bindings.MCPCredentials.resolve_internal(%{
                "tenant_id" => tenant,
                "group_id" => group,
+               "owner" => owner,
                "oauth_binding_refs" => %{
                  "TOKEN" => %{
                    "binding_id" => binding["binding_id"],

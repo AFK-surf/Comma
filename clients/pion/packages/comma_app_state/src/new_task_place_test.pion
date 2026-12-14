@@ -127,3 +127,63 @@ test "new task place C4-C7: a still.fail station chosen: listed, there; its stat
   let _ = m2.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetStation("dev", "st_b")))
   debug_assert(m2.new_task_place_now() == NewTaskPlaceNow::PlaceWaiting, "C7 the devices not known")
 }
+
+test "new task place: auto-picked local computer with 0 runs tries next online computer then falls back to TargetCloud without persisting" {
+  // 1. Single empty auto-picked computer falls back to TargetCloud without emitting persist effects.
+  let m1 = ntp_open("")
+  let _ = m1.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_empty", true)]), false))
+  debug_assert(ntp_target(m1) == Some(ntp_comp("st_empty")), "auto-picked first online computer")
+  let fx1 = m1.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
+  debug_assert(ntp_target(m1) == Some(NewTaskTarget::TargetCloud) && fx1 == [], "falls back to TargetCloud without persisting")
+
+  // 2. Two online computers: skips empty first computer and selects second online computer with runs.
+  let m2 = ntp_open("")
+  let _ = m2.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_empty", true), ("st_ready", true)]), false))
+  debug_assert(ntp_target(m2) == Some(ntp_comp("st_empty")), "starts on first online computer")
+  let fx2 = m2.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
+  debug_assert(ntp_target(m2) == Some(ntp_comp("st_ready")) && fx2 == [], "advances to next online computer without persisting")
+  let _ = m2.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{
+    station: "st_ready",
+    loading: false,
+    failed: "",
+    runs: [NewTaskComputerRun::{ key: "p1\tm1", profile: "p1", profile_name: "P1", runtime: "claude", model: "m1" }],
+  }))
+  debug_assert(ntp_target(m2) == Some(ntp_comp("st_ready")), "stays on runnable second computer")
+
+  // 3. Manual selection of an empty computer is never bounced away.
+  let m3 = ntp_open("")
+  let _ = m3.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_empty", true)]), false))
+  let _ = m3.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
+  debug_assert(ntp_target(m3) == Some(NewTaskTarget::TargetCloud), "initial auto-pick fell back")
+  let _ = m3.dispatch(AppAction::NewTaskSetTarget(ntp_comp("st_empty")))
+  let _ = m3.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
+  debug_assert(ntp_target(m3) == Some(ntp_comp("st_empty")), "manual pick stays on st_empty")
+
+  // 4. Remembered online computer with 0 runs is not overwritten.
+  let m4 = ntp_open("station:st_empty")
+  let _ = m4.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_empty", true)]), false))
+  debug_assert(ntp_target(m4) == Some(ntp_comp("st_empty")), "remembered online computer selected")
+  let _ = m4.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
+  debug_assert(ntp_target(m4) == Some(ntp_comp("st_empty")), "remembered online computer stays selected")
+}
+
+test "new task place: switching task -> request -> task preserves auto-fallback on empty runs without bouncing manual selection" {
+  // 1. Auto-picked A -> switch to request -> A loads empty runs -> switch back to task -> falls back to TargetCloud.
+  let m1 = ntp_open("")
+  let _ = m1.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_empty", true)]), false))
+  debug_assert(ntp_target(m1) == Some(ntp_comp("st_empty")), "auto-picked st_empty")
+  let _ = m1.dispatch(AppAction::NewTaskKind("request"))
+  let _ = m1.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
+  debug_assert(ntp_target(m1) == Some(ntp_comp("st_empty")), "deferred while in request mode")
+  let _ = m1.dispatch(AppAction::NewTaskKind("task"))
+  debug_assert(ntp_target(m1) == Some(NewTaskTarget::TargetCloud), "falls back to TargetCloud when returning to task")
+
+  // 2. Manual pick A -> switch to request -> A loads empty runs -> switch back to task -> stays on A.
+  let m2 = ntp_open("")
+  let _ = m2.dispatch(AppAction::NewTaskPlacesKnown(Some([("st_empty", true)]), false))
+  let _ = m2.dispatch(AppAction::NewTaskSetTarget(ntp_comp("st_empty")))
+  let _ = m2.dispatch(AppAction::NewTaskKind("request"))
+  let _ = m2.dispatch(AppAction::NewTaskComputerRunsLoaded(NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
+  let _ = m2.dispatch(AppAction::NewTaskKind("task"))
+  debug_assert(ntp_target(m2) == Some(ntp_comp("st_empty")), "manual pick stays on st_empty")
+}

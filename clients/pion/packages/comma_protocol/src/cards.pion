@@ -440,12 +440,29 @@ pub enum AgentRequestKind {
   Phone(String, String, String)
   // plugin id, name, reason, workspace id
   PluginInstall(String, String, String, String)
+  // A New task card (`task_create`, agentRequests.ts:173): the prompt, the title ("" none) and what was made once it was
+  TaskCreate(String, String, Option[TaskCreateResult])
+  // A Feishu or Lark message to send as the owner's own account (`personal_im_send`, agentRequests.ts:203)
+  PersonalImSend(PersonalImSend)
+}
+
+///|
+/// What a New task card made (`AgentTaskCreateResult`, contract.ts:2100): `kind` task | request | together, the rest
+/// "" when not said.
+#derive(Eq)
+pub struct TaskCreateResult {
+  pub kind : String
+  pub conversation_id : String
+  pub group_id : String
+  pub request_id : String
+  pub target_label : String
+  pub model_label : String
 }
 
 pub struct AgentRequest {
   pub id : String
   pub kind : AgentRequestKind
-  // pending | completed | expired | cancelled | failed
+  // pending | executing | completed | expired | cancelled | failed (executing: a personal IM send the server is sending)
   pub status : String
   pub outcome : Option[String]
   // Unix ms (the server says seconds).
@@ -482,6 +499,11 @@ fn secs_ms(v : json::Json, key : String) -> Option[Int64] {
 
 fn status_ok(s : String) -> Bool {
   s == "pending" || s == "completed" || s == "expired" || s == "cancelled" || s == "failed"
+}
+
+// (`executing`: only a personal IM send's (agentRequests.ts:207); every other request's schema refuses it)
+fn status_ok_for(s : String, ty : String) -> Bool {
+  status_ok(s) || (s == "executing" && ty == "personal_im_send")
 }
 
 // `text` (agentRequests.ts:40): a string of at most 4,096 characters.
@@ -601,7 +623,7 @@ pub fn decode_agent_request(v : json::Json) -> Option[AgentRequest] {
   }
   let ty = v.get_str("type")?
   let status = v.get_str("status")?
-  if !status_ok(status) {
+  if !status_ok_for(status, ty) {
     return None
   }
   let kind = if ty == "location" {
@@ -636,6 +658,39 @@ pub fn decode_agent_request(v : json::Json) -> Option[AgentRequest] {
       bounded(p, "reason", 4000)?,
       bounded(p, "workspace_id", TEXT_MAX)?,
     )
+  } else if ty == "task_create" {
+    if !outcome_ok(v, ["created", "declined"]) {
+      return None
+    }
+    let t = v.get("task_create")?
+    let prompt = bounded(t, "prompt", 16000)?
+    let title = okay(nullish_text(t, "title"))?.unwrap_or("")
+    let result = match t.get("result") {
+      None | Some(json::Json::Null) => None
+      Some(r) => {
+        match r {
+          json::Json::Object(_) => ()
+          _ => return None
+        }
+        let kind = r.get_str("kind")?
+        if kind != "task" && kind != "request" && kind != "together" {
+          return None
+        }
+        let part = fn(k : String) -> Option[String] {
+          match okay(nullish_text(r, k)) {
+            Some(x) => Some(x.unwrap_or(""))
+            None => None
+          }
+        }
+        Some(TaskCreateResult::{ kind, conversation_id: part("conversation_id")?, group_id: part("group_id")?, request_id: part("request_id")?, target_label: part("target_label")?, model_label: part("model_label")? })
+      }
+    }
+    AgentRequestKind::TaskCreate(prompt, title, result)
+  } else if ty == "personal_im_send" {
+    if !outcome_ok(v, ["sent", "declined", "failed"]) {
+      return None
+    }
+    AgentRequestKind::PersonalImSend(decode_personal_im_send(v.get("personal_im_send")?)?)
   } else if ty == "oauth_authorization" {
     if !outcome_ok(v, ["connected", "declined"]) {
       return None
@@ -809,6 +864,18 @@ pub fn AgentRequest::redirect_uri(self : AgentRequest) -> Option[String] {
 /// The brand a plugin's mark is drawn with (`plugin.brand`).
 pub fn AgentRequest::plugin_brand(self : AgentRequest) -> Option[String] {
   part_str(self.raw, "plugin", "brand")
+}
+
+///|
+/// `agentRequests.completeTaskCreate`'s body (agentRequests.ts:483): the kind, then each of what was made that is said.
+pub fn agent_task_create_body(kind : String, parts : Array[(String, String)]) -> json::Json {
+  let pairs = [("kind", jstr(kind))]
+  for p in parts {
+    if p.1 != "" {
+      pairs.push((p.0, jstr(p.1)))
+    }
+  }
+  jobj(pairs)
 }
 
 ///|

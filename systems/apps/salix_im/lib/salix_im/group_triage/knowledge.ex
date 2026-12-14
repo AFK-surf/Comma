@@ -36,6 +36,49 @@ defmodule SalixIM.GroupTriage.Knowledge do
   @max_context_candidates 2
   @max_context_subject_chars 160
   @max_context_value_chars 2_000
+  @default_knowledge_context_limit 50
+  @max_knowledge_context_limit 99
+
+  @doc """
+  Returns active Triage context as a project-scoped Knowledge projection.
+
+  `triage_context_entries` remains the lifecycle authority. This read filters
+  active rows at the store boundary, does not copy them into another knowledge
+  table, and reports whether the bounded result is complete. The Agent id is
+  an authorization/routing input only; it does not narrow project-shared
+  Knowledge to the producing Agent.
+  """
+  def knowledge_context(project_id, group_id, agent_id, opts \\ [])
+
+  def knowledge_context(project_id, group_id, agent_id, opts)
+      when is_binary(project_id) and project_id != "" and is_binary(group_id) and
+             group_id != "" and is_binary(agent_id) and agent_id != "" and is_list(opts) do
+    limit = Keyword.get(opts, :limit, @default_knowledge_context_limit)
+
+    if Keyword.keys(opts) -- [:limit, :query, :entry_ids] == [] and is_integer(limit) and
+         limit in 1..@max_knowledge_context_limit do
+      case TriageProductRuntime.list_active_context(project_id,
+             limit: limit + 1,
+             query: Keyword.get(opts, :query),
+             entry_ids: Keyword.get(opts, :entry_ids, [])
+           ) do
+        {:ok, context} ->
+          {:ok,
+           %{
+             items: context |> Enum.take(limit) |> Enum.map(&product_context/1),
+             complete: length(context) <= limit
+           }}
+
+        _unavailable ->
+          {:error, :unavailable}
+      end
+    else
+      {:error, :invalid_triage_knowledge_context}
+    end
+  end
+
+  def knowledge_context(_project_id, _group_id, _agent_id, _opts),
+    do: {:error, :invalid_triage_knowledge_context}
 
   @doc "Resolves the active product `{project_id, agent_id}` for a group triage batch."
   @spec resolve_scope(map(), keyword()) ::
@@ -313,5 +356,60 @@ defmodule SalixIM.GroupTriage.Knowledge do
 
   defp utf8_cut(value, pos) do
     if String.valid?(binary_part(value, 0, pos)), do: pos, else: utf8_cut(value, pos - 1)
+  end
+
+  defp product_context(%{} = entry) do
+    payload = entry[:payload] || %{}
+
+    %{
+      entry_id: public_string(entry[:entry_id]),
+      context_ref: public_event_ref(entry[:entry_id]),
+      source_ref: "triage-context://#{entry[:entry_id]}",
+      kind: public_member(entry[:kind], ["project_fact", "decision", "follow_up"]),
+      state: public_member(entry[:state], [:active, :proposed, :resolved, :stopped, :superseded]),
+      subject: public_string(payload["subject"]),
+      value: public_string(payload["value"]),
+      confidence: public_member(payload["confidence"], ["explicit", "inferred"]),
+      knowledge_scope:
+        public_member(payload["knowledge_scope"], ["person", "project", "unattributed"]),
+      scope_owner: payload["scope_owner"],
+      source_attribution: payload["source_attribution"] || [],
+      follow_up_basis:
+        public_member(payload["follow_up_basis"], [
+          "unconfirmed",
+          "reminder_confirmed",
+          "agent_owned"
+        ]),
+      source_count: payload["source_refs"] |> List.wrap() |> length(),
+      next_check_at_ms: public_datetime_ms(entry[:next_check_at]),
+      resolved_at_ms: public_datetime_ms(entry[:resolved_at]),
+      resolved_reason:
+        public_member(payload["resolved_reason"], ["evidenced_completion", "reminder_delivered"]),
+      stopped_at_ms: public_datetime_ms(entry[:stopped_at]),
+      stopped_reason:
+        if(entry[:state] == :stopped, do: public_string(payload["resolved_reason"])),
+      inserted_at_ms: public_non_negative(entry[:inserted_at]),
+      updated_at_ms: public_non_negative(entry[:updated_at])
+    }
+  end
+
+  defp public_event_ref(value) when is_binary(value) and value != "" do
+    digest = :crypto.hash(:sha256, value) |> Base.encode16(case: :lower)
+    "triage-" <> binary_part(digest, 0, 12)
+  end
+
+  defp public_event_ref(_value), do: nil
+
+  defp public_datetime_ms(%DateTime{} = value), do: DateTime.to_unix(value, :millisecond)
+  defp public_datetime_ms(_value), do: nil
+
+  defp public_non_negative(value) when is_integer(value) and value >= 0, do: value
+  defp public_non_negative(_value), do: 0
+
+  defp public_string(value) when is_binary(value) and value != "", do: value
+  defp public_string(_value), do: nil
+
+  defp public_member(value, allowed) when is_list(allowed) do
+    if value in allowed, do: value, else: nil
   end
 end

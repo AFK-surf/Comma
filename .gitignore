@@ -32,6 +32,7 @@ clients/apps/electron/src/main/generated/native-capability-main-artifacts.ts
 # swallow Elixir source under systems/**/artifacts/.
 clients/artifacts/
 dist-electron/
+clients/pion/packages/comma_web/dist-staging/
 *.tsbuildinfo
 .context
 

@@ -395,11 +395,13 @@ defmodule SalixIM.ModelMentionTask do
     end
   end
 
-  # Told off the request: the window's answer does not wait for it. Over the
-  # bounded pool, the Router learns of the Task from its Task list instead.
-  defp tell_router_later(group_id, source_id, context) do
+  @doc """
+  Stages what happened for the Router's next round off the request path. Over
+  the bounded pool, the Router learns of the Task from its Task list instead.
+  """
+  def tell_router_later(group_id, source_id, context, event_type \\ "model_task") do
     case SystemsRuntime.TaskSupervisor.start_child(SalixIM.ConversationNotificationTasks, fn ->
-           tell_router(group_id, source_id, context)
+           tell_router(group_id, source_id, context, event_type)
          end) do
       {:ok, _pid} ->
         :ok

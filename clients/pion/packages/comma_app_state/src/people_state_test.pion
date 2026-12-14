@@ -43,7 +43,7 @@ test "person tasks: Tasks together they share, Tasks together others host, reque
     TaskMeta::{ requested_by_avatar: "", host: None, id: "t1", activity: "", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
     TaskMeta::{ requested_by_avatar: "", host: None, id: "t1_done", activity: "", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
   ]
-  let collabs = [CollabRow::{ id: "c1", invited: true, title: "Hosted by them", task: "t9", group: "g", workspace: "w", host: "p1", host_name: "Host", host_avatar: "", members: [], member_people: [], at_ms: now - 500L }]
+  let collabs = [CollabRow::{ id: "c1", invited: true, title: "Hosted by them", task: "t9", group: "g", workspace: "w", host: "p1", host_name: "Host", host_avatar: "", members: [], member_people: [], at_ms: now - 500L, task_status: "" }]
   let incoming = [
     IncomingRequestRow::{ avatar: "", id: "r1", sender_id: "p1", task: "t2", sender: "P", email: "", title: "From their request", content: "", status: "accepted", task_status: "completed", created_ms: now - 9000L, decline_reason: "", cft: None },
     IncomingRequestRow::{ avatar: "", id: "r_run", sender_id: "p1", task: "t3", sender: "P", email: "", title: "Running request", content: "", status: "accepted", task_status: "running", created_ms: now - 8500L, decline_reason: "", cft: None },
@@ -67,7 +67,7 @@ test "person tasks: Tasks together they share, Tasks together others host, reque
     }
     abort("missing row " + k)
   }
-  debug_assert(by_key("host:t1").actions == [], "in-progress hosted task offers no archive action")
+  debug_assert(by_key("host:t1").actions == ["close_collab"], "in-progress hosted task offers close_collab instead of archive")
   debug_assert(by_key("host:t1_done").actions == ["archive_task"], "finished hosted task offers archive_task")
   debug_assert(by_key("from:r1").actions == ["archive_task"] && by_key("from:r1").open == PersonOpen::PersonTask("t2"), "finished incoming task offers archive_task")
   debug_assert(by_key("from:r_run").actions == [], "in-progress incoming task offers no archive action")

@@ -238,6 +238,25 @@ export class TasksArchive {
           );
         },
       },
+      "tasks.setStatus": {
+        doing: true,
+        run: (p) => {
+          const group = string(p, "group");
+          const conversation = string(p, "conversation");
+          const raw = p as { status?: unknown; version?: unknown };
+          if (raw.status !== "completed" && raw.status !== "cancelled")
+            throw CoreError.invalid("status is completed or cancelled");
+          if (typeof raw.version !== "number" || !Number.isFinite(raw.version))
+            throw CoreError.invalid("version is required");
+          if (this.hosted?.owns(conversation))
+            throw CoreError.invalid("station-hosted tasks do not support setStatus");
+          return this.#setStatus(
+            { groupId: group, conversationId: conversation },
+            raw.status,
+            raw.version
+          );
+        },
+      },
       "tasks.rename": {
         doing: true,
         run: (p) => {
@@ -466,6 +485,63 @@ export class TasksArchive {
               this.#tasks.settle(stage, false);
               this.onArchiveSettled?.(group, conversation, false);
             }
+            this.#changing.delete(key);
+          })
+        ),
+        Effect.as(true)
+      );
+    });
+  }
+
+  #setStatus(
+    task: TaskRef,
+    status: "completed" | "cancelled",
+    version: number
+  ): Effect.Effect<boolean, CoreError> {
+    const ctx = this.#ctx;
+    const { groupId: group, conversationId: conversation } = task;
+    const key = `${group}\u0000${conversation}`;
+    return Effect.suspend(() => {
+      if (this.#changing.has(key)) return Effect.succeed(false);
+      this.#changing.add(key);
+      const stage = this.#tasks.stage({
+        ...task,
+        status,
+        version,
+      });
+      let settled = false;
+      return ctx.session.account().pipe(
+        Effect.flatMap((account) =>
+          ctx.api.request(
+            account,
+            "POST",
+            `${groupConversationPath(task)}/status`,
+            taskSummarySchema,
+            { status, expected_updated_at: version }
+          )
+        ),
+        Effect.tap((committed) =>
+          Effect.sync(() => {
+            settled = true;
+            this.#tasks.settle(stage, true);
+            this.#summaries.invalidate();
+            this.#summaries.record(committed);
+            this.#reconcile(conversation);
+          })
+        ),
+        Effect.tapError((error) =>
+          Effect.sync(() => {
+            settled = true;
+            this.#tasks.settle(stage, false);
+            if (error.status === 409) {
+              this.#summaries.invalidate();
+              this.#reconcile(conversation);
+            }
+          })
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (!settled) this.#tasks.settle(stage, false);
             this.#changing.delete(key);
           })
         ),

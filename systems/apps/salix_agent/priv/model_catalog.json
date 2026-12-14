@@ -1,5 +1,5 @@
 {
- "generated_from": "models.dev snapshot 2026-12-12T03:44:41.333Z",
+ "generated_from": "models.dev snapshot 2026-12-14T14:10:00.000Z",
  "sources": {
   "openai": {
    "name": "OpenAI",
@@ -7522,11 +7522,41 @@
    }
   },
   {
+   "id": "deepseek-v4.1-flash-1017-ultrafast",
+   "name": "DeepSeek V4.1 Flash 1017 Ultrafast",
+   "family": "DeepSeek Flash Ultrafast",
+   "vendor": "deepseek",
+   "release_date": "2026-11-06",
+   "efforts": [
+    "low",
+    "high",
+    "max"
+   ],
+   "images": true,
+   "context_tokens": 1048576,
+   "max_tokens": 1048576,
+   "routes": {
+    "vercel-ai-gateway": {
+     "model": "deepseek/deepseek-v4.1-flash-1017-ultrafast",
+     "protocol": "anthropic"
+    },
+    "fireworks": {
+     "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+     "protocol": "chat_completions"
+    }
+   },
+   "price": {
+    "input": 2.4,
+    "output": 9.6,
+    "cache_read": 0.048
+   }
+  },
+  {
    "id": "deepseek-flash",
-   "name": "DeepSeek V4.1 Flash 1017",
+   "name": "DeepSeek V4.1 Flash 1214",
    "family": "DeepSeek Flash",
    "vendor": "deepseek",
-   "release_date": "2026-10-17",
+   "release_date": "2026-12-14",
    "efforts": [
     "low",
     "high",
@@ -7556,11 +7586,11 @@
    }
   },
   {
-   "id": "deepseek-v4.1-flash-1017-ultrafast",
-   "name": "DeepSeek V4.1 Flash 1017 Ultrafast",
-   "family": "DeepSeek Flash Ultrafast",
+   "id": "deepseek-v4.1-flash-1214",
+   "name": "DeepSeek V4.1 Flash 1214",
+   "family": "DeepSeek Flash",
    "vendor": "deepseek",
-   "release_date": "2026-11-06",
+   "release_date": "2026-12-14",
    "efforts": [
     "low",
     "high",
@@ -7568,21 +7598,21 @@
    ],
    "images": true,
    "context_tokens": 1048576,
-   "max_tokens": 1048576,
+   "max_tokens": 393216,
    "routes": {
-    "vercel-ai-gateway": {
-     "model": "deepseek/deepseek-v4.1-flash-1017-ultrafast",
-     "protocol": "anthropic"
+    "openrouter": {
+     "model": "deepseek/deepseek-v4.1-flash-1214",
+     "protocol": "chat_completions"
     },
-    "fireworks": {
-     "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+    "huggingface": {
+     "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
      "protocol": "chat_completions"
     }
    },
    "price": {
-    "input": 2.4,
-    "output": 9.6,
-    "cache_read": 0.048
+    "input": 0.15,
+    "output": 0.6,
+    "cache_read": 0.003
    }
   },
   {

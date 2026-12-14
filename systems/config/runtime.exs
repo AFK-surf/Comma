@@ -698,7 +698,9 @@ config :comma_web,
   web_cookie_origin: comma_web_cookie_origin,
   admin_cookie_origin: comma_admin_cookie_origin,
   im_guest_entry_origins: comma_im_guest_entry_origins,
-  app_url_scheme: comma_app_url_scheme
+  app_url_scheme: comma_app_url_scheme,
+  proactive_direct_home_enabled:
+    SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactive_direct_home_enabled)) != false
 
 # Comma product Telegram DM ingress is opt-in. Webhook registration remains an
 # explicit release operation (`mix comma.telegram.webhook --apply`); boot and
@@ -1888,7 +1890,6 @@ if :salix in enabled do
     end
 
     config :salix_im,
-      slack_triage_clickhouse_patrol: [],
       slack_message_mirror_outbox_drainer: [
         batch_size:
           SalixStore.ConfigJson.integer(salix_config, ~w(slack_mirror outbox batch_size)) || 200,
@@ -2123,19 +2124,6 @@ if :salix in enabled do
       _ ->
         []
     end
-
-  if debounce_ms = SalixStore.ConfigJson.integer(salix_config, ~w(native_triage debounce_ms)) do
-    config :salix_web, native_triage_debounce_ms: debounce_ms
-  end
-
-  if max_wait_ms = SalixStore.ConfigJson.integer(salix_config, ~w(native_triage max_wait_ms)) do
-    config :salix_web, native_triage_max_wait_ms: max_wait_ms
-  end
-
-  if max_concurrent =
-       SalixStore.ConfigJson.integer(salix_config, ~w(native_triage max_concurrent_evaluations)) do
-    config :salix_web, native_triage_max_concurrent_evaluations: max_concurrent
-  end
 
   config :salix_web,
          SalixWeb.DashboardEndpoint,

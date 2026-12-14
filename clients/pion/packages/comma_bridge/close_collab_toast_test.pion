@@ -1,0 +1,102 @@
+// Closing a hosted collaboration through the bridge waits for the server's answer before showing a toast or closing the
+// sidebar tab: a 409/failure shows `task_requests_failed` and keeps the tab open; a 200 shows `people_collab_closed_toast`
+// and closes the tab; a precondition refusal (unknown task) fails cleanly rather than being swallowed.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+
+fn cct_signed_in() -> Run {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      match c {
+        comma_core::CoreCmd::SetTaskStatus(_, _) => app.host.cmd(c)
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  Run::{ app, b, cmds, opened }
+}
+
+fn cct_has_tab(m : comma_app_state::AppModel, tab_id : String) -> Bool {
+  for item in m.sidebar_view().items {
+    if item.id() == tab_id {
+      return true
+    }
+  }
+  false
+}
+
+let cct_path : String = "/v1/comma/groups/g_demo/conversations/t-smoke/status"
+
+test "bridge close collaboration: 409 shows failure toast and keeps sidebar tab; 200 shows closed toast and closes tab" {
+  let r = cct_signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-smoke")))
+  debug_assert(cct_has_tab(m, "task:t-smoke"), "sidebar tab opened")
+
+  // In-flight: no toast and tab stays open until server answers.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CloseCollaboration("t-smoke", true))))
+  r.b.sync()
+  debug_assert(asked(r, "POST", cct_path) == 1, "POST .../status sent")
+  debug_assert(m.ui.notice.get() is None, "no premature toast while in flight")
+  debug_assert(cct_has_tab(m, "task:t-smoke"), "tab stays open while in flight")
+
+  // 409 conflict: shows failure toast, keeps tab open, and refreshes the task list so retry uses the latest version.
+  let list_before = asked(r, "GET", "/v1/comma/groups/g_demo/conversations?")
+  debug_assert(r.app.host.respond("POST", cct_path, 409, "{\"error\":{\"code\":\"conflict\",\"message\":\"The task changed\"}}"), "answered 409")
+  debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/conversations?") == list_before + 1, "409 refreshes task list")
+  debug_assert(r.app.host.respond("GET", "/v1/comma/groups/g_demo/conversations", 200, "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"t-smoke\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Smoke task\",\"updated_at\":199}]}"), "answered refreshed task list")
+  r.app.settle()
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.title == comma_app::msg("task_requests_failed"), "failure toast shown on 409: \{n.title}")
+    None => debug_assert(false, "409 failure must be shown")
+  }
+  debug_assert(cct_has_tab(m, "task:t-smoke"), "tab stays open after 409 failure")
+
+  // 200 OK: retry carries refreshed expected_updated_at (199), shows closed toast, and closes sidebar tab.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CloseCollaboration("t-smoke", true))))
+  r.b.sync()
+  debug_assert(asked(r, "POST", cct_path) == 2, "POST .../status retried")
+  let mut retry_body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.starts_with(cct_path) {
+      retry_body = match s.req.body { Some(b) => b; None => "" }
+    }
+  }
+  debug_assert(retry_body.contains("\"expected_updated_at\":199"), "retry carries refreshed version: \{retry_body}")
+  debug_assert(r.app.host.respond("POST", cct_path, 200, "{\"group_id\":\"g_demo\",\"id\":\"t-smoke\",\"kind\":\"agent_task\",\"status\":\"cancelled\",\"title\":\"Smoke task\",\"updated_at\":200}"), "answered 200")
+  r.app.settle()
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeDone && n.title == comma_app::msg("people_collab_closed_toast"), "closed toast shown on 200: \{n.title}")
+    None => debug_assert(false, "200 success must show closed toast")
+  }
+  debug_assert(!cct_has_tab(m, "task:t-smoke"), "sidebar tab closed after 200")
+}
+
+test "bridge close collaboration: unknown task precondition refusal shows failure toast" {
+  let r = cct_signed_in()
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CloseCollaboration("t-unknown", true))))
+  r.b.sync()
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/conversations/t-unknown/status") == 0, "no HTTP request for unknown task")
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.tone == comma_app_state::NoticeTone::NoticeFailed && n.title == comma_app::msg("task_requests_failed"), "precondition refusal shown as failure: \{n.title}")
+    None => debug_assert(false, "precondition refusal must not be swallowed")
+  }
+}

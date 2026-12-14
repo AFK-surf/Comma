@@ -117,3 +117,12 @@ test "fill and plural edge cases: no double-interpolation, nested braces, negati
   debug_assert(format(Locale::En, require_key("nav_inbox"), []) == "Inbox", "empty-args format fast path")
   debug_assert(plural(Locale::En, require_key("tasks_filter_task_count"), 1, []) == "{formattedCount} task", "plural empty args injects count without clobbering other placeholders")
 }
+
+test "P2 a plural message given its count takes the form it calls for: 1 member, 2 members (inlang countPlural)" {
+  let k = require_key("people_member_count")
+  debug_assert(format(Locale::En, k, [("count", "1")]) == "1 member", "one (old behavior: \"1 members\"): " + format(Locale::En, k, [("count", "1")]))
+  debug_assert(format(Locale::En, k, [("count", "2")]) == "2 members", "other: " + format(Locale::En, k, [("count", "2")]))
+  debug_assert(format(Locale::En, k, [("count", "0")]) == "0 members", "zero is other")
+  debug_assert(format(Locale::En, k, [("count", "1,000")]) == "1,000 members", "a formatted count is other")
+  debug_assert(plural(Locale::En, k, 1, []) == "1 member", "plural() as before")
+}

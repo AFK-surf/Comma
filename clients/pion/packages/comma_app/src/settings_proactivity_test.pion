@@ -1,0 +1,230 @@
+// Settings › Proactive suggestions (Wave 4.3A, #7575, useProactivitySettingsCategory.tsx): what the host reports is
+// shown (the sensor's state, the ready drafts, the muted apps, the coding tool and its folder, a missing Accessibility
+// grant) and every control does what the React page does: Resume for a pause left from before, the lists' Add and
+// Remove, Unmute, Open, Try on desktop, Open Devices and the default tool; what has nothing to say takes no room.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn pro_runtime(status~ : String = "running") -> comma_app_state::ProactivityRuntime {
+  let now = comma_app_state::fixture_now_ms
+  comma_app_state::ProactivityRuntime::{
+    ..comma_app_state::proactivity_runtime_none,
+    reported: true,
+    sensor_status: status,
+    accessibility_granted: status != "permission_required",
+    shown_today: 3,
+    daily_show_limit: 8,
+    muted: [
+      comma_app_state::ProactivityMutedApp::{ bundle_id: "com.microsoft.teams2", app_name: "Microsoft Teams", muted_until_ms: now + 5L * 86400000L },
+      comma_app_state::ProactivityMutedApp::{ bundle_id: "com.apple.mail", app_name: "Mail", muted_until_ms: now + 2L * 86400000L },
+    ].to_imm(),
+    paste_apps: ["Slack", "WeChat"].to_imm(),
+    app_names: [("com.tinyspeck.slackmacgap", "Slack")].to_imm(),
+    local_cli: Some(comma_app_state::ProactivityLocalCli::{
+      loaded: true,
+      failed: false,
+      tools: [
+        comma_app_state::ProactivityLocalTool::{ runtime: "claude", enabled: true, available: true },
+        comma_app_state::ProactivityLocalTool::{ runtime: "codex", enabled: true, available: true },
+      ].to_imm(),
+      choice: Some(("claude", "/Users/lin/Projects/comma")),
+      forget_failed: false,
+    }),
+    drafts: [comma_app_state::ProactivityReadyDraft::{ draft_id: "d-q4", draft_rev: 2, title: "Q4 review summary for Ada", expires_at_ms: now + 90L * 60000L }].to_imm(),
+  }
+}
+
+fn pro_opened(h~ : Double = 2600.0, runtime~ : Option[comma_app_state::ProactivityRuntime] = Some(pro_runtime()), sensor~ : Bool = true, windows~ : Array[String] = ["Bank"]) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::MacOS)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, proactivity_enabled: true })))
+  m.act(.Settings(.Do(.SetPref("proactivitySensorEnabled", if sensor { "true" } else { "false" }))))
+  m.act(.Settings(.Do(.SetPref(comma_app_state::proactivity_blocked_apps_pref, comma_app_state::proactivity_list_text(["com.tinyspeck.slackmacgap"])))))
+  m.act(.Settings(.Do(.SetPref(comma_app_state::proactivity_blocked_windows_pref, comma_app_state::proactivity_list_text(windows)))))
+  m.act(.Settings(.Do(.SetPref(comma_app_state::proactivity_doc_roots_pref, comma_app_state::proactivity_list_text(["/Users/lin/Documents/Specs"])))))
+  match runtime {
+    Some(r) => m.act(.Settings(.ProactivityLoaded(r)))
+    None => ()
+  }
+  m.act(.OpenSettings(.Proactivity))
+  let t = page(m, h~)
+  t.run_for(400.0)
+  (m, t, fx)
+}
+
+// (a control pressed where a person would: the page scrolled until it is inside Settings' card, then tapped there)
+fn pro_press(t : ui::Tester, role : view::Role, label : String) -> Unit {
+  for _ in 0..<40 {
+    match t.query(role, label=label) {
+      Some(n) => {
+        let (x, y, w, h) = n.rect
+        let cy = y + h / 2.0
+        if cy < 140.0 {
+          t.wheel(900.0, 450.0, -200.0)
+        } else if cy > 780.0 {
+          t.wheel(900.0, 450.0, 200.0)
+        } else {
+          t.tap(x + w / 2.0, cy)
+          t.run_for(100.0)
+          return
+        }
+      }
+      None => t.wheel(900.0, 450.0, 200.0)
+    }
+    t.run_for(150.0)
+  }
+  debug_assert(false, "never reached: " + label)
+}
+
+fn pro_asked(fx : Array[comma_app_state::Effect], c : comma_app_state::ProactivityCmd) -> Bool {
+  fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::Proactivity(c)))
+}
+
+test "proactivity settings (Wave 4.3A, #7575): the host's report is shown, and nothing more" {
+  let (_m, t, _fx) = pro_opened()
+  debug_assert(shows(t, "Q4 review summary for Ada"), "a ready draft")
+  debug_assert(shows(t, msg("settings_proactivity_ready_drafts")), "ready drafts section")
+  debug_assert(shows(t, "Slack") && shows(t, "Bank") && shows(t, "~/Documents/Specs"), "excluded app by name, window, folder")
+  debug_assert(shows(t, "Mail") && shows(t, "Microsoft Teams"), "muted apps")
+  debug_assert(shows(t, msg("settings_proactivity_local_cli_default")) && shows(t, "~/Projects/comma"), "default tool and its folder")
+  debug_assert(shows(t, msg("settings_proactivity_preview_try")), "Try on desktop")
+  // (#7575: one switch; no daily share, no pause, no matching or ranking switches, no static rows, no permissions list)
+  debug_assert(!shows(t, msg("settings_proactivity_today", args=[("limit", "8"), ("shown", "3")])), "no daily share")
+  debug_assert(!shows(t, msg("settings_proactivity_pause_button")) && !shows(t, msg("settings_proactivity_resume")), "no pause while not paused")
+  debug_assert(!shows(t, msg("settings_proactivity_local")) && !shows(t, msg("settings_proactivity_cloud")), "no pipeline switches")
+  debug_assert(!shows(t, msg("settings_proactivity_attach")) && !shows(t, msg("settings_proactivity_screen_sharing")), "no static rows")
+  debug_assert(!shows(t, msg("settings_proactivity_accessibility_description")) && !shows(t, msg("settings_proactivity_files_folders")), "Accessibility granted: no row, and no permissions list")
+  debug_assert(!shows(t, msg("settings_proactivity_add_window")), "no Add window")
+  // (tools set up: Open Devices at the section title's end, no separate row)
+  debug_assert(shows(t, msg("settings_proactivity_local_cli_manage_action")) && !shows(t, msg("settings_proactivity_local_cli_manage_title")), "Open Devices in the title")
+  t.dispose()
+}
+
+test "proactivity settings (#7575): empty lists and an unset coding tool take one row or none" {
+  let empty = comma_app_state::ProactivityRuntime::{
+    ..pro_runtime(),
+    muted: [].to_imm(),
+    local_cli: Some(comma_app_state::ProactivityLocalCli::{ loaded: true, failed: false, tools: [].to_imm(), choice: None, forget_failed: false }),
+  }
+  let (m, t, _fx) = pro_opened(runtime=Some(empty), windows=[], h=900.0)
+  debug_assert(!shows(t, msg("settings_proactivity_excluded_windows")) && !shows(t, msg("settings_proactivity_excluded_windows_none")), "no excluded windows: no section")
+  debug_assert(!shows(t, msg("settings_proactivity_muted_apps")) && !shows(t, msg("settings_proactivity_muted_apps_none")), "no muted apps: no section")
+  debug_assert(shows(t, msg("settings_proactivity_local_cli_manage_title")) && !shows(t, msg("settings_proactivity_local_cli_default")), "no tools: one row")
+  pro_press(t, view::Role::Button, msg("settings_proactivity_local_cli_manage_action"))
+  t.run_for(300.0)
+  debug_assert(m.settings.get() == Some(.Devices), "the row opens Devices")
+  t.dispose()
+  // (a window excluded from before stays removable, and its section leaves with it)
+  let (m2, t2, _fx2) = pro_opened(windows=["Bank"], h=900.0)
+  debug_assert(shows(t2, msg("settings_proactivity_excluded_windows")), "excluded windows shown")
+  pro_press(t2, view::Role::Button, msg("settings_proactivity_remove_named", args=[("name", "Bank")]))
+  t2.run_for(400.0)
+  debug_assert(m2.proactivity_pref_list(comma_app_state::proactivity_blocked_windows_pref).length() == 0, "window removed")
+  debug_assert(!shows(t2, msg("settings_proactivity_excluded_windows")), "its section gone")
+  t2.dispose()
+}
+
+test "proactivity settings (Wave 4.3A, #7575): the sensor's state badge follows the host; Accessibility only while missing" {
+  for pair in [("starting", "settings_proactivity_status_starting"), ("permission_required", "settings_proactivity_status_needs_accessibility"), ("paused_screen_share", "settings_proactivity_status_paused"), ("error", "settings_proactivity_status_failed")] {
+    let (_m, t, fx) = pro_opened(runtime=Some(pro_runtime(status=pair.0)))
+    debug_assert(shows(t, msg(pair.1)), "status " + pair.0)
+    if pair.0 == "permission_required" {
+      debug_assert(shows(t, msg("settings_proactivity_accessibility_description")) && shows(t, msg("settings_proactivity_allow")), "a missing grant shows its row and Allow")
+      t.click(view::Role::Button, label=msg("settings_proactivity_allow"))
+      t.run_for(100.0)
+      debug_assert(pro_asked(fx, .RequestAccessibility), "Allow asks the host")
+    } else {
+      debug_assert(!shows(t, msg("settings_proactivity_accessibility_description")), "granted: no row")
+    }
+    t.dispose()
+  }
+  // (paused from before: its own badge, the row says Paused and offers Resume)
+  let (m, t, _fx) = pro_opened()
+  m.act(.Settings(.Do(.SetPref("proactivityPaused", "true"))))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_proactivity_status_paused_by_you")) && shows(t, msg("settings_proactivity_paused")) && shows(t, msg("settings_proactivity_resume")), "paused")
+  t.dispose()
+  // (before the host's first report, and with suggestions off: no badge, no Resume, no Accessibility row)
+  let (_m2, t2, _fx2) = pro_opened(runtime=None, sensor=false)
+  debug_assert(!shows(t2, msg("settings_proactivity_status_failed")) && !shows(t2, msg("settings_proactivity_resume")), "nothing reported")
+  debug_assert(!shows(t2, msg("settings_proactivity_accessibility_description")), "no grant row without a report")
+  t2.dispose()
+}
+
+test "proactivity settings (#7575): Resume ends a pause from before, and so does turning suggestions on" {
+  let (m, t, _fx) = pro_opened(h=900.0)
+  m.act(.Settings(.Do(.SetPref("proactivityPaused", "true"))))
+  t.run_for(400.0)
+  pro_press(t, view::Role::Button, msg("settings_proactivity_resume"))
+  t.run_for(300.0)
+  debug_assert(!m.pref_on("proactivityPaused", true), "resumed")
+  debug_assert(!shows(t, msg("settings_proactivity_resume")), "the row leaves")
+  t.dispose()
+  let (m2, t2, fx2) = pro_opened(h=900.0, sensor=false)
+  m2.act(.Settings(.Do(.SetPref("proactivityPaused", "true"))))
+  t2.run_for(400.0)
+  fx2.clear()
+  t2.click(view::Role::Switch, label=msg("settings_proactivity_sensor"))
+  t2.run_for(300.0)
+  debug_assert(m2.pref_on("proactivitySensorEnabled", false), "suggestions on")
+  debug_assert(!m2.pref_on("proactivityPaused", true), "the pause ended with it")
+  debug_assert(fx2.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetPref("proactivityPaused", "false"))), "the pause's end saved")
+  // (turning suggestions off leaves the pause alone)
+  m2.act(.Settings(.Do(.SetPref("proactivityPaused", "true"))))
+  t2.run_for(300.0)
+  t2.click(view::Role::Switch, label=msg("settings_proactivity_sensor"))
+  t2.run_for(300.0)
+  debug_assert(!m2.pref_on("proactivitySensorEnabled", true) && m2.pref_on("proactivityPaused", false), "off keeps the pause")
+  t2.dispose()
+}
+
+test "proactivity settings (Wave 4.3A): lists, unmute, drafts, Open Devices and Try on desktop act" {
+  let (m, t, fx) = pro_opened(h=900.0)
+  // (Open, Try on desktop, the default tool's folder: near the top)
+  pro_press(t, view::Role::Button, msg("settings_proactivity_ready_draft_open") + " Q4 review summary for Ada")
+  pro_press(t, view::Role::Button, msg("settings_proactivity_preview_try"))
+  pro_press(t, view::Role::Button, msg("settings_proactivity_local_cli_folder_change"))
+  // (Add folder and Add app ask the host's pickers)
+  pro_press(t, view::Role::Button, msg("settings_proactivity_add_doc_folder"))
+  pro_press(t, view::Role::Button, msg("settings_proactivity_add_app"))
+  debug_assert(pro_asked(fx, .PickDocFolder), "folder picker asked")
+  debug_assert(pro_asked(fx, .PickApp), "app picker asked")
+  // (Remove takes a row out of its preference)
+  pro_press(t, view::Role::Button, msg("settings_proactivity_remove_named", args=[("name", "Slack")]))
+  pro_press(t, view::Role::Button, msg("settings_proactivity_remove_named", args=[("name", "~/Documents/Specs")]))
+  t.run_for(300.0)
+  debug_assert(m.proactivity_pref_list(comma_app_state::proactivity_blocked_apps_pref).length() == 0, "app removed")
+  debug_assert(m.proactivity_pref_list(comma_app_state::proactivity_doc_roots_pref).length() == 0, "folder removed")
+  pro_press(t, view::Role::Button, msg("settings_proactivity_unmute_named", args=[("name", "Mail")]))
+  debug_assert(pro_asked(fx, .Unmute("com.apple.mail")), "unmute asked")
+  debug_assert(pro_asked(fx, .OpenDraft("d-q4")), "draft opened")
+  debug_assert(pro_asked(fx, .TryOnDesktop("file")), "sample shown on the desktop")
+  debug_assert(pro_asked(fx, .ChangeLocalFolder), "folder asked again")
+  // (Open Devices at the coding tools' title)
+  pro_press(t, view::Role::Button, msg("settings_proactivity_local_cli_manage_action"))
+  t.run_for(300.0)
+  debug_assert(m.settings.get() == Some(.Devices), "Devices opened")
+  t.dispose()
+}
+
+test "proactivity settings (Wave 4.3A): helpers as proactivitySettingsModel.ts" {
+  debug_assert(comma_app_state::proactivity_with_window(["Bank"], " bank ") == ["Bank"], "case-insensitive")
+  debug_assert(comma_app_state::proactivity_with_window(["Bank"], "  ") == ["Bank"], "blank")
+  debug_assert(comma_app_state::proactivity_with_app(["a"], "a") == ["a"] && comma_app_state::proactivity_with_app(["a"], "b") == ["a", "b"], "apps")
+  let full : Array[String] = []
+  for i in 0..<16 {
+    full.push("/Users/lin/f" + i.to_string())
+  }
+  debug_assert(comma_app_state::proactivity_with_doc_folder(full, "/Users/lin/x").length() == 16, "at most 16 folders")
+  debug_assert(comma_app_state::proactivity_list(comma_app_state::proactivity_list_text(["a\"b", "c"])) == ["a\"b", "c"], "round trip")
+  debug_assert(comma_app_state::proactivity_list("a, b\nb") == ["a", "b"], "an older list")
+  debug_assert(comma_app_state::proactivity_short_folder("/Users/lin/Projects") == "~/Projects" && comma_app_state::proactivity_short_folder("/Users/lin") == "~" && comma_app_state::proactivity_short_folder("/Volumes/x") == "/Volumes/x", "shortFolder")
+  debug_assert(comma_app_state::proactivity_local_tool_name("dsh") == "DeepSeek" && comma_app_state::proactivity_local_tool_name("qwen") == "Qwen", "tool names")
+  let sorted = comma_app_state::proactivity_muted_by_return(pro_runtime().muted)
+  debug_assert(sorted[0].app_name == "Mail" && sorted[1].app_name == "Microsoft Teams", "soonest back first")
+}

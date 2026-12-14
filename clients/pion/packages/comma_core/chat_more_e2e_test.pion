@@ -173,6 +173,32 @@ test "files: the cache keeps at most 64 files, the least recently used going fir
   debug_assert(mx_ready(h.core.media(comma_protocol::FileSource::Attachment("g_1", "t1", "m1", 0))).is_none(), "the least recently used went")
   h.cmd(mx(ChatMoreCmd::ClearMedia))
   debug_assert(h.core.media_cache_size() == (0, 0), "emptied")
+  debug_assert(h.core.media_span_cache_size() == (0, 0), "spans emptied too")
+}
+
+test "files: ranged spans respect unified 48 MB budget and ForgetMediaRange frees consumed spans" {
+  let h = wx_host()
+  // Fill 7 ranged spans of 8,000,000 bytes each (56 MB total > 48 MB MEDIA_CACHE_BYTES) without ForgetMediaRange:
+  // core must automatically evict oldest spans so combined bytes never exceed MEDIA_CACHE_BYTES.
+  let chunk = Bytes::new(8000000)
+  for i in 0..<7 {
+    let src = comma_protocol::FileSource::Attachment("g_1", "t1", "span_m_" + i.to_string(), 0)
+    h.cmd(mx(ChatMoreCmd::LoadMediaRange(src, 0L, 8000000L)))
+    match h.find("GET", "/v1/comma/groups/g_1/conversations/t1/messages/span_m_" + i.to_string() + "/") {
+      Some(r) => h.answer_id(r.id, 206, [("content-type", "text/html"), ("content-range", "bytes 0-7999999/8000000")], chunk)
+      None => debug_assert(false, "span request sent")
+    }
+    let (_, sb) = h.core.media_span_cache_size()
+    let (_, cb) = h.core.media_cache_size()
+    debug_assert(cb + sb <= MEDIA_CACHE_BYTES, "unified cache + spans byte budget held")
+  }
+  debug_assert(h.core.media_span(comma_protocol::FileSource::Attachment("g_1", "t1", "span_m_0", 0), 0L) is None, "oldest span evicted past 48 MB")
+  let newest = comma_protocol::FileSource::Attachment("g_1", "t1", "span_m_6", 0)
+  debug_assert(h.core.media_span(newest, 0L) is Some(_), "newest span retained")
+
+  // ForgetMediaRange frees a specific span immediately.
+  h.cmd(mx(ChatMoreCmd::ForgetMediaRange(newest, 0L)))
+  debug_assert(h.core.media_span(newest, 0L) is None, "ForgetMediaRange removed span")
 }
 
 test "search: a Task's matching Messages in the server's order, stepped through; a refused query is invalid" {

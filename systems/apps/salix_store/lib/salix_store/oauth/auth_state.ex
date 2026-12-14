@@ -197,6 +197,18 @@ defmodule SalixStore.OAuth.AuthState do
   end
 
   @doc """
+  Update `scopes` on a still-pending authorization state (e.g. after live
+  app-scope negotiation in `OAuthFlow.submit_app/3`).
+  """
+  @spec update_scopes(String.t(), [String.t()]) :: :ok | {:error, term()}
+  def update_scopes(state_id, scopes) when is_binary(state_id) and is_list(scopes) do
+    update(state_id, fn
+      %{"status" => "pending"} = rec -> Map.put(rec, "scopes", scopes)
+      rec -> rec
+    end)
+  end
+
+  @doc """
   Mark the record completed and link the resulting binding / connection /
   provider account (willow's RecordOAuthAuthStateCompletion). Idempotent.
   """

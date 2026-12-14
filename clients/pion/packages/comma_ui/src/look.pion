@@ -200,6 +200,13 @@ pub fn colors() -> comma_tokens::Colors {
   colors_at(is_dark())
 }
 
+///|
+/// Comma's dark colours whatever the window is (the theme sample picked): for a part on a ground dark in every theme
+/// (`data-theme="Dark mode"` over a media preview's dark overlay).
+pub fn dark_colors() -> comma_tokens::Colors {
+  colors_at(true)
+}
+
 // (Comma's colours light or dark (`d`): the theme sample picked, else the browser's seeds; the components and the
 // framework's own theme (`ui_theme`) both read them)
 fn colors_at(d : Bool) -> comma_tokens::Colors {

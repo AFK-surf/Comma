@@ -1453,6 +1453,7 @@ defmodule CommaWeb.CollaborationTest do
     |> expect_status(200)
 
     :ok = Comma.Collaborations.subscribe(pending.user)
+    :ok = Comma.Collaborations.subscribe(joined.user)
 
     host_task = "/v1/comma/groups/#{group_id}/conversations/#{task_id}"
     %{"updated_at" => cancel_version} = req(host, :get, host_task) |> expect_status(200)
@@ -1462,8 +1463,10 @@ defmodule CommaWeb.CollaborationTest do
     )
     |> expect_status(200)
 
-    # Pending invitee is notified in real time, no longer sees the invite, and cannot join.
+    # Both pending invitee and active member are notified once in real time (no double broadcast).
     assert_received :collaborations_changed
+    assert_received :collaborations_changed
+    refute_received :collaborations_changed
 
     %{"data" => pending_after_cancel} =
       req(pending, :get, "/v1/comma/collaborations") |> expect_status(200)
@@ -1473,16 +1476,20 @@ defmodule CommaWeb.CollaborationTest do
     req(pending, :post, "/v1/comma/collaborations/#{pending_invite["id"]}/accept")
     |> expect_status(409)
 
-    # Already-active member still keeps their membership in the list.
+    assert_received :collaborations_changed
+    refute_received :collaborations_changed
+
+    # Already-active member still keeps their membership in the list with updated task_status.
     %{"data" => joined_after_cancel} =
       req(joined, :get, "/v1/comma/collaborations") |> expect_status(200)
 
     assert Enum.any?(
              joined_after_cancel,
-             &(&1["id"] == joined_invite["id"] and &1["status"] == "active")
+             &(&1["id"] == joined_invite["id"] and &1["status"] == "active" and
+                 &1["task_status"] == "cancelled")
            )
 
-    # Reopening the cancelled task restores the unanswered invite.
+    # Reopening the cancelled task restores the unanswered invite and updates task_status.
     req(host, :post, "#{host_task}/messages",
       json: %{
         "message" => %{"type" => "text", "text" => "@Worker reopen for invite"},
@@ -1491,12 +1498,19 @@ defmodule CommaWeb.CollaborationTest do
     )
     |> expect_status(202)
 
+    assert_received :collaborations_changed
+    assert_received :collaborations_changed
+    refute_received :collaborations_changed
+
     %{"data" => pending_after_reopen} =
       req(pending, :get, "/v1/comma/collaborations") |> expect_status(200)
 
-    assert Enum.any?(pending_after_reopen, &(&1["id"] == pending_invite["id"]))
+    assert Enum.any?(
+             pending_after_reopen,
+             &(&1["id"] == pending_invite["id"] and &1["task_status"] == "active")
+           )
 
-    # Completing keeps the unanswered invite visible; archiving hides it and blocks joining.
+    # Completing keeps the unanswered invite visible and notifies active members.
     %{"updated_at" => complete_version} = req(host, :get, host_task) |> expect_status(200)
 
     req(host, :post, "#{host_task}/status",
@@ -1504,23 +1518,95 @@ defmodule CommaWeb.CollaborationTest do
     )
     |> expect_status(200)
 
+    assert_received :collaborations_changed
+    assert_received :collaborations_changed
+    refute_received :collaborations_changed
+
     %{"data" => pending_after_complete} =
       req(pending, :get, "/v1/comma/collaborations") |> expect_status(200)
 
-    assert Enum.any?(pending_after_complete, &(&1["id"] == pending_invite["id"]))
+    assert Enum.any?(
+             pending_after_complete,
+             &(&1["id"] == pending_invite["id"] and &1["task_status"] == "completed")
+           )
+
+    %{"data" => joined_after_complete} =
+      req(joined, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    assert Enum.any?(
+             joined_after_complete,
+             &(&1["id"] == joined_invite["id"] and &1["task_status"] == "completed")
+           )
 
     %{"updated_at" => archive_version} = req(host, :get, host_task) |> expect_status(200)
 
     req(host, :post, "#{host_task}/archive", json: %{"expected_updated_at" => archive_version})
     |> expect_status(200)
 
+    assert_received :collaborations_changed
+    assert_received :collaborations_changed
+    refute_received :collaborations_changed
+
     %{"data" => pending_after_archive} =
       req(pending, :get, "/v1/comma/collaborations") |> expect_status(200)
 
     refute Enum.any?(pending_after_archive, &(&1["id"] == pending_invite["id"]))
 
+    %{"data" => joined_after_archive} =
+      req(joined, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    assert Enum.any?(
+             joined_after_archive,
+             &(&1["id"] == joined_invite["id"] and &1["task_status"] == "archived")
+           )
+
     req(pending, :post, "/v1/comma/collaborations/#{pending_invite["id"]}/accept")
     |> expect_status(409)
+
+    assert_received :collaborations_changed
+    refute_received :collaborations_changed
+
+    # Unarchiving restores the task to completed and notifies both participants exactly once.
+    %{"updated_at" => unarchive_version} = req(host, :get, host_task) |> expect_status(200)
+
+    req(host, :post, "#{host_task}/unarchive",
+      json: %{"expected_updated_at" => unarchive_version}
+    )
+    |> expect_status(200)
+
+    assert_received :collaborations_changed
+    assert_received :collaborations_changed
+    refute_received :collaborations_changed
+
+    %{"data" => pending_after_unarchive} =
+      req(pending, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    assert Enum.any?(
+             pending_after_unarchive,
+             &(&1["id"] == pending_invite["id"] and &1["task_status"] == "completed")
+           )
+
+    %{"data" => joined_after_unarchive} =
+      req(joined, :get, "/v1/comma/collaborations") |> expect_status(200)
+
+    assert Enum.any?(
+             joined_after_unarchive,
+             &(&1["id"] == joined_invite["id"] and &1["task_status"] == "completed")
+           )
+
+    # Observer notifies participants once for ready_for_review and escalated as well (e.g. unarchive targets).
+    for status <- ["ready_for_review", "escalated"] do
+      :ok =
+        CommaWeb.TaskStatusObserver.task_status_changed(%{
+          "collaboration" => true,
+          "conversation_id" => task_id,
+          "status" => status
+        })
+
+      assert_received :collaborations_changed
+      assert_received :collaborations_changed
+      refute_received :collaborations_changed
+    end
   end
 
   test "start deduplicates emails against people before checking recipient limit and suspended host workspace hides collaborations" do
@@ -1604,6 +1690,131 @@ defmodule CommaWeb.CollaborationTest do
     %{"data" => items} = req(member, :get, "/v1/comma/collaborations") |> expect_status(200)
     assert length(items) == 100
     assert hd(items)["task"]["id"] == dec_task_id
+  end
+
+  test "starting a Collaborative Task from the window notifies the host Router without waking it or leaking its words or title" do
+    host = person("win-collab-host", workspace: true)
+    member = person("win-collab-member", workspace: true)
+    linked!(host, member)
+    grant_credits!(host.workspace)
+    # The Router is never woken by the no_wake start notice.
+    Mock.script([])
+
+    home_group_id = host.workspace["default_group_id"]
+    {:ok, home} = SalixIM.RouterConversationInput.ensure(home_group_id)
+    start = "/v1/comma/workspaces/#{host.workspace["id"]}/collaborations"
+
+    payload = %{
+      "people" => [member.user["id"]],
+      "title" => "Launch checklist",
+      "content" => "Secret launch budget 999k",
+      "client_request_id" => "win-collab-notice-1"
+    }
+
+    %{"task" => %{"id" => task_id, "group_id" => collab_group_id}} =
+      req(host, :post, start, json: payload) |> expect_status(201)
+
+    find_notices = fn ->
+      {:ok, msgs} =
+        SalixIM.Conversations.list_group_conversation_messages(
+          home_group_id,
+          home["conversation_id"]
+        )
+
+      Enum.filter(msgs, &(get_in(&1, ["metadata", "event_type"]) == "shared_task"))
+    end
+
+    assert settle_until(fn -> length(find_notices.()) == 1 end)
+
+    [notice] = find_notices.()
+    assert notice["actor_type"] == "system"
+    assert get_in(notice, ["metadata", "provider"]) == "comma"
+    # A title may be the first line of a forwarded message: only the Task's id.
+    refute inspect(notice) =~ "Launch checklist"
+    assert inspect(notice) =~ task_id
+    assert inspect(notice) =~ "cannot read it"
+    refute inspect(notice) =~ "Secret launch budget 999k"
+
+    # Lost or not, the notice is not the Router's only way to know: each
+    # person's own Router lists the Task together's metadata, never its words.
+    assert [hosted] = SalixIM.Ports.Collaborations.list_for_router(home_group_id, host.user["id"])
+
+    assert %{
+             "conversation_id" => ^task_id,
+             "role" => "host",
+             "member_count" => 1
+           } = hosted
+
+    refute Map.has_key?(hosted, "title")
+
+    member_group_id = member.workspace["default_group_id"]
+
+    assert [invited] =
+             SalixIM.Ports.Collaborations.list_for_router(member_group_id, member.user["id"])
+
+    assert %{
+             "conversation_id" => ^task_id,
+             "role" => "member",
+             "membership" => "invited",
+             "member_count" => 1
+           } = invited
+
+    for entry <- [hosted, invited] do
+      refute inspect(entry) =~ "Launch checklist"
+      refute inspect(entry) =~ "Secret launch budget 999k"
+    end
+
+    # The host's Router finds it in im_api.internal.task.list, acting for the host.
+    origin = %{
+      "provider" => "internal",
+      "source_actor_type" => "user",
+      "participant_id" => host.user["id"]
+    }
+
+    assert {:ok, %{"collaborations" => [listed], "next_action" => next_action}} =
+             SalixIM.Provider.call_api(
+               host.workspace["router_agent_id"],
+               "internal",
+               "internal.task.list",
+               %{
+                 "connect_id" => "internal",
+                 "params" => %{},
+                 "tool_context" => %{
+                   "acting" => SalixStore.ActingPerson.encode({:person, origin, nil}),
+                   "trusted_origins" => [origin]
+                 }
+               }
+             )
+
+    assert listed["conversation_id"] == task_id
+    assert next_action =~ "Tasks together"
+    refute inspect(listed) =~ "Launch checklist"
+
+    # Only the Workspace's owner hears of their own Tasks together through it.
+    assert [] = SalixIM.Ports.Collaborations.list_for_router(home_group_id, member.user["id"])
+    assert [] = SalixIM.Ports.Collaborations.list_for_router(member_group_id, host.user["id"])
+
+    # Retrying with the same client_request_id is idempotent: no duplicate notice.
+    assert %{"task" => %{"id" => ^task_id}} =
+             req(host, :post, start, json: payload) |> expect_status(201)
+
+    settle()
+    assert length(find_notices.()) == 1
+
+    # An unanswered invite to a Task the host cancelled leaves the invitee's
+    # Router list, as it leaves their window's; the host still lists it.
+    host_task = "/v1/comma/groups/#{collab_group_id}/conversations/#{task_id}"
+    %{"updated_at" => version} = req(host, :get, host_task) |> expect_status(200)
+
+    req(host, :post, "#{host_task}/status",
+      json: %{"status" => "cancelled", "expected_updated_at" => version}
+    )
+    |> expect_status(200)
+
+    assert [] = SalixIM.Ports.Collaborations.list_for_router(member_group_id, member.user["id"])
+
+    assert [%{"conversation_id" => ^task_id, "status" => "cancelled"}] =
+             SalixIM.Ports.Collaborations.list_for_router(home_group_id, host.user["id"])
   end
 
   defp started(people, request_id),

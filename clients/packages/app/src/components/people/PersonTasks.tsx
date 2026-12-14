@@ -56,7 +56,15 @@ import { AvatarStack, type Face } from "./AvatarStack";
 type Kind = "together" | "request";
 
 type RowAction = {
-  kind: "archive" | "complete" | "cancel" | "withdraw" | "decline" | "delete" | "leave";
+  kind:
+    | "archive"
+    | "complete"
+    | "cancel"
+    | "close"
+    | "withdraw"
+    | "decline"
+    | "delete"
+    | "leave";
   label: string;
   run: () => void;
 };
@@ -204,6 +212,32 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
     }, requestFailed);
   };
 
+  const closeHostedCollaboration = (task: TaskViewModel) => {
+    if (!task.archiveVersion) return;
+    void call("tasks.setStatus", {
+      group: task.groupId,
+      conversation: task.conversationId,
+      status: "cancelled",
+      version: task.archiveVersion,
+    }).then(
+      (changed) => {
+        if (!changed) return;
+        toast.success(m.people_collab_closed_toast());
+        if (sidebar && own) {
+          sidebar.closeChat(
+            peopleSidebarHost(own),
+            chatSidebarHostKey({
+              conversationId: task.conversationId,
+              groupId: task.groupId,
+              workspaceId: own,
+            })
+          );
+        }
+      },
+      () => toast.error(m.task_requests_failed())
+    );
+  };
+
   const leaveCollaboration = (item: Collaboration) => {
     setLeavingIds((prev) => {
       const next = new Set(prev);
@@ -244,8 +278,30 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
     // Tasks together the account hosts with them.
     ...tasks
       .filter((task) => task.together?.includes(person.id))
-      .map(
-        (task): Row => ({
+      .map((task): Row => {
+        const actions: RowAction[] = [];
+        if (
+          (task.statusBucket === "in_progress" ||
+            task.statusBucket === "needs_review") &&
+          typeof task.archiveVersion === "number" &&
+          task.archiveVersion > 0 &&
+          task.runsOn?.kind !== "stillfail" &&
+          !task.host
+        ) {
+          actions.push({
+            kind: "close",
+            label: m.people_collab_close(),
+            run: () => closeHostedCollaboration(task),
+          });
+        }
+        if (task.archiveAction && !task.archiveAction.disabledReason) {
+          actions.push({
+            kind: "archive",
+            label: m.tasks_archive(),
+            run: () => archiveHostedTask(task),
+          });
+        }
+        return {
           key: `host:${task.conversationId}`,
           kind: "together",
           title: task.title,
@@ -267,24 +323,14 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
               total={task.togetherCount}
             />
           ),
-          ...(task.archiveAction && !task.archiveAction.disabledReason
-            ? {
-                actions: [
-                  {
-                    kind: "archive" as const,
-                    label: m.tasks_archive(),
-                    run: () => archiveHostedTask(task),
-                  },
-                ],
-              }
-            : {}),
+          ...(actions.length > 0 ? { actions } : {}),
           taskEntry: taskSequenceEntry({
             conversationId: task.conversationId,
             groupId: task.groupId,
             workspaceId: task.workspaceId,
           }),
-        })
-      ),
+        };
+      }),
     // Tasks together they, or a third person, host with both of them.
     ...collaborations
       .filter(
@@ -301,7 +347,7 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
           key: `member:${item.id}`,
           kind: "together",
           title: item.title,
-          bucket: undefined,
+          bucket: item.task_status ? taskStatusBucket(item.task_status) : undefined,
           waiting: item.status === "invited",
           at: (item.invited_at ?? 0) * 1000,
           badge: (
@@ -700,6 +746,7 @@ const actionIcon = (kind: RowAction["kind"]) => {
     case "complete":
       return <CircleCheckIcon />;
     case "cancel":
+    case "close":
       return <CircleXIcon />;
     case "delete":
       return <TrashCanIcon />;
@@ -727,15 +774,22 @@ function PersonTaskRow({
 }) {
   const m = useCommaMessages();
   const [menuOpen, setMenuOpen] = useState(false);
-  const [confirming, setConfirming] = useState<"delete" | "leave" | null>(null);
+  const [confirming, setConfirming] = useState<"delete" | "leave" | "close" | null>(
+    null
+  );
   const actions = row.actions;
   const hasActions = Boolean(actions && actions.length > 0);
   const deleteAction = actions?.find((action) => action.kind === "delete");
   const leaveAction = actions?.find((action) => action.kind === "leave");
+  const closeAction = actions?.find((action) => action.kind === "close");
   const triggerAction = (key: string | number) => {
     const picked = actions?.find((action) => action.kind === String(key));
     if (!picked) return;
-    if (picked.kind === "delete" || picked.kind === "leave") {
+    if (
+      picked.kind === "delete" ||
+      picked.kind === "leave" ||
+      picked.kind === "close"
+    ) {
       setConfirming(picked.kind);
       return;
     }
@@ -750,7 +804,9 @@ function PersonTaskRow({
           id={action.kind}
           key={action.kind}
           tone={
-            action.kind === "delete" || action.kind === "leave"
+            action.kind === "delete" ||
+            action.kind === "leave" ||
+            action.kind === "close"
               ? "destructive"
               : "default"
           }
@@ -905,6 +961,31 @@ function PersonTaskRow({
             if (!open) setConfirming(null);
           }}
           title={m.people_member_leave_title()}
+        />
+      ) : null}
+      {confirming === "close" && closeAction ? (
+        <Dialog
+          actions={[
+            {
+              hierarchy: "secondary-gray",
+              label: m.people_cancel(),
+              onPress: () => setConfirming(null),
+            },
+            {
+              hierarchy: "destructive",
+              label: m.people_collab_close_confirm(),
+              onPress: () => {
+                setConfirming(null);
+                closeAction.run();
+              },
+            },
+          ]}
+          description={m.people_collab_close_description()}
+          isOpen
+          onOpenChange={(open) => {
+            if (!open) setConfirming(null);
+          }}
+          title={m.people_collab_close_title()}
         />
       ) : null}
     </div>

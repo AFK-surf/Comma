@@ -220,6 +220,12 @@ int main() {
     Check(screen_pointer::IsSensitivePasteboardType("com.example.PasswordManager"), __LINE__);
     Check(!screen_pointer::IsSensitivePasteboardType("public.utf8-plain-text"), __LINE__);
     Check(!screen_pointer::IsSensitivePasteboardType("public.rtf"), __LINE__);
+    Check(!screen_pointer::IsSensitivePasteboardType(screen_pointer::kInternalClipboardRestoreType), __LINE__);
+
+    Check(screen_pointer::IsInternalClipboardRestoreType("surf.comma.proactivity.clipboard-restore"), __LINE__);
+    Check(!screen_pointer::IsInternalClipboardRestoreType("public.utf8-plain-text"), __LINE__);
+    Check(!screen_pointer::IsInternalClipboardRestoreType("public.png"), __LINE__);
+    Check(!screen_pointer::IsInternalClipboardRestoreType("public.file-url"), __LINE__);
 
     Check(screen_pointer::CanRestoreClipboard(42, 42), __LINE__);
     Check(!screen_pointer::CanRestoreClipboard(42, 43), __LINE__);
@@ -292,6 +298,112 @@ int main() {
     // Unreadable selection range -> fail closed.
     Check(!screen_pointer::RefocusedSelectionSafe(false, true, 12, 0, false, 0, 0), __LINE__);
     Check(!screen_pointer::RefocusedSelectionSafe(true, false, 0, 0, true, 5, 10), __LINE__);
+  }
+
+  // 17. Region capture helpers: atomic leaf roles, window bounds match, SCK pixel crop, and >4MB downsample sizing.
+  {
+    Check(screen_pointer::IsAtomicLeafRole("AXStaticText"), __LINE__);
+    Check(screen_pointer::IsAtomicLeafRole("AXImage"), __LINE__);
+    Check(screen_pointer::IsAtomicLeafRole("AXHeading"), __LINE__);
+    Check(screen_pointer::IsAtomicLeafRole("AXCheckBox"), __LINE__);
+    Check(!screen_pointer::IsAtomicLeafRole("AXSecureTextField"), __LINE__);
+    Check(!screen_pointer::IsAtomicLeafRole("AXTextField"), __LINE__);
+    Check(!screen_pointer::IsAtomicLeafRole("AXGroup"), __LINE__);
+    Check(!screen_pointer::IsAtomicLeafRole("AXWebArea"), __LINE__);
+
+    Check(screen_pointer::WindowBoundsMatch(CGRectMake(100, 100, 1200, 800), CGRectMake(102, 98, 1203, 797)), __LINE__);
+    Check(!screen_pointer::WindowBoundsMatch(CGRectMake(100, 100, 1200, 800), CGRectMake(110, 100, 1200, 800)), __LINE__);
+
+    CGRect px = CGRectZero;
+    // Retina 2x full-window (2400x1600) for window at (100, 100, 1200, 800); region (250, 200, 300, 150) -> (300, 200, 600, 300) px.
+    Check(screen_pointer::ComputePixelCropRect(win, CGRectMake(250, 200, 300, 150), 2400, 1600, &px), __LINE__);
+    Check(EqRect(px, CGRectMake(300, 200, 600, 300)), __LINE__);
+    // Disjoint region -> false.
+    Check(!screen_pointer::ComputePixelCropRect(win, CGRectMake(2000, 2000, 100, 100), 2400, 1600, &px), __LINE__);
+    Check(!screen_pointer::ComputePixelCropRect(win, CGRectMake(250, 200, 300, 150), 0, 1600, &px), __LINE__);
+
+    size_t nw = 0, nh = 0;
+    Check(screen_pointer::ComputeHalfSize(2400, 1600, &nw, &nh) && nw == 1200 && nh == 800, __LINE__);
+    Check(!screen_pointer::ComputeHalfSize(1, 1, &nw, &nh), __LINE__);
+  }
+
+  // 18. ClickFocusBounds centers around click, clamps to window edges, fits small windows, and rejects invalid inputs.
+  {
+    CGRect out = CGRectZero;
+    Check(screen_pointer::ClickFocusBounds(CGPointMake(700, 500), win, &out), __LINE__);
+    Check(EqRect(out, CGRectMake(380, 260, 640, 480)), __LINE__);
+    Check(screen_pointer::ClickFocusBounds(CGPointMake(110, 110), win, &out), __LINE__);
+    Check(EqRect(out, CGRectMake(100, 100, 640, 480)), __LINE__);
+    Check(screen_pointer::ClickFocusBounds(CGPointMake(1290, 890), win, &out), __LINE__);
+    Check(EqRect(out, CGRectMake(660, 420, 640, 480)), __LINE__);
+    const CGRect smallWin = CGRectMake(100, 100, 300, 200);
+    Check(screen_pointer::ClickFocusBounds(CGPointMake(150, 150), smallWin, &out), __LINE__);
+    Check(EqRect(out, smallWin), __LINE__);
+    Check(!screen_pointer::ClickFocusBounds(CGPointMake(50, 300), win, &out), __LINE__);
+    Check(!screen_pointer::ClickFocusBounds(CGPointMake(105, 150), CGRectMake(100, 100, 11, 200), &out), __LINE__);
+    Check(!screen_pointer::ClickFocusBounds(CGPointMake(150, 105), CGRectMake(100, 100, 200, 11), &out), __LINE__);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    Check(!screen_pointer::ClickFocusBounds(CGPointMake(nan, 300), win, &out), __LINE__);
+    Check(!screen_pointer::ClickFocusBounds(CGPointMake(300, inf), win, &out), __LINE__);
+    Check(!screen_pointer::ClickFocusBounds(CGPointMake(300, 300), win, nullptr), __LINE__);
+  }
+
+  // 19. Fail-closed AX error classification and unbacked self-drawn region guard.
+  {
+    using screen_pointer::AxLookupStatus;
+    // Only AttributeUnsupported (-25205), NotImplemented (-25208), NoValue (-25212) are benign absent errors.
+    Check(screen_pointer::IsBenignAbsentAxError(-25205), __LINE__);
+    Check(screen_pointer::IsBenignAbsentAxError(-25208), __LINE__);
+    Check(screen_pointer::IsBenignAbsentAxError(-25212), __LINE__);
+    Check(!screen_pointer::IsBenignAbsentAxError(-25204), __LINE__);  // kAXErrorCannotComplete
+    Check(!screen_pointer::IsBenignAbsentAxError(-25200), __LINE__);  // kAXErrorFailure
+    Check(!screen_pointer::IsBenignAbsentAxError(-25202), __LINE__);  // kAXErrorInvalidUIElement
+    Check(!screen_pointer::IsBenignAbsentAxError(-25211), __LINE__);  // kAXErrorAPIDisabled
+    Check(!screen_pointer::IsBenignAbsentAxError(0), __LINE__);
+
+    // ClassifyAxWindowLookup: Found, Absent (only when healthy & valid or benign absent), Unknown (all error/missing paths).
+    Check(screen_pointer::ClassifyAxWindowLookup(true, true, 0, true, true) == AxLookupStatus::Found, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowLookup(true, true, 0, true, false) == AxLookupStatus::Absent, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowLookup(true, true, -25205, false, false) == AxLookupStatus::Absent, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowLookup(true, true, -25208, false, false) == AxLookupStatus::Absent, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowLookup(true, true, -25212, false, false) == AxLookupStatus::Absent, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowLookup(false, true, 0, true, false) == AxLookupStatus::Unknown, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowLookup(true, false, 0, true, false) == AxLookupStatus::Unknown, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowLookup(true, true, 0, false, false) == AxLookupStatus::Unknown, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowLookup(true, true, -25204, false, false) == AxLookupStatus::Unknown, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowLookup(true, true, -25200, false, false) == AxLookupStatus::Unknown, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowLookup(true, true, -25202, false, false) == AxLookupStatus::Unknown, __LINE__);
+    Check(screen_pointer::ClassifyAxWindowLookup(true, true, -25211, false, false) == AxLookupStatus::Unknown, __LINE__);
+
+    // CanAllowUnbackedSelfDrawnRegion: only Absent + no elements + no AX error + unlocked + non-password-manager.
+    Check(screen_pointer::CanAllowUnbackedSelfDrawnRegion(false, false, AxLookupStatus::Absent, false, "fail.still.app"), __LINE__);
+    Check(!screen_pointer::CanAllowUnbackedSelfDrawnRegion(false, false, AxLookupStatus::Unknown, false, "fail.still.app"), __LINE__);
+    Check(!screen_pointer::CanAllowUnbackedSelfDrawnRegion(false, false, AxLookupStatus::Found, false, "fail.still.app"), __LINE__);
+    Check(!screen_pointer::CanAllowUnbackedSelfDrawnRegion(false, true, AxLookupStatus::Absent, false, "fail.still.app"), __LINE__);
+    Check(!screen_pointer::CanAllowUnbackedSelfDrawnRegion(true, false, AxLookupStatus::Absent, false, "fail.still.app"), __LINE__);
+    Check(!screen_pointer::CanAllowUnbackedSelfDrawnRegion(false, false, AxLookupStatus::Absent, true, "fail.still.app"), __LINE__);
+    Check(!screen_pointer::CanAllowUnbackedSelfDrawnRegion(false, false, AxLookupStatus::Absent, false, "com.1password.1password"), __LINE__);
+    Check(!screen_pointer::CanAllowUnbackedSelfDrawnRegion(false, false, AxLookupStatus::Absent, false, "com.apple.Passwords"), __LINE__);
+  }
+
+  // 20. Self-process AX hit-test retries inside target AXWindow when the overlay intercepts the hit.
+  {
+    Check(screen_pointer::ShouldRetryAxHitInWindow(true, true, true, 900, 100, true), __LINE__);
+    Check(screen_pointer::ShouldRetryAxHitInWindow(true, false, false, 0, 100, false), __LINE__);
+    Check(!screen_pointer::ShouldRetryAxHitInWindow(true, true, true, 100, 100, false), __LINE__);
+    Check(!screen_pointer::ShouldRetryAxHitInWindow(true, true, true, 200, 100, false), __LINE__);
+    Check(!screen_pointer::ShouldRetryAxHitInWindow(false, true, true, 900, 100, true), __LINE__);
+    Check(!screen_pointer::ShouldRetryAxHitInWindow(false, false, false, 0, 100, false), __LINE__);
+  }
+
+  // 21. AXEnhancedUserInterface allowlist permits only WeChat Qt and rejects Safari/Xcode/empty.
+  {
+    Check(screen_pointer::IsEnhancedAXAllowlistedBundle("com.tencent.xinWeChat"), __LINE__);
+    Check(!screen_pointer::IsEnhancedAXAllowlistedBundle("com.apple.Safari"), __LINE__);
+    Check(!screen_pointer::IsEnhancedAXAllowlistedBundle("com.apple.dt.Xcode"), __LINE__);
+    Check(!screen_pointer::IsEnhancedAXAllowlistedBundle("com.tencent.xinWeChat.helper"), __LINE__);
+    Check(!screen_pointer::IsEnhancedAXAllowlistedBundle(""), __LINE__);
   }
 
   std::puts("screen_pointer_bounds_test: PASS");

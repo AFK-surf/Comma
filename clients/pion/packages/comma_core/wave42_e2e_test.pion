@@ -1,0 +1,61 @@
+// Wave 4.2's core paths through `FakeHost`: the chat Task panel's dismissals kept by the server for every device
+// (task-panel-dismissals.ts), a chat's label proposals decided together with Auto approve (ChatLabelProposals.tsx), and
+// a runtime update asked for a computer the workspace cannot place (stations.updateRuntime).
+
+import "comma_protocol"
+
+let PANEL_PATH : String = "/v1/comma/me/task-panel-dismissals"
+
+test "panel dismissals: read as it shows, a dismissal hidden at once and sent, the server's list then the copy" {
+  let h = wx_host()
+  h.cmd(CoreCmd::PanelDismissalsRead)
+  debug_assert(h.respond("GET", PANEL_PATH, 200, "{\"data\":[{\"task_id\":\"t_other\",\"revision\":5}]}"), "read")
+  debug_assert(h.core.panel_dismissals() == [("t_other", 5L)], "the server's list")
+  h.cmd(CoreCmd::PanelDismiss("t_1", 1700000000000L))
+  debug_assert(h.core.panel_dismissals().contains(("t_1", 1700000000000L)), "hidden at once")
+  debug_assert(wx_body(h, "POST", PANEL_PATH) == "{\"dismissals\":[{\"task_id\":\"t_1\",\"revision\":1700000000000}]}", "sent")
+  debug_assert(h.respond("POST", PANEL_PATH, 200, "{\"data\":[{\"task_id\":\"t_1\",\"revision\":1700000000000}]}"), "taken")
+  // (a refresh within 30 s reads nothing)
+  h.cmd(CoreCmd::PanelDismissalsRefresh)
+  debug_assert(h.find("GET", PANEL_PATH) is None, "no second read within 30 s")
+}
+
+test "panel dismissals: one the server refused waits and goes again with the next read" {
+  let h = wx_host()
+  h.cmd(CoreCmd::PanelDismissalsRead)
+  debug_assert(h.respond("GET", PANEL_PATH, 200, "{\"data\":[]}"), "read")
+  h.cmd(CoreCmd::PanelDismiss("t_1", 7L))
+  debug_assert(h.respond("POST", PANEL_PATH, 503, "{}"), "refused")
+  h.cmd(CoreCmd::PanelDismissalsRead)
+  debug_assert(wx_body(h, "POST", PANEL_PATH) == "{\"dismissals\":[{\"task_id\":\"t_1\",\"revision\":7}]}", "sent again before the read")
+}
+
+test "panel dismissals: dismissing several tasks at once hides them all and posts one batch" {
+  let h = wx_host()
+  h.cmd(CoreCmd::PanelDismissalsRead)
+  debug_assert(h.respond("GET", PANEL_PATH, 200, "{\"data\":[]}"), "read")
+  h.cmd(CoreCmd::PanelDismissMany([("t_1", 10L), ("t_2", 20L)].to_imm()))
+  debug_assert(h.core.panel_dismissals().contains(("t_1", 10L)) && h.core.panel_dismissals().contains(("t_2", 20L)), "all hidden at once")
+  debug_assert(wx_body(h, "POST", PANEL_PATH) == "{\"dismissals\":[{\"task_id\":\"t_1\",\"revision\":10},{\"task_id\":\"t_2\",\"revision\":20}]}", "posted in one batch")
+}
+
+test "labels: a chat card's proposals approved with Auto approve, each posted with auto_approve" {
+  let h = wx_host()
+  h.cmd(wx(ExtraCmd::Open("labels")))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-labels", 200, "{\"labels\":[],\"proposals\":[{\"id\":\"p1\",\"op\":\"create\",\"status\":\"pending\",\"source_conversation_id\":\"c_home\",\"created_at\":1720000000,\"payload\":{\"labels\":[{\"name\":\"Bug\",\"color\":\"red\"}]}},{\"id\":\"p2\",\"op\":\"create\",\"status\":\"approved\",\"application_status\":\"applied\",\"source_conversation_id\":\"c_home\",\"payload\":{\"name\":\"Ops\"}}]}"), "read")
+  let c = h.core.extra().labels.unwrap_or(WX_NO_CATALOG)
+  debug_assert(c.proposals.length() == 1 && c.chat_proposals.length() == 2, "Settings lists the pending one; the chat shows both")
+  debug_assert(c.chat_proposals[0].label_colors == ["red"] && c.chat_proposals[0].created_at == Some(1720000000.0), "colours and when")
+  h.cmd(wx(ExtraCmd::ResolveLabelProposalWith("p1", true, true)))
+  debug_assert(wx_body(h, "POST", "/v1/comma/groups/g_1/task-labels/proposals/p1/resolve") == "{\"decision\":\"approve\",\"auto_approve\":true}", "auto approve said")
+}
+
+test "runtime update: a computer whose device names no station is said unsupported, nothing sent to a station" {
+  let h = wx_host()
+  h.cmd(CoreCmd::UpdateRuntime("task_1", "ws_1", "dev_1", "claude", "en"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"id\":\"dev_1\",\"station_id\":null}"), "device read")
+  match h.core.runtime_update("task_1") {
+    Some(v) => debug_assert(v.serial == 1 && v.error == "unsupported" && !v.found, "unsupported: \{v.error}")
+    None => debug_assert(false, "no answer kept")
+  }
+}

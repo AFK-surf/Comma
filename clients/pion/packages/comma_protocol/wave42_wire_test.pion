@@ -1,0 +1,50 @@
+// Wave 4.2's wire shapes: a station's runtime update (`POST /updates`, `GET /overview`), the chat Task panel's
+// dismissals (`/v1/comma/me/task-panel-dismissals`) and a label proposal's chat, time and colours.
+
+import "json"
+
+fn w42_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json in test: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+test "runtime update: the runtime in a POST /updates list and in an overview's updates; a percent past 100 refused" {
+  match decode_runtime_updates(w42_json("[{\"id\":\"codex\",\"name\":\"Codex\",\"installed\":true,\"newer\":false,\"updatable\":true,\"state\":\"idle\"},{\"id\":\"claude\",\"name\":\"Claude Code\",\"installed\":true,\"newer\":true,\"updatable\":true,\"state\":\"updating\",\"progress\":\"Downloading\",\"percent\":42.5}]"), "claude", "$") {
+    Ok(Some(u)) => debug_assert(u.state == "updating" && u.percent == Some(42.5) && u.progress == "Downloading", "claude updating")
+    _ => debug_assert(false, "claude not read")
+  }
+  match decode_overview_runtime_update(w42_json("{\"updates\":[{\"id\":\"claude\",\"name\":\"Claude Code\",\"installed\":true,\"newer\":false,\"updatable\":true,\"state\":\"idle\",\"version\":\"2.1.0\"}]}"), "claude", "$") {
+    Ok(Some(u)) => debug_assert(u.state == "idle" && u.version == "2.1.0", "done at its version")
+    _ => debug_assert(false, "overview not read")
+  }
+  debug_assert(decode_overview_runtime_update(w42_json("{}"), "claude", "$") is Ok(None), "no updates: none")
+  debug_assert(decode_runtime_updates(w42_json("[{\"id\":\"claude\",\"state\":\"updating\",\"percent\":120}]"), "claude", "$") is Err(_), "percent out of range")
+  debug_assert(encode(runtime_update_body("claude")) == "{\"id\":\"claude\"}" && station_path_in("/updates", "zh-CN") == "/updates?lang=zh-CN", "body and language")
+}
+
+test "panel dismissals: the server's list read, a negative revision refused, the body sent" {
+  match decode_task_panel_dismissals(w42_json("{\"data\":[{\"task_id\":\"t1\",\"revision\":1700000000000},{\"task_id\":\"t2\",\"revision\":0}]}"), "$") {
+    Ok(xs) => debug_assert(xs == [("t1", 1700000000000L), ("t2", 0L)], "both")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_task_panel_dismissals(w42_json("{\"data\":[{\"task_id\":\"t1\",\"revision\":-1}]}"), "$") is Err(_), "negative refused")
+  debug_assert(encode(task_panel_dismissals_body([("t1", 5L)])) == "{\"dismissals\":[{\"task_id\":\"t1\",\"revision\":5}]}", "body")
+}
+
+test "labels: a proposal's chat, filing time, colours and the labels an apply puts on" {
+  let cat = w42_json("{\"labels\":[],\"proposals\":[{\"id\":\"p1\",\"op\":\"apply\",\"status\":\"pending\",\"source_conversation_id\":\"c1\",\"created_at\":1720000000,\"payload\":{\"label_ids\":[\"l1\",\"l2\"],\"conversation_id\":\"t1\"}},{\"id\":\"p2\",\"op\":\"create\",\"status\":\"rejected\",\"source_conversation_id\":\"c1\",\"payload\":{\"name\":\"X\"}}]}")
+  match decode_label_catalog(cat, "$") {
+    Ok(c) => {
+      debug_assert(c.chat_proposals.length() == 1, "a rejected one shows nowhere")
+      let p = c.chat_proposals[0]
+      debug_assert(p.source_conversation_id == "c1" && p.created_at == Some(1720000000.0) && p.label_ids == ["l1", "l2"] && p.conversation_id == "t1", "read")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(encode(label_proposal_resolve_body(true, auto_approve=true)) == "{\"decision\":\"approve\",\"auto_approve\":true}" && encode(label_proposal_resolve_body(false, auto_approve=true)) == "{\"decision\":\"reject\"}", "auto approve only with an approval")
+}

@@ -1,0 +1,136 @@
+// The passkey dialog of a browser tab (BrowserPasskeyDialog.tsx). The page asked for a passkey a phone can give: the
+// phone scans the QR code, then the person confirms on the phone. The host owns the request (comma_host's
+// `passkey_cable`); closing the dialog cancels it, and the page gets the error a browser gives when its dialog closes.
+
+import "comma_tokens"
+import "comma_ui"
+import "qrcode"
+import "signals"
+import "view"
+
+///|
+/// Where a request is (`BrowserSidebarPasskeyPrompt["phase"]`).
+#derive(Eq)
+pub enum BrowserPasskeyPhase {
+  Scan
+  Connecting
+  Phone
+  Failed
+}
+
+///|
+/// Bluetooth as the scan sees it (`BluetoothState`): on, switched off, not allowed, not on this computer, not known yet.
+#derive(Eq)
+pub enum BrowserPasskeyBluetooth {
+  BluetoothOn
+  BluetoothOff
+  BluetoothDenied
+  BluetoothUnsupported
+  BluetoothPending
+}
+
+///|
+/// What the dialog shows (`BrowserSidebarPasskeyPrompt`): the relying party, a new passkey (`create`) or a sign-in, the
+/// phase, the QR code's `FIDO:/` URI and Bluetooth while scanning, and whether the page also takes a security key.
+#derive(Eq)
+pub struct BrowserPasskeyPrompt {
+  pub site : String
+  pub create : Bool
+  pub phase : BrowserPasskeyPhase
+  pub qr : String
+  pub bluetooth : BrowserPasskeyBluetooth
+  pub security_key : Bool
+}
+
+///|
+/// The tab's request as the host keeps it: its prompt (None: no dialog), and `dismiss`, the person closing the dialog.
+pub struct BrowserPasskeyPort {
+  pub prompt : () -> Option[BrowserPasskeyPrompt]
+  pub dismiss : () -> Unit
+}
+
+///|
+/// The dialog's title, description and Bluetooth warning for `p`, as BrowserPasskeyDialog.tsx picks them.
+pub fn browser_passkey_words(p : BrowserPasskeyPrompt) -> (String, String, String) {
+  let title = if p.phase == BrowserPasskeyPhase::Failed {
+    msg("browser_passkey_failed_title")
+  } else if p.create {
+    msg("browser_passkey_create_title")
+  } else {
+    msg("browser_passkey_sign_in_title")
+  }
+  let about = match p.phase {
+    BrowserPasskeyPhase::Scan => msg(if p.create { "browser_passkey_scan_create" } else { "browser_passkey_scan_sign_in" }, args=[("site", p.site)])
+    BrowserPasskeyPhase::Connecting => msg("browser_passkey_connecting")
+    BrowserPasskeyPhase::Phone => msg("browser_passkey_phone")
+    BrowserPasskeyPhase::Failed => msg("browser_passkey_failed")
+  }
+  let bluetooth = if p.phase != BrowserPasskeyPhase::Scan {
+    ""
+  } else {
+    match p.bluetooth {
+      BrowserPasskeyBluetooth::BluetoothOff => msg("browser_passkey_bluetooth_off")
+      BrowserPasskeyBluetooth::BluetoothDenied => msg("browser_passkey_bluetooth_denied")
+      BrowserPasskeyBluetooth::BluetoothUnsupported => msg("browser_passkey_bluetooth_unsupported")
+      _ => ""
+    }
+  }
+  (title, about, bluetooth)
+}
+
+///|
+/// The passkey dialog in `layer`, open while `port` has a prompt; `owner` the tab it belongs to. Closing it (its
+/// button, the scrim, Escape) tells `port.dismiss`; the host then takes the prompt away.
+pub fn browser_passkey_dialog_node(owner : view::View, layer : comma_ui::Layer, port : BrowserPasskeyPort) -> Unit {
+  let first = signals::untracked(port.prompt)
+  let open = signals::signal(first is Some(_))
+  // (the last prompt shown: the dialog keeps its words while it leaves)
+  let fallback = BrowserPasskeyPrompt::{ site: "", create: false, phase: BrowserPasskeyPhase::Connecting, qr: "", bluetooth: BrowserPasskeyBluetooth::BluetoothPending, security_key: false }
+  let shown = signals::signal(first.unwrap_or(fallback))
+  owner.reacts(port.prompt, fn(p : Option[BrowserPasskeyPrompt]) {
+    match p {
+      Some(x) => {
+        shown.set(x)
+        open.set(true)
+      }
+      None => open.set(false)
+    }
+  }, at_start=false)
+  // (closed by the person while the host still asks: the request is cancelled)
+  owner.reacts(fn() { open.get() }, fn(on : Bool) {
+    if !on && signals::untracked(port.prompt) is Some(_) {
+      (port.dismiss)()
+    }
+  }, at_start=false)
+  let p = fn() { shown.get() }
+  let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
+  comma_ui::dialog_node(layer, open, fn() { browser_passkey_words(p()).0 }, description=fn() { browser_passkey_words(p()).1 }, owner~, body=fn(b : view::View) {
+    // (`flex flex-col items-center gap-3`: the 208 px code on a white tile, then the warning and the security key's note)
+    b.show(fn() { p().phase == BrowserPasskeyPhase::Scan && p().qr != "" }, fn(col : view::View) -> Unit {
+      let _ = col.gap(view::Live::Is(comma_ui::tw(3.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = col.box(fn(fig : view::View) -> Unit {
+        // (`rounded-lg`: QRCodeCanvas draws its own quiet zone, `marginSize={4}`, white)
+        let _ = fig.shrink(view::Live::Is(0.0)).clips(view::Live::Is(true))
+        comma_ui::face(fig, fn() { comma_tokens::radius_lg }, fn() { 0xFFFFFFFFL })
+        qr_code_node(fig, fn() { p().qr }, 208.0, fn() { msg("browser_passkey_qr_label") }, margin=4, ec=qrcode::EcLevel::M)
+      })
+      col.show(fn() { browser_passkey_words(p()).2 != "" }, fn(w : view::View) -> Unit {
+        // (`text-center text-sm text-warning-primary`, role alert)
+        let _ = w.says(view::Live::Is(Some(view::said(view::Role::Alert))))
+        let _ = words_node(w, fn() { browser_passkey_words(p()).2 }, comma_tokens::type_small, fn() { comma_ui::colors().text_warning_primary }, wrap=true).words_centered(view::Live::Is(true))
+      })
+      col.show(fn() { p().security_key }, fn(w : view::View) -> Unit {
+        // (`text-center text-sm text-tertiary`)
+        let _ = words_node(w, fn() { msg("browser_passkey_security_key") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true).words_centered(view::Live::Is(true))
+      })
+    })
+    // (`flex justify-center py-4`: LoadingIndicator named as the description)
+    b.show(fn() { p().phase == BrowserPasskeyPhase::Connecting || p().phase == BrowserPasskeyPhase::Phone }, fn(r : view::View) -> Unit {
+      let _ = r.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_ui::tw(4.0), 0.0, comma_ui::tw(4.0), 0.0)))
+      // (named as the description, which follows the phase and the locale)
+      loading_indicator_node(r, fn() { browser_passkey_words(p()).1 })
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { if p().phase == BrowserPasskeyPhase::Failed { msg("browser_passkey_close") } else { msg("settings_profile_cancel") } }, close)
+  })
+}

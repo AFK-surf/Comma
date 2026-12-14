@@ -35,6 +35,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     DashboardDataPolicy,
     DashboardHealth,
     DashboardMeetings,
+    DashboardMemberImPolicy,
     DashboardMembers,
     DashboardModelAccounts,
     DashboardOperators,
@@ -1082,6 +1083,9 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   def upload_project_skill(conn, %{"org" => slug, "id" => id} = params),
     do: swarm_action(conn, slug, id, 201, &DashboardSwarmSkills.upload(&1, &2, &3, &4, params))
 
+  def update_project_skill(conn, %{"org" => slug, "id" => id, "skill_id" => skill} = params),
+    do: swarm_action(conn, slug, id, &DashboardSwarmSkills.update(&1, &2, &3, &4, skill, params))
+
   def delete_project_skill(conn, %{"org" => slug, "id" => id, "skill_id" => skill}),
     do: swarm_action(conn, slug, id, &DashboardSwarmSkills.delete(&1, &2, &3, &4, skill))
 
@@ -1390,6 +1394,15 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
       swarm_action(conn, slug, id, fn org, user, project, _role ->
         DashboardOperators.pause(org, user, project, params)
       end)
+
+  def update_project_operator_doc(
+        conn,
+        %{"org" => slug, "id" => id, "doc" => doc} = params
+      ),
+      do:
+        swarm_action(conn, slug, id, fn org, user, project, _role ->
+          DashboardOperators.update_doc(org, user, project, doc, params)
+        end)
 
   # ---- Agent Swarm creation requests (strict Swarm governance) ----
 
@@ -1772,49 +1785,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   def reveal_lark_triage_text(conn, %{"org" => slug} = params),
     do: triage_action(conn, slug, &DashboardLarkSuiteTriage.reveal(&1, &2, params))
 
-  # ---- Slack triage (owner/admin; members get the non-member 404) ----
-
-  def triage(conn, %{"org" => slug}),
-    do: triage_action(conn, slug, fn org, _user -> DashboardTriage.overview(org) end)
-
-  def triage_evaluation(conn, %{"org" => slug} = params),
-    do: triage_action(conn, slug, fn org, _user -> DashboardTriage.evaluation(org, params) end)
-
-  def triage_channels(conn, %{"org" => slug} = params),
-    do: triage_action(conn, slug, fn org, _user -> DashboardTriage.channels(org, params) end)
-
-  def set_triage_source(conn, %{"org" => slug, "connect_id" => id} = params),
-    do: triage_action(conn, slug, &DashboardTriage.set_source(&1, &2, id, params))
-
-  def set_triage_channel(
-        conn,
-        %{"org" => slug, "connect_id" => id, "channel_id" => channel} = params
-      ),
-      do: triage_action(conn, slug, &DashboardTriage.set_channel(&1, &2, id, channel, params))
-
-  def add_triage_channels(conn, %{"org" => slug, "connect_id" => id} = params),
-    do: triage_action(conn, slug, &DashboardTriage.add_channels(&1, &2, id, params))
-
-  def triage_worker(conn, %{"org" => slug} = params),
-    do: triage_action(conn, slug, &DashboardTriage.worker(&1, &2, params))
-
-  def save_triage_worker(conn, %{"org" => slug} = params),
-    do: triage_action(conn, slug, &DashboardTriage.save_worker(&1, &2, params))
-
-  def triage_activity(conn, %{"org" => slug} = params),
-    do: triage_action(conn, slug, fn org, _user -> DashboardTriage.activity(org, params) end)
-
-  def reveal_triage_text(conn, %{"org" => slug} = params),
-    do: triage_action(conn, slug, &DashboardTriage.reveal(&1, &2, params))
-
-  def triage_heatmap(conn, %{"org" => slug} = params),
-    do: triage_action(conn, slug, fn org, _user -> DashboardTriage.heatmap(org, params) end)
-
-  def triage_processing(conn, %{"org" => slug} = params),
-    do: triage_action(conn, slug, fn org, _user -> DashboardTriage.processing(org, params) end)
-
-  def triage_delegation(conn, %{"org" => slug} = params),
-    do: triage_action(conn, slug, &DashboardTriage.delegation(&1, &2, params))
+  # ---- Triage knowledge (owner/admin; members get the non-member 404) ----
 
   def triage_knowledge(conn, %{"org" => slug} = params),
     do: triage_action(conn, slug, &DashboardTriage.knowledge(&1, &2, params))
@@ -2212,6 +2183,23 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   def update_settings_swarm_governance(conn, %{"org" => slug} = params) do
     settings_write(conn, slug, "org.swarm_governance.updated", fn org, user ->
       DashboardSwarmGovernance.update(org, user, params)
+    end)
+  end
+
+  # ---- Member personal IM policy (read/write: owner/admin) ----
+
+  def settings_member_im_policy(conn, %{"org" => slug}),
+    do: settings_read(conn, slug, fn org, _user -> DashboardMemberImPolicy.policy(org) end)
+
+  def update_settings_member_im_policy(conn, %{"org" => slug} = params) do
+    settings_write(conn, slug, "org.member_im_policy.updated", fn org, user ->
+      DashboardMemberImPolicy.update(org, user, params)
+    end)
+  end
+
+  def settings_member_im_policy_health(conn, %{"org" => slug} = params) do
+    settings_read(conn, slug, fn org, user ->
+      DashboardMemberImPolicy.health(org, user, params)
     end)
   end
 

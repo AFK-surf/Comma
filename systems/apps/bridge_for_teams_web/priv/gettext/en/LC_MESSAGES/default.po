@@ -3080,3 +3080,27 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
 msgid "This Monoid workspace is already connected to this Agent Swarm."
 msgstr ""
+
+msgid "That document cannot be edited."
+msgstr ""
+
+msgid "The text is too long. Keep it under 64 KB."
+msgstr ""
+
+msgid "is too long"
+msgstr ""
+
+msgid "It changed since you opened it. Close, reopen and make your change again."
+msgstr ""
+
+msgid "Skill saved."
+msgstr ""
+
+msgid "Give the skill a name."
+msgstr ""
+
+msgid "Write the steps."
+msgstr ""
+
+msgid "Reload the skill and try again."
+msgstr ""

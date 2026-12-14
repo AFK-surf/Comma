@@ -57,92 +57,123 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
   platform's `/open-apis` and the answer is the body's `data`. The token's
   user must be the member the grant was made for (`identity`).
   """
-  def read(provider, request, now, %{"provider_user_id" => me} = _identity)
+  def read(provider, request, now, identity, opts \\ [])
+
+  def read(provider, request, now, %{"provider_user_id" => me} = _identity, opts)
       when is_map_key(@applink, provider) and is_binary(me) do
+    disabled = Keyword.get(opts, :disabled_capabilities, [])
+    allow_im? = "im_read" not in disabled
+    allow_calendar? = "calendar" not in disabled
+
     with {:ok, %{"open_id" => ^me}} <- request.(:get, "/authen/v1/user_info", []) do
       since = DateTime.add(now, -@days * 86_400, :second)
 
-      [mentions, direct, events] =
-        RecommendationMemberRead.map(
-          [
-            {:search, %{"is_at_me" => true}},
-            {:search, %{"chat_type" => "p2p"}},
-            :events
+      tasks =
+        if(allow_im?,
+          do: [
+            {:mentions, {:search, %{"is_at_me" => true}}},
+            {:direct, {:search, %{"chat_type" => "p2p"}}}
           ],
-          fn
-            {:search, filter} -> search(request, filter, since, now)
-            :events -> events(request, now)
-          end,
-          3
-        )
+          else: []
+        ) ++ if(allow_calendar?, do: [{:events, :events}], else: [])
 
-      reads = [mentions, direct, events]
-
-      if Enum.all?(reads, &match?({:error, _}, &1)) do
-        mentions
-      else
-        ids =
-          (ids(mentions) ++ ids(direct))
-          |> Enum.uniq()
-          |> Enum.take(50)
-
-        # Group and direct messages need different scopes: a batch of each, so
-        # a scope one lacks leaves the other readable.
-        direct_ids = MapSet.new(ids(direct))
-        {direct_ids, group_ids} = Enum.split_with(ids, &MapSet.member?(direct_ids, &1))
-        {group_messages, group_failure} = messages(request, group_ids)
-        {direct_messages, direct_failure} = messages(request, direct_ids)
-        relation = Map.new(ids(direct), &{&1, "direct_message_to_you"})
-
-        direct_matches =
-          direct_messages
-          |> Enum.reject(&(&1["deleted"] == true))
-          |> Enum.sort_by(&timestamp(&1["create_time"]), :desc)
-          |> Enum.uniq_by(& &1["chat_id"])
-          |> Enum.reject(&(get_in(&1, ["sender", "id"]) == me))
-
-        group_matches =
-          group_messages
-          |> Enum.reject(&(&1["deleted"] == true or get_in(&1, ["sender", "id"]) == me))
-          |> Enum.sort_by(&timestamp(&1["create_time"]), :desc)
-          |> Enum.uniq_by(& &1["chat_id"])
-
-        matches =
-          (direct_matches ++ group_matches)
-          |> Enum.sort_by(&timestamp(&1["create_time"]), :desc)
-          |> Enum.uniq_by(& &1["chat_id"])
-          |> Enum.take(@chats)
-
-        {message_records, chat_name_failure} =
-          case chat_names(provider, me, request, Enum.map(matches, & &1["chat_id"])) do
-            {:ok, names} ->
-              {Enum.flat_map(matches, fn message ->
-                 message_record(
-                   provider,
-                   message,
-                   Map.get(relation, message["message_id"], "mentioned_you"),
-                   names[message["chat_id"]]
-                 )
-               end), nil}
-
-            {:error, reason} ->
-              # A transient chat-name failure must not emit nameless messages
-              # whose context differs from steady state and drifts fingerprints.
-              {[], reason}
-          end
-
-        records = message_records ++ Enum.flat_map(list(events), &event_record/1)
-
-        failures =
-          for({:error, reason} <- reads, do: reason) ++
-            List.wrap(group_failure) ++
-            List.wrap(direct_failure) ++ List.wrap(chat_name_failure)
-
+      if tasks == [] do
         {:ok,
          RecommendationMemberRead.warn(
-           %{"messages" => %{"matches" => records}, "memberRelation" => "involves_you"},
-           failures
+           %{"messages" => %{"matches" => []}, "memberRelation" => "involves_you"},
+           []
          )}
+      else
+        results =
+          RecommendationMemberRead.map(
+            tasks,
+            fn
+              {tag, {:search, filter}} -> {tag, search(request, filter, since, now)}
+              {tag, :events} -> {tag, events(request, now)}
+            end,
+            3
+          )
+          |> Map.new()
+
+        reads = Map.values(results)
+
+        if Enum.all?(reads, &match?({:error, _}, &1)) do
+          hd(reads)
+        else
+          mentions = Map.get(results, :mentions, {:ok, []})
+          direct = Map.get(results, :direct, {:ok, []})
+          events = Map.get(results, :events, {:ok, []})
+
+          {message_records, group_failure, direct_failure, chat_name_failure} =
+            if allow_im? do
+              ids =
+                (ids(mentions) ++ ids(direct))
+                |> Enum.uniq()
+                |> Enum.take(50)
+
+              # Group and direct messages need different scopes: a batch of each, so
+              # a scope one lacks leaves the other readable.
+              direct_ids = MapSet.new(ids(direct))
+              {direct_ids, group_ids} = Enum.split_with(ids, &MapSet.member?(direct_ids, &1))
+              {group_messages, group_failure} = messages(request, group_ids)
+              {direct_messages, direct_failure} = messages(request, direct_ids)
+              relation = Map.new(ids(direct), &{&1, "direct_message_to_you"})
+
+              direct_matches =
+                direct_messages
+                |> Enum.reject(&(&1["deleted"] == true))
+                |> Enum.sort_by(&timestamp(&1["create_time"]), :desc)
+                |> Enum.uniq_by(& &1["chat_id"])
+                |> Enum.reject(&(get_in(&1, ["sender", "id"]) == me))
+
+              group_matches =
+                group_messages
+                |> Enum.reject(&(&1["deleted"] == true or get_in(&1, ["sender", "id"]) == me))
+                |> Enum.sort_by(&timestamp(&1["create_time"]), :desc)
+                |> Enum.uniq_by(& &1["chat_id"])
+
+              matches =
+                (direct_matches ++ group_matches)
+                |> Enum.sort_by(&timestamp(&1["create_time"]), :desc)
+                |> Enum.uniq_by(& &1["chat_id"])
+                |> Enum.take(@chats)
+
+              {records, chat_name_failure} =
+                case chat_names(provider, me, request, Enum.map(matches, & &1["chat_id"])) do
+                  {:ok, names} ->
+                    {Enum.flat_map(matches, fn message ->
+                       message_record(
+                         provider,
+                         message,
+                         Map.get(relation, message["message_id"], "mentioned_you"),
+                         names[message["chat_id"]]
+                       )
+                     end), nil}
+
+                  {:error, reason} ->
+                    # A transient chat-name failure must not emit nameless messages
+                    # whose context differs from steady state and drifts fingerprints.
+                    {[], reason}
+                end
+
+              {records, group_failure, direct_failure, chat_name_failure}
+            else
+              {[], nil, nil, nil}
+            end
+
+          records = message_records ++ Enum.flat_map(list(events), &event_record/1)
+
+          failures =
+            for({:error, reason} <- reads, do: reason) ++
+              List.wrap(group_failure) ++
+              List.wrap(direct_failure) ++ List.wrap(chat_name_failure)
+
+          {:ok,
+           RecommendationMemberRead.warn(
+             %{"messages" => %{"matches" => records}, "memberRelation" => "involves_you"},
+             failures
+           )}
+        end
       end
     else
       {:ok, _other_user} -> {:error, :member_source_identity_mismatch}
@@ -150,7 +181,8 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
     end
   end
 
-  def read(_provider, _request, _now, _identity), do: {:error, :member_identity_unavailable}
+  def read(_provider, _request, _now, _identity, _opts),
+    do: {:error, :member_identity_unavailable}
 
   @doc """
   Bounded read of the member's own sent Feishu/Lark messages of the last

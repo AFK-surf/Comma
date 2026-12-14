@@ -34,10 +34,23 @@ defmodule Comma.Synchronicity.ProvisionTaskTest do
     def enroll_device(_workspace_id, _nk, _label, _owner), do: {:error, :not_provisioned}
 
     @impl true
-    def mint_api_key(_workspace_id, _owner, _name), do: {:error, {:retryable, :unused}}
+    def mint_api_key(workspace_id, _owner, _name) do
+      key_id = "key-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+      {:ok,
+       %{
+         key_id: key_id,
+         token: "synch_" <> key_id,
+         prefix: "synch_" <> String.slice(key_id, 0, 8),
+         org_id: "org-" <> workspace_id,
+         org_slug: "comma-" <> workspace_id,
+         network: "default",
+         expires_at: 0
+       }}
+    end
 
     @impl true
-    def revoke_api_key(_workspace_id, _key_id), do: {:error, {:retryable, :unused}}
+    def revoke_api_key(_workspace_id, _key_id), do: :ok
   end
 
   setup do
@@ -45,7 +58,7 @@ defmodule Comma.Synchronicity.ProvisionTaskTest do
     on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(owner) end)
 
     SystemsRuntime.put_env(:comma_core, :synchronicity,
-      base_url: "http://sync.test",
+      base_url: "https://sync.test",
       provisioning_secret: String.duplicate("x", 32)
     )
 
@@ -213,7 +226,7 @@ defmodule Comma.Synchronicity.ProvisionTaskTest do
     assert workspace.sync_org_id == "org-" <> workspace_id
     assert workspace.sync_network_id == "net-" <> workspace_id
 
-    assert {:ok, %{configured: true, provisioned: true, status: "ready"}} =
+    assert {:ok, %{configured: true, provisioned: true, status: "ready", agent_access: true}} =
              Comma.Synchronicity.status(user_id)
   end
 end

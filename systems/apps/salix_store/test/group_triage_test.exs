@@ -176,20 +176,20 @@ defmodule SalixStore.GroupTriageTest do
 
     assert other != id
 
-    # The window closes 3 s after the last message.
-    assert {:ok, []} = GroupTriage.claim_due_batches("w1", 8, at(3_500))
-    assert {:ok, [batch, _other]} = GroupTriage.claim_due_batches("w1", 8, at(4_600))
+    # The window closes 8 s after the last message.
+    assert {:ok, []} = GroupTriage.claim_due_batches("w1", 8, at(8_500))
+    assert {:ok, [batch, _other]} = GroupTriage.claim_due_batches("w1", 8, at(9_600))
     assert batch.id == id
     assert batch.target_message_id == "om_2"
     assert batch.message_ids == ["om_1", "om_2"]
     assert [%{"text" => "token [Bearer-credential withheld] please"}, _] = batch.messages_json
 
     # A claimed batch is not claimed again while its lease holds.
-    assert {:ok, []} = GroupTriage.claim_due_batches("w2", 8, at(5_000))
+    assert {:ok, []} = GroupTriage.claim_due_batches("w2", 8, at(10_000))
 
     # A message after the claim starts a new batch, which makes the claimed one stale.
     assert {:ok, :appended, newer} =
-             GroupTriage.append_ambient_message(context(), message("om_4", 4), at(5_000))
+             GroupTriage.append_ambient_message(context(), message("om_4", 4), at(10_000))
 
     assert newer != id
     assert GroupTriage.superseded?(batch)
@@ -199,32 +199,32 @@ defmodule SalixStore.GroupTriageTest do
                id,
                "w1",
                %{state: "stale", decision_kind: "reply", reason_code: "superseded"},
-               at(5_100)
+               at(10_100)
              )
 
     assert {:error, :lease_lost} =
-             GroupTriage.complete_batch(id, "w1", %{state: "applied"}, at(5_200))
+             GroupTriage.complete_batch(id, "w1", %{state: "applied"}, at(10_200))
   end
 
   test "a newer batch of the thread supersedes an older one whatever its state" do
     {:ok, :appended, old} =
       GroupTriage.append_ambient_message(context(), message("om_1", 1), at(0))
 
-    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(9_000))
     refute GroupTriage.superseded?(batch)
 
     # Another thread, or an older message, does not supersede it.
     {:ok, :appended, _other} =
-      GroupTriage.append_ambient_message(context("omt_1"), message("om_2", 2), at(4_100))
+      GroupTriage.append_ambient_message(context("omt_1"), message("om_2", 2), at(9_100))
 
     refute GroupTriage.superseded?(batch)
 
     # A newer message's batch settles first (silence): the older batch is still
     # superseded and writes nothing.
     {:ok, :appended, newer} =
-      GroupTriage.append_ambient_message(context(), message("om_3", 3), at(4_200))
+      GroupTriage.append_ambient_message(context(), message("om_3", 3), at(9_200))
 
-    assert {:ok, claimed} = GroupTriage.claim_due_batches("w2", 8, at(9_000))
+    assert {:ok, claimed} = GroupTriage.claim_due_batches("w2", 8, at(18_000))
     assert newer in Enum.map(claimed, & &1.id)
 
     assert :ok =
@@ -232,7 +232,7 @@ defmodule SalixStore.GroupTriageTest do
                newer,
                "w2",
                %{state: "applied", decision_kind: "silence", reason_code: "ambient_chatter"},
-               at(9_100)
+               at(18_100)
              )
 
     assert %{id: ^old} = batch
@@ -243,7 +243,7 @@ defmodule SalixStore.GroupTriageTest do
     {:ok, :appended, _old} =
       GroupTriage.append_ambient_message(context(), message("om_1", 1_000), at(0))
 
-    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(9_000))
     refute GroupTriage.superseded?(batch)
 
     # {another batch started this long before ours (after, if negative), its
@@ -257,7 +257,7 @@ defmodule SalixStore.GroupTriageTest do
           {-1_000, 999, false}
         ] do
       {:ok, :appended, other} =
-        GroupTriage.append_ambient_message(context(), message("om_x", message_ms), at(5_000))
+        GroupTriage.append_ambient_message(context(), message("om_x", message_ms), at(10_000))
 
       Repo.query!(
         "UPDATE lark_suite_triage_batches SET inserted_at = $2, latest_message_at_ms = $3 WHERE id = $1",
@@ -276,35 +276,35 @@ defmodule SalixStore.GroupTriageTest do
     {:ok, :appended, _id} =
       GroupTriage.append_ambient_message(context(), message("om_1", 1), at(0))
 
-    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
-    assert :ok = GroupTriage.confirm_send_authority(batch, at(4_100))
+    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(9_000))
+    assert :ok = GroupTriage.confirm_send_authority(batch, at(9_100))
     # Another holder, or a lapsed claim, is refused.
-    assert :refused = GroupTriage.confirm_send_authority(%{batch | lease_holder: "w2"}, at(4_100))
+    assert :refused = GroupTriage.confirm_send_authority(%{batch | lease_holder: "w2"}, at(9_100))
     assert :refused = GroupTriage.confirm_send_authority(batch, at(200_000))
 
     # A newer message in the thread, then a pause: each refuses it.
     {:ok, :appended, newer} =
-      GroupTriage.append_ambient_message(context(), message("om_2", 2), at(4_200))
+      GroupTriage.append_ambient_message(context(), message("om_2", 2), at(9_200))
 
-    assert :refused = GroupTriage.confirm_send_authority(batch, at(4_300))
+    assert :refused = GroupTriage.confirm_send_authority(batch, at(9_300))
 
     # A hand-off to a CMFT Router is not refused by it (the Router reads
     # both); an AI colleague's wake-up is.
-    assert :ok = GroupTriage.confirm_send_authority(batch, at(4_300) ++ [handoff: true])
+    assert :ok = GroupTriage.confirm_send_authority(batch, at(9_300) ++ [handoff: true])
 
     assert :refused =
              GroupTriage.confirm_send_authority(
                batch,
-               at(4_300) ++ [handoff: true, check_superseded: true]
+               at(9_300) ++ [handoff: true, check_superseded: true]
              )
 
     Repo.query!("DELETE FROM lark_suite_triage_batches WHERE id = $1", [newer])
-    assert :ok = GroupTriage.confirm_send_authority(batch, at(4_300))
+    assert :ok = GroupTriage.confirm_send_authority(batch, at(9_300))
 
     {:ok, _chat} =
-      GroupTriage.set_chat_enabled(@tenant, "lark", "con_rd", "oc_rd", false, at(4_400))
+      GroupTriage.set_chat_enabled(@tenant, "lark", "con_rd", "oc_rd", false, at(9_400))
 
-    assert :refused = GroupTriage.confirm_send_authority(batch, at(4_500))
+    assert :refused = GroupTriage.confirm_send_authority(batch, at(9_500))
   end
 
   test "a Telegram message id orders batches of the same second, however late one arrives" do
@@ -320,25 +320,25 @@ defmodule SalixStore.GroupTriageTest do
       |> then(fn [batch_id, holder] -> %{id: batch_id, lease_holder: holder} end)
     end
 
-    # 102 arrives first and 101, of the same second, 4 s later.
+    # 102 arrives first and 101, of the same second, 9 s later.
     {:ok, :appended, _} =
       GroupTriage.append_ambient_message(telegram, message("102", 1_795_080_000_000), at(0))
 
-    assert {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+    assert {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(9_000))
 
     {:ok, :appended, _} =
-      GroupTriage.append_ambient_message(telegram, message("101", 1_795_080_000_000), at(4_000))
+      GroupTriage.append_ambient_message(telegram, message("101", 1_795_080_000_000), at(9_000))
 
     refute GroupTriage.superseded?(batch_of.("102"))
     assert GroupTriage.superseded?(batch_of.("101"))
 
     # In order: 103 then 104 of one second.
-    assert {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(10_000))
+    assert {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(18_000))
 
     {:ok, :appended, _} =
       GroupTriage.append_ambient_message(telegram, message("103", 1_795_080_001_000), at(20_000))
 
-    assert {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(25_000))
+    assert {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(30_000))
 
     {:ok, :appended, _} =
       GroupTriage.append_ambient_message(telegram, message("104", 1_795_080_001_000), at(40_000))
@@ -356,15 +356,15 @@ defmodule SalixStore.GroupTriageTest do
         GroupTriage.append_ambient_message(telegram, message(id, second), at(0))
     end
 
-    assert {:ok, [first]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+    assert {:ok, [first]} = GroupTriage.claim_due_batches("w1", 8, at(9_000))
     assert first.target_message_id == "100"
     assert Enum.map(first.messages_json, & &1["message_id"]) == ~w(98 100)
 
-    # 99 of the same second arrives 4 s later: the batch holding 100 is newer.
+    # 99 of the same second arrives 9 s later: the batch holding 100 is newer.
     {:ok, :appended, _} =
-      GroupTriage.append_ambient_message(telegram, message("99", second), at(4_000))
+      GroupTriage.append_ambient_message(telegram, message("99", second), at(9_000))
 
-    assert {:ok, [late]} = GroupTriage.claim_due_batches("w1", 8, at(8_000))
+    assert {:ok, [late]} = GroupTriage.claim_due_batches("w1", 8, at(18_000))
     refute GroupTriage.superseded?(first)
     assert GroupTriage.superseded?(late)
 
@@ -376,11 +376,11 @@ defmodule SalixStore.GroupTriageTest do
         GroupTriage.append_ambient_message(
           eleven,
           message(Integer.to_string(id), second),
-          at(10_000)
+          at(20_000)
         )
     end
 
-    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(20_000))
+    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(30_000))
     assert batch.target_message_id == "1005"
 
     assert Enum.map(batch.messages_json, & &1["message_id"]) ==
@@ -489,7 +489,7 @@ defmodule SalixStore.GroupTriageTest do
         GroupTriage.append_ambient_message(context("omt_#{n}"), message(id, n), at(0))
     end
 
-    assert {:ok, [first, second]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+    assert {:ok, [first, second]} = GroupTriage.claim_due_batches("w1", 8, at(9_000))
 
     for batch <- [first, second] do
       :ok =
@@ -502,15 +502,15 @@ defmodule SalixStore.GroupTriageTest do
             reason_code: "investigating",
             task_conversation_id: "cnv1_" <> batch.id
           },
-          at(4_100)
+          at(9_100)
         )
     end
 
     # A settlement before its batch records the Task is refused, so it comes again.
     {:ok, :appended, _early} =
-      GroupTriage.append_ambient_message(context("omt_3"), message("om_3", 3), at(4_200))
+      GroupTriage.append_ambient_message(context("omt_3"), message("om_3", 3), at(9_200))
 
-    assert {:ok, [early]} = GroupTriage.claim_due_batches("w1", 8, at(8_000))
+    assert {:ok, [early]} = GroupTriage.claim_due_batches("w1", 8, at(18_000))
 
     assert {:error, :batch_not_investigating} =
              GroupTriage.settle_investigation("grp_rd", early.id, "cnv1_early", :silent)
@@ -528,7 +528,7 @@ defmodule SalixStore.GroupTriageTest do
                first.id,
                "cnv1_" <> first.id,
                {:reply, "token Bearer sk-live-1 rotated"},
-               at(5_000)
+               at(19_000)
              )
 
     # Asked again, it changes nothing.
@@ -540,7 +540,7 @@ defmodule SalixStore.GroupTriageTest do
 
     assert state(second.id) == ["applied", "investigation_silent"]
 
-    assert {:ok, [ready]} = GroupTriage.claim_due_batches("w2", 8, at(5_000))
+    assert {:ok, [ready]} = GroupTriage.claim_due_batches("w2", 8, at(19_000))
     assert ready.id == first.id
     assert ready.reason_code == "investigation_ready"
     assert ready.reply_text == "token [Bearer-credential withheld] rotated"
@@ -570,7 +570,7 @@ defmodule SalixStore.GroupTriageTest do
     {:ok, :appended, id} =
       GroupTriage.append_ambient_message(context(), message("om_1", 1, "secret plan"), at(0))
 
-    {:ok, [_batch]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+    {:ok, [_batch]} = GroupTriage.claim_due_batches("w1", 8, at(9_000))
 
     :ok =
       GroupTriage.complete_batch(
@@ -590,7 +590,7 @@ defmodule SalixStore.GroupTriageTest do
             }
           ]
         },
-        at(4_100)
+        at(9_100)
       )
 
     assert {:ok, %{items: [item], next_cursor: nil}} =
@@ -619,14 +619,14 @@ defmodule SalixStore.GroupTriageTest do
         at(0)
       )
 
-    {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(4_000))
+    {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(9_000))
 
     :ok =
       GroupTriage.complete_batch(
         tg_id,
         "w1",
         %{state: "applied", decision_kind: "reply"},
-        at(4_100)
+        at(9_100)
       )
 
     # Insert two newer feishu batches that would crowd out telegram if filtered post-LIMIT.
@@ -635,21 +635,174 @@ defmodule SalixStore.GroupTriageTest do
         GroupTriage.append_ambient_message(
           %{context() | provider: "feishu", chat_id: "oc_#{n}"},
           message("fs_#{n}", 10 + n, "fs msg"),
-          at(10_000 * n)
+          at(20_000 * n)
         )
 
-      {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(10_000 * n + 4_000))
+      {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(20_000 * n + 9_000))
 
       :ok =
         GroupTriage.complete_batch(
           fs_id,
           "w1",
           %{state: "applied", decision_kind: "reply"},
-          at(10_000 * n + 4_100)
+          at(20_000 * n + 9_100)
         )
     end
 
     assert {:ok, %{items: [%{id: ^tg_id, provider: "telegram"}], next_cursor: nil}} =
              GroupTriage.list_activity(@tenant, "agt_grp_rd", provider: "telegram", limit: 1)
+  end
+
+  test "optional bot_user_id and bot_team_id are persisted only when non-empty and bounded to 64 bytes" do
+    {:ok, :appended, _id} =
+      GroupTriage.append_ambient_message(
+        context(),
+        Map.merge(message("m_bot", 1, "alert"), %{
+          sender_id: "B0MAIL",
+          sender_type: "app",
+          bot_user_id: "U0MAILBOT",
+          bot_team_id: "T0INT"
+        }),
+        at(0)
+      )
+
+    {:ok, :appended, _id} =
+      GroupTriage.append_ambient_message(
+        context(),
+        Map.merge(message("m_human", 2, "hi"), %{
+          sender_id: "U0LIN",
+          sender_type: "user",
+          bot_user_id: "",
+          bot_team_id: nil
+        }),
+        at(500)
+      )
+
+    {:ok, :appended, _id} =
+      GroupTriage.append_ambient_message(
+        context(),
+        Map.merge(message("m_long", 3, "long"), %{
+          sender_id: "B0LONG",
+          sender_type: "app",
+          bot_user_id: String.duplicate("U", 80),
+          bot_team_id: String.duplicate("T", 80)
+        }),
+        at(1_000)
+      )
+
+    assert {:ok, [batch]} = GroupTriage.claim_due_batches("w1", 8, at(10_000))
+    assert [bot_msg, human_msg, long_msg] = batch.messages_json
+
+    assert bot_msg["bot_user_id"] == "U0MAILBOT"
+    assert bot_msg["bot_team_id"] == "T0INT"
+
+    refute Map.has_key?(human_msg, "bot_user_id")
+    refute Map.has_key?(human_msg, "bot_team_id")
+
+    assert byte_size(long_msg["bot_user_id"]) == 64
+    assert byte_size(long_msg["bot_team_id"]) == 64
+  end
+
+  test "count_recent_operator_bot_wakes counts only bot-only operator wakes within the window" do
+    # 1. Bot-only operator_wake inside window -> counted
+    {:ok, :appended, b1} =
+      GroupTriage.append_ambient_message(
+        context(),
+        Map.merge(message("b1", 1, "alert 1"), %{sender_id: "B0MAIL", sender_type: "app"}),
+        at(0)
+      )
+
+    {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(9_000))
+
+    :ok =
+      GroupTriage.complete_batch(
+        b1,
+        "w1",
+        %{state: "applied", decision_kind: "delegate", reason_code: "operator_wake"},
+        at(9_100)
+      )
+
+    # 2. Bot-only cmft_router inside window -> counted
+    {:ok, :appended, b2} =
+      GroupTriage.append_ambient_message(
+        context(),
+        Map.merge(message("b2", 2, "alert 2"), %{sender_id: "B0MAIL", sender_type: "app"}),
+        at(10_000)
+      )
+
+    {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(19_000))
+
+    :ok =
+      GroupTriage.complete_batch(
+        b2,
+        "w1",
+        %{state: "applied", decision_kind: "delegate", reason_code: "cmft_router"},
+        at(19_100)
+      )
+
+    # 3. Mixed bot + human batch -> NOT counted
+    {:ok, :appended, b3} =
+      GroupTriage.append_ambient_message(
+        context(),
+        Map.merge(message("b3a", 3, "alert 3"), %{sender_id: "B0MAIL", sender_type: "app"}),
+        at(20_000)
+      )
+
+    {:ok, :appended, ^b3} =
+      GroupTriage.append_ambient_message(
+        context(),
+        Map.merge(message("b3b", 4, "looking"), %{sender_id: "U0LIN", sender_type: "user"}),
+        at(20_500)
+      )
+
+    {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(29_000))
+
+    :ok =
+      GroupTriage.complete_batch(
+        b3,
+        "w1",
+        %{state: "applied", decision_kind: "delegate", reason_code: "operator_wake"},
+        at(29_100)
+      )
+
+    # 4. Silenced bot-only batch -> NOT counted
+    {:ok, :appended, b4} =
+      GroupTriage.append_ambient_message(
+        context(),
+        Map.merge(message("b4", 5, "noise"), %{sender_id: "B0MAIL", sender_type: "app"}),
+        at(30_000)
+      )
+
+    {:ok, [_]} = GroupTriage.claim_due_batches("w1", 8, at(39_000))
+
+    :ok =
+      GroupTriage.complete_batch(
+        b4,
+        "w1",
+        %{state: "applied", decision_kind: "silence", reason_code: "bot_rate_limited"},
+        at(39_100)
+      )
+
+    since_all = DateTime.to_naive(@at)
+
+    assert {:ok, 2} =
+             GroupTriage.count_recent_operator_bot_wakes(
+               @tenant,
+               "lark",
+               "con_rd",
+               "oc_rd",
+               since_all
+             )
+
+    since_later = @at |> DateTime.add(10_000, :millisecond) |> DateTime.to_naive()
+
+    assert {:ok, 1} =
+             GroupTriage.count_recent_operator_bot_wakes(
+               @tenant,
+               "lark",
+               "con_rd",
+               "oc_rd",
+               since_later
+             )
   end
 end

@@ -22,8 +22,7 @@ defmodule SalixIM.SlackMessageMirror.OutboxDrainer do
   One batch of `batch_size` rows per tick per Pod. Appending a live row wakes
   the local drainer immediately (coalesced while a batch is in flight); an
   immediate next tick also runs while batches come back full, and the periodic
-  `drain_ms` timer remains as fallback. After writing live event triggers, the
-  drainer wakes the ClickHouse Triage patrol cursors and local patrol worker.
+  `drain_ms` timer remains as fallback.
 
   Model: `tla/salix/SlackMirrorOutbox.tla`.
   """
@@ -33,8 +32,7 @@ defmodule SalixIM.SlackMessageMirror.OutboxDrainer do
   require Logger
 
   alias SalixIM.SlackMessageMirror
-  alias SalixIM.Triage.ClickHousePatrolWorker
-  alias SalixStore.{SlackMirrorOutbox, TriagePatrolCursors}
+  alias SalixStore.SlackMirrorOutbox
 
   @default_drain_ms 2_000
   @default_batch_size 200
@@ -156,7 +154,6 @@ defmodule SalixIM.SlackMessageMirror.OutboxDrainer do
               # claim expires. That is a duplicate insert, not a loss.
               _ = outbox.delete(ids)
               emit(:drained, length(ids))
-              notify_patrol(triggers, opts)
               if length(entries) >= batch_size, do: :more, else: :idle
 
             {:error, reason} ->
@@ -227,42 +224,6 @@ defmodule SalixIM.SlackMessageMirror.OutboxDrainer do
          :ok <- write_if_present(writer, :write_pin_batch, pins) do
       write_if_present(writer, :write_metadata_batch, metadata)
     end
-  end
-
-  defp notify_patrol([], _opts), do: :ok
-
-  defp notify_patrol(triggers, opts) do
-    channels =
-      triggers
-      |> Enum.map(&{&1["tenant_id"], &1["channel_id"]})
-      |> Enum.reject(fn {tenant_id, channel_id} ->
-        not is_binary(tenant_id) or tenant_id == "" or not is_binary(channel_id) or
-          channel_id == ""
-      end)
-      |> Enum.uniq()
-
-    if channels != [] do
-      case Keyword.get(opts, :patrol_notifier) do
-        fun when is_function(fun, 1) ->
-          _ = fun.(channels)
-
-        _default ->
-          case TriagePatrolCursors.wake_channels(channels) do
-            {:ok, count} when count > 0 ->
-              _ = ClickHousePatrolWorker.notify()
-              :ok
-
-            _other ->
-              :ok
-          end
-      end
-    end
-
-    :ok
-  rescue
-    _exception -> :ok
-  catch
-    _kind, _reason -> :ok
   end
 
   defp start_drain(%{task: nil} = state) do

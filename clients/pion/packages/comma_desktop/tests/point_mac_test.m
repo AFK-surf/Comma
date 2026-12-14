@@ -14,6 +14,10 @@ static CFBooleanRef manual, enhancedAx;
 static int enables, restores, manualReads;
 static BOOL failEnable, cancelOnEnable;
 static NSArray *customWindows;
+static BOOL useFakeGetWindow;
+static AXError fakeGetWindowErr;
+static CGWindowID fakeFocusedWid, fakeMainWid;
+static AXUIElementRef fakeFocusedWinEl, fakeMainWinEl;
 void comma_point_end_session(void);
 static AXError setAttribute(AXUIElementRef el, CFStringRef key, CFTypeRef value) {
   BOOL isEnhanced = CFEqual(key,CFSTR("AXEnhancedUserInterface"));
@@ -83,6 +87,12 @@ static AXError fakeAttribute(AXUIElementRef el, CFStringRef key, CFTypeRef *out)
     } else {
       return kAXErrorAttributeUnsupported;
     }
+  } else if (CFEqual(key,kAXFocusedWindowAttribute) && fakeFocusedWinEl) {
+    *out = CFRetain(fakeFocusedWinEl);
+  } else if (CFEqual(key,kAXMainWindowAttribute) && fakeMainWinEl) {
+    *out = CFRetain(fakeMainWinEl);
+  } else if (CFEqual(key,kAXFocusedUIElementAttribute) && fakeFocusedWinEl) {
+    *out = CFRetain(fakeFocusedWinEl);
   } else return kAXErrorAttributeUnsupported;
   return kAXErrorSuccess;
 }
@@ -113,7 +123,15 @@ static AXError fakeBatch(AXUIElementRef el, CFArrayRef keys, AXCopyMultipleAttri
 #define AXUIElementCopyElementAtPosition miss
 #define AXUIElementCopyAttributeValue fakeAttribute
 #define AXUIElementSetAttributeValue setAttribute
+#define _AXUIElementGetWindow fakeGetWindow
 #include "../native/point_mac.m"
+AXError fakeGetWindow(AXUIElementRef el, CGWindowID *out) {
+  if (!useFakeGetWindow) return kAXErrorCannotComplete;
+  if (fakeGetWindowErr != kAXErrorSuccess) return fakeGetWindowErr;
+  if (el == fakeFocusedWinEl) { *out = fakeFocusedWid; return kAXErrorSuccess; }
+  if (el == fakeMainWinEl) { *out = fakeMainWid; return kAXErrorSuccess; }
+  return kAXErrorFailure;
+}
 
 static BOOL pt_chain_prot(AXUIElementRef el) {
   id block = nil, parent = nil; NSString *role = nil; PtClimbState st;
@@ -271,6 +289,37 @@ static void checkBoundsAndRegion(void) {
     assert(pt_is_sensitive_pasteboard_type("com.example.PasswordManager"));
     assert(!pt_is_sensitive_pasteboard_type("public.utf8-plain-text"));
     assert(!pt_is_sensitive_pasteboard_type("public.rtf"));
+    assert(!pt_is_sensitive_pasteboard_type(PT_INTERNAL_CLIPBOARD_RESTORE_TYPE));
+
+    assert(pt_is_internal_clipboard_restore_type("surf.comma.proactivity.clipboard-restore"));
+    assert(!pt_is_internal_clipboard_restore_type("public.utf8-plain-text"));
+    assert(!pt_is_internal_clipboard_restore_type("public.png"));
+    assert(!pt_is_internal_clipboard_restore_type("public.file-url"));
+    assert(!pt_is_internal_clipboard_restore_type(""));
+    assert(!pt_is_internal_clipboard_restore_type(NULL));
+
+    // A restore marks its first item, and only it, with the zero-byte restore type; the person's data comes back whole.
+    {
+      NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+      NSData *text = [@"hello" dataUsingEncoding:NSUTF8StringEncoding];
+      NSData *rtf = [@"{\\rtf1 hi}" dataUsingEncoding:NSUTF8StringEncoding];
+      pt_restore_pasteboard_items(pb, @[
+        @{NSPasteboardTypeString: text, NSPasteboardTypeRTF: rtf},
+        @{NSPasteboardTypeString: text},
+      ]);
+      NSArray<NSPasteboardItem *> *back = pb.pasteboardItems;
+      NSString *marker = [NSString stringWithUTF8String:PT_INTERNAL_CLIPBOARD_RESTORE_TYPE];
+      assert(back.count == 2);
+      assert([back[0].types containsObject:marker] && [back[0] dataForType:marker].length == 0);
+      assert(![back[1].types containsObject:marker]);
+      assert([[back[0] dataForType:NSPasteboardTypeString] isEqualToData:text]);
+      assert([[back[0] dataForType:NSPasteboardTypeRTF] isEqualToData:rtf]);
+      assert([[back[1] dataForType:NSPasteboardTypeString] isEqualToData:text]);
+      // (nothing to restore: the clipboard is only cleared, never marked)
+      pt_restore_pasteboard_items(pb, @[]);
+      assert(pb.pasteboardItems.count == 0);
+      [pb releaseGlobally];
+    }
 
     assert(pt_can_restore_clipboard(42, 42));
     assert(!pt_can_restore_clipboard(42, 43));
@@ -357,6 +406,63 @@ static void checkBoundsAndRegion(void) {
     assert(pt_fill_target == NULL && pt_fill_pid == 0 && pt_fill_wid == 0);
     comma_point_generation(8);
   }
+
+  // 18. ClickFocusBounds centers around click, clamps to window edges, fits small windows, and rejects invalid inputs.
+  {
+    CGRect out = CGRectZero;
+    assert(pt_click_focus_bounds(CGPointMake(700, 500), win, &out, 640.0, 480.0));
+    assert(eq_rect(out, CGRectMake(380, 260, 640, 480)));
+    assert(pt_click_focus_bounds(CGPointMake(110, 110), win, &out, 640.0, 480.0));
+    assert(eq_rect(out, CGRectMake(100, 100, 640, 480)));
+    assert(pt_click_focus_bounds(CGPointMake(1290, 890), win, &out, 640.0, 480.0));
+    assert(eq_rect(out, CGRectMake(660, 420, 640, 480)));
+    const CGRect smallWin = CGRectMake(100, 100, 300, 200);
+    assert(pt_click_focus_bounds(CGPointMake(150, 150), smallWin, &out, 640.0, 480.0));
+    assert(eq_rect(out, smallWin));
+    assert(!pt_click_focus_bounds(CGPointMake(50, 300), win, &out, 640.0, 480.0));
+    assert(!pt_click_focus_bounds(CGPointMake(105, 150), CGRectMake(100, 100, 11, 200), &out, 640.0, 480.0));
+    assert(!pt_click_focus_bounds(CGPointMake(150, 105), CGRectMake(100, 100, 200, 11), &out, 640.0, 480.0));
+    assert(!pt_click_focus_bounds(CGPointMake(NAN, 300), win, &out, 640.0, 480.0));
+    assert(!pt_click_focus_bounds(CGPointMake(300, INFINITY), win, &out, 640.0, 480.0));
+    assert(!pt_click_focus_bounds(CGPointMake(300, 300), win, NULL, 640.0, 480.0));
+  }
+
+  // 19. Fail-closed AX error classification and unbacked self-drawn region guard.
+  {
+    // Only AttributeUnsupported (-25205), NotImplemented (-25208), NoValue (-25212) are benign absent errors.
+    assert(pt_is_benign_absent_ax_error(-25205));
+    assert(pt_is_benign_absent_ax_error(-25208));
+    assert(pt_is_benign_absent_ax_error(-25212));
+    assert(!pt_is_benign_absent_ax_error(-25204)); // kAXErrorCannotComplete
+    assert(!pt_is_benign_absent_ax_error(-25200)); // kAXErrorFailure
+    assert(!pt_is_benign_absent_ax_error(-25202)); // kAXErrorInvalidUIElement
+    assert(!pt_is_benign_absent_ax_error(-25211)); // kAXErrorAPIDisabled
+    assert(!pt_is_benign_absent_ax_error(0));
+
+    // ClassifyAxWindowLookup: Found, Absent (only when healthy & valid or benign absent), Unknown (all error/missing paths).
+    assert(pt_classify_ax_window_lookup(1, 1, 0, 1, 1) == PtAxLookupFound);
+    assert(pt_classify_ax_window_lookup(1, 1, 0, 1, 0) == PtAxLookupAbsent);
+    assert(pt_classify_ax_window_lookup(1, 1, -25205, 0, 0) == PtAxLookupAbsent);
+    assert(pt_classify_ax_window_lookup(1, 1, -25208, 0, 0) == PtAxLookupAbsent);
+    assert(pt_classify_ax_window_lookup(1, 1, -25212, 0, 0) == PtAxLookupAbsent);
+    assert(pt_classify_ax_window_lookup(0, 1, 0, 1, 0) == PtAxLookupUnknown);
+    assert(pt_classify_ax_window_lookup(1, 0, 0, 1, 0) == PtAxLookupUnknown);
+    assert(pt_classify_ax_window_lookup(1, 1, 0, 0, 0) == PtAxLookupUnknown);
+    assert(pt_classify_ax_window_lookup(1, 1, -25204, 0, 0) == PtAxLookupUnknown);
+    assert(pt_classify_ax_window_lookup(1, 1, -25200, 0, 0) == PtAxLookupUnknown);
+    assert(pt_classify_ax_window_lookup(1, 1, -25202, 0, 0) == PtAxLookupUnknown);
+    assert(pt_classify_ax_window_lookup(1, 1, -25211, 0, 0) == PtAxLookupUnknown);
+
+    // CanAllowUnbackedSelfDrawnRegion: only Absent + no elements + no AX error + unlocked + non-password-manager.
+    assert(pt_can_allow_unbacked_self_drawn_region(0, 0, PtAxLookupAbsent, 0, "fail.still.app"));
+    assert(!pt_can_allow_unbacked_self_drawn_region(0, 0, PtAxLookupUnknown, 0, "fail.still.app"));
+    assert(!pt_can_allow_unbacked_self_drawn_region(0, 0, PtAxLookupFound, 0, "fail.still.app"));
+    assert(!pt_can_allow_unbacked_self_drawn_region(0, 1, PtAxLookupAbsent, 0, "fail.still.app"));
+    assert(!pt_can_allow_unbacked_self_drawn_region(1, 0, PtAxLookupAbsent, 0, "fail.still.app"));
+    assert(!pt_can_allow_unbacked_self_drawn_region(0, 0, PtAxLookupAbsent, 1, "fail.still.app"));
+    assert(!pt_can_allow_unbacked_self_drawn_region(0, 0, PtAxLookupAbsent, 0, "com.1password.1password"));
+    assert(!pt_can_allow_unbacked_self_drawn_region(0, 0, PtAxLookupAbsent, 0, "com.apple.Passwords"));
+  }
 }
 
 static void hover(void) {
@@ -383,10 +489,22 @@ static void checkSelfOcclusion(void) {
     (__bridge NSString *)kCGWindowBounds:(__bridge NSDictionary *)selfB};
   customWindows = @[selfWin, slack];
   NSMutableDictionary *cache = [NSMutableDictionary new];
-  assert(pt_top_win(cache, 50, 50) == nil); // foreground self window occludes background Slack
+  NSDictionary *hitSelf = pt_top_win(cache, 50, 50);
+  assert(hitSelf && [hitSelf[@"pid"] intValue] == getpid() && [hitSelf[@"window_id"] unsignedIntValue] == 88); // foreground normal Comma window is pickable and occludes Slack
   NSDictionary *exposed = pt_top_win(cache, 200, 50);
   assert(exposed && [exposed[@"pid"] intValue] == 999999 && ![exposed[@"clear"] boolValue]);
-  assert(pt_top_win(cache, 50, 50) == nil); // cached exposed hit must not punch through self window
+  NSDictionary *hitSelfAgain = pt_top_win(cache, 50, 50);
+  assert(hitSelfAgain && [hitSelfAgain[@"pid"] intValue] == getpid() && [hitSelfAgain[@"window_id"] unsignedIntValue] == 88); // cached exposed hit must not punch through foreground Comma window
+
+  NSDictionary *overlaySelf = @{(__bridge NSString *)kCGWindowOwnerName:@"Comma", (__bridge NSString *)kCGWindowOwnerPID:@(getpid()),
+    (__bridge NSString *)kCGWindowNumber:@90, (__bridge NSString *)kCGWindowLayer:@25, (__bridge NSString *)kCGWindowAlpha:@1.0,
+    (__bridge NSString *)kCGWindowBounds:(__bridge NSDictionary *)selfB};
+  customWindows = @[overlaySelf, slack];
+  NSDictionary *underOverlay = pt_top_win([NSMutableDictionary new], 50, 50);
+  assert(underOverlay && [underOverlay[@"pid"] intValue] == 999999); // non-normal overlay window is skipped
+  assert(pt_is_non_normal_self_window(getpid(), 90));
+  assert(!pt_is_non_normal_self_window(getpid(), 88));
+  assert(!pt_is_non_normal_self_window(999999, 90));
 
   NSDictionary *transparentSelf = @{(__bridge NSString *)kCGWindowOwnerName:@"Comma", (__bridge NSString *)kCGWindowOwnerPID:@(getpid()),
     (__bridge NSString *)kCGWindowNumber:@89, (__bridge NSString *)kCGWindowAlpha:@0.01,
@@ -394,6 +512,12 @@ static void checkSelfOcclusion(void) {
   customWindows = @[transparentSelf, slack];
   NSDictionary *through = pt_top_win([NSMutableDictionary new], 50, 50);
   assert(through && [through[@"pid"] intValue] == 999999);
+
+  assert(pt_should_retry_ax_hit_in_window(1, 1, 1, 90, 88, 1));
+  assert(pt_should_retry_ax_hit_in_window(1, 0, 0, 0, 88, 0));
+  assert(!pt_should_retry_ax_hit_in_window(1, 1, 1, 88, 88, 0));
+  assert(!pt_should_retry_ax_hit_in_window(1, 1, 1, 87, 88, 0));
+  assert(!pt_should_retry_ax_hit_in_window(0, 1, 1, 90, 88, 1));
 
   customWindows = nil;
   CFRelease(selfB);
@@ -423,7 +547,28 @@ static void checkSubtreeAndPointOcclusion(void) {
   fakeRoleOverride = @"AXImage"; visibleChildrenReads = 0; childrenReads = 0;
   assert(pt_verify_safe_subtree(el, CGRectMake(10, 10, 200, 200), 8, &prot, &reason) && !prot);
   assert(visibleChildrenReads == 0 && childrenReads == 0); // leaf skip
+  fakeRoleOverride = @"AXHeading"; visibleChildrenReads = 0; childrenReads = 0;
+  assert(pt_verify_safe_subtree(el, CGRectMake(10, 10, 200, 200), 8, &prot, &reason) && !prot);
+  assert(visibleChildrenReads == 0 && childrenReads == 0); // atomic leaf skip
+  fakeRoleOverride = @"AXCheckBox"; visibleChildrenReads = 0; childrenReads = 0;
+  assert(pt_verify_safe_subtree(el, CGRectMake(10, 10, 200, 200), 8, &prot, &reason) && !prot);
+  assert(visibleChildrenReads == 0 && childrenReads == 0); // atomic leaf skip
+  assert(!pt_is_atomic_leaf_role(@"AXSecureTextField") && !pt_is_atomic_leaf_role(@"AXTextField") && !pt_is_atomic_leaf_role(@"AXGroup") && !pt_is_atomic_leaf_role(@"AXWebArea"));
   fakeRoleOverride = nil;
+
+  // 1b2. Pixel crop & downsample helpers for SCK full-window fallback and >4MB PNG downsampling.
+  {
+    CGRect px = CGRectZero;
+    CGRect w = CGRectMake(100, 100, 1200, 800);
+    assert(pt_compute_pixel_crop_rect(w, CGRectMake(250, 200, 300, 150), 2400, 1600, &px));
+    assert(eq_rect(px, CGRectMake(300, 200, 600, 300)));
+    assert(!pt_compute_pixel_crop_rect(w, CGRectMake(2000, 2000, 100, 100), 2400, 1600, &px));
+    assert(pt_window_bounds_match(w, CGRectMake(102, 98, 1203, 797)));
+    assert(!pt_window_bounds_match(w, CGRectMake(110, 100, 1200, 800)));
+    size_t nw = 0, nh = 0;
+    assert(pt_compute_half_size(2400, 1600, &nw, &nh) && nw == 1200 && nh == 800);
+    assert(!pt_compute_half_size(1, 1, &nw, &nh));
+  }
 
   // 1c. Vanished child returning kAXErrorInvalidUIElement is skipped (visited > 1).
   fakeTwoNodes = YES; batchCallCount = 0; batchErrOnChild = kAXErrorInvalidUIElement; prot = NO; reason = NULL;
@@ -459,6 +604,36 @@ static void checkSubtreeAndPointOcclusion(void) {
     assert(rLocked && strstr(rLocked, "\"abortReason\":\"locked\"") != NULL);
     comma_point_free(rLocked);
     unlocked = YES;
+  }
+
+  // 5c. Window region over a self-drawn app: every probe is a benign "no element", so only an app whose
+  //     AXWindows lookup is confirmed empty passes; an unknown lookup or a password manager fails closed.
+  {
+    AXUIElementRef app = AXUIElementCreateApplication(999999);
+    BOOL wprot = NO;
+    const char *wreason = NULL;
+    fakeRoleOverride = nil;
+    assert(!pt_verify_safe_window_region(app, 999999, 42, CGRectMake(10, 20, 300, 200), @"fail.still.app",
+                                         CGRectMake(20, 30, 100, 80), 8, &wprot, &wreason));
+    assert(!wprot && wreason && strcmp(wreason, "ax_window_missing") == 0);
+    fakeRoleOverride = @"AXApplication";
+    if (_AXUIElementGetWindow) {
+      wprot = NO; wreason = NULL;
+      assert(pt_verify_safe_window_region(app, 999999, 42, CGRectMake(10, 20, 300, 200), @"fail.still.app",
+                                          CGRectMake(20, 30, 100, 80), 8, &wprot, &wreason));
+      assert(!wprot && !wreason);
+    }
+    wprot = NO; wreason = NULL;
+    assert(!pt_verify_safe_window_region(app, 999999, 42, CGRectMake(10, 20, 300, 200), @"com.1password.1password",
+                                         CGRectMake(20, 30, 100, 80), 8, &wprot, &wreason));
+    assert(!wprot && wreason && strcmp(wreason, "ax_window_missing") == 0);
+    fakeRoleOverride = nil;
+    CFRelease(app);
+    // No focused element: no selection, not protected.
+    BOOL fprot = YES;
+    assert([pt_read_focused_selection_if_safe(999999, 42, "fail.still.app", &fprot) length] == 0 && !fprot);
+    fprot = YES;
+    assert([pt_read_focused_selection_if_safe(999999, 42, "com.1password.1password", &fprot) length] == 0 && !fprot);
   }
 
   // 6. pt_point_region_occluded detects foreground occlusion on point-click target rects.
@@ -534,16 +709,57 @@ static void checkManualAccessibility(void) {
   endSelection();
   checkRestored();
 
-  // Window-only fallback enables AXEnhancedUserInterface when AXManualAccessibility is unsupported, then restores it.
+  // Window-only fallback enables AXEnhancedUserInterface only for allowlisted WeChat Qt, never Safari/Xcode/unknown.
   enables = restores = manualReads = 0;
   manual = NULL;
   enhancedAx = kCFBooleanFalse;
   comma_point_begin_session();
   hover();
+  assert(enables == 0 && enhancedAx == kCFBooleanFalse);
+  pt_manual_ax(pt_session(), 999994, @"com.apple.Safari", NO);
+  pt_manual_ax(pt_session(), 999994, @"com.apple.Safari", YES);
+  pt_manual_ax(pt_session(), 999993, @"com.apple.dt.Xcode", NO);
+  pt_manual_ax(pt_session(), 999993, @"com.apple.dt.Xcode", YES);
+  assert(enables == 0 && enhancedAx == kCFBooleanFalse);
+  pt_manual_ax(pt_session(), 999992, @"com.tencent.xinWeChat", NO);
+  pt_manual_ax(pt_session(), 999992, @"com.tencent.xinWeChat", YES);
   assert(enables == 1 && enhancedAx == kCFBooleanTrue);
   endSelection();
   assert(restores == 1 && enhancedAx == kCFBooleanFalse);
   enhancedAx = NULL;
+
+  // FocusedWindowMatches keeps strict kAXFocusedWindow precedence (no fallback to kAXMainWindow when focused mismatches);
+  // only falls back to kAXMainWindow when kAXFocusedWindow is absent. VerifyFocusedEditable fails closed on _AXUIElementGetWindow error.
+  {
+    AXUIElementRef app = AXUIElementCreateApplication(999990);
+    fakeFocusedWinEl = AXUIElementCreateApplication(999991);
+    fakeMainWinEl = AXUIElementCreateApplication(999992);
+    useFakeGetWindow = YES;
+    fakeGetWindowErr = kAXErrorSuccess;
+    fakeFocusedWid = 900;
+    fakeMainWid = 100;
+    assert(pt_focused_window_matches(app, 900));
+    assert(!pt_focused_window_matches(app, 100));
+    assert(!pt_focused_window_matches(app, 200));
+
+    AXUIElementRef savedFocused = fakeFocusedWinEl;
+    fakeFocusedWinEl = NULL;
+    assert(pt_focused_window_matches(app, 100));
+    assert(!pt_focused_window_matches(app, 900));
+    fakeFocusedWinEl = savedFocused;
+
+    fakeGetWindowErr = kAXErrorCannotComplete;
+    const char *errOut = NULL;
+    AXUIElementRef edOut = NULL;
+    assert(!pt_verify_focused_element_editable(app, 100, CGRectMake(0, 0, 100, 40), "com.apple.Notes", &errOut, &edOut));
+    assert(errOut && strcmp(errOut, "window_changed") == 0 && edOut == NULL);
+
+    useFakeGetWindow = NO;
+    fakeGetWindowErr = kAXErrorSuccess;
+    CFRelease(fakeFocusedWinEl); fakeFocusedWinEl = NULL;
+    CFRelease(fakeMainWinEl); fakeMainWinEl = NULL;
+    CFRelease(app);
+  }
 
   enables = restores = 0;
   manual = kCFBooleanFalse;
@@ -581,7 +797,8 @@ int main(void) {
     assert(!pt_png(nil).length);
     long long len;
     char *ok = comma_point_read(7,30,40,2,999999,42,10,20,300,200,&len);
-    assert(ok && len > 0 && !strstr(ok, "\"icon\"")); comma_point_free(ok);
+    assert(ok && len > 0 && !strstr(ok, "\"icon\"")); // window-only click without AX: no focus selection, no crop
+    assert(!strstr(ok, "\"selected_text\"") && !strstr(ok, "\"screenshot_png_base64\"")); comma_point_free(ok);
     assert(!comma_point_read(7,30,40,1,999999,42,10,20,300,200,&len)); // lost local AX hit
     assert(!comma_point_read(7,30,40,2,999998,42,10,20,300,200,&len));
     assert(!comma_point_read(7,30,40,2,999999,0,10,20,300,200,&len));

@@ -1,7 +1,7 @@
 import { CommaI18nProvider } from "@comma/i18n/react";
 import { flush } from "@comma/test-utils/fake-clock";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
-import { render, screen, waitFor, within } from "@comma/test-utils/render";
+import { cleanup, render, screen, waitFor, within } from "@comma/test-utils/render";
 import { testEpoch } from "@comma/test-utils/test-clock";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
@@ -77,53 +77,52 @@ beforeEach(() => {
   installNativeBridgeMock({ platform: "electron" });
 });
 
-it("starts silent and saves each switch as the whole next value", async () => {
-  const t = await open();
+it("starts silent, saves the sensor toggle with matching and ranking enabled, and clears a legacy pause", async () => {
+  const onSetPaused = vi.fn();
+  const t = await open({
+    runtime: runtime({ pausedByUser: true }),
+    supported: true,
+    onSetPaused,
+  });
 
   expect(toggle("proactivity.files.sensor")).not.toBeChecked();
-  // Matching and ranking wait for the suggestions they refine.
-  expect(toggle("proactivity.files.local")).toBeDisabled();
-  expect(toggle("proactivity.files.cloud")).toBeDisabled();
+  expect(
+    document.querySelector('[data-setting-id="proactivity.files.local"]')
+  ).toBeNull();
+  expect(
+    document.querySelector('[data-setting-id="proactivity.files.cloud"]')
+  ).toBeNull();
 
-  // Turning suggestions on enables both local matching and cloud ranking by default;
-  // the person can still toggle cloud ranking off at any time for local-only mode.
   await t.user.click(toggle("proactivity.files.sensor"));
-  expect(toggle("proactivity.files.local")).toBeChecked();
-  expect(toggle("proactivity.files.cloud")).toBeChecked();
-  await t.user.click(toggle("proactivity.files.cloud"));
-  expect(toggle("proactivity.files.cloud")).not.toBeChecked();
-  await t.user.click(toggle("proactivity.files.local"));
-  const on = { ...defaultProactivitySettings, sensorEnabled: true };
   expect(t.saves).toEqual([
-    { ...on, fileLocalMatchEnabled: true, fileCloudRankEnabled: true },
-    { ...on, fileLocalMatchEnabled: true, fileCloudRankEnabled: false },
-    { ...on, fileLocalMatchEnabled: false, fileCloudRankEnabled: false },
+    {
+      ...defaultProactivitySettings,
+      sensorEnabled: true,
+      fileLocalMatchEnabled: true,
+      fileCloudRankEnabled: true,
+    },
   ]);
+  expect(onSetPaused).toHaveBeenCalledExactlyOnceWith(false);
 });
 
-it("pauses and resumes suggestions in one press, without changing a setting", async () => {
+it("hides pause normally, offers Resume only for a legacy paused state, and hides it when suggestions are off", async () => {
   const onSetPaused = vi.fn();
-  const props = (pausedByUser: boolean) => ({
+  const normal = await open({
     initial: {
       ...defaultProactivitySettings,
       sensorEnabled: true,
       fileLocalMatchEnabled: true,
     },
-    runtime: runtime({ sensorStatus: "running", pausedByUser }),
+    runtime: runtime({ sensorStatus: "running", pausedByUser: false }),
     supported: true,
     onSetPaused,
   });
-  const t = await open(props(false));
+  expect(
+    document.querySelector('[data-setting-id="proactivity.files.pause"]')
+  ).toBeNull();
+  expect(normal.saves).toEqual([]);
+  cleanup();
 
-  await t.user.click(
-    within(row("proactivity.files.pause")).getByRole("button", { name: "Pause" })
-  );
-  expect(onSetPaused).toHaveBeenCalledExactlyOnceWith(true);
-  expect(t.saves).toEqual([]);
-});
-
-it("shows a pause Main reports, offers Resume, and hides the pause while suggestions are off", async () => {
-  const onSetPaused = vi.fn();
   const t = await open({
     initial: {
       ...defaultProactivitySettings,
@@ -156,7 +155,9 @@ it("excludes an app the picker returns, keeps the list on a cancel, and removes 
   const t = await open({ runtime: runtime(), supported: true, onPickApp });
   expect(row("proactivity.excluded-apps.none")).toHaveTextContent("No excluded apps");
   expect(
-    screen.getByText("Password managers and System Settings are always excluded.")
+    screen.getByText(
+      "Password managers, System Settings, and private windows are always excluded."
+    )
   ).toBeInTheDocument();
 
   // The picker answers after the click: wait for the button it held to come back.
@@ -216,44 +217,37 @@ it("stops adding draft folders at sixteen but still allows removal", async () =>
   expect(add).toBeEnabled();
 });
 
-it("excludes a window by what its title contains, once", async () => {
-  const t = await open();
+it("hides excluded windows when empty and lets legacy entries be removed", async () => {
+  await open();
   expect(
-    screen.getByText(
-      "In browsers, only multiline text boxes are read—address bars, search fields, password fields, and single-line inputs are always skipped. Private windows and any windows or sites listed here are always excluded."
-    )
-  ).toBeInTheDocument();
+    document.querySelector('[data-setting-id^="proactivity.excluded-windows"]')
+  ).toBeNull();
+  expect(screen.queryByRole("button", { name: "Add window" })).toBeNull();
+  cleanup();
 
-  await t.user.click(screen.getByRole("button", { name: "Add window" }));
-  const dialog = within(
-    await screen.findByRole("dialog", { name: "Exclude a window" })
-  );
-  const field = dialog.getByRole("textbox", { name: "Window title contains" });
-  await t.user.type(field, "   ");
-  expect(dialog.getByRole("button", { name: "Add" })).toBeDisabled();
-  await t.user.type(field, "Project Falcon  {Enter}");
-  await waitFor(() =>
-    expect(screen.queryByRole("dialog", { name: "Exclude a window" })).toBeNull()
-  );
-  expect(t.saves).toEqual([
-    { ...defaultProactivitySettings, blockedWindowPatterns: ["Project Falcon"] },
-  ]);
-
-  // The sensor matches without regard to case: the same text again changes nothing.
-  await t.user.click(screen.getByRole("button", { name: "Add window" }));
-  const again = within(await screen.findByRole("dialog", { name: "Exclude a window" }));
-  await t.user.type(
-    again.getByRole("textbox", { name: "Window title contains" }),
-    "project falcon"
-  );
-  await t.user.click(again.getByRole("button", { name: "Add" }));
-  expect(t.saves).toHaveLength(1);
-
+  const t = await open({
+    runtime: runtime(),
+    supported: true,
+    initial: {
+      ...defaultProactivitySettings,
+      blockedWindowPatterns: ["Project Falcon"],
+    },
+  });
+  expect(screen.queryByRole("button", { name: "Add window" })).toBeNull();
   await t.user.click(screen.getByRole("button", { name: "Remove Project Falcon" }));
   expect(t.saves.at(-1)?.blockedWindowPatterns).toEqual([]);
+  expect(
+    document.querySelector('[data-setting-id^="proactivity.excluded-windows"]')
+  ).toBeNull();
 });
 
-it("lists muted apps by when they return and ends a mute", async () => {
+it("hides muted apps when empty, lists them by return date when present, and ends a mute", async () => {
+  await open();
+  expect(
+    document.querySelector('[data-setting-id^="proactivity.muted-apps"]')
+  ).toBeNull();
+  cleanup();
+
   const onUnmuteApp = vi.fn();
   const t = await open({
     runtime: runtime({
@@ -287,7 +281,17 @@ it("lists muted apps by when they return and ends a mute", async () => {
   expect(onUnmuteApp).toHaveBeenCalledExactlyOnceWith("ru.keepcoder.Telegram");
 });
 
-it("reports the sensor, its permissions and today's use", async () => {
+it("surfaces missing Accessibility inline under File suggestions and hides it once granted", async () => {
+  await open({
+    initial: { ...defaultProactivitySettings, sensorEnabled: true },
+    runtime: runtime({ sensorStatus: "running", accessibilityGranted: true }),
+    supported: true,
+  });
+  expect(
+    document.querySelector('[data-setting-id="proactivity.permissions.accessibility"]')
+  ).toBeNull();
+  cleanup();
+
   const onRequestAccessibility = vi.fn();
   const t = await open({
     initial: {
@@ -298,15 +302,6 @@ it("reports the sensor, its permissions and today's use", async () => {
     runtime: runtime({
       sensorStatus: "permission_required",
       accessibilityGranted: false,
-      allowlistedPasteApps: [
-        { bundleId: "com.tinyspeck.slackmacgap", appName: "Slack", verified: true },
-        { bundleId: "com.tencent.xinWeChat", appName: "WeChat", verified: false },
-        { bundleId: "com.apple.MobileSMS", appName: "Messages", verified: true },
-        { bundleId: "com.electron.lark", appName: "Feishu", verified: true },
-        { bundleId: "com.bytedance.macos.feishu", appName: "Feishu", verified: true },
-        { bundleId: "com.larksuite.larkApp", appName: "Lark", verified: true },
-        { bundleId: "com.larksuite.macos.lark", appName: "Lark", verified: true },
-      ],
       todayStats: { shownCount: 3, dailyShowLimit: 8, t1Calls: 14, dailyT1Limit: 120 },
     }),
     supported: true,
@@ -314,33 +309,8 @@ it("reports the sensor, its permissions and today's use", async () => {
   });
 
   expect(row("proactivity.files.sensor")).toHaveTextContent("Needs Accessibility");
-  // What leaves this Mac, and where it is kept, is said on the switch that sends it.
-  expect(row("proactivity.files.cloud")).toHaveTextContent(
-    "sends Comma your typing (no emails, phone numbers or keys) and the files’ names and dates. Kept encrypted in your workspace. Never file contents."
-  );
   expect(row("proactivity.files.sensor")).toHaveTextContent(
-    "Offers a file you recently downloaded, captured, copied, saved or had open beside the input box in supported apps."
-  );
-  expect(
-    screen.getByText("Up to 8 suggestions a day, 3 so far today.")
-  ).toBeInTheDocument();
-  // Apply only where it was checked to leave the file unsent, with duplicate app names collapsed.
-  expect(row("proactivity.files.attach")).toHaveTextContent(
-    "In Slack, Messages, Feishu, and Lark, Apply inserts the file into your unsent message and never sends it."
-  );
-  // Screen sharing is noticed only for some apps, and the page says so.
-  expect(row("proactivity.files.screen-sharing")).toHaveTextContent(
-    "Other apps may not be noticed, so pause suggestions before you share."
-  );
-  expect(row("proactivity.permissions.screen")).toHaveTextContent(
-    "No permission needed"
-  );
-  // Every read of Spotlight is said on its own row, whole: the 30-day record and a file named as
-  // you type.
-  expect(row("proactivity.permissions.recent-files")).toHaveTextContent(
-    "Spotlight" +
-      "Asks Spotlight for files you used or changed in the last 30 days, and for a file you name as you type. Names and dates only, never contents." +
-      "No permission needed"
+    "Suggests recent files and screenshots beside the input box. Ranking sends redacted typing, file details, and screenshot text—never file contents or images."
   );
 
   await t.user.click(
@@ -375,14 +345,7 @@ it("on the web, explains that it needs Comma for Mac and changes nothing", async
   expect(row("proactivity.files.sensor")).toHaveTextContent(
     "Available in Comma for Mac."
   );
-  for (const id of [
-    "proactivity.files.sensor",
-    "proactivity.files.local",
-    "proactivity.files.cloud",
-  ]) {
-    expect(toggle(id)).toBeDisabled();
-  }
-  expect(screen.getByRole("button", { name: "Add window" })).toBeDisabled();
+  expect(toggle("proactivity.files.sensor")).toBeDisabled();
   expect(screen.queryByRole("button", { name: "Add app" })).toBeNull();
   expect(
     within(preview()).queryByRole("button", { name: "Try on desktop" })
@@ -515,11 +478,7 @@ it("waits for the coding tools while they load", async () => {
   );
   expect(choiceTrigger).toBeDisabled();
   expect(choiceTrigger).toHaveTextContent("Loading…");
-  await t.user.click(
-    within(row("proactivity.local-cli.manage")).getByRole("button", {
-      name: "Open Devices",
-    })
-  );
+  await t.user.click(screen.getByRole("button", { name: "Open Devices" }));
   expect(onOpenDevices).toHaveBeenCalledOnce();
 });
 
@@ -603,13 +562,36 @@ it("shows the remembered default tool dropdown and folder row, and changes or fo
   expect(onClearChoice).toHaveBeenCalledOnce();
 });
 
-it("before the first run, shows Ask on the next run and hides Folder", async () => {
+it("collapses coding tools to one row when none are enabled, and shows Ask on the next run once enabled", async () => {
+  const onOpenDevices = vi.fn();
+  const empty = await open({
+    runtime: runtime(),
+    supported: true,
+    onOpenDevices,
+    localCli: {
+      preferences: [],
+      onChange: vi.fn(),
+      choice: null,
+    },
+  });
+  expect(
+    document.querySelector('[data-setting-id="proactivity.local-cli.choice"]')
+  ).toBeNull();
+  await empty.user.click(
+    within(row("proactivity.local-cli.manage")).getByRole("button", {
+      name: "Open Devices",
+    })
+  );
+  expect(onOpenDevices).toHaveBeenCalledOnce();
+  cleanup();
+
   const onClearChoice = vi.fn();
   const t = await open({
     runtime: runtime(),
     supported: true,
+    onOpenDevices,
     localCli: {
-      preferences: [],
+      preferences: [{ runtime: "claude", enabled: true }],
       onChange: vi.fn(),
       choice: null,
       onClearChoice,

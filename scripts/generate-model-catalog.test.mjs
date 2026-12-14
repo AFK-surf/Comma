@@ -69,6 +69,25 @@ test("DeepSeek V4.1 Flash 1017 takes images on every route", () => {
   assert.equal(model.images, true);
 });
 
+test("DeepSeek V4.1 Flash 1214 is present on deepseek-flash and pinned 1214 routes", () => {
+  const snapshot = JSON.parse(readFileSync(new URL("./models-dev.snapshot.json", import.meta.url), "utf8"));
+  const { catalog } = buildCatalog(snapshot);
+  const flash = catalog.models.find(({ id }) => id === "deepseek-flash");
+  assert.equal(flash.name, "DeepSeek V4.1 Flash 1214");
+  assert.equal(flash.release_date, "2026-12-14");
+  assert.equal(flash.images, true);
+  assert.deepEqual(flash.efforts, ["low", "high", "max"]);
+  assert.deepEqual(flash.routes.deepseek, { model: "deepseek-flash", protocol: "chat_completions" });
+
+  const pinned = catalog.models.find(({ id }) => id === "deepseek-v4.1-flash-1214");
+  assert.equal(pinned.name, "DeepSeek V4.1 Flash 1214");
+  assert.equal(pinned.release_date, "2026-12-14");
+  assert.equal(pinned.images, true);
+  assert.deepEqual(pinned.efforts, ["low", "high", "max"]);
+  assert.deepEqual(pinned.routes.openrouter, { model: "deepseek/deepseek-v4.1-flash-1214", protocol: "chat_completions" });
+  assert.deepEqual(pinned.routes.huggingface, { model: "deepseek-ai/DeepSeek-V4.1-Flash-1214", protocol: "chat_completions" });
+});
+
 test("the Claude catalog lists only declared effort levels", () => {
   const snapshot = JSON.parse(readFileSync(new URL("./models-dev.snapshot.json", import.meta.url), "utf8"));
   const { catalog } = buildCatalog(snapshot);

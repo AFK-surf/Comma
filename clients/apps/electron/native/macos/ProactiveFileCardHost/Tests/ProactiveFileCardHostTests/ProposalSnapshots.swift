@@ -109,22 +109,25 @@ enum ProposalGolden {
             let image = try #require(Self.image(scene), "\(scene.name) did not render")
             try SnapshotRenderer.writePNG(image, to: directory.appendingPathComponent("\(scene.name).png"))
         }
-        // A row on screen whose Task was made: its action says less, and the row keeps its
+        // A row on screen whose Task was made or failed: its action changes or leaves, and the row keeps its
         // width, its mark and title where they were.
         for language in ["en", "zh-CN"] {
-            let steps = [
-                ("1-offered", try ProposalGolden.scenario("\(language): one T row").content),
+            let offered = try ProposalGolden.scenario("\(language): one T row").content
+            let transitions = [
                 ("2-made", try ProposalGolden.scenario("\(language): a row whose Task was made").content),
+                ("2-failed", try ProposalGolden.scenario("\(language): a row whose Apply failed").content),
             ]
-            for dark in [false, true] {
-                let model = ProposalModel()
-                for (step, content) in steps {
-                    let scene = Scene(
-                        name: "float-\(ProposalGolden.slug(language))-state-change-\(step)-\(dark ? "dark" : "light")@2x",
-                        dark: dark, chinese: language != "en", content: content
-                    )
-                    let image = try #require(Self.image(scene, model: model), "\(scene.name) did not render")
-                    try SnapshotRenderer.writePNG(image, to: directory.appendingPathComponent("\(scene.name).png"))
+            for (endStep, endContent) in transitions {
+                for dark in [false, true] {
+                    let model = ProposalModel()
+                    for (step, content) in [("1-offered", offered), (endStep, endContent)] {
+                        let scene = Scene(
+                            name: "float-\(ProposalGolden.slug(language))-state-change-\(step)-\(dark ? "dark" : "light")@2x",
+                            dark: dark, chinese: language != "en", content: content
+                        )
+                        let image = try #require(Self.image(scene, model: model), "\(scene.name) did not render")
+                        try SnapshotRenderer.writePNG(image, to: directory.appendingPathComponent("\(scene.name).png"))
+                    }
                 }
             }
         }

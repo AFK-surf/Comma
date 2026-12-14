@@ -308,6 +308,18 @@ pub fn binding_conflict(table : Array[(Shortcut, Binding)], s : Shortcut, b : Bi
 }
 
 ///|
+/// The shortcut whose id (`Shortcut::slug`) the application menu names (application-menu.ts `command(id, ...)` over
+/// appShortcutRegistry.ts's ids); None for Escape and any other id.
+pub fn shortcut_of_slug(id : String) -> Option[Shortcut] {
+  for s in shortcuts() {
+    if s.slug() == id {
+      return Some(s)
+    }
+  }
+  None
+}
+
+///|
 /// `s`'s keys in `table`.
 pub fn binding_in(table : Array[(Shortcut, Binding)], s : Shortcut) -> Binding {
   for e in table {

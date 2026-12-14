@@ -5,6 +5,11 @@
 // `stations.stream`), handed on as it comes (`take`), with no bound, until the station ends it. Once it is done
 // (`result`), a stream not read and finished cleanly is reset, which lets the mesh's handle go; what is still asked is
 // forgotten by the driver.
+//
+// A two-way stream (`duplex`: `stations.duplex`, a screen's view) keeps its writing side open after the request: what
+// is given to it (`write`) goes in order, one write under way at a time (what came meanwhile goes as one), and its
+// writing side finishes only when asked (`close_write`), once all of it went. A write the station refused ends the
+// writing side (what is left is dropped); its answer is read on, and decides.
 
 import "json"
 
@@ -53,6 +58,13 @@ pub struct Exchange {
   streaming : Bool
   mut told : Bool
   pieces : Array[Bytes]
+  // A two-way stream: the bytes given and not yet written, whether a write is under way, whether its writing side was
+  // asked to finish, and whether it is over (finish asked of the mesh, or a write refused).
+  duplex : Bool
+  out : Array[Bytes]
+  mut writing : Bool
+  mut out_closed : Bool
+  mut out_over : Bool
   pub mut result : Option[Result[MeshResponse, MeshError]]
 }
 
@@ -67,13 +79,14 @@ fn ex_ask(slot : ExSlot, op : String, id : Int64, bytes : Option[Bytes]) -> ExAs
 ///|
 /// `request` on connection `conn` with `body`: none asked yet (`begin`). A request that cannot be framed is done at
 /// once with that error.
-/// With `stream`, the answer's body is handed on as it comes (`take`) instead of being read whole.
-pub fn Exchange::new(conn : Int64, request : MeshRequest, body : Bytes, max_bytes~ : Int = 4194304, stream~ : Bool = false) -> Exchange {
+/// With `stream`, the answer's body is handed on as it comes (`take`) instead of being read whole; with `duplex`, too,
+/// and its writing side stays open after `body` until `close_write`.
+pub fn Exchange::new(conn : Int64, request : MeshRequest, body : Bytes, max_bytes~ : Int = 4194304, stream~ : Bool = false, duplex~ : Bool = false) -> Exchange {
   let (payload, failed) = match mesh_encode_frame(mesh_request_json(request)) {
     Ok(f) => (f.concat(body), None)
     Err(e) => (Bytes::new(0), Some(Err(e)))
   }
-  Exchange::{ conn, payload, max_bytes, stream: -1L, reader: MeshFrameReader::new(), status: 0, headers: [], body: Bytes::new(0), finished: false, ended: false, streaming: stream, told: false, pieces: [], result: failed }
+  Exchange::{ conn, payload, max_bytes, stream: -1L, reader: MeshFrameReader::new(), status: 0, headers: [], body: Bytes::new(0), finished: false, ended: false, streaming: stream || duplex, told: false, pieces: [], duplex, out: [], writing: false, out_closed: false, out_over: false, result: failed }
 }
 
 ///|
@@ -153,10 +166,32 @@ pub fn Exchange::on(self : Exchange, slot : ExSlot, a : MeshAnswer) -> Array[ExA
         Some(json::Json::Int(n)) => n
         _ => return self.settle(Err(MeshError::new("protocol", "The mesh opened no stream.")))
       }
+      if self.duplex {
+        // (the request and what was given before the stream opened, as one write)
+        self.out.insert(0, self.payload)
+        let asks = [ex_ask(ExSlot::Read, "mesh.read", self.stream, None)]
+        for q in self.pump_out() {
+          asks.push(q)
+        }
+        return asks
+      }
       [ex_ask(ExSlot::Write, "mesh.write", self.stream, Some(self.payload)), ex_ask(ExSlot::Read, "mesh.read", self.stream, None)]
     }
     // A write the station stopped reading fails; the answer is read on, and decides.
-    ExSlot::Write => if a.error == "" { [ex_ask(ExSlot::Finish, "mesh.finish", self.stream, None)] } else { [] }
+    ExSlot::Write =>
+    if self.duplex {
+      self.writing = false
+      if a.error != "" {
+        self.out_over = true
+        self.out.clear()
+        return []
+      }
+      self.pump_out()
+    } else if a.error == "" {
+      [ex_ask(ExSlot::Finish, "mesh.finish", self.stream, None)]
+    } else {
+      []
+    }
     ExSlot::Finish => {
       self.finished = a.error == ""
       []
@@ -212,4 +247,60 @@ pub fn Exchange::on(self : Exchange, slot : ExSlot, a : MeshAnswer) -> Array[ExA
       }
     }
   }
+}
+
+/// A two-way stream's next write: what is given and not yet written, as one; or its finish, once all of it went and
+/// it was asked. Nothing while the stream is not open, a write is under way, or its writing side is over.
+fn Exchange::pump_out(self : Exchange) -> Array[ExAsk] {
+  if self.stream < 0L || self.writing || self.out_over || self.done() {
+    return []
+  }
+  if self.out.length() > 0 {
+    let mut b = self.out[0]
+    for i in 1..<self.out.length() {
+      b = b.concat(self.out[i])
+    }
+    self.out.clear()
+    self.writing = true
+    return [ex_ask(ExSlot::Write, "mesh.write", self.stream, Some(b))]
+  }
+  if self.out_closed {
+    self.out_over = true
+    return [ex_ask(ExSlot::Finish, "mesh.finish", self.stream, None)]
+  }
+  []
+}
+
+///|
+/// Gives a two-way stream `bytes` to write after what was given before: the operation to ask now, if any. Dropped once
+/// its writing side was closed or is over, or the exchange is done.
+pub fn Exchange::write(self : Exchange, bytes : Bytes) -> Array[ExAsk] {
+  if !self.duplex || self.out_closed || self.out_over || self.done() || bytes.length() == 0 {
+    return []
+  }
+  self.out.push(bytes)
+  self.pump_out()
+}
+
+///|
+/// Closes a two-way stream's writing side once what was given went (the station reads its end): its answer is read on.
+pub fn Exchange::close_write(self : Exchange) -> Array[ExAsk] {
+  if !self.duplex || self.out_closed || self.done() {
+    return []
+  }
+  self.out_closed = true
+  self.pump_out()
+}
+
+///|
+/// What a two-way stream was given and has not written (none once its stream opened and wrote it), and whether its
+/// writing side was closed: what goes again on another stream when this one never opened.
+pub fn Exchange::unsent(self : Exchange) -> (Array[Bytes], Bool) {
+  (self.out.copy(), self.out_closed)
+}
+
+///|
+/// Whether a two-way stream's writing side is over: finished, refused, or the exchange done.
+pub fn Exchange::write_over(self : Exchange) -> Bool {
+  self.out_over || self.done()
 }

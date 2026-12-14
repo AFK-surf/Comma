@@ -22,6 +22,7 @@ import "comma_core"
 import "comma_protocol"
 import "hostapi"
 import "json"
+import "signals"
 import "ui"
 
 struct WebReq {
@@ -40,6 +41,8 @@ struct WebReq {
   // core part of it.
   mut overflow : Bool
   max : Int
+  // Non-None for `Effect::Download`: saves the completed response bytes via `hostapi::save_file` and reports `DownloadDone`.
+  download_name : Option[String]
 }
 
 fn WebReq::body(self : WebReq) -> Bytes {
@@ -54,12 +57,16 @@ fn WebReq::body(self : WebReq) -> Bytes {
 
 // The largest answer body kept (comma_core reads a hosted Drive file of at most 50 MiB).
 let RESPONSE_MAX : Int = 52428800
+// The largest streaming media download buffered in memory before handing to browser download (250 MiB).
+let DOWNLOAD_MAX : Int = 262144000
 
 pub struct WebApp {
   pub core : comma_core::Core
   pub signals : comma_core::CoreSignals
   book : comma_core::VaultBook
   store : Map[String, String]
+  store_port : StorePort
+  mesh : WebMeshState
   mut gate : Option[comma_protocol::SessionLease]
   timers : Map[Int, Int64]
   reqs : Map[Int, WebReq]
@@ -71,6 +78,10 @@ pub struct WebApp {
   page_origin : String
   on_settings : (comma_core::Settings) -> Unit
   mut seen_settings : Int
+  mut last_session_sig : String
+  mut session_seen_once : Bool
+  mut suppress_settings_write : Bool
+  mut pending_cft_link : Option[(String, String)]
   pub mut steps : Int
   // After each settle (the bridge to comma_app's model).
   mut after_step : () -> Unit
@@ -163,12 +174,28 @@ pub fn channel_for_api(api : String, explicit~ : String = "") -> comma_protocol:
 }
 
 ///|
+/// Resolves the API origin for standalone routes (`/c/<token>`, `/task-panel.html`):
+/// uses explicit `?api=` when present, otherwise the channel's configured API origin when `channel` is
+/// `prod`/`staging`/`dev`, falling back to `page_origin` only for local dev/mock without channel.
+pub fn resolve_standalone_api_base(api : String, channel : String, page_origin : String) -> String {
+  let a = api.trim(" ").to_string()
+  if a != "" {
+    return a
+  }
+  let ch = comma_protocol::ascii_lower(channel.trim(" ").to_string())
+  if ch == "prod" || ch == "staging" || ch == "dev" {
+    return comma_protocol::config_for(channel_for_api("", explicit=ch)).api_base_url
+  }
+  page_origin.trim(" ").to_string()
+}
+
+///|
 /// Whether the host browser page exposes the Google Identity Services (GIS) sign-in bridge.
 pub fn google_available() -> Bool {
   ui::env("__google_available") == "1"
 }
 
-pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settings) -> Unit, channel~ : Option[comma_protocol::CommaChannel] = None, google~ : Option[Bool] = None, bearer~ : Bool = false, page_origin~ : String = "") -> WebApp {
+pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settings) -> Unit, channel~ : Option[comma_protocol::CommaChannel] = None, google~ : Option[Bool] = None, bearer~ : Bool = false, page_origin~ : String = "", store_port~ : Option[StorePort] = None, mesh_port~ : Option[WebMeshPort] = None) -> WebApp {
   let resolved = match channel {
     Some(c) => c
     None => channel_for_api(api)
@@ -178,6 +205,14 @@ pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settin
     None => google_available()
   }
   let resolved_page = if page_origin != "" { page_origin } else { ui::env("__origin") }
+  let resolved_store = match store_port {
+    Some(p) => p
+    None => browser_store_port()
+  }
+  let resolved_mesh = match mesh_port {
+    Some(p) => p
+    None => browser_mesh_port()
+  }
   let base_info = host_info(resolved, seed)
   let info = if bearer {
     comma_core::HostInfo::{ ..base_info, client_kind: comma_protocol::ClientKind::Electron, google: google_enabled }
@@ -190,6 +225,8 @@ pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settin
     signals: comma_core::CoreSignals::new(core),
     book: comma_core::VaultBook::new(),
     store: Map::new(),
+    store_port: resolved_store,
+    mesh: WebMeshState::new(resolved_mesh),
     gate: None,
     timers: Map::new(),
     reqs: Map::new(),
@@ -201,6 +238,10 @@ pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settin
     page_origin: resolved_page,
     on_settings,
     seen_settings: -1,
+    last_session_sig: "",
+    session_seen_once: false,
+    suppress_settings_write: false,
+    pending_cft_link: None,
     steps: 0,
     after_step: fn() { () },
   }
@@ -214,8 +255,8 @@ fn now_ms() -> Int64 {
   hostapi::wall_ms().to_int64()
 }
 
-// Starts the core with the API's origin as the dev channel's (Settings' custom API address), and takes the host's
-// HTTP messages and the clock's due timers as each frame begins.
+// Starts the core with persisted IndexedDB entries (plus optional devApi override), subscribes to HTTP,
+// durable store confirmations, and cross-tab lifecycle events, and ticks timers before each frame.
 pub fn WebApp::start(self : WebApp) -> Unit {
   ui::on_message(hostapi::http_channel, fn(j : String, b : Option[Bytes]) {
     match hostapi::http_event(j, b) {
@@ -223,10 +264,40 @@ pub fn WebApp::start(self : WebApp) -> Unit {
       None => ()
     }
   })
+  ui::on_message(store_kept_channel, fn(j : String, _b : Option[Bytes]) {
+    match json::parse(j) {
+      Ok(v) => {
+        let id = v.get_i64("id").unwrap_or(-1L).to_int()
+        let ok = match v.as_obj() {
+          Some(o) => match o.get("ok") { Some(json::Json::Bool(b)) => b; _ => false }
+          None => false
+        }
+        if id >= 0 {
+          self.input(comma_core::Input::StoreKept(id, ok))
+        }
+      }
+      Err(_) => ()
+    }
+  })
+  ui::on_message(lifecycle_channel, fn(j : String, _b : Option[Bytes]) {
+    self.on_lifecycle_message(j)
+  })
+  ui::on_message(mesh_channel, fn(j : String, b : Option[Bytes]) {
+    self.on_mesh_message(j, b)
+  })
   let _ = ui::on_before_frame(fn() { self.fire_due() })
+
+  // Hydrate persisted non-secret entries from IndexedDB (via StorePort) before Core::start.
   let init_store : Array[(String, String)] = []
+  let loaded = (self.store_port.load_all)()
+  for kv in loaded {
+    self.store.set(kv.0, kv.1)
+    init_store.push((kv.0, kv.1))
+  }
   let effective_api = if self.api != "" && self.core.config().channel == comma_protocol::CommaChannel::Dev {
-    init_store.push((comma_core::SETTINGS_KEY, comma_protocol::encode(json::Json::obj([("devApi", json::Json::Str(self.api))]))))
+    let dev_settings = merge_dev_api_settings(self.store.get(comma_core::SETTINGS_KEY), self.api)
+    self.store.set(comma_core::SETTINGS_KEY, dev_settings)
+    init_store.push((comma_core::SETTINGS_KEY, dev_settings))
     self.api
   } else {
     self.core.config().api_base_url
@@ -240,7 +311,103 @@ pub fn WebApp::start(self : WebApp) -> Unit {
     self.store.set(mkey, persisted_marker)
     init_store.push((mkey, persisted_marker))
   }
+  // Pick up any CFT personal-link OAuth return captured before boot.
+  let cft_raw = ui::env("__cft_link_return")
+  if cft_raw != "" {
+    match json::parse(cft_raw) {
+      Ok(v) => {
+        let grant = v.get_str("grant").unwrap_or("")
+        let verifier = v.get_str("verifier").unwrap_or("")
+        if grant != "" && verifier != "" {
+          self.pending_cft_link = Some((grant, verifier))
+        }
+      }
+      Err(_) => ()
+    }
+  }
   self.input(comma_core::Input::Start(init_store))
+}
+
+///|
+/// Delivers a `comma.mesh` bridge message into the core after filtering against active requests/carries.
+pub fn WebApp::on_mesh_message(self : WebApp, raw : String, bin : Option[Bytes]) -> Unit {
+  match self.mesh.on_message(raw, bin) {
+    Some(inp) => self.input(inp)
+    None => ()
+  }
+}
+
+///|
+/// Handles a cross-tab or window lifecycle event (`reconcile` or `settings` hot-sync) without broadcasting back.
+pub fn WebApp::on_lifecycle_message(self : WebApp, raw : String) -> Unit {
+  let v = match json::parse(raw) {
+    Ok(j) => j
+    Err(_) => return
+  }
+  match v.get_str("kind") {
+    Some("reconcile") => self.dispatch(comma_core::CoreCmd::ReconcileSession)
+    Some("settings") =>
+      match v.get_str("value") {
+        Some(s) => self.apply_remote_settings(s)
+        None => ()
+      }
+    _ => ()
+  }
+}
+
+///|
+/// Hot-applies theme and locale from another tab's `comma.client-settings` update without re-broadcasting.
+pub fn WebApp::apply_remote_settings(self : WebApp, raw : String) -> Unit {
+  let v = match json::parse(raw) {
+    Ok(j) => j
+    Err(_) => return
+  }
+  self.store.set(comma_core::SETTINGS_KEY, raw)
+  let prev_suppress = self.suppress_settings_write
+  self.suppress_settings_write = true
+  match v.get_str("theme") {
+    Some("light") => self.dispatch(comma_core::CoreCmd::SetTheme(comma_core::Theme::Light))
+    Some("dark") => self.dispatch(comma_core::CoreCmd::SetTheme(comma_core::Theme::Dark))
+    Some("system") => self.dispatch(comma_core::CoreCmd::SetTheme(comma_core::Theme::System))
+    _ => ()
+  }
+  match v.get_str("locale") {
+    Some("en") => self.dispatch(comma_core::CoreCmd::SetLocale(comma_core::LocalePref::En))
+    Some("zh") => self.dispatch(comma_core::CoreCmd::SetLocale(comma_core::LocalePref::Zh))
+    Some("system") => self.dispatch(comma_core::CoreCmd::SetLocale(comma_core::LocalePref::SystemLocale))
+    _ => ()
+  }
+  match v.get_f64("hue") {
+    Some(h) => self.dispatch(comma_core::CoreCmd::SetHue(h))
+    None => ()
+  }
+  match v.get_str("devApi") {
+    Some(api) => self.dispatch(comma_core::CoreCmd::SetDevApi(api))
+    None => ()
+  }
+  self.suppress_settings_write = prev_suppress
+}
+
+///|
+/// Queues a CFT personal-link OAuth return `{ grant, verifier }` to be completed once signed in.
+pub fn WebApp::set_pending_cft_link(self : WebApp, grant : String, verifier : String) -> Unit {
+  if grant != "" && verifier != "" {
+    self.pending_cft_link = Some((grant, verifier))
+    self.maybe_submit_cft_link()
+  }
+}
+
+fn WebApp::maybe_submit_cft_link(self : WebApp) -> Unit {
+  if self.core.session().phase_name() != "signed_in" || self.core.lease().is_none() {
+    return
+  }
+  match self.pending_cft_link {
+    Some((grant, verifier)) => {
+      self.pending_cft_link = None
+      self.dispatch(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CompleteCftLink(grant, verifier)))
+    }
+    None => ()
+  }
 }
 
 pub fn WebApp::dispatch(self : WebApp, c : comma_core::CoreCmd) -> Unit {
@@ -283,6 +450,18 @@ fn WebApp::input(self : WebApp, i : comma_core::Input) -> Unit {
     self.seen_settings = self.core.version_settings()
     (self.on_settings)(self.core.settings())
   }
+  // Broadcast cross-tab session changes (sign-in, sign-out, account switch) after initial startup settles.
+  let sess = self.core.session()
+  let phase = sess.phase_name()
+  if phase == "signed_in" || phase == "signed_out" {
+    let sig = phase + ":" + self.core.account_key()
+    if self.session_seen_once && sig != self.last_session_sig {
+      (self.store_port.broadcast_session)()
+    }
+    self.last_session_sig = sig
+    self.session_seen_once = true
+  }
+  self.maybe_submit_cft_link()
   (self.after_step)()
 }
 
@@ -373,28 +552,31 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
       let _ = ui::env("__google_cancel:" + id.to_string())
     }
     comma_core::Effect::GoogleDone(_, _) => ()
-    // (a page keeps no downloads folder of its own: the bridge saves a file it read instead)
-    comma_core::Effect::Download(id, _, _) => self.inputs.push(comma_core::Input::DownloadDone(id, Err("unsupported")))
+    comma_core::Effect::Download(id, req, name) => self.send_download(id, req, name)
     comma_core::Effect::WebGet(id, url, max) => self.web_get(id, url, max)
     // (a page reads no file of this device: a meeting recording's part is the desktop's)
     comma_core::Effect::HttpFile(id, _, _, _) => self.inputs.push(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("local_read: unsupported")))
     comma_core::Effect::StorePut(k, v) => {
       self.store.set(k, v)
+      if !self.suppress_settings_write || k != comma_core::SETTINGS_KEY {
+        (self.store_port.put)(k, v)
+      }
       if k.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
         let _ = ui::env("__guest_marker_set:" + k + "\n" + v)
       }
     }
     comma_core::Effect::StoreDelete(k) => {
       self.store.remove(k)
+      (self.store_port.delete)(k)
       if k.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
         let _ = ui::env("__guest_marker_del:" + k)
       }
     }
-    // (the page's store is its memory, by design all it keeps: a batch is written there for the page, but nothing of it
-    // is on the device past the page, so it is answered not kept)
     comma_core::Effect::StoreKeep(id, ops) => {
-      self.run(comma_core::Effect::StoreBatch(ops))
-      self.inputs.push(comma_core::Input::StoreKept(id, false))
+      self.apply_store_batch_mem(ops)
+      (self.store_port.keep)(id, ops, fn(kid : Int, ok : Bool) {
+        self.inputs.push(comma_core::Input::StoreKept(kid, ok))
+      })
     }
     comma_core::Effect::StoreDeletePrefix(p) => {
       let gone : Array[String] = []
@@ -406,23 +588,32 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
       for k in gone {
         self.store.remove(k)
       }
+      (self.store_port.delete_prefix)(p)
     }
     comma_core::Effect::StoreBatch(ops) => {
+      // Single sequential pass so in-batch ordering (e.g. [Put, Delete, PutIfExists]) is preserved identically
+      // in memory and in the persistent store port.
       for op in ops {
         match op {
           comma_core::StoreOp::Put(k, v) => {
             self.store.set(k, v)
+            if !self.suppress_settings_write || k != comma_core::SETTINGS_KEY {
+              (self.store_port.put)(k, v)
+            }
             if k.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
               let _ = ui::env("__guest_marker_set:" + k + "\n" + v)
             }
           }
-          comma_core::StoreOp::PutIfExists(k, v) => {
+          comma_core::StoreOp::PutIfExists(k, v) =>
             if self.store.get(k).is_some() {
               self.store.set(k, v)
+              if !self.suppress_settings_write || k != comma_core::SETTINGS_KEY {
+                (self.store_port.put)(k, v)
+              }
             }
-          }
           comma_core::StoreOp::Delete(k) => {
             self.store.remove(k)
+            (self.store_port.delete)(k)
             if k.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
               let _ = ui::env("__guest_marker_del:" + k)
             }
@@ -437,21 +628,86 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
             for k in gone {
               self.store.remove(k)
             }
+            (self.store_port.delete_prefix)(p)
           }
         }
       }
     }
     comma_core::Effect::VoiceCallOpen(id, _, _, _, _) => self.inputs.push(comma_core::Input::VoiceCallClosed(id, 0, "unsupported"))
     comma_core::Effect::VoiceCallSend(_, _) | comma_core::Effect::VoiceCallClose(_, _) => ()
-    // (the browser's mesh is the web app's own worker's, not this app's yet: a station is not reached from here)
-    comma_core::Effect::MeshOpen(id, _, _, _) => self.inputs.push(comma_core::Input::MeshOpened(id, Err("unsupported")))
-    comma_core::Effect::MeshAsk(id, _, _) | comma_core::Effect::MeshStream(id, _, _) =>
-    self.inputs.push(comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshFailed("unavailable", "unsupported")))
-    comma_core::Effect::MeshCancel(_) | comma_core::Effect::MeshReset | comma_core::Effect::MeshUncarry(_) => ()
-    // (no mesh in the browser: no socket through Salix either)
-    comma_core::Effect::MeshCarry(id, _, _) => self.inputs.push(comma_core::Input::MeshCarried(id, Err("unsupported")))
+    comma_core::Effect::MeshOpen(id, key_hex, relays, policy) => {
+      match self.mesh.open(id, key_hex, relays, policy) {
+        Some(inp) => self.inputs.push(inp)
+        None => ()
+      }
+    }
+    comma_core::Effect::MeshAsk(id, req, timeout_ms) => {
+      match self.mesh.ask(id, req, timeout_ms) {
+        Some(inp) => self.inputs.push(inp)
+        None => ()
+      }
+    }
+    comma_core::Effect::MeshStream(id, req, timeout_ms) => {
+      match self.mesh.stream(id, req, timeout_ms) {
+        Some(inp) => self.inputs.push(inp)
+        None => ()
+      }
+    }
+    // (the browser's mesh carries no two-way stream: a screen is not viewed over it here)
+    comma_core::Effect::MeshDuplex(id, _, _) => self.inputs.push(comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshFailed("unsupported", "This app does not keep two-way streams with stations.")))
+    comma_core::Effect::MeshWrite(_, _) | comma_core::Effect::MeshDuplexClose(_) => ()
+    comma_core::Effect::MeshCancel(id) => self.mesh.cancel(id)
+    comma_core::Effect::MeshReset => self.mesh.reset()
+    comma_core::Effect::MeshCarry(id, url, ticket) => {
+      match self.mesh.carry(id, url, ticket, self.core.config().api_base_url, self.page_origin) {
+        Some(inp) => self.inputs.push(inp)
+        None => ()
+      }
+    }
+    comma_core::Effect::MeshUncarry(id) => self.mesh.uncarry(id)
     // (a page cannot read the system's idle time: no presence)
     comma_core::Effect::ReadIdle(id) => self.inputs.push(comma_core::Input::IdleRead(id, -1.0))
+    // (a page cannot listen on this computer, nor ask a provider in the core's stead: the desktop's sign-ins only)
+    comma_core::Effect::LoopbackListen(id, _, _, _, _) => self.inputs.push(comma_core::Input::LoopbackOpened(id, Err("unsupported")))
+    comma_core::Effect::ProviderFetch(id, _, _, _, _) => self.inputs.push(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("unsupported")))
+    // (a page has no Bluetooth setup: the topic says unsupported, so this is never asked)
+    comma_core::Effect::DeviceSetup(id, _, _) => self.inputs.push(comma_core::Input::DeviceSetupDone(id, Err("unsupported")))
+    comma_core::Effect::LoopbackReply(_, _, _) | comma_core::Effect::LoopbackClose(_) | comma_core::Effect::OpenBrowser(_) => ()
+  }
+}
+
+fn WebApp::apply_store_batch_mem(self : WebApp, ops : ImmArray[comma_core::StoreOp]) -> Unit {
+  for op in ops {
+    match op {
+      comma_core::StoreOp::Put(k, v) => {
+        self.store.set(k, v)
+        if k.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
+          let _ = ui::env("__guest_marker_set:" + k + "\n" + v)
+        }
+      }
+      comma_core::StoreOp::PutIfExists(k, v) => {
+        if self.store.get(k).is_some() {
+          self.store.set(k, v)
+        }
+      }
+      comma_core::StoreOp::Delete(k) => {
+        self.store.remove(k)
+        if k.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
+          let _ = ui::env("__guest_marker_del:" + k)
+        }
+      }
+      comma_core::StoreOp::DeletePrefix(p) => {
+        let gone : Array[String] = []
+        for k in self.store.keys() {
+          if k.starts_with(p) {
+            gone.push(k)
+          }
+        }
+        for k in gone {
+          self.store.remove(k)
+        }
+      }
+    }
   }
 }
 
@@ -532,7 +788,7 @@ fn WebApp::send(self : WebApp, id : Int, req : comma_core::HttpRequest, stream :
     return
   }
   let url = api_base + req.path
-  self.reqs.set(id, WebReq::{ path: req.path, stream, auth: req.lease.is_none(), status: 0, headers: [], parts: [], size: 0, overflow: false, max: RESPONSE_MAX })
+  self.reqs.set(id, WebReq::{ path: req.path, stream, auth: req.lease.is_none(), status: 0, headers: [], parts: [], size: 0, overflow: false, max: RESPONSE_MAX, download_name: None })
   let headers_json = comma_protocol::encode(json::Json::obj(pairs))
   // Public credential-free endpoints (e.g. task shares, IM guest preview) omit credentials so `ACAO: *` passes CORS.
   let allow_creds = web_cookie && !is_public && trusted_api
@@ -547,11 +803,73 @@ fn WebApp::send(self : WebApp, id : Int, req : comma_core::HttpRequest, stream :
   }
 }
 
+// A chat media download (`Effect::Download`): streams from the trusted API origin with Web Cookie credentials,
+// then triggers a browser file download via `hostapi::save_file` and reports `Input::DownloadDone`.
+fn WebApp::send_download(self : WebApp, id : Int, req : comma_core::HttpRequest, name : String) -> Unit {
+  let web_cookie = self.core.is_web_cookie()
+  let auth : Option[String] = if web_cookie {
+    match req.lease {
+      Some(l) => {
+        let open = match self.gate {
+          Some(g) => comma_protocol::lease_eq(g, l)
+          None => false
+        }
+        if !open {
+          self.inputs.push(comma_core::Input::DownloadDone(id, Err("session_changed")))
+          return
+        }
+        None
+      }
+      None => None
+    }
+  } else {
+    match self.book.authorization(self.gate, req) {
+      Ok(a) => a
+      Err(why) => {
+        self.inputs.push(comma_core::Input::DownloadDone(id, Err(why)))
+        return
+      }
+    }
+  }
+  let pairs : Array[(String, json::Json)] = []
+  for h in req.headers {
+    let lower = comma_protocol::ascii_lower(h.0)
+    if lower == "authorization" || lower == "cookie" {
+      continue
+    }
+    pairs.push((h.0, json::Json::Str(h.1)))
+  }
+  match auth {
+    Some(a) => pairs.push(("authorization", json::Json::Str(a)))
+    None => ()
+  }
+  let api_base = self.core.config().api_base_url
+  let is_public = req.is_public_credential_free()
+  let trusted_api = is_trusted_cookie_api_origin(api_base, page_origin=self.page_origin)
+  if !trusted_api {
+    self.inputs.push(comma_core::Input::DownloadDone(id, Err("untrusted API origin")))
+    return
+  }
+  let url = api_base + req.path
+  self.reqs.set(id, WebReq::{ path: req.path, stream: false, auth: false, status: 0, headers: [], parts: [], size: 0, overflow: false, max: DOWNLOAD_MAX, download_name: Some(name) })
+  let headers_json = comma_protocol::encode(json::Json::obj(pairs))
+  let allow_creds = web_cookie && !is_public && trusted_api
+  let got = if allow_creds {
+    hostapi::http_open_with_credentials(id, req.method, url, headers_json, Bytes::new(0), true)
+  } else {
+    hostapi::http_open(id, req.method, url, headers_json, Bytes::new(0))
+  }
+  if got != hostapi::http_started {
+    self.reqs.remove(id)
+    self.inputs.push(comma_core::Input::DownloadDone(id, Err(if got == hostapi::http_unsupported { "no HTTP in this host" } else { "request refused" })))
+  }
+}
+
 // A picture of the web (`Effect::WebGet`): the browser's fetch of its address with no header but `accept`, no
 // credential of the app's (the bearer stays in `book`); cross-origin it carries no cookie. One its server does not
 // allow this page to read (CORS) ends as a network failure; a body past `max` fails `too_large`.
 fn WebApp::web_get(self : WebApp, id : Int, url : String, max : Int) -> Unit {
-  self.reqs.set(id, WebReq::{ path: url, stream: false, auth: false, status: 0, headers: [], parts: [], size: 0, overflow: false, max })
+  self.reqs.set(id, WebReq::{ path: url, stream: false, auth: false, status: 0, headers: [], parts: [], size: 0, overflow: false, max, download_name: None })
   let got = hostapi::http_open(id, "GET", url, "{\"accept\":\"image/*\"}", Bytes::new(0))
   if got != hostapi::http_started {
     self.reqs.remove(id)
@@ -607,25 +925,44 @@ fn WebApp::on_http(self : WebApp, ev : hostapi::HttpEvent) -> Unit {
     }
     hostapi::HttpEvent::End(_) => {
       self.reqs.remove(id)
-      if r.stream {
-        if ok {
-          self.input(comma_core::Input::StreamEnded(id, None))
-        } else {
-          // (a refused stream: its head and its body, bounded)
-          self.input(comma_core::Input::StreamOpened(id, r.status, r.body()))
-        }
-      } else if r.overflow {
-        self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed(if r.max < RESPONSE_MAX { "too_large" } else { "response too large" })))
-      } else if r.status >= 300 && r.status < 400 {
-        self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("redirect refused")))
-      } else {
-        let body = if r.auth && !self.core.is_web_cookie() { self.book.strip_issued(self.core.config().api_base_url, r.body().to_string()).to_bytes() } else { r.body() }
-        self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Answered(r.status, r.headers, body)))
+      match r.download_name {
+        Some(name) =>
+          if r.overflow {
+            self.input(comma_core::Input::DownloadDone(id, Err("too_large")))
+          } else if r.status < 200 || r.status >= 300 {
+            self.input(comma_core::Input::DownloadDone(id, Err("http_" + r.status.to_string())))
+          } else {
+            let body = r.body()
+            if hostapi::save_file(name, body) {
+              self.input(comma_core::Input::DownloadDone(id, Ok((name, body.length().to_int64()))))
+            } else {
+              self.input(comma_core::Input::DownloadDone(id, Err("download_failed")))
+            }
+          }
+        None =>
+          if r.stream {
+            if ok {
+              self.input(comma_core::Input::StreamEnded(id, None))
+            } else {
+              // (a refused stream: its head and its body, bounded)
+              self.input(comma_core::Input::StreamOpened(id, r.status, r.body()))
+            }
+          } else if r.overflow {
+            self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed(if r.max < RESPONSE_MAX { "too_large" } else { "response too large" })))
+          } else if r.status >= 300 && r.status < 400 {
+            self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("redirect refused")))
+          } else {
+            let body = if r.auth && !self.core.is_web_cookie() { self.book.strip_issued(self.core.config().api_base_url, r.body().to_string()).to_bytes() } else { r.body() }
+            self.input(comma_core::Input::HttpDone(id, comma_core::HttpResult::Answered(r.status, r.headers, body)))
+          }
       }
     }
     hostapi::HttpEvent::Error(_, why) => {
       self.reqs.remove(id)
-      self.input(failed(id, r.stream, why))
+      match r.download_name {
+        Some(_) => self.input(comma_core::Input::DownloadDone(id, Err(why)))
+        None => self.input(failed(id, r.stream, why))
+      }
     }
   }
 }
@@ -641,7 +978,43 @@ fn web_random_seed() -> Int64 {
   acc
 }
 
+///|
+/// Triggers a browser file download via Invar's `host_web` (`hostapi::save_file` -> `triggerDownload`).
+/// Returns `Ok("")` on success so `comma_bridge` shows `file_download_complete_browser_description`.
+pub fn save_web_file(name : String, data : Bytes) -> Result[String, String] {
+  if hostapi::save_file(name, data) {
+    Ok("")
+  } else {
+    Err("download_failed")
+  }
+}
+
+let web_views_step_hook : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+
+///|
+/// Registers a package-internal callback invoked immediately after `b.sync()` on each live `WebApp` step
+/// so `WebViewsHost` drains async Mini App answers and Drive document reads without polling timers.
+pub fn set_web_views_step_hook(cb : Option[() -> Unit]) -> Unit {
+  web_views_step_hook.v = cb
+}
+
+fn notify_web_views_step() -> Unit {
+  match web_views_step_hook.v {
+    Some(f) => f()
+    None => ()
+  }
+}
+
 // The app on the API at `api` (signed out at the start): the core on this host, the bridge to comma_app's model.
+///|
+/// Maps a `PickFor` action to the browser file picker mode (`Folder` for Drive folder uploads, `Files` otherwise).
+pub fn pick_kind_for(p : comma_app_state::PickFor) -> hostapi::PickKind {
+  match p {
+    comma_app_state::PickFor::PickUploadFolder => hostapi::PickKind::Folder
+    _ => hostapi::PickKind::Files
+  }
+}
+
 pub fn start_live(api : String, dark : Option[Bool], channel~ : String = "") -> comma_bridge::Bridge {
   let gis = google_available()
   let app = WebApp::new(api, web_random_seed(), comma_bridge::apply_settings, channel=Some(channel_for_api(api, explicit=channel)), google=Some(gis))
@@ -686,10 +1059,13 @@ pub fn start_live(api : String, dark : Option[Bool], channel~ : String = "") -> 
       ui::wake_after(100.0)
     }
   })
+  b.on_save(save_web_file)
+  // (Download all: the files read saved as one archive of their folder tree)
+  b.on_zip_downloads(true)
   b.on_shell(fn(e : comma_app_state::Effect) {
     match e {
       comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(p)) => {
-        match hostapi::pick(hostapi::PickKind::Files) {
+        match hostapi::pick(pick_kind_for(p)) {
           Some(ask) => {
             pick_waits.push((b.model.thread_now(), p, ask))
             ui::wake_after(100.0)
@@ -698,7 +1074,7 @@ pub fn start_live(api : String, dark : Option[Bool], channel~ : String = "") -> 
         }
       }
       comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFilesFor(thread, p)) => {
-        match hostapi::pick(hostapi::PickKind::Files) {
+        match hostapi::pick(pick_kind_for(p)) {
           Some(ask) => {
             pick_waits.push((thread, p, ask))
             ui::wake_after(100.0)
@@ -712,7 +1088,22 @@ pub fn start_live(api : String, dark : Option[Bool], channel~ : String = "") -> 
       _ => ()
     }
   })
-  app.on_step(fn() { b.sync() })
+  let seen_cft_seq : Array[Int] = [0]
+  app.on_step(fn() {
+    b.sync()
+    notify_web_views_step()
+    match app.core.cft_link_outcome() {
+      Some((seq, ok, err)) if seq > seen_cft_seq[0] => {
+        seen_cft_seq[0] = seq
+        if ok {
+          b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("cft_link_linked"), "", comma_app_state::NoticeTone::NoticeDone)))
+        } else {
+          b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("cft_link_organizations"), err, comma_app_state::NoticeTone::NoticeFailed)))
+        }
+      }
+      _ => ()
+    }
+  })
   app.start()
   match dark {
     Some(d) => app.dispatch(comma_core::CoreCmd::SetTheme(if d { comma_core::Theme::Dark } else { comma_core::Theme::Light }))

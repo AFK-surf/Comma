@@ -29,33 +29,44 @@ defmodule SalixIM.LarkSuiteMemberConnectTest do
     def init(opts), do: opts
 
     def call(conn, _opts) do
-      {:ok, _raw, conn} = read_body(conn, length: 1_000_000)
+      {:ok, raw, conn} = read_body(conn, length: 1_000_000)
 
       Agent.update(__MODULE__, fn state ->
         request = %{
           method: conn.method,
           path: conn.request_path,
+          query: URI.decode_query(conn.query_string),
+          body: if(raw == "", do: nil, else: Jason.decode!(raw)),
           authorization: conn |> get_req_header("authorization") |> List.first()
         }
 
         %{state | requests: [request | state.requests]}
       end)
 
-      response =
-        case Agent.get(__MODULE__, &Map.get(&1.routes, {conn.method, conn.request_path})) do
-          nil when conn.request_path == "/open-apis/auth/v3/tenant_access_token/internal" ->
-            %{"code" => 0, "tenant_access_token" => "t-org-app", "expire" => 7200}
+      case Agent.get(__MODULE__, &Map.get(&1.routes, {conn.method, conn.request_path})) do
+        {:raw, content_type, bytes} ->
+          conn
+          |> put_resp_content_type(content_type)
+          |> send_resp(200, bytes)
 
-          nil ->
-            %{"code" => 1_770_002, "msg" => "not found"}
+        nil when conn.request_path == "/open-apis/auth/v3/tenant_access_token/internal" ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(
+            200,
+            Jason.encode!(%{"code" => 0, "tenant_access_token" => "t-org-app", "expire" => 7200})
+          )
 
-          body ->
-            body
-        end
+        nil ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(200, Jason.encode!(%{"code" => 1_770_002, "msg" => "not found"}))
 
-      conn
-      |> put_resp_content_type("application/json")
-      |> send_resp(200, Jason.encode!(response))
+        body ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(200, Jason.encode!(body))
+      end
     end
   end
 
@@ -402,9 +413,42 @@ defmodule SalixIM.LarkSuiteMemberConnectTest do
 
         assert {:error, _} = api.tenant_access_token(connect)
         assert {:error, _} = api.app_id(connect)
-        assert {:error, _} = api.resource_ref_signing_key(connect)
         assert {:error, _} = api.get(connect, "/drive/v1/files", %{})
         assert FakeOpenApi.requests() == []
+
+        # `resource_ref_signing_key` uses `SalixStore.Crypto.derived_key/1` rather than
+        # `app_secret`, produces a distinct key from a bot connect, and fails closed when
+        # the deployment secret is missing/short or any scope ID is blank.
+        assert {:ok, member_key} = api.resource_ref_signing_key(connect)
+        assert is_binary(member_key) and byte_size(member_key) == 32
+
+        bot_connect = Map.delete(connect, "member_only")
+        assert {:ok, bot_key} = api.resource_ref_signing_key(bot_connect)
+        refute member_key == bot_key
+
+        for blank_field <- ["tenant_id", "group_id", "connect_id"] do
+          assert {:error, _} = api.resource_ref_signing_key(Map.put(connect, blank_field, ""))
+          assert {:error, _} = api.resource_ref_signing_key(Map.delete(connect, blank_field))
+        end
+
+        prev_workload_secret =
+          SystemsRuntime.get_env(:salix_store, :compute_workload_credential_secret)
+
+        try do
+          SystemsRuntime.put_env(:salix_store, :compute_workload_credential_secret, "too-short")
+          assert {:error, _} = api.resource_ref_signing_key(connect)
+          SystemsRuntime.delete_env(:salix_store, :compute_workload_credential_secret)
+          assert {:error, _} = api.resource_ref_signing_key(connect)
+        after
+          if prev_workload_secret,
+            do:
+              SystemsRuntime.put_env(
+                :salix_store,
+                :compute_workload_credential_secret,
+                prev_workload_secret
+              ),
+            else: SystemsRuntime.delete_env(:salix_store, :compute_workload_credential_secret)
+        end
 
         # The member's own token is used as it is.
         assert {:ok, "u-owner"} =
@@ -418,8 +462,8 @@ defmodule SalixIM.LarkSuiteMemberConnectTest do
         names = Enum.map(manual["apis"], & &1["name"])
 
         refused =
-          ~w(send_message get_chat_history get_thread_replies get_message search_messages
-             read_message_link get_user lookup_users list_departments list_chats
+          ~w(send_message search_messages list_observed_chats list_observed_users
+             get_user lookup_users list_departments
              create_doc share_doc list_doc_members remove_doc_member update_doc_link_share
              delete_doc request_minute_access post_task_card)
 
@@ -438,6 +482,240 @@ defmodule SalixIM.LarkSuiteMemberConnectTest do
         end
 
         assert FakeOpenApi.requests() == []
+      end
+
+      test "native personal IM reads run as the member and enforce resource_ref boundaries", %{
+        a: a,
+        b: b
+      } do
+        provider = @provider
+        domain = if provider == "lark", do: "larksuite.com", else: "feishu.cn"
+
+        file_msg = %{
+          "message_id" => "om_file_1",
+          "chat_id" => "oc_team",
+          "msg_type" => "file",
+          "create_time" => "1760000000000",
+          "sender" => %{"id" => "ou_colleague", "sender_type" => "user"},
+          "body" => %{
+            "content" => Jason.encode!(%{"file_key" => "file_k1", "file_name" => "spec.txt"})
+          }
+        }
+
+        FakeOpenApi.route(
+          "GET",
+          "/open-apis/im/v1/chats",
+          ok(%{"items" => [%{"chat_id" => "oc_team", "name" => "Core"}], "has_more" => false})
+        )
+
+        FakeOpenApi.route(
+          "POST",
+          "/open-apis/im/v2/chats/search",
+          ok(%{
+            "items" => [%{"meta_data" => %{"chat_id" => "oc_team", "name" => "Core"}}],
+            "has_more" => false
+          })
+        )
+
+        FakeOpenApi.route(
+          "GET",
+          "/open-apis/im/v1/chats/oc_team",
+          ok(%{"chat_id" => "oc_team", "name" => "Core"})
+        )
+
+        FakeOpenApi.route(
+          "GET",
+          "/open-apis/im/v1/chats/oc_team/members",
+          ok(%{
+            "items" => [%{"member_id" => "ou_owner", "name" => "Owner"}],
+            "has_more" => false
+          })
+        )
+
+        FakeOpenApi.route(
+          "GET",
+          "/open-apis/im/v1/messages",
+          ok(%{"items" => [file_msg], "has_more" => false})
+        )
+
+        FakeOpenApi.route(
+          "GET",
+          "/open-apis/im/v1/messages/om_file_1",
+          ok(%{"items" => [file_msg]})
+        )
+
+        FakeOpenApi.route(
+          "GET",
+          "/open-apis/im/v1/messages/om_file_1/resources/file_k1",
+          {:raw, "text/plain", "hello member"}
+        )
+
+        FakeOpenApi.route(
+          "POST",
+          "/open-apis/im/v1/message_links/query",
+          ok(%{"messages" => [file_msg]})
+        )
+
+        FakeOpenApi.route(
+          "GET",
+          "/open-apis/im/v1/messages/om_file_1/reactions",
+          ok(%{"items" => [%{"reaction_id" => "rx_1"}], "has_more" => false})
+        )
+
+        FakeOpenApi.route(
+          "GET",
+          "/open-apis/im/v1/pins",
+          ok(%{"items" => [%{"message_id" => "om_file_1"}], "has_more" => false})
+        )
+
+        FakeOpenApi.route(
+          "POST",
+          "/open-apis/search/v2/message",
+          ok(%{"items" => ["om_file_1"], "has_more" => false})
+        )
+
+        assert {:ok, %{"chats" => [%{"chat_id" => "oc_team"}]}} =
+                 call(a.router_id, provider, "list_chats", %{})
+
+        assert {:ok, %{"chats" => [%{"chat_id" => "oc_team"}]}} =
+                 call(a.router_id, provider, "search_chats", %{"query" => "Core"})
+
+        assert {:ok, %{"name" => "Core"}} =
+                 call(a.router_id, provider, "get_chat", %{"chat_id" => "oc_team"})
+
+        assert {:ok, %{"members" => [%{"member_id" => "ou_owner"}]}} =
+                 call(a.router_id, provider, "list_chat_members", %{"chat_id" => "oc_team"})
+
+        assert {:ok, %{"messages" => [%{"attachments" => [%{"resource_ref" => ref}]}]}} =
+                 call(a.router_id, provider, "get_chat_history", %{"chat_id" => "oc_team"})
+
+        assert is_binary(ref) and ref != ""
+
+        assert {:ok, %{"messages" => [_]}} =
+                 call(a.router_id, provider, "get_thread_replies", %{"thread_id" => "omt_1"})
+
+        assert {:ok, %{"message" => %{"message_id" => "om_file_1"}}} =
+                 call(a.router_id, provider, "get_message", %{"message_id" => "om_file_1"})
+
+        assert {:ok, %{"files" => [%{"resource_ref" => ^ref}]}} =
+                 call(a.router_id, provider, "list_chat_files", %{"chat_id" => "oc_team"})
+
+        assert {:ok, %{"message_id" => "om_file_1", "resource_ref" => ^ref}} =
+                 call(a.router_id, provider, "fetch_message_resource", %{"resource_ref" => ref})
+
+        assert {:ok, %{"messages" => [_]}} =
+                 call(a.router_id, provider, "read_message_link", %{
+                   "url" => "https://applink.#{domain}/client/message/link/open?token=tok_1"
+                 })
+
+        assert {:ok, %{"reactions" => [%{"reaction_id" => "rx_1"}]}} =
+                 call(a.router_id, provider, "list_reactions", %{"message_id" => "om_file_1"})
+
+        assert {:ok, %{"pins" => [%{"message_id" => "om_file_1"}]}} =
+                 call(a.router_id, provider, "list_pins", %{"chat_id" => "oc_team"})
+
+        assert {:ok, %{"message_ids" => ["om_file_1"], "has_more" => false}} =
+                 call(a.router_id, provider, "search_user_messages", %{
+                   "query" => "spec",
+                   "chat_type" => "group_chat"
+                 })
+
+        # Filter-only search still sends required `"query" => ""` in POST /search/v2/message body.
+        assert {:ok, %{"message_ids" => ["om_file_1"], "has_more" => false}} =
+                 call(a.router_id, provider, "search_user_messages", %{
+                   "chat_type" => "group_chat"
+                 })
+
+        search_reqs =
+          Enum.filter(FakeOpenApi.requests(), &(&1.path == "/open-apis/search/v2/message"))
+
+        assert [
+                 %{body: %{"query" => "spec"}},
+                 %{body: %{"query" => "", "chat_type" => "group_chat"}}
+               ] = search_reqs
+
+        assert {:error, reason} = call(a.router_id, provider, "search_user_messages", %{})
+        assert reason =~ "pass query or at least one filter"
+
+        # Cross-group / cross-user / bot-vs-member `resource_ref` reuse is refused.
+        ref_mod = Module.concat(SalixIM.Provider, "#{String.capitalize(provider)}.ResourceRef")
+        api_mod = Module.concat(SalixIM.Provider, "#{String.capitalize(provider)}.API")
+
+        other_group_connect = member_connect(provider, b) |> Map.put("member_owner", "ou_owner")
+        {:ok, other_group_key} = api_mod.resource_ref_signing_key(other_group_connect)
+
+        assert {:error, _} =
+                 ref_mod.decode(
+                   ref,
+                   Enum.join(
+                     [provider, "member", b.tenant, b.group_id, "#{provider}-member", "ou_owner"],
+                     <<0>>
+                   ),
+                   other_group_key
+                 )
+
+        same_group_connect = member_connect(provider, a)
+        {:ok, same_group_key} = api_mod.resource_ref_signing_key(same_group_connect)
+
+        assert {:error, _} =
+                 ref_mod.decode(
+                   ref,
+                   Enum.join(
+                     [provider, "member", a.tenant, a.group_id, "#{provider}-member", "ou_other"],
+                     <<0>>
+                   ),
+                   same_group_key
+                 )
+
+        bot_connect = %{
+          "tenant_id" => a.tenant,
+          "group_id" => a.group_id,
+          "connect_id" => "cnx_bot",
+          "provider" => provider,
+          "status" => "connected",
+          "app_id" => "cli_bot",
+          "app_secret" => "bot-secret",
+          "tenant_access_token" => "t-bot"
+        }
+
+        {:ok, _} =
+          SalixStore.CasRecord.create(Keys.ctl_im_connect(a.group_id, "cnx_bot"), bot_connect)
+
+        assert {:error, _} =
+                 Provider.call_api(a.router_id, provider, "#{provider}.fetch_message_resource", %{
+                   "connect_id" => "cnx_bot",
+                   "params" => %{"resource_ref" => ref}
+                 })
+
+        # `search_user_messages` on a bot connect refuses app identity.
+        assert {:error, app_err} =
+                 Provider.call_api(a.router_id, provider, "#{provider}.search_user_messages", %{
+                   "connect_id" => "cnx_bot",
+                   "params" => %{"query" => "spec"}
+                 })
+
+        assert app_err =~ "cannot run as the app"
+
+        assert FakeOpenApi.requests() != []
+        assert Enum.all?(FakeOpenApi.requests(), &(&1.authorization == "Bearer u-owner"))
+        assert app_token_requests() == []
+      end
+
+      test "member_only get_chat_history never falls back to local mirror on external chat error",
+           %{a: a} do
+        provider = @provider
+
+        FakeOpenApi.route(
+          "GET",
+          "/open-apis/im/v1/messages",
+          %{"code" => 230_027, "msg" => "external chat not allowed"}
+        )
+
+        assert {:error, reason} =
+                 call(a.router_id, provider, "get_chat_history", %{"chat_id" => "oc_ext"})
+
+        assert reason =~ "230027"
+        assert app_token_requests() == []
       end
 
       test "a read for another person or for nobody does not run", %{a: a} do
@@ -471,8 +749,11 @@ defmodule SalixIM.LarkSuiteMemberConnectTest do
         end
       end
 
-      test "a Group with a bot keeps its bot and its full manual", %{a: a} do
+      test "a Group with a bot coexists with its member connect and keeps its full manual", %{
+        a: a
+      } do
         provider = @provider
+        route_reads()
 
         bot = %{
           "tenant_id" => a.tenant,
@@ -488,17 +769,60 @@ defmodule SalixIM.LarkSuiteMemberConnectTest do
         {:ok, _} = SalixStore.CasRecord.create(Keys.ctl_im_connect(a.group_id, "cnx_bot"), bot)
 
         assert {:ok, connects} = Provider.list_connects(a.router_id)
-        assert "cnx_bot" in Enum.map(connects, & &1["connect_id"])
-        refute Enum.any?(connects, &(&1["connect_id"] == "#{provider}-member"))
+        connect_ids = Enum.map(connects, & &1["connect_id"])
+        assert "cnx_bot" in connect_ids
+        assert "#{provider}-member" in connect_ids
 
         {:ok, full} = SalixIM.Provider.Manuals.manual(provider)
         {:ok, manual} = Provider.provider_manual(provider, a.router_id)
         assert length(manual["apis"]) == length(full["apis"])
         refute Map.has_key?(manual, "member_connect")
 
-        assert {:error, "connect not found"} =
+        assert {:ok, %{manuals: %{^provider => catalog}}} =
+                 Provider.discovery_catalog(a.router_id, %{})
+
+        assert length(catalog["apis"]) == length(full["apis"])
+        refute Map.has_key?(catalog, "member_connect")
+
+        # Member operations run on `<provider>-member`, while bot-only writes stay refused.
+        assert {:ok, %{"content" => "Plan"}} =
                  call(a.router_id, provider, "fetch_doc", %{"doc" => "DocxTok00001"})
+
+        assert {:error, reason} =
+                 call(a.router_id, provider, "send_message", %{
+                   "chat_id" => "oc_team",
+                   "text" => "hi"
+                 })
+
+        assert reason == "#{provider}.send_message is not available through #{provider}-member"
       end
     end
+  end
+
+  test "declarative Operations metadata keeps Feishu and Lark 100% symmetric" do
+    feishu_member =
+      OperationRegistry.member_api_names("feishu")
+      |> Enum.map(&String.replace_prefix(&1, "feishu.", ""))
+      |> Enum.sort()
+
+    lark_member =
+      OperationRegistry.member_api_names("lark")
+      |> Enum.map(&String.replace_prefix(&1, "lark.", ""))
+      |> Enum.sort()
+
+    assert feishu_member == lark_member
+
+    feishu_im =
+      SalixIM.Provider.LarkSuite.Operations.personal_im_api_names("feishu")
+      |> Enum.map(&String.replace_prefix(&1, "feishu.", ""))
+      |> Enum.sort()
+
+    lark_im =
+      SalixIM.Provider.LarkSuite.Operations.personal_im_api_names("lark")
+      |> Enum.map(&String.replace_prefix(&1, "lark.", ""))
+      |> Enum.sort()
+
+    assert feishu_im == lark_im
+    assert length(feishu_im) == 13
   end
 end

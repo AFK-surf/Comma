@@ -36,6 +36,7 @@ test "request avatars: a Task from a request carries its sender's avatar key; a 
     ..t,
     origin: Some("station"),
     station_host: Some(comma_protocol::StationTaskHost::{ station_id: "st_1", device_id: None, thread: "th", runtime: Some("codex"), model: Some("gpt-5"), rev: None }),
+    run_started_at: None,
   })
   debug_assert(hosted.host == Some(comma_app_state::TaskHost::{ station: "st_1", model: "gpt-5" }), "where it runs")
 }

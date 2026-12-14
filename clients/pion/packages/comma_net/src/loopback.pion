@@ -1,6 +1,8 @@
 import "comma_i18n"
 import "comma_protocol"
 import "url"
+import "base64"
+import "crypto"
 
 // The desktop's Google sign-in return: a listener on 127.0.0.1 at a port the system picks, open while the sign-in
 // is (`Loopback` / `LoopbackVisit` of host.ts:245-264). Only a GET of its path from `127.0.0.1:<port>` or
@@ -35,11 +37,17 @@ pub fn parse_loopback_request(head : String) -> Option[LoopbackRequest] {
     return None
   }
   let mut host = ""
+  let mut seen_host = false
   let mut i = 1
   while i < lines.length() {
     let l = lines[i]
     let colon = l.index_of(":")
     if colon > 0 && comma_protocol::ascii_lower(l.slice(0, colon).trim()) == "host" {
+      // (two Hosts: no request to answer as a return)
+      if seen_host {
+        return None
+      }
+      seen_host = true
       host = l.slice(colon + 1, l.length()).trim()
     }
     i = i + 1
@@ -98,10 +106,55 @@ pub fn not_found_response(locale : String) -> String {
   respond("404 Not Found", page_html(loc, tile(COMMA_SVG), comma_i18n::text(loc, comma_i18n::require_key("auth_callback_not_found")), None))
 }
 
-fn respond(status : String, body : String) -> String {
-  "HTTP/1.1 " + status + "\r\ncontent-type: text/html; charset=utf-8\r\ncache-control: no-store\r\nconnection: close\r\ncontent-length: " +
+fn respond(status : String, body : String, csp~ : String = "") -> String {
+  let policy = if csp == "" { "" } else { "content-security-policy: " + csp + "\r\n" }
+  "HTTP/1.1 " + status + "\r\ncontent-type: text/html; charset=utf-8\r\ncache-control: no-store\r\n" + policy + "connection: close\r\ncontent-length: " +
   body.to_bytes().length().to_string() + "\r\n\r\n" + body
 }
+
+// --- A sign-in's return (subscription-authorization-page.ts, sign_in_loopback.pion of comma_core) ------------------
+
+// Only this fixed script runs on the page (authorization-return.ts `authorizationReturnScript`): Return to Comma, and
+// received or denied, close the tab a moment later.
+let RETURN_SCRIPT : String = "\nconst returnLink = document.getElementById(\"comma-return\");\nconst closeLater = () => window.setTimeout(() => window.close(), 1500);\nreturnLink?.addEventListener(\"click\", closeLater);\nif (document.body.dataset.autoClose === \"true\") closeLater();\n"
+
+///|
+/// The pages' policy (`authorizationReturnCsp`): nothing loads, inline styles, the one script by its hash.
+pub fn authorization_csp() -> String {
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-" + base64::encode(crypto::sha256(RETURN_SCRIPT.to_bytes())) +
+  "'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
+
+///|
+/// What a sign-in's browser is shown when it comes back (`loopbackAuthorizationPages`): `received` (200), `denied`,
+/// `invalid` (400) or `notFound` (404), for a plan's sign-in (`subscription`) or TokenDance's (`byok`), in English as
+/// Electron's are; received and denied link back to the app (`<scheme>://authorization/return`) and close themselves.
+pub fn authorization_response(page : String, source : String, scheme : String) -> String {
+  let models = comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("settings_models_title"))
+  let (status, heading, body) = match page {
+    "received" => ("200 OK", "Authorization received", if source == "byok" { "Comma is saving the TokenDance key. Then choose a model." } else { "Comma is saving the account to " + models + "." })
+    "denied" => ("400 Bad Request", "Authorization not completed", "Nothing was connected. Try again in " + models + ".")
+    "invalid" => ("400 Bad Request", "This link is no longer valid", "Start again from Settings › " + models + ".")
+    _ => ("404 Not Found", "Page not found", "Connect accounts from Settings › " + models + ".")
+  }
+  let returns = page == "received" || page == "denied"
+  let action = if returns && scheme != "" {
+    "<a id=\"comma-return\" class=\"action\" href=\"" + escape_html(scheme + "://authorization/return") + "\">Return to Comma</a>"
+  } else {
+    ""
+  }
+  let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>" + escape_html(heading) +
+    "</title><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>" + PAGE_STYLE + ACTION_STYLE +
+    "</style></head><body data-auto-close=\"" + returns.to_string() + "\"><main><div class=\"logos\">" + tile(COMMA_SVG) +
+    "</div><div class=\"text\"><h1>" + escape_html(heading) + "</h1><p>" + escape_html(body) + "</p></div>" + action +
+    "</main><script>" + RETURN_SCRIPT + "</script></body></html>"
+  respond(status, html, csp=authorization_csp())
+}
+
+// (the Salix secret form's button: oauth-callback-page.ts `.action`)
+let ACTION_STYLE : String = ".action{display:inline-flex;align-items:center;justify-content:center;height:40px;padding:0 16px;" +
+  "font-size:14px;font-weight:500;color:#fff;background:#1b1c1d;border-radius:8px;text-decoration:none}" +
+  ".action:focus-visible{outline:2px solid #1b1c1d;outline-offset:2px}"
 
 fn page_html(loc : comma_i18n::Locale, logos : String, heading : String, body : Option[String]) -> String {
   let lang = match loc {

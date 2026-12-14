@@ -56,6 +56,15 @@ fn tlf_more(fx : Array[comma_app_state::Effect], c : comma_app_state::MoreCmd) -
   fx.contains(comma_app_state::Effect::More(c))
 }
 
+// (a Feed entry's title line as drawn: its title and its time, one run)
+fn tlf_line(title : String, when : String) -> String {
+  let out = StringBuilder::new()
+  for r in feed_title_runs(title, when) {
+    out.write_string(r.text)
+  }
+  out.to_string()
+}
+
 fn tlf_said(t : ui::Tester) -> String {
   joined(drawn_words(t))
 }
@@ -201,8 +210,9 @@ test "Tasks P1-167: the Feed reads the task feed and shows Needs review, In prog
   for c in cols {
     debug_assert(c.2 >= 359.5 && c.2 <= 560.5, "each 360 to 560 wide: \{c.2}")
   }
-  debug_assert(shows(t, "Task r") && shows(t, "Ready for review") && shows(t, msg("task_feed_minutes_ago", args=[("count", "5")])), "title, words, time: \{tlf_said(t)}")
-  debug_assert(shows(t, msg("task_feed_hours_ago", args=[("count", "1")])) && shows(t, msg("task_feed_days_ago", args=[("count", "2")])), "hours and days")
+  // (the title and its time one inline run: TaskFeedEntryRow.tsx)
+  debug_assert(shows(t, tlf_line("Task r", msg("task_feed_minutes_ago", args=[("count", "5")]))) && shows(t, "Ready for review"), "title, words, time: \{tlf_said(t)}")
+  debug_assert(shows(t, tlf_line("Task p", msg("task_feed_hours_ago", args=[("count", "1")]))) && shows(t, tlf_line("Task d", msg("task_feed_days_ago", args=[("count", "2")]))), "hours and days")
   m.act(comma_app_state::AppAction::SetTasksView(comma_app_state::TasksView::List))
   t.run_for(300.0)
   debug_assert(t.query(view::Role::Region, label=msg("task_feed_region")) is None && !shows(t, "Ready for review"), "the List is another page: \{tlf_said(t)}")
@@ -218,7 +228,7 @@ test "Tasks P1-168: Approve accepts at the entry's review version and the entry 
   tlf_feed(m, [{ ..tlf_entry("r", comma_app_state::TaskState::Done, 5L, words="Ready for review"), review_version: 0L }], accepts=[("r", "sent")])
   t.run_for(300.0)
   let done = t.get(view::Role::Group, label=msg("task_feed_column_done")).rect
-  let (x, _) = tlf_at(t, "Task r")
+  let (x, _) = tlf_at(t, tlf_line("Task r", msg("task_feed_minutes_ago", args=[("count", "5")])))
   debug_assert(x >= done.0 && x <= done.0 + done.2, "in Done now")
   debug_assert(t.query(view::Role::Button, label=msg("task_feed_approve")) is None, "nothing left to approve")
   t.click(view::Role::Button, label=msg("task_feed_reply"))

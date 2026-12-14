@@ -4,17 +4,15 @@ defmodule SalixIM.GroupTriage.Admin do
   that BFT calls over its Salix seam
   (`BridgeForTeams.Salix.Client.lark_suite_triage/2`). Every request names
   `tenant_id` and `group_id`; the Group must belong to the tenant, and its
-  Router is the Agent a source answers as. A Slack connect is shown and
-  configured only for a tenant on Slack group triage
-  (`SalixIM.GroupTriage.Slack.enabled_for?/1`); its records are in Slack's
-  own tables (`SalixIM.GroupTriage.store/1`).
+  Router is the Agent a source answers as. Slack records live in Slack's own
+  tables (`SalixIM.GroupTriage.store/1`).
 
   Message text leaves only through `reveal/1`, which BFT calls after it has
   recorded the access audit.
   """
 
   alias SalixIM.{GroupDirectory, GroupTriage, ProviderConnects}
-  alias SalixIM.GroupTriage.{Adapter, Slack}
+  alias SalixIM.GroupTriage.Adapter
 
   @providers Adapter.providers()
   @max_new_chats 20
@@ -32,12 +30,9 @@ defmodule SalixIM.GroupTriage.Admin do
   The Group's Feishu, Lark, Telegram and Slack connects with their triage
   switch and chats. A Telegram connect also says whether its bot reads every group
   message (`reads_all_messages`: privacy mode off when it was connected).
-  `slack_group_triage` says whether the tenant is on Slack group triage: its
-  Slack connects are here, and the older Slack triage is off for it.
   """
   def overview(request) do
     with {:ok, group} <- group(request),
-         {:ok, on_slack?} <- slack_rollout(group),
          {:ok, connects} <- ProviderConnects.list_group_im_connects(group["group_id"]),
          {:ok, sources} <- group_sources(group) do
       by_connect = Map.new(sources, &{{&1.provider, &1.connect_id}, &1})
@@ -45,10 +40,9 @@ defmodule SalixIM.GroupTriage.Admin do
       {:ok,
        %{
          router_agent_id: group["router_agent_id"],
-         slack_group_triage: on_slack?,
          connects:
            for connect <- connects,
-               served?(connect, on_slack?),
+               connect["provider"] in @providers,
                is_nil(connect["disabled_at"]),
                connect["owner_only"] != true,
                connect["managed_by"] != "comma_product" do
@@ -273,17 +267,6 @@ defmodule SalixIM.GroupTriage.Admin do
 
   ## Helpers
 
-  # A Slack connect is served only while its tenant is on Slack group triage.
-  defp served?(connect, on_slack?),
-    do: connect["provider"] in @providers and (connect["provider"] != "slack" or on_slack?)
-
-  defp slack_rollout(group) do
-    case Slack.rollout_status(group["tenant_id"]) do
-      {:ok, on_slack?} -> {:ok, on_slack?}
-      {:error, _reason} = error -> error
-    end
-  end
-
   defp group_sources(group) do
     with {:ok, shared} <-
            SalixStore.GroupTriage.list_group_sources(group["tenant_id"], group["group_id"]),
@@ -353,9 +336,7 @@ defmodule SalixIM.GroupTriage.Admin do
            present(request[:connect_id]) || {:error, :invalid_request},
          {:ok, %{"tenant_id" => tenant_id} = connect} <-
            ProviderConnects.get_active_connect_by_id(group["group_id"], connect_id),
-         {:ok, on_slack?} <-
-           if(connect["provider"] == "slack", do: slack_rollout(group), else: {:ok, false}),
-         true <- served?(connect, on_slack?) || {:error, :not_found},
+         true <- connect["provider"] in @providers || {:error, :not_found},
          true <- tenant_id == group["tenant_id"] || {:error, :not_found},
          true <- connect["managed_by"] != "comma_product" || {:error, :not_found} do
       {:ok, connect}

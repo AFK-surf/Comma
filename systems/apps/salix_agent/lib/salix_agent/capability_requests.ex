@@ -19,7 +19,7 @@ defmodule SalixAgent.CapabilityRequests do
 
   @default_request_ttl_seconds 120
   @pending_page 100
-  @request_types ~w(host_access computer_use_start location oauth_authorization account_link channel_link plugin_install)
+  @request_types ~w(host_access computer_use_start location oauth_authorization account_link channel_link plugin_install task_create personal_im_send)
 
   @impl true
   def create_capability_request(attrs) when is_map(attrs) do
@@ -288,6 +288,65 @@ defmodule SalixAgent.CapabilityRequests do
         "the user did not install the plugin before the request expired; ask again only if they still want it",
         response,
         "The plugin install request expired."
+      )
+    )
+  end
+
+  defp expire_due(%{"request_type" => "personal_im_send", "status" => "executing"} = request) do
+    response = %{"status" => "failed", "error" => "unknown_delivery_outcome_do_not_retry"}
+
+    result =
+      failed_result(
+        "unknown_delivery_outcome_do_not_retry",
+        "The personal IM send execution lease expired after an interrupted process; delivery outcome is unknown, do NOT automatically retry sending this message.",
+        response,
+        "Message delivery outcome is unknown; please check Feishu/Lark before retrying."
+      )
+
+    settled =
+      update_record_checked(
+        request,
+        fn current ->
+          current = ensure_request_deadline(current)
+
+          cond do
+            terminal?(current) ->
+              {:ok, reconcile_terminal_result(current)}
+
+            current["status"] == "executing" and expired?(current) ->
+              {:ok, terminal_record(current, "failed", response, result)}
+
+            current["status"] == "executing" ->
+              {:error, :not_due}
+
+            true ->
+              {:error, {:conflict, :already_settled}}
+          end
+        end
+      )
+
+    case settled do
+      {:ok, settled} ->
+        notify(settled)
+        {:ok, settled}
+
+      error ->
+        error
+    end
+  end
+
+  defp expire_due(%{"request_type" => "personal_im_send"} = request) do
+    response = %{"status" => "expired"}
+
+    settle_due(
+      request,
+      "expired",
+      response,
+      failed_result(
+        "personal_im_send_expired",
+        "the confirmation card expired before the owner approved it; do not send unless they ask again",
+        response,
+        "The personal IM send confirmation expired."
       )
     )
   end
@@ -887,6 +946,200 @@ defmodule SalixAgent.CapabilityRequests do
 
   defp plugin_install_id(_request), do: nil
 
+  @doc "A person creates a Task from a New task card: the Agent's waiting call returns what was created."
+  @spec complete_task_create(String.t(), String.t(), map(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def complete_task_create(group_id, request_id, attrs, tenant_id) when is_map(attrs) do
+    with {:ok, request} <- find(group_id, request_id, tenant_id),
+         :ok <- require_type(request, "task_create"),
+         {:ok, result_attrs} <- normalize_task_create_result(attrs),
+         response = %{"status" => "created", "result" => result_attrs},
+         result =
+           completed_result(
+             Map.merge(result_attrs, %{
+               "status" => "created",
+               "message" =>
+                 "The user created the task from the card. Confirm briefly and do not create a duplicate."
+             })
+           ),
+         {:ok, completed} <- complete(request, response, result) do
+      deliver_logged(completed)
+      {:ok, completed}
+    end
+  end
+
+  @doc "A person cancels a New task card: the Agent's waiting call returns that they declined."
+  @spec decline_task_create(String.t(), String.t(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def decline_task_create(group_id, request_id, tenant_id) do
+    with {:ok, request} <- find(group_id, request_id, tenant_id),
+         :ok <- require_type(request, "task_create"),
+         {:ok, completed} <-
+           complete(
+             request,
+             %{"status" => "declined"},
+             failed_result(
+               "permission_denied",
+               "the user cancelled creating the task",
+               %{"status" => "declined"},
+               "The user cancelled creating the task."
+             )
+           ) do
+      deliver_logged(completed)
+      {:ok, completed}
+    end
+  end
+
+  @doc """
+  Atomically claims a pending `personal_im_send` capability request by moving
+  it from `"pending"` to `"executing"` under optimistic concurrency control.
+  Concurrent callers lose with `{:error, {:conflict, :not_pending}}`.
+  """
+  @spec claim_personal_im_send(String.t(), String.t(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def claim_personal_im_send(group_id, request_id, tenant_id) do
+    with {:ok, request} <- find(group_id, request_id, tenant_id),
+         :ok <- require_type(request, "personal_im_send"),
+         {:ok, claimed} <-
+           update_record_checked(request, fn current ->
+             current = ensure_request_deadline(current)
+
+             cond do
+               current["request_type"] != "personal_im_send" ->
+                 {:error, {:bad_request, "wrong capability request type"}}
+
+               current["status"] != "pending" ->
+                 {:error, {:conflict, :not_pending}}
+
+               expired?(current) ->
+                 {:error, {:bad_request, "capability request has expired"}}
+
+               true ->
+                 timestamp = now()
+                 extended_expiry = max(current["expires_at"] || timestamp, timestamp + 120)
+
+                 {:ok,
+                  current
+                  |> Map.put("status", "executing")
+                  |> Map.put("expires_at", extended_expiry)
+                  |> Map.put("updated_at", timestamp)}
+             end
+           end) do
+      notify(claimed)
+      {:ok, claimed}
+    end
+  end
+
+  @doc """
+  Finishes an `"executing"` `personal_im_send` capability request, transitioning
+  it to `"completed"` and delivering the outcome back to the waiting Router.
+  """
+  @spec finish_personal_im_send(String.t(), String.t(), map(), map(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def finish_personal_im_send(group_id, request_id, response_payload, result, tenant_id)
+      when is_map(response_payload) and is_map(result) do
+    with {:ok, request} <- find(group_id, request_id, tenant_id),
+         :ok <- require_type(request, "personal_im_send"),
+         {:ok, completed} <-
+           update_record_checked(request, fn current ->
+             cond do
+               current["request_type"] != "personal_im_send" ->
+                 {:error, {:bad_request, "wrong capability request type"}}
+
+               current["status"] == "executing" ->
+                 {:ok, terminal_record(current, "completed", response_payload, result)}
+
+               true ->
+                 {:error, {:conflict, :not_executing}}
+             end
+           end) do
+      notify(completed)
+      deliver_logged(completed)
+      {:ok, completed}
+    end
+  end
+
+  @doc """
+  Declines a pending `personal_im_send` capability request, transitioning it
+  from `"pending"` to `"completed"` (`outcome: "declined"`) and notifying the
+  waiting Router.
+  """
+  @spec decline_personal_im_send(String.t(), String.t(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def decline_personal_im_send(group_id, request_id, tenant_id) do
+    with {:ok, request} <- find(group_id, request_id, tenant_id),
+         :ok <- require_type(request, "personal_im_send"),
+         {:ok, completed} <-
+           update_record_checked(request, fn current ->
+             current = ensure_request_deadline(current)
+
+             cond do
+               current["request_type"] != "personal_im_send" ->
+                 {:error, {:bad_request, "wrong capability request type"}}
+
+               current["status"] != "pending" ->
+                 {:error, {:conflict, :not_pending}}
+
+               expired?(current) ->
+                 {:error, {:bad_request, "capability request has expired"}}
+
+               true ->
+                 {:ok,
+                  terminal_record(
+                    current,
+                    "completed",
+                    %{"status" => "declined"},
+                    failed_result(
+                      "permission_denied",
+                      "the user declined to send the message",
+                      %{"status" => "declined"},
+                      "The user declined to send the message."
+                    )
+                  )}
+             end
+           end) do
+      notify(completed)
+      deliver_logged(completed)
+      {:ok, completed}
+    end
+  end
+
+  @doc false
+  def personal_im_send_completed_result(payload) when is_map(payload),
+    do: completed_result(payload)
+
+  @doc false
+  def personal_im_send_failed_result(error_class, error_message, payload, public_summary),
+    do: failed_result(error_class, error_message, payload, public_summary)
+
+  defp normalize_task_create_result(attrs) do
+    attrs = stringify_keys(attrs)
+    kind = attrs["kind"]
+
+    if kind in ["task", "request", "together"] do
+      result =
+        %{"kind" => kind}
+        |> put_optional_string("conversation_id", attrs["conversation_id"], 256)
+        |> put_optional_string("group_id", attrs["group_id"], 256)
+        |> put_optional_string("request_id", attrs["request_id"], 256)
+        |> put_optional_string("target_label", attrs["target_label"], 256)
+        |> put_optional_string("model_label", attrs["model_label"], 256)
+
+      {:ok, result}
+    else
+      {:error, {:bad_request, "kind must be task, request, or together"}}
+    end
+  end
+
+  defp put_optional_string(map, key, value, max_len) when is_binary(value) do
+    case String.trim(value) do
+      "" -> map
+      trimmed -> Map.put(map, key, String.slice(trimmed, 0, max_len))
+    end
+  end
+
+  defp put_optional_string(map, _key, _value, _max_len), do: map
+
   @doc "A person declines an OAuth authorization request: the Agent's waiting call returns that they declined."
   @spec decline_oauth_authorization(String.t(), String.t(), String.t()) ::
           {:ok, map()} | {:error, term()}
@@ -1187,6 +1440,12 @@ defmodule SalixAgent.CapabilityRequests do
   def tool_name_for_request(%{"request_type" => "plugin_install"}),
     do: "plugin.request_install"
 
+  def tool_name_for_request(%{"request_type" => "task_create"}),
+    do: "task.request_create"
+
+  def tool_name_for_request(%{"request_type" => "personal_im_send"}),
+    do: "personal_im.send_message"
+
   # A phone's consent (env.android) or a simulator's (env.screen): the call that asked waits for it.
   def tool_name_for_request(%{
         "request_type" => "computer_use_start",
@@ -1247,6 +1506,7 @@ defmodule SalixAgent.CapabilityRequests do
              current = ensure_request_deadline(current)
 
              cond do
+               current["status"] == "executing" -> current
                terminal?(current) -> reconcile_terminal_result(current)
                expired?(current) -> expired_record(current)
                true -> pending_fun.(current)

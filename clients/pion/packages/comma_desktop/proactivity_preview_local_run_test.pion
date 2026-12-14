@@ -2038,6 +2038,7 @@ test "proactivity_card (PR-E): file card words, placement, substance and a Dismi
   let card = VisibleCard::{
     binding: w3c_card(focus, 1, 0),
     via: LaneFVia::T0A,
+    preview: false,
     dismiss_key: key,
     app_name: "Slack",
     mode: FileCardActionMode::Attach,
@@ -2046,6 +2047,7 @@ test "proactivity_card (PR-E): file card words, placement, substance and a Dismi
     last_key_at_ms: 0L,
     anchor_rect: r,
     placement: None,
+    moment: None,
     cancel_timer: None,
   }
   h.card = Some(card)

@@ -1,0 +1,251 @@
+// Unit tests for Browser Station Mesh (`mesh_web.pion`):
+// covers all 7 Effect::Mesh* / 6 Input::Mesh* paths via an injectable `WebMeshPort`,
+// WebSocket relay URL trust validation, URL/ticket scrubbing, unavailable port immediate fallback,
+// and cancel/uncarry/reset suppression.
+
+import "comma_core"
+
+fn sample_mesh_req() -> comma_core::MeshAskRequest {
+  comma_core::MeshAskRequest::{
+    link: "st-1@ws-1",
+    station: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    relays: ["https://relay.comma.surf"],
+    ips: [],
+    credential: "cred-1",
+    method: "GET",
+    path: "/overview",
+    headers: [("accept", "application/json")],
+    body: None,
+  }
+}
+
+fn recording_mesh_port(log : Array[String]) -> WebMeshPort {
+  WebMeshPort::{
+    open: fn(id : Int, key_hex : String, relays : Array[String], policy : String) -> Bool {
+      log.push("open:" + id.to_string() + ":" + key_hex.length().to_string() + ":" + relays.length().to_string() + ":" + policy)
+      true
+    },
+    ask: fn(id : Int, req : comma_core::MeshAskRequest, timeout_ms : Int) -> Bool {
+      log.push("ask:" + id.to_string() + ":" + req.link + ":" + req.method + ":" + req.path + ":" + timeout_ms.to_string())
+      true
+    },
+    stream: fn(id : Int, req : comma_core::MeshAskRequest, timeout_ms : Int) -> Bool {
+      log.push("stream:" + id.to_string() + ":" + req.link + ":" + req.path + ":" + timeout_ms.to_string())
+      true
+    },
+    cancel: fn(id : Int) {
+      log.push("cancel:" + id.to_string())
+    },
+    reset: fn() {
+      log.push("reset")
+    },
+    carry: fn(id : Int, url : String, _ticket : String) -> Bool {
+      log.push("carry:" + id.to_string() + ":" + url)
+      true
+    },
+    uncarry: fn(id : Int) {
+      log.push("uncarry:" + id.to_string())
+    },
+  }
+}
+
+fn unavailable_mesh_port() -> WebMeshPort {
+  WebMeshPort::{
+    open: fn(_id : Int, _key_hex : String, _relays : Array[String], _policy : String) -> Bool { false },
+    ask: fn(_id : Int, _req : comma_core::MeshAskRequest, _timeout_ms : Int) -> Bool { false },
+    stream: fn(_id : Int, _req : comma_core::MeshAskRequest, _timeout_ms : Int) -> Bool { false },
+    cancel: fn(_id : Int) { () },
+    reset: fn() { () },
+    carry: fn(_id : Int, _url : String, _ticket : String) -> Bool { false },
+    uncarry: fn(_id : Int) { () },
+  }
+}
+
+fn has_log(log : Array[String], needle : String) -> Bool {
+  for s in log {
+    if s == needle {
+      return true
+    }
+  }
+  false
+}
+
+test "mesh relay URL validation allows trusted wss and loopback dev ws, rejects untrusted" {
+  debug_assert(is_trusted_mesh_relay_url("wss://salix.comma.surf/v1/comma/station-relay"), "prod wss allowed")
+  debug_assert(is_trusted_mesh_relay_url("wss://salix-staging.comma.surf/v1/comma/station-relay"), "staging wss allowed")
+  debug_assert(is_trusted_mesh_relay_url("wss://custom.example.test/relay", api_origin="https://custom.example.test"), "api origin wss allowed")
+  debug_assert(is_trusted_mesh_relay_url("ws://127.0.0.1:9999/v1/comma/station-relay", page_origin="http://127.0.0.1:8080"), "loopback ws allowed on loopback page")
+  debug_assert(is_trusted_mesh_relay_url("ws://localhost:9999/relay", api_origin="http://127.0.0.1:4000"), "loopback ws allowed on loopback api")
+
+  debug_assert(!is_trusted_mesh_relay_url("ws://127.0.0.1:9999/v1/comma/station-relay", api_origin="https://salix-staging.comma.surf", page_origin="https://app-staging.comma.surf"), "loopback ws rejected on https staging")
+  debug_assert(!is_trusted_mesh_relay_url("wss://evil.example.com/v1/comma/station-relay", api_origin="https://salix-staging.comma.surf", page_origin="https://app-staging.comma.surf"), "evil wss rejected")
+  debug_assert(!is_trusted_mesh_relay_url("wss://salix.comma.surf@evil.example.com/relay"), "userinfo rejected")
+  debug_assert(!is_trusted_mesh_relay_url("http://salix.comma.surf/v1/comma/station-relay"), "http scheme rejected")
+  debug_assert(!is_trusted_mesh_relay_url("wss://salix.comma.surf/relay bad"), "whitespace rejected")
+  debug_assert(!is_trusted_mesh_relay_url(""), "empty rejected")
+}
+
+test "scrub_mesh_carry_error strips relay URL and ticket" {
+  let url = "wss://salix-staging.comma.surf/v1/comma/station-relay"
+  let ticket = "tk123.super_secret_token"
+  let scrubbed = scrub_mesh_carry_error("connect failed to " + url + "?ticket=" + ticket, url, ticket)
+  debug_assert(!scrubbed.contains(url), "url stripped")
+  debug_assert(!scrubbed.contains(ticket), "ticket stripped")
+  debug_assert(!scrubbed.contains("?ticket="), "ticket query stripped")
+}
+
+test "WebMeshState fails immediately without dangling state when port returns false" {
+  let st = WebMeshState::new(unavailable_mesh_port())
+  let req = sample_mesh_req()
+
+  match st.open(1, "", [], "default") {
+    Some(comma_core::Input::MeshOpened(1, Err(why))) => debug_assert(why == "unavailable", "open unavailable")
+    _ => debug_assert(false, "expected immediate MeshOpened Err")
+  }
+  match st.ask(2, req, 5000) {
+    Some(comma_core::Input::MeshDone(2, comma_core::MeshResult::MeshFailed(code, _))) => debug_assert(code == "unavailable", "ask unavailable")
+    _ => debug_assert(false, "expected immediate MeshDone unavailable for ask")
+  }
+  match st.stream(3, req, 5000) {
+    Some(comma_core::Input::MeshDone(3, comma_core::MeshResult::MeshFailed(code, _))) => debug_assert(code == "unavailable", "stream unavailable")
+    _ => debug_assert(false, "expected immediate MeshDone unavailable for stream")
+  }
+  match st.carry(4, "wss://salix-staging.comma.surf/v1/comma/station-relay", "tk.sec", "https://salix-staging.comma.surf", "https://app-staging.comma.surf") {
+    Some(comma_core::Input::MeshCarried(4, Err(why))) => debug_assert(why == "unavailable", "carry unavailable")
+    _ => debug_assert(false, "expected immediate MeshCarried unavailable")
+  }
+  // No inflight or carries left behind.
+  debug_assert(st.on_message("{\"kind\":\"done\",\"id\":2,\"result\":\"answered\",\"status\":200,\"headers\":[]}", None).is_none(), "no dangling ask")
+  debug_assert(st.on_message("{\"kind\":\"carried\",\"id\":4,\"ok\":true}", None).is_none(), "no dangling carry")
+}
+
+test "WebMeshState handles MeshOpen ok and unavailable" {
+  let log : Array[String] = []
+  let st = WebMeshState::new(recording_mesh_port(log))
+  debug_assert(st.open(1, "", ["https://relay.comma.surf"], "default").is_none(), "open dispatched")
+  debug_assert(log.length() == 1 && log[0] == "open:1:0:1:default", "open forwarded to port")
+
+  let ok_ev = st.on_message("{\"kind\":\"opened\",\"id\":1,\"ok\":true,\"node_id\":\"abcd\",\"key_hex\":\"0123\"}", None)
+  match ok_ev {
+    Some(comma_core::Input::MeshOpened(1, Ok((node, key)))) =>
+      debug_assert(node == "abcd" && key == "0123", "opened ok decoded")
+    _ => debug_assert(false, "expected MeshOpened Ok")
+  }
+
+  let err_ev = st.on_message("{\"kind\":\"opened\",\"id\":2,\"ok\":false,\"error\":\"unavailable\"}", None)
+  match err_ev {
+    Some(comma_core::Input::MeshOpened(2, Err(why))) =>
+      debug_assert(why == "unavailable", "opened err decoded")
+    _ => debug_assert(false, "expected MeshOpened Err")
+  }
+}
+
+test "WebMeshState handles MeshAsk answered, refused, and failed" {
+  let log : Array[String] = []
+  let st = WebMeshState::new(recording_mesh_port(log))
+  let req = sample_mesh_req()
+
+  debug_assert(st.ask(10, req, 15000).is_none(), "ask 10 dispatched")
+  let body = "{\"ok\":true}".to_bytes()
+  match st.on_message("{\"kind\":\"done\",\"id\":10,\"result\":\"answered\",\"status\":200,\"headers\":[[\"content-type\",\"application/json\"]]}", Some(body)) {
+    Some(comma_core::Input::MeshDone(10, comma_core::MeshResult::MeshAnswered(200, headers, bytes))) =>
+      debug_assert(headers.length() == 1 && headers[0].0 == "content-type" && bytes.length() == body.length(), "answered decoded")
+    _ => debug_assert(false, "expected MeshAnswered")
+  }
+  debug_assert(st.on_message("{\"kind\":\"done\",\"id\":10,\"result\":\"failed\",\"code\":\"timeout\",\"message\":\"late\"}", None).is_none(), "duplicate done ignored")
+
+  debug_assert(st.ask(11, req, 15000).is_none(), "ask 11 dispatched")
+  match st.on_message("{\"kind\":\"done\",\"id\":11,\"result\":\"refused\",\"code\":\"unauthorized\",\"message\":\"bad cred\"}", None) {
+    Some(comma_core::Input::MeshDone(11, comma_core::MeshResult::MeshRefused(code, msg))) =>
+      debug_assert(code == "unauthorized" && msg == "bad cred", "refused decoded")
+    _ => debug_assert(false, "expected MeshRefused")
+  }
+
+  debug_assert(st.ask(12, req, 15000).is_none(), "ask 12 dispatched")
+  match st.on_message("{\"kind\":\"done\",\"id\":12,\"result\":\"failed\",\"code\":\"unreachable\",\"message\":\"no route\"}", None) {
+    Some(comma_core::Input::MeshDone(12, comma_core::MeshResult::MeshFailed(code, msg))) =>
+      debug_assert(code == "unreachable" && msg == "no route", "failed decoded")
+    _ => debug_assert(false, "expected MeshFailed")
+  }
+}
+
+test "WebMeshState handles MeshStream head, chunk, done, cancel, and reset" {
+  let log : Array[String] = []
+  let st = WebMeshState::new(recording_mesh_port(log))
+  let req = sample_mesh_req()
+
+  debug_assert(st.stream(20, req, 15000).is_none(), "stream 20 dispatched")
+  match st.on_message("{\"kind\":\"head\",\"id\":20,\"status\":200,\"headers\":[[\"content-type\",\"text/event-stream\"]]}", None) {
+    Some(comma_core::Input::MeshHead(20, 200, headers)) =>
+      debug_assert(headers.length() == 1, "head decoded")
+    _ => debug_assert(false, "expected MeshHead")
+  }
+  let chunk = "data: hi\n\n".to_bytes()
+  match st.on_message("{\"kind\":\"chunk\",\"id\":20}", Some(chunk)) {
+    Some(comma_core::Input::MeshChunk(20, b)) =>
+      debug_assert(b.length() == chunk.length(), "chunk decoded")
+    _ => debug_assert(false, "expected MeshChunk")
+  }
+  match st.on_message("{\"kind\":\"done\",\"id\":20,\"result\":\"answered\",\"status\":200,\"headers\":[]}", None) {
+    Some(comma_core::Input::MeshDone(20, comma_core::MeshResult::MeshAnswered(200, _, _))) => ()
+    _ => debug_assert(false, "expected stream MeshDone")
+  }
+
+  // Cancel drops late stream events.
+  debug_assert(st.stream(21, req, 15000).is_none(), "stream 21 dispatched")
+  st.cancel(21)
+  debug_assert(st.on_message("{\"kind\":\"head\",\"id\":21,\"status\":200,\"headers\":[]}", None).is_none(), "late head dropped")
+  debug_assert(st.on_message("{\"kind\":\"chunk\",\"id\":21}", Some(chunk)).is_none(), "late chunk dropped")
+  debug_assert(st.on_message("{\"kind\":\"done\",\"id\":21,\"result\":\"failed\",\"code\":\"disconnected\",\"message\":\"x\"}", None).is_none(), "late done dropped")
+
+  // Reset clears inflight requests and carries.
+  debug_assert(st.ask(22, req, 15000).is_none(), "ask 22 dispatched")
+  debug_assert(st.carry(23, "wss://salix-staging.comma.surf/v1/comma/station-relay", "tk.sec", "https://salix-staging.comma.surf", "https://app-staging.comma.surf").is_none(), "carry 23 dispatched")
+  st.reset()
+  debug_assert(st.on_message("{\"kind\":\"done\",\"id\":22,\"result\":\"failed\",\"code\":\"disconnected\",\"message\":\"x\"}", None).is_none(), "post-reset done dropped")
+  debug_assert(st.on_message("{\"kind\":\"carried\",\"id\":23,\"ok\":true}", None).is_none(), "post-reset carried dropped")
+  debug_assert(has_log(log, "cancel:21"), "cancel called on port")
+  debug_assert(has_log(log, "reset"), "reset called on port")
+}
+
+test "WebMeshState handles MeshCarry, trimmed URL, untrusted rejection, error scrubbing, and MeshUncarry" {
+  let log : Array[String] = []
+  let st = WebMeshState::new(recording_mesh_port(log))
+
+  // Untrusted URL rejected immediately without calling port.carry.
+  match st.carry(30, "wss://evil.example.com/relay", "tk.sec", "https://salix-staging.comma.surf", "https://app-staging.comma.surf") {
+    Some(comma_core::Input::MeshCarried(30, Err(why))) =>
+      debug_assert(why == "untrusted_relay_url", "untrusted url rejected")
+    _ => debug_assert(false, "expected untrusted_relay_url")
+  }
+  debug_assert(log.length() == 0, "port.carry not invoked for untrusted url")
+
+  // Trusted URL (with surrounding spaces) is trimmed before forwarding, registers, then ends.
+  let url = "wss://salix-staging.comma.surf/v1/comma/station-relay"
+  debug_assert(st.carry(31, "  " + url + "  ", "tk1.secret1", "https://salix-staging.comma.surf", "https://app-staging.comma.surf").is_none(), "trusted carry dispatched")
+  debug_assert(log.length() == 1 && log[0] == "carry:31:" + url, "trimmed url forwarded to port.carry")
+  match st.on_message("{\"kind\":\"carried\",\"id\":31,\"ok\":true}", None) {
+    Some(comma_core::Input::MeshCarried(31, Ok(_))) => ()
+    _ => debug_assert(false, "expected MeshCarried Ok")
+  }
+  match st.on_message("{\"kind\":\"carry_ended\",\"id\":31}", None) {
+    Some(comma_core::Input::MeshCarryEnded(31)) => ()
+    _ => debug_assert(false, "expected MeshCarryEnded")
+  }
+  debug_assert(st.on_message("{\"kind\":\"carry_ended\",\"id\":31}", None).is_none(), "duplicate carry_ended ignored")
+
+  // Error message scrubs URL and ticket.
+  debug_assert(st.carry(32, url, "tk2.secret2", "https://salix-staging.comma.surf", "https://app-staging.comma.surf").is_none(), "carry 32 dispatched")
+  match st.on_message("{\"kind\":\"carried\",\"id\":32,\"ok\":false,\"error\":\"failed " + url + "?ticket=tk2.secret2\"}", None) {
+    Some(comma_core::Input::MeshCarried(32, Err(why))) =>
+      debug_assert(!why.contains(url) && !why.contains("tk2.secret2"), "carry error scrubbed")
+    _ => debug_assert(false, "expected MeshCarried Err")
+  }
+
+  // Uncarry suppresses subsequent MeshCarried and MeshCarryEnded.
+  debug_assert(st.carry(33, url, "tk3.secret3", "https://salix-staging.comma.surf", "https://app-staging.comma.surf").is_none(), "carry 33 dispatched")
+  st.uncarry(33)
+  debug_assert(has_log(log, "uncarry:33"), "uncarry called on port")
+  debug_assert(st.on_message("{\"kind\":\"carried\",\"id\":33,\"ok\":true}", None).is_none(), "post-uncarry carried suppressed")
+  debug_assert(st.on_message("{\"kind\":\"carry_ended\",\"id\":33}", None).is_none(), "post-uncarry carry_ended suppressed")
+}

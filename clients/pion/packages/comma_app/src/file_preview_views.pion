@@ -1,0 +1,855 @@
+// The structured previews of a file's bytes (FilePreviewChrome.tsx and the viewers that compose it): an archive's
+// tree (ArchiveFilePreview.tsx), a delimited table (CsvFilePreview.tsx over PreviewDataTable.tsx), a JSON document's
+// tree or its source and JSON Lines' table (JsonFilePreview.tsx). Each keeps its state by its file (`data_preview`), so
+// the panel's toolbar shows the actions it has now (Expand all, Collapse all, the view toggle) and the body follows
+// them; a notice over the body says what was left out, a message in its place says why there is nothing to show.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// --- State by file -----------------------------------------------------------------------------------------------
+
+///|
+/// What a structured preview of a file holds while it is open: an archive's folders and the ones closed; a JSON
+/// document's shape (0 source only, 1 a tree of a container, 2 a table of JSON Lines, 3 a tree of a primitive), the
+/// view shown (0 structured, 1 source), how deep the tree opens by default, and the branches opened or closed by hand.
+pub struct DataPreview {
+  folders : signals::Signal[Array[String]]
+  closed : signals::Signal[Array[String]]
+  shape : signals::Signal[Int]
+  view : signals::Signal[Int]
+  depth : signals::Signal[Int]
+  opened : signals::Signal[Array[(String, Bool)]]
+}
+
+let data_previews : signals::Ref[Map[String, DataPreview]] = signals::ref_new(Map::new())
+
+///|
+/// How deep a JSON tree opens by default (JsonFilePreview.tsx `defaultExpandDepth`), and as deep as it goes.
+pub let json_open_depth : Int = 2
+
+///|
+pub let json_open_all : Int = 1000000
+
+///|
+/// The preview state of the file `id` (made at its first ask, kept while the app runs).
+pub fn data_preview(id : String) -> DataPreview {
+  match data_previews.v.get(id) {
+    Some(d) => d
+    None => {
+      let d = DataPreview::{
+        folders: signals::signal([]),
+        closed: signals::signal([]),
+        shape: signals::signal(0),
+        view: signals::signal(0),
+        depth: signals::signal(json_open_depth),
+        opened: signals::signal([]),
+      }
+      data_previews.v.set(id, d)
+      d
+    }
+  }
+}
+
+///|
+/// File `id`'s preview state let go: the preview opened again starts as a first one does (JsonFilePreview.tsx resets
+/// its view, depth and branches for each file it is given; ArchiveFilePreview.tsx its closed folders).
+pub fn data_preview_reset(id : String) -> Unit {
+  data_previews.v.remove(id)
+}
+
+// (a JSON branch's open state: as opened or closed by hand, else open above the default depth)
+fn json_branch_open(d : DataPreview, path : String, depth : Int) -> Bool {
+  for o in d.opened.get() {
+    if o.0 == path {
+      return o.1
+    }
+  }
+  depth < d.depth.get()
+}
+
+fn set_if(s : signals::Signal[Int], v : Int) -> Unit {
+  if signals::untracked(fn() { s.get() }) != v {
+    s.set(v)
+  }
+}
+
+// --- Chrome ------------------------------------------------------------------------------------------------------
+
+///|
+/// What the preview leaves out, over its body (PreviewNotice: `items-start gap-sm border-b-0.5 border-secondary
+/// bg-primary px-xl py-sm text-xs text-tertiary`, a CircleInfoIcon 14 in fg-quaternary). The node.
+pub fn preview_notice_node(parent : view::View, words : () -> String) -> view::View {
+  parent.box(fn(n : view::View) -> Unit {
+    let _ = n.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_sm, comma_tokens::space_xl, comma_tokens::space_sm))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=words())) }))
+    let _ = n.box(fn(i : view::View) -> Unit {
+      let _ = i.height(view::Live::Is(Some(comma_tokens::type_mini.line))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).shrink(view::Live::Is(0.0))
+      let _ = comma_ui::icon_node(i, ic("CircleInfoIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().fg_quaternary })
+    })
+    let _ = words_node(n, words, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    let _ = n.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+    })
+  })
+}
+
+///|
+/// A state in the body's place (PreviewMessage: centered, `gap-sm p-xl`, a line of `text-sm text-secondary`):
+/// empty, failed, too large; `alert` says a failure. The node.
+pub fn preview_message_node(parent : view::View, words : String, alert~ : Bool = false) -> view::View {
+  parent.box(fn(b : view::View) -> Unit {
+    let _ = b.grow(view::Live::Is(1.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).says(view::Live::Is(Some(view::said(if alert { view::Role::Alert } else { view::Role::Status }, label=words))))
+    let _ = words_node(b, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+  })
+}
+
+///|
+/// The switch between a preview's views in the panel toolbar (PreviewViewToggle: a `rounded-md bg-quaternary p-xxs
+/// gap-xxs` track, `dark:bg-secondary`; each view a `size-6 rounded-sm` button, the one shown raised `bg-primary
+/// shadow-xs` (`dark:bg-quaternary`) in fg-primary, the rest fg-tertiary). `options`: each view's icon and name.
+pub fn preview_view_toggle_node(parent : view::View, label : String, options : Array[(String, String)], chosen : signals::Signal[Int]) -> view::View {
+  parent.box(fn(track : view::View) -> Unit {
+    let _ = track.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_md)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { let c = comma_ui::colors(); if comma_ui::is_dark() { c.bg_secondary } else { c.bg_quaternary } })).says(view::Live::Is(Some(view::said(view::Role::Group, label~))))
+    for i, o in options {
+      let at = i
+      let (icon, name) = o
+      let _ = headless::button(track, fn() { name }, fn(_v : view::View) { comma_ui::cause(fn() { chosen.set(at) }) }, fn(b : view::View, _h : headless::Button) -> Unit {
+        let on = fn() { chosen.get() == at }
+        let _ = b.width(view::Live::Is(Some(comma_ui::tw(6.0)))).height(view::Live::Is(Some(comma_ui::tw(6.0)))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_sm)).cursor(view::Live::Is(Some(view::Cursor::Hand)))
+        let _ = b.ground(view::Live::By(fn() { if on() { let c = comma_ui::colors(); if comma_ui::is_dark() { c.bg_quaternary } else { c.bg_primary } } else { 0L } }))
+        let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=name, pressed=on())) }))
+        let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); if on() { c.fg_primary } else { c.fg_tertiary } })
+        comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+      })
+    }
+  })
+}
+
+///|
+/// A structured preview's actions and view toggle in the panel's toolbar for `fl` (PreviewToolbarPortal): an archive's
+/// Expand all or Collapse all (whichever the tree needs next); a JSON tree's Expand all and Collapse all, then the
+/// Tree (or Table) / Source toggle. Nothing for the other kinds.
+pub fn data_preview_tools(parent : view::View, fl : comma_app_state::DriveFile) -> Unit {
+  let d = data_preview(fl.id)
+  let json = json_kind(fl.name)
+  if json > 0 {
+    json_tools(parent, d)
+    return
+  }
+  match preview_of(fl) {
+    comma_app_state::PreviewAs::AsArchive =>
+      parent.switch_by(fn() {
+        let all = d.folders.get()
+        if all.length() == 0 {
+          0
+        } else {
+          let closed = d.closed.get()
+          let mut any = false
+          for f in all {
+            if closed.contains(f) {
+              any = true
+              break
+            }
+          }
+          if any { 1 } else { 2 }
+        }
+      }, fn(slot : view::View, k : Int) -> Unit {
+        let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        if k == 1 {
+          let _ = comma_ui::shell_icon_button_node(slot, ic("ChevronsExpandVerticalIcon"), fn() { msg("file_preview_expand_all") }, fn() { comma_ui::cause(fn() { d.closed.set([]) }) })
+        } else if k == 2 {
+          let _ = comma_ui::shell_icon_button_node(slot, ic("ChevronsCollapseVerticalIcon"), fn() { msg("file_preview_collapse_all") }, fn() { comma_ui::cause(fn() { d.closed.set(signals::untracked(fn() { d.folders.get() }).copy()) }) })
+        }
+      })
+    _ => ()
+  }
+}
+
+///|
+/// Which JSON a file is by its name: 1 a document (`.json`), 2 JSON Lines (`.jsonl`, `.ndjson`), 0 neither.
+pub fn json_kind(name : String) -> Int {
+  let l = comma_app_state::ascii_lower(name)
+  if l.ends_with(".json") { 1 } else if l.ends_with(".jsonl") || l.ends_with(".ndjson") { 2 } else { 0 }
+}
+
+// (a JSON preview's toolbar: Expand all and Collapse all while the tree shows, then the view toggle)
+fn json_tools(parent : view::View, d : DataPreview) -> Unit {
+  parent.switch_by(fn() { (d.shape.get(), d.view.get()) }, fn(slot : view::View, k : (Int, Int)) -> Unit {
+    let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+    let (shape, shown) = k
+    if shape == 0 {
+      return
+    }
+    // (the tree's Expand all and Collapse all beside the toggle while the tree of a container shows; collapsing all
+    // keeps the root open, its first level the overview)
+    if shape == 1 && shown == 0 {
+      let _ = comma_ui::shell_icon_button_node(slot, ic("ChevronsExpandVerticalIcon"), fn() { msg("file_preview_expand_all") }, fn() {
+        comma_ui::cause(fn() {
+          d.depth.set(json_open_all)
+          d.opened.set([])
+        })
+      })
+      let _ = comma_ui::shell_icon_button_node(slot, ic("ChevronsCollapseVerticalIcon"), fn() { msg("file_preview_collapse_all") }, fn() {
+        comma_ui::cause(fn() {
+          d.depth.set(1)
+          d.opened.set([])
+        })
+      })
+    }
+    let table = shape == 2
+    let _ = preview_view_toggle_node(slot, msg("file_preview_view_mode"), [
+      (if table { "TableIcon" } else { "EyeIcon" }, if table { msg("file_preview_view_table") } else { msg("file_preview_view_tree") }),
+      ("CodeIcon", msg("file_preview_view_source")),
+    ], d.view)
+  })
+}
+
+// --- Archive -----------------------------------------------------------------------------------------------------
+
+// (`@sm` and `@md` of the tree's container: 24rem and 28rem)
+let archive_count_room : Double = 384.0
+
+let archive_date_room : Double = 448.0
+
+///|
+/// An archive's preview in `parent` from its bytes (ArchiveFilePreview.tsx): what was left out said over it, then its
+/// tree (folders first, each a press that opens or closes it, its guides under its ancestors' chevrons, its file count
+/// and the time as the room allows, sizes in a column at the end); a .gz of one file shows that file; an empty one
+/// says so; one too large or unread says why.
+pub fn archive_preview_node(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, data : Bytes) -> Unit {
+  let d = data_preview(fl.id)
+  match archive_read_all(data, fl.name) {
+    Err(ArchiveError::ArchiveTooLarge) => {
+      let _ = preview_message_node(parent, msg("file_preview_office_too_large", args=[("limit", "64")]), alert=true)
+      set_folders(d, [])
+    }
+    Err(ArchiveError::ArchiveUnread) => {
+      let _ = preview_message_node(parent, msg("file_preview_failed"), alert=true)
+      set_folders(d, [])
+    }
+    Ok(parsed) => {
+      let tree = archive_tree(parsed.entries)
+      let all = archive_folders(tree)
+      if signals::untracked(fn() { d.folders.get() }) != all {
+        d.folders.set(all)
+        d.closed.set(archive_closed_at_first(tree))
+      }
+      let zip = parsed.format == ArchiveFormat::FormatZip
+      let _ = parent.box(fn(ar : view::View) -> Unit {
+        let _ = ar.says(view::Live::Is(Some(view::said(view::Role::Group, label="file-preview-archive"))))
+        if parsed.truncated {
+          let _ = preview_notice_node(ar, fn() { msg("file_preview_archive_truncated", args=[("count", "\{parsed.entries.length()}")]) })
+        }
+        if tree.length() == 0 {
+          let _ = preview_message_node(ar, msg("file_preview_archive_empty"))
+        } else if parsed.format == ArchiveFormat::FormatGz && tree.length() == 1 && !tree[0].folder {
+          gzip_single_node(ar, tree[0])
+        } else {
+          archive_tree_node(ar, m, fl.name, tree, d, zip)
+        }
+      })
+    }
+  }
+}
+
+fn set_folders(d : DataPreview, all : Array[String]) -> Unit {
+  if signals::untracked(fn() { d.folders.get() }).length() != all.length() {
+    d.folders.set(all)
+  }
+}
+
+// (a .gz of one file: nothing to browse, so the file it holds (GzipSingleFile): its glyph 48, its name `text-sm
+// font-medium`, its size and time `text-xs text-tertiary`, then "Compressed file" `text-xs text-quaternary`)
+fn gzip_single_node(parent : view::View, n : ArchiveNode) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).says(view::Live::Is(Some(view::said(view::Role::Group, label=n.name))))
+    let _ = file_type_icon_node(b, n.name, size=comma_ui::tw(12.0))
+    let _ = b.box(fn(w : view::View) -> Unit {
+      let _ = w.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(w, fn() { n.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      let parts = [comma_app_state::size_label(n.size)]
+      let when = archive_stamp(n.modified, false, zh_now())
+      if when != "" {
+        parts.push(when)
+      }
+      let _ = words_node(w, fn() { parts.join(" · ") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+    })
+    let _ = words_node(b, fn() { msg("file_preview_archive_gzip_file") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
+  })
+}
+
+// (the tree: its visible rows as its folders are opened and closed (`px-md py-xs`), the file count and the time as its
+// room allows)
+fn archive_tree_node(parent : view::View, m : comma_app_state::AppModel, label : String, tree : Array[ArchiveNode], d : DataPreview, zip : Bool) -> Unit {
+  let _ = m
+  let _ = parent.box(fn(t : view::View) -> Unit {
+    let _ = t.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).says(view::Live::Is(Some(view::said(view::Role::Tree, label~))))
+    let _ = t.by_room(fn(held : view::View, room : view::Room) {
+      let wide = fn() { room.width() }
+      held.switch_by(fn() { d.closed.get() }, fn(list : view::View, closed : Array[String]) -> Unit {
+        let shut : Map[String, Bool] = Map::new()
+        for c in closed {
+          shut.set(c, true)
+        }
+        for r in archive_rows(tree, shut) {
+          archive_row_node(list, r, shut.contains(r.node.path), d, zip, wide)
+        }
+      })
+    })
+  })
+}
+
+// (a row (ArchiveTreeRowView): `h-7 gap-xs rounded-md pr-md text-sm text-primary`, `ps` md + xl per level, a
+// hairline guide under each ancestor's chevron (md × 2 + xl × level); a folder's chevron (16, fg-quaternary, turned
+// down when open), its folder glyph (fg-tertiary) and its file count `text-xs text-quaternary` from `@sm`; a file's
+// type glyph; then the time `w-36 text-right text-quaternary` from `@md` and the size `w-16 text-right text-tertiary`,
+// `text-xs tabular-nums`)
+fn archive_row_node(parent : view::View, r : ArchiveRow, closed : Bool, d : DataPreview, zip : Bool, wide : () -> Double) -> Unit {
+  let n = r.node
+  let body = fn(v : view::View) {
+    let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_ui::tw(7.0)))).radius(view::Live::Is(comma_tokens::radius_md)).padding(view::Live::Is((comma_tokens::space_md + comma_tokens::space_xl * r.depth.to_double(), 0.0, comma_tokens::space_md, 0.0)))
+    let hov = row_hovered(v)
+    let _ = v.ground(view::Live::By(fn() { if hov() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
+    for level in 0..<r.depth {
+      let at = comma_tokens::space_md * 2.0 + comma_tokens::space_xl * level.to_double()
+      let _ = v.box(fn(g : view::View) -> Unit {
+        let _ = g.over(view::Live::Is(true), edges=(Some(at), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+    }
+    let _ = v.box(fn(c : view::View) -> Unit {
+      let _ = c.width(view::Live::Is(Some(comma_ui::tw(4.0)))).height(view::Live::Is(Some(comma_ui::tw(4.0)))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      if n.folder {
+        let _ = comma_ui::icon_node(c, ic(if closed { "ChevronRightSmallIcon" } else { "ChevronDownSmallIcon" }), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
+      }
+    })
+    if n.folder {
+      let _ = comma_ui::icon_node(v, ic(if closed { "FolderIcon" } else { "FolderOpenIcon" }), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_tertiary })
+    } else {
+      let _ = file_type_icon_node(v, n.name, size=comma_ui::tw(4.0))
+    }
+    let _ = v.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = w.box(fn(nm : view::View) -> Unit {
+        let _ = nm.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(nm, fn() { n.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+      })
+      if n.folder {
+        w.show(fn() { wide() >= archive_count_room }, at_once=true, fn(s : view::View) -> Unit {
+          let _ = s.shrink(view::Live::Is(0.0))
+          let _ = words_node(s, fn() { msg("file_preview_archive_files", args=[("count", "\{n.file_count}")]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
+        })
+      }
+    })
+    let _ = v.box(fn(cols : view::View) -> Unit {
+      let _ = cols.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).shrink(view::Live::Is(0.0))
+      cols.show(fn() { wide() >= archive_date_room }, at_once=true, fn(s : view::View) -> Unit {
+        let _ = s.width(view::Live::Is(Some(comma_ui::tw(36.0)))).lines_up(view::Live::Is(Some(view::Along::End)))
+        let when = archive_stamp(n.modified, zip, zh_now())
+        let _ = words_node(s, fn() { when }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+      })
+      let _ = cols.box(fn(s : view::View) -> Unit {
+        let _ = s.width(view::Live::Is(Some(comma_ui::tw(16.0)))).lines_up(view::Live::Is(Some(view::Along::End)))
+        let _ = words_node(s, fn() { comma_app_state::size_label(n.size) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+      })
+    })
+  }
+  if n.folder {
+    let path = n.path
+    // (the row a tree item, open or closed; its press the button inside it)
+    let _ = parent.box(fn(item : view::View) -> Unit {
+    let _ = item.says(view::Live::Is(Some(view::said(view::Role::TreeItem, label=path, expanded=!closed))))
+    let _ = headless::button(item, fn() { path }, fn(_v : view::View) {
+      comma_ui::cause(fn() {
+        let now = signals::untracked(fn() { d.closed.get() })
+        let next : Array[String] = []
+        let mut had = false
+        for c in now {
+          if c == path {
+            had = true
+          } else {
+            next.push(c)
+          }
+        }
+        if !had {
+          next.push(path)
+        }
+        d.closed.set(next)
+      })
+    }, fn(v : view::View, _b : headless::Button) -> Unit {
+      body(v)
+      comma_ui::ring_node(v, ink=comma_ui::focus_ink_gray())
+    })
+    })
+  } else {
+    let _ = parent.box(fn(v : view::View) -> Unit {
+      body(v)
+      let _ = v.says(view::Live::Is(Some(view::said(view::Role::TreeItem, label=n.path))))
+    })
+  }
+}
+
+// --- Tables ------------------------------------------------------------------------------------------------------
+
+// (a cell's widest text: `max-width: calc(var(--spacing-10xl) * 4)`)
+let table_cell_max : Double = 512.0
+
+///|
+/// A parsed table in `parent` (PreviewDataTable.tsx, `.comma-csv-table`): it scrolls sideways, at least as wide as
+/// the panel; a row-number column (`#`, quiet, right-set, bg-secondary, its digits the largest number's), the header
+/// row (bg-secondary, `font-medium text-secondary`, a border-primary foot), columns at their estimated widths with the
+/// slack given to the fill column, numbers set to the right, a web or mail link in a cell drawn as one that opens in
+/// the browser; `text-xs`, each cell `px-md py-sm` with a 0.5px border-secondary right and foot, one line.
+pub fn data_table_node(parent : view::View, m : comma_app_state::AppModel, t : ParsedTable, label : String) -> Unit {
+  let fill = table_fill_column(t)
+  let digits = table_number_digits(t)
+  // (`calc(${digits}ch + md * 2 + xs)`: a digit about 0.6 of the size)
+  let number_w = digits.to_double() * comma_tokens::type_mini.size * 0.6 + comma_tokens::space_md * 2.0 + comma_tokens::space_xs
+  let mut total = number_w
+  for w in t.widths {
+    total += w
+  }
+  let _ = parent.box(fn(outer : view::View) -> Unit {
+    let _ = outer.says(view::Live::Is(Some(view::said(view::Role::Table, label~))))
+    let _ = outer.by_room(fn(held : view::View, room : view::Room) {
+      let _ = comma_ui::scroll_area_x_node(held, fn(s : view::View) {
+        let _ = s.box(fn(tb : view::View) -> Unit {
+          let _ = tb.min_width(view::Live::By(fn() { Some(if room.width() > total { room.width() } else { total }) }))
+          // (the rows, then the header row laid out first (`order(-1)`) but held last, so it is drawn over the rows
+          // that scroll under it as it is held at the top of the column that scrolls the preview (`thead th`:
+          // `position: sticky; top: 0`), its ground opaque bg-secondary)
+          for r in 0..<t.rows.length() {
+            table_row_node(tb, m, t, r, number_w, fill)
+          }
+          table_row_node(tb, m, t, -1, number_w, fill)
+        })
+      }, label="table-scroll:" + label)
+    })
+  })
+}
+
+// (a row: `r` -1 the header)
+fn table_row_node(parent : view::View, m : comma_app_state::AppModel, t : ParsedTable, r : Int, number_w : Double, fill : Int) -> Unit {
+  let head = r < 0
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Row, label=if head { "header" } else { "\{r + 1}" }))))
+    if head {
+      let _ = row.order(view::Live::Is(-1)).sticky(view::Live::Is(Some(0.0)))
+    }
+    let hov = if head { fn() { false } } else { row_hovered(row) }
+    // (the row number, or `#` over them)
+    table_cell(row, number_w, false, true, head, hov, fn(c : view::View) {
+      let _ = words_node(c, fn() { if head { "#" } else { "\{r + 1}" } }, comma_tokens::type_mini, fn() { if hov() { comma_ui::colors().text_secondary } else { comma_ui::colors().text_quaternary } }, max_lines=1)
+    }, end=true, rule=comma_ui::colors().border_primary, ground_of=fn() { if hov() { comma_ui::colors().bg_tertiary } else { comma_ui::colors().bg_secondary } })
+    for c in 0..<t.column_count {
+      let v = if head { t.headers[c] } else { t.rows[r][c] }
+      let numeric = t.numeric[c]
+      let w = if c < t.widths.length() { t.widths[c] } else { 72.0 }
+      table_cell(row, w, c == fill, numeric, head, hov, fn(cell : view::View) {
+        let url = !head && cell_url(v)
+        let shown = if url { v.trim(" \t\r\n").to_string() } else { v }
+        let ink = fn() { let k = comma_ui::colors(); if url { k.markdown_text_link } else if head { k.text_secondary } else { k.text_primary } }
+        if url {
+          let _ = headless::button(cell, fn() { shown }, fn(_v : view::View) { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(shown))) }, fn(b : view::View, _h : headless::Button) -> Unit {
+            let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).cursor(view::Live::Is(Some(view::Cursor::Hand))).says(view::Live::Is(Some(view::said(view::Role::Link, label=shown))))
+            let _ = words_node(b, fn() { shown }, comma_tokens::type_mini, ink, max_lines=1)
+          })
+        } else {
+          let _ = words_node(cell, fn() { shown }, comma_tokens::type_mini, ink, weight=if head { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1)
+        }
+      }, end=c == t.column_count - 1, rule=if head { comma_ui::colors().border_primary } else { comma_ui::colors().border_secondary }, ground_of=fn() { if head { comma_ui::colors().bg_secondary } else if hov() { comma_ui::colors().bg_secondary_hover } else { comma_ui::colors().bg_primary } })
+    }
+  })
+}
+
+// (a cell `w` wide (the fill column at least that, growing), its words set right where `right`, its right border unless
+// it is the row's last (the row numbers' in border-primary), its foot in `rule` (the header's border-primary))
+fn table_cell(row : view::View, w : Double, fills : Bool, right : Bool, head : Bool, hov : () -> Bool, draw : (view::View) -> Unit, end~ : Bool = false, rule~ : Int64 = 0L, ground_of~ : () -> Int64) -> Unit {
+  let _ = hov
+  let _ = head
+  let _ = row.box(fn(c : view::View) -> Unit {
+    let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(if right { view::Lies::End } else { view::Lies::Start })).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).clips(view::Live::Is(true))
+    if fills {
+      let _ = c.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(w)))
+    } else {
+      let _ = c.width(view::Live::Is(Some(w))).shrink(view::Live::Is(0.0))
+    }
+    let _ = c.ground(view::Live::By(ground_of))
+    let _ = c.box(fn(inner : view::View) -> Unit {
+      let _ = inner.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(table_cell_max)))
+      draw(inner)
+    })
+    let foot = rule
+    let _ = c.box(fn(b : view::View) -> Unit {
+      let _ = b.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { if foot != 0L { foot } else { comma_ui::colors().border_secondary } }))
+    })
+    if !end {
+      let _ = c.box(fn(b : view::View) -> Unit {
+        let _ = b.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+      })
+    }
+  })
+}
+
+///|
+/// What a cut table leaves out ("Showing the first 500 rows…"), over it (PreviewDataTableNotice); nothing where it
+/// shows all of the file.
+pub fn data_table_notice(parent : view::View, t : ParsedTable) -> Unit {
+  if !t.rows_cut && !t.columns_cut {
+    return
+  }
+  let words = if t.columns_cut {
+    msg("file_preview_csv_truncated", args=[("rows", "\{t.rows.length()}"), ("columns", "\{t.column_count}")])
+  } else {
+    msg("file_preview_csv_truncated_rows", args=[("rows", "\{t.rows.length()}")])
+  }
+  let _ = preview_notice_node(parent, fn() { words })
+}
+
+///|
+/// A delimited file's preview from its bytes (CsvFilePreview.tsx): its first 2 MB decoded, its delimiter found, the
+/// table with what was cut said over it; a file of no cells says it is empty.
+pub fn csv_preview_node(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, data : Bytes) -> Unit {
+  let cut = data.length() > data_preview_max
+  let text = decode_text_bytes(if cut { data.slice(0, data_preview_max) } else { data }, truncated=cut)
+  let t = csv_parse(text, delimiter=csv_delimiter(text, fl.name), truncated=cut)
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    if t.column_count == 0 {
+      let _ = preview_message_node(b, msg("file_preview_csv_empty"))
+      return
+    }
+    data_table_notice(b, t)
+    data_table_node(b, m, t, fl.name)
+  })
+}
+
+// --- JSON --------------------------------------------------------------------------------------------------------
+
+// (a hue the JSON tree takes from the source view's (`--comma-json-*`): `color-mix(in oklch, a share, b)`)
+fn oklch_mix(a : Int64, share : Double, b : Int64) -> Int64 {
+  let (l1, c1, h1) = comma_tokens::rgb_oklch(a)
+  let (l2, c2, h2) = comma_tokens::rgb_oklch(b)
+  // (an achromatic end takes the other's hue; the hue goes the shorter way round)
+  let ha = if c1 < 0.0001 { h2 } else { h1 }
+  let hb = if c2 < 0.0001 { h1 } else { h2 }
+  let mut dh = hb - ha
+  if dh > 180.0 {
+    dh -= 360.0
+  } else if dh < -180.0 {
+    dh += 360.0
+  }
+  let p = share
+  let h = ha + dh * (1.0 - p)
+  // (opaque: `oklch_rgb` gives no alpha)
+  comma_tokens::oklch_rgb(l1 * p + l2 * (1.0 - p), c1 * p + c2 * (1.0 - p), if h < 0.0 { h + 360.0 } else if h >= 360.0 { h - 360.0 } else { h }) | 0xFFL
+}
+
+///|
+/// The JSON tree's hues (`.comma-json-tree`): a gold key, a terracotta string, a teal number, a green boolean, a rose
+/// null, from the theme's utility colours so both themes keep their contrast.
+pub fn json_key_ink() -> Int64 {
+  let c = comma_ui::colors()
+  let warmth = if comma_ui::is_dark() { 0.85 } else { 0.70 }
+  oklch_mix(oklch_mix(c.utility_warning_700, warmth, c.utility_success_700), 0.8, c.text_secondary)
+}
+
+///|
+pub fn json_string_ink() -> Int64 {
+  let c = comma_ui::colors()
+  oklch_mix(c.utility_orange_700, 0.8, c.text_secondary)
+}
+
+///|
+pub fn json_number_ink() -> Int64 {
+  let c = comma_ui::colors()
+  oklch_mix(oklch_mix(c.utility_blue_700, 0.55, c.utility_success_700), 0.8, c.text_secondary)
+}
+
+///|
+pub fn json_boolean_ink() -> Int64 {
+  let c = comma_ui::colors()
+  oklch_mix(c.utility_success_700, 0.8, c.text_secondary)
+}
+
+///|
+pub fn json_null_ink() -> Int64 {
+  let c = comma_ui::colors()
+  oklch_mix(c.utility_pink_700, 0.55, c.text_tertiary)
+}
+
+///|
+/// How long a row's copy button shows its check (`copiedFeedbackMs`).
+pub let json_copied_ms : Double = 1500.0
+
+// (the runs of a row's line: its key (an index quiet, a key gold, unquoted) and `:`, then its value)
+fn json_line_runs(label : Option[JsonLabel], value : Option[JsonValue]) -> Array[text::Run] {
+  let runs : Array[text::Run] = []
+  let c = comma_ui::colors()
+  let punct = c.text_quaternary
+  match label {
+    Some(l) => {
+      if l.index {
+        runs.push(text::span(l.text, mono=true, color=c.text_quaternary))
+      } else {
+        let q = json_quoted(l.text)
+        runs.push(text::span(q.slice(1, q.length() - 1), mono=true, color=json_key_ink()))
+      }
+      runs.push(text::span(": ", mono=true, color=punct))
+    }
+    None => ()
+  }
+  match value {
+    Some(JsonValue::JNull) => runs.push(text::span("null", mono=true, color=json_null_ink()))
+    Some(JsonValue::JBool(b)) => runs.push(text::span(if b { "true" } else { "false" }, mono=true, color=json_boolean_ink()))
+    Some(JsonValue::JNum(n)) => runs.push(text::span(n, mono=true, color=json_number_ink()))
+    Some(JsonValue::JArr(_)) => runs.push(text::span("[]", mono=true, color=punct))
+    Some(JsonValue::JObj(_)) => runs.push(text::span("{}", mono=true, color=punct))
+    Some(JsonValue::JStr(s)) =>
+      if cell_url(s) {
+        runs.push(text::span("\"", mono=true, color=json_string_ink()))
+        runs.push(text::span(s, mono=true, color=json_string_ink(), underline=true, link=s.trim(" \t\r\n").to_string()))
+        runs.push(text::span("\"", mono=true, color=json_string_ink()))
+      } else {
+        runs.push(text::span(json_quoted(s), mono=true, color=json_string_ink()))
+      }
+    None => ()
+  }
+  runs
+}
+
+// (`text-xs` on the `text-sm` line: 12 on 20)
+let json_type : comma_tokens::TypeRole = comma_tokens::TypeRole::{ size: 12.0, line: 20.0, tracking: 0.0 }
+
+// (words in runs, one line, as written)
+fn json_runs_node(parent : view::View, runs : () -> Array[text::Run], weight~ : Int = comma_tokens::weight_regular) -> view::View {
+  parent.box(fn(w : view::View) -> Unit {
+    let _ = w.words_runs(view::Live::By(runs), look=comma_ui::words_in(json_type, weight~, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+  })
+}
+
+///|
+/// A JSON tree in `parent` (JsonTree): one row per line, each indented by a guide per ancestor under that ancestor's
+/// chevron; an open container's line a press that closes it and a closed one's that opens it (`{…}` and its count of
+/// keys or items); each line's value copied by its row's button (its check for `json_copied_ms`, said; a refused write
+/// said); the tree cut at `json_tree_max_rows` rows, said.
+pub fn json_tree_node(parent : view::View, m : comma_app_state::AppModel, root : JsonValue, d : DataPreview) -> Unit {
+  let copied = signals::signal("")
+  let copies = signals::ref_new(0)
+  parent.switch_by(fn() { (d.depth.get(), d.opened.get()) }, fn(slot : view::View, _k : (Int, Array[(String, Bool)])) -> Unit {
+    let (rows, capped) = json_tree_rows(root, fn(p : String, depth : Int) { signals::untracked(fn() { json_branch_open(d, p, depth) }) })
+    if capped {
+      let _ = preview_notice_node(slot, fn() { msg("file_preview_json_tree_capped", args=[("count", "\{json_tree_max_rows}")]) })
+    }
+    let _ = slot.box(fn(tree : view::View) -> Unit {
+      let _ = tree.padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, comma_tokens::space_md))).says(view::Live::Is(Some(view::said(view::Role::Tree, label="file-preview-json-tree"))))
+      let _ = comma_ui::scroll_area_x_node(tree, fn(s : view::View) {
+        let _ = s.box(fn(col : view::View) -> Unit {
+          for r in rows {
+            json_row_node(col, m, r, d, copied, copies)
+          }
+        })
+      }, label="json-tree-scroll")
+    })
+  })
+}
+
+// (a row (`.comma-json-row`): `px` lg and xl, bg-secondary-hover under the pointer)
+fn json_row_node(parent : view::View, m : comma_app_state::AppModel, r : JsonRow, d : DataPreview, copied : signals::Signal[String], copies : signals::Ref[Int]) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(None)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_xl, 0.0)))
+    let hov = row_hovered(row)
+    let _ = row.ground(view::Live::By(fn() { if hov() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
+    let depth = match r {
+      JsonRow::JsonOpen(_, dp, _, _, _, _) => dp
+      JsonRow::JsonLeaf(_, dp, _, _) => dp
+      JsonRow::JsonClose(_, dp, _) => dp
+    }
+    for _l in 0..<depth {
+      json_guide(row)
+    }
+    match r {
+      JsonRow::JsonClose(_, _, array) => {
+        json_chevron_slot(row, fn(_c : view::View) { () })
+        let _ = json_runs_node(row, fn() { [text::span(if array { "]" } else { "}" }, mono=true, color=comma_ui::colors().text_quaternary)] })
+      }
+      JsonRow::JsonLeaf(path, _, label, value) => {
+        json_chevron_slot(row, fn(_c : view::View) { () })
+        let _ = row.box(fn(line : view::View) -> Unit {
+          let _ = line.padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs))).says(view::Live::Is(Some(view::said(view::Role::TreeItem, label=json_row_label(label, value)))))
+          let _ = json_runs_node(line, fn() { json_line_runs(label, Some(value)) })
+        })
+        json_copy_button(row, m, path, label, value, hov, copied, copies)
+      }
+      JsonRow::JsonOpen(path, _, label, value, open, count) => {
+        let array = match value { JsonValue::JArr(_) => true; _ => false }
+        let p = path
+        let _ = row.box(fn(item : view::View) -> Unit {
+        let _ = item.says(view::Live::Is(Some(view::said(view::Role::TreeItem, label=json_row_label(label, value), expanded=open))))
+        let _ = headless::button(item, fn() { json_row_label(label, value) }, fn(_v : view::View) {
+          comma_ui::cause(fn() {
+            let now = signals::untracked(fn() { d.opened.get() })
+            let next : Array[(String, Bool)] = []
+            for o in now {
+              if o.0 != p {
+                next.push(o)
+              }
+            }
+            next.push((p, !open))
+            d.opened.set(next)
+          })
+        }, fn(b : view::View, _h : headless::Button) -> Unit {
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_xxs, comma_tokens::space_xs, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_xs)).cursor(view::Live::Is(Some(view::Cursor::Hand)))
+          let bh = row_hovered(b)
+          json_chevron_slot(b, fn(c : view::View) {
+            let _ = comma_ui::icon_node(c, ic(if open { "ChevronDownSmallIcon" } else { "ChevronRightSmallIcon" }), comma_tokens::space_lg, fn() { if bh() { comma_ui::colors().fg_secondary } else { comma_ui::colors().fg_quaternary } })
+          })
+          let _ = b.box(fn(words : view::View) -> Unit {
+            let _ = words.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = json_runs_node(words, fn() {
+              let runs = json_line_runs(label, None)
+              let punct = comma_ui::colors().text_quaternary
+              runs.push(text::span(if array { "[" } else { "{" }, mono=true, color=punct))
+              if !open {
+                runs.push(text::span("…" + (if array { "]" } else { "}" }), mono=true, color=punct))
+              }
+              runs
+            })
+            let _ = words_node(words, fn() { if array { msg("file_preview_json_items", args=[("count", "\{count}")]) } else { msg("file_preview_json_keys", args=[("count", "\{count}")]) } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
+          })
+          comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+        })
+        })
+        json_copy_button(row, m, path, label, value, hov, copied, copies)
+      }
+    }
+  })
+}
+
+// (a row's accessible name: its key or index and its value as it reads)
+fn json_row_label(label : Option[JsonLabel], value : JsonValue) -> String {
+  let head = match label {
+    Some(l) => (if l.index { "[" + l.text + "]" } else { l.text }) + ": "
+    None => ""
+  }
+  head + match value {
+    JsonValue::JArr(_) => "[…]"
+    JsonValue::JObj(_) => "{…}"
+    JsonValue::JStr(s) => json_quoted(s)
+    _ => json_copy_text(value)
+  }
+}
+
+// (an ancestor's guide (`.comma-json-guide`): xl wide, a default-width line down its middle in border-primary)
+fn json_guide(row : view::View) -> Unit {
+  let _ = row.box(fn(g : view::View) -> Unit {
+    let _ = g.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).lies_along(view::Live::Is(view::Lies::Middle)).row(view::Live::Is(true)).points(view::Live::Is(false))
+    let _ = g.box(fn(l : view::View) -> Unit {
+      let _ = l.width(view::Live::Is(Some(comma_tokens::border_width_default))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+  })
+}
+
+// (the chevron's slot (`.comma-json-chevron`): xl wide, its glyph lg in the middle)
+fn json_chevron_slot(row : view::View, draw : (view::View) -> Unit) -> Unit {
+  let _ = row.box(fn(c : view::View) -> Unit {
+    let _ = c.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    draw(c)
+  })
+}
+
+// (Copy value (`.comma-json-copy`): an xs tertiary-gray icon button, `ms-sm p-xxs`, seen with the pointer over its row
+// or while it shows its check; its name the row's key or index)
+fn json_copy_button(row : view::View, m : comma_app_state::AppModel, path : String, label : Option[JsonLabel], value : JsonValue, hov : () -> Bool, copied : signals::Signal[String], copies : signals::Ref[Int]) -> Unit {
+  let done = fn() { copied.get() == path }
+  let name = fn() {
+    if done() {
+      msg("file_preview_json_copied")
+    } else {
+      match label {
+        Some(l) => msg("file_preview_json_copy_value_of", args=[("key", if l.index { "[" + l.text + "]" } else { l.text })])
+        None => msg("file_preview_json_copy_value")
+      }
+    }
+  }
+  let _ = row.box(fn(slot : view::View) -> Unit {
+    let _ = slot.padding(view::Live::Is((comma_tokens::space_sm, 0.0, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).shrink(view::Live::Is(0.0))
+    // (seen with the pointer over its row or while it shows its check, pressable always, as `opacity: 0` is)
+    let seen = fn() { hov() || done() || ui::pointing() != ui::Pointing::Mouse }
+    let _ = headless::button(slot, name, fn(v : view::View) {
+      let n = copies.v + 1
+      copies.v = n
+      ui::clipboard_set(json_copy_text(value))
+      comma_ui::cause(fn() { copied.set(path) })
+      let _ = v.at_moment(v.cause_at() + json_copied_ms, fn() { if copies.v == n { copied.set("") } })
+      let _ = m
+    }, fn(b : view::View, _h : headless::Button) -> Unit {
+      let bh = row_hovered(b)
+      let _ = b.padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_sm)).cursor(view::Live::Is(Some(view::Cursor::Hand)))
+      let _ = b.ground(view::Live::By(fn() { if bh() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
+      b.switch_by(done, fn(i : view::View, on : Bool) -> Unit {
+        let _ = comma_ui::icon_node(i, ic(if on { "CheckIcon" } else { "CopyIcon" }), comma_ui::tw(4.0), fn() { comma_ui::alpha(comma_ui::colors().fg_quaternary, if seen() { 1.0 } else { 0.0 }) })
+      })
+      comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+    })
+  })
+}
+
+///|
+/// A JSON file's preview from its bytes (JsonFilePreview.tsx): `.json` as a tree (the whole file, 2 MB at most;
+/// larger, or no JSON, its source), `.jsonl` and `.ndjson` as a table where every record is an object, else as a tree
+/// of the records; the source (its first 256 KB, said where cut) whenever chosen in the toolbar.
+pub fn json_preview_node(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, data : Bytes, lines~ : Bool = false) -> Unit {
+  let d = data_preview(fl.id)
+  let cut = data.length() > data_preview_max
+  let head = if cut { data.slice(0, data_preview_max) } else { data }
+  let text = decode_text_bytes(head, truncated=cut)
+  let source_cut = cut || data.length() > json_source_max
+  let source = if data.length() > json_source_max { decode_text_bytes(data.slice(0, json_source_max), truncated=true) } else { text }
+  // (what it is: a tree's root, a table, or source only)
+  let mut root : Option[JsonValue] = None
+  let mut table : Option[ParsedTable] = None
+  if lines {
+    let parsed = json_lines_parse(text, truncated=cut)
+    if !parsed.invalid {
+      match parsed.table {
+        Some(t) => table = Some(t)
+        None => if parsed.records.length() > 0 { root = Some(JsonValue::JArr(parsed.records)) }
+      }
+    }
+  } else if !cut {
+    root = json_read(text)
+  }
+  let shape = match (table, root) {
+    (Some(_), _) => 2
+    (None, Some(JsonValue::JArr(xs))) => if xs.length() > 0 { 1 } else { 3 }
+    (None, Some(JsonValue::JObj(xs))) => if xs.length() > 0 { 1 } else { 3 }
+    (None, Some(_)) => 3
+    (None, None) => 0
+  }
+  set_if(d.shape, shape)
+  parent.switch_by(fn() { if shape == 0 { 1 } else { d.view.get() } }, fn(slot : view::View, shown : Int) -> Unit {
+    if shown == 1 {
+      if source_cut {
+        let _ = preview_notice_node(slot, fn() { msg("file_preview_text_truncated") })
+      }
+      let _ = slot.box(fn(src : view::View) -> Unit {
+        let _ = src.says(view::Live::Is(Some(view::said(view::Role::Group, label="file-preview-json-source"))))
+        let _ = code_block_node(src, "json", source, corner=comma_tokens::radius_xl, collapsible=false)
+      })
+      return
+    }
+    match (table, root) {
+      (Some(t), _) => {
+        data_table_notice(slot, t)
+        data_table_node(slot, m, t, fl.name)
+      }
+      (None, Some(r)) => json_tree_node(slot, m, r, d)
+      _ => ()
+    }
+  })
+}

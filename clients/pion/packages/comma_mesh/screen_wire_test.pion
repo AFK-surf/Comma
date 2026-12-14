@@ -1,0 +1,77 @@
+// A screen view's frames as `clients/packages/mesh/src/screen-wire.ts` writes and reads them.
+
+import "json"
+
+fn st_be8(v : Int64) -> Bytes {
+  let b = Bytes::new(8)
+  for i in 0..<8 {
+    b[i] = ((v >> (8 * (7 - i)).to_int64()) & 0xFFL).to_int().to_byte()
+  }
+  b
+}
+
+test "screen frames: a kind, a big-endian length and the payload, read back whole from pieces split anywhere" {
+  let video = screen_frame(SCREEN_VIDEO, Bytes::new(1).concat(st_be8(1234567890123L)).concat("nal".to_bytes()))
+  let state = screen_frame(SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true}".to_bytes())
+  debug_assert(video[0].to_int() == 2 && video[4].to_int() == 12, "kind 2, 9 + 3 bytes")
+  let all = video.concat(state)
+  for cut in 0..<all.length() {
+    let r = ScreenFrameReader::new()
+    let a = match r.push(all.slice(0, cut)) { Ok(fs) => fs; Err(_) => abort("first piece") }
+    let b = match r.push(all.slice(cut, all.length())) { Ok(fs) => fs; Err(_) => abort("second piece") }
+    let fs = a.copy()
+    for f in b {
+      fs.push(f)
+    }
+    debug_assert(fs.length() == 2 && fs[0].0 == SCREEN_VIDEO && fs[1].0 == SCREEN_STATE, "two frames at cut \{cut}")
+  }
+  match screen_event(SCREEN_VIDEO, video.slice(5, video.length())) {
+    Some(ScreenEvent::Video(key, ts, data)) => debug_assert(!key && ts == 1234567890123L && data.to_string() == "nal", "video read")
+    _ => abort("video")
+  }
+  match screen_event(SCREEN_STATE, state.slice(5, state.length())) {
+    Some(ScreenEvent::State(st)) => debug_assert(st.alive && st.control == Some(false) && st.switches && st.refused == "" && st.ended == "", "state read")
+    _ => abort("state")
+  }
+}
+
+test "screen frames: a config, a refusal and an end are read; a frame over the limit, a short video and other kinds are not" {
+  let cfg = "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"AQID\"}".to_bytes()
+  debug_assert(screen_event(SCREEN_CONFIG, cfg) == Some(ScreenEvent::Config(ScreenConfig::{ codec: "h264", width: 1600, height: 1000, description: "AQID" })), "config")
+  debug_assert(screen_event(SCREEN_CONFIG, "{\"codec\":\"h264\"}".to_bytes()) is None, "a config without its size")
+  match screen_event(SCREEN_STATE, "{\"control\":false,\"refused\":\"Only members who may drive this computer\",\"ended\":\"capture denied\",\"endedCode\":\"screen_refused\"}".to_bytes()) {
+    Some(ScreenEvent::State(st)) => debug_assert(st.refused.contains("may drive") && st.ended == "capture denied" && st.ended_code == "screen_refused" && !st.alive, "refusal and end")
+    _ => abort("refusal")
+  }
+  match screen_event(SCREEN_STATE, "{\"cursor\":{\"x\":0.25,\"y\":1,\"shape\":\"text\"}}".to_bytes()) {
+    Some(ScreenEvent::State(st)) => debug_assert(st.cursor == Some((0.25, 1.0, "text")), "the pointer where the picture leaves it out")
+    _ => abort("cursor")
+  }
+  match screen_event(SCREEN_STATE, "{\"cursor\":{\"x\":1.5,\"y\":0,\"shape\":\"default\"}}".to_bytes()) {
+    Some(ScreenEvent::State(st)) => debug_assert(st.cursor is None, "one off the picture is none")
+    _ => abort("cursor off")
+  }
+  debug_assert(screen_event(SCREEN_VIDEO, Bytes::new(8)) is None, "too short for a video frame")
+  debug_assert(screen_event(4, "x".to_bytes()) is None && screen_event(SCREEN_STATE, "[1]".to_bytes()) is None, "clipboard, a state not an object")
+  let big = Bytes::new(5)
+  big[0] = 2.to_byte()
+  big[1] = 0x02.to_byte()
+  big[2] = 0x00.to_byte()
+  big[3] = 0x00.to_byte()
+  big[4] = 0x01.to_byte()
+  debug_assert(ScreenFrameReader::new().push(big) is Err(_), "32 MiB + 1 is over")
+}
+
+test "screen frames: what the client writes: ack, keyframe, control, input, the ask and the view's path" {
+  let ack = screen_ack(1000L)
+  debug_assert(ack.length() == 13 && ack[0].to_int() == SCREEN_ACK && ack[4].to_int() == 8 && ack[11].to_int() == 0x03 && ack[12].to_int() == 0xE8, "ack 1000 µs")
+  let k = screen_keyframe()
+  debug_assert(k.length() == 5 && k[0].to_int() == SCREEN_KEYFRAME, "empty keyframe")
+  let c = screen_control(true)
+  debug_assert(c[0].to_int() == SCREEN_CONTROL && c.slice(5, c.length()).to_string() == "{\"control\":true}", "control")
+  let i = screen_input(json::Json::obj([("type", json::Json::Str("keydown")), ("code", json::Json::Str("KeyA"))]))
+  debug_assert(i[0].to_int() == SCREEN_INPUT && i.slice(5, i.length()).to_string() == "{\"type\":\"keydown\",\"code\":\"KeyA\"}", "input")
+  debug_assert(screen_ask(["h265", "h264"], false) == "{\"codecs\":[\"h265\",\"h264\"],\"control\":false}", "ask")
+  debug_assert(screen_view_path("display") == "/screens/display/view", "display")
+  debug_assert(screen_view_path("simulator:A1 B") == "/screens/simulator%3AA1%20B/view", "a device's id encoded")
+}

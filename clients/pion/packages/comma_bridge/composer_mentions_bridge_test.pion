@@ -56,3 +56,20 @@ test "mentions: the workspace's Tasks together reach the composer, so their chat
   b.act(comma_app_state::AppAction::TypeCode("424242"))
   debug_assert(b.model.is_together("t-together") && !b.model.is_together("t-q4"), "the Task together known, the others not: " + b.model.more.together.get().join(","))
 }
+
+test "P0 `/` Tools: computer and browser use, activated on each message, are still offered as Tools; another such skill is not" {
+  let hold = Hold::{ on: false }
+  let r = held_question(hold)
+  let m = r.b.model
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenSkills)))
+  let json = "{\"data\":[{\"skill_id\":\"computer-use\",\"name\":\"Computer Use\",\"location\":\"/.runtime/skills/computer-use/SKILL.md\",\"activation\":\"per-message\"},{\"skill_id\":\"browser-use\",\"name\":\"Browser Use\",\"location\":\"/.runtime/skills/browser-use/SKILL.md\",\"activation\":\"per-message\"},{\"skill_id\":\"standup\",\"name\":\"Standup\",\"location\":\"/skills/standup\",\"activation\":\"per-message\"},{\"skill_id\":\"release-notes\",\"name\":\"Release Notes\",\"location\":\"/skills/release-notes/SKILL.md\"}],\"has_more\":false,\"next_cursor\":null}"
+  debug_assert(r.app.host.respond("GET", "/v1/comma/workspaces/ws_demo/skills", 200, json), "the catalog read")
+  hold.on = false
+  r.app.settle()
+  let offered : Array[String] = []
+  for k in m.more.skills.get() {
+    offered.push(k.id)
+  }
+  debug_assert(offered == ["computer-use", "browser-use", "release-notes"], "the Tools kept, the miniskill not (old behavior: computer-use and browser-use dropped, the menu's Tools empty): " + offered.join(","))
+}

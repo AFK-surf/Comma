@@ -93,11 +93,15 @@ fn key_cell(r : view::View, col : Int, body : (view::View) -> Unit) -> Unit {
     let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_width(view::Live::Is(Some(0.0)))
     .padding(view::Live::Is((if col == 0 { comma_tokens::space_xs } else { comma_tokens::space_md }, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
     match col {
-      0 => { let _ = x.basis(view::Live::Is(Some(comma_ui::tw(48.0)))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(comma_ui::tw(30.0)))) }
+      // (a narrow window (the 960 one's content) shrinks it to its ellipsis before any column is cut: `tw(14)`)
+      0 => { let _ = x.basis(view::Live::Is(Some(comma_ui::tw(48.0)))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(comma_ui::tw(14.0)))) }
       1 => { let _ = x.basis(view::Live::Is(Some(comma_tokens::space_11xl))).shrink(view::Live::Is(0.0)) }
-      2 => { let _ = x.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)) }
-      // (`Last used` in its widest language, its date beneath)
-      3 | 4 | 5 => { let _ = x.width(view::Live::Is(Some(comma_ui::tw(22.0)))).shrink(view::Live::Is(0.0)) }
+      // (an auto-layout cell never narrower than what it holds (`max-width: 0` gives way to its min-content): the
+      // status's pill whole, `Disabled` in its padding, `tw(18)`, however narrow the table)
+      2 => { let _ = x.width(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(comma_ui::tw(18.0)))) }
+      // (`Last used` in its widest language, its date beneath; at a narrow window down to a date's own width (`Mar 21`
+      // in its padding, `tw(18)`), `whitespace-nowrap`)
+      3 | 4 | 5 => { let _ = x.basis(view::Live::Is(Some(comma_ui::tw(22.0)))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(comma_ui::tw(18.0)))) }
       // (the actions: the sm icon button (`size-9`) in its padding)
       _ => { let _ = x.width(view::Live::Is(Some(comma_ui::tw(9.0) + 2.0 * comma_tokens::space_md))).shrink(view::Live::Is(0.0)) }
     }
@@ -146,7 +150,7 @@ fn key_row(s : view::View, f : Frame, key : comma_app_state::InboundKey, held : 
     })
     key_cell(r, 0, fn(x : view::View) {
       x.switch_by(fn() { editing.get() }, fn(e : view::View, on : Bool) -> Unit {
-        let _ = e.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = e.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
         if on {
           let input = comma_ui::input_node(e, name, placeholder=msg("settings_inbound_api_name_placeholder"), label=msg("settings_inbound_api_rename"), size=comma_ui::ControlSize::ControlSm, submitted=fn(_s : String) { finish(true) })
           let _ = e.on_focused_key_first(fn(k : view::Key) -> Bool {
@@ -161,7 +165,8 @@ fn key_row(s : view::View, f : Frame, key : comma_app_state::InboundKey, held : 
           name.focus()
         } else {
           let _ = plain_button(e, fn() { key.name }, start, fn(b : view::View) {
-            let _ = b.min_width(view::Live::Is(Some(0.0)))
+            // (a name longer than its column ends in an ellipsis, never over the Key's)
+            let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             let _ = words_node(b, fn() { key.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
           }, disabled=fn() { held })
         }

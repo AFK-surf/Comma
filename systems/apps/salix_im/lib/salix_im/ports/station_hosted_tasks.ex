@@ -63,7 +63,13 @@ defmodule SalixIM.Ports.StationHostedTasks do
   @callback workspace_names(group_id :: String.t()) ::
               {:ok, %{String.t() => String.t()}} | {:error, term()}
 
-  @optional_callbacks workspace_names: 1, say: 7, read_file: 6
+  @doc """
+  Device IDs of unenrolled personal desktop computers whose station-hosted
+  Tasks are visible to `viewer_user_id` in `scope`.
+  """
+  @callback owned_device_ids(scope :: map(), viewer_user_id :: String.t() | nil) :: [String.t()]
+
+  @optional_callbacks workspace_names: 1, owned_device_ids: 2, say: 7, read_file: 6
 
   @doc "The Router's name for a station-hosted Task."
   def ref(station_id, thread), do: @prefix <> station_id <> ":" <> thread
@@ -111,6 +117,20 @@ defmodule SalixIM.Ports.StationHostedTasks do
         if function_exported?(module, :workspace_names, 1),
           do: module.workspace_names(group_id),
           else: {:ok, %{}}
+    end
+  end
+
+  def owned_device_ids(scope, viewer_user_id) do
+    case SystemsRuntime.get_env(:salix_im, :station_hosted_tasks_mod) do
+      nil ->
+        []
+
+      module ->
+        SystemsRuntime.Proc.ensure_loaded?(module)
+
+        if function_exported?(module, :owned_device_ids, 2),
+          do: module.owned_device_ids(scope, viewer_user_id),
+          else: []
     end
   end
 

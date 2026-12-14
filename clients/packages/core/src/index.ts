@@ -17,4 +17,5 @@ export type {
   StreamResponse,
 } from "./host.ts";
 export * from "./contract.ts";
+export * from "./personalImDigest.ts";
 export * from "./screen-postures.ts";

@@ -35,7 +35,7 @@ test "drive: the node's file stays listed while the core reads Task Files page b
   let m = nl_model()
   m.act(comma_app_state::AppAction::DriveLoaded(nl_core_spaces(), []))
   m.act(nl_still_loading())
-  let f = comma_app_state::DriveFile::{ id: "synch:comma-drive:notes.md", space: "comma-drive", path: [], name: "notes.md", folder: false, size: 5L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "" }
+  let f = comma_app_state::DriveFile::{ id: "synch:comma-drive:notes.md", space: "comma-drive", path: [], name: "notes.md", folder: false, size: 5L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" }
   m.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([nl_node_space()], [f], []))
   let t = page(m)
   t.run_for(400.0)

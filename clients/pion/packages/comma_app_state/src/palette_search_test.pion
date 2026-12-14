@@ -120,6 +120,42 @@ test "a hit opens its Task at the Message that matched: the find bar on the word
   debug_assert(back == [Effect::More(MoreCmd::SearchStep("c_weekly", 1))] && m.search_hit() == Some("m_7"), "the hit's Message shown")
 }
 
+// (the palette open on "bluebird", its hit chosen: c_weekly opened, its hit's Message m_7 the one to show)
+fn reveal_chosen(m : AppModel) -> Unit {
+  let _ = m.dispatch(AppAction::OpenPalette)
+  let _ = m.dispatch(AppAction::PaletteType("bluebird"))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(Some(PaletteFound::{ query: "bluebird", status: "ready", hits: [hit("c_weekly", "周报", "m_7")], files: [] })))))
+  let _ = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteHit("c_weekly")))
+  debug_assert(m.more.search_reveal.get() == "m_7", "the hit's Message to show")
+}
+
+test "a hit's Message is let go once the find moves on without it: other words, a step, another Task, a search that failed" {
+  let m = AppModel::new()
+  // (old behavior: each kept m_7, which then took the place of what the find showed after)
+  reveal_chosen(m)
+  let _ = m.dispatch(AppAction::More(MoreAct::SearchType("bluebirds")))
+  debug_assert(m.more.search_reveal.get() == "", "other words typed")
+  let back = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "bluebirds", hits: ["m_2", "m_7"], at: 0, status: "ready" })))))
+  debug_assert(back == [] && m.search_hit() == Some("m_2"), "their own first match shown, not stepped to m_7")
+  reveal_chosen(m)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "bluebird", hits: ["m_2", "m_7"], at: 0, status: "searching" })))))
+  debug_assert(m.more.search_reveal.get() == "m_7", "still searching: kept")
+  let _ = m.dispatch(AppAction::More(MoreAct::SearchMove(1)))
+  debug_assert(m.more.search_reveal.get() == "", "a match stepped to by hand")
+  reveal_chosen(m)
+  let _ = m.dispatch(AppAction::Navigate(Route::Home))
+  debug_assert(m.more.search_reveal.get() == "", "the Task left before the search answered")
+  reveal_chosen(m)
+  let _ = m.dispatch(AppAction::More(MoreAct::SearchOpen("c_other")))
+  debug_assert(m.more.search_reveal.get() == "", "the find opened on another Task")
+  reveal_chosen(m)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "bluebird", hits: [], at: -1, status: "error" })))))
+  debug_assert(m.more.search_reveal.get() == "", "the search failed")
+  let _ = m.dispatch(AppAction::More(MoreAct::SearchType("cardinal")))
+  let again = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "cardinal", hits: ["m_4", "m_7"], at: 0, status: "ready" })))))
+  debug_assert(again == [] && m.search_hit() == Some("m_4"), "a later search shows its own first match")
+}
+
 test "a found file opens its Task with the file in the Chat Sidebar's preview" {
   let m = AppModel::new()
   let _ = m.dispatch(AppAction::OpenPalette)

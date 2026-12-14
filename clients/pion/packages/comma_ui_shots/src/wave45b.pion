@@ -1,0 +1,207 @@
+// Wave 4.5B's pictures, every value made up: a reply's before and after compared on its card, its other picture shown
+// once, in its attachments (960), the viewer under
+// its divider (961) and as the pixels that differ (962); Share as Image (963); a text file's annotations in the Chat
+// Sidebar (964); Send to collaboration with its Tasks and the message's files (965) and with New collaboration in one of
+// two Team Workspaces (966); the `@` menu's Slack channels and direct messages as words are typed (967), behind the
+// Slack row (968), and Drive's failed read with Retry (969); D-03's Drive with this computer's node's files (990) and
+// P-51's Download all kept as one folder (991). Lines between W45B-NEW-BEGIN and W45B-NEW-END are this
+// wave's alone: the pictures before it are drawn without them.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "pixels"
+import "view"
+
+// (a screen's picture `w` × `h`: a page, its header bar, a card, and its button where `after` puts it)
+fn w45b_screen(w : Int, h : Int, after : Bool) -> Bytes {
+  let px = FixedArray::make(w * h * 4, b'\xFF')
+  let fill = fn(x0 : Int, y0 : Int, x1 : Int, y1 : Int, r : Int, g : Int, b : Int) {
+    for y in y0..<y1 {
+      for x in x0..<x1 {
+        if x >= 0 && x < w && y >= 0 && y < h {
+          let i = (y * w + x) * 4
+          px[i] = r.to_byte()
+          px[i + 1] = g.to_byte()
+          px[i + 2] = b.to_byte()
+          px[i + 3] = b'\xFF'
+        }
+      }
+    }
+  }
+  fill(0, 0, w, h, 246, 247, 249)
+  fill(0, 0, w, 56, 255, 255, 255)
+  fill(24, 20, 140, 36, 210, 212, 218)
+  fill(40, 96, w - 40, h - 40, 255, 255, 255)
+  fill(72, 128, 420, 148, 40, 42, 48)
+  fill(72, 164, 520, 176, 190, 194, 200)
+  fill(72, 188, 480, 200, 190, 194, 200)
+  if after {
+    fill(w - 300, 236, w - 72, 284, 32, 91, 255)
+    fill(w - 262, 254, w - 110, 266, 255, 255, 255)
+  } else {
+    fill(72, 300, 260, 340, 120, 124, 132)
+    fill(102, 314, 230, 326, 255, 255, 255)
+  }
+  pixels::png(w, h, px)
+}
+
+fn w45b_task(which : Int, w : Double, h : Double) -> comma_app_state::AppModel {
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "w45b-u1", from: "", at_ms: now - 300000L, parts: [comma_app_state::Part::Said("Move the checkout button above the fold and show me what changed.")] },
+    comma_app_state::Message::{ id: "w45b-a1", from: "Worker", at_ms: now - 240000L, parts: [comma_app_state::Part::Markdown("Moved **Checkout** to the top of the order summary and made it the primary action. Logs are clean and the visual check passed.\n\n![before](/artifacts/checkout-before.png) ![after](/artifacts/checkout.png)" + (if which == 960 { "\n\nThe summary panel as it reads now:\n\n![summary panel](/artifacts/summary.png)" } else { "" }))] },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), w~, h~, threads=[("t-smoke", msgs)])
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(now))
+  let f = fn(i : Int, name : String, size : Int64) { comma_app_state::ChatFile::{ message: "w45b-a1", index: i, name, mime: "image/png", kind: "image", path: "/artifacts/" + name, size, local: false, hosted: false } }
+  let files = [f(0, "checkout-before.png", 41574L), f(1, "checkout.png", 43930L)]
+  if which == 960 {
+    files.push(f(2, "summary.png", 28160L))
+  }
+  if which == 964 {
+    files.push(comma_app_state::ChatFile::{ message: "w45b-a1", index: 2, name: "release-notes.txt", mime: "text/plain", kind: "file", path: "/artifacts/release-notes.txt", size: 412L, local: false, hosted: false })
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles(files))))
+  for i in 0..<2 {
+    let png = w45b_screen(720, 450, i == 1)
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("att:w45b-a1:" + i.to_string(), comma_app_state::MediaState::MediaHere(png, "image/png")))))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(comma_app_state::path_media_key("/artifacts/" + (if i == 0 { "checkout-before.png" } else { "checkout.png" })), comma_app_state::MediaState::MediaHere(png, "image/png")))))
+  }
+  if which == 960 {
+    let png = w45b_screen(360, 220, true)
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("att:w45b-a1:2", comma_app_state::MediaState::MediaHere(png, "image/png")))))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(comma_app_state::path_media_key("/artifacts/summary.png"), comma_app_state::MediaState::MediaHere(png, "image/png")))))
+  }
+  m
+}
+
+fn wave45b_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  match which {
+    960 | 961 | 962 => {
+      let m = w45b_task(which, w, h)
+      comma_app::app_root(root, m)
+    }
+    // W45B-NEW-BEGIN
+    963 => {
+      let m = w45b_task(which, w, h)
+      comma_app::app_root(root, m)
+      match comma_app::share_payload_of("Moved Checkout to the top of the order summary and made it the primary action. Logs are clean and the visual check passed.", "Moved Checkout to the top of the order summary and made it the primary action.") {
+        Some(p) => comma_app::open_share_image(m, p, "Checkout redesign", comma_app_state::fixture_now_ms)
+        None => ()
+      }
+    }
+    // W45B-NEW-END
+    964 => {
+      let m = w45b_task(which, w, h)
+      let notes = "Release 2.0 notes\n\nDesktop: the Pion build replaces Electron on macOS and Windows.\nUpdater: delta patches come from R2; a failed patch falls back to the full package.\nKnown issue: the tray menu opens on the wrong display on some multi-monitor setups.\nRollback: keep 1.9 available for seven days."
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("att:w45b-a1:2", comma_app_state::MediaState::MediaHere(notes.to_bytes(), "text/plain")))))
+      // W45B-NEW-BEGIN
+      let at = notes.index_of("delta patches come from R2")
+      let at2 = notes.index_of("on the wrong display")
+      comma_app::set_artifact_notes("t-smoke|att:w45b-a1:2", [
+        comma_app::ArtifactNote::{ id: "n1", start: at, end: at + 26, quote: "delta patches come from R2", body: "Name the bucket and the retention." },
+        comma_app::ArtifactNote::{ id: "n2", start: at2, end: at2 + 20, quote: "on the wrong display", body: "Link the issue and say which builds." },
+      ])
+      // W45B-NEW-END
+      comma_app::app_root(root, m)
+      comma_app::preview_in_sidebar(m, "att:w45b-a1:2")
+    }
+    965 | 966 => {
+      let m = w45b_task(which, w, h)
+      if which == 966 {
+        let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+          comma_app_state::WorkspaceRef::{ id: "ws-lin", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+          comma_app_state::WorkspaceRef::{ id: "ws-acme", name: "Acme Engineering", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+          comma_app_state::WorkspaceRef::{ id: "ws-acme-design", name: "Acme Design", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+        ], "ws-lin")))
+        // (the Team Workspace's People as its Requests page reads them)
+        let person = fn(id : String, name : String) { comma_app_state::PersonRow::{ id, name, email: id + "@example.com", sends: None, receives: "", blocked: false, avatar: "" } }
+        let feed = m.settings_feed.get()
+        let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded({ ..feed, requests_pages: [("ws-acme", comma_app_state::RequestsPageView::{ workspace: Some("ws-acme"), people: Some([person("u-kai", "Kai Moreno"), person("u-mia", "Mia Chen"), person("u-ada", "Ada Park")]) })] })))
+      }
+      comma_app::app_root(root, m)
+      comma_app::open_send_to(m, "w45b-a1")
+      let targets = if which == 965 {
+        [
+          comma_app_state::CollabTarget::{ group: "g-launch", task: "c-launch", workspace: "ws-acme", title: "Checkout launch room", people: ["Kai Moreno", "Mia Chen", "Ada Park"], members: 3 },
+          comma_app_state::CollabTarget::{ group: "g-review", task: "c-review", workspace: "ws-acme", title: "Weekly design review", people: ["Lin Wu", "Mia Chen"], members: 2 },
+        ]
+      } else {
+        []
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Targets(targets))))
+    }
+    // (P-51: Drive's Download all kept as one folder: the panel's rows and the notice that shows the folder)
+    991 => {
+      let m = comma_app_state::AppModel::new(w~, h~)
+      let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+      let files = m.files.get().copy()
+      files.push(comma_app_state::DriveFile::{ id: "f-p51-a", space: "s-smoke", path: ["reports", "Family iOS Oct 2026"], name: "IMG_2041.HEIC", folder: false, size: 2412544L, modified_ms: comma_app_state::fixture_now_ms - 3600000L, versions: 1, kind: comma_app_state::FileKind::KindImage, body: "", mime: "" })
+      files.push(comma_app_state::DriveFile::{ id: "f-p51-b", space: "s-smoke", path: ["reports", "Family iOS Oct 2026", "Live"], name: "IMG_2041.MOV", folder: false, size: 9437184L, modified_ms: comma_app_state::fixture_now_ms - 3600000L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" })
+      let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), files))
+      let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+      let _ = m.dispatch(comma_app_state::AppAction::OpenDrivePath(["reports"]))
+      let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles(["f-q4", "f-p51-a", "f-p51-b"])))
+      let root_dir = "/Users/lin/Downloads/reports"
+      for t in m.ui.transfers.get() {
+        let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(t.id, comma_app_state::TransferStage::Moved(root_dir + "/" + t.name))))
+      }
+      m.say("", said="file_download_complete_title", detail=comma_app::msg("drive_download_all_complete", args=[("count", "3")]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-download-all", actions=[("file_download_reveal_in_finder", comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(root_dir))))])
+      comma_app::app_root(root, m)
+    }
+    _ => {
+      // (967–969 and 990: Home's composer, the `@` menu)
+      let m = comma_app_state::AppModel::new(w~, h~)
+      let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+      let rows = [
+        comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: "f-1", label: "launch-plan.md", detail: "Comma Drive / plans" },
+        comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: "f-2", label: "general-faq.md", detail: "Comma Drive / support" },
+      ]
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Mentions(rows))))
+      // W45B-NEW-BEGIN
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Slack(
+        [
+          comma_app_state::SlackChannelRow::{ id: "C01", name: "general", member: true, team: "T01" },
+          comma_app_state::SlackChannelRow::{ id: "C02", name: "launch-desk", member: true, team: "T01" },
+          comma_app_state::SlackChannelRow::{ id: "C03", name: "design-crit", member: false, team: "T01" },
+        ],
+        [
+          comma_app_state::SlackPersonRow::{ id: "U01", name: "Kai Moreno", handle: "kai", team: "T01", avatar: "" },
+          comma_app_state::SlackPersonRow::{ id: "U02", name: "Mia Chen", handle: "mia", team: "T01", avatar: "" },
+          comma_app_state::SlackPersonRow::{ id: "U03", name: "Genevieve Hart", handle: "gen", team: "T01", avatar: "" },
+        ],
+      ))))
+      if which == 969 {
+        let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MentionDrive(false, "Drive is unavailable."))))
+      }
+      // (D-03: this computer's node's files found too, said where each is, a page of them with more to come)
+      if which == 990 {
+        let more_rows = rows.copy()
+        for i in 1..<14 {
+          more_rows.push(comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: "f-n\{i}", label: "brief-" + (if i < 10 { "0" } else { "" }) + i.to_string() + ".md", detail: if i % 3 == 0 { "Lin's MacBook Pro" } else { "Lin's MacBook Pro / briefs / 2026" } })
+        }
+        let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Mentions(more_rows))))
+        let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MentionDriveMore(true))))
+      }
+      // W45B-NEW-END
+      comma_app::app_root(root, m)
+    }
+  }
+}
+
+fn wave45b_script(name : String) -> String {
+  let field = comma_app::msg("chat_composer_placeholder")
+  match name {
+    "96-wave45b-compare-swipe" => "tap " + comma_app::msg("chat_image_compare_open", args=[("title", "checkout-before.png, checkout.png")]) + "\nwait 600\ntap " + comma_app::msg("chat_image_compare_mode_swipe") + "\nwait 600"
+    "96-wave45b-compare-difference" => "tap " + comma_app::msg("chat_image_compare_open", args=[("title", "checkout-before.png, checkout.png")]) + "\nwait 600\ntap " + comma_app::msg("chat_image_compare_mode_difference") + "\nwait 800"
+    "96-wave45b-mention-slack" => "tap " + field + "\ntype @gen\nwait 800"
+    "96-wave45b-mention-slack-level" => "tap " + field + "\ntype @sl\nwait 500\ntap Slack\nwait 800"
+    "96-wave45b-mention-drive-retry" => "tap " + field + "\ntype @plan\nwait 800"
+    "97-d03-forward-picker" => "wait 600\ntap " + comma_app::msg("people_add_people") + "\nwait 600\ntap Kai Moreno\nwait 300\ntap Mia Chen\nwait 600"
+    "97-d03-mention-slack-dms" => "tap " + field + "\ntype @sl\nwait 500\ntap Slack\nwait 800"
+    "97-d03-mention-drive-page" => "tap " + field + "\ntype @brief\nwait 500\ntap " + comma_app::msg("chat_menu_drive_view_more") + "\nwait 800"
+    "97-p51-download-all-folder" => "wait 800"
+    _ => ""
+  }
+}

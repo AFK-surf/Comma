@@ -29,6 +29,7 @@ test "Drive journey: live space rename, folder/breadcrumb nav, Grid/List, all 5 
     versions: 0,
     kind: comma_app_state::FileKind::KindOther,
     body: "",
+    mime: "",
   })
   files.push(comma_app_state::DriveFile::{
     id: "f-guide-pdf",
@@ -41,6 +42,7 @@ test "Drive journey: live space rename, folder/breadcrumb nav, Grid/List, all 5 
     versions: 1,
     kind: comma_app_state::FileKind::KindPdf,
     body: "",
+    mime: "",
   })
   m.act(comma_app_state::AppAction::DriveLoaded(renamed_spaces, files))
   t.run_for(250.0)

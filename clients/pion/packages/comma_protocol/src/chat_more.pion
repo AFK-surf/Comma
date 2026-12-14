@@ -580,7 +580,7 @@ pub fn bounded_search_query(q : String) -> String {
 }
 
 // (the length of `s` in UTF-16 code units, as the server counts a span: a code point past U+FFFF two)
-fn utf16_length(s : String) -> Int {
+pub fn utf16_length(s : String) -> Int {
   let mut n = 0
   for i in 0..<s.length() {
     let b = s.code_unit_at(i)

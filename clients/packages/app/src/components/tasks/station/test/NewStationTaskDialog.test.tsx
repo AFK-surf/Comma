@@ -23,6 +23,7 @@ import {
 /** A user whose waits run on the fake clock. */
 const user = () => userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
 import { NewStationTaskDialog } from "../NewStationTaskDialog";
+import { readNewTaskChoice, updateNewTaskChoice } from "../newTaskChoice";
 
 afterEach(() => {
   act(() => toast.dismissAll());
@@ -676,7 +677,15 @@ it("holds the files until the machines are known, then sends them to the one rea
       name === "stations.upload"
         ? { name: "spec.pdf", path: "/uploads/spec.pdf", size: 4 }
         : name === "stations.profiles"
-          ? []
+          ? [
+              {
+                id: "claude",
+                name: "Claude",
+                runtimes: ["claude"],
+                model: "claude-sonnet-4-6",
+                models: ["claude-sonnet-4-6"],
+              },
+            ]
           : null,
   });
   renderDialog(core);
@@ -717,7 +726,15 @@ it("turns away a file over a station's 8 MB before reading it, and takes it in t
       name === "chat.uploadTaskFile"
         ? { name: "big.pdf", path, size: 8 * 1024 * 1024 + 1 }
         : name === "stations.profiles"
-          ? []
+          ? [
+              {
+                id: "claude",
+                name: "Claude",
+                runtimes: ["claude"],
+                model: "claude-sonnet-4-6",
+                models: ["claude-sonnet-4-6"],
+              },
+            ]
           : null,
   });
   renderDialog(core);
@@ -3783,4 +3800,229 @@ it("sends chosen thinking effort from the Model submenu for cloud and sandbox Ta
     model: { provider: "codex", model: "gpt-6-astra", effort: "high" },
     text: "patch the parser",
   });
+});
+
+it("falls back to Cloud computer without persisting when the auto-picked online station has no runnable profiles", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [station("st_empty", "MacBook", "online")],
+          }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name) => {
+      if (name === "stations.profiles") return [];
+      if (name === "chat.startTask") return { groupId: "g1", conversationId: "t1" };
+      return null;
+    },
+  });
+
+  renderDialog(core);
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
+    "Cloud computer"
+  );
+  // Auto-fallback must not persist to localStorage.
+  expect(readNewTaskChoice("w1")).toBeUndefined();
+
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "run in cloud"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  expect(core.sentTo("chat.startTask")).toHaveLength(1);
+});
+
+it("skips an auto-picked online station with no profiles and selects the next online station that has profiles", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [
+              station("st_empty", "MacBook", "online"),
+              station("st_ready", "Studio", "online"),
+            ],
+          }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name, params) => {
+      if (name === "stations.profiles") {
+        const st = (params as { station?: string } | undefined)?.station;
+        return st === "st_ready"
+          ? [
+              {
+                id: "claude",
+                name: "Claude",
+                runtimes: ["claude"],
+                model: "claude-sonnet-4-6",
+                models: ["claude-sonnet-4-6"],
+              },
+            ]
+          : [];
+      }
+      return null;
+    },
+  });
+
+  renderDialog(core);
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Studio");
+  expect(readNewTaskChoice("w1")).toBeUndefined();
+});
+
+it("does not bounce away when the user manually picks a local station with no profiles", async () => {
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [station("st_empty", "MacBook", "online")],
+          }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name) => (name === "stations.profiles" ? [] : null),
+  });
+
+  renderDialog(core);
+  await flush();
+  // Auto-picked fell back to Cloud computer.
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
+    "Cloud computer"
+  );
+
+  // User explicitly chooses the empty local station.
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitemradio", { name: /MacBook/ }));
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("MacBook");
+});
+
+it("preserves a remembered online local station even when it has no profiles", async () => {
+  updateNewTaskChoice("w1", { machine: "st_empty" });
+  const core = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [station("st_empty", "MacBook", "online")],
+          }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name) => (name === "stations.profiles" ? [] : null),
+  });
+
+  renderDialog(core);
+  await flush();
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("MacBook");
+});
+
+it("holds attachments while probing an auto-picked station and uploads once to the final fallback target", async () => {
+  // 1. Auto-picked station A delays and returns [] -> falls back to Cloud computer; 0 uploads to A, 1 to cloud.
+  let resolveA!: (value: unknown) => void;
+  const coreCloud = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [station("st_empty", "MacBook", "online")],
+          }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name) => {
+      if (name === "stations.profiles")
+        return new Promise((resolve) => {
+          resolveA = resolve;
+        });
+      if (name === "chat.uploadTaskFile")
+        return { name: "spec.pdf", path: "/uploads/spec.pdf", size: 4 };
+      if (name === "stations.upload")
+        return { name: "spec.pdf", path: "/uploads/spec.pdf", size: 4 };
+      return null;
+    },
+  });
+
+  renderDialog(coreCloud);
+  await flush();
+  await user().upload(fileInput(), spec());
+  await advance(50);
+  // Still probing st_empty: no upload sent yet.
+  expect(coreCloud.sentTo("stations.upload")).toEqual([]);
+  expect(coreCloud.sentTo("chat.uploadTaskFile")).toEqual([]);
+
+  resolveA([]);
+  await flush();
+  await advance(50);
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent(
+    "Cloud computer"
+  );
+  expect(coreCloud.sentTo("stations.upload")).toEqual([]);
+  expect(coreCloud.sentTo("chat.uploadTaskFile")).toHaveLength(1);
+  cleanup();
+
+  // 2. Auto-picked station A delays and returns [] -> advances to station B; 0 uploads to A, 1 to B.
+  let resolveA2!: (value: unknown) => void;
+  const coreNext = createScriptedCore({
+    values: (topic) =>
+      topic.topic === "stations"
+        ? {
+            workspace: "w1",
+            loading: false,
+            stations: [
+              station("st_empty", "MacBook", "online"),
+              station("st_ready", "Studio", "online"),
+            ],
+          }
+        : topic.topic === "models"
+          ? workspaceModels
+          : undefined,
+    calls: (name, params) => {
+      if (name === "stations.profiles") {
+        const st = (params as { station?: string } | undefined)?.station;
+        if (st === "st_empty")
+          return new Promise((resolve) => {
+            resolveA2 = resolve;
+          });
+        return [
+          {
+            id: "claude",
+            name: "Claude",
+            runtimes: ["claude"],
+            model: "claude-sonnet-4-6",
+            models: ["claude-sonnet-4-6"],
+          },
+        ];
+      }
+      if (name === "stations.upload")
+        return { name: "spec.pdf", path: "/uploads/spec.pdf", size: 4 };
+      return null;
+    },
+  });
+
+  renderDialog(coreNext);
+  await flush();
+  await user().upload(fileInput(), spec());
+  await advance(50);
+  expect(coreNext.sentTo("stations.upload")).toEqual([]);
+
+  resolveA2([]);
+  await flush();
+  await advance(50);
+  expect(screen.getByRole("button", { name: "Machine" })).toHaveTextContent("Studio");
+  expect(coreNext.sentTo("stations.upload")).toEqual([
+    { workspace: "w1", station: "st_ready", name: "spec.pdf", bytes: "JVBERg==" },
+  ]);
 });

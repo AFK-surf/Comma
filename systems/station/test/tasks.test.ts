@@ -1468,3 +1468,325 @@ test("a Session running a Task of another station posts files: given first a par
   );
   await s.close();
 });
+
+test("station notices tag task.post with station_notice (stopped or true) while keeping turn_failed and cannot_start unchanged", async () => {
+  const b = new Rig();
+  const tasks = new Tasks(b.hub, () => null);
+  b.hub.setTasks(tasks);
+  const posted: Json[] = [];
+  let seq = 10;
+  tasks.attachHost("salix", async (request: Json): Promise<Json> => {
+    if (request.method === "task.post") {
+      posted.push(request);
+      return { seq: ++seq };
+    }
+    return {};
+  });
+
+  // 1. Running stop (aborted) -> station_notice: "stopped"
+  const { session: runningSession } = await tasks.handle("salix", {
+    method: "task.invite",
+    task: "cnv_stop_run",
+    start: { requester: "ann@example.com", runtime: "claude" },
+  });
+  await tasks.handle("salix", {
+    method: "task.put",
+    task: "cnv_stop_run",
+    messages: [{ seq: 1, author: { kind: "person", id: "ann@example.com" }, text: "run it", declared: null, at: 0 }],
+    through: 1,
+  });
+  await settle();
+  await b.hub.stop(runningSession);
+  b.claude.last().end({ kind: "aborted" });
+  await settle();
+  const runningStop = posted.find((p) => p.task === "cnv_stop_run");
+  assert.ok(runningStop, "running stop notice was not posted");
+  assert.equal(runningStop.station_notice, "stopped");
+  assert.equal(runningStop.turn_failed, undefined);
+  assert.equal(runningStop.cannot_start, undefined);
+
+  // 2. Waiting stop (stopWaiting) -> station_notice: "stopped"
+  const { session: waitingSession } = await tasks.handle("salix", {
+    method: "task.invite",
+    task: "cnv_stop_wait",
+    start: { requester: "ann@example.com", runtime: "claude" },
+  });
+  await tasks.handle("salix", {
+    method: "task.put",
+    task: "cnv_stop_wait",
+    messages: [{ seq: 1, author: { kind: "person", id: "ann@example.com" }, text: "wait on it", declared: null, at: 0 }],
+    through: 1,
+  });
+  await settle();
+  await b.call(waitingSession, "chat_state", {
+    kind: "waiting",
+    for: "job",
+    seconds: 60,
+  });
+  b.claude.last().end({ kind: "completed" });
+  await settle();
+  await b.hub.stop(waitingSession);
+  await settle();
+  const waitingStop = posted.filter((p) => p.task === "cnv_stop_wait").at(-1);
+  assert.ok(waitingStop, "waiting stop notice was not posted");
+  assert.equal(waitingStop.station_notice, "stopped");
+  assert.equal(waitingStop.turn_failed, undefined);
+  assert.equal(waitingStop.cannot_start, undefined);
+
+  // 3. Generic hub.notice -> station_notice: true
+  await b.hub.notice(runningSession, "repository checkout failed");
+  await settle();
+  const genericNotice = posted.filter((p) => p.task === "cnv_stop_run").at(-1);
+  assert.ok(genericNotice, "generic station notice was not posted");
+  assert.equal(genericNotice.station_notice, true);
+  assert.equal(genericNotice.turn_failed, undefined);
+  assert.equal(genericNotice.cannot_start, undefined);
+
+  // 4. turn_failed payload stays unchanged (no station_notice)
+  const { session: failedSession } = await tasks.handle("salix", {
+    method: "task.invite",
+    task: "cnv_turn_fail",
+    start: { requester: "ann@example.com", runtime: "claude" },
+  });
+  await tasks.handle("salix", {
+    method: "task.put",
+    task: "cnv_turn_fail",
+    messages: [{ seq: 1, author: { kind: "person", id: "ann@example.com" }, text: "fail it", declared: null, at: 0 }],
+    through: 1,
+  });
+  await settle();
+  b.claude.last().end({ kind: "failed", reason: "exited", message: "boom" });
+  await settle();
+  const turnFail = posted.find((p) => p.task === "cnv_turn_fail");
+  assert.ok(turnFail, "turn_failed was not posted");
+  assert.equal(turnFail.session, failedSession);
+  assert.equal(turnFail.turn_failed, "exited");
+  assert.equal(turnFail.station_notice, undefined);
+
+  await b.close();
+});
+
+test("task.status stays running through stopWaiting, abort, and failed settling windows and reports last_turn_outcome across warm and cold reads", async (t) => {
+  const defer = <T = void>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  // 1. stopWaiting: stopJobs hang + notice hang (and failure) -> running throughout, then idle + aborted (warm & cold)
+  const b1 = new Rig();
+  t.after(() => b1.close());
+  const tasks1 = new Tasks(b1.hub, () => null);
+  b1.hub.setTasks(tasks1);
+  const stopJobsStarted = defer();
+  const stopJobsRelease = defer();
+  const noticeStarted = defer();
+  const noticeRelease = defer();
+  let failStopNotice = false;
+  tasks1.attachHost("salix", async (request: Json): Promise<Json> => {
+    if (request.method === "task.hello") return {};
+    if (request.method === "task.post" && request.station_notice === "stopped") {
+      noticeStarted.resolve();
+      await noticeRelease.promise;
+      if (failStopNotice) throw new Error("network dropped");
+    }
+    return { seq: 9 };
+  });
+  b1.hub.setJobs({
+    stop: async () => {
+      stopJobsStarted.resolve();
+      await stopJobsRelease.promise;
+    },
+  } as any);
+
+  const { session: waitSession } = await tasks1.handle("salix", {
+    method: "task.invite",
+    task: "cnv_wait_settle",
+    start: { requester: "ann@example.com", runtime: "claude" },
+  });
+  await tasks1.handle("salix", {
+    method: "task.put",
+    task: "cnv_wait_settle",
+    messages: [{ seq: 1, author: { kind: "person", id: "ann@example.com" }, text: "wait job", declared: null, at: 0 }],
+    through: 1,
+  });
+  await settle();
+  b1.store.insertJob({
+    id: "job_wait_1",
+    sessionKey: waitSession,
+    name: "watch",
+    command: "sleep 60",
+    cwd: "/tmp",
+    port: null,
+    token: "",
+    state: "running",
+    pgid: 123,
+    exitCode: null,
+    startedAt: 0,
+    endedAt: null,
+    restarts: 0,
+    log: "/tmp/job.log",
+    watch: true,
+  });
+  await b1.call(waitSession, "chat_state", { kind: "waiting", for: "job", seconds: 60 });
+  b1.claude.last().end({ kind: "completed" });
+  await settle();
+  const waitingStatus = await tasks1.handle("salix", { method: "task.status", task: "cnv_wait_settle", all: true });
+  assert.equal(waitingStatus.state, "waiting");
+  assert.equal(waitingStatus.last_turn_outcome, null);
+
+  // Cold check while declared === "waiting" must return null, never "completed".
+  const { turnStatusOutcome } = await import("../src/sessions/actor.ts");
+  assert.equal(turnStatusOutcome(b1.store.lastTurn(waitSession)), null);
+
+  failStopNotice = true;
+  const stopPromise = b1.hub.stop(waitSession);
+  await stopJobsStarted.promise;
+  const duringStopJobs = await tasks1.handle("salix", { method: "task.status", task: "cnv_wait_settle", all: true });
+  assert.equal(duringStopJobs.state, "running", "must stay running while stopJobs is in flight");
+
+  stopJobsRelease.resolve();
+  await noticeStarted.promise;
+  const duringNotice = await tasks1.handle("salix", { method: "task.status", task: "cnv_wait_settle", all: true });
+  assert.equal(duringNotice.state, "running", "must stay running while stopped notice is in flight");
+
+  noticeRelease.resolve();
+  await stopPromise;
+  await settle();
+  const afterStopWait = await tasks1.handle("salix", { method: "task.status", task: "cnv_wait_settle", all: true });
+  assert.equal(afterStopWait.state, "idle");
+  assert.equal(afterStopWait.last_turn_outcome, "aborted");
+  // Simulate cold restart (no actor in hub): SQLite still reports aborted.
+  (b1.hub as any).actors.delete(waitSession);
+  assert.equal(b1.hub.sessionStatus(waitSession).last_turn_outcome, "aborted");
+
+  // 2. Running abort & running failed(exited) during notice hang -> running, then idle + aborted/failed
+  const b2 = new Rig({ maxNudges: 0 });
+  t.after(() => b2.close());
+  const tasks2 = new Tasks(b2.hub, () => null);
+  b2.hub.setTasks(tasks2);
+  let abortNoticeStarted = defer();
+  let abortNoticeRelease = defer();
+  let failNoticeStarted = defer();
+  let failNoticeRelease = defer();
+  tasks2.attachHost("salix", async (request: Json): Promise<Json> => {
+    if (request.method === "task.hello") return {};
+    if (request.method === "task.post" && request.station_notice === "stopped") {
+      abortNoticeStarted.resolve();
+      await abortNoticeRelease.promise;
+    }
+    if (request.method === "task.post" && request.turn_failed === "exited") {
+      failNoticeStarted.resolve();
+      await failNoticeRelease.promise;
+    }
+    return { seq: 9 };
+  });
+
+  const { session: abortSession } = await tasks2.handle("salix", {
+    method: "task.invite",
+    task: "cnv_abort_settle",
+    start: { requester: "ann@example.com", runtime: "claude" },
+  });
+  await tasks2.handle("salix", {
+    method: "task.put",
+    task: "cnv_abort_settle",
+    messages: [{ seq: 1, author: { kind: "person", id: "ann@example.com" }, text: "run abort", declared: null, at: 0 }],
+    through: 1,
+  });
+  await settle();
+  await b2.hub.stop(abortSession);
+  b2.claude.last().end({ kind: "aborted" });
+  await abortNoticeStarted.promise;
+  assert.equal((await tasks2.handle("salix", { method: "task.status", task: "cnv_abort_settle", all: true })).state, "running");
+  abortNoticeRelease.resolve();
+  await settle();
+  const afterAbort = await tasks2.handle("salix", { method: "task.status", task: "cnv_abort_settle", all: true });
+  assert.equal(afterAbort.state, "idle");
+  assert.equal(afterAbort.last_turn_outcome, "aborted");
+
+  const { session: failSession } = await tasks2.handle("salix", {
+    method: "task.invite",
+    task: "cnv_fail_settle",
+    start: { requester: "ann@example.com", runtime: "claude" },
+  });
+  await tasks2.handle("salix", {
+    method: "task.put",
+    task: "cnv_fail_settle",
+    messages: [{ seq: 1, author: { kind: "person", id: "ann@example.com" }, text: "run fail", declared: null, at: 0 }],
+    through: 1,
+  });
+  await settle();
+  b2.claude.last().end({ kind: "failed", reason: "exited", message: "boom" });
+  await failNoticeStarted.promise;
+  assert.equal((await tasks2.handle("salix", { method: "task.status", task: "cnv_fail_settle", all: true })).state, "running");
+  failNoticeRelease.resolve();
+  await settle();
+  const afterFail = await tasks2.handle("salix", { method: "task.status", task: "cnv_fail_settle", all: true });
+  assert.equal(afterFail.state, "idle");
+  assert.equal(afterFail.last_turn_outcome, "failed");
+
+  // 3. no_result (maxNudges: 0) -> idle + failed (warm & cold)
+  const { session: noResultSession } = await tasks2.handle("salix", {
+    method: "task.invite",
+    task: "cnv_no_result",
+    start: { requester: "ann@example.com", runtime: "claude" },
+  });
+  await tasks2.handle("salix", {
+    method: "task.put",
+    task: "cnv_no_result",
+    messages: [{ seq: 1, author: { kind: "person", id: "ann@example.com" }, text: "no state", declared: null, at: 0 }],
+    through: 1,
+  });
+  await settle();
+  b2.claude.last().end({ kind: "completed" });
+  await settle();
+  const afterNoResult = await tasks2.handle("salix", { method: "task.status", task: "cnv_no_result", all: true });
+  assert.equal(afterNoResult.state, "idle");
+  assert.equal(afterNoResult.last_turn_outcome, "failed");
+  (b2.hub as any).actors.delete(noResultSession);
+  assert.equal(b2.hub.sessionStatus(noResultSession).last_turn_outcome, "failed");
+
+  // 4. Normal completion (all_done and need_help) -> idle + completed
+  const { session: doneSession } = await tasks2.handle("salix", {
+    method: "task.invite",
+    task: "cnv_done",
+    start: { requester: "ann@example.com", runtime: "claude" },
+  });
+  await tasks2.handle("salix", {
+    method: "task.put",
+    task: "cnv_done",
+    messages: [{ seq: 1, author: { kind: "person", id: "ann@example.com" }, text: "finish", declared: null, at: 0 }],
+    through: 1,
+  });
+  await settle();
+  await b2.call(doneSession, "chat_state", { kind: "all_done", done: "replied with final answer 12" });
+  b2.claude.last().end({ kind: "completed" });
+  await settle();
+  const afterDone = await tasks2.handle("salix", { method: "task.status", task: "cnv_done", all: true });
+  assert.equal(afterDone.state, "idle");
+  assert.equal(afterDone.last_turn_outcome, "completed");
+
+  await tasks2.handle("salix", {
+    method: "task.put",
+    task: "cnv_done",
+    messages: [{ seq: 2, author: { kind: "person", id: "ann@example.com" }, text: "need input", declared: null, at: 0 }],
+    through: 2,
+  });
+  await settle();
+  const doneThread = threadOf(b2, doneSession);
+  await b2.call(doneSession, "chat_post", {
+    to: threadAddress(doneThread.channel, doneThread.threadTs),
+    text: "Should I proceed with option A?",
+    kind: "need_human",
+    need: "confirm whether to proceed with option A",
+  });
+  b2.claude.last().end({ kind: "completed" });
+  await settle();
+  const afterNeedHelp = await tasks2.handle("salix", { method: "task.status", task: "cnv_done", all: true });
+  assert.equal(afterNeedHelp.state, "idle");
+  assert.equal(afterNeedHelp.last_turn_outcome, "completed");
+});

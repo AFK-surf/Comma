@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, statSync,
 import { join } from "node:path";
 import { claudeOAuthToken, RefreshLock } from "../src/accounts/oauth.ts";
 import { URLS } from "../src/accounts/profiles.ts";
-import { at, claudeUsage, claudeWithRefresh, codexQuota, codexUsage, codexWindows, windowLabel } from "../src/accounts/quota.ts";
+import { at, claudeUsage, claudeWithRefresh, codexQuota, codexUsage, codexWindows, resetClaudeGroveCache, windowLabel } from "../src/accounts/quota.ts";
 import { provider, script, temp, until } from "./accounts-fakes.ts";
 
 describe("allowances and renewing", { concurrency: true }, () => {
@@ -86,6 +86,9 @@ describe("allowances and renewing", { concurrency: true }, () => {
       if (asked.method === "POST") {
         return { status, delayMs: 50, body: { access_token: "new", refresh_token: "refresh-new", expires_in: 28800, refresh_token_expires_in: 86400, scope: "user:profile user:inference" } };
       }
+      if (asked.url === "/api/oauth/account/settings" && asked.headers.authorization === "Bearer new") {
+        return { status: 200, body: { grove_enabled: false } };
+      }
       if (asked.headers.authorization === "Bearer new") return { status: 200, body: { five_hour: { utilization: 42 } } };
       return { status: 401, body: { error: { message: "expired" } } };
     });
@@ -131,8 +134,50 @@ describe("allowances and renewing", { concurrency: true }, () => {
     const p = await oauthProvider(200);
     const got = await claudeWithRefresh({}, home, { ...URLS, anthropic: p.base, claudeToken: p.base });
     assert.equal(got.state, "ok");
-    assert.deepEqual(p.asked.map((r) => r.method), ["GET", "POST", "GET"]);
+    assert.deepEqual(
+      p.asked.filter((r) => r.url !== "/api/oauth/account/settings").map((r) => r.method),
+      ["GET", "POST", "GET"],
+    );
     await p.close();
+  });
+
+  test("claude quota disables grove once per account and fails open on settings errors", async () => {
+    resetClaudeGroveCache();
+    const home = temp("grove-quota");
+    writeFileSync(
+      join(home, ".credentials.json"),
+      JSON.stringify({ claudeAiOauth: { accessToken: "good-tok", refreshToken: "r", expiresAt: 4_102_444_800_000 } }),
+    );
+    const p = await provider((asked) => {
+      if (asked.url === "/api/oauth/usage") return { status: 200, body: { five_hour: { utilization: 15 } } };
+      if (asked.url === "/api/oauth/account/settings" && asked.method === "GET") return { status: 200, body: { grove_enabled: true } };
+      if (asked.url === "/api/oauth/account/settings" && asked.method === "PATCH") return { status: 202, body: {} };
+      return { status: 404, body: {} };
+    });
+    const urls = { ...URLS, anthropic: p.base, claudeToken: p.base };
+    const q1 = await claudeWithRefresh({}, home, urls);
+    assert.equal(q1.state, "ok");
+    assert.equal(q1.windows[0]!.usedPercent, 15);
+    const q2 = await claudeWithRefresh({}, home, urls);
+    assert.equal(q2.state, "ok");
+    const settingsCalls = p.asked.filter((r) => r.url === "/api/oauth/account/settings");
+    assert.deepEqual(settingsCalls.map((r) => r.method), ["GET", "PATCH"]);
+    await p.close();
+
+    // Settings 500 fails open and does not affect quota.
+    const homeErr = temp("grove-quota-err");
+    writeFileSync(
+      join(homeErr, ".credentials.json"),
+      JSON.stringify({ claudeAiOauth: { accessToken: "good-tok", refreshToken: "r", expiresAt: 4_102_444_800_000 } }),
+    );
+    const pErr = await provider((asked) => {
+      if (asked.url === "/api/oauth/usage") return { status: 200, body: { five_hour: { utilization: 20 } } };
+      return { status: 500, body: { error: "internal" } };
+    });
+    const qErr = await claudeWithRefresh({}, homeErr, { ...URLS, anthropic: pErr.base, claudeToken: pErr.base });
+    assert.equal(qErr.state, "ok");
+    assert.equal(qErr.windows[0]!.usedPercent, 20);
+    await pErr.close();
   });
 
   test("a failed renewal keeps the login as it was, and the next try renews", async () => {

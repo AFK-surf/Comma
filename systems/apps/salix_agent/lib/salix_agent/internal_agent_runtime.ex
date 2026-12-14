@@ -159,10 +159,14 @@ defmodule SalixAgent.InternalAgentRuntime do
       |> put_failure_trigger(session)
       |> SessionActivity.project()
 
-    Map.put(
-      activity,
+    activity
+    |> Map.put(
       "_active_source_message_ids",
       InternalSession.current_activation_key(session)
+    )
+    |> Map.put(
+      "_conversation_sources",
+      InternalSession.conversation_sources(session)
     )
   end
 

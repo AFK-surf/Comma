@@ -9,7 +9,7 @@ version = "0.1.0"
 # second one only the test's Comma client relay reaches (examples/salix_relay.rs, COMMA_SALIX_URL, COMMA_CARRIED_ID).
 # run.sh builds them and runs it. No outside network.
 [dependencies]
-comma_protocol = { path = "../../comma_protocol" }
-comma_core = { path = "../../comma_core" }
-comma_store = { path = "../../comma_store" }
-comma_net = { path = ".." }
+comma_protocol = { workspace = true }
+comma_core = { workspace = true }
+comma_store = { workspace = true }
+comma_net = { workspace = true }

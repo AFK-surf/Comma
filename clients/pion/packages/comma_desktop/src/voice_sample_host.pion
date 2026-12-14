@@ -1,0 +1,209 @@
+// Settings › Voice's samples played on this Mac (useVoicePreview.ts: `new Audio(url).play()`, `pause()`): the sample
+// the server read written to a file and played by the system's player on a thread of its own, its end (or its failure)
+// told to the page; Stop ends the one playing through a second thread, the player's being held while it plays. Only
+// the Mac offers it (`voice_preview_audio`): afplay plays the server's MPEG audio there; Windows' WinMM and Linux's
+// paplay take no MPEG, so their pages show no Preview.
+
+import "base64"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "hostapi"
+import "ui"
+
+///|
+/// What the player is asked: a sample (its number, the file it is written to, its audio in base64) to play.
+pub enum SampleCmd {
+  Play(Int, String, String)
+}
+
+///|
+/// What the player says: a sample playing (its number); a sample ended, played through or not.
+pub enum SampleEv {
+  Playing(Int)
+  Ended(Int, Bool)
+}
+
+///|
+/// What stops the one playing: its sample's file, its stop mark written (`sample_stop_file`) and its player's process
+/// (`sample_pid_file`) ended.
+pub enum SampleStopCmd {
+  Stop(String)
+}
+
+///|
+/// Where a sample's player keeps its process's number while it plays.
+pub fn sample_pid_file(file : String) -> String {
+  file + ".pid"
+}
+
+///|
+/// Where a stop of a sample is marked, for a player not yet started or with no number yet.
+pub fn sample_stop_file(file : String) -> String {
+  file + ".stop"
+}
+
+///|
+/// The commands the system's player plays `file` with, its process's number kept in `pid_file` while it plays, and
+/// ended at once where a stop came first (`stop_file`, written before the player had a number to end); both files
+/// removed once it has ended, the player's own end status kept: afplay on macOS.
+pub fn sample_play_command(file : String, pid_file : String, stop_file : String) -> Array[String] {
+  ["/bin/sh", "-c", "/usr/bin/afplay \"$1\" >/dev/null 2>&1 & p=$!; echo $p > \"$2\"; [ -f \"$3\" ] && kill \"$p\" 2>/dev/null; wait $p; s=$?; rm -f \"$2\" \"$3\"; exit $s", "comma-voice-sample", file, pid_file, stop_file]
+}
+
+///|
+/// The command ending the player of `pid_file`: `stop_file` written first (a player not started yet, or one that has
+/// no number yet, ends itself as it reads it), then the process `pid_file` holds ended where it is still afplay (a
+/// number used again by another program is never ended).
+pub fn sample_stop_command(pid_file : String, stop_file : String) -> Array[String] {
+  ["/bin/sh", "-c", ": > \"$2\"; [ -f \"$1\" ] || exit 0; p=$(cat \"$1\"); case \"$p\" in ''|*[!0-9]*) exit 0;; esac; [ \"$p\" -gt 1 ] && ps -p \"$p\" -o comm= 2>/dev/null | grep -q afplay && kill \"$p\" 2>/dev/null; exit 0", "comma-voice-sample-stop", pid_file, stop_file]
+}
+
+///|
+/// A sample's file by its media type: `.mp3` for MPEG, `.wav`, `.m4a` for AAC, `.ogg`; `.audio` otherwise.
+pub fn sample_ext(content_type : String) -> String {
+  let t = comma_protocol::ascii_lower(content_type)
+  if t.contains("mpeg") || t.contains("mp3") {
+    ".mp3"
+  } else if t.contains("wav") {
+    ".wav"
+  } else if t.contains("aac") || t.contains("mp4") || t.contains("m4a") {
+    ".m4a"
+  } else if t.contains("ogg") || t.contains("opus") {
+    ".ogg"
+  } else {
+    ".audio"
+  }
+}
+
+///|
+/// The player's step (its own thread): the sample written and played through; nothing else runs on this thread.
+pub fn sample_step(w : World, cmd : SampleCmd, emit : (SampleEv) -> Unit) -> Unit {
+  match cmd {
+    SampleCmd::Play(n, file, audio) => {
+      let bytes = match base64::decode(audio) {
+        Ok(b) => b
+        Err(_) => {
+          emit(SampleEv::Ended(n, false))
+          return
+        }
+      }
+      let dir = parent_dir(file)
+      if dir != "" {
+        let _ = fs_mkdir_p(w, dir)
+      }
+      match fs_write_bytes(w, file, bytes) {
+        Ok(_) => ()
+        Err(_) => {
+          emit(SampleEv::Ended(n, false))
+          return
+        }
+      }
+      // (stopped before it began: never played)
+      if fs_exists(w, sample_stop_file(file)) {
+        let _ = fs_remove(w, file)
+        let _ = fs_remove(w, sample_stop_file(file))
+        emit(SampleEv::Ended(n, true))
+        return
+      }
+      emit(SampleEv::Playing(n))
+      let ok = match proc_exec_capture(w, sample_play_command(file, sample_pid_file(file), sample_stop_file(file))) {
+        Ok(_) => true
+        Err(_) => false
+      }
+      let _ = fs_remove(w, file)
+      let _ = fs_remove(w, sample_stop_file(file))
+      emit(SampleEv::Ended(n, ok))
+    }
+  }
+}
+
+///|
+/// The stopper's step (its own thread): the player playing ended.
+pub fn sample_stop_step(w : World, cmd : SampleStopCmd, _emit : (SampleEv) -> Unit) -> Unit {
+  match cmd {
+    SampleStopCmd::Stop(file) => {
+      // (its folder made first: a stop before the first sample was ever written still marks it)
+      let dir = parent_dir(file)
+      if dir != "" {
+        let _ = fs_mkdir_p(w, dir)
+      }
+      let _ = proc_exec_capture(w, sample_stop_command(sample_pid_file(file), sample_stop_file(file)))
+    }
+  }
+}
+
+///|
+/// The samples' host on the render thread: each Play a new number, the one before stopped; what the player says told
+/// to the page (`MoreFeed::VoiceSample`) for the newest number only.
+pub struct VoiceSampleHost {
+  bridge : comma_bridge::Bridge
+  player : ui::Worker[SampleCmd, SampleEv]
+  stopper : ui::Worker[SampleStopCmd, SampleEv]
+  dir : String
+  // (the newest sample's number and its file ("" once it ended), whether it plays, whether a stop was asked for it)
+  mut serial : Int
+  mut file : String
+  mut playing : Bool
+  mut stopped : Bool
+}
+
+pub fn VoiceSampleHost::new(bridge : comma_bridge::Bridge, player : ui::Worker[SampleCmd, SampleEv], stopper : ui::Worker[SampleStopCmd, SampleEv], dir : String) -> VoiceSampleHost {
+  let h = VoiceSampleHost::{ bridge, player, stopper, dir: dir + "/voice-samples", serial: 0, file: "", playing: false, stopped: false }
+  player.bind(fn(ev : SampleEv) { h.said(ev) })
+  h
+}
+
+// (the file the sample `n` is written to)
+fn VoiceSampleHost::file_of(self : VoiceSampleHost, n : Int, content_type : String) -> String {
+  self.dir + "/sample-" + n.to_string() + sample_ext(content_type)
+}
+
+fn VoiceSampleHost::tell(self : VoiceSampleHost, s : comma_app_state::VoiceSample) -> Unit {
+  self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::VoiceSample(s))))
+}
+
+///|
+/// A sample (its media type, its audio in base64) played; the one playing stopped first.
+pub fn VoiceSampleHost::play(self : VoiceSampleHost, content_type : String, audio : String) -> Unit {
+  self.stop()
+  self.serial = self.serial + 1
+  self.stopped = false
+  self.file = self.file_of(self.serial, content_type)
+  let _ = self.player.send(SampleCmd::Play(self.serial, self.file, audio))
+}
+
+///|
+/// The sample playing stopped (none: nothing to do).
+pub fn VoiceSampleHost::stop(self : VoiceSampleHost) -> Unit {
+  if self.file == "" {
+    return
+  }
+  self.stopped = true
+  let _ = self.stopper.send(SampleStopCmd::Stop(self.file))
+  if self.playing {
+    self.playing = false
+    self.tell(comma_app_state::VoiceSample::SampleIdle)
+  }
+}
+
+fn VoiceSampleHost::said(self : VoiceSampleHost, ev : SampleEv) -> Unit {
+  match ev {
+    SampleEv::Playing(n) =>
+      if n == self.serial && !self.stopped {
+        self.playing = true
+        self.tell(comma_app_state::VoiceSample::SamplePlaying)
+      }
+    SampleEv::Ended(n, ok) =>
+      if n == self.serial {
+        let was_stopped = self.stopped
+        self.playing = false
+        self.stopped = false
+        self.file = ""
+        if !ok && !was_stopped {
+          hostapi::log("voice sample: this computer could not play it")
+        }
+        self.tell(if ok || was_stopped { comma_app_state::VoiceSample::SampleIdle } else { comma_app_state::VoiceSample::SampleFailed })
+      }
+  }
+}

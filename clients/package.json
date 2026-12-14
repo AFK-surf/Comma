@@ -18,7 +18,6 @@
     "deploy:admin": "pnpm --filter @comma/admin run deploy",
     "deploy:admin:staging": "pnpm --filter @comma/admin run deploy:staging",
     "deploy:web": "pnpm --filter @comma/web run deploy",
-    "deploy:web:staging": "pnpm --filter @comma/web run deploy:staging",
     "build:electron": "pnpm --filter @comma/electron build",
     "test:unit": "pnpm i18n:check && NODE_ENV=test vitest run --passWithNoTests",
     "ci:static": "pnpm typecheck && pnpm lint && pnpm format:check",

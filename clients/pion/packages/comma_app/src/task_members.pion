@@ -35,7 +35,7 @@ fn person_name(m : comma_app_state::AppModel, p : comma_app_state::TaskPerson) -
 // (MemberAvatar: People's avatar where the account has them (`usePeopleAvatars`: its own, else People's), else their
 // initials, or "@" for a seat by address)
 fn person_face(parent : view::View, m : comma_app_state::AppModel, p : comma_app_state::TaskPerson, size : comma_ui::AvatarSize) -> Unit {
-  let _ = keyed_face(parent, m, fn() { if p.at_sign { comma_ui::email_seat_name } else { person_name(m, p) } }, fn() { if p.at_sign { "" } else { people_avatar_of(m, p.id) } }, size~)
+  let _ = keyed_face(parent, m, fn() { if p.at_sign { comma_ui::email_seat_name } else { person_name(m, p) } }, fn() { if p.at_sign { "" } else if p.avatar != "" { p.avatar } else { people_avatar_of(m, p.id) } }, size~)
 }
 
 // (a person's row: `gap-sm`, their 32 face (half there while they have not joined), their name over a guest's address, one
@@ -216,8 +216,8 @@ fn add_people_node(p : view::View, f : Frame, v : comma_app_state::TaskPeople, b
   })
 }
 
-// (the list: up to 50 people scrolling over its footer: a member's way out, or the host's way to add)
-fn member_list_node(p : view::View, f : Frame, v : comma_app_state::TaskPeople, close : () -> Unit, add : () -> Unit, leave : () -> Unit) -> Unit {
+// (the list: up to 50 people scrolling over its footer: a member's way out, or the host's way to add / close)
+fn member_list_node(p : view::View, f : Frame, v : comma_app_state::TaskPeople, close : () -> Unit, add : () -> Unit, leave : () -> Unit, can_close : Bool, close_collab : () -> Unit) -> Unit {
   let rows = v.people.length().to_double()
   let tall = rows * comma_ui::tw(8.0) + (rows - 1.0) * comma_tokens::space_sm + 2.0 * comma_tokens::space_md
   let _ = p.box(fn(list : view::View) -> Unit {
@@ -236,13 +236,23 @@ fn member_list_node(p : view::View, f : Frame, v : comma_app_state::TaskPeople, 
         let _ = words_node(l, fn() { msg("people_member_leave") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, weight=comma_tokens::weight_medium)
       })
     })
-  } else if v.open {
-    let left = v.left()
-    list_foot(p, fn(b : view::View) {
-      let _ = comma_ui::button_node(b, fn() { msg("people_member_add") }, add, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic("PlusIcon"), disabled=fn() { left == 0 })
-      let _ = spring_node(b)
-      let _ = words_node(b, fn() { if left == 0 { msg("people_member_add_full") } else { msg("people_member_add_spots", args=[("count", left.to_string()), ("limit", v.limit.to_string())]) } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
-    })
+  } else {
+    if v.open {
+      let left = v.left()
+      list_foot(p, fn(b : view::View) {
+        let _ = comma_ui::button_node(b, fn() { msg("people_member_add") }, add, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic("PlusIcon"), disabled=fn() { left == 0 })
+        let _ = spring_node(b)
+        let _ = words_node(b, fn() { if left == 0 { msg("people_member_add_full") } else { msg("people_member_add_spots", args=[("count", left.to_string()), ("limit", v.limit.to_string())]) } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+      })
+    }
+    if can_close {
+      list_foot(p, fn(b : view::View) {
+        let _ = plain_button(b, fn() { msg("people_collab_close") }, close_collab, fn(l : view::View) {
+          let _ = l.grow(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { if comma_ui::lit(l, fn() { true }) { comma_ui::colors().bg_error_primary } else { 0L } }))
+          let _ = words_node(l, fn() { msg("people_collab_close") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, weight=comma_tokens::weight_medium)
+        })
+      })
+    }
   }
 }
 
@@ -254,6 +264,7 @@ pub fn task_members_section(p : view::View, f : Frame, id : String) -> Unit {
   let open = signals::signal(false)
   let adding = signals::signal(false)
   let leaving = signals::signal(false)
+  let closing = signals::signal(false)
   // (the host's are read as they show, as the Agent ends a turn (someone who joined writes) and as someone comes or goes;
   // a member's come with its membership; their names from the account's People)
   let together = fn() { m.is_together(id) || m.task_people(id) is Some(_) }
@@ -282,11 +293,12 @@ pub fn task_members_section(p : view::View, f : Frame, id : String) -> Unit {
         b.switch_by(fn() { (match m.task_people(id) { Some(x) => x.people; None => [] }, locale()) }, fn(s : view::View, k : (Array[comma_app_state::TaskPerson], comma_i18n::Locale)) -> Unit {
           let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
           let names : Array[String] = []
-          // (each face by People's avatar where the account has them (TaskMembers.tsx `avatarOf`))
+          // (each face by its Task's own avatar (a Task together's `collab-avatar`), else People's where the account has them
+          // (TaskMembers.tsx `avatarOf`))
           let pictures : Array[String] = []
           for p in k.0 {
             names.push(if p.at_sign { comma_ui::email_seat_name } else { person_name(m, p) })
-            pictures.push(if p.at_sign { "" } else { signals::untracked(fn() { people_avatar_of(m, p.id) }) })
+            pictures.push(if p.at_sign { "" } else if p.avatar != "" { p.avatar } else { signals::untracked(fn() { people_avatar_of(m, p.id) }) })
           }
           let _ = face_stack(s, names, max=5, pictures~, model=m)
           let _ = words_node(s, fn() { msg("people_member_count", args=[("count", k.0.length().to_string())]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
@@ -301,8 +313,12 @@ pub fn task_members_section(p : view::View, f : Frame, id : String) -> Unit {
         let _ = pop.beside(trigger.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_xs).width(view::Live::Is(Some(comma_ui::tw(72.0))))
         filter_surface(pop, e)
         let _ = pop.alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(pop)) })).says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=msg(if adding.get() { "people_member_add" } else { "people_members" }))) }))
-        pop.switch_by(fn() { (m.task_people(id), adding.get(), locale()) }, fn(body : view::View, k : (Option[comma_app_state::TaskPeople], Bool, comma_i18n::Locale)) -> Unit {
+        pop.switch_by(fn() { (m.task_people(id), adding.get(), comma_app_state::find_task(m.tasks.get(), id), locale()) }, fn(body : view::View, k : (Option[comma_app_state::TaskPeople], Bool, Option[comma_app_state::TaskItem], comma_i18n::Locale)) -> Unit {
           let _ = body.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(pop)) }))
+          let can_close = match k.2 {
+            Some(t) => !t.id.starts_with("station:") && comma_app_state::task_status_targets(t.state).length() > 0
+            None => false
+          }
           match k.0 {
             Some(x) =>
               if k.1 && x.open {
@@ -312,6 +328,11 @@ pub fn task_members_section(p : view::View, f : Frame, id : String) -> Unit {
                   comma_ui::cause(fn() {
                     open.set(false)
                     leaving.set(true)
+                  })
+                }, x.role != "member" && can_close, fn() {
+                  comma_ui::cause(fn() {
+                    open.set(false)
+                    closing.set(true)
                   })
                 })
               }
@@ -334,6 +355,14 @@ pub fn task_members_section(p : view::View, f : Frame, id : String) -> Unit {
         Some(x) => m.ask_work(comma_app_state::WorkCmd::LeaveTask(id, x.membership))
         None => ()
       }
+    }, hierarchy=comma_ui::Hierarchy::Destructive)
+  })
+  // (closing an open hosted collaboration asks first)
+  comma_ui::dialog_node(f.layer, closing, fn() { msg("people_collab_close_title") }, description=fn() { msg("people_collab_close_description") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { closing.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_collab_close_confirm") }, fn() {
+      comma_ui::cause(fn() { closing.set(false) })
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CloseCollaboration(id, false))))
     }, hierarchy=comma_ui::Hierarchy::Destructive)
   })
 }

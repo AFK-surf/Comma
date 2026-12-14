@@ -1880,4 +1880,193 @@ defmodule Comma.MemberSourceItemsTest do
     assert closed.status == "resolved"
     assert closed.corrected_at != nil
   end
+
+  test "redefer_if_unchanged/3 and clear_due_by_url/3 atomically preserve unrelated keys and never resurrect resolved rows" do
+    SystemsClock.manual()
+    on_exit(fn -> SystemsClock.reset() end)
+
+    {profile, _workspace} = profile_fixture!()
+    t0 = SystemsClock.utc_now()
+    t0_ms = DateTime.to_unix(t0, :millisecond)
+
+    source_id = "src-atomic"
+    url_a = "https://mail.google.com/mail/u/0/#inbox/atomic-a"
+    url_b = "https://mail.google.com/mail/u/0/#inbox/atomic-b"
+
+    {:ok, _} =
+      collect(
+        profile,
+        source_id,
+        "gmail",
+        [mail("base-1", "Baseline")],
+        %{},
+        t0
+      )
+
+    SystemsClock.advance(60_000)
+    t1 = SystemsClock.utc_now()
+    t1_ms = DateTime.to_unix(t1, :millisecond)
+
+    {:ok, _} =
+      collect(
+        profile,
+        source_id,
+        "gmail",
+        [
+          mail("atomic-a", "Matter A") |> Map.put("url", url_a),
+          mail("atomic-b", "Matter B") |> Map.put("url", url_b)
+        ],
+        %{},
+        t1
+      )
+
+    rows =
+      MemberSourceItems.pending(profile.id, 10)
+      |> Map.new(&{&1.item_key, &1})
+
+    row_a = rows["atomic-a"]
+    row_b = rows["atomic-b"]
+
+    :ok =
+      MemberSourceItems.settle([row_a], %{
+        "outcome" => "deferred",
+        "reason" => "notification_budget",
+        "pool" => "ordinary",
+        "at" => t1_ms,
+        "next_at" => t1_ms + 60_000,
+        "due_at" => t1_ms + 3_600_000,
+        "rechecks" => 1,
+        "assessment" => %{"role" => "act", "cost" => "slip"}
+      })
+
+    :ok = MemberSourceItems.merge_attention(row_a, %{"prep_start_ms" => t1_ms + 1_800_000})
+
+    :ok =
+      MemberSourceItems.settle([row_b], %{
+        "outcome" => "deferred",
+        "reason" => "notification_budget",
+        "pool" => "ordinary",
+        "at" => t1_ms,
+        "next_at" => t1_ms + 60_000,
+        "rechecks" => 1
+      })
+
+    stale_a = Repo.get!(MemberSourceItem, row_a.id)
+    stale_b = Repo.get!(MemberSourceItem, row_b.id)
+
+    # Atomic redefer preserves prep_start_ms, due_at, rechecks, and assessment.
+    :ok =
+      MemberSourceItems.redefer_if_unchanged(stale_a, t1_ms, %{
+        "at" => t1_ms + 120_000,
+        "reason" => "screen_cap",
+        "pool" => "ordinary",
+        "next_at" => t1_ms + 180_000
+      })
+
+    after_redefer = Repo.get!(MemberSourceItem, row_a.id)
+    assert after_redefer.attention["outcome"] == "deferred"
+    assert after_redefer.attention["reason"] == "screen_cap"
+    assert after_redefer.attention["next_at"] == t1_ms + 180_000
+    assert after_redefer.attention["prep_start_ms"] == t1_ms + 1_800_000
+    assert after_redefer.attention["due_at"] == t1_ms + 3_600_000
+    assert after_redefer.attention["rechecks"] == 1
+    assert after_redefer.attention["assessment"] == %{"role" => "act", "cost" => "slip"}
+
+    # Stale expected_at is ignored without overwriting newer scheduling state.
+    :ok =
+      MemberSourceItems.redefer_if_unchanged(stale_a, t0_ms, %{
+        "at" => t1_ms + 240_000,
+        "reason" => "notification_budget",
+        "next_at" => t1_ms + 300_000
+      })
+
+    assert Repo.get!(MemberSourceItem, row_a.id).attention["next_at"] == t1_ms + 180_000
+
+    # Concurrent clear_due_by_url atomically resolves row_a while keeping prep_start_ms,
+    # and a late redefer_if_unchanged from a stale snapshot cannot resurrect row_b.
+    assert 1 == MemberSourceItems.clear_due_by_url(profile.id, url_a, DateTime.add(t1, 180))
+    resolved_a = Repo.get!(MemberSourceItem, row_a.id)
+    assert resolved_a.attention["outcome"] == "resolved"
+    refute Map.has_key?(resolved_a.attention, "due_at")
+    refute Map.has_key?(resolved_a.attention, "next_at")
+    assert resolved_a.attention["prep_start_ms"] == t1_ms + 1_800_000
+
+    assert 1 == MemberSourceItems.clear_due_by_url(profile.id, url_b, DateTime.add(t1, 180))
+
+    :ok =
+      MemberSourceItems.redefer_if_unchanged(stale_b, t1_ms, %{
+        "at" => t1_ms + 200_000,
+        "reason" => "notification_budget",
+        "pool" => "ordinary",
+        "next_at" => t1_ms + 260_000
+      })
+
+    assert Repo.get!(MemberSourceItem, row_b.id).attention["outcome"] == "resolved"
+  end
+
+  test "ready_followup_pending?/1 includes unscreened items and due deferred wakeups while excluding retry items" do
+    SystemsClock.manual()
+    on_exit(fn -> SystemsClock.reset() end)
+
+    {profile, _workspace} = profile_fixture!()
+    t0 = SystemsClock.utc_now()
+    source_id = "src-followup"
+
+    {:ok, _} =
+      collect(
+        profile,
+        source_id,
+        "gmail",
+        [mail("base-f", "Baseline")],
+        %{},
+        t0
+      )
+
+    refute MemberSourceItems.ready_followup_pending?(profile.id)
+
+    SystemsClock.advance(60_000)
+    t1 = SystemsClock.utc_now()
+    t1_ms = DateTime.to_unix(t1, :millisecond)
+
+    {:ok, _} =
+      collect(
+        profile,
+        source_id,
+        "gmail",
+        [mail("f-1", "Due deferred candidate")],
+        %{},
+        t1
+      )
+
+    assert MemberSourceItems.ready_followup_pending?(profile.id)
+
+    [item] = MemberSourceItems.pending(profile.id, 10)
+
+    # Settled as retry -> excluded so failed items respect backoff.
+    :ok =
+      MemberSourceItems.settle([item], %{
+        "outcome" => "retry",
+        "attempts" => 1,
+        "failures" => 1,
+        "at" => t1_ms
+      })
+
+    refute MemberSourceItems.ready_followup_pending?(profile.id)
+
+    # Settled as deferred in the future -> false until next_at arrives, then true.
+    :ok =
+      MemberSourceItems.settle([item], %{
+        "outcome" => "deferred",
+        "reason" => "notification_budget",
+        "pool" => "ordinary",
+        "at" => t1_ms,
+        "next_at" => t1_ms + 60_000,
+        "rechecks" => 1
+      })
+
+    refute MemberSourceItems.ready_followup_pending?(profile.id)
+
+    SystemsClock.advance(60_000)
+    assert MemberSourceItems.ready_followup_pending?(profile.id)
+  end
 end

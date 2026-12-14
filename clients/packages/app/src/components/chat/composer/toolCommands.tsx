@@ -1,6 +1,10 @@
 import type { ReactNode } from "react";
 import type { useCommaMessages } from "@comma/i18n/react";
-import { WindowAppIcon, WindowCursorIcon } from "@comma/ui/components/icons";
+import {
+  ListChecksIcon,
+  WindowAppIcon,
+  WindowCursorIcon,
+} from "@comma/ui/components/icons";
 
 export interface ToolCommand {
   skillId: string;
@@ -26,6 +30,12 @@ export const toolCommands: readonly ToolCommand[] = [
     label: "Browser use",
     icon: <WindowAppIcon className="size-4!" />,
     describe: (messages) => messages.chat_command_browser_use(),
+  },
+  {
+    skillId: "new-task",
+    label: "New task",
+    icon: <ListChecksIcon className="size-4!" />,
+    describe: (messages) => messages.chat_command_new_task(),
   },
 ];
 

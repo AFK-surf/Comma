@@ -166,35 +166,26 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
           script[:group_overview_error]
 
         request.group_id == script.support_group ->
-          # On Slack group triage the Slack connect is a group-triage source.
-          slack =
-            if script[:slack_group],
-              do: [
-                %{
-                  connect_id: "con_slack_1",
-                  provider: "slack",
-                  app_name: "Support Slack Bot",
-                  enabled: true,
-                  chats: [%{chat_id: "C_NEW", chat_name: "platform", enabled: true}]
-                }
-              ],
-              else: []
-
           {:ok,
            %{
              router_agent_id: script.support_router_salix_id,
-             slack_group_triage: script[:slack_group] == true,
-             connects:
-               [
-                 %{
-                   connect_id: "con_tg_1",
-                   provider: "telegram",
-                   app_name: "RelayHelperBot",
-                   enabled: true,
-                   reads_all_messages: true,
-                   chats: [%{chat_id: "-100999", chat_name: "中转站答疑群", enabled: true}]
-                 }
-               ] ++ slack
+             connects: [
+               %{
+                 connect_id: "con_tg_1",
+                 provider: "telegram",
+                 app_name: "RelayHelperBot",
+                 enabled: true,
+                 reads_all_messages: true,
+                 chats: [%{chat_id: "-100999", chat_name: "中转站答疑群", enabled: true}]
+               },
+               %{
+                 connect_id: "con_slack_1",
+                 provider: "slack",
+                 app_name: "Support Slack Bot",
+                 enabled: true,
+                 chats: [%{chat_id: "C_NEW", chat_name: "platform", enabled: true}]
+               }
+             ]
            }}
 
         true ->
@@ -273,28 +264,25 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
           }
         ]
 
-        slack_items =
-          if script[:slack_group],
-            do: [
-              %{
-                id: "sgb_slack_1",
-                provider: "slack",
-                chat_id: "C_NEW",
-                chat_name: "platform",
-                state: "applied",
-                decision_kind: "delegate",
-                reason_code: "investigating",
-                reaction_emoji: nil,
-                task_title: "Why deploys fail",
-                task_conversation_id: "cnv1_task",
-                error_code: nil,
-                target_message_id: "1700000001.000100",
-                inserted_at: ~N[2026-12-02 11:00:00.000000],
-                settled_at: ~N[2026-12-02 11:00:05.000000],
-                messages_json: []
-              }
-            ],
-            else: []
+        slack_items = [
+          %{
+            id: "sgb_slack_1",
+            provider: "slack",
+            chat_id: "C_NEW",
+            chat_name: "platform",
+            state: "applied",
+            decision_kind: "delegate",
+            reason_code: "investigating",
+            reaction_emoji: nil,
+            task_title: "Why deploys fail",
+            task_conversation_id: "cnv1_task",
+            error_code: nil,
+            target_message_id: "1700000001.000100",
+            inserted_at: ~N[2026-12-02 11:00:00.000000],
+            settled_at: ~N[2026-12-02 11:00:05.000000],
+            messages_json: []
+          }
+        ]
 
         items =
           (all_items ++ slack_items)
@@ -407,8 +395,8 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
 
     assert %{
              "connect_id" => "con_slack_1",
-             "enabled" => false,
-             "places" => [%{"id" => "C_HELP", "name" => "help-desk", "enabled" => true}]
+             "enabled" => true,
+             "places" => [%{"id" => "C_NEW", "name" => "platform", "enabled" => true}]
            } = providers["slack"]
 
     assert %{
@@ -442,10 +430,8 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
       })
       |> json_response(200)
 
-    assert [%{"id" => "C_OPS", "name" => "ops-alerts", "private" => true}] =
-             slack_chats["data"]["places"]
-
-    assert_received {:slack_triage, :list_channels, "con_slack_1"}
+    assert [%{"id" => "-100888", "name" => "VIP 用户群"}] = slack_chats["data"]["places"]
+    assert_received {:group_triage, :chats, %{connect_id: "con_slack_1"}}
 
     # 2. Enable Slack source and pause Telegram source.
     slack_enable =
@@ -458,7 +444,7 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
       |> json_response(200)
 
     assert slack_enable["data"]["enabled"] == true
-    assert_received {:slack_triage, :set_enabled, "con_slack_1", true}
+    assert_received {:group_triage, :set_source, %{connect_id: "con_slack_1", enabled: true}}
 
     tg_disable =
       cli_post(token, "/v1/cli/triage/source", %{
@@ -493,19 +479,20 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
              })
              |> json_response(200)
 
-    assert_received {:slack_triage, :provision, "con_slack_1", "C_OPS"}
+    assert_received {:group_triage, :add_chats, %{connect_id: "con_slack_1"}}
 
     assert %{"ok" => true} =
              cli_post(token, "/v1/cli/triage/chat", %{
                "org" => org.slug,
                "project" => support.slug,
                "provider" => "slack",
-               "id" => "C_HELP",
+               "id" => "C_NEW",
                "enabled" => false
              })
              |> json_response(200)
 
-    assert_received {:slack_triage, :set_channel, "con_slack_1", "C_HELP", false}
+    assert_received {:group_triage, :set_chat,
+                     %{connect_id: "con_slack_1", chat_id: "C_NEW", enabled: false}}
 
     assert %{"ok" => true} =
              cli_post(token, "/v1/cli/triage/chat", %{
@@ -538,10 +525,10 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
     refute encoded =~ "[REDACTED]"
 
     assert [first, second] = body["data"]["items"]
-    assert first["provider"] == "telegram"
-    assert first["place"] == %{"id" => "-100999", "name" => "中转站答疑群"}
-    assert second["provider"] == "slack"
-    assert second["place"] == %{"id" => "C_HELP", "name" => nil}
+    assert first["provider"] == "slack"
+    assert first["place"] == %{"id" => "C_NEW", "name" => "platform"}
+    assert second["provider"] == "telegram"
+    assert second["place"] == %{"id" => "-100999", "name" => "中转站答疑群"}
     assert body["data"]["truncated"] == false
   end
 
@@ -618,16 +605,16 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
     refute_received {:slack_triage, _, _, _, _}
   end
 
-  test "when no Swarm says which engine serves Slack, the older one is never read in its place",
+  test "when group overview is unavailable, the older Slack engine is never read in its place",
        %{org: org, support: support, token: token} do
     update_script(%{group_overview_error: {:error, :unavailable}})
     scope = %{"org" => org.slug, "project" => support.slug}
 
-    for filter <- [%{}, %{"provider" => "slack"}] do
+    for {filter, expected_unavail} <- [{%{}, "group_chat"}, {%{"provider" => "slack"}, "slack"}] do
       status =
         cli_get(token, "/v1/cli/triage/status", Map.merge(scope, filter)) |> json_response(200)
 
-      assert "slack" in status["data"]["unavailable"]
+      assert expected_unavail in status["data"]["unavailable"]
       refute Enum.any?(status["data"]["swarms"], &(&1["state"] == "ready"))
 
       refute Enum.any?(
@@ -635,14 +622,6 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
                &Enum.any?(&1["sources"], fn s -> s["provider"] == "slack" end)
              )
     end
-
-    assert %{"error" => %{"code" => "runtime_unavailable"}} =
-             cli_get(token, "/v1/cli/triage/timeline", Map.put(scope, "provider", "slack"))
-             |> json_response(503)
-
-    merged = cli_get(token, "/v1/cli/triage/timeline", scope) |> json_response(200)
-    refute Enum.any?(merged["data"]["items"], &(&1["provider"] == "slack"))
-    assert "slack" in merged["data"]["unavailable"]
 
     refute_received {:slack_triage, :posture, _}
   end
@@ -715,7 +694,7 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
       |> json_response(200)
 
     assert [%{"state" => "unavailable", "sources" => []}] = degraded["data"]["swarms"]
-    assert degraded["data"]["unavailable"] == ["slack", "group_chat"]
+    assert degraded["data"]["unavailable"] == ["group_chat"]
 
     tg_only_degraded =
       cli_get(token, "/v1/cli/triage/status", %{
@@ -784,7 +763,7 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
 
     assert bad_cursor["error"]["code"] == "cursor_requires_provider"
 
-    # 3. --kind delegate skips Slack so Slack reply outcomes are never leaked back.
+    # 3. --kind delegate returns only delegate items (Slack's delegate batch).
     delegate_only =
       cli_get(token, "/v1/cli/triage/timeline", %{
         "org" => org.slug,
@@ -793,7 +772,8 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
       })
       |> json_response(200)
 
-    assert delegate_only["data"]["items"] == []
+    assert [%{"id" => "sgb_slack_1", "provider" => "slack", "kind" => "delegate"}] =
+             delegate_only["data"]["items"]
 
     # 4. --place -100999 without --provider skips Slack (not a Slack channel) and returns only Telegram.
     place_filtered =
@@ -846,42 +826,26 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
 
       assert bad_group_cursor["error"]["code"] == "invalid_cursor"
     end
-
-    # 8. Slack intake unavailability is surfaced in unavailable instead of silently showing empty.
-    update_script(%{slack_intake: {:error, :unavailable}, slack_empty_outcomes: true})
-
-    slack_degraded =
-      cli_get(token, "/v1/cli/triage/timeline", %{
-        "org" => org.slug,
-        "project" => support.slug,
-        "provider" => "slack"
-      })
-      |> json_response(200)
-
-    assert slack_degraded["data"]["items"] == []
-    assert slack_degraded["data"]["unavailable"] == ["slack_intake"]
   end
 
   test "partial add_chats errors return per-id added, rejected, and unconfirmed for both Slack and group providers",
        %{org: org, support: support, token: token} do
-    # Slack partial add: C_OK succeeds, C_TIMEOUT times out (unconfirmed), C_BAD fails (rejected).
-    update_script(%{
-      slack_provision_errors: %{"C_TIMEOUT" => :timeout, "C_BAD" => :invalid_action}
-    })
+    # Slack partial add with conflict + failure returns per-id added & rejected lists on 409.
+    update_script(%{conflict_chat_ids: ["C_CLAIMED"], reject_chat_ids: ["C_BAD"]})
 
     slack_partial =
       cli_post(token, "/v1/cli/triage/chats/add", %{
         "org" => org.slug,
         "project" => support.slug,
         "provider" => "slack",
-        "places" => [%{"id" => "C_OK"}, %{"id" => "C_TIMEOUT"}, %{"id" => "C_BAD"}]
+        "places" => [%{"id" => "C_OK"}, %{"id" => "C_CLAIMED"}, %{"id" => "C_BAD"}]
       })
       |> json_response(409)
 
-    assert slack_partial["error"]["code"] == "partially_added"
+    assert slack_partial["error"]["code"] == "chat_already_claimed"
     assert slack_partial["error"]["details"]["added"] == ["C_OK"]
-    assert slack_partial["error"]["details"]["rejected"] == ["C_BAD"]
-    assert slack_partial["error"]["details"]["unconfirmed"] == ["C_TIMEOUT"]
+    assert slack_partial["error"]["details"]["rejected"] == ["C_CLAIMED", "C_BAD"]
+    assert slack_partial["error"]["details"]["unconfirmed"] == []
 
     # Group partial add with conflict + failure returns per-id added & rejected lists on 409.
     update_script(%{conflict_chat_ids: ["-100claimed"], reject_chat_ids: ["-100bad"]})

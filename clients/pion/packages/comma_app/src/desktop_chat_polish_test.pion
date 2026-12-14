@@ -151,7 +151,12 @@ test "desktop polish: quotes, attached text, file card size + direct Download, s
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia("file:/uploads/summary.md"))), "sidebar preview loads chat file media")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media("file:/uploads/summary.md", comma_app_state::MediaState::MediaHere("# Summary\n\nAll checks passed.".to_bytes(), "text/markdown")))))
   t.run_for(250.0)
-  debug_assert(shows(t, "All checks passed.") && !shows(t, msg("file_preview_failed")), "sidebar renders chat markdown preview cleanly")
+  // (a conversation's Markdown file is the page the person edits (chat_document.pion): its words in the block editor)
+  let page = match doc_editing("chat-doc:" + comma_app_state::doc_edit_key("t-smoke", "file:/uploads/summary.md", "summary.md")) {
+    Some(e) => e.markdown()
+    None => ""
+  }
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_editor")) is Some(_) && page.contains("All checks passed.") && !shows(t, msg("file_preview_failed")), "sidebar renders chat markdown preview cleanly")
   t.dispose()
 
   // Home To Decide card: empty report hides Show more and leaves no blank section.

@@ -109,11 +109,14 @@ defmodule SalixStore.StationTaskIndex do
   @doc """
   The Group's station-hosted Tasks as their stations last sent them, the
   latest activity first: at most `limit` (at most #{@max_list}) rows of
-  active stations, each a map of the row's fields.
+  active stations, each a map of the row's fields. Passing the caller's
+  `owned_device_ids` also includes Tasks hosted on their own unenrolled
+  personal desktop computers.
   """
-  def list_group(group_id, limit \\ @max_list) when is_binary(group_id) and is_integer(limit) do
+  def list_group(group_id, limit \\ @max_list, owned_device_ids \\ [])
+      when is_binary(group_id) and is_integer(limit) and is_list(owned_device_ids) do
     group_id
-    |> group_rows(limit)
+    |> group_rows(limit, owned_device_ids)
     |> select([r], map(r, ^@list_fields))
     |> Repo.all()
   end
@@ -201,7 +204,7 @@ defmodule SalixStore.StationTaskIndex do
 
       capped = min(max(limit, 1), @max_list)
 
-      from([r, s, f] in active(),
+      from([r, s, f] in active([]),
         where: r.group_id == ^group_id,
         where: ^owner_cond,
         order_by: [desc: r.last_activity_at, asc: r.station_id, asc: r.thread],
@@ -232,8 +235,50 @@ defmodule SalixStore.StationTaskIndex do
     )
   end
 
-  defp group_rows(group_id, limit) do
-    from([r, s, f] in active(),
+  @doc """
+  The distinct device ids of the Group's Task index rows from unenrolled
+  personal desktop computers (as `has_unenrolled_device_rows?/1` counts them),
+  for a caller to check each against its owner instead of scanning every
+  device of the Group.
+  """
+  def unenrolled_device_ids(group_id) when is_binary(group_id) do
+    from(r in Row,
+      left_join: s in Station,
+      on: s.id == r.station_id,
+      left_join: f in StillfailStations.Station,
+      on: f.id == r.station_id,
+      where:
+        r.group_id == ^group_id and is_nil(s.id) and is_nil(f.id) and not is_nil(r.device_id) and
+          r.device_id != "",
+      distinct: true,
+      select: r.device_id
+    )
+    |> Repo.all()
+  end
+
+  @doc """
+  The device id of the unenrolled personal desktop computer whose Task index
+  row is `thread` on `station_id` in `group_id`, else nil: lets a caller check
+  that one device against its owner instead of every device of the Group.
+  """
+  def unenrolled_device_id(group_id, station_id, thread)
+      when is_binary(group_id) and is_binary(station_id) and is_binary(thread) do
+    Repo.one(
+      from(r in Row,
+        left_join: s in Station,
+        on: s.id == r.station_id,
+        left_join: f in StillfailStations.Station,
+        on: f.id == r.station_id,
+        where:
+          r.group_id == ^group_id and r.station_id == ^station_id and r.thread == ^thread and
+            is_nil(s.id) and is_nil(f.id) and not is_nil(r.device_id) and r.device_id != "",
+        select: r.device_id
+      )
+    )
+  end
+
+  defp group_rows(group_id, limit, owned_device_ids \\ []) do
+    from([r, s, f] in active(owned_device_ids),
       where: r.group_id == ^group_id,
       order_by: [desc: r.last_activity_at, asc: r.station_id, asc: r.thread],
       limit: ^min(max(limit, 1), @max_list)
@@ -250,13 +295,15 @@ defmodule SalixStore.StationTaskIndex do
   Monoid/still.fail chat URLs also match across app origins by path), at most
   `opts[:limit]` (at most #{@max_list}), after
   `opts[:after]`, the `{last_activity_at, station_id, thread}` of the previous
-  page's last row. `{rows, more?}`.
+  page's last row. Passing `opts[:owned_device_ids]` also includes Tasks hosted
+  on the caller's own unenrolled personal desktop computers. `{rows, more?}`.
   """
   def page_group(group_id, opts) when is_binary(group_id) and is_list(opts) do
     limit = min(max(Keyword.get(opts, :limit, 100), 1), @max_list)
+    owned = normalize_owned_device_ids(Keyword.get(opts, :owned_device_ids, []))
 
     rows =
-      from([r, s, f] in active(),
+      from([r, s, f] in active(owned),
         where: r.group_id == ^group_id,
         order_by: [desc: r.last_activity_at, asc: r.station_id, asc: r.thread],
         limit: ^(limit + 1),
@@ -300,7 +347,7 @@ defmodule SalixStore.StationTaskIndex do
       when is_binary(group_id) and is_binary(channel_id) and is_binary(root) do
     key = like_escape(channel_id <> "/" <> root)
 
-    from([r, s, f] in active(),
+    from([r, s, f] in active([]),
       where:
         r.group_id == ^group_id and not is_nil(f.id) and
           r.status in ["in_progress", "needs_review"] and
@@ -444,11 +491,12 @@ defmodule SalixStore.StationTaskIndex do
     if String.valid?(decoded), do: decoded, else: raw_key
   end
 
-  @doc "One row of the Group's index, of an active station, else nil."
-  def get(group_id, station_id, thread)
-      when is_binary(group_id) and is_binary(station_id) and is_binary(thread) do
+  @doc "One row of the Group's index, of an active station or an owned personal desktop device, else nil."
+  def get(group_id, station_id, thread, owned_device_ids \\ [])
+      when is_binary(group_id) and is_binary(station_id) and is_binary(thread) and
+             is_list(owned_device_ids) do
     Repo.one(
-      from(r in active(),
+      from(r in active(owned_device_ids),
         where: r.group_id == ^group_id and r.station_id == ^station_id and r.thread == ^thread
       )
     )
@@ -669,16 +717,43 @@ defmodule SalixStore.StationTaskIndex do
   defp count(station_id),
     do: Repo.aggregate(from(r in Row, where: r.station_id == ^station_id), :count)
 
-  # Rows of an active Comma station, or of a still.fail station still connected to the Group.
-  defp active do
-    from(r in Row,
-      left_join: s in Station,
-      on: s.id == r.station_id and is_nil(s.removed_at),
-      left_join: f in StillfailStations.Station,
-      on: f.id == r.station_id,
-      where: not is_nil(s.id) or not is_nil(f.id)
-    )
+  # Rows of an active Comma station, of a still.fail station still connected to
+  # the Group, or (when `owned_device_ids` is non-empty) of the caller's own
+  # unenrolled personal desktop computer. Note that `s` joins without filtering
+  # `removed_at` so a removed enrolled station still yields a non-nil `s.id` and
+  # never falls back to the unenrolled device branch.
+  defp active(owned_device_ids) do
+    case normalize_owned_device_ids(owned_device_ids) do
+      [] ->
+        from(r in Row,
+          left_join: s in Station,
+          on: s.id == r.station_id and is_nil(s.removed_at),
+          left_join: f in StillfailStations.Station,
+          on: f.id == r.station_id,
+          where: not is_nil(s.id) or not is_nil(f.id)
+        )
+
+      owned ->
+        from(r in Row,
+          left_join: s in Station,
+          on: s.id == r.station_id,
+          left_join: f in StillfailStations.Station,
+          on: f.id == r.station_id,
+          where:
+            (not is_nil(s.id) and is_nil(s.removed_at)) or
+              not is_nil(f.id) or
+              (is_nil(s.id) and is_nil(f.id) and r.device_id in ^owned)
+        )
+    end
   end
+
+  defp normalize_owned_device_ids(ids) when is_list(ids) do
+    ids
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.uniq()
+  end
+
+  defp normalize_owned_device_ids(_ids), do: []
 
   defp lock_active(StillfailStations.Station, station_id), do: StillfailStations.lock(station_id)
 

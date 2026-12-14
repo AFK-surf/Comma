@@ -12,7 +12,7 @@ import {
 } from "@comma/native-bridge";
 import { randomBytes as nodeRandomBytes } from "node:crypto";
 import { mkdir, open, rm, stat } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { extname, join, relative, resolve } from "node:path";
 import type { FileApplicationsPlatform } from "./open-applications";
 
 /**
@@ -33,10 +33,13 @@ export interface FilesProvider {
 
 /** Saved-download handles live for the process; the map stays bounded. */
 const MAX_TRACKED_DOWNLOADS = 256;
+/** Batch folder handles stay tracked separately so saving hundreds of files does not evict them. */
+const MAX_TRACKED_DOWNLOAD_DIRS = 64;
 const MAX_TRACKED_APPLICATIONS = 256;
 /** `name (1).ext` … `name (999).ext` before a save is reported as failed. */
 const MAX_NAME_COLLISION_ATTEMPTS = 1_000;
 const MAX_FILE_NAME_BYTES = 200;
+const MAX_RELATIVE_DIR_SEGMENTS = 32;
 const FALLBACK_FILE_NAME = "download";
 
 export class DownloadNameCollisionError extends Error {
@@ -102,7 +105,29 @@ function collisionCandidate(fileName: string, attempt: number) {
   return `${stem} (${attempt})${extension}`;
 }
 
+function folderCollisionCandidate(folderName: string, attempt: number) {
+  return attempt === 0 ? folderName : `${folderName} (${attempt})`;
+}
+
+/**
+ * Splits a renderer/core-supplied relative directory path into individually
+ * sanitized path segments. Each segment goes through `sanitizeDownloadFileName`
+ * so separators, drive prefixes, traversal (`..`), and control bytes cannot
+ * escape the Downloads directory.
+ */
+export function sanitizeDownloadRelativeDir(relativeDir: string): string[] {
+  const rawSegments = relativeDir.split("/").filter((segment) => segment.length > 0);
+  const safe: string[] = [];
+  for (const segment of rawSegments.slice(0, MAX_RELATIVE_DIR_SEGMENTS)) {
+    if (segment === "." || segment === "..") continue;
+    const sanitized = sanitizeDownloadFileName(segment);
+    if (sanitized) safe.push(sanitized);
+  }
+  return safe;
+}
+
 type DownloadFileOperations = Readonly<{
+  createDirectoryExclusive(path: string): Promise<void>;
   createExclusive(path: string, content: Uint8Array): Promise<void>;
   createExclusiveStream(path: string, chunks: AsyncIterable<Uint8Array>): Promise<void>;
   ensureDirectory(path: string): Promise<void>;
@@ -110,6 +135,9 @@ type DownloadFileOperations = Readonly<{
 }>;
 
 const nodeDownloadFileOperations: DownloadFileOperations = {
+  async createDirectoryExclusive(path) {
+    await mkdir(path);
+  },
   async createExclusive(path, content) {
     const handle = await open(path, "wx");
     try {
@@ -167,6 +195,7 @@ export class DownloadsService implements FilesProvider {
   readonly #fileOperations: DownloadFileOperations;
   readonly #openPath: (path: string) => Promise<string>;
   readonly #pathsByRef = new Map<string, string>();
+  readonly #dirsByRef = new Map<string, string>();
   readonly #applicationsById = new Map<string, string>();
   readonly #applications: FileApplicationsPlatform | undefined;
   readonly #randomBytes: (size: number) => Buffer;
@@ -196,9 +225,11 @@ export class DownloadsService implements FilesProvider {
     this.#revealPath = revealPath;
   }
 
-  async saveDownload({ content, fileName }: FilesSaveDownloadInput) {
-    return this.#save(fileName, (path) =>
-      this.#fileOperations.createExclusive(path, content)
+  async saveDownload({ content, fileName, relativeDir }: FilesSaveDownloadInput) {
+    return this.#save(
+      fileName,
+      (path) => this.#fileOperations.createExclusive(path, content),
+      relativeDir
     );
   }
 
@@ -210,26 +241,68 @@ export class DownloadsService implements FilesProvider {
   async saveDownloadStream({
     chunks,
     fileName,
+    relativeDir,
   }: {
     chunks: AsyncIterable<Uint8Array>;
     fileName: string;
+    relativeDir?: string | undefined;
   }): Promise<FilesSaveDownloadResult> {
-    return this.#save(fileName, (path) =>
-      this.#fileOperations.createExclusiveStream(path, chunks)
+    return this.#save(
+      fileName,
+      (path) => this.#fileOperations.createExclusiveStream(path, chunks),
+      relativeDir
     );
+  }
+
+  /**
+   * Allocates a unique directory inside Downloads for a batch download and
+   * returns an opaque handle that `revealDownload` can open in Finder/Explorer.
+   */
+  async allocateDownloadDirectory(
+    folderName: string
+  ): Promise<{ downloadRef: string; dirName: string }> {
+    const directory = this.#resolveDownloadsDirectory();
+    await this.#fileOperations.ensureDirectory(directory);
+
+    const safeName = sanitizeDownloadFileName(folderName);
+    for (let attempt = 0; attempt < MAX_NAME_COLLISION_ATTEMPTS; attempt += 1) {
+      const candidate = folderCollisionCandidate(safeName, attempt);
+      const path = join(directory, candidate);
+      try {
+        await this.#fileOperations.createDirectoryExclusive(path);
+      } catch (error) {
+        if (isFileExistsError(error)) continue;
+        throw error;
+      }
+
+      return {
+        dirName: candidate,
+        downloadRef: this.#trackDownloadDir(path),
+      };
+    }
+
+    throw new DownloadNameCollisionError(safeName);
   }
 
   async #save(
     fileName: string,
-    create: (path: string) => Promise<void>
+    create: (path: string) => Promise<void>,
+    relativeDir?: string
   ): Promise<FilesSaveDownloadResult> {
     const directory = this.#resolveDownloadsDirectory();
-    await this.#fileOperations.ensureDirectory(directory);
+    const segments = relativeDir ? sanitizeDownloadRelativeDir(relativeDir) : [];
+    const targetDirectory =
+      segments.length > 0 ? join(directory, ...segments) : directory;
+    const relFromRoot = relative(resolve(directory), resolve(targetDirectory));
+    if (relFromRoot.startsWith("..") || relFromRoot.startsWith("/")) {
+      throw new Error("Download path escaped the Downloads directory.");
+    }
+    await this.#fileOperations.ensureDirectory(targetDirectory);
 
     const safeName = sanitizeDownloadFileName(fileName);
     for (let attempt = 0; attempt < MAX_NAME_COLLISION_ATTEMPTS; attempt += 1) {
       const candidate = collisionCandidate(safeName, attempt);
-      const path = join(directory, candidate);
+      const path = join(targetDirectory, candidate);
       try {
         await create(path);
       } catch (error) {
@@ -352,6 +425,13 @@ export class DownloadsService implements FilesProvider {
    * if another file has since been placed at the same path.
    */
   async #resolveSavedPath(downloadRef: string) {
+    const dirPath = this.#dirsByRef.get(downloadRef);
+    if (dirPath) {
+      if (await this.#fileOperations.exists(dirPath)) return dirPath;
+      this.#dirsByRef.delete(downloadRef);
+      return undefined;
+    }
+
     const path = this.#pathsByRef.get(downloadRef);
     if (!path) return undefined;
 
@@ -359,6 +439,19 @@ export class DownloadsService implements FilesProvider {
 
     this.#pathsByRef.delete(downloadRef);
     return undefined;
+  }
+
+  #trackDownloadDir(path: string) {
+    const downloadRef = `dnl1_${this.#randomBytes(32).toString("base64url")}`;
+    this.#dirsByRef.set(downloadRef, path);
+
+    while (this.#dirsByRef.size > MAX_TRACKED_DOWNLOAD_DIRS) {
+      const oldest = this.#dirsByRef.keys().next();
+      if (oldest.done) break;
+      this.#dirsByRef.delete(oldest.value);
+    }
+
+    return downloadRef;
   }
 
   #trackDownload(path: string) {

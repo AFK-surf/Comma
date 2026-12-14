@@ -79,7 +79,7 @@ test "Notifications: a refusal opens the system's settings; none on this system 
 test "Labels: a proposal approved, the table's head and Tasks column, View labeled tasks narrows the Tasks (P2-232, P2-124, P2-366)" {
   set_locale(comma_i18n::Locale::En)
   let label = comma_app_state::LabelRow::{ id: "lb-bug", name: "Bug", color: "#EF4444", description: "Something is broken", created_ms: 0L, task_count: Some(3) }
-  let proposal = comma_app_state::LabelProposalRow::{ id: "p1", op: "create", names: ["Bug"], task_title: "Fix login", summary: "" }
+  let proposal = comma_app_state::LabelProposalRow::{ id: "p1", op: "create", names: ["Bug"], task_title: "Fix login", summary: "", status: "pending", application_status: "", application_error: "", colors: [""], label_id: "", color: "", label_ids: [], task_id: "", conversation: "", created_ms: 0L }
   let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([label]), label_proposals: [proposal] }
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed~)
   debug_assert(shows(t, msg("settings_labels_proposals")) && shows(t, "Create labels: Bug") && shows(t, "Task: Fix login"), "the proposal: \{joined(drawn_words(t))}")

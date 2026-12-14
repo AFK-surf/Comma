@@ -138,8 +138,10 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmSkillsTest do
                  |> data()
 
         assert is_binary(content) and content != ""
-        # The same fields as the list, deletable included.
-        assert Map.delete(skill, "content") == listed
+        # The same fields as the list, deletable included, and the version
+        # of that content a change names.
+        assert Map.drop(skill, ["content", "revision"]) == listed
+        assert skill["revision"] == Base.encode16(:crypto.hash(:sha256, content), case: :lower)
       end
 
       {member_conn, _member} = member_conn(org, project)

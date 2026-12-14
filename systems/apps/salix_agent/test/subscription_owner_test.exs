@@ -25,15 +25,15 @@ defmodule SalixAgent.SubscriptionOwnerTest do
 
           # Part of a stream, then an error.
           {:partial, status, code} ->
-            SystemsRuntime.Proc.send(
-              reply_to,
-              {:subscription, id, %{"type" => "data", "data" => Base.encode64("data: {}\n\n")}}
-            )
+            partial(reply_to, id, %{"type" => "error", "status" => status, "code" => code})
 
-            SystemsRuntime.Proc.send(
-              reply_to,
-              {:subscription, id, %{"type" => "error", "status" => status, "code" => code}}
-            )
+          {:partial, status, code, class} ->
+            partial(reply_to, id, %{
+              "type" => "error",
+              "status" => status,
+              "code" => code,
+              "failure_class" => class
+            })
 
           _ ->
             SystemsRuntime.Proc.send(
@@ -47,6 +47,15 @@ defmodule SalixAgent.SubscriptionOwnerTest do
       end)
 
       {:reply, :ok, fun}
+    end
+
+    defp partial(reply_to, id, error) do
+      SystemsRuntime.Proc.send(
+        reply_to,
+        {:subscription, id, %{"type" => "data", "data" => Base.encode64("data: {}\n\n")}}
+      )
+
+      SystemsRuntime.Proc.send(reply_to, {:subscription, id, error})
     end
 
     def handle_cast(_, state), do: {:noreply, state}
@@ -1632,6 +1641,103 @@ defmodule SalixAgent.SubscriptionOwnerTest do
       refute Map.has_key?(saved, "cooldown_until"), inspect(answer)
       stop_supervised!(Worker)
     end
+  end
+
+  defp streaming_call(opts) do
+    into = fn {:data, _}, acc -> {:cont, acc} end
+
+    case opts["transport"].("https://worker/v1/responses", json: %{}, into: into) do
+      {:ok, %{status: status}} -> {:error, %{"status" => status}}
+      {:error, _, _} -> {:error, %{"status" => 503}}
+    end
+  end
+
+  test "an interrupted stream leaves a sole account ready for the retry" do
+    for class <- ["stream_missing_terminal", "empty_incomplete_response"] do
+      tenant = SalixStore.Ids.new_tenant_id()
+      a = account(tenant, %{"prepared" => true})
+      server(fn _ -> {:partial, 503, "upstream_stream_failed", class} end)
+
+      assert {:error, %{"status" => 503}} =
+               AccountPool.dispatch(config(tenant), &streaming_call/1)
+
+      {:ok, saved} = Store.get(tenant, a["id"])
+      refute Map.has_key?(saved, "cooldown_until"), class
+
+      stop_supervised!(Worker)
+      server(fn _ -> %{"ok" => true} end)
+      assert {:final, "ok", %{}} = AccountPool.dispatch(config(tenant), &model_request/1)
+      stop_supervised!(Worker)
+    end
+  end
+
+  test "a refusal or unclassified failure in a started stream still cools a sole account" do
+    for answer <- [
+          {:partial, 503, "upstream_stream_failed", "usage_limit_reached"},
+          {:partial, 503, "upstream_stream_failed", "rate_limit_exceeded"},
+          {:partial, 503, "upstream_stream_failed", "auth_unavailable"},
+          {:partial, 503, "upstream_stream_failed"}
+        ] do
+      tenant = SalixStore.Ids.new_tenant_id()
+      a = account(tenant, %{"prepared" => true})
+      server(fn _ -> answer end)
+
+      assert {:error, %{"status" => 503}} =
+               AccountPool.dispatch(config(tenant), &streaming_call/1)
+
+      {:ok, saved} = Store.get(tenant, a["id"])
+
+      assert is_integer(saved["cooldown_until"]) and
+               saved["cooldown_until"] > SystemsClock.system_time(:millisecond),
+             inspect(answer)
+
+      stop_supervised!(Worker)
+    end
+  end
+
+  test "an interrupted stream after credential recovery leaves a sole account ready", %{
+    tenant: tenant
+  } do
+    a = account(tenant, %{"prepared" => true})
+
+    server(fn cmd ->
+      case cmd["op"] do
+        "/prepare" ->
+          reply(cmd)
+
+        "/v1/responses" ->
+          case cmd["credential"]["credentials"]["access_token"] do
+            "old-token" -> {:error, 401, "auth_unavailable"}
+            "rotated" -> {:partial, 503, "upstream_stream_failed", "stream_missing_terminal"}
+          end
+      end
+    end)
+
+    assert {:error, %{"status" => 503}} = AccountPool.dispatch(config(tenant), &streaming_call/1)
+    {:ok, saved} = Store.get(tenant, a["id"])
+    assert saved["cooldown_until"] == nil
+  end
+
+  test "an interrupted stream still cools an account that has an alternative", %{tenant: tenant} do
+    accounts = for _ <- 1..2, do: account(tenant, %{"prepared" => true})
+    calls = SystemsRuntime.Atomics.new(1, [])
+
+    server(fn _ ->
+      SystemsRuntime.Atomics.add_get(calls, 1, 1)
+      {:partial, 503, "upstream_stream_failed", "stream_missing_terminal"}
+    end)
+
+    assert {:error, %{"status" => 503}} = AccountPool.dispatch(config(tenant), &streaming_call/1)
+    # A started response is not replayed on the other account.
+    assert SystemsRuntime.Atomics.get(calls, 1) == 1
+
+    cooled =
+      for a <- accounts,
+          {:ok, saved} = Store.get(tenant, a["id"]),
+          Map.has_key?(saved, "cooldown_until"),
+          do: a["id"]
+
+    assert length(cooled) == 1
   end
 
   test "legacy import preserves identity, credentials and disabled state without overwriting", %{

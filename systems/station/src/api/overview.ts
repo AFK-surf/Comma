@@ -4,6 +4,8 @@
 import { statfsSync } from "node:fs";
 import type { Accounts } from "../accounts/index.ts";
 import { mask } from "../accounts/index.ts";
+import { INSTANCE_HOST, RUNTIMES } from "../accounts/sources.ts";
+import { isRuntimeKind } from "../agents/runtime.ts";
 import type { Cloud } from "../cloud/state.ts";
 import type { Viewer } from "../mesh/credential.ts";
 import { platform } from "../platform/index.ts";
@@ -61,12 +63,23 @@ function diskRoom(path: string): unknown {
   }
 }
 
-export async function overview(d: OverviewDeps, viewer: Viewer, lang: Lang, host: string | null = null): Promise<unknown> {
+export async function overview(d: OverviewDeps, viewer: Viewer, lang: Lang, host: string | null = null, runnableProfiles = false): Promise<unknown> {
   const raw = d.config() ?? {};
   const sessions = d.store.listSessions();
   // The agents' runtime processes; background jobs' groups are recorded too (to be reaped), but they are jobs.
   const processes = d.store.listProcesses().filter((p) => p.runtime !== "job");
   const memory = await processMemory(processes.map((p) => p.pgid));
+  const installedOnly = runnableProfiles || (host !== null && host.startsWith(INSTANCE_HOST));
+  const installed = installedOnly && d.accounts ? new Set(RUNTIMES.filter((rt) => d.accounts!.isInstalled(rt))) : null;
+  const rawUpdates = d.updates?.get(lang) ?? [];
+  const updates =
+    installed !== null
+      ? rawUpdates.map((u: any) =>
+          u && typeof u === "object" && u.id !== "station" && isRuntimeKind(u.id)
+            ? { ...u, installed: installed.has(u.id) }
+            : u,
+        )
+      : rawUpdates;
   const connects = (Array.isArray(raw.connects) ? raw.connects : []).map((c: any) => {
     const mode = c.mode ?? "multi-session";
     const slack = c.slack ?? {};
@@ -96,7 +109,7 @@ export async function overview(d: OverviewDeps, viewer: Viewer, lang: Lang, host
     viewer: { via: "mesh", ...viewer },
     mesh: meshStatus(d.cloud),
     connects,
-    profiles: d.accounts?.profilesView(host) ?? [],
+    profiles: d.accounts?.profilesView(host, { installedOnly, ...(installed ? { installed } : {}) }) ?? [],
     footprint: null,
     processes: processes.map((p) => {
       const kb = memory.get(p.pgid);
@@ -113,7 +126,7 @@ export async function overview(d: OverviewDeps, viewer: Viewer, lang: Lang, host
     machineSignIns: d.accounts?.machineSignInsView() ?? [],
     // It shares profiles and skills with its workspace's other stations (share/index.ts).
     sharing: d.accounts !== undefined,
-    updates: d.updates?.get(lang) ?? [],
+    updates,
     slackApps: d.slack?.apps(viewer) ?? [],
   };
 }

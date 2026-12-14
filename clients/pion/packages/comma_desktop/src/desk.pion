@@ -66,6 +66,8 @@ pub enum DeskCmd {
   SleepGuardRefresh(Bool)
   SleepGuardSet(Bool)
   SleepGuardOpenLoginItems
+  // (an app's bundle picked in Settings › Proactive suggestions: its bundle id and name read off its Info.plist)
+  AppBundle(String)
 }
 
 ///|
@@ -90,6 +92,8 @@ pub enum DeskEv {
   AirDropResult(String, Bool)
   // (active_prog_or_empty, ok): real worker result of NotchBridge / NotchStop
   NotchResult(String, Bool)
+  // (the app's path, its bundle id ("" unreadable), its name)
+  AppBundle(String, String, String)
 }
 
 ///|
@@ -323,6 +327,20 @@ pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_g
     DeskCmd::ReadLocalDevice(dirs, ws) => {
       let id = read_local_device_id(w, dirs.to_array(), ws)
       emit(DeskEv::LocalDevice(ws, id))
+    }
+    DeskCmd::AppBundle(path) => {
+      // (readAppBundleInfo, proactivity/index.ts: `plutil -extract <key> raw` of its Info.plist)
+      let plist = path + "/Contents/Info.plist"
+      let read = fn(key : String) -> String {
+        match proc_exec_capture(w, ["/usr/bin/plutil", "-extract", key, "raw", "-o", "-", plist]) {
+          Ok(out) => out.trim().to_string()
+          Err(_) => ""
+        }
+      }
+      let bid = read("CFBundleIdentifier")
+      let shown = read("CFBundleDisplayName")
+      let named = if shown != "" { shown } else { read("CFBundleName") }
+      emit(DeskEv::AppBundle(path, if bid.length() > 255 { "" } else { bid }, app_bundle_name(path, named)))
     }
   }
 }
@@ -682,6 +700,22 @@ pub struct DeskHost {
   // neither side's `connectors` is read for this computer's device until it is let go (`release_drive`)
   mut drive_held : Bool
   mut local_ws_seen : String
+  // (apps picked whose Info.plist is being read: the path and who hears its bundle id and name)
+  app_bundle_waits : Array[(String, (String, String) -> Unit)]
+}
+
+///|
+/// An app's name as the page shows it (`readAppBundleInfo`): its bundle's name, else its file's without `.app`, at
+/// most 160 characters.
+pub fn app_bundle_name(path : String, named : String) -> String {
+  let name = if named != "" {
+    named
+  } else {
+    let parts = path.split("/")
+    let last = if parts.length() > 0 { parts[parts.length() - 1].to_string() } else { path }
+    if last.ends_with(".app") { last.slice(0, last.length() - 4).to_string() } else { last }
+  }
+  if name.length() > 160 { name.slice(0, 160).to_string() } else { name }
 }
 
 ///|
@@ -719,6 +753,7 @@ pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd,
     reset_failed: [],
     loaded: false,
     probed: [],
+    app_bundle_waits: [],
     reset_done: [],
     connector_dirs: connector_dirs.copy(),
     drive_held,
@@ -853,6 +888,17 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
     }
     DeskEv::Browsed(ok, said) => self.nearby.set(if ok { said } else { "{\"error\":" + comma_protocol::encode(comma_protocol::jstr(said)) + "}" })
     DeskEv::Answered(ok, said) => self.rpc_said.set((if ok { "ok " } else { "failed " }) + said)
+    DeskEv::AppBundle(path, bid, name) => {
+      let mut i = 0
+      while i < self.app_bundle_waits.length() {
+        if self.app_bundle_waits[i].0 == path {
+          let (_, told) = self.app_bundle_waits.remove(i)
+          told(bid, name)
+        } else {
+          i += 1
+        }
+      }
+    }
     DeskEv::LocalDevice(ws, id) =>
       if ws == self.local_ws_seen {
         self.bridge.set_local_device(id)
@@ -1229,6 +1275,14 @@ pub fn play_command(os : DesktopOs, file : String) -> Array[String] {
     DesktopOs::MacOS => ["/bin/sh", "-c", "afplay " + sh_quote(file) + " >/dev/null 2>&1 &"]
     _ => ["/bin/sh", "-c", "(paplay " + sh_quote(file) + " || aplay -q " + sh_quote(file) + ") >/dev/null 2>&1 &"]
   }
+}
+
+///|
+/// The bundle id and name of the app at `path` (an `.app` picked), read off the render thread: `told` hears them ("" a
+/// bundle id that could not be read).
+pub fn DeskHost::read_app_bundle(self : DeskHost, path : String, told : (String, String) -> Unit) -> Unit {
+  self.app_bundle_waits.push((path, told))
+  let _ = self.worker.send(DeskCmd::AppBundle(path))
 }
 
 ///|

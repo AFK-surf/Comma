@@ -646,6 +646,11 @@ async function exists(name: string, { strict = false }: { strict?: boolean } = {
   }
   return r.ok;
 }
+/** Probes started together, read in their order: a failure surfaces where the serial loop would have met it. */
+function inOrder<T>(probes: Promise<T>[]): (i: number) => Promise<T> {
+  for (const probe of probes) probe.catch(() => {});
+  return (i) => probes[i]!;
+}
 function pack(dir: string, name: string, into: string): string {
   const file = join(into, name);
   run(TAR, ["-czf", file, "-C", dir, "."]);
@@ -686,10 +691,12 @@ async function main(argv: string[]) {
       process.exit(done.status ?? 1);
     }
     case "status": {
-      for (const [p, part] of Object.entries(PARTS)) for (const t of part.targets) {
-        const k = key(p, t);
+      const rows: [string, Target, string][] = [];
+      for (const [p, part] of Object.entries(PARTS)) for (const t of part.targets) rows.push([p, t, key(p, t)]);
+      const published = inOrder(rows.map(([p, t, k]) => exists(asset(p, t, k))));
+      for (const [i, [p, t, k]] of rows.entries()) {
         const local = complete(cached(p, t, k), p, t) ? "cached" : "-";
-        const up = (await exists(asset(p, t, k))) ? "published" : "-";
+        const up = (await published(i)) ? "published" : "-";
         console.log(`${p.padEnd(12)} ${t.padEnd(14)} ${k}  ${local.padEnd(7)} ${up}`);
       }
       return;
@@ -701,9 +708,8 @@ async function main(argv: string[]) {
       const wanted: [string, Target][] = [];
       for (const a of targets) { const [p, t] = a.split(":"); wanted.push(pair(t ? [p!, t] : [p!])); }
       if (wanted.length === 0) for (const [p, part] of Object.entries(PARTS)) if (p !== "iroh-relay") for (const t of part.publish ?? part.targets) wanted.push([p, t]);
-      for (const [p, t] of wanted) {
-        if (!(await exists(asset(p, t, key(p, t)), { strict }))) console.log(`${p}:${t}`);
-      }
+      const there = inOrder(wanted.map(([p, t]) => exists(asset(p, t, key(p, t)), { strict })));
+      for (const [i, [p, t]] of wanted.entries()) if (!(await there(i))) console.log(`${p}:${t}`);
       return;
     }
     case "ensure": {

@@ -1,0 +1,155 @@
+// The desktop's carrying of a phone passkey request (passkey_host.pion): a tunnel generation per lookup and tunnel,
+// late words of an earlier one dropped; the system proxy as Chromium writes it; the proxies a tunnel goes through.
+
+import "comma_app"
+import "comma_host"
+import "comma_net"
+import "crypto"
+import "ui"
+
+fn pk_fill(b : Int, n : Int) -> Bytes {
+  let out = Bytes::new(n)
+  for i in 0..<n {
+    out[i] = b.to_byte()
+  }
+  out
+}
+
+fn pk_keys() -> comma_host::CableKeys {
+  comma_host::CableKeys::{ identity: pk_fill(0x11, 32), qr_secret: pk_fill(0x07, 16), ephemeral: pk_fill(0x22, 32) }
+}
+
+// (the advert a phone that scanned `uri` sends: routing id 026555, tunnel server 0, under the QR code's EID key)
+fn pk_advert(uri : String) -> Bytes {
+  let r = match comma_host::cable_qr_read(uri) {
+    Some(r) => r
+    None => abort("not a QR code")
+  }
+  let eid = match crypto::hkdf_sha256(Bytes::new(0), r.secret, comma_host::cable_bytes([1, 0, 0, 0]), 64) {
+    Ok(k) => k
+    Err(_) => abort("eid")
+  }
+  let key = Bytes::new(32)
+  eid.blit_to(key, 0, 0, 32)
+  let mac = Bytes::new(32)
+  eid.blit_to(mac, 32, 0, 32)
+  let cipher = match crypto::aes256_encrypt_block(key, comma_host::cable_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x02, 0x65, 0x55, 0, 0])) {
+    Ok(c) => c
+    Err(_) => abort("aes")
+  }
+  let tag = crypto::hmac_sha256(mac, cipher)
+  let out = Bytes::new(20)
+  cipher.blit_to(out, 0, 0, 16)
+  tag.blit_to(out, 0, 16, 4)
+  out
+}
+
+let pk_signing : String = "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"example.com\"}}"
+let pk_origin : String = "https://login.example.com"
+
+// (a request of tab 1 taken to its tunnel's opening, directly; the commands sent)
+fn pk_to_open(book : comma_host::BrowserPasskeys, gens : PasskeyGens, sent : Array[PasskeyTunnelCmd], id : Int) -> Int {
+  book.ask(1, "d", id, pk_origin, pk_origin, pk_signing, false, true)
+  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  let uri = match book.prompt(1) {
+    Some(p) => p.qr
+    None => abort("no QR code")
+  }
+  book.advert(pk_advert(uri))
+  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  let look = match sent[sent.length() - 1] {
+    PasskeyTunnelCmd::LookUp(1, g, _) => g
+    _ => abort("no lookup")
+  }
+  passkey_deliver(book, gens, PasskeyTunnelEv::LookedUp(1, look, "DIRECT"))
+  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  match sent[sent.length() - 1] {
+    PasskeyTunnelCmd::Open(1, g, _, _, "") => g
+    _ => abort("not opened directly")
+  }
+}
+
+test "passkey tunnels: a request cancelled and another started at once in the tab; the first tunnel's late words reach nothing" {
+  let book = comma_host::BrowserPasskeys::new(pk_keys)
+  let gens = PasskeyGens::new()
+  let sent : Array[PasskeyTunnelCmd] = []
+  match book.prompt(1) {
+    Some(_) => abort("a dialog before a request")
+    None => ()
+  }
+  let a = pk_to_open(book, gens, sent, 1)
+  // (A cancelled: its tunnel closed under its own generation)
+  book.dismiss(1)
+  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  match sent[sent.length() - 1] {
+    PasskeyTunnelCmd::Close(1, g) => debug_assert(g == a, "A's tunnel closed")
+    _ => abort("no close")
+  }
+  debug_assert(book.take_settled().length() == 1, "A ended")
+  // (B at once, in the same tab)
+  let b = pk_to_open(book, gens, sent, 2)
+  debug_assert(b != a, "B's tunnel is a generation of its own")
+  // (A's tunnel, late: it failed, closed, broke; none of it is B's)
+  passkey_deliver(book, gens, PasskeyTunnelEv::OpenFailed(1, a, "late"))
+  passkey_deliver(book, gens, PasskeyTunnelEv::Closed(1, a))
+  passkey_deliver(book, gens, PasskeyTunnelEv::Broke(1, a, "late"))
+  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  debug_assert(book.take_settled().length() == 0, "B runs on")
+  match book.prompt(1) {
+    Some(p) => debug_assert(p.phase == comma_app::BrowserPasskeyPhase::Connecting, "B still connecting")
+    None => abort("B's dialog gone")
+  }
+  // (B's own failure is B's)
+  passkey_deliver(book, gens, PasskeyTunnelEv::OpenFailed(1, b, "The tunnel answered HTTP 404."))
+  let s = book.take_settled()
+  debug_assert(s.length() == 1 && s[0].id == 2 && s[0].outcome == comma_host::PasskeyOutcome::Error("NotAllowedError", "The tunnel answered HTTP 404."), "B failed with its own tunnel")
+  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  // (no Bluetooth LE scan here: said so while the code shows)
+  book.dismiss(1)
+  book.ask(1, "d", 3, pk_origin, pk_origin, pk_signing, false, true)
+  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  match book.prompt(1) {
+    Some(p) => debug_assert(p.bluetooth == comma_app::BrowserPasskeyBluetooth::BluetoothUnsupported, "Bluetooth said unsupported")
+    None => abort("no dialog")
+  }
+}
+
+test "passkey tunnels: the system's proxy comes as PROXY host:port or DIRECT; an https: proxy URL given to a tunnel goes directly, as before a 200" {
+  let p = fn(host : String) { Some(comma_net::ProxyServer::{ host, port: 8080, authorization: None }) }
+  debug_assert(passkey_proxy_word(p("10.0.0.1")) == "PROXY 10.0.0.1:8080", "IPv4")
+  debug_assert(passkey_proxy_word(p("::1")) == "PROXY [::1]:8080" && passkey_proxy_word(p("[::1]")) == "PROXY [::1]:8080", "IPv6 in brackets, once")
+  debug_assert(passkey_proxy_word(None) == "DIRECT", "none")
+  debug_assert(comma_host::tunnel_proxy(passkey_proxy_word(p("::1"))) == Some("http://[::1]:8080"), "read back by the route")
+  // (the system's settings, through the word, to the route's proxy; a host it bypasses: directly)
+  let settings = comma_net::ProxySettings::{ https: p("proxy.example"), http: None, bypass: ["cable.ua5v.com"] }
+  let route = fn(url : String) -> Option[String] {
+    match comma_net::parse_origin(url) {
+      Ok(o) => comma_host::tunnel_proxy(passkey_proxy_word(settings.for_origin(o)))
+      Err(_) => abort("origin")
+    }
+  }
+  debug_assert(route("https://cable.auth.com") == Some("http://proxy.example:8080"), "through the system's HTTPS proxy, by CONNECT")
+  debug_assert(route("https://cable.ua5v.com") is None && passkey_proxy_word(comma_net::ProxySettings::direct().for_origin(comma_net::Origin::{ scheme: "https", host: "cable.auth.com", port: 443 })) == "DIRECT", "bypassed or none: DIRECT, directly")
+  debug_assert(passkey_proxy_of("http://10.0.0.1:8080") is Ok(_), "an HTTP proxy")
+  debug_assert(passkey_proxy_of("https://proxy.example") is Err((0, _)), "an HTTPS proxy: as one that failed before its 200")
+  // (the head's end found byte by byte, a binary frame after it)
+  let raw = Bytes::new(0).concat("HTTP/1.1 101 Switching Protocols\r\n\r\n".to_bytes()).concat(comma_host::cable_bytes([0x82, 0x02, 0xFF, 0xC3]))
+  debug_assert(passkey_head_end(raw) == 32 && passkey_head_end(comma_host::cable_bytes([0xFF, 13, 10, 13])) == -1, "the head's end")
+}
+
+test "passkey tunnels: the thread ends once its worker is closed, a tunnel under way stopped with it" (w : World) {
+  let (worker, ctx) : (ui::Worker[PasskeyTunnelCmd, PasskeyTunnelEv], ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) = ui::Worker::pair()
+  let done = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      passkey_tunnels_run(w, ctx)
+      done.store(1)
+    })
+    // (a tunnel to a loopback port nobody listens on, a message for it, and one for a tunnel there is not)
+    let _ = worker.send(PasskeyTunnelCmd::Open(1, 1, "wss://127.0.0.1:9/cable/connect/00/00", "wss://127.0.0.1:9", ""))
+    let _ = worker.send(PasskeyTunnelCmd::Send(1, 1, ImmBytes::from_string("x")))
+    let _ = worker.send(PasskeyTunnelCmd::Close(2, 7))
+    worker.close()
+  })
+  debug_assert(done.load() == 1, "the tunnels' thread ended (the app's quit waits on it)")
+}

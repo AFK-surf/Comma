@@ -394,8 +394,17 @@ class UtilityHost implements Host {
           Effect.asVoid(this.#call({ op: "openExternal", input: { url } })),
         returnToApp: Effect.ignore(this.#call({ op: "returnToApp", input: null })),
         pickAttachments: (request) => this.#call({ op: "chatPick", input: request }),
-        saveDownload: (fileName, content) =>
-          this.#call({ op: "saveDownload", input: { fileName, content } }),
+        saveDownload: (fileName, content, relativeDir) =>
+          this.#call({
+            op: "saveDownload",
+            input: {
+              fileName,
+              content,
+              ...(relativeDir ? { relativeDir } : {}),
+            },
+          }),
+        allocateDownloadDir: (folderName) =>
+          this.#call({ op: "allocateDownloadDir", input: { folderName } }),
         saveOpen: (fileName) => this.#call({ op: "saveOpen", input: { fileName } }),
         saveWrite: (id, bytes) =>
           Effect.asVoid(this.#call({ op: "saveWrite", input: { id, bytes } })),

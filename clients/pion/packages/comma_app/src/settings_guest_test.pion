@@ -1,0 +1,104 @@
+// A guest's Settings as AppSettingsRoute.tsx keeps them: Sign up not pressed again while its hand-over is under way
+// (`isPending={guestSignUpPending}`), a category a guest's session has not landing on General (`activeCategoryId`), and
+// General without the rows a guest has no use for (`guestHiddenSettingsSectionIds`: tone, system prompt, AirDrop,
+// onboarding).
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn guest_fed(m : comma_app_state::AppModel, guest : Bool) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, guest, false))))
+}
+
+fn sign_ups(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::BeginGuestSignUp) {
+      n += 1
+    }
+  }
+  n
+}
+
+test "guest settings: Sign up waits while its hand-over is under way, then can be pressed again" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Profile)
+  guest_fed(m, true)
+  t.run_for(300.0)
+  debug_assert(!t.get(view::Role::Button, label=msg("guest_banner_sign_up")).disabled, "pressable before")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("guest_banner_sign_up"))
+  t.run_for(100.0)
+  debug_assert(sign_ups(fx) == 1, "handed over once")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestSignUpPending(true))))
+  t.run_for(100.0)
+  debug_assert(t.get(view::Role::Button, label=msg("guest_banner_sign_up")).disabled, "waiting while the core has no answer")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("guest_banner_sign_up"))
+  t.run_for(100.0)
+  debug_assert(sign_ups(fx) == 1, "not handed over twice: \{sign_ups(fx)}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestSignUpPending(false))))
+  t.run_for(100.0)
+  debug_assert(!t.get(view::Role::Button, label=msg("guest_banner_sign_up")).disabled, "pressable once the answer is in")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("guest_banner_sign_up"))
+  t.run_for(100.0)
+  debug_assert(sign_ups(fx) == 2, "a failed hand-over can be tried again")
+  t.dispose()
+}
+
+test "guest settings: a category a guest's session has not opens General, as a link or a restored state" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  guest_fed(m, true)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::General), "a link to Model & API")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Privacy))
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Privacy), "one of its own kept")
+  // (Settings open on Usage & billing before the session is known to be a guest's)
+  let r = comma_app_state::AppModel::new(tasks=[])
+  r.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+  debug_assert(r.settings.get() == Some(comma_app_state::SettingsTab::UsageBilling), "a member's")
+  guest_fed(r, true)
+  debug_assert(r.settings.get() == Some(comma_app_state::SettingsTab::General), "restored for a guest")
+  // (a member's session keeps what it opened)
+  let k = comma_app_state::AppModel::new(tasks=[])
+  guest_fed(k, false)
+  k.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  debug_assert(k.settings.get() == Some(comma_app_state::SettingsTab::Models), "a member's link")
+}
+
+test "guest settings: General has no tone, system prompt, AirDrop or onboarding for a guest, a member's has" {
+  // (each section's row, there whether or not it is scrolled to)
+  let rows = [msg("settings_reply_style"), msg("settings_system_prompt_custom"), msg("settings_show_in_airdrop"), msg("settings_onboarding_replay")]
+  let has = fn(title : String) { settings_row_named(title) is Some(_) }
+  let (m, t, _) = opened(comma_app_state::SettingsTab::General)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["airdrop"]))))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Privacy))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_for(300.0)
+  for w in rows {
+    debug_assert(has(w), "a member's: \{w}")
+  }
+  guest_fed(m, true)
+  t.run_for(300.0)
+  for w in rows {
+    debug_assert(!has(w), "a guest's: \{w}")
+  }
+  debug_assert(has(msg("settings_default_home_view")) && has(msg("settings_language")), "this device's rows kept")
+  // (nor does Settings' search offer them: what it finds is on the page it opens)
+  let offered = fn() {
+    let titles : Array[String] = []
+    for it in settings_items(m, [comma_app_state::SettingsTab::General]) {
+      titles.push(it.title)
+    }
+    titles
+  }
+  for w in rows {
+    debug_assert(!offered().contains(w), "a guest's search: \{w}")
+  }
+  debug_assert(offered().contains(msg("settings_language")), "a guest's search keeps this device's rows")
+  guest_fed(m, false)
+  t.run_for(300.0)
+  for w in rows {
+    debug_assert(has(w), "a member's again: \{w}")
+  }
+  debug_assert(offered().contains(msg("settings_reply_style")) && offered().contains(msg("settings_onboarding_replay")), "a member's search")
+  t.dispose()
+}

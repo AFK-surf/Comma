@@ -234,11 +234,9 @@ describe("onWrite", () => {
   it("does not fire for POSTs that only read", async () => {
     const { api, listener } = watched(
       json(200, { ok: true, data: { status: "pending", interval: 5 } }),
-      json(200, { ok: true, data: { messages: {} } }),
       json(200, { ok: true, data: { status: "connected", interval: null } })
     );
     await api.completeAccountOAuth("acme", "attempt-1", "");
-    await api.revealTriageText("acme", "agt-1", ["r1"], null);
     expect(listener).not.toHaveBeenCalled();
 
     await api.completeAccountOAuth("acme", "attempt-1", "");

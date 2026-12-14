@@ -69,17 +69,111 @@ class BeamTestShardTest(unittest.TestCase):
         (self.systems / "scripts/ci/beam_test_timings.json").write_text(json.dumps(timings))
         result = self.run_planner("--plan", "--full")
         self.assertEqual(result.returncode, 0, result.stderr)
-        # 700 recorded seconds fit one job: each group gets a shard per 90
-        # seconds, five for the longer group and three for the other, on the
+        # 700 recorded seconds fit one job: each group gets a shard per 115
+        # seconds, four for the longer group and three for the other, on the
         # 8-CPU runner.
         [job] = json.loads(result.stdout)["include"]
-        self.assertEqual(job["partitions"], 8)
+        self.assertEqual(job["partitions"], 7)
         self.assertEqual(job["runner"], "blacksmith-8vcpu-ubuntu-2404")
         self.assertEqual(
             [shard.split(" ")[:2] for shard in job["shards"].split(";")],
-            [["1", "5"], ["2", "5"], ["3", "5"], ["4", "5"], ["5", "5"], ["1", "3"], ["2", "3"], ["3", "3"]],
+            [["1", "4"], ["2", "4"], ["3", "4"], ["4", "4"], ["1", "3"], ["2", "3"], ["3", "3"]],
         )
         self.assertIn("apps/billing_core/test", job["shards"].split(";")[0])
+
+    def write_app_tests(self, app, prefix, count, seconds, timings):
+        tests = self.systems / f"apps/{app}/test"
+        tests.mkdir(parents=True, exist_ok=True)
+        for index in range(count):
+            (tests / f"{prefix}{index}_test.exs").write_text("defmodule SomeTest do\n use ExUnit.Case\nend")
+            timings[f"apps/{app}/test/{prefix}{index}_test.exs"] = seconds
+
+    def planned_jobs(self, timings):
+        """Plans every app and returns each job's load and shards per group."""
+        (self.systems / "scripts/ci/beam_test_timings.json").write_text(json.dumps(timings))
+        result = self.run_planner("--plan", "--full")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        jobs = json.loads(result.stdout)["include"]
+        self.assertEqual([job["index"] for job in jobs], list(range(1, len(jobs) + 1)))
+        planned = []
+        owners = []
+        for job in jobs:
+            self.assertEqual(job["count"], len(jobs))
+            shards = job["shards"].split(";")
+            self.assertEqual(job["partitions"], len(shards))
+            self.assertLessEqual(len(shards), 10)
+            load = 0.0
+            groups = {}
+            firsts = 0
+            for shard in shards:
+                args = shard.split(" ")
+                groups[" ".join(args[2:])] = groups.get(" ".join(args[2:]), 0) + 1
+                firsts += args[0] == "1"
+                listed = self.run_planner(*args)
+                self.assertEqual(listed.returncode, 0, listed.stderr)
+                files = listed.stdout.splitlines()
+                owners.extend(files)
+                load += sum(timings[file] for file in files)
+            planned.append((load, groups, firsts))
+        # Every test file runs exactly once.
+        self.assertEqual(sorted(owners), sorted(timings))
+        return planned
+
+    def assert_groups_spread(self, planned):
+        for group in {group for _, groups, _ in planned for group in groups}:
+            counts = [groups.get(group, 0) for _, groups, _ in planned]
+            self.assertLessEqual(max(counts) - min(counts), 1, (group, counts))
+
+    def test_jobs_share_long_and_short_shards(self):
+        # Four 200-second files give four 200-second shards; ninety 10-second
+        # files give eight 112.5-second shards. Consecutive chunks of six
+        # would give the first job 1025 seconds and the second 450.
+        timings = {}
+        self.write_app_tests("billing_core", "long", 4, 200.0, timings)
+        self.write_app_tests("bridge_for_teams_core", "short", 90, 10.0, timings)
+        planned = self.planned_jobs(timings)
+        self.assertEqual(len(planned), 2)
+        self.assertLessEqual(abs(planned[0][0] - planned[1][0]), 100, planned)
+        self.assert_groups_spread(planned)
+
+    def test_jobs_share_each_groups_shards(self):
+        # One 500-second shard, eight 112.5-second shards and four 100-second
+        # shards. Placing by recorded time alone would give the second job six
+        # of the eight middle shards to match the first job's long one.
+        timings = {}
+        self.write_app_tests("billing_core", "long", 1, 500.0, timings)
+        self.write_app_tests("bridge_for_teams_core", "middle", 9, 100.0, timings)
+        self.write_app_tests("salix_web", "short", 4, 100.0, timings)
+        planned = self.planned_jobs(timings)
+        self.assertEqual(len(planned), 2)
+        self.assert_groups_spread(planned)
+
+    def test_full_jobs_share_each_groups_shards(self):
+        # Twenty shards fill two jobs. Placing each shard by its group's
+        # count, then recorded time, leaves the 104-second group six to four.
+        timings = {}
+        self.write_app_tests("billing_core", "long", 1, 500.0, timings)
+        self.write_app_tests("bridge_for_teams_core", "a", 3, 110.0, timings)
+        self.write_app_tests("salix_web", "b", 3, 109.0, timings)
+        self.write_app_tests("salix_store", "c", 3, 108.0, timings)
+        self.write_app_tests("salix_calendar", "d", 10, 104.0, timings)
+        planned = self.planned_jobs(timings)
+        self.assertEqual([sum(groups.values()) for _, groups, _ in planned], [10, 10])
+        self.assert_groups_spread(planned)
+
+    def test_groups_first_shards_spread_across_jobs(self):
+        # Three groups of four equal shards: a group's first shard holds its
+        # longest file, and one job must not run all three.
+        timings = {}
+        self.write_app_tests("bridge_for_teams_core", "a", 4, 100.0, timings)
+        self.write_app_tests("salix_web", "b", 4, 100.0, timings)
+        self.write_app_tests("salix_store", "c", 4, 100.0, timings)
+        planned = self.planned_jobs(timings)
+        self.assertEqual(len(planned), 2)
+        self.assert_groups_spread(planned)
+        firsts = [firsts for _, _, firsts in planned]
+        self.assertEqual(sum(firsts), 3)
+        self.assertLessEqual(max(firsts) - min(firsts), 1, firsts)
 
     def test_auth_chain_client_inputs_select_only_the_existing_web_owner(self):
         web = self.systems / "apps/comma_web/test"

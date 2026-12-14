@@ -380,6 +380,115 @@ defmodule SalixWeb.MultiSessionStationTaskTest do
     assert idle_status.pending == 0
     assert idle_status.for_ms == 3000
     assert idle_status.unmerged == true
+    refute Map.has_key?(idle_status, :last_turn_outcome)
+
+    # Multi-slot last_turn_outcome aggregation: completed + nil -> :completed
+    FakeConnector.on("task.status", fn %{"all" => true} ->
+      {:ok,
+       %{
+         "slots" => [
+           %{
+             "slot" => "lead",
+             "session" => "ses_lead",
+             "state" => "idle",
+             "pending" => 0,
+             "for_ms" => 1000,
+             "last_turn_outcome" => "completed"
+           },
+           %{
+             "slot" => "reviewer",
+             "session" => "ses_rev",
+             "state" => "idle",
+             "pending" => 0,
+             "for_ms" => 1000,
+             "last_turn_outcome" => nil
+           },
+           %{
+             "slot" => "qa",
+             "session" => "ses_qa",
+             "state" => "idle",
+             "pending" => 0,
+             "for_ms" => 1000,
+             "last_turn_outcome" => nil
+           }
+         ]
+       }}
+    end)
+
+    assert {:ok, %{state: :idle, last_turn_outcome: :completed}} =
+             StationTasks.session_statuses(ctx.group, ctx.conv)
+
+    # completed + aborted -> :aborted
+    FakeConnector.on("task.status", fn %{"all" => true} ->
+      {:ok,
+       %{
+         "slots" => [
+           %{
+             "slot" => "lead",
+             "session" => "ses_lead",
+             "state" => "idle",
+             "pending" => 0,
+             "for_ms" => 1000,
+             "last_turn_outcome" => "completed"
+           },
+           %{
+             "slot" => "reviewer",
+             "session" => "ses_rev",
+             "state" => "idle",
+             "pending" => 0,
+             "for_ms" => 1000,
+             "last_turn_outcome" => "aborted"
+           },
+           %{
+             "slot" => "qa",
+             "session" => "ses_qa",
+             "state" => "idle",
+             "pending" => 0,
+             "for_ms" => 1000,
+             "last_turn_outcome" => nil
+           }
+         ]
+       }}
+    end)
+
+    assert {:ok, %{state: :idle, last_turn_outcome: :aborted}} =
+             StationTasks.session_statuses(ctx.group, ctx.conv)
+
+    # completed + aborted + failed -> :failed
+    FakeConnector.on("task.status", fn %{"all" => true} ->
+      {:ok,
+       %{
+         "slots" => [
+           %{
+             "slot" => "lead",
+             "session" => "ses_lead",
+             "state" => "idle",
+             "pending" => 0,
+             "for_ms" => 1000,
+             "last_turn_outcome" => "completed"
+           },
+           %{
+             "slot" => "reviewer",
+             "session" => "ses_rev",
+             "state" => "idle",
+             "pending" => 0,
+             "for_ms" => 1000,
+             "last_turn_outcome" => "aborted"
+           },
+           %{
+             "slot" => "qa",
+             "session" => "ses_qa",
+             "state" => "idle",
+             "pending" => 0,
+             "for_ms" => 1000,
+             "last_turn_outcome" => "failed"
+           }
+         ]
+       }}
+    end)
+
+    assert {:ok, %{state: :idle, last_turn_outcome: :failed}} =
+             StationTasks.session_statuses(ctx.group, ctx.conv)
   end
 
   test "multi-session post uses row.start participant_id, answered_through_seq, and records pending_review only for primary",

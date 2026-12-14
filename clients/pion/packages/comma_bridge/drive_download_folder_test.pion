@@ -1,0 +1,154 @@
+// Drive's Download all keeps the selection's folder tree (transfers.ts `downloadBatch`, #7603): the desktop keeps the
+// files in one folder made for them in Downloads, each under its own folders, and the notice shows that folder; the
+// browser saves them as one archive; a single file is saved alone, as before.
+
+import "comma_app_state"
+import "comma_core"
+
+// (the hosted Drive: a folder with a folder in it, and a loose file at its root)
+fn ddf_answer(h : comma_core::FakeHost) -> Unit {
+  let g = "/v1/comma/groups/g_demo"
+  let _ = h.respond("GET", g + "/drive/tree", 200, "{\"entries\":[" +
+    "{\"path\":\"Family/a.png\",\"name\":\"a.png\",\"kind\":\"file\",\"size\":4096,\"modified_at\":1719990000}," +
+    "{\"path\":\"Family/sub/b.png\",\"name\":\"b.png\",\"kind\":\"file\",\"size\":4096,\"modified_at\":1719990000}," +
+    "{\"path\":\"notes.png\",\"name\":\"notes.png\",\"kind\":\"file\",\"size\":4096,\"modified_at\":1719990000}" +
+    "]}")
+  let mut more = true
+  while more {
+    more = false
+    match h.find("GET", g + "/drive/file?path=") {
+      Some(r) => {
+        let _ = h.respond_bytes("GET", r.req.path, 200, comma_app::sample_png())
+        more = true
+      }
+      None => ()
+    }
+  }
+}
+
+fn ddf_signed_in() -> Bridge {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      ddf_answer(app.host)
+      app.settle()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.read_files()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  b
+}
+
+fn ddf_id(b : Bridge, name : String) -> String {
+  for f in b.model.files.get() {
+    if f.name == name && !f.folder {
+      return f.id
+    }
+  }
+  ""
+}
+
+fn ddf_notice(b : Bridge) -> comma_app_state::Notice {
+  match b.model.ui.notice.get() {
+    Some(n) => n
+    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], tertiary: [], key: "", stays: false, said_detail: "", file_name: "", progress: None }
+  }
+}
+
+struct DdfKeep {
+  batch : Int
+  folder : String
+  dirs : Array[String]
+  name : String
+  size : Int
+  told : (Result[(String, String), String]) -> Unit
+}
+
+test "P-51 desktop: a folder picked whole is kept as that folder in Downloads, its tree under it; Reveal in Finder shows the folder" {
+  let b = ddf_signed_in()
+  let kept : Array[DdfKeep] = []
+  let flat : Array[String] = []
+  b.on_keep_in(fn(batch : Int, folder : String, dirs : Array[String], name : String, data : Bytes, told : (Result[(String, String), String]) -> Unit) {
+    kept.push(DdfKeep::{ batch, folder, dirs, name, size: data.length(), told })
+  })
+  b.on_keep(fn(name : String, _d : Bytes, _t : (Result[String, String]) -> Unit) { flat.push(name) })
+  let a = ddf_id(b, "a.png")
+  let bb = ddf_id(b, "b.png")
+  debug_assert(a != "" && bb != "", "the hosted files listed")
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles([a, bb])))
+  debug_assert(flat.length() == 0 && kept.length() == 2, "both kept in the folder, none loose: \{kept.length()} \{flat.length()}")
+  debug_assert(kept[0].folder == "Family" && kept[1].folder == "Family" && kept[0].batch == kept[1].batch, "the folder picked is the download's own: \{kept[0].folder}")
+  debug_assert(kept[0].dirs == [] && kept[0].name == "a.png" && kept[1].dirs == ["sub"] && kept[1].name == "b.png" && kept[0].size > 0, "each under its own folders")
+  debug_assert(ddf_notice(b).said == "ui_file_downloading", "under way until the system has them")
+  (kept[0].told)(Ok(("/Users/lin/Downloads/Family (1)/a.png", "/Users/lin/Downloads/Family (1)")))
+  debug_assert(ddf_notice(b).said == "ui_file_downloading", "one left")
+  (kept[1].told)(Ok(("/Users/lin/Downloads/Family (1)/sub/b.png", "/Users/lin/Downloads/Family (1)")))
+  let n = ddf_notice(b)
+  debug_assert(n.said == "file_download_complete_title" && n.key == "comma-drive-download-all" && n.detail == comma_app::msg("drive_download_all_complete", args=[("count", "2")]), "complete, said once: \{n.said} \{n.detail}")
+  debug_assert(n.actions.length() == 1 && n.actions[0].0 == "file_download_reveal_in_finder" && n.actions[0].1 == comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath("/Users/lin/Downloads/Family (1)"))), "Reveal in Finder shows the folder made")
+  let rows = b.model.ui.transfers.get()
+  debug_assert(rows[rows.length() - 1].stage == comma_app_state::TransferStage::Moved("/Users/lin/Downloads/Family (1)/sub/b.png"), "each row says where its file is")
+  comma_app::set_file_reader(None)
+}
+
+test "P-51 desktop: folders and loose files together go under the space's name; one failed is counted, the folder still shown" {
+  let b = ddf_signed_in()
+  let kept : Array[DdfKeep] = []
+  b.on_keep_in(fn(batch : Int, folder : String, dirs : Array[String], name : String, data : Bytes, told : (Result[(String, String), String]) -> Unit) {
+    kept.push(DdfKeep::{ batch, folder, dirs, name, size: data.length(), told })
+  })
+  let mut space = ""
+  let at = b.model.drive.get()
+  for sp in b.model.drive_spaces.get() {
+    if sp.id == at.space {
+      space = sp.name
+    }
+  }
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles([ddf_id(b, "a.png"), ddf_id(b, "notes.png")])))
+  debug_assert(kept.length() == 2 && kept[0].folder == comma_app_state::plan_batch_download([], [], space).0, "the space's name: \{kept[0].folder}")
+  debug_assert(kept[0].dirs == ["Family"] && kept[1].dirs == [], "each tree kept under it")
+  (kept[0].told)(Ok(("/home/lin/Downloads/" + kept[0].folder + "/Family/a.png", "/home/lin/Downloads/" + kept[0].folder)))
+  (kept[1].told)(Err("disk full"))
+  let n = ddf_notice(b)
+  debug_assert(n.said == "file_download_complete_title" && n.detail == comma_app::msg("drive_download_all_partial", args=[("saved", "1"), ("failed", "1")]), "one saved, one failed: \{n.detail}")
+  debug_assert(n.actions.length() == 1, "the folder shown")
+  comma_app::set_file_reader(None)
+}
+
+test "P-51 browser: Download all is saved once as one archive of the folder tree; a single file alone, as before" {
+  let b = ddf_signed_in()
+  let saved : Array[(String, Bytes)] = []
+  b.on_save(fn(name : String, data : Bytes) { saved.push((name, data)); Ok("") })
+  b.on_zip_downloads(true)
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles([ddf_id(b, "a.png"), ddf_id(b, "b.png")])))
+  debug_assert(saved.length() == 1 && saved[0].0 == "Family.zip", "one archive named for the folder: \{saved.length()}")
+  let zip = saved[0].1.to_string()
+  debug_assert(zip.starts_with("PK\u{3}\u{4}") && zip.contains("Family/a.png") && zip.contains("Family/sub/b.png"), "the tree's paths in it")
+  let n = ddf_notice(b)
+  debug_assert(n.said == "file_download_complete_title" && n.actions.length() == 0, "complete, nothing to reveal in a browser")
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles([ddf_id(b, "notes.png")])))
+  debug_assert(saved.length() == 2 && saved[1].0 == "notes.png", "a single file saved alone: \{saved[1].0}")
+  comma_app::set_file_reader(None)
+}
+
+test "P-51 browser: an archive that cannot be saved is said failed for all" {
+  let b = ddf_signed_in()
+  b.on_save(fn(_n : String, _d : Bytes) { Err("download_failed") })
+  b.on_zip_downloads(true)
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles([ddf_id(b, "a.png"), ddf_id(b, "b.png")])))
+  let n = ddf_notice(b)
+  debug_assert(n.said == "file_download_failed_title" && n.detail == comma_app::msg("drive_download_all_failed", args=[("count", "2")]), "failed: \{n.said}")
+  comma_app::set_file_reader(None)
+}

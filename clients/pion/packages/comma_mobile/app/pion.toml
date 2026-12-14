@@ -8,19 +8,18 @@ version = "0.1.0"
 license = "UNLICENSED"
 
 [dependencies]
-comma_mobile = { path = ".." }
-comma_protocol = { path = "../../comma_protocol" }
-comma_net = { path = "../../comma_net" }
-comma_store = { path = "../../comma_store" }
-comma_host = { path = "../../comma_host" }
-comma_i18n = { path = "../../comma_i18n" }
-comma_app_state = { path = "../../comma_app_state" }
-comma_app = { path = "../../comma_app" }
-comma_bridge = { path = "../../comma_bridge" }
-comma_ui = { path = "../../comma_ui" }
-# AFK-surf/invar at the workspace's pin (clients/pion/pion.toml).
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/signals" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/view" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/ui" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/hostapi" }
-host = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/host" }
+comma_mobile = { workspace = true }
+comma_protocol = { workspace = true }
+comma_net = { workspace = true }
+comma_store = { workspace = true }
+comma_host = { workspace = true }
+comma_i18n = { workspace = true }
+comma_app_state = { workspace = true }
+comma_app = { workspace = true }
+comma_bridge = { workspace = true }
+comma_ui = { workspace = true }
+signals = { workspace = true }
+view = { workspace = true }
+ui = { workspace = true }
+hostapi = { workspace = true }
+host = { workspace = true }

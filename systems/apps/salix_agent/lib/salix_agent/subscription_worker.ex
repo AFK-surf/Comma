@@ -125,6 +125,9 @@ defmodule SalixAgent.SubscriptionWorker do
     end
   end
 
+  # Failure classes of a stream that ended without its terminal event.
+  @stream_interrupted_classes ~w(stream_missing_terminal empty_incomplete_response)
+
   def server, do: SystemsRuntime.get_env(:salix_agent, :subscription_worker, __MODULE__)
 
   # Reuse the provider clients' request construction and incremental parsers.
@@ -135,7 +138,8 @@ defmodule SalixAgent.SubscriptionWorker do
         credential,
         on_chunk \\ fn -> :ok end,
         on_rejected \\ fn -> :ok end,
-        on_local_failure \\ fn -> :ok end
+        on_local_failure \\ fn -> :ok end,
+        on_stream_interrupted \\ fn -> :ok end
       ) do
     body = opts[:json] || Jason.decode!(opts[:body])
     into = opts[:into]
@@ -168,6 +172,11 @@ defmodule SalixAgent.SubscriptionWorker do
       {:error, status, code, {resp, seen}, failure_class} ->
         if not seen and rejected_before_execution?(status, code), do: on_rejected.()
         if local_failure?(code), do: on_local_failure.()
+        # The upstream stream ended early after it began, so the account served the call.
+        # A provider refusal such as a usage limit in the stream is not an interruption.
+        if seen and code == "upstream_stream_failed" and
+             failure_class in @stream_interrupted_classes,
+           do: on_stream_interrupted.()
 
         if seen and into do
           {:error, %RuntimeError{message: code}, resp}

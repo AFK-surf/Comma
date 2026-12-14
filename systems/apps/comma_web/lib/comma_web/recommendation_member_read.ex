@@ -59,6 +59,10 @@ defmodule CommaWeb.RecommendationMemberRead do
     end
   end
 
+  def call(deadline, fun, true), do: request(deadline, fun)
+  def call(deadline, fun, false), do: within(deadline, fun)
+  def both(a, b), do: List.to_tuple(map([a, b], & &1.(), 2))
+
   @doc "Maps independent requests concurrently. Each result arrives by its own deadline."
   def map(items, fun, concurrency) do
     items

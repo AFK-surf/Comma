@@ -142,13 +142,30 @@ export class FakeDesktop implements DesktopPorts {
   /** What Main's Downloads folder answers a save; by default it saves under the name asked. */
   save: (
     fileName: string,
-    content: Uint8Array
+    content: Uint8Array,
+    relativeDir?: string
   ) => Scripted<{
     downloadRef: string;
     fileName: string;
   } | null> = (fileName) => ({ downloadRef: `download:${fileName}`, fileName });
   /** Each file the core saved into Downloads. */
-  readonly saved: { fileName: string; content: Uint8Array }[] = [];
+  readonly saved: { fileName: string; content: Uint8Array; relativeDir?: string }[] =
+    [];
+  /** Each batch directory allocated in Downloads. */
+  readonly allocatedDirs: string[] = [];
+  /** What Main's Downloads folder answers a batch directory allocation. */
+  allocateDir: (
+    folderName: string
+  ) => Scripted<{ downloadRef: string; dirName: string } | null> = (folderName) => {
+    let dirName = folderName;
+    let attempt = 0;
+    while (this.allocatedDirs.includes(dirName)) {
+      attempt += 1;
+      dirName = `${folderName} (${attempt})`;
+    }
+    this.allocatedDirs.push(dirName);
+    return { downloadRef: `download-dir:${dirName}`, dirName };
+  };
   /** What Main answers a stream's opening; by default a new URL. */
   stream: (input: StreamRead & { type: string }) => Scripted<string> = () =>
     `comma-file://stream/${++this.#nextStream}`;
@@ -170,12 +187,23 @@ export class FakeDesktop implements DesktopPorts {
 
   saveDownload(
     fileName: string,
-    content: Uint8Array
+    content: Uint8Array,
+    relativeDir?: string
   ): Effect.Effect<{ downloadRef: string; fileName: string } | null, HostError> {
     return scripted(() => {
-      this.saved.push({ fileName, content });
-      return this.save(fileName, content);
+      this.saved.push({
+        fileName,
+        content,
+        ...(relativeDir !== undefined ? { relativeDir } : {}),
+      });
+      return this.save(fileName, content, relativeDir);
     });
+  }
+
+  allocateDownloadDir(
+    folderName: string
+  ): Effect.Effect<{ downloadRef: string; dirName: string } | null, HostError> {
+    return scripted(() => this.allocateDir(folderName));
   }
 
   /** Saves the core writes a part at a time, by id: their name and the parts written so far. */

@@ -43,6 +43,7 @@ import { gatedProvider, type AnchorObserver } from "./proactivity-service";
 import { proposalLabels, type ProposalLabels } from "./labels";
 
 export const T_ARRIVAL_MAX_AWAY_MS = 180_000;
+const TERMINAL_APPLY_FAILURES = new Set(["source_closed", "source_revoked"]);
 export const TRIGGER_COOLDOWN_MS = 5 * 60 * 1000;
 export const CLAIM_COOLDOWN_MS = 60_000;
 export const SAME_VISIT_CLAIM_BACKOFF_MS = [
@@ -977,17 +978,22 @@ export class ProactiveProposalsService
     this.#publishSlot();
   }
 
-  #worded(item: ProactiveProposalFloatItem): ProactiveProposalFloatItem {
+  #worded(
+    item: ProactiveProposalFloatItem,
+    terminalFailure = false
+  ): ProactiveProposalFloatItem {
     const labels = (this.#deps.labels ?? (() => proposalLabels("en")))();
     return {
       ...item,
       subtitle: labels.subtitle(item.sourceKind, item.lane, item.state),
       primaryActionLabel:
-        item.state === "created"
-          ? labels.openTask
-          : item.lane === "R"
-            ? labels.preview
-            : labels.createTask,
+        item.state === "failed" && terminalFailure
+          ? ""
+          : item.state === "created"
+            ? labels.openTask
+            : item.lane === "R"
+              ? labels.preview
+              : labels.createTask,
       dismissLabel: labels.dismiss,
     };
   }
@@ -1208,14 +1214,19 @@ export class ProactiveProposalsService
     mailKey: string,
     next:
       | { state: "applying" }
-      | { state: "failed"; statusText: string }
+      | { state: "failed"; statusText: string; terminalFailure?: boolean }
       | { state: "created" },
     holdMs: number | undefined
   ) {
     const shown = this.#shown.get(mailKey);
     if (!shown) return;
     const { state: _state, statusText: _text, ...rest } = shown.item;
-    shown.item = this.#worded({ ...rest, ...next });
+    const terminalFailure = next.state === "failed" && next.terminalFailure === true;
+    const itemNext =
+      next.state === "failed"
+        ? { state: next.state, statusText: next.statusText }
+        : next;
+    shown.item = this.#worded({ ...rest, ...itemNext }, terminalFailure);
     this.#holdFor(shown, holdMs);
     this.#publishSlot();
   }
@@ -1322,7 +1333,11 @@ export class ProactiveProposalsService
         const labels = (this.#deps.labels ?? (() => proposalLabels("en")))();
         this.#setState(
           input.mailKey,
-          { state: "failed", statusText: labels.applyFailed(result.errorCode) },
+          {
+            state: "failed",
+            statusText: labels.applyFailed(result.errorCode),
+            terminalFailure: TERMINAL_APPLY_FAILURES.has(result.errorCode),
+          },
           PROPOSAL_FAILED_MS
         );
       }

@@ -129,7 +129,7 @@ defmodule SalixIM.MailInteractionBudgetContractTest do
   test "T5: pool_budget pre-check matches Actor reserve admission across every pool, spacing, and 90s in-flight TTL" do
     # Deterministic sequence per pool verifying pre-check == Actor admission, spacing,
     # in-flight release on quiet, and exact 90_000ms TTL expiry.
-    for pool <- [:ordinary, :code, :prep, :signal, :agent, :agent_code] do
+    for pool <- [:ordinary, :reserve, :code, :prep, :signal, :agent, :agent_code] do
       conv = %{"metadata" => %{}}
       cmd1 = present_cmd(pool, 1, @t0)
 
@@ -202,9 +202,11 @@ defmodule SalixIM.MailInteractionBudgetContractTest do
   end
 
   test "T5: pool_budget pre-check matches Actor reserve rejection when each isolated pool reaches its exact daily cap" do
-    # Verify exact daily notification cap for isolated unspaced pools (:code=6, :prep=8)
-    # and spaced pool (:signal=2 with 2h spacing).
+    # Verify exact daily notification cap for isolated unspaced pools (:reserve=4, :code=6, :prep=8)
+    # and spaced pools (:ordinary=8 with 10m spacing, :signal=2 with 2h spacing).
     scenarios = [
+      {:ordinary, 8, 10 * 60 * 1_000 + 1_000, :proactive_notification_budget_exhausted},
+      {:reserve, 4, 1_000, :proactive_notification_budget_exhausted},
       {:code, 6, 1_000, :proactive_budget_exhausted},
       {:prep, 8, 1_000, :proactive_notification_budget_exhausted},
       {:signal, 2, 2 * 60 * 60 * 1_000 + 1_000, :proactive_notification_budget_exhausted}
@@ -568,18 +570,18 @@ defmodule SalixIM.MailInteractionBudgetContractTest do
       do: conv |> MailInteraction.tr_entries() |> Jason.encode!() |> byte_size()
 
     test "T7: T/R deliveries and Router notifications never exceed one :ordinary cap together" do
-      # Every interleaving of seven deliveries, 31 minutes apart (past the 30-minute spacing): the ordinary
-      # notification cap is 5, whoever spends it.
-      for pattern <- 0..(2 ** 7 - 1) do
+      # Every interleaving of nine deliveries, 11 minutes apart (past the 10-minute spacing): the ordinary
+      # notification cap is 8, whoever spends it.
+      for pattern <- 0..(2 ** 9 - 1) do
         kinds =
-          for bit <- 0..6,
+          for bit <- 0..8,
               do: if(Bitwise.band(pattern, Bitwise.bsl(1, bit)) == 0, do: :tr, else: :router)
 
         {_conv, admitted} =
           kinds
           |> Enum.with_index(1)
           |> Enum.reduce({%{"metadata" => %{}}, []}, fn {kind, i}, {conv, admitted} ->
-            t = @t0 + i * 31 * 60_000
+            t = @t0 + i * 11 * 60_000
 
             precheck =
               MailInteraction.pool_budget(conv, @owner, :ordinary, :notification, t,
@@ -626,7 +628,7 @@ defmodule SalixIM.MailInteractionBudgetContractTest do
             end
           end)
 
-        assert length(admitted) == 5, "pattern #{pattern}"
+        assert length(admitted) == 8, "pattern #{pattern}"
       end
     end
 

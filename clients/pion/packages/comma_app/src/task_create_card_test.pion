@@ -1,0 +1,282 @@
+// `/new-task`'s card in a chat (AgentRequestCard.tsx `TaskCreateRequestCard`, AgentRequestCard.test.tsx
+// "AgentRequestCard (task_create)", TaskCreateRequestCard.chromium.test.tsx): the New task window's choices inline,
+// what it makes told to its request, and its receipts.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn tc_ask(status~ : String = "pending", outcome~ : String = "", made~ : (String, String, String) = ("", "", "")) -> comma_app_state::AgentAsk {
+  comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask("rq:cap-task", comma_app_state::AskKind::AskTaskCreate(made.0, made.1, made.2), msg("agent_request_task_create_title"), reason="Refactor the login flow"),
+    icon: "ListChecksIcon",
+    name: "Refactor the login flow",
+    status,
+    outcome,
+  }
+}
+
+test "/new-task's card: the window's choices inline, Create makes the Task and completes its request with what was made" {
+  let (m, fx, t) = rp_card_page(comma_app_state::Card::Agent(tc_ask()))
+  // The card holds the draft (its prompt the words), never the window.
+  debug_assert(m.new_task_for.get() == "rq:cap-task", "the card holds the New task draft")
+  match m.new_task.get() {
+    Some(d) => debug_assert(d.text == "Refactor the login flow", "its prompt is the Task's words")
+    None => debug_assert(false, "a draft")
+  }
+  debug_assert(t.query(view::Role::Dialog, label=msg("station_task_new")) is None, "no New task window")
+  debug_assert(!m.new_task_open.get(), "nothing covers the app")
+  debug_assert(shows(t, msg("station_task_machine")) && shows(t, msg("station_task_model")) && shows(t, msg("agent_request_task_create_remember")), "its choices' labels and Remember")
+  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "Create waits for a model")
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "", family: "", efforts: [], explicit: false, default: true },
+  ]))
+  t.run_for(200.0)
+  debug_assert(!t.get(view::Role::Button, label=msg("station_task_create")).disabled, "a model: Create")
+  let key = match m.new_task.get() { Some(d) => d.key; None => "" }
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_for(200.0)
+  let mut started = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::StartTask(k, words) => started = k == key && words == "Refactor the login flow"
+      _ => ()
+    }
+  }
+  debug_assert(started, "the Task made as the window makes it")
+  // Made: its request is completed with what was made, no toast, the draft let go.
+  let done = m.dispatch(comma_app_state::AppAction::NewTaskStarted(key, "cnv-new"))
+  let mut told = false
+  for e in done {
+    match e {
+      comma_app_state::Effect::Ask(comma_app_state::AskFx::CompleteTaskCreate(id, k, kind, parts)) =>
+        told = id == "rq:cap-task" && k == key && kind == "task" && parts[0] == ("conversation_id", "cnv-new")
+      _ => ()
+    }
+  }
+  debug_assert(told, "its request completed with the Task made")
+  debug_assert(m.new_task.get() is None && m.new_task_for.get() == "", "the draft let go")
+  t.run_for(200.0)
+  debug_assert(!shows(t, msg("station_task_created")), "no Task created toast")
+  t.dispose()
+}
+
+test "/new-task's card: Cancel declines its request; the window takes the draft back with Mod+N" {
+  let (m, fx, t) = rp_card_page(comma_app_state::Card::Agent(tc_ask()))
+  t.click(view::Role::Button, label=msg("agent_request_task_create_cancel"))
+  t.run_for(100.0)
+  debug_assert(rp_asked(fx) == [comma_app_state::AskFx::Decline("rq:cap-task")], "Cancel declines it")
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_for(400.0)
+  debug_assert(m.new_task_for.get() == "" && t.query(view::Role::Dialog, label=msg("station_task_new")) is Some(_), "the window opens with a draft of its own")
+  t.dispose()
+}
+
+test "/new-task's card: created, declined and expired receipts" {
+  let (_m, _fx, t) = rp_card_page(comma_app_state::Card::Agent(tc_ask(status="completed", outcome="created", made=("task", "Lin's Mac", "Claude"))))
+  debug_assert(rp_says(t, msg("agent_request_task_create_created")) && rp_says(t, "Lin's Mac / Claude"), "Task created, where and on what")
+  debug_assert(rp_says(t, "Refactor the login flow"), "about its prompt")
+  t.dispose()
+  let (_m2, _fx2, t2) = rp_card_page(comma_app_state::Card::Agent(tc_ask(status="completed", outcome="created", made=("request", "Lin", ""))))
+  debug_assert(rp_says(t2, msg("agent_request_task_create_request_sent")), "a request sent")
+  t2.dispose()
+  let (_m3, _fx3, t3) = rp_card_page(comma_app_state::Card::Agent(tc_ask(status="completed", outcome="declined")))
+  debug_assert(rp_says(t3, msg("agent_request_task_create_cancelled")), "cancelled")
+  t3.dispose()
+  let (m4, _fx4, t4) = rp_card_page(comma_app_state::Card::Agent(tc_ask(status="expired")))
+  debug_assert(rp_says(t4, msg("agent_request_task_create_expired_note")), "no task was created")
+  debug_assert(m4.new_task.get() is None, "an ended card holds no draft")
+  t4.dispose()
+}
+
+test "/new-task's card: a request sent from it completes its request with the request made and whom it went to" {
+  let (m, _fx, t) = rp_card_page(comma_app_state::Card::Agent(tc_ask()))
+  let key = match m.new_task.get() { Some(d) => d.key; None => "" }
+  m.act(comma_app_state::AppAction::NewTaskKind("request"))
+  m.act(comma_app_state::AppAction::NewTaskRecipient("grant-lin", "Lin"))
+  t.run_for(100.0)
+  let _ = m.dispatch(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskTaskCreate(tc_ask(), "Lin", "", false)))
+  let done = m.dispatch(comma_app_state::AppAction::NewTaskStarted(key, "req-42"))
+  let mut told = false
+  for e in done {
+    match e {
+      comma_app_state::Effect::Ask(comma_app_state::AskFx::CompleteTaskCreate(id, _, kind, parts)) =>
+        told = id == "rq:cap-task" && kind == "request" && parts == [("request_id", "req-42"), ("target_label", "Lin")]
+      _ => ()
+    }
+  }
+  debug_assert(told, "the request made and whom it went to")
+  t.dispose()
+}
+
+test "/new-task's card: cached cloud models do not prematurely auto-submit before NewTaskRestore or after fallback, while online remembered place auto-submits once" {
+  // 1. Pre-cached cloud models + remember pref enabled BEFORE card mounts:
+  //    must NOT auto-submit before NewTaskRestore, nor after offline A -> empty B -> TargetCloud fallback.
+  let (m, fx, t) = rp_card_page(comma_app_state::Card::Agent(tc_ask()))
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "", family: "", efforts: [], explicit: false, default: true },
+  ]))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::slash_new_task_remember_pref, "true"))))
+  t.run_for(200.0)
+  let count_starts = fn(xs : Array[comma_app_state::Effect]) -> Int {
+    let mut n = 0
+    for e in xs {
+      match e {
+        comma_app_state::Effect::StartTask(_, _)
+        | comma_app_state::Effect::StartCloudTask(_, _, _, _)
+        | comma_app_state::Effect::StartComputerTask(_, _, _, _, _, _)
+        | comma_app_state::Effect::StartTaskAt(_, _, _) => n = n + 1
+        _ => ()
+      }
+    }
+    n
+  }
+  debug_assert(count_starts(fx) == 0, "0 auto-starts before NewTaskRestore even with cached cloud models")
+
+  m.act(comma_app_state::AppAction::NewTaskRestore("station:st_offline", ""))
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_offline", false), ("st_empty", true)]), false))
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_empty", loading: false, failed: "", runs: [] }))
+  t.run_for(200.0)
+  debug_assert(m.new_task_remembered_place_holds_for.get() == "", "remembered place no longer holds after fallback")
+  debug_assert(count_starts(fx) == 0, "0 auto-starts after fallback to TargetCloud")
+
+  // User explicitly clicks Create -> exactly 1 task created.
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_for(200.0)
+  debug_assert(count_starts(fx) == 1, "exactly 1 task created after clicking Create")
+  t.dispose()
+
+  // 2. When remembered station A IS online and ready, auto-submits exactly once after NewTaskRestore settles.
+  let (m2, fx2, t2) = rp_card_page(comma_app_state::Card::Agent(tc_ask()))
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::slash_new_task_remember_pref, "true"))))
+  m2.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "", family: "", efforts: [], explicit: false, default: true },
+  ]))
+  t2.run_for(100.0)
+  debug_assert(count_starts(fx2) == 0, "waits for NewTaskRestore before auto-submitting")
+  m2.act(comma_app_state::AppAction::NewTaskRestore("station:st_online", ""))
+  m2.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_online", true)]), false))
+  m2.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{
+    station: "st_online",
+    loading: false,
+    failed: "",
+    runs: [comma_app_state::NewTaskComputerRun::{ key: "p1\tm1", profile: "p1", profile_name: "P1", runtime: "claude", model: "m1" }],
+  }))
+  t2.run_for(200.0)
+  let mut computer_started = false
+  for e in fx2 {
+    match e {
+      comma_app_state::Effect::StartComputerTask(_, _, st, rt, prof, model) =>
+        computer_started = st == "st_online" && rt == "claude" && prof == "p1" && model == "m1"
+      _ => ()
+    }
+  }
+  debug_assert(count_starts(fx2) == 1 && computer_started, "auto-submits once with exact StartComputerTask on st_online")
+  t2.dispose()
+
+  // 3. Restoring a non-default cloud model with pre-cached cloud models must publish target & model BEFORE
+  //    `holds_for` so `card.reacts` emits StartCloudTask with the restored model, never default StartTask.
+  let (m3, fx3, t3) = rp_card_page(comma_app_state::Card::Agent(tc_ask()))
+  m3.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "", family: "", efforts: [], explicit: false, default: true },
+    comma_app_state::NewTaskModel::{ id: "gpt-6-astra", name: "GPT-6 Astra", vendor: "openai", family: "", efforts: [], explicit: false, default: false },
+  ]))
+  m3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::slash_new_task_remember_pref, "true"))))
+  t3.run_for(100.0)
+  debug_assert(count_starts(fx3) == 0, "no auto-start before NewTaskRestore")
+  m3.act(comma_app_state::AppAction::NewTaskRestore("salix", "model:gpt-6-astra"))
+  t3.run_for(200.0)
+  let mut cloud_started = false
+  for e in fx3 {
+    match e {
+      comma_app_state::Effect::StartCloudTask(_, _, model_id, _) => cloud_started = model_id == "gpt-6-astra"
+      _ => ()
+    }
+  }
+  debug_assert(count_starts(fx3) == 1 && cloud_started, "auto-submits StartCloudTask with restored non-default model")
+  t3.dispose()
+
+  // 4. Reopening with a new bound `/new-task` card clears stale `new_task_computer` runs while preserving the
+  //    workspace's picked run key (`new_task_computer_pick`) across reopen:
+  //    (a) fresh empty `[]` -> 0 auto-starts;
+  //    (b) fresh `[claude, codex]` -> auto-submits 1 StartComputerTask hitting the remembered second run `codex`;
+  //    (c) fresh `[claude]` (picked `codex` gone) -> falls back to valid `claude`.
+  let run_claude = comma_app_state::NewTaskComputerRun::{ key: "p_claude\t", profile: "p_claude", profile_name: "Claude", runtime: "claude", model: "" }
+  let run_codex = comma_app_state::NewTaskComputerRun::{ key: "p_codex\t", profile: "p_codex", profile_name: "Codex", runtime: "codex", model: "" }
+  let bind_new_card = fn(m : comma_app_state::AppModel, id : String) -> Unit {
+    let ask = comma_app_state::AgentAsk::{
+      ..comma_app_state::agent_ask(id, comma_app_state::AskKind::AskTaskCreate("", "", ""), msg("agent_request_task_create_title"), reason="Refactor the login flow"),
+      icon: "ListChecksIcon",
+      name: "Refactor the login flow",
+      status: "pending",
+      outcome: "",
+    }
+    m.act(comma_app_state::AppAction::ChatLoaded("home", [
+      comma_app_state::Message::{ id: "m-agent-" + id, from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::Agent(ask))] },
+    ]))
+  }
+
+  // (a) A had [claude, codex], user picked codex, closed, then new bound card sees fresh empty `[]` -> 0 starts.
+  let (m4a, fx4a, t4a) = rp_card_page(comma_app_state::Card::Agent(tc_ask()))
+  m4a.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_online", loading: false, failed: "", runs: [run_claude, run_codex] }))
+  m4a.act(comma_app_state::AppAction::NewTaskComputerRun("p_codex\t"))
+  m4a.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::slash_new_task_remember_pref, "true"))))
+  bind_new_card(m4a, "rq:cap-task-4a")
+  m4a.act(comma_app_state::AppAction::CloseNewTask)
+  t4a.run_for(100.0)
+  debug_assert(m4a.new_task_for.get() == "rq:cap-task-4a", "4a bound to new card")
+  m4a.act(comma_app_state::AppAction::NewTaskRestore("station:st_online", ""))
+  m4a.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_online", true)]), false))
+  t4a.run_for(100.0)
+  debug_assert(m4a.new_task_computer_run_now("st_online") is None && count_starts(fx4a) == 0, "4a stale runs cleared; 0 starts before fresh profiles")
+  m4a.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_online", loading: false, failed: "", runs: [] }))
+  t4a.run_for(100.0)
+  debug_assert(count_starts(fx4a) == 0, "4a 0 starts after fresh empty profiles")
+  t4a.dispose()
+
+  // (b) Same flow, fresh [claude, codex] -> auto-submits 1 StartComputerTask hitting remembered second run `codex`.
+  let (m4b, fx4b, t4b) = rp_card_page(comma_app_state::Card::Agent(tc_ask()))
+  m4b.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_online", loading: false, failed: "", runs: [run_claude, run_codex] }))
+  m4b.act(comma_app_state::AppAction::NewTaskComputerRun("p_codex\t"))
+  m4b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::slash_new_task_remember_pref, "true"))))
+  bind_new_card(m4b, "rq:cap-task-4b")
+  m4b.act(comma_app_state::AppAction::CloseNewTask)
+  t4b.run_for(100.0)
+  debug_assert(m4b.new_task_for.get() == "rq:cap-task-4b", "4b bound to new card")
+  m4b.act(comma_app_state::AppAction::NewTaskRestore("station:st_online", ""))
+  m4b.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_online", true)]), false))
+  m4b.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_online", loading: false, failed: "", runs: [run_claude, run_codex] }))
+  t4b.run_for(200.0)
+  let mut hit_codex = false
+  for e in fx4b {
+    match e {
+      comma_app_state::Effect::StartComputerTask(_, _, st, rt, prof, _) => hit_codex = st == "st_online" && rt == "codex" && prof == "p_codex"
+      _ => ()
+    }
+  }
+  debug_assert(count_starts(fx4b) == 1 && hit_codex, "4b preserves picked second run codex across reopen")
+  t4b.dispose()
+
+  // (c) Same flow, fresh [claude] (picked codex gone) -> auto-submits 1 StartComputerTask falling back to `claude`.
+  let (m4c, fx4c, t4c) = rp_card_page(comma_app_state::Card::Agent(tc_ask()))
+  m4c.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_online", loading: false, failed: "", runs: [run_claude, run_codex] }))
+  m4c.act(comma_app_state::AppAction::NewTaskComputerRun("p_codex\t"))
+  m4c.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::slash_new_task_remember_pref, "true"))))
+  bind_new_card(m4c, "rq:cap-task-4c")
+  m4c.act(comma_app_state::AppAction::CloseNewTask)
+  t4c.run_for(100.0)
+  debug_assert(m4c.new_task_for.get() == "rq:cap-task-4c", "4c bound to new card")
+  m4c.act(comma_app_state::AppAction::NewTaskRestore("station:st_online", ""))
+  m4c.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_online", true)]), false))
+  m4c.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_online", loading: false, failed: "", runs: [run_claude] }))
+  t4c.run_for(200.0)
+  let mut hit_claude = false
+  for e in fx4c {
+    match e {
+      comma_app_state::Effect::StartComputerTask(_, _, st, rt, prof, _) => hit_claude = st == "st_online" && rt == "claude" && prof == "p_claude"
+      _ => ()
+    }
+  }
+  debug_assert(count_starts(fx4c) == 1 && hit_claude, "4c falls back to valid claude when picked codex is gone")
+  t4c.dispose()
+}

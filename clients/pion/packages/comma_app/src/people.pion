@@ -580,6 +580,8 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
   let leaving_collabs : signals::Signal[Array[String]] = signals::signal([])
   let leave_of : signals::Ref[(String, String)] = signals::ref_new(("", ""))
   let leaving : signals::Signal[Bool] = signals::signal(false)
+  let close_of : signals::Ref[String] = signals::ref_new("")
+  let closing_collab : signals::Signal[Bool] = signals::signal(false)
   parent.reacts(fn() { m.more.changes.get() }, fn(changes : Array[(String, String)]) {
     let cur = signals::untracked(fn() { leaving_collabs.get() })
     if cur.length() == 0 {
@@ -805,6 +807,11 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
                       leave_of.v = (rid, tid)
                       comma_ui::cause(fn() { leaving.set(true) })
                     }, icon=ic("CircleMinusOutlineIcon"), danger=true))
+                  } else if action == "close_collab" {
+                    items.push(comma_ui::menu_item(msg("people_collab_close"), fn() {
+                      close_of.v = tid
+                      comma_ui::cause(fn() { closing_collab.set(true) })
+                    }, icon=ic("CircleXIcon"), danger=true))
                   }
                 }
                 items
@@ -857,6 +864,17 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
         if ctid != "" {
           m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("task:" + ctid)))
         }
+      }
+    }, hierarchy=comma_ui::Hierarchy::Destructive)
+  })
+  // (closing an open hosted collaboration: asked again first)
+  comma_ui::dialog_node(f.layer, closing_collab, fn() { msg("people_collab_close_title") }, description=fn() { msg("people_collab_close_description") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, fn() { comma_ui::cause(fn() { closing_collab.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("people_collab_close_confirm") }, fn() {
+      comma_ui::cause(fn() { closing_collab.set(false) })
+      let ctid = close_of.v
+      if ctid != "" {
+        more_do(m, comma_app_state::MoreCmd::CloseCollaboration(ctid, true))
       }
     }, hierarchy=comma_ui::Hierarchy::Destructive)
   })
@@ -1130,7 +1148,7 @@ fn together_pane(parent : view::View, f : Frame, d : comma_app_state::TogetherDr
                 let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
                 let _ = words_node(w, fn() { why }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
               })
-              let _ = comma_ui::icon_button_node(err, ic("XIcon"), fn() { msg("people_close") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherEdited)) }, size=comma_ui::Size::Xs)
+              let _ = comma_ui::close_button_node(err, fn() { msg("people_close") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherEdited)) }, size=comma_ui::CloseSize::CloseMd)
             })
           }
           _ => ()

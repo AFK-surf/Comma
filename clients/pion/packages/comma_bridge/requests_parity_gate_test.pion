@@ -189,7 +189,7 @@ test "Inbox e2e: the workspace's requests and the ones sent are read as the Inbo
 test "Forward e2e: a message sent into a new Task together starts the Task with the people picked, its words the first message; one with more than words follows into it" {
   let r = rp_home(demo_msg("u-1", 1, "user", "Please review the launch plan", "") + "," + demo_msg("a-1", 2, "agent", "Here is the plan.", ""))
   let before = sent(r, "StartCollaboration")
-  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardNew("", ["u_mia"], "u-1", "new-1-1"))))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardNew("", ["u_mia"], "u-1", "new-1-1", true))))
   debug_assert(sent(r, "StartCollaboration") == before + 1, "the Task together asked of the core, once")
   let mut body = ""
   for s in r.app.host.sent {
@@ -204,7 +204,7 @@ test "Forward e2e: a reply in Home's Router chat goes into a Task together from 
   // Old: the send took the open Task's conversation as its source; from Home none is open, so it was refused as
   // `invalid` before any request. New: the source is the conversation the message is in, Home's Router chat here.
   let r = rp_home(demo_msg("u-1", 1, "user", "Please review the launch plan", "") + "," + demo_msg("a-1", 2, "agent", "Here is the plan.", ""))
-  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Forward("g_team", "t_team", "a-1", "fwd-home-1"))))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Forward("g_team", "t_team", "a-1", "fwd-home-1", true))))
   r.app.settle()
   let mut body = ""
   for s in r.app.host.sent {
@@ -227,8 +227,8 @@ test "Forward e2e: sent after another Task is opened, a message goes from where 
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardTargets("picked"))))
   r.b.act(comma_app_state::AppAction::SelectTask(Some("t-other")))
   r.app.settle()
-  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Forward("g_team", "t_team", "picked", "fwd-switch"))))
-  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Forward("g_team", "t_team", "never-shown", "fwd-lost"))))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Forward("g_team", "t_team", "picked", "fwd-switch", true))))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Forward("g_team", "t_team", "never-shown", "fwd-lost", true))))
   r.app.settle()
   let bodies : Array[String] = []
   for s in r.app.host.sent {

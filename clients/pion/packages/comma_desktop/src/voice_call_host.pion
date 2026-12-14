@@ -1134,9 +1134,9 @@ pub fn VoiceCallHost::poll(self : VoiceCallHost) -> Unit {
           return
         }
         let msg_text = if code == "mic_denied" {
-          comma_app::en_zh("Microphone permission denied", "麦克风权限被拒绝")
+          comma_app::msg("voice_call_microphone_denied")
         } else {
-          comma_app::en_zh("No microphone available", "未检测到可用麦克风")
+          comma_app::msg("voice_call_no_microphone")
         }
         let _ = self.bridge.model.dispatch(
           comma_app_state::AppAction::More(
@@ -1151,7 +1151,7 @@ pub fn VoiceCallHost::poll(self : VoiceCallHost) -> Unit {
         if gen != cur_gen {
           return
         }
-        let msg_text = comma_app::en_zh("Speaker output unavailable", "扬声器输出不可用")
+        let msg_text = comma_app::msg("voice_call_speaker_unavailable")
         let _ = self.bridge.model.dispatch(
           comma_app_state::AppAction::More(
             comma_app_state::MoreAct::DesktopCall(
@@ -2028,7 +2028,7 @@ test "voice call 2x light and dark offscreen screenshots when COMMA_VOICE_SHOTS_
   let make_model = fn(expanded : Bool) -> comma_app_state::AppModel {
     let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1280.0, h=820.0)
     let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-      comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+      comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
       comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
     ], "ws-personal")))
     let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(

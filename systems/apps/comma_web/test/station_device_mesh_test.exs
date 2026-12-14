@@ -762,7 +762,7 @@ defmodule CommaWeb.StationDeviceMeshTest do
     SalixAgent.TestSupport.create_control_group!(group, %{"router_agent_id" => router["agent_id"]})
 
     # End-to-end through Comma.Conversations.station_tasks/3 -> CommaWeb.SalixClient ->
-    # SalixEnv.Control.page_owned_environments/4 -> SalixWeb.StationTaskIndex.list/2.
+    # SalixWeb.StationHostedTasks.owned_device_ids/2 -> SalixWeb.StationTaskIndex.list/2.
     assert {:ok, %{"tasks" => [%{"thread" => "EMBER/42", "title" => "Fix desktop task list"}]}} =
              Comma.Conversations.station_tasks(ctx.user, %{}, group)
 

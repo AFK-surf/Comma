@@ -1311,7 +1311,10 @@ defmodule SalixAgent.Tools.ImRouter do
       # the turn source (`SalixAgent.Tools.TaskCard.person_superseded?/1`).
       "person_source_superseded" => SalixAgent.Tools.TaskCard.person_superseded?(ctx) || nil,
       # Set only by server code (`server_send/3`), never from tool arguments.
-      "local_account_binding" => ctx[:local_account_binding]
+      "local_account_binding" => ctx[:local_account_binding],
+      # Set only by `SalixAgent.WorkerTaskFailureReport`: the message says the
+      # Worker stopped without a result, and is no result.
+      "worker_task_failure" => ctx[:worker_task_failure]
     }
     |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" or value == [] end)
     |> Map.new()

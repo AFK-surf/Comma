@@ -74,9 +74,11 @@ test "P1-020: Settings at 960×820 and 720×520 stays inside the window's xl ins
       Some(c) => c
       None => { debug_assert(false, "the close button in the card"); panic() }
     }
-    // (#48: `[&_.comma-icon-slot]:size-6` in the md icon button: a 40 box round a 24 X, as Electron's)
-    let (_, _, bw, bh) = close.rect
-    debug_assert(bw == 40.0 && bh == 40.0, "\{w}×\{h}: the close button 40×40 (\{bw}×\{bh})")
+    // (#7587: `<CloseButton size="lg">`, a 28 box round a 20 X, `right-lg top-lg`; in the tab row `top-2.5`)
+    let (bx, by, bw, bh) = close.rect
+    debug_assert(bw == 28.0 && bh == 28.0, "\{w}×\{h}: the close button 28×28 (\{bw}×\{bh})")
+    let tabs = dw <= 700.0
+    debug_assert((x + dw - (bx + bw) - 12.0).abs() < 0.6 && (by - y - (if tabs { 10.0 } else { 12.0 })).abs() < 0.6, "\{w}×\{h}: right-lg, top-\{if tabs { "2.5" } else { "lg" }} (\{x + dw - (bx + bw)}, \{by - y})")
     let (cx, cy) = ssa_center(close)
     debug_assert(cx > 0.0 && cx < w && cy > 0.0 && cy < h, "\{w}×\{h}: the close button in the window (\{cx}, \{cy})")
     t.tap(cx, cy)

@@ -1032,7 +1032,7 @@ defmodule CommaWeb.MemberPortrait do
         "category" => %{
           "type" => "choice",
           "instructions" =>
-            "These automatic notifications from one recurring source/channel were repeatedly left unanswered in Comma Home. Classify whether this recurring bucket is clearly low-value automated/marketing/social noise safe to offer muting into the user's preferences, OR whether it represents legitimate human communication, security/account/billing/financial alerts, travel/medical/school/tax obligations, or production incidents that the user likely handled outside Comma and MUST NEVER be auto-muted.",
+            "These automatic notifications from one recurring source/channel were repeatedly left unanswered in Comma Home. Silence in Comma Home does not by itself mean the source is unwanted—users frequently handle real work directly in GitHub, Slack, or email. Classify as automated_noise ONLY when the samples themselves are unmistakably low-value automated/marketing/social churn safe to offer muting into preferences; otherwise classify as legitimate_or_protected.",
           "criteria" => %{
             "automated_noise" =>
               "Recurring automated bot summaries, green deploy pings, marketing newsletters, retail promotions, bulk ticket-bot churn, or casual social/lunch channels",
@@ -1046,8 +1046,13 @@ defmodule CommaWeb.MemberPortrait do
 
   @doc false
   def filter_feedback_signals_with_jev(signals, ctx) when is_list(signals) and is_map(ctx) do
+    # Router `quiet` overrides reflect post-screening staleness/dedup rather than
+    # user dislike (the user never saw the alert) and must never feed back into
+    # permanent portrait exclusions.
+    signals = Enum.reject(signals, &(&1["signal"] == "router_quiet"))
+
     {needs_jev, explicit} =
-      Enum.split_with(signals, &(&1["signal"] in ~w(ignored_automatic router_quiet)))
+      Enum.split_with(signals, &(&1["signal"] == "ignored_automatic"))
 
     verified =
       needs_jev
@@ -1244,10 +1249,13 @@ defmodule CommaWeb.MemberPortrait do
        when is_integer(changed_at) and now_ms - changed_at >= @ignored_automatic_ms do
     assessment = entry["assessment"] || %{}
     has_due? = is_binary(assessment["due"]) and String.trim(assessment["due"]) != ""
-    named_human? = assessment["link"] == "named" or direct_human_channel?(entry["channel"])
+
+    protected_link? =
+      assessment["link"] in ~w(named assigned authored review_requested account) or
+        direct_human_channel?(entry["channel"])
 
     if is_nil(entry["task_id"]) and is_nil(entry["schedule_id"]) and not has_due? and
-         not named_human?,
+         not protected_link?,
        do: "ignored_automatic"
   end
 
@@ -1387,7 +1395,9 @@ defmodule CommaWeb.MemberPortrait do
 
   def build(%{"entries" => entries}, input, today) when is_list(entries) do
     seen = previous_seen_map(input["previous"] || [])
-    corpus = corpus(input)
+    prev_watches = previous_watch_map(input["previous"] || [])
+    evidence_texts = evidence_text_map(input)
+    active_base_corpus = active_corpus(input)
 
     active_allowed =
       MapSet.new(
@@ -1430,7 +1440,6 @@ defmodule CommaWeb.MemberPortrait do
 
     interest_allowed = MapSet.union(active_allowed, passive_allowed)
     guard_allowed = MapSet.union(active_allowed, feedback_allowed)
-    exclusion_corpus = corpus <> "\n" <> feedback_corpus(input)
 
     {:ok,
      Enum.flat_map(entries, fn
@@ -1450,9 +1459,20 @@ defmodule CommaWeb.MemberPortrait do
              _ -> active_allowed
            end
 
-         watch_corpus = if kind == "exclusion", do: exclusion_corpus, else: corpus
-         date = entry_date(evidence, allowed, Map.get(seen, {kind, text}), today)
+         prev_seen = Map.get(seen, {kind, text})
+         date = entry_date(evidence, allowed, prev_seen, today)
          raw_watch = if is_list(entry["watch"]), do: entry["watch"], else: []
+
+         watch_corpus =
+           watch_corpus_for_entry(
+             kind,
+             evidence,
+             allowed,
+             evidence_texts,
+             active_base_corpus,
+             prev_seen != nil,
+             Map.get(prev_watches, {kind, text}, [])
+           )
 
          if text != "" and kind in RecommendationRenderer.portrait_kinds() and date != nil and
               fresh_entry?(kind, date, today),
@@ -1578,39 +1598,173 @@ defmodule CommaWeb.MemberPortrait do
   defp seen_sort_key(date) when is_binary(date), do: date
   defp seen_sort_key(_other), do: "0000-00-00"
 
-  # What the input says, lowercased: a watch target must appear in it, so the
-  # model cannot invent a channel, repository or keyword. Personal signal URLs
-  # (mail hosts / authuser addresses) stay out of corpus.
-  defp corpus(input) do
-    [
-      Enum.flat_map(
-        input["ownMessages"] || [],
-        fn msg ->
-          channel =
-            case {msg["source"], msg["channel"]} do
-              {source, ch} when source in [nil, "slack"] and is_binary(ch) and ch != "" ->
-                "#" <> ch
+  defp previous_watch_map(previous) when is_list(previous) do
+    Enum.reduce(previous, %{}, fn
+      %{"kind" => kind, "text" => text} = entry, acc when is_binary(kind) and is_binary(text) ->
+        watches = List.wrap(entry["watch"]) |> Enum.filter(&is_binary/1)
+        Map.put(acc, {kind, strip_leading_kind_labels(text)}, watches)
 
-              {_, ch} when is_binary(ch) and ch != "" ->
-                ch
+      %{"text" => text} = entry, acc when is_binary(text) ->
+        case extract_kind_and_rest(String.trim_leading(text)) do
+          {kind, rest} ->
+            watches = List.wrap(entry["watch"]) |> Enum.filter(&is_binary/1)
+            Map.put(acc, {kind, strip_leading_kind_labels(rest)}, watches)
 
-              _ ->
-                nil
-            end
-
-          [msg["text"], msg["thread"], channel]
+          nil ->
+            acc
         end
-      ),
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp previous_watch_map(_other), do: %{}
+
+  # Maps each allowed evidence reference (permalink, URL, path, or section tag)
+  # to its own lowercased text so `watch:` targets must appear in the exact
+  # evidence cited by that entry rather than anywhere in the global input.
+  defp evidence_text_map(input) do
+    add = fn acc, key, parts ->
+      if is_binary(key) and key != "" do
+        text =
+          parts
+          |> List.flatten()
+          |> Enum.filter(&is_binary/1)
+          |> Enum.join("\n")
+          |> String.downcase()
+
+        Map.update(acc, key, text, &(&1 <> "\n" <> text))
+      else
+        acc
+      end
+    end
+
+    own_msg_parts = fn msg ->
+      channel =
+        case {msg["source"], msg["channel"]} do
+          {source, ch} when source in [nil, "slack"] and is_binary(ch) and ch != "" ->
+            "#" <> ch
+
+          {_, ch} when is_binary(ch) and ch != "" ->
+            ch
+
+          _ ->
+            nil
+        end
+
+      [msg["text"], msg["thread"], channel]
+    end
+
+    feedback_parts = fn entry ->
+      [entry["bucket"], entry["channel"], entry["title"], entry["subject"]] ++
+        List.wrap(entry["samples"])
+    end
+
+    %{}
+    |> then(fn acc ->
+      Enum.reduce(input["ownMessages"] || [], acc, fn msg, map ->
+        add.(map, msg["permalink"], own_msg_parts.(msg))
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["activeChannels"] || [], acc, fn ch, map ->
+        add.(map, ch["channel"], [ch["channel"]])
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["sentMail"] || [], acc, fn m, map ->
+        add.(map, m["url"], [m["subject"], m["snippet"], m["to"]])
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["calendar"] || [], acc, fn c, map ->
+        add.(map, c["url"], [c["title"], c["attendees"]])
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["ownWork"] || [], acc, fn w, map ->
+        add.(map, w["url"], [w["title"], w["url"]])
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["memory"] || [], acc, fn m, map ->
+        add.(map, m["path"], [m["path"], m["text"]])
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["personalSignals"] || [], acc, fn p, map ->
+        add.(map, p["url"], [p["title"], p["excerpt"]])
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["feedbackSignals"] || [], acc, fn f, map ->
+        add.(map, f["url"], feedback_parts.(f))
+      end)
+    end)
+    |> then(
+      &add.(
+        &1,
+        "activeChannels",
+        Enum.map(input["activeChannels"] || [], fn c -> c["channel"] end)
+      )
+    )
+    |> then(&add.(&1, "home", Enum.map(input["conversation"] || [], fn m -> m["text"] end)))
+    |> then(&add.(&1, "facts", input["facts"] || []))
+    |> then(
+      &add.(
+        &1,
+        "memory",
+        Enum.flat_map(input["memory"] || [], fn m -> [m["path"], m["text"]] end)
+      )
+    )
+    |> then(
+      &add.(&1, "tasks", Enum.flat_map(input["tasks"] || [], fn t -> [t["title"], t["note"]] end))
+    )
+    |> then(
+      &add.(
+        &1,
+        "sentMail",
+        Enum.flat_map(input["sentMail"] || [], fn m -> [m["subject"], m["snippet"], m["to"]] end)
+      )
+    )
+    |> then(
+      &add.(
+        &1,
+        "calendar",
+        Enum.flat_map(input["calendar"] || [], fn c -> [c["title"], c["attendees"]] end)
+      )
+    )
+    |> then(
+      &add.(
+        &1,
+        "personalSignals",
+        Enum.flat_map(input["personalSignals"] || [], fn p -> [p["title"], p["excerpt"]] end)
+      )
+    )
+    |> then(
+      &add.(
+        &1,
+        "feedbackSignals",
+        Enum.flat_map(input["feedbackSignals"] || [], feedback_parts)
+      )
+    )
+  end
+
+  # First-party active corpus (excludes passive `personalSignals`,
+  # `feedbackSignals`, and unrelated `previous` watches) used for active work
+  # entries (`duty`, `ongoing`, `place`, `alias`).
+  defp active_corpus(input) do
+    [
+      Enum.flat_map(input["ownMessages"] || [], &own_message_parts/1),
       Enum.map(input["activeChannels"] || [], & &1["channel"]),
       Enum.flat_map(input["sentMail"] || [], &[&1["subject"], &1["snippet"], &1["to"]]),
       Enum.flat_map(input["calendar"] || [], &[&1["title"], &1["attendees"]]),
       Enum.flat_map(input["ownWork"] || [], &[&1["title"], &1["url"]]),
-      Enum.flat_map(input["personalSignals"] || [], &[&1["title"], &1["excerpt"]]),
       Enum.flat_map(input["memory"] || [], &[&1["path"], &1["text"]]),
       Enum.flat_map(input["tasks"] || [], &[&1["title"], &1["note"]]),
       Enum.map(input["conversation"] || [], & &1["text"]),
-      input["facts"] || [],
-      Enum.flat_map(input["previous"] || [], &(&1["watch"] || []))
+      input["facts"] || []
     ]
     |> List.flatten()
     |> Enum.filter(&is_binary/1)
@@ -1618,15 +1772,57 @@ defmodule CommaWeb.MemberPortrait do
     |> String.downcase()
   end
 
-  defp feedback_corpus(input) do
-    (input["feedbackSignals"] || [])
-    |> Enum.flat_map(fn entry ->
-      [entry["bucket"], entry["channel"], entry["title"], entry["subject"]] ++
-        List.wrap(entry["samples"])
-    end)
-    |> Enum.filter(&is_binary/1)
-    |> Enum.join("\n")
-    |> String.downcase()
+  defp own_message_parts(msg) do
+    channel =
+      case {msg["source"], msg["channel"]} do
+        {source, ch} when source in [nil, "slack"] and is_binary(ch) and ch != "" ->
+          "#" <> ch
+
+        {_, ch} when is_binary(ch) and ch != "" ->
+          ch
+
+        _ ->
+          nil
+      end
+
+    [msg["text"], msg["thread"], channel]
+  end
+
+  # Guard and passive entries (`exclusion`, `preference`, `interest`) bind
+  # `watch:` strictly to the exact evidence cited by that entry (plus its own
+  # matched `previous` watches) so a feedback/newsletter entry can never hijack
+  # uncited work channels or repositories. Active work entries bind to active
+  # first-party evidence (never `personalSignals`, `feedbackSignals`, or other
+  # entries' `previous` watches).
+  defp watch_corpus_for_entry(
+         kind,
+         evidence,
+         allowed,
+         evidence_texts,
+         active_base_corpus,
+         matched_previous?,
+         prev_watches
+       ) do
+    prev_parts =
+      if matched_previous? and "previous" in evidence do
+        Enum.map(prev_watches, &String.downcase/1)
+      else
+        []
+      end
+
+    if kind in ~w(exclusion preference interest) do
+      cited_parts =
+        for ref <- evidence,
+            is_binary(ref),
+            MapSet.member?(allowed, ref),
+            text = Map.get(evidence_texts, ref),
+            is_binary(text),
+            do: text
+
+      Enum.join(cited_parts ++ prev_parts, "\n")
+    else
+      Enum.join([active_base_corpus | prev_parts], "\n")
+    end
   end
 
   @generic_terms MapSet.new(~w(

@@ -1,0 +1,202 @@
+// The Mac's menu bar as application-menu.ts lays it: the app's menu, File, Edit, View, Window, Help; File's New Task,
+// recorder, Drive, browser tab commands and Close Window, greyed while they cannot be done; Help's Keyboard Shortcuts;
+// a command chosen run by the model as the palette runs it. And Settings › Voice's player: its commands and file names.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "signals"
+
+// (the menus' titles in their order)
+fn mb_titles(json : String) -> Array[String] {
+  let out : Array[String] = []
+  for t in ["\"title\":\"Comma\",\"items\"", "\"title\":\"File\"", "\"title\":\"Edit\"", "\"title\":\"View\"", "\"title\":\"Window\"", "\"title\":\"Help\""] {
+    let at = json.index_of(t)
+    if at >= 0 {
+      out.push(t)
+    }
+  }
+  out
+}
+
+test "the Mac's menu bar: App, File, Edit, View, Window, Help in that order; none of them off the Mac" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let json = menus_json(true, false, enabled=["new-task"])
+  let order = ["\"title\":\"Comma\",\"items\"", "\"title\":\"File\"", "\"title\":\"Edit\"", "\"title\":\"View\"", "\"title\":\"Window\"", "\"title\":\"Help\""]
+  let mut last = -1
+  for t in order {
+    let at = json.index_of(t)
+    debug_assert(at > last, "\{t} after the one before in \{json}")
+    last = at
+  }
+  debug_assert(mb_titles(menus_json(false, false)).length() == 0, "Windows and Linux have no menu bar")
+}
+
+test "File: New Task, the recorder's, Drive's and the browser tabs' commands, greyed unless enabled; Help: Keyboard Shortcuts" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let json = menus_json(true, false, enabled=["new-task", "record-start", "go-recording-settings", "browser-new-tab", "go-shortcuts"])
+  let cmd = fn(title : String, id : String, on : Bool) {
+    "{\"title\":\"" + title + "\",\"action\":\"" + app_menu_action(id) + "\"" + (if on { "}" } else { ",\"enabled\":false}" })
+  }
+  debug_assert(json.contains(cmd(comma_app::msg("settings_new_task"), "new-task", true)), "New Task: \{json}")
+  debug_assert(json.contains(cmd(comma_app::msg("search_palette_record_start"), "record-start", true)), "Start Recording")
+  debug_assert(json.contains(cmd(comma_app::msg("search_palette_record_pause"), "record-pause", false)) && !json.contains(app_menu_action("record-resume")), "Pause greyed, Resume only while paused")
+  debug_assert(json.contains(cmd(comma_app::msg("search_palette_drive_upload"), "drive-upload", false)), "Upload Files greyed off Drive")
+  debug_assert(json.contains(cmd(comma_app::msg("search_palette_browser_new_tab"), "browser-new-tab", true)) && json.contains(cmd(comma_app::msg("search_palette_browser_close_tab"), "browser-close-tab", false)), "the browser tabs'")
+  debug_assert(json.contains("{\"title\":\"Close Window\",\"role\":\"close\"}"), "Close Window")
+  let help = json.slice(json.index_of("\"title\":\"Help\""), json.length())
+  debug_assert(help.contains(cmd(comma_app::msg("search_palette_go_shortcuts"), "go-shortcuts", true)), "Help's Keyboard Shortcuts: \{help}")
+  // (paused: Resume in Pause's place)
+  let paused = menus_json(true, false, enabled=["record-resume", "record-stop"])
+  debug_assert(paused.contains(app_menu_action("record-resume")) && !paused.contains(app_menu_action("record-pause")), "Resume while paused")
+}
+
+test "a menu command chosen: New Task opens the new Task panel, Keyboard Shortcuts its Settings; one not enabled does nothing" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
+  let enabled = signals::untracked(fn() { app_menu_enabled(m) })
+  debug_assert(enabled.contains("new-task") && enabled.contains("go-shortcuts") && !enabled.contains("drive-upload"), "enabled now: \{enabled.join(",")}")
+  m.act(comma_app_state::AppAction::AppMenu("go-shortcuts"))
+  debug_assert(signals::untracked(fn() { m.settings.get() }) == Some(comma_app_state::SettingsTab::KeyboardShortcuts), "Keyboard Shortcuts opens its Settings")
+  m.act(comma_app_state::AppAction::CloseSettings)
+  m.act(comma_app_state::AppAction::AppMenu("drive-upload"))
+  m.act(comma_app_state::AppAction::AppMenu("new-task"))
+  debug_assert(signals::untracked(fn() { m.new_task.get() }) != None, "New Task opens the new Task panel")
+}
+
+test "Voice samples: played by afplay with its process kept, a stop marked before it starts ends it, only afplay ended" {
+  let play = sample_play_command("/d/sample-1.mp3", sample_pid_file("/d/sample-1.mp3"), sample_stop_file("/d/sample-1.mp3"))
+  debug_assert(play[0] == "/bin/sh" && play[2].contains("/usr/bin/afplay") && play[4] == "/d/sample-1.mp3" && play[5] == "/d/sample-1.mp3.pid" && play[6] == "/d/sample-1.mp3.stop", "afplay, its pid and stop mark")
+  debug_assert(play[2].contains("[ -f \"$3\" ] && kill") && play[2].contains("rm -f \"$2\" \"$3\""), "a stop marked before its number was kept ends it; both files go")
+  let stop = sample_stop_command(sample_pid_file("/d/sample-1.mp3"), sample_stop_file("/d/sample-1.mp3"))
+  debug_assert(stop[2].starts_with(": > \"$2\"") && stop[3] == "comma-voice-sample-stop" && stop[4] == "/d/sample-1.mp3.pid" && stop[5] == "/d/sample-1.mp3.stop", "the stop marked first")
+  debug_assert(stop[2].contains("-gt 1") && stop[2].contains("grep -q afplay"), "its own afplay only, never 0 or 1 or a number used again")
+  debug_assert(sample_ext("audio/mpeg") == ".mp3" && sample_ext("audio/wav") == ".wav" && sample_ext("audio/aac") == ".m4a" && sample_ext("application/x") == ".audio", "file types")
+}
+
+test "Voice samples: a stop before the player starts marks it, and the player then ends it unplayed, its files gone" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dir = match proc_exec_capture(w, ["/bin/sh", "-c", "mktemp -d"]) {
+    Ok(o) => o.trim().to_string()
+    Err(_) => {
+      debug_assert(false, "a temporary directory")
+      return
+    }
+  }
+  let file = dir + "/sample-1.mp3"
+  // (Stop pressed before the player had its number: nothing to end yet, the stop marked)
+  sample_stop_step(w, SampleStopCmd::Stop(file), fn(_e : SampleEv) { () })
+  debug_assert(fs_exists(w, sample_stop_file(file)), "the stop marked")
+  let said : Array[SampleEv] = []
+  sample_step(w, SampleCmd::Play(1, file, "YWJj"), fn(e : SampleEv) { said.push(e) })
+  debug_assert(said.length() == 1 && (match said[0] { SampleEv::Ended(1, true) => true; _ => false }), "ended unplayed, never Playing")
+  debug_assert(!fs_exists(w, file) && !fs_exists(w, sample_stop_file(file)), "its files gone")
+  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", dir])
+}
+
+// (every action the menus' items send back, in their order)
+fn mb_actions(json : String) -> Array[String] {
+  let out : Array[String] = []
+  let key = "\"action\":\""
+  let mut at = json.index_of(key)
+  while at >= 0 {
+    let from = at + key.length()
+    let rest = json.slice(from, json.length()).to_string()
+    let end = rest.index_of("\"")
+    out.push(rest.slice(0, end).to_string())
+    let next = rest.slice(end, rest.length()).to_string().index_of(key)
+    at = if next < 0 { -1 } else { from + end + next }
+  }
+  out
+}
+
+// (the item whose action is `action`, as given to the menu bar)
+fn mb_item(json : String, action : String) -> String {
+  let at = json.index_of("\"action\":\"" + action + "\"")
+  if at < 0 {
+    return ""
+  }
+  let mut start = at
+  while start > 0 && json.code_unit_at(start) != 0x7B {
+    start = start - 1
+  }
+  let rest = json.slice(start, json.length()).to_string()
+  rest.slice(0, rest.index_of("}") + 1).to_string()
+}
+
+test "P-59 the app's menu: About, Check for Updates, Settings… on ⌘, (Mod+,), Services, Hide, Quit; nothing in it resets the app" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let table = comma_app_state::shortcut_bindings("", comma_app_state::Platform::MacOS)
+  let json = menus_json(true, false, shortcuts=table, enabled=["go-settings", "check-updates"])
+  let app = json.slice(0, json.index_of("\"title\":\"File\"")).to_string()
+  debug_assert(!json.contains("reset") && !json.contains("Reset"), "no Reset in any menu: \{app}")
+  let order = ["\"role\":\"about\"", app_menu_action("check-updates"), app_menu_action("go-settings"), "\"role\":\"services\"", "\"role\":\"hide\"", "\"role\":\"hideOthers\"", "\"role\":\"showAll\"", "\"role\":\"quit\""]
+  let mut last = -1
+  for o in order {
+    let at = app.index_of(o)
+    debug_assert(at > last, "\{o} in application-menu.ts's order: \{app}")
+    last = at
+  }
+  debug_assert(mb_item(json, app_menu_action("go-settings")) == "{\"title\":\"Settings…\",\"action\":\"menu:go-settings\",\"keys\":\"Mod+,\"}", "Settings… with ⌘,: " + mb_item(json, app_menu_action("go-settings")))
+  // (every item the menus send back is a command the model runs as its keys or the palette do, or a window's: none
+  // reaches the desk's reset)
+  for a in mb_actions(menus_json(true, true, shortcuts=table)) {
+    debug_assert(a.starts_with("menu:") || ["document_window", "quick_chat", "more_tasks", "settings", "check_updates"].contains(a), "an action the shell runs: \{a}")
+  }
+}
+
+test "P-59 View: application-menu.ts's commands in its order; a chord as Mod+… keys (⌘J, never J alone), a sequence after its title" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let table = comma_app_state::shortcut_bindings("", comma_app_state::Platform::MacOS)
+  let json = menus_json(true, false, shortcuts=table, enabled=["go-inbox", "toggle-comma-chat"])
+  let view_at = json.index_of("\"title\":\"View\"")
+  let view = json.slice(view_at, json.index_of("\"title\":\"Window\"")).to_string()
+  debug_assert(view.starts_with("\"title\":\"View\",\"role\":\"actions\""), "the window's keys first: \{view}")
+  let ids = ["go-comma-assistant", "go-inbox", "go-drive", "go-tasks", "go-plugins", "go-routines", "go-search", "history-back", "history-forward", "toggle-left-sidebar", "toggle-right-sidebar", "toggle-comma-chat"]
+  let want : Array[String] = []
+  for i in ids {
+    want.push(app_menu_action(i))
+  }
+  debug_assert(mb_actions(view) == want, "View's commands: " + mb_actions(view).join(","))
+  debug_assert(mb_item(view, app_menu_action("toggle-comma-chat")) == "{\"title\":\"Open Comma\",\"action\":\"menu:toggle-comma-chat\",\"keys\":\"Mod+J\"}", "Open Comma ⌘J: " + mb_item(view, app_menu_action("toggle-comma-chat")))
+  debug_assert(mb_item(view, app_menu_action("go-comma-assistant")) == "{\"title\":\"Home    G → C\",\"action\":\"menu:go-comma-assistant\",\"enabled\":false}", "Home G → C, greyed: " + mb_item(view, app_menu_action("go-comma-assistant")))
+  debug_assert(mb_item(view, app_menu_action("go-inbox")) == "{\"title\":\"Inbox    G → I\",\"action\":\"menu:go-inbox\"}", "Inbox enabled")
+  debug_assert(mb_item(view, app_menu_action("toggle-right-sidebar")).contains("\"keys\":\"Mod+Alt+B\"") && mb_item(view, app_menu_action("history-back")).contains("\"keys\":\"Mod+[\"") && mb_item(view, app_menu_action("go-search")).contains("\"title\":\"Search Tasks…\",") && mb_item(view, app_menu_action("go-search")).contains("\"keys\":\"Mod+K\""), "the sidebars', Back's and Search's keys")
+  debug_assert(!json.contains("Cmd+"), "no key the host cannot read")
+  // (in Chinese, application-menu.ts's own words)
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  let zh = menus_json(true, false, shortcuts=table)
+  debug_assert(zh.contains("\"title\":\"显示\",\"role\":\"actions\"") && zh.contains("\"title\":\"打开 Comma\"") && zh.contains("\"title\":\"设置…\""), "zh words")
+  comma_app::set_locale(comma_i18n::Locale::En)
+}
+
+test "P-59 the menu bar's keys: a binding and a kept accelerator as Mod/Ctrl/Alt/Shift + the key" {
+  let chord = fn(code : String, mods : String) { comma_app_state::Binding::Chord(comma_app_state::key(code, mods~)) }
+  debug_assert(menu_keys(chord("KeyJ", "cmd")) == "Mod+J", "⌘J")
+  debug_assert(menu_keys(chord("KeyB", "cmd+alt")) == "Mod+Alt+B" && menu_keys(chord("Comma", "cmd")) == "Mod+," && menu_keys(chord("KeyK", "ctrl+shift")) == "Ctrl+Shift+K", "modifiers in the host's order")
+  debug_assert(menu_keys(chord("Equal", "cmd")) == "Mod+=" && menu_keys(chord("ArrowUp", "alt")) == "Alt+Up", "named keys")
+  debug_assert(menu_keys(comma_app_state::Binding::Sequence("KeyG", "KeyC")) == "" && menu_keys(comma_app_state::Binding::Unbound) == "", "a sequence has no menu key")
+  debug_assert(accel_menu_keys("Alt+Cmd+Space", true) == "Alt+Mod+Space" && accel_menu_keys("CmdOrCtrl+Shift+K", false) == "Mod+Shift+K" && accel_menu_keys("Alt+,", true) == "Alt+,", "a kept accelerator")
+}
+
+test "P-59 a View command chosen: run as its keys run it; Back only with somewhere to go; signed out, greyed and never run" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
+  let on = signals::untracked(fn() { app_menu_enabled(m) })
+  debug_assert(on.contains("go-inbox") && on.contains("toggle-left-sidebar") && on.contains("go-settings") && !on.contains("history-back"), "enabled now: " + on.join(","))
+  m.act(comma_app_state::AppAction::AppMenu("go-inbox"))
+  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "Inbox")
+  debug_assert(signals::untracked(fn() { app_menu_enabled(m) }).contains("history-back"), "Back once there is somewhere to go")
+  m.act(comma_app_state::AppAction::AppMenu("history-back"))
+  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Home, "back Home")
+  m.act(comma_app_state::AppAction::AppMenu("go-settings"))
+  debug_assert(signals::untracked(fn() { m.settings.get() }) == Some(comma_app_state::SettingsTab::General), "Settings…")
+  m.act(comma_app_state::AppAction::CloseSettings)
+  // (signed out: none of them)
+  let out = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
+  debug_assert(signals::untracked(fn() { app_menu_enabled(out) }).length() == 0, "signed out, all greyed")
+  out.act(comma_app_state::AppAction::AppMenu("go-inbox"))
+  debug_assert(signals::untracked(fn() { out.route.get() }) == comma_app_state::Route::Login, "never run greyed")
+}

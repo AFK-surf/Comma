@@ -491,7 +491,7 @@ pub fn TrayMenuHost::on_activate(
     // apply cleanly when reopening, while staying strictly frozen while open (`StatusMenuController.swift:101-113`).
     self.open_rev_sig.set(signals::untracked(fn() { self.open_rev_sig.get() }) + 1)
   })
-  let frame = tray_popup_frame(ev, comma_app::tray_menu_width(m.platform), est_h)
+  let frame = tray_popup_frame(ev, comma_app::tray_menu_content_width(snap, platform=m.platform), est_h)
   let (x, y, w, h) = frame
   let mut just_opened = false
   if self.wid <= 0 || !(self.ports.is_open)(self.wid) {

@@ -1,7 +1,6 @@
-import { Button } from "@comma/ui/components/Button";
+import { Button, CloseButton } from "@comma/ui/components/Button";
 import { Dropdown } from "@comma/ui/components/dropdown";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
-import { XIcon } from "@comma/ui/components/icons";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   BftApiError,
@@ -261,14 +260,11 @@ function AgentRail({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reads]);
   const close = (
-    <Button
+    <CloseButton
       aria-label={t.close}
       className="bft-panel-link"
-      hierarchy="tertiary-gray"
-      iconLeading={<XIcon />}
-      iconOnly
       onPress={() => navigate(agentsPath)}
-      size="xs"
+      size="lg"
     />
   );
 

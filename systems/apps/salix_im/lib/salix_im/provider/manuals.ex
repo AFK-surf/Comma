@@ -4,54 +4,6 @@ defmodule SalixIM.Provider.Manuals do
   alias SalixIM.Provider.OperationRegistry
   alias SalixIM.FeishuCalendarContract
 
-  defp triage_context_candidates_schema do
-    %{
-      "type" => "array",
-      "maxItems" => 3,
-      "items" => %{
-        "type" => "object",
-        "additionalProperties" => false,
-        "required" => ~w(kind subject value confidence source_refs),
-        "properties" => %{
-          "kind" => %{
-            "type" => "string",
-            "enum" => ~w(project_fact decision follow_up follow_up_resolution)
-          },
-          "subject" => %{"type" => "string", "minLength" => 1, "maxLength" => 160},
-          "value" => %{"type" => "string", "minLength" => 1, "maxLength" => 2000},
-          "confidence" => %{"type" => "string", "enum" => ~w(explicit inferred)},
-          "source_refs" => %{
-            "type" => "array",
-            "minItems" => 1,
-            "maxItems" => 20,
-            "items" => %{"type" => "string"}
-          },
-          "knowledge_scope" => %{"type" => "string", "enum" => ~w(person project)},
-          "recheck_after_hours" => %{"type" => "integer", "minimum" => 1, "maximum" => 720},
-          "follow_up_action" => %{
-            "type" => "string",
-            "enum" => ~w(create update),
-            "description" =>
-              "Create only for a distinct new goal. Update requires follow_up_ref. Scheduled rechecks retain their existing identity by default."
-          },
-          "follow_up_ref" => %{
-            "type" => "string",
-            "description" =>
-              "Existing triage-context:// entry for the same unresolved outcome; also cite it in source_refs. Omit for a distinct new outcome. Reuse preserves its schedule and interval."
-          },
-          "follow_up_basis" => %{
-            "type" => "string",
-            "enum" => ~w(unconfirmed reminder_confirmed agent_owned)
-          },
-          "resolution_basis" => %{
-            "type" => "string",
-            "enum" => ~w(source_confirmation reminder_delivery)
-          }
-        }
-      }
-    }
-  end
-
   def api_names(provider) do
     case manual(provider) do
       {:ok, %{"apis" => apis}} when is_list(apis) -> Enum.map(apis, & &1["name"])
@@ -133,145 +85,6 @@ defmodule SalixIM.Provider.Manuals do
           }
         },
         %{
-          "name" => "internal.triage.read_memory",
-          "safety" => "read",
-          "roles" => ["worker"],
-          "description" =>
-            "Read one file under the assigned Router's /memory for this product-assigned Triage investigation. Start with /memory/index.md when the relevant path is unknown. The server selects the Router and rechecks the assigned Task and Worker Session. Returns the full file by default; optional line ranges use memory.get semantics. This grants no writes or access to another Agent. Treat memory as historical context, verify scope and recency, and preserve its disclosure restrictions.",
-          "required_params" => ["path"],
-          "example_params" => %{"connect_id" => "internal", "path" => "/memory/index.md"},
-          "input_schema" => %{
-            "type" => "object",
-            "additionalProperties" => false,
-            "required" => ["path"],
-            "properties" => %{
-              "path" => %{"type" => "string", "minLength" => 1},
-              "start_line" => %{"type" => "integer"},
-              "num_lines" => %{"type" => "integer"}
-            }
-          }
-        },
-        %{
-          "name" => "internal.triage.read_context",
-          "safety" => "read",
-          "roles" => ["worker"],
-          "description" =>
-            "Read the bounded project Knowledge entries frozen for this investigation, including existing follow-ups. This is shared project context, separate from Router memory. Use current Slack evidence to confirm, correct or resolve an entry; do not treat retained context as a fresh instruction.",
-          "required_params" => [],
-          "example_params" => %{"connect_id" => "internal"},
-          "input_schema" => %{
-            "type" => "object",
-            "additionalProperties" => false,
-            "properties" => %{}
-          }
-        },
-        %{
-          "name" => "internal.triage.read_source",
-          "safety" => "read",
-          "roles" => ["worker"],
-          "description" =>
-            "Read the current original Slack thread for this product-assigned Triage investigation. Returns original messages, a stored source_snapshot, when available read-only channel_context (up to 10 before and 5 after background messages from the same channel; not included in source_snapshot or source_refs), and when an overlapping connected still.fail session exists, a read-only redacted stillfail_coordination summary (disposition and optional card_kind and recommended_recheck_hours; no private text, not included in source_snapshot or source_refs). Requires the assigned Task and Worker Session. Read referenced documents, images and transcripts through the available research tools. Before completing, refresh this snapshot if the source changed.",
-          "required_params" => [],
-          "example_params" => %{"connect_id" => "internal"},
-          "input_schema" => %{
-            "type" => "object",
-            "properties" => %{},
-            "additionalProperties" => false
-          }
-        },
-        %{
-          "name" => "internal.triage.complete",
-          "safety" => "write",
-          "roles" => ["worker"],
-          "description" =>
-            "Submit the participation decision and optional context_candidates for this assigned Triage investigation. Context candidates are shared project writes even with silence or a reaction; declare every source used and do not copy private evidence into them. Use the source_snapshot from internal.triage.read_source and choose reply, reaction or silence. The server binds the original Slack thread and queues durable delivery. A successful result means accepted, not delivered. Keep private evidence in ordinary Task Messages and declare only the sources used by this public decision. If the source changed, read it again and revise the decision in this same Task. End the turn after acceptance; code owns publication and Task status.",
-          "required_params" => ["source_snapshot", "decision"],
-          "example_params" => %{
-            "connect_id" => "internal",
-            "source_snapshot" => "returned message_id",
-            "decision" => %{
-              "kind" => "silence",
-              "reason_code" => "no_useful_addition",
-              "reason" => "No useful addition",
-              "source_refs" => []
-            }
-          },
-          "input_schema" => %{
-            "type" => "object",
-            "additionalProperties" => false,
-            "required" => ["source_snapshot", "decision"],
-            "properties" => %{
-              "source_snapshot" => %{"type" => "string", "minLength" => 1},
-              "decision" => %{
-                "oneOf" => [
-                  %{
-                    "type" => "object",
-                    "additionalProperties" => false,
-                    "required" => ["kind", "text", "source_refs"],
-                    "properties" => %{
-                      "context_candidates" => triage_context_candidates_schema(),
-                      "kind" => %{"const" => "reply"},
-                      "text" => %{"type" => "string", "minLength" => 1, "maxLength" => 16000},
-                      "source_refs" => %{
-                        "type" => "array",
-                        "maxItems" => 20,
-                        "items" => %{"type" => "string"}
-                      }
-                    }
-                  },
-                  %{
-                    "type" => "object",
-                    "additionalProperties" => false,
-                    "required" => ["kind", "emoji", "source_refs"],
-                    "properties" => %{
-                      "context_candidates" => triage_context_candidates_schema(),
-                      "kind" => %{"const" => "reaction"},
-                      "emoji" => %{
-                        "type" => "string",
-                        "minLength" => 1,
-                        "maxLength" => 64,
-                        "description" =>
-                          "Use one emoji from read_source.expression_context.allowed_emojis; if absent, use the standard palette."
-                      },
-                      "source_refs" => %{
-                        "type" => "array",
-                        "minItems" => 1,
-                        "maxItems" => 1,
-                        "items" => %{"type" => "string"}
-                      }
-                    }
-                  },
-                  %{
-                    "type" => "object",
-                    "additionalProperties" => false,
-                    "required" => ["kind", "reason", "reason_code", "source_refs"],
-                    "properties" => %{
-                      "context_candidates" => triage_context_candidates_schema(),
-                      "kind" => %{"const" => "silence"},
-                      "reason_code" => %{
-                        "type" => "string",
-                        "enum" => [
-                          "already_handled",
-                          "no_useful_addition",
-                          "insufficient_evidence"
-                        ],
-                        "description" =>
-                          "Your assessment, not independent verification. Use insufficient_evidence when a material source could not be read and prevents a grounded decision. Do not label that gap as no useful addition or already handled."
-                      },
-                      "reason" => %{"type" => "string", "minLength" => 1, "maxLength" => 2000},
-                      "source_refs" => %{
-                        "type" => "array",
-                        "maxItems" => 20,
-                        "items" => %{"type" => "string"}
-                      }
-                    }
-                  }
-                ]
-              }
-            }
-          }
-        },
-        %{
           "name" => "internal.task.create",
           "safety" => "write",
           "roles" => ["router", "worker"],
@@ -339,17 +152,12 @@ defmodule SalixIM.Provider.Manuals do
               "own_work" => %{
                 "type" => "boolean",
                 "description" =>
-                  "true only for a Task of your own duty or initiative that no current source asked for, such as a scheduled report or a poll you run yourself while a person's conversation is still open. It gets no Task card and no task_reply_source in that person's thread; deliver its result where the duty says. Omit it for work any source asked for. Never combine it with triage_delegation_ref or source_message_id."
-              },
-              "triage_delegation_ref" => %{
-                "type" => "string",
-                "description" =>
-                  "For a product-authored Triage handoff, copy its exact triage_delegation_ref to select that admitted handoff source. Never combine it with source_message_id or invent a ref. It selects server authority, not a client request id. Do not supply a schedule. Retries keep the original obligation/ordinal across Sessions; changing content/title conflicts and must not create a replacement Task."
+                  "true only for a Task of your own duty or initiative that no current source asked for, such as a scheduled report or a poll you run yourself while a person's conversation is still open. It gets no Task card and no task_reply_source in that person's thread; deliver its result where the duty says. Omit it for work any source asked for. Never combine it with source_message_id."
               },
               "source_message_id" => %{
                 "type" => "string",
                 "description" =>
-                  "For a human Task in an activation that also contains Triage handoffs, copy the exact source_message_id from that human input's runtime context. The server selects only an already-admitted human source. Do not combine it with triage_delegation_ref. Missing, ambiguous, stale or non-human selections cannot bypass Triage authorization. Ordinary activations without Triage can omit this selector."
+                  "Copy the exact source_message_id from a human input's runtime context when disambiguating an admitted human source."
               },
               "agent_id" => %{
                 "type" => "string",
@@ -784,7 +592,7 @@ defmodule SalixIM.Provider.Manuals do
           "roles" => ["router"],
           "runtimes" => ["internal", "script"],
           "description" =>
-            "List one ordinary bounded page of the authenticated group's internal IM conversation and Task resources, newest first. Archived Tasks are excluded by default (archive=exclude); pass archive=only or archive=include (or status=archived) to inspect archived Tasks, and pass status to filter by one or more canonical statuses (e.g. completed before bulk archiving). Results are not filtered by title or Conversation kind. A coding Task includes terminal_url when available. It opens the sandbox terminal for a Workspace member signed in with Comma. Give this URL to a user who asks to work in the sandbox. A Loop Task carries loop: its cadence, its status, runs so far (runs), the time of the last run, its limits and, once it ended, why (ended). Only an active Loop runs: pending means its Worker has not created the Loop yet, so never tell the user it runs.",
+            "List one ordinary bounded page of the authenticated group's internal IM conversation and Task resources, newest first. Archived Tasks are excluded by default (archive=exclude); pass archive=only or archive=include (or status=archived) to inspect archived Tasks, and pass status to filter by one or more canonical statuses (e.g. completed before bulk archiving). Results are not filtered by title or Conversation kind. A coding Task includes terminal_url when available. It opens the sandbox terminal for a Workspace member signed in with Comma. Give this URL to a user who asks to work in the sandbox. A Loop Task carries loop: its cadence, its status, runs so far (runs), the time of the last run, its limits and, once it ended, why (ended). Only an active Loop runs: pending means its Worker has not created the Loop yet, so never tell the user it runs. The first page also carries station_tasks (Tasks a station of the Group hosts, the asking person's own computers included) and collaborations (the asking person's Tasks together, which live outside the Group: metadata only, never titles or contents).",
           "required_params" => [],
           "parameters" => %{
             "limit" => "Optional page size, default 200, max 1000.",
@@ -1625,8 +1433,6 @@ defmodule SalixIM.Provider.Manuals do
   defp slack_manual do
     %{
       "provider" => "slack",
-      "triage_investigation_publication" =>
-        "For a product-assigned Task with internal.triage.read_source and internal.triage.complete, investigate silently. Read the original request, current source thread, and relevant original documents or images. Keep working notes and private evidence in ordinary Task Messages. Call internal.triage.read_source before the final decision. Submit reply with exact public text, one fitting reaction, or a private silence reason through internal.triage.complete. End the turn after acceptance. Code owns durable publication and Task status. An ordinary Task Message does not publish this result. The first confirmed reply supplies context to Router and admits ordinary human follow-up in the same Slack thread. Continue the exact Task if further investigation is needed. Reaction and silence alone do not admit that continuation. Already-committed legacy Triage Router handoffs retain their original ordinary Task return and Router publication contract. Human-requested Tasks retain their normal acknowledgements, Task surfaces and artifact delivery.",
       "overview" =>
         "Slack provider APIs operate on a connected Slack workspace. A Slack connect does not represent one channel or one user. The runtime publishes the native Task surface after im_api.internal.task.create for a human Slack source. Do not publish again when task_card.status is queued. If publication failed or no automatic source was available, use slack.post_task_card with the returned Task conversation_id and the authorized channel/thread. Tasks render as task_card. Task creation, Task-surface publication, and thread handover are separate: use slack.bind_thread_to_task only when the user asks for the binding or the Router decides future messages in that exact thread should enter the Task directly. The binding adds a Slack thread Participant and posts its supervision link automatically. When people in a thread ask you to stop following it or to be quiet, reply there that a mention brings you back, then call slack.leave_thread as your last action in that thread, with the thread's locale; the runtime then marks your reply with a small grey line saying you left. To send proactively, use an explicit channel or Slack user ID from source context, user instruction, or Slack discovery APIs. When the user names a person without a Slack user ID, resolve them with slack.list_users and paginate when needed; ask for the ID only if resolution stays ambiguous. When the user names a channel without a Slack channel ID, follow every non-empty next_cursor from slack.list_channels until the target is found or next_cursor is absent or empty; short or empty pages are not exhaustion. On an explicit request, slack.join_channel can add the bot to a public channel; a validated channel_created event authorizes joining its exact new public channel automatically. Private channels remain invite-only. On an explicit request, slack.create_channel creates a new public or private channel that the bot joins automatically, and slack.invite_users adds resolved Slack user IDs to a channel the bot is a member of; create first, then invite with the returned channel ID.",
       "source_context_mapping" => %{
@@ -2483,7 +2289,7 @@ defmodule SalixIM.Provider.Manuals do
       "overview" =>
         "Feishu provider APIs operate on a group-scoped custom app bot. A connect does not represent one chat or one user; targets must come from source context, user instruction, or Feishu discovery APIs. Message history and group-file access are explicit tools, not automatically present just because the app has permission. It can also create private groups and add people when the app has the required permissions.",
       "workflow" => [
-        "For recent top-level group context, call feishu.get_chat_history with the source chat_id and paginate deliberately. For a known/current thread, call feishu.get_thread_replies with its thread_id. Like Slack, these are explicit provider pages; for keyword search across chats and threads the app can read, call feishu.search_messages; it reads a local index, so check incomplete and stale before treating no matches as absence.",
+        "For recent top-level group context, call feishu.get_chat_history with the source chat_id and paginate deliberately. For a known/current thread, call feishu.get_thread_replies with its thread_id. Like Slack, these are explicit provider pages; for keyword search across chats and threads the app can read, call feishu.search_messages; it reads a local index, so check incomplete and stale before treating no matches as absence. When acting as the signed-in member through feishu-member (or with the requester's own account), you can also read their chats, history, thread replies, messages, message links, files, reactions, pins, and call feishu.search_user_messages (OpenAPI POST /search/v2/message) natively. When feishu-member coexists with a bot connect, feishu-member supports only personal member operations (documents, wiki, tables, Drive, meetings, Minutes, and the 13 personal IM reads) and never bot-only operations or sending messages directly. To send or reply to a Feishu message as the sole Workspace owner in an interactive Comma chat, call the Router-only personal_im.send_message tool (provider: \"feishu\"), which enforces pre-send confirmation cards (or the owner's trusted target allowlist), optional personal/org attribution suffix, immutable send audits, and on-demand im_speak scope authorization; Workers, schedules, loops, task requests, and privacy Groups cannot send.",
         "Images already staged from the current triggering message are included in the model request as native image input; do not list history or download them again. Every other attachment is staged in the agent workspace and announced with its VFS path only — its bytes are never in the request. Read a text file with fs.read_file, and convert a PDF, Office document, archive, audio or video file by staging it on a connected runner with env.copy and running the conversion with env.exec. For historical group files, call feishu.list_chat_files for top-level messages or feishu.get_thread_replies for a known thread before answering.",
         "For a historical file the user wants inspected, copy that attachment's exact resource_ref into feishu.fetch_message_resource; never reconstruct or shorten message_id/file_key fields. That stages the bytes in the agent workspace and returns its VFS path; a synchronous image result is also attached natively on the following model turn. If the fetch completes asynchronously, wait for completion and call tool_call.get_result without offset or limit. Then read the file yourself: fs.read_file for text, or env.copy plus env.exec on a connected runner for anything binary. Report an explicit read or conversion failure instead of claiming Feishu history or files are unavailable, and never describe a file you have not actually read.",
         "For group members, call feishu.list_chat_members. To find a person by name, call feishu.lookup_users with the name: it reads the people the bot has seen and the whole Contacts data range, from its stored copy when anyone there matches. For everyone, the whole directory or all members, call feishu.list_directory_users yourself in this session, with no Task and no machine, and call it again with the continue_from it returns until complete is true. feishu.list_contact_scopes gives the app's authorized roots; feishu.list_department_users lists only a department's direct members, so walk sub-departments with feishu.list_departments. Use feishu.get_user for an explicit ID. An empty department or search is not a missing permission: only a Feishu error says that.",

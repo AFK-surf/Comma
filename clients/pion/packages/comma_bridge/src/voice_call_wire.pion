@@ -11,6 +11,7 @@
 import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
+import "comma_workspace"
 import "signals"
 
 struct VoiceCallWire {
@@ -71,7 +72,7 @@ fn Bridge::sync_voice_call(self : Bridge) -> Unit {
   // Separates in-flight from loaded so a transient failure can retry on live reconnect, session retry, or tasks refresh.
   if self.signed_in && vc.available && !core.is_guest() {
     let ws_id = core.current_workspace().unwrap_or("")
-    let is_personal = ws_id != "" && core.workspace_kind(ws_id) != "team"
+    let is_personal = ws_id != "" && comma_workspace::workspace_grants(core.workspace_kind(ws_id)).voice
     let tv = core.tasks_view()
     let session_ver = core.version_session()
     let tasks_ver = core.version_tasks()

@@ -1,6 +1,5 @@
 import { useCommaMessages } from "@comma/i18n/react";
-import { Button } from "@comma/ui/components/Button";
-import { XIcon } from "@comma/ui/components/icons";
+import { Button, CloseButton } from "@comma/ui/components/Button";
 import { cx } from "@comma/ui/components/utils";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -187,14 +186,11 @@ export function WebIntroCard({ userId }: { userId: string }) {
               })}
             </span>
           </div>
-          <Button
+          <CloseButton
             aria-label={m.web_intro_close()}
-            className="absolute -top-sm -right-md"
-            hierarchy="tertiary-gray"
-            iconLeading={<XIcon />}
-            iconOnly
+            className="absolute -top-xs -right-xs"
             onPress={close}
-            size="xs"
+            size="md"
           />
         </div>
         <div className="flex items-center gap-md">

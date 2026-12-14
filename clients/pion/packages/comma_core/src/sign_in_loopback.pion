@@ -1,0 +1,483 @@
+// Sign-ins a browser finishes by coming back to this computer (sign-in-loopback.ts; the desktop's loopback listener,
+// `Effect::LoopbackListen`): a Codex or Claude plan's OAuth (`models.signIn.loopback`), and TokenDance's key
+// (`models.tokenDance.connect`), saved as one profile serving every chat model TokenDance lists. Each opens the
+// listener, starts the sign-in, opens the system browser and waits for the browser to come back with the state it was
+// sent; that browser is shown a page (received, denied, or invalid for any other state, waited past) and received or
+// denied brings the app to the front. A TokenDance key stays in the core: no view shows it and no topic tells it.
+//
+// Bounds: one sign-in of each kind at a time (a newer one replaces an earlier one, which ends `cancelled`, its
+// listener closed first); a plan waits 15 minutes for the browser, TokenDance 10; one request per step (begin,
+// finish; TokenDance: the key's exchange (15 s, its answer at most 16 KiB), the model list, the profile), each stopped
+// with it. The lease closing or another account ends it (`authorization_expired`); only an explicit cancel ends it
+// otherwise (`ExtraCmd::LoopbackCancel`): a page put away (`SignInClear`) or another workspace only stops showing it.
+
+import "comma_protocol"
+import "json"
+
+let SUBSCRIPTION_WAIT_MS : Int64 = 900000L
+let TOKENDANCE_WAIT_MS : Int64 = 600000L
+let TOKENDANCE_EXCHANGE_MS : Int64 = 15000L
+pub let TOKENDANCE : String = "https://tokendance.space"
+pub let TOKENDANCE_GATEWAY : String = "https://tokendance.space/gateway/v1"
+// The most bytes the key's exchange may answer.
+pub let TOKENDANCE_ANSWER_MAX : Int = 16384
+// The most model ids one profile keeps, as the backend bounds them.
+let MAX_PROFILE_MODELS : Int = 500
+
+///|
+/// Where a plan's provider sends the browser back (`subscriptionCallbacks`): port, path, its sign-in page's origin.
+pub fn subscription_callback(provider : String) -> Option[(Int, String, String)] {
+  match provider {
+    "codex" => Some((1455, "/auth/callback", "https://auth.openai.com"))
+    "claude" => Some((54545, "/callback", "https://claude.ai"))
+    _ => None
+  }
+}
+
+struct LoopFlow {
+  // `subscription` | `tokenDance`
+  kind : String
+  // Its number (the core's own id): its listener's, its timer's and its requests'.
+  number : Int
+  workspace : String
+  // A plan's provider (codex | claude); TokenDance: the profile's name.
+  provider : String
+  // The account a plan's sign-in renews and its version ("" none).
+  renew : (String, String)
+  mut port : Int
+  mut path : String
+  // The state the browser must come back with ("" not sent yet), a PKCE verifier (TokenDance), a plan's attempt.
+  mut state : String
+  mut verifier : String
+  mut attempt : String
+  mut timer : Int
+  // The browser came back: the listener is closed.
+  mut returned : Bool
+  // TokenDance's key once exchanged (never in a view).
+  mut key : String
+  // Whether its page still shows it (`SignInClear` puts it away: what it ends with is told nowhere).
+  mut shown : Bool
+}
+
+// (a profile's version for a renewal: the one given, else the one read)
+fn Core::renew_version(self : Core, account : String, version : String) -> String {
+  let v = version.trim(" ").to_string()
+  if v != "" || account == "" {
+    return v
+  }
+  match self.extra_profile(account) {
+    Some(p) => p.version
+    None => ""
+  }
+}
+
+fn Core::loop_flow(self : Core, number : Int) -> Option[LoopFlow] {
+  for k in self.extra.loops.keys() {
+    match self.extra.loops.get(k) {
+      Some(f) if f.number == number => return Some(f)
+      _ => ()
+    }
+  }
+  None
+}
+
+// (a plan's sign-in as its page shows it: waiting for the browser, its page's address once begun)
+fn loopback_attempt(url : String) -> comma_protocol::SubscriptionSignIn {
+  comma_protocol::SubscriptionSignIn::{ id: "loopback", url, expires_at: "", mode: "loopback", user_code: "", interval: 0 }
+}
+
+// (what the page shows of a kind's sign-in: a plan's attempt and provider, or TokenDance's state)
+fn Core::loop_show(self : Core, f : LoopFlow, error : String, waiting : Bool) -> Unit {
+  if !f.shown {
+    return
+  }
+  let x = self.extra
+  if f.kind == "subscription" {
+    let url = match x.sign_in {
+      Some(a) => a.url
+      None => ""
+    }
+    x.sign_in = if waiting { Some(loopback_attempt(url)) } else { None }
+    x.sign_in_provider = if waiting || error != "" { f.provider } else { "" }
+    x.sign_in_error = error
+  } else {
+    x.token_dance = if waiting { "pending" } else { error }
+  }
+  self.bump_extra()
+}
+
+///|
+/// Starts a sign-in of `kind` in `workspace`, replacing one of that kind under way.
+fn Core::loop_start(self : Core, kind : String, workspace : String, provider : String, renew : (String, String)) -> Unit {
+  let at = if kind == "subscription" {
+    match subscription_callback(provider) {
+      Some((port, path, _)) => (port, path, "subscription")
+      None => return
+    }
+  } else {
+    (0, "/callback", "byok")
+  }
+  self.loop_end(kind, "cancelled")
+  if kind == "subscription" {
+    // (a plan's other sign-in under way, a device code's polls among it, gives way: its answers come to nothing)
+    self.stop_sign_in_poll()
+    self.extra.sign_in_gen = self.extra.sign_in_gen + 1
+  }
+  let n = self.fresh_id()
+  let f = LoopFlow::{ kind, number: n, workspace, provider, renew, port: at.0, path: at.1, state: "", verifier: "", attempt: "", timer: -1, returned: false, key: "", shown: true }
+  if kind == "subscription" {
+    self.extra.sign_in = None
+  }
+  self.extra.loops.set(kind, f)
+  if provider == "" || workspace == "" || self.lease() is None {
+    f.returned = true
+    return self.loop_fail(f, if provider == "" { "invalid" } else { "authorization_expired" })
+  }
+  f.timer = self.set_timer(Timer::Loopback(n), if kind == "subscription" { SUBSCRIPTION_WAIT_MS } else { TOKENDANCE_WAIT_MS })
+  self.emit(Effect::LoopbackListen(n, at.0, at.1, at.2, self.config.url_scheme))
+  self.loop_show(f, "", true)
+}
+
+///|
+/// Ends the sign-in of `kind` under way, if any: `why` is shown ("" nothing: an explicit cancel, or `cancelled` by a
+/// newer one, whose page is its own).
+fn Core::loop_end(self : Core, kind : String, why : String) -> Unit {
+  match self.extra.loops.get(kind) {
+    Some(f) =>
+      if why == "" || why == "cancelled" {
+        self.loop_close(f)
+        if why == "" {
+          self.loop_show(f, "", false)
+        }
+      } else {
+        self.loop_fail(f, why)
+      }
+    None => ()
+  }
+}
+
+// (every sign-in under way ends: the lease closed, or another account)
+fn Core::loop_end_all(self : Core) -> Unit {
+  for kind in ["subscription", "tokenDance"] {
+    self.loop_end(kind, "authorization_expired")
+  }
+}
+
+// (its listener closed, its timer and requests let go, its key forgotten)
+fn Core::loop_close(self : Core, f : LoopFlow) -> Unit {
+  match self.extra.loops.get(f.kind) {
+    Some(g) if g.number == f.number => self.extra.loops.remove(f.kind)
+    _ => ()
+  }
+  self.loop_stop_wait(f)
+  if !f.returned {
+    f.returned = true
+    self.emit(Effect::LoopbackClose(f.number))
+  }
+  f.key = ""
+  // (a request of it still out, the key's own or the API's: stopped now, its answer no one's)
+  for id in self.pending.keys() {
+    let mine = match self.pending.get(id) {
+      Some(Pending::Loopback(n)) => n == f.number
+      Some(Pending::Extra(_, ExtraReq::Loop(n, _))) => n == f.number
+      _ => false
+    }
+    if mine {
+      self.cancel_request(id)
+    }
+  }
+}
+
+// (the wait for the browser is over: its timer let go)
+fn Core::loop_stop_wait(self : Core, f : LoopFlow) -> Unit {
+  if f.timer >= 0 {
+    self.cancel_timer(f.timer)
+    f.timer = -1
+  }
+}
+
+///|
+/// Another workspace's areas start from nothing; the sign-ins under way are the account's: kept, shown nowhere.
+fn Core::loop_keep(self : Core, loops : Map[String, LoopFlow]) -> Unit {
+  for k in loops.keys() {
+    match loops.get(k) {
+      Some(f) => {
+        f.shown = false
+        self.extra.loops.set(k, f)
+      }
+      None => ()
+    }
+  }
+}
+
+fn Core::loop_fail(self : Core, f : LoopFlow, why : String) -> Unit {
+  self.loop_close(f)
+  self.loop_show(f, why, false)
+}
+
+// (a page put away: what is under way goes on, told nowhere)
+fn Core::loop_unshown(self : Core) -> Unit {
+  for kind in ["subscription", "tokenDance"] {
+    match self.extra.loops.get(kind) {
+      Some(f) => f.shown = false
+      None => ()
+    }
+  }
+  if self.extra.token_dance != "" {
+    self.extra.token_dance = ""
+    self.bump_extra()
+  }
+}
+
+fn Core::loop_waited(self : Core, n : Int) -> Unit {
+  match self.loop_flow(n) {
+    Some(f) => {
+      f.timer = -1
+      self.loop_fail(f, "authorization_expired")
+    }
+    None => ()
+  }
+}
+
+///|
+/// The listener opened: a plan's sign-in starts (the server's page checked before the browser opens it); TokenDance's
+/// page opens with the challenge.
+fn Core::loop_opened(self : Core, id : Int, r : Result[(Int, String, String, String), String]) -> Unit {
+  let f = match self.loop_flow(id) {
+    Some(f) => f
+    None => {
+      // (one ended meanwhile: its listener closes)
+      if r is Ok(_) {
+        self.emit(Effect::LoopbackClose(id))
+      }
+      return
+    }
+  }
+  let (port, verifier, challenge, state) = match r {
+    Ok(t) => t
+    Err(why) => {
+      f.returned = true
+      return self.loop_fail(f, if why == "authorization_port_in_use" { why } else { "authorization_failed" })
+    }
+  }
+  f.port = port
+  if f.kind == "subscription" {
+    let body = comma_protocol::subscription_sign_in_begin_body(f.provider, "callback", f.renew.0, f.renew.1)
+    if !self.extra_request("POST", comma_protocol::model_profiles_oauth_path(f.workspace), Some(body), ExtraReq::Loop(f.number, "begin")) {
+      self.loop_fail(f, "authorization_expired")
+    }
+  } else {
+    f.verifier = verifier
+    f.state = state
+    let enc = comma_protocol::enc
+    let callback = "http://127.0.0.1:" + port.to_string() + "/callback?state=" + enc(state)
+    self.emit(Effect::OpenBrowser(TOKENDANCE + "/auth?callback_url=" + enc(callback) + "&code_challenge=" + enc(challenge) +
+      "&code_challenge_method=S256&app_url=" + enc("app://" + self.config.url_scheme) + "&key_name=" + enc(self.config.product_name)))
+  }
+}
+
+///|
+/// Every value of a query parameter of a request target or address (`URLSearchParams.getAll`), decoded.
+pub fn query_all(target : String, name : String) -> Array[String] {
+  let out : Array[String] = []
+  let q = target.index_of("?")
+  if q < 0 {
+    return out
+  }
+  let mut rest = target.slice(q + 1, target.length())
+  let hash = rest.index_of("#")
+  if hash >= 0 {
+    rest = rest.slice(0, hash)
+  }
+  for pair in rest.split("&") {
+    let eq = pair.index_of("=")
+    let k = comma_protocol::percent_decode(if eq >= 0 { pair.slice(0, eq) } else { pair }, true)
+    if k == name {
+      out.push(comma_protocol::percent_decode(if eq >= 0 { pair.slice(eq + 1, pair.length()) } else { "" }, true))
+    }
+  }
+  out
+}
+
+///|
+/// Whether a sign-in page's address is at `origin` (no other host, port or user before its path).
+pub fn at_origin(url : String, origin : String) -> Bool {
+  if !url.starts_with(origin) {
+    return false
+  }
+  if url.length() == origin.length() {
+    return true
+  }
+  let c = url.code_unit_at(origin.length())
+  c == 0x2F || c == 0x3F || c == 0x23
+}
+
+///|
+/// The browser came back to a listener: the state it was sent and a single code is the return (received); a denial,
+/// an error or no single code ends it (denied); any other state is shown the invalid page and waited past.
+fn Core::loop_visited(self : Core, id : Int, visit : Int, target : String) -> Unit {
+  let f = match self.loop_flow(id) {
+    Some(f) if f.state != "" && !f.returned => f
+    _ => return self.emit(Effect::LoopbackReply(id, visit, "invalid"))
+  }
+  let states = query_all(target, "state")
+  if states.length() != 1 || states[0] != f.state {
+    return self.emit(Effect::LoopbackReply(id, visit, "invalid"))
+  }
+  let codes = query_all(target, "code")
+  if codes.length() != 1 || codes[0] == "" || query_all(target, "error").length() > 0 {
+    self.emit(Effect::LoopbackReply(id, visit, "denied"))
+    return self.loop_fail(f, "authorization_denied")
+  }
+  self.emit(Effect::LoopbackReply(id, visit, "received"))
+  f.returned = true
+  self.emit(Effect::LoopbackClose(id))
+  // (the browser came back: the wait is over; each step after it has its own bound)
+  self.loop_stop_wait(f)
+  if f.kind == "subscription" {
+    let body = comma_protocol::subscription_sign_in_complete_body("http://localhost:" + f.port.to_string() + target)
+    if !self.extra_request("POST", comma_protocol::model_profiles_oauth_attempt_path(f.workspace, f.attempt), Some(body), ExtraReq::Loop(f.number, "finish")) {
+      self.loop_fail(f, "authorization_expired")
+    }
+  } else {
+    // (TokenDance's exchange is no standard OAuth token answer: PKCE keeps an intercepted code from yielding a key)
+    let body = comma_protocol::encode(comma_protocol::jobj([("code", json::Json::Str(codes[0])), ("code_verifier", json::Json::Str(f.verifier)), ("code_challenge_method", json::Json::Str("S256"))]))
+    let rid = self.fresh_id()
+    self.pending.set(rid, Pending::Loopback(f.number))
+    self.timeouts.set(rid, self.set_timer(Timer::RequestTimeout(rid), TOKENDANCE_EXCHANGE_MS))
+    self.emit(Effect::ProviderFetch(rid, TOKENDANCE + "/portal/api/v1/auth/keys", [("content-type", "application/json")], body, TOKENDANCE_ANSWER_MAX))
+  }
+}
+
+///|
+/// TokenDance's key exchanged, or not (the provider's own words never reach a view): its chat models listed next.
+fn Core::loop_exchanged(self : Core, n : Int, r : HttpResult) -> Unit {
+  let f = match self.loop_flow(n) {
+    Some(f) => f
+    None => return
+  }
+  let key = match r {
+    HttpResult::Answered(status, _, body) if status >= 200 && status < 300 =>
+      match comma_protocol::parse_body(body) {
+        Some(v) => match v.get("key") {
+          Some(json::Json::Str(k)) if k.length() >= 1 && k.length() <= 8192 => k
+          _ => ""
+        }
+        None => ""
+      }
+    _ => ""
+  }
+  if key == "" {
+    return self.loop_fail(f, "authorization_failed")
+  }
+  f.key = key
+  let body = comma_protocol::jobj([("base_url", json::Json::Str(TOKENDANCE_GATEWAY)), ("api_key", json::Json::Str(key)), ("protocol", json::Json::Str("responses"))])
+  if !self.extra_request("POST", comma_protocol::model_discovery_path(f.workspace), Some(body), ExtraReq::Loop(n, "discover")) {
+    self.loop_fail(f, "authorization_expired")
+  }
+}
+
+///|
+/// The chat models TokenDance lists (`listedSchema`, at most 1000): those that speak Chat Completions (or say
+/// nothing of it), each id at most 200 bytes, at most 500.
+pub fn token_dance_models(v : json::Json) -> Option[Array[String]] {
+  let data = match v.get("data") {
+    Some(json::Json::Array(d)) if d.length() <= 1000 => d
+    _ => return None
+  }
+  let out : Array[String] = []
+  for e in data {
+    let id = match e.get("id") {
+      Some(json::Json::Str(s)) => s
+      _ => return None
+    }
+    let speaks = match e.get("supported_protocols") {
+      None | Some(json::Json::Null) => true
+      Some(json::Json::Array(ps)) => {
+        let mut chat = false
+        for p in ps {
+          match p {
+            json::Json::Str(t) if t == "chat_completions" => chat = true
+            _ => ()
+          }
+        }
+        chat
+      }
+      _ => return None
+    }
+    if speaks && id != "" && id.to_bytes().length() <= 200 && out.length() < MAX_PROFILE_MODELS {
+      out.push(id)
+    }
+  }
+  Some(out)
+}
+
+///|
+/// A step's answer (begin, finish, discover, save), or its refusal's code.
+fn Core::loop_answered(self : Core, n : Int, step : String, r : Result[json::Json, String]) -> Unit {
+  let f = match self.loop_flow(n) {
+    Some(f) => f
+    None => return
+  }
+  let v = match r {
+    Ok(v) => v
+    Err(_) => return self.loop_fail(f, if step == "save" { "model_save_failed" } else { "authorization_failed" })
+  }
+  match step {
+    "begin" => {
+      // (the page must send the browser back here, and say which sign-in it is)
+      let begun = match comma_protocol::decode_subscription_sign_in(v, "$") {
+        Ok(b) => b
+        Err(_) => return self.loop_fail(f, "authorization_failed")
+      }
+      let origin = match subscription_callback(f.provider) {
+        Some((_, _, o)) => o
+        None => ""
+      }
+      let state = query_all(begun.url, "state")
+      if !at_origin(begun.url, origin) || query_all(begun.url, "redirect_uri") != ["http://localhost:" + f.port.to_string() + f.path] || state.length() != 1 || state[0] == "" {
+        return self.loop_fail(f, "authorization_failed")
+      }
+      f.state = state[0]
+      f.attempt = begun.id
+      if f.shown {
+        self.extra.sign_in = Some(loopback_attempt(begun.url))
+        self.bump_extra()
+      }
+      self.emit(Effect::OpenBrowser(begun.url))
+    }
+    "discover" =>
+      match token_dance_models(v) {
+        None => self.loop_fail(f, "authorization_failed")
+        Some(models) if models.length() == 0 => self.loop_fail(f, "invalid_model_configuration")
+        Some(models) => {
+          let body = comma_protocol::create_profile_body("custom", f.key, f.provider, base_url=TOKENDANCE_GATEWAY, protocol="chat_completions", models~)
+          if !self.extra_request("POST", comma_protocol::model_profiles_path(f.workspace), Some(body), ExtraReq::Loop(n, "save")) {
+            self.loop_fail(f, "authorization_expired")
+          }
+        }
+      }
+    _ =>
+      // (finish, save: the profile it made; the profiles read again)
+      match comma_protocol::decode_model_profile(v, "$") {
+        Ok(p) => {
+          self.loop_close(f)
+          let x = self.extra
+          if f.workspace == x.workspace {
+            let kept : Array[comma_protocol::ModelProfile] = []
+            for old in x.profiles {
+              if old.id != p.id {
+                kept.push(old)
+              }
+            }
+            kept.push(p)
+            x.profiles = kept
+            x.profiles_gen = x.profiles_gen + 1
+            self.read_profiles(f.workspace)
+          }
+          self.loop_show(f, "", false)
+        }
+        Err(_) => self.loop_fail(f, if step == "save" { "model_save_failed" } else { "authorization_failed" })
+      }
+  }
+}

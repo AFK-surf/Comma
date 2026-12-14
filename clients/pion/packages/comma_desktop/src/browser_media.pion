@@ -181,11 +181,11 @@ fn media_show() -> Unit {
 fn media_words(kinds : Array[String]) -> String {
   let mic = kinds.contains("microphone")
   if mic && kinds.contains("camera") {
-    comma_app::en_zh("microphone and camera", "麦克风和摄像头")
+    comma_app::msg("browser_media_mic_and_camera")
   } else if mic {
-    comma_app::en_zh("microphone", "麦克风")
+    comma_app::msg("browser_media_mic")
   } else {
-    comma_app::en_zh("camera", "摄像头")
+    comma_app::msg("browser_media_camera")
   }
 }
 
@@ -203,11 +203,11 @@ fn media_prompt_in(layer : comma_ui::Layer) -> Unit {
   p.node.reacts(fn() { p.open.get() }, fn(on : Bool) { if !on { choose(comma_host::SiteChoice::Ask) } }, at_start=false)
   comma_ui::dialog_node(layer, p.open, fn() {
     let (origin, kinds) = p.said.get()
-    comma_app::en_zh("\{origin} wants to use your \{media_words(kinds)}", "\{origin} 请求使用\{media_words(kinds)}")
-  }, description=fn() { comma_app::en_zh("Your choice is saved for this website. Change it from More actions in the address bar.", "选择将仅为此网站保存。可在地址栏的“更多操作”菜单中修改。") }, actions=fn(row : view::View) {
+    comma_app::msg("browser_media_request", args=[("origin", origin), ("media", media_words(kinds))])
+  }, description=fn() { comma_app::msg("browser_media_choice_saved") }, actions=fn(row : view::View) {
     // (Enter allows nothing: `defaultId` is Not now)
-    let _ = comma_ui::dialog_action_node(row, fn() { comma_app::en_zh("Not now", "暂不允许") }, fn() { choose(comma_host::SiteChoice::Ask) })
-    let _ = comma_ui::dialog_action_node(row, fn() { comma_app::en_zh("Block", "禁止") }, fn() { choose(comma_host::SiteChoice::Block) }, shortcut=None)
-    let _ = comma_ui::dialog_action_node(row, fn() { comma_app::en_zh("Allow", "允许") }, fn() { choose(comma_host::SiteChoice::Allow) }, hierarchy=comma_ui::Hierarchy::Primary, shortcut=None)
+    let _ = comma_ui::dialog_action_node(row, fn() { comma_app::msg("settings_providers_not_now") }, fn() { choose(comma_host::SiteChoice::Ask) })
+    let _ = comma_ui::dialog_action_node(row, fn() { comma_app::msg("browser_site_block") }, fn() { choose(comma_host::SiteChoice::Block) }, shortcut=None)
+    let _ = comma_ui::dialog_action_node(row, fn() { comma_app::msg("settings_permission_allow") }, fn() { choose(comma_host::SiteChoice::Allow) }, hierarchy=comma_ui::Hierarchy::Primary, shortcut=None)
   })
 }

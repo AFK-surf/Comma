@@ -286,6 +286,11 @@ if (Test-Path -LiteralPath $Pkg) { Remove-Item -Recurse -Force -LiteralPath $Pkg
 New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "resources") | Out-Null
 Copy-Item -LiteralPath $Program -Destination (Join-Path $Pkg $ExeName)
 Copy-Item -Recurse -LiteralPath $Fonts -Destination (Join-Path $Pkg "resources/fonts")
+# (Blender's bridge script and render job, the Electron app's own: installed into Blender by src/blender_serve.pion)
+New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "resources/blender") | Out-Null
+foreach ($n in @("comma_bridge.py", "render_job.py")) {
+  Copy-Item -LiteralPath (Join-Path $Clients "apps/electron/src/main/modules/blender/$n") -Destination (Join-Path $Pkg "resources/blender/$n")
+}
 # (the notification and request sounds: notificationSound.ts, played by src/desk.pion)
 New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "resources/sounds") | Out-Null
 foreach ($n in @("notification", "request")) {

@@ -236,7 +236,7 @@ it("keeps the shadow inside the work area and the visible panel eight points fro
   });
 });
 
-it("blocks protected or changed targets and never registers window crops", async () => {
+it("blocks protected or changed targets and uploads safe windowOnly focus crops without fill-back", async () => {
   const t = setup();
   t.pointer.hitTestAsync.mockResolvedValueOnce({ ...hit, protected: true });
   await t.start();
@@ -262,12 +262,42 @@ it("blocks protected or changed targets and never registers window crops", async
     true
   );
   expect(t.state).toBeNull();
+  // Safe windowOnly snapshot with focus crop uploads screenshot and stays non-editable.
   t.pointer.hitTestAsync.mockResolvedValueOnce({ ...hit, windowOnly: true });
-  t.pointer.snapshotAsync.mockResolvedValueOnce({ ...snap, windowOnly: true });
+  t.pointer.snapshotAsync.mockResolvedValueOnce({
+    ...snap,
+    windowOnly: true,
+    editable: true,
+  });
+  await t.start();
+  await t.act(select);
+  expect(t.state.editableTarget).toBeUndefined();
+  await t.act(submit);
+  expect(t.prepareScreenshotRef).toHaveBeenCalledOnce();
+  expect(t.sendMessage).toHaveBeenCalledOnce();
+  expect(t.sendMessage.mock.calls[0]![0].local_files).toHaveLength(1);
+  // Protected windowOnly snapshot aborts and never uploads screenshot.
+  t.prepareScreenshotRef.mockClear();
+  t.pointer.hitTestAsync.mockResolvedValueOnce({ ...hit, windowOnly: true });
+  t.pointer.snapshotAsync.mockResolvedValueOnce({
+    ...snap,
+    windowOnly: true,
+    protected: true,
+  });
+  await t.start();
+  await t.act(select);
+  expect(t.state).toBeNull();
+  expect(t.prepareScreenshotRef).not.toHaveBeenCalled();
+  // Safe windowOnly snapshot without screenshot does not call prepareScreenshotRef.
+  const { screenshotPngBase64: _omitted, ...snapWithoutScreenshot } = snap;
+  t.pointer.hitTestAsync.mockResolvedValueOnce({ ...hit, windowOnly: true });
+  t.pointer.snapshotAsync.mockResolvedValueOnce({
+    ...snapWithoutScreenshot,
+    windowOnly: true,
+  });
   await t.start();
   await t.act(select);
   await t.act(submit);
-  expect(t.sendMessage).toHaveBeenCalledOnce();
   expect(t.prepareScreenshotRef).not.toHaveBeenCalled();
 });
 

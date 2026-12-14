@@ -8,7 +8,7 @@ import "comma_core"
 fn dtn_notice(b : Bridge) -> comma_app_state::Notice {
   match b.model.ui.notice.get() {
     Some(n) => n
-    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], tertiary: [], key: "", stays: false }
+    None => comma_app_state::Notice::{ serial: 0, title: "", title_zh: "", detail: "", tone: comma_app_state::NoticeTone::NoticeInfo, said: "", said_args: [], actions: [], tertiary: [], key: "", stays: false, said_detail: "", file_name: "", progress: None }
   }
 }
 
@@ -39,7 +39,7 @@ test "P1-215 Drive download: a file the core will not read (too_large) is said f
   b.read_files()
   b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   // (a file past the hosted Drive's read bound: the core refuses it `too_large` without asking)
-  let big = comma_app_state::DriveFile::{ id: "synch:comma-drive:a.png", space: "comma-drive", path: [], name: "a.png", folder: false, size: 20000000L, modified_ms: 0L, versions: 1, kind: comma_app_state::FileKind::KindImage, body: "" }
+  let big = comma_app_state::DriveFile::{ id: "synch:comma-drive:a.png", space: "comma-drive", path: [], name: "a.png", folder: false, size: 20000000L, modified_ms: 0L, versions: 1, kind: comma_app_state::FileKind::KindImage, body: "", mime: "" }
   let _ = big
   b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DownloadFiles(["synch:comma-drive:a.png", "synch:comma-drive:b.png"])))
   debug_assert(b.model.ui.transfers_open.get(), "the panel opened for several")

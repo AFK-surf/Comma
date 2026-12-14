@@ -1,0 +1,1506 @@
+// The before and after pictures of one visual change (ChatPanelImageCompare.tsx, chat-panel-image-compare.css): a
+// card in the message whose picture is before on its left half and after on its right half, nothing in it moving; a
+// press opens the viewer over the window, where the change shows four ways (side by side, under a divider the reader
+// drags, blended, and as the pixels that differ) at Fit, 100% or 200%. A message's comparisons share one viewer: the
+// reader goes from one to the next there (its pager, ← and →), and the way of comparing and the zoom stay as chosen
+// while the message stays. A reply names a pair in its text (messageMarkdownImages.ts `beforeAfterImagePairs`): a
+// paragraph of two attached images and nothing else, one `before`, one `after` (or `改动前` / `改动后`; with no words,
+// by their file names).
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "markdown"
+import "codec"
+import "utf16"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+// --- What is compared ------------------------------------------------------------------------------------------------
+
+///|
+/// One picture of a pair: its media key (what the core reads it by), its words and its file's size in bytes (-1: not
+/// known).
+#derive(Eq)
+pub struct ComparedImage {
+  key : String
+  alt : String
+  size : Int64
+}
+
+///|
+/// The before and after pictures of one change, by an `id` that stays with it while its message stays; `title` what the
+/// card and the viewer are headed with ("" none: "Before and after").
+#derive(Eq)
+pub struct ImageComparison {
+  id : String
+  title : String
+  before : ComparedImage
+  after : ComparedImage
+}
+
+///|
+/// The ways of comparing (ChatPanelImageCompareMode), in the toolbar's order.
+#derive(Eq)
+pub enum CompareMode {
+  SideBySide
+  Swipe
+  OnionSkin
+  Difference
+}
+
+fn mode_at(i : Int) -> CompareMode {
+  match i {
+    1 => CompareMode::Swipe
+    2 => CompareMode::OnionSkin
+    3 => CompareMode::Difference
+    _ => CompareMode::SideBySide
+  }
+}
+
+// (Larger images are compared at a reduced size, which keeps the pass short and the share of changed pixels close.)
+let max_compared_pixels : Int = 4000000
+
+// (the divider's steps under the keys: ← and →, with Shift ten)
+let swipe_key_step : Double = 2.0
+
+let swipe_key_large_step : Double = 10.0
+
+// (A picture's label gives way while the divider is this near the label's edge of the picture, in percent.)
+let swipe_chip_edge : Double = 16.0
+
+// (Where the card's picture changes from before to after, in percent of its width.)
+let cover_split : Double = 50.0
+
+// --- Pure parts --------------------------------------------------------------------------------------------------------
+
+///|
+/// The area that holds both pictures from their top left corner (`unionSize`), or the one whose size is known.
+pub fn compare_union(before : Option[(Int, Int)], after : Option[(Int, Int)]) -> Option[(Int, Int)] {
+  match (before, after) {
+    (Some((bw, bh)), Some((aw, ah))) => Some((if bw > aw { bw } else { aw }, if bh > ah { bh } else { ah }))
+    (Some(b), None) => Some(b)
+    (None, a) => a
+  }
+}
+
+///|
+/// A file's size as the media preview says it (formatMediaFileSize: B, KB, MB, GB or TB by 1024, whole from 10 up or
+/// where it is whole, else one decimal; no space: "34KB", "1.5MB").
+pub fn media_file_size(bytes : Int64) -> String {
+  if bytes < 0L {
+    return "0B"
+  }
+  let units = ["B", "KB", "MB", "GB", "TB"]
+  let mut value = bytes.to_double()
+  let mut unit = 0
+  while value >= 1024.0 && unit < units.length() - 1 {
+    value = value / 1024.0
+    unit += 1
+  }
+  let shown = if value >= 10.0 || value == value.floor() {
+    value.round().to_int().to_string()
+  } else {
+    let tenths = (value * 10.0).round().to_int()
+    "\{tenths / 10}.\{tenths % 10}"
+  }
+  shown + units[unit]
+}
+
+fn pixel_size(s : (Int, Int)) -> String {
+  "\{s.0} × \{s.1}"
+}
+
+///|
+/// What is known of one picture (`imageFacts`): "1280 × 800 · 34KB".
+pub fn compare_image_facts(size : Option[(Int, Int)], file_size : Int64) -> String {
+  let out : Array[String] = []
+  match size {
+    Some(s) => out.push(pixel_size(s))
+    None => ()
+  }
+  if file_size >= 0L {
+    out.push(media_file_size(file_size))
+  }
+  out.join(" · ")
+}
+
+// (one fact of the pair: "40KB → 42KB", or the fact once when the change left it as it was (`change`))
+fn fact_change(before : String, after : String) -> String {
+  if before != "" && after != "" && before != after { before + " → " + after } else if after != "" { after } else { before }
+}
+
+///|
+/// The pair's facts in one line (`pairFacts`): "800 × 600 → 800 × 640 · 40KB"; "" where nothing is known.
+pub fn compare_pair_facts(before : Option[(Int, Int)], after : Option[(Int, Int)], before_size : Int64, after_size : Int64) -> String {
+  let facts : Array[String] = []
+  let px = fact_change(match before { Some(s) => pixel_size(s); None => "" }, match after { Some(s) => pixel_size(s); None => "" })
+  if px != "" {
+    facts.push(px)
+  }
+  let fs = fact_change(if before_size >= 0L { media_file_size(before_size) } else { "" }, if after_size >= 0L { media_file_size(after_size) } else { "" })
+  if fs != "" {
+    facts.push(fs)
+  }
+  facts.join(" · ")
+}
+
+///|
+/// Where the divider goes for a key (SwipeFrame's `handleKeyDown`): ← ↓ back by 2 (10 with Shift), → ↑ on, Home to 0, End
+/// to 100, held in 0…100; None for any other key.
+pub fn swipe_key_target(position : Double, code : Int, shift : Bool) -> Option[Double] {
+  let step = if shift { swipe_key_large_step } else { swipe_key_step }
+  let next = if code == ui::key_code_left || code == ui::key_code_down {
+    Some(position - step)
+  } else if code == ui::key_code_right || code == ui::key_code_up {
+    Some(position + step)
+  } else if code == ui::key_code_home {
+    Some(0.0)
+  } else if code == ui::key_code_end {
+    Some(100.0)
+  } else {
+    None
+  }
+  match next {
+    Some(n) => Some(if n < 0.0 { 0.0 } else if n > 100.0 { 100.0 } else { n })
+    None => None
+  }
+}
+
+///|
+/// Whether a picture's label gives way to the divider at `position` (SwipeChips' `data-covered`).
+pub fn swipe_chip_covered(before : Bool, position : Double) -> Bool {
+  if before { position < swipe_chip_edge } else { position > 100.0 - swipe_chip_edge }
+}
+
+///|
+/// The changed pixels of two pictures compared from their top left corner (imageDifference.ts): the compared area's
+/// size, how many of its pixels changed, an RGBA mask (opaque where they differ, clear elsewhere) and a rectangle
+/// (x, y, w, h) round each group of changes that lie together (one round them all past eight).
+pub struct ImageDifference {
+  width : Int
+  height : Int
+  changed : Int
+  total : Int
+  mask : FixedArray[Byte]
+  regions : Array[(Int, Int, Int, Int)]
+}
+
+// (A channel has to move by more than this (of 255) for its pixel to count as changed, so re-encoding noise in an
+// unchanged area does not light it up; changes nearer than one cell of 48 per side (8 at least) belong to one region;
+// beyond 8 separate regions the picture is changed all over: one rectangle says so.)
+let channel_tolerance : Int = 8
+
+let cells_per_side : Int = 48
+
+let min_cell_size : Int = 8
+
+let max_regions : Int = 8
+
+///|
+/// The difference of `before` (`bw` × `bh` RGBA) and `after` (`aw` × `ah`): where only one of them has a pixel (they
+/// differ in size), that pixel is changed.
+pub fn image_difference(bw : Int, bh : Int, before : FixedArray[Byte], aw : Int, ah : Int, after : FixedArray[Byte]) -> ImageDifference {
+  let width = if bw > aw { bw } else { aw }
+  let height = if bh > ah { bh } else { ah }
+  let mask = FixedArray::make(width * height * 4, b'\x00')
+  let longest = if width > height { width } else { height }
+  let by_side = (longest + cells_per_side - 1) / cells_per_side
+  let cell = if by_side > min_cell_size { by_side } else { min_cell_size }
+  let columns = (width + cell - 1) / cell
+  let rows = (height + cell - 1) / cell
+  // (each cell's changed pixels as a box (left, top, right, bottom), so a region hugs what changed and not the grid)
+  let boxes : Array[(Int, Int, Int, Int)] = Array::make(columns * rows, (-1, -1, -1, -1))
+  let mut changed = 0
+  for y in 0..<height {
+    for x in 0..<width {
+      let inb = y < bh && x < bw
+      let ina = y < ah && x < aw
+      if inb && ina {
+        let bi = (y * bw + x) * 4
+        let ai = (y * aw + x) * 4
+        let mut differs = false
+        for c in 0..<4 {
+          let d = before[bi + c].to_int() - after[ai + c].to_int()
+          if d > channel_tolerance || d < -channel_tolerance {
+            differs = true
+            break
+          }
+        }
+        if !differs {
+          continue
+        }
+      }
+      changed += 1
+      mask[(y * width + x) * 4 + 3] = b'\xFF'
+      let at = (y / cell) * columns + x / cell
+      let (l, t, r, _b) = boxes[at]
+      if l < 0 {
+        boxes[at] = (x, y, x, y)
+      } else {
+        boxes[at] = (if x < l { x } else { l }, t, if x > r { x } else { r }, y)
+      }
+    }
+  }
+  // (cells that touch, corners too, joined: each group's box)
+  let seen = FixedArray::make(boxes.length(), false)
+  let groups : Array[(Int, Int, Int, Int)] = []
+  for start in 0..<boxes.length() {
+    if boxes[start].0 < 0 || seen[start] {
+      continue
+    }
+    let mut g = boxes[start]
+    let pending = [start]
+    seen[start] = true
+    while pending.length() > 0 {
+      let c = pending.pop().unwrap_or(0)
+      let (l, t, r, b) = boxes[c]
+      g = (if l < g.0 { l } else { g.0 }, if t < g.1 { t } else { g.1 }, if r > g.2 { r } else { g.2 }, if b > g.3 { b } else { g.3 })
+      let col = c % columns
+      let row = c / columns
+      for dy in -1..=1 {
+        for dx in -1..=1 {
+          let nc = col + dx
+          let nr = row + dy
+          if nc < 0 || nc >= columns || nr < 0 || nr >= rows {
+            continue
+          }
+          let next = nr * columns + nc
+          if boxes[next].0 < 0 || seen[next] {
+            continue
+          }
+          seen[next] = true
+          pending.push(next)
+        }
+      }
+    }
+    groups.push(g)
+  }
+  let shown : Array[(Int, Int, Int, Int)] = if groups.length() > max_regions {
+    let mut all = groups[0]
+    for g in groups {
+      all = (if g.0 < all.0 { g.0 } else { all.0 }, if g.1 < all.1 { g.1 } else { all.1 }, if g.2 > all.2 { g.2 } else { all.2 }, if g.3 > all.3 { g.3 } else { all.3 })
+    }
+    [all]
+  } else {
+    groups
+  }
+  let regions : Array[(Int, Int, Int, Int)] = []
+  for g in shown {
+    regions.push((g.0, g.1, g.2 - g.0 + 1, g.3 - g.1 + 1))
+  }
+  ImageDifference::{ width, height, changed, total: width * height, mask, regions }
+}
+
+///|
+/// The share of the pixels changed as the viewer says it (formatNumber with `style: "percent"`, at most one decimal):
+/// "12.5%", "0%".
+pub fn changed_percent(changed : Int, total : Int) -> String {
+  if total <= 0 {
+    return "0%"
+  }
+  let tenths = (changed.to_double() * 1000.0 / total.to_double()).round().to_int()
+  if tenths % 10 == 0 { "\{tenths / 10}%" } else { "\{tenths / 10}.\{tenths % 10}%" }
+}
+
+// (an image's pixels, straight RGBA, by what its bytes are: PNG, JPEG or WebP; None where none of them decodes it)
+fn decoded_pixels(bytes : Bytes) -> Option[(Int, Int, FixedArray[Byte])] {
+  match pixels::decode_png(bytes) {
+    Some(p) => Some(p)
+    None =>
+      match pixels::decode_jpeg(bytes) {
+        Some(p) => Some(p)
+        None => pixels::decode_webp(bytes)
+      }
+  }
+}
+
+// (`px` reduced by `k` (0 < k ≤ 1) on a canvas of its own, as `pixelsOf` draws it smaller)
+fn reduced(w : Int, h : Int, px : FixedArray[Byte], k : Double) -> (Int, Int, FixedArray[Byte]) {
+  if k >= 1.0 {
+    return (w, h, px)
+  }
+  let nw = { let n = (w.to_double() * k).round().to_int(); if n < 1 { 1 } else { n } }
+  let nh = { let n = (h.to_double() * k).round().to_int(); if n < 1 { 1 } else { n } }
+  let c = pixels::Canvas::new(nw, nh)
+  c.draw(w, h, px, (0, 0, w, h), (0.0, 0.0, nw.to_double(), nh.to_double()))
+  (nw, nh, c.pixels())
+}
+
+// (`px` in greys at its own alpha (the difference's `filter: grayscale(1)`), as a PNG)
+fn grey_png(w : Int, h : Int, px : FixedArray[Byte]) -> Bytes {
+  let out = FixedArray::make(w * h * 4, b'\x00')
+  for i in 0..<(w * h) {
+    let r = px[i * 4].to_int()
+    let g = px[i * 4 + 1].to_int()
+    let b = px[i * 4 + 2].to_int()
+    // (CSS grayscale(1): Rec. 709 luma, as the filter's matrix weighs the channels)
+    let y = (r * 2126 + g * 7152 + b * 722 + 5000) / 10000
+    let v = (if y > 255 { 255 } else { y }).to_byte()
+    out[i * 4] = v
+    out[i * 4 + 1] = v
+    out[i * 4 + 2] = v
+    out[i * 4 + 3] = px[i * 4 + 3]
+  }
+  pixels::png(w, h, out)
+}
+
+// (the mask painted in `ink` where it says, clear elsewhere (`source-in` of the style sheet's colour), as a PNG)
+fn mask_png(d : ImageDifference, ink : Int64) -> Bytes {
+  let r = ((ink >> 24) & 0xFFL).to_int().to_byte()
+  let g = ((ink >> 16) & 0xFFL).to_int().to_byte()
+  let b = ((ink >> 8) & 0xFFL).to_int().to_byte()
+  let a = (ink & 0xFFL).to_int()
+  let out = FixedArray::make(d.width * d.height * 4, b'\x00')
+  for i in 0..<(d.width * d.height) {
+    let m = d.mask[i * 4 + 3].to_int()
+    if m > 0 {
+      out[i * 4] = r
+      out[i * 4 + 1] = g
+      out[i * 4 + 2] = b
+      out[i * 4 + 3] = (m * a / 255).to_byte()
+    }
+  }
+  pixels::png(d.width, d.height, out)
+}
+
+// --- A reply's pairs ---------------------------------------------------------------------------------------------------
+
+// (a paragraph's pictures when it holds nothing else but the breaks between them: (address, words))
+fn paragraph_images(inl : Array[markdown::Inline]) -> Option[Array[(String, String)]] {
+  let out : Array[(String, String)] = []
+  for i in inl {
+    match i {
+      markdown::Inline::Text(s) => if s.trim(" \t\r\n").to_string() != "" { return None }
+      markdown::Inline::SoftBreak | markdown::Inline::HardBreak => ()
+      markdown::Inline::Image(url, _t, alt) => {
+        let sb = StringBuilder::new()
+        for a in alt {
+          match a {
+            markdown::Inline::Text(s) => sb.write_string(s)
+            markdown::Inline::Code(s) => sb.write_string(s)
+            _ => ()
+          }
+        }
+        out.push((url, sb.to_string()))
+      }
+      _ => return None
+    }
+  }
+  Some(out)
+}
+
+// (`pairRoles`: the words that say which picture of a change one is)
+fn role_of_words(w : String) -> Int {
+  match w {
+    "before" | "改动前" => 0
+    "after" | "改动后" => 1
+    _ => -1
+  }
+}
+
+fn lower(s : String) -> String {
+  comma_app_state::ascii_lower(s)
+}
+
+// (`imageRole`: its words' role; with no words, its file name's, where the name's words say one of the two)
+fn image_role(src : String, alt : String) -> Int {
+  let label = lower(alt.trim(" \t\r\n").to_string())
+  if label != "" {
+    return role_of_words(label)
+  }
+  let path = decoded_path(src)
+  let name = match utf16::rev_find(path, "/") { Some(i) => path.slice(i + 1, path.length()).to_string(); None => path }
+  let stem = match utf16::rev_find(name, ".") { Some(i) => name.slice(0, i).to_string(); None => name }
+  let words : Array[String] = []
+  let low = lower(stem)
+  let mut from = 0
+  for i in 0..<(low.length() + 1) {
+    let c = if i < low.length() { low.code_unit_at(i) } else { 32 }
+    let word = (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+    if !word {
+      words.push(low.slice(from, i).to_string())
+      from = i + 1
+    }
+  }
+  let has_before = words.contains("before")
+  let has_after = words.contains("after")
+  if has_before && !has_after { 0 } else if has_after && !has_before { 1 } else { -1 }
+}
+
+// (an address's path, its `%xx` read (`decodeURI`); as written where it does not read)
+fn decoded_path(src : String) -> String {
+  codec::decode_uri_component(src).unwrap_or(src)
+}
+
+///|
+/// The before and after pictures a reply's Markdown (`sources`) names among its attached `files`
+/// (`beforeAfterImagePairs`): a paragraph holding two of them and nothing else, one labelled before and one after
+/// (`![before](old.png) ![after](new.png)`), each matched to a file by its workspace path or name, each file in one
+/// pair at most. Each pair (before, after) as places in `files`.
+pub fn before_after_pairs(sources : Array[String], files : Array[comma_app_state::ChatFile]) -> Array[(Int, Int)] {
+  let pairs : Array[(Int, Int)] = []
+  if files.length() < 2 {
+    return pairs
+  }
+  let taken : Array[Int] = []
+  let visit_paragraph = fn(inl : Array[markdown::Inline]) {
+    match paragraph_images(inl) {
+      Some(images) if images.length() == 2 => {
+        let r0 = image_role(images[0].0, images[0].1)
+        let r1 = image_role(images[1].0, images[1].1)
+        let before_at = if r0 == 0 && r1 == 1 { 0 } else if r1 == 0 && r0 == 1 { 1 } else { -1 }
+        if before_at < 0 {
+          return
+        }
+        let at : Array[Int] = []
+        for im in images {
+          let name = decoded_path(im.0)
+          let mut found = -1
+          for p, f in files {
+            if !taken.contains(p) && !at.contains(p) && (f.path == name || f.name == name) {
+              found = p
+              break
+            }
+          }
+          at.push(found)
+        }
+        let b = at[before_at]
+        let a = at[1 - before_at]
+        if b < 0 || a < 0 {
+          return
+        }
+        taken.push(b)
+        taken.push(a)
+        pairs.push((b, a))
+      }
+      _ => ()
+    }
+  }
+  let visit : signals::Ref[(Array[markdown::Block]) -> Unit] = signals::ref_new(fn(_bs : Array[markdown::Block]) { () })
+  visit.v = fn(blocks : Array[markdown::Block]) {
+    for b in blocks {
+      match b {
+        markdown::Block::Paragraph(inl) => visit_paragraph(inl)
+        markdown::Block::BlockQuote(bs) => (visit.v)(bs)
+        markdown::Block::List(_, _, items) => {
+          for it in items {
+            (visit.v)(it.blocks)
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  for src in sources {
+    (visit.v)(comma_ui::parse_chat_markdown(src).blocks)
+  }
+  pairs
+}
+
+///|
+/// A message's Markdown without the pictures that name a file it attached (`withoutAttachedImages`): its attachments
+/// (or its comparison's card) show that file, so its words do not show it again; a paragraph that held only such
+/// pictures goes with them. A picture is matched by its decoded address to a file's workspace path or name; a code
+/// block's or a code span's words are left as they are.
+pub fn without_attached_images(src : String, files : Array[comma_app_state::ChatFile]) -> String {
+  let names : Array[String] = []
+  for f in files {
+    for n in [f.path, f.name] {
+      if n != "" && !names.contains(n) {
+        names.push(n)
+      }
+    }
+  }
+  if names.length() == 0 || !src.contains("![") {
+    return src
+  }
+  let lines : Array[String] = []
+  let mut fence = ""
+  let mut dropped = false
+  for l in src.split("\n") {
+    let line = l.to_string()
+    let t = line.trim(" \t").to_string()
+    if fence != "" {
+      if t.starts_with(fence) {
+        fence = ""
+      }
+      lines.push(line)
+      continue
+    }
+    if t.starts_with("```") || t.starts_with("~~~") {
+      fence = t.slice(0, 3).to_string()
+      lines.push(line)
+      continue
+    }
+    let kept = line_without_attached_images(line, names)
+    // (a line that held only such pictures goes, so the paragraph it was goes when it was all of it: the blank lines
+    // round it as one)
+    let blank = kept.trim(" \t").to_string() == ""
+    if kept != line && blank {
+      dropped = true
+      continue
+    }
+    if blank && dropped && (lines.length() == 0 || lines[lines.length() - 1].trim(" \t").to_string() == "") {
+      continue
+    }
+    dropped = false
+    lines.push(kept)
+  }
+  lines.join("\n")
+}
+
+// (one line's `![words](address)` dropped where the address names one of `names`; a code span (`…`) copied whole)
+fn line_without_attached_images(src : String, names : Array[String]) -> String {
+  let out = StringBuilder::new()
+  let mut i = 0
+  let n = src.length()
+  while i < n {
+    let c = src.code_unit_at(i)
+    if c == 0x60 {
+      // (a code span: to its closing backtick, or the line's end)
+      let mut j = i + 1
+      while j < n && src.code_unit_at(j) != 0x60 {
+        j += 1
+      }
+      let e = if j < n { j + 1 } else { n }
+      out.write_string(src.slice(i, e).to_string())
+      i = e
+      continue
+    }
+    if c == 0x21 && i + 1 < n && src.code_unit_at(i + 1) == 0x5B {
+      let mut j = i + 2
+      while j < n && src.code_unit_at(j) != 0x5D {
+        j += 1
+      }
+      if j + 1 < n && src.code_unit_at(j + 1) == 0x28 {
+        let mut k = j + 2
+        while k < n && src.code_unit_at(k) != 0x29 {
+          k += 1
+        }
+        if k < n {
+          let url = src.slice(j + 2, k).to_string()
+          if names.contains(decoded_path(url)) {
+            i = k + 1
+            continue
+          }
+        }
+      }
+    }
+    // (on to the next `!` or backtick: what lies between copied whole)
+    let mut j = i + 1
+    while j < n && src.code_unit_at(j) != 0x21 && src.code_unit_at(j) != 0x60 {
+      j += 1
+    }
+    out.write_string(src.slice(i, j).to_string())
+    i = j
+  }
+  out.to_string()
+}
+
+///|
+/// The comparisons of a message: its `pairs` (places in `files`) whose two pictures can both be shown (neither refused
+/// by the core), each by the media keys of its files; a pair with one picture refused shows as two pictures again.
+pub fn comparisons_of(m : comma_app_state::AppModel, files : Array[comma_app_state::ChatFile], pairs : Array[(Int, Int)]) -> Array[ImageComparison] {
+  let out : Array[ImageComparison] = []
+  for p in pairs {
+    let (b, a) = p
+    if b >= files.length() || a >= files.length() {
+      continue
+    }
+    let bf = files[b]
+    let af = files[a]
+    let bk = comma_app_state::chat_file_key(bf)
+    let ak = comma_app_state::chat_file_key(af)
+    let refused = fn(k : String) { match m.media_of(k) { Some(comma_app_state::MediaState::MediaRefused(_)) => true; _ => false } }
+    if refused(bk) || refused(ak) {
+      continue
+    }
+    out.push(ImageComparison::{
+      id: bk + ":" + ak,
+      title: if bf.name == af.name { af.name } else { "" },
+      before: ComparedImage::{ key: bk, alt: bf.name, size: bf.size },
+      after: ComparedImage::{ key: ak, alt: af.name, size: af.size },
+    })
+  }
+  out
+}
+
+// --- The cards and the viewer ------------------------------------------------------------------------------------------
+
+// (what the viewer keeps while the message stays: the comparison shown, the way of comparing, the zoom (0 Fit, 1 100%,
+// 2 200%), the divider; and each picture's natural size once its bytes are here, by media key)
+struct CompareState {
+  open : signals::Signal[Bool]
+  shown : signals::Signal[String]
+  mode : signals::Signal[Int]
+  zoom : signals::Signal[Int]
+  swipe : signals::Signal[Double]
+  opacity : signals::Signal[Double]
+  // (the panes' shared scroll at a set zoom: where their top left corner is in the frame)
+  scroll : signals::Signal[(Double, Double)]
+}
+
+// (the picture of `key` as the host keeps it, with its natural size; None while its bytes are not here)
+fn compared_source(m : comma_app_state::AppModel, key : String) -> Option[(String, (Int, Int))] {
+  match m.media_of(key) {
+    Some(comma_app_state::MediaState::MediaHere(bytes, _)) => {
+      let src = "mem:comma-media/" + key
+      ui::add_image(src, bytes)
+      match pixels::image_size(bytes) {
+        Some(s) => Some((src, s))
+        None => Some((src, (0, 0)))
+      }
+    }
+    _ => None
+  }
+}
+
+fn natural_of(m : comma_app_state::AppModel, key : String) -> Option[(Int, Int)] {
+  match compared_source(m, key) {
+    Some((_, (w, h))) if w > 0 && h > 0 => Some((w, h))
+    _ => None
+  }
+}
+
+// (the label over a picture's corner (`.chat-panel-image-compare-chip`): `top-md`, `px-md py-xxs`, rounded full on the
+// player bar's ground, `text-xs font-medium` in white; giving way (opacity 0 over state-change) as the divider nears)
+fn compare_chip(parent : view::View, words : String, before : Bool, covered : () -> Bool) -> Unit {
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let fade = comma_ui::eased_by(c, fn() { !covered() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = c
+    .over(view::Live::Is(true), edges=(if before { Some(comma_tokens::space_md) } else { None }, Some(comma_tokens::space_md), if before { None } else { Some(comma_tokens::space_md) }, None))
+    .points(view::Live::Is(false))
+    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs)))
+    .radius(view::Live::Is(comma_tokens::radius_full))
+    .ground(view::Live::By(fn() { comma_ui::colors().markdown_sound_video_bg_player_bar }))
+    .alpha(view::Live::By(fn() { fade.shown(c) }))
+    let _ = words_node(c, fn() { words }, comma_tokens::type_mini, fn() { comma_tokens::palette_base_white }, weight=comma_tokens::weight_medium, max_lines=1)
+  })
+}
+
+// (one picture of the pair in `frame`, from its top left corner: as wide and tall as its share of the compared area;
+// `from`/`to` the part of the frame's width it shows (a swipe's clip), in percent)
+fn compare_layer(frame : view::View, fsz : () -> (Double, Double), src : () -> String, share : () -> (Double, Double), alt : String, from~ : () -> Double = fn() { 0.0 }, to~ : () -> Double = fn() { 100.0 }, alpha~ : () -> Double = fn() { 1.0 }) -> Unit {
+  let _ = frame.box(fn(clip : view::View) -> Unit {
+    let _ = clip
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+    .points(view::Live::Is(false))
+    .clips(view::Live::Is(true))
+    .offset(view::Live::By(fn() { let (w, _) = fsz(); (w * from() / 100.0, 0.0) }))
+    .width(view::Live::By(fn() { let (w, _) = fsz(); Some(w * (to() - from()) / 100.0) }))
+    .alpha(view::Live::By(alpha))
+    let _ = clip.box(fn(im : view::View) -> Unit {
+      let _ = im
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .offset(view::Live::By(fn() { let (w, _) = fsz(); (-w * from() / 100.0, 0.0) }))
+      .width(view::Live::By(fn() { let (w, _) = fsz(); Some(w * share().0) }))
+      .height(view::Live::By(fn() { let (_, h) = fsz(); Some(h * share().1) }))
+      .image(view::Live::By(fn() { let s = src(); if s == "" { None } else { Some((s, "", 0)) } }))
+      .says(view::Live::Is(Some(view::said(view::Role::Image, label=alt))))
+    })
+  })
+}
+
+// (a picture's share of the compared area: its natural size over the union's)
+fn share_of(size : Option[(Int, Int)], natural : Option[(Int, Int)]) -> (Double, Double) {
+  match (size, natural) {
+    (Some((w, h)), Some((nw, nh))) if nw > 0 && nh > 0 => (w.to_double() / nw.to_double(), h.to_double() / nh.to_double())
+    _ => (1.0, 1.0)
+  }
+}
+
+// (the compared area's ratio (16 / 10 while no size is known))
+fn ratio_of(natural : Option[(Int, Int)]) -> Double {
+  match natural {
+    Some((w, h)) if w > 0 && h > 0 => w.to_double() / h.to_double()
+    _ => 1.6
+  }
+}
+
+///|
+/// The visual changes of one message in `parent` (ChatPanelImageComparisons), each a card; pressed, they open one viewer
+/// in the chat's layer. Nothing where there are none.
+pub fn image_comparisons_node(parent : view::View, m : comma_app_state::AppModel, comparisons : Array[ImageComparison]) -> view::View {
+  let st = CompareState::{
+    open: signals::signal(false),
+    shown: signals::signal(""),
+    mode: signals::signal(0),
+    zoom: signals::signal(0),
+    swipe: signals::signal(50.0),
+    opacity: signals::signal(50.0),
+    scroll: signals::signal((0.0, 0.0)),
+  }
+  parent.box(fn(col : view::View) -> Unit {
+    // (`.comma-chat-image-comparisons`: `container-sm` wide at most, `gap-lg` between the cards)
+    let _ = col.width(view::Live::Is(Some(comma_tokens::width_sm))).max_width(view::Live::Is(Some(comma_tokens::width_sm)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_lg))
+    for c in comparisons {
+      compare_card(col, m, st, c)
+    }
+    // (the message gone: the differences worked out for its comparisons, and their pictures, let go of)
+    let _ = col.owns(fn() {
+      for c in comparisons {
+        drop_difference(c.id)
+      }
+    })
+    match chat_layer() {
+      Some(layer) => compare_viewer(layer, col, m, st, comparisons)
+      None => ()
+    }
+  })
+}
+
+// (a card (ChatPanelPreviewCard): its header (the title, the pair's facts, Compare), then its picture: before on the
+// left half, after on the right, their labels and the line where they meet)
+fn compare_card(parent : view::View, m : comma_app_state::AppModel, st : CompareState, c : ImageComparison) -> Unit {
+  let title = if c.title != "" { c.title } else { msg("chat_image_compare_title") }
+  let name = msg("chat_image_compare_open", args=[("title", if c.title != "" { c.title } else { c.before.alt + ", " + c.after.alt })])
+  let open = fn() {
+    comma_ui::cause(fn() {
+      st.shown.set(c.id)
+      st.scroll.set((0.0, 0.0))
+      st.open.set(true)
+    })
+  }
+  let natural = fn() { compare_union(natural_of(m, c.before.key), natural_of(m, c.after.key)) }
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    // (`.chat-panel-preview-card`: as wide as the column, `container-sm` at most, `rounded-xl` on popup-secondary, its
+    // ring outside it and `shadow-xs`; a press anywhere on it opens it)
+    let _ = card.clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).presses(view::Live::Is(true)).on_press(open).cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    let hand = comma_ui::eased_by(card, fn() { comma_ui::lit(card, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+    let _ = card.box(fn(head : view::View) -> Unit {
+      // (`.chat-panel-preview-card-header`: `min-h-[60px]`, `gap-lg`, `py-[md+xxs] px-lg`; bg-secondary under the pointer)
+      let _ = head
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_lg))
+      .min_height(view::Live::Is(Some(60.0)))
+      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md + comma_tokens::space_xxs, comma_tokens::space_lg, comma_tokens::space_md + comma_tokens::space_xxs)))
+      .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary, hand.shown(card)) }))
+      let _ = head.box(fn(d : view::View) -> Unit {
+        let _ = d.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+        let _ = words_node(d, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().markdown_text_primary }, max_lines=1)
+        d.show(fn() { compare_pair_facts(natural_of(m, c.before.key), natural_of(m, c.after.key), c.before.size, c.after.size) != "" }, fn(s : view::View) -> Unit {
+          let _ = words_node(s, fn() { compare_pair_facts(natural_of(m, c.before.key), natural_of(m, c.after.key), c.before.size, c.after.size) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+        })
+      })
+      // (Compare, the frame of a file row's Open: `secondaryActionTreatment px-lg`)
+      let _ = headless::button(head, fn() { name }, fn(_v : view::View) { open() }, fn(x : view::View, _b : headless::Button) -> Unit {
+        let edge = comma_tokens::border_width_default
+        let lit = comma_ui::eased_by(x, fn() { comma_ui::lit(x, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+        let _ = x
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .shrink(view::Live::Is(0.0))
+        .padding(view::Live::Is((comma_tokens::space_lg + edge, comma_tokens::space_xs + edge, comma_tokens::space_lg + edge, comma_tokens::space_xs + edge)))
+        .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+        comma_ui::face(x, fn() { comma_tokens::radius_md }, fn() { let k = comma_ui::colors(); comma_ui::mix(k.bg_secondary, lit.shown(x), k.button_secondary_bg) }, edge=fn() { (edge, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+        let _ = words_node(x, fn() { msg("chat_image_compare_action") }, comma_tokens::type_small, fn() { comma_ui::colors().button_secondary_fg }, weight=comma_tokens::weight_medium, max_lines=1)
+        comma_ui::ring_node(x, ink=comma_ui::focus_ink_gray())
+      })
+    })
+    // (the picture: its top edge `border-0.5 border-primary` on bg-secondary, as tall as the compared area at the card's
+    // width within ratios 1…3; the frame in its middle fitted to it, at most twice the pictures' size)
+    let _ = card.by_room(fn(pic : view::View, room : view::Room) -> Unit {
+      let ratio = fn() { let r = ratio_of(natural()); if r < 1.0 { 1.0 } else if r > 3.0 { 3.0 } else { r } }
+      let _ = pic
+      .height(view::Live::By(fn() { Some(room.width() / ratio()) }))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .clips(view::Live::Is(true))
+      .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      .points(view::Live::Is(false))
+      let _ = pic.box(fn(top : view::View) -> Unit {
+        let _ = top.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+      let _ = pic.box(fn(frame : view::View) -> Unit {
+        let fit = fn() -> (Double, Double) {
+          let r = ratio_of(natural())
+          let cw = room.width()
+          let ch = cw / { let q = ratio(); q }
+          let most = match natural() { Some((w, _)) => w.to_double() * 2.0; None => cw }
+          let w0 = if cw < ch * r { cw } else { ch * r }
+          let w = if w0 < most { w0 } else { most }
+          (w, w / r)
+        }
+        let _ = frame.width(view::Live::By(fn() { Some(fit().0) })).height(view::Live::By(fn() { Some(fit().1) })).shrink(view::Live::Is(0.0))
+        let fsz = fit
+        let half = cover_split
+        for role in [0, 1] {
+          let key = if role == 0 { c.before.key } else { c.after.key }
+          let alt = if role == 0 { c.before.alt } else { c.after.alt }
+          compare_layer(frame, fsz, fn() { match compared_source(m, key) { Some((s, _)) => s; None => "" } }, fn() { share_of(natural_of(m, key), natural()) }, alt, from=fn() { if role == 0 { 0.0 } else { half } }, to=fn() { if role == 0 { half } else { 100.0 } })
+        }
+        compare_chip(frame, msg("chat_image_compare_before"), true, fn() { swipe_chip_covered(true, half) })
+        compare_chip(frame, msg("chat_image_compare_after"), false, fn() { swipe_chip_covered(false, half) })
+        // (`.chat-panel-image-compare-split`: `w-xxs` in border-brand, centred on the half)
+        let _ = frame.box(fn(line : view::View) -> Unit {
+          let _ = line
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+          .width(view::Live::Is(Some(comma_tokens::space_xxs)))
+          .offset(view::Live::By(fn() { let (w, _) = fsz(); (w * half / 100.0 - comma_tokens::space_xxs / 2.0, 0.0) }))
+          .ground(view::Live::By(fn() { comma_ui::colors().border_brand }))
+        })
+      })
+    })
+    // (the ring outside the picture too: drawn over all it holds)
+    let _ = card.box(fn(ring : view::View) -> Unit {
+      let _ = ring.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_xl)).edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
+    })
+  })
+}
+
+// (a round white button of the media preview (`film_button`'s look): `size-5xl`, a `border-0-5` alpha-black-10 ring and
+// `shadow-sm`, its glyph `size-2xl` in black)
+fn viewer_round_button(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) { press() }, fn(b : view::View, _h : headless::Button) -> Unit {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.width(view::Live::Is(Some(comma_tokens::space_5xl))).height(view::Live::Is(Some(comma_tokens::space_5xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { comma_ui::mix(comma_ui::mix(comma_tokens::palette_base_white, 0.9, comma_tokens::palette_base_black), hand.shown(b), comma_tokens::palette_base_white) }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::palette_alpha_black10) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+    let _ = comma_ui::icon_node(b, icon, comma_tokens::space_2xl, fn() { comma_tokens::palette_base_black })
+    comma_ui::press_scale(b, comma_tokens::motion_scale_action_pressed)
+    comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+  })
+}
+
+// (a pager's arrow: a tertiary-gray `xs` icon button in the dark theme's colours)
+fn pager_button(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) { press() }, fn(b : view::View, _h : headless::Button) -> Unit {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+    let _ = b
+    .width(view::Live::Is(Some(comma_ui::tw(7.0))))
+    .height(view::Live::Is(Some(comma_ui::tw(7.0))))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::dark_colors().button_tertiary_bg_hover, hand.shown(b)) }))
+    .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+    let _ = comma_ui::icon_node(b, icon, comma_tokens::space_xl, fn() { let k = comma_ui::dark_colors(); comma_ui::mix(k.button_tertiary_fg, hand.shown(b), k.text_secondary) })
+    comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
+  })
+}
+
+// (the difference of a comparison as the viewer shows it: asked once per pair, as the mode first asks for it)
+enum DiffState {
+  DiffLoading
+  DiffReady(ImageDifference, String, String)
+  DiffUnavailable
+}
+
+///|
+/// Two pictures to compare on another thread: their bytes, the mask's colour, and whether what asked for it let it go
+/// (`gone`, not 0).
+pub struct CompareAsk {
+  before : String
+  after : String
+  ink : Int64
+  gone : AtomicInt
+}
+
+///|
+/// Two pictures compared, as it crosses back: the compared area, how many of its pixels changed, the regions (x, y, w,
+/// h), the mask and the after picture in greys (what the difference is drawn over) as PNGs; or not compared (either
+/// does not decode or holds no pixel, or it was let go).
+pub enum CompareSaid {
+  CompareDone(Int, Int, Int, ImmArray[(Int, Int, Int, Int)], String, String)
+  CompareFailed
+}
+
+///|
+/// It compared (any thread: nothing of the render thread's is touched): the pixels decoded and, past 4 MP, reduced by
+/// the same share; the mask painted in `ink`, the after picture in greys.
+pub fn CompareAsk::work(self : CompareAsk) -> CompareSaid {
+  if self.gone.load() != 0 {
+    return CompareSaid::CompareFailed
+  }
+  match (decoded_pixels(self.before.to_bytes()), decoded_pixels(self.after.to_bytes())) {
+    (Some((bw, bh, bp)), Some((aw, ah, ap))) => {
+      if bw <= 0 || bh <= 0 || aw <= 0 || ah <= 0 {
+        return CompareSaid::CompareFailed
+      }
+      let w = if bw > aw { bw } else { aw }
+      let h = if bh > ah { bh } else { ah }
+      let k0 = (max_compared_pixels.to_double() / (w.to_double() * h.to_double())).sqrt()
+      let k = if k0 < 1.0 { k0 } else { 1.0 }
+      let (rbw, rbh, rbp) = reduced(bw, bh, bp, k)
+      let (raw, rah, rap) = reduced(aw, ah, ap, k)
+      if self.gone.load() != 0 {
+        return CompareSaid::CompareFailed
+      }
+      let d = image_difference(rbw, rbh, rbp, raw, rah, rap)
+      if self.gone.load() != 0 {
+        return CompareSaid::CompareFailed
+      }
+      CompareSaid::CompareDone(d.width, d.height, d.changed, d.regions.to_imm(), mask_png(d, self.ink).to_string(), grey_png(raw, rah, rap).to_string())
+    }
+    _ => CompareSaid::CompareFailed
+  }
+}
+
+let compare_worker : signals::Ref[Option[(CompareAsk, (CompareSaid) -> Unit) -> Unit]] = signals::ref_new(None)
+
+///|
+/// How the host compares pictures off the render thread: what is asked, and where its answer goes on the render thread
+/// (None: each pair is compared in place).
+pub fn set_compare_worker(work : Option[(CompareAsk, (CompareSaid) -> Unit) -> Unit]) -> Unit {
+  compare_worker.v = work
+}
+
+// (one comparison's difference asked: the ask's number, its answer as it stands (told by `heard` moving on), and its
+// `gone` to let it go)
+struct DiffJob {
+  gen : Int
+  mut state : DiffState
+  mut pictures : Array[(String, Bytes)]
+  heard : signals::Signal[Int]
+  gone : AtomicInt
+}
+
+let difference_jobs : Map[String, DiffJob] = Map::new()
+
+let difference_serial : signals::Ref[Int] = signals::ref_new(0)
+
+// (an answer as the viewer keeps it: the mask and greys made pictures of their own, named by the ask's number so an
+// answer to an older ask never paints over a newer one's; the pictures kept to be given again each time it is shown,
+// as a picture let go of meanwhile (another window's, a page's) is drawn again)
+fn diff_state_of(id : String, gen : Int, said : CompareSaid) -> (DiffState, Array[(String, Bytes)]) {
+  match said {
+    CompareSaid::CompareDone(w, h, changed, regions, mask, grey_a) => {
+      let base = "mem:compare-diff/" + id + "/" + gen.to_string()
+      let pictures = [(base + "/mask", mask.to_bytes()), (base + "/after", grey_a.to_bytes())]
+      let d = ImageDifference::{ width: w, height: h, changed, total: w * h, mask: FixedArray::make(0, b'\x00'), regions: regions.to_array() }
+      (DiffState::DiffReady(d, base + "/mask", base + "/after"), pictures)
+    }
+    CompareSaid::CompareFailed => (DiffState::DiffUnavailable, [])
+  }
+}
+
+fn diff_pictures_here(pictures : Array[(String, Bytes)]) -> Unit {
+  for p in pictures {
+    ui::add_image(p.0, p.1)
+  }
+}
+
+// (the difference of `c`'s two pictures and the number of the ask it stands on (0: not asked yet): asked of the host's
+// worker the first time, Loading until its answer; an answer is taken only while its ask is still `c`'s and not let go)
+fn difference_of(m : comma_app_state::AppModel, c : ImageComparison) -> (DiffState, Int) {
+  match difference_jobs.get(c.id) {
+    Some(j) => {
+      let _ = j.heard.get()
+      diff_pictures_here(j.pictures)
+      return (j.state, j.gen)
+    }
+    None => ()
+  }
+  let bytes_of = fn(k : String) { match m.media_of(k) { Some(comma_app_state::MediaState::MediaHere(b, _)) => Some(b); _ => None } }
+  let (bb, ab) = match (bytes_of(c.before.key), bytes_of(c.after.key)) {
+    (Some(b), Some(a)) => (b, a)
+    _ => return (DiffState::DiffLoading, 0)
+  }
+  if difference_jobs.length() >= 32 {
+    for k in difference_jobs.keys() {
+      drop_difference(k)
+    }
+  }
+  difference_serial.v = difference_serial.v + 1
+  let gen = difference_serial.v
+  let ask = CompareAsk::{ before: bb.to_string(), after: ab.to_string(), ink: comma_ui::dark_colors().bg_brand_solid, gone: AtomicInt::new(0) }
+  match compare_worker.v {
+    None => {
+      let (st, pictures) = diff_state_of(c.id, gen, ask.work())
+      diff_pictures_here(pictures)
+      difference_jobs.set(c.id, DiffJob::{ gen, state: st, pictures, heard: signals::signal(0), gone: ask.gone })
+      (st, gen)
+    }
+    Some(work) => {
+      let job = DiffJob::{ gen, state: DiffState::DiffLoading, pictures: [], heard: signals::signal(0), gone: ask.gone }
+      difference_jobs.set(c.id, job)
+      work(ask, fn(said : CompareSaid) {
+        match difference_jobs.get(c.id) {
+          Some(j) if j.gen == gen && j.gone.load() == 0 => {
+            let (st, pictures) = diff_state_of(c.id, gen, said)
+            diff_pictures_here(pictures)
+            j.state = st
+            j.pictures = pictures
+            j.heard.set(signals::untracked(fn() { j.heard.get() }) + 1)
+          }
+          _ => ()
+        }
+      })
+      (DiffState::DiffLoading, gen)
+    }
+  }
+}
+
+// (the difference of comparison `id` let go of: its ask skipped if still unanswered, its pictures forgotten)
+fn drop_difference(id : String) -> Unit {
+  match difference_jobs.get(id) {
+    Some(j) => {
+      j.gone.store(1)
+      for p in j.pictures {
+        ui::forget_image(p.0)
+      }
+      difference_jobs.remove(id)
+    }
+    None => ()
+  }
+}
+
+// (the ask `gen` for `id` let go while still unanswered (the viewer's difference closed, or another picture or way
+// chosen): the worker skips it, its answer is not taken, and the difference is asked again when shown again)
+fn let_go_difference(id : String, gen : Int) -> Unit {
+  match difference_jobs.get(id) {
+    Some(j) if j.gen == gen =>
+      match j.state {
+        DiffState::DiffLoading => {
+          j.gone.store(1)
+          difference_jobs.remove(id)
+        }
+        _ => ()
+      }
+    _ => ()
+  }
+}
+
+// (the viewer (ChatPanelMediaPreview's filmstrip ground, CompareViewer) over the window while `st.open`: its title and
+// pager, the stage in the way chosen, then the ways and the zooms; Escape, Close or a press on the ground around it
+// closes it)
+fn compare_viewer(layer : comma_ui::Layer, owner : view::View, m : comma_app_state::AppModel, st : CompareState, comparisons : Array[ImageComparison]) -> Unit {
+  let count = comparisons.length()
+  // (the comparison shown: the one that left the message gives its place to the first)
+  let shown_at = fn() -> Int {
+    let id = st.shown.get()
+    for i, c in comparisons {
+      if c.id == id {
+        return i
+      }
+    }
+    0
+  }
+  let shown = fn() { comparisons[shown_at()] }
+  let step = fn(by : Int) {
+    let i = signals::untracked(shown_at)
+    let next = comparisons[(i + by + count) % count]
+    comma_ui::cause(fn() {
+      st.shown.set(next.id)
+      st.scroll.set((0.0, 0.0))
+    })
+  }
+  let close = fn() { comma_ui::cause(fn() { st.open.set(false) }) }
+  let h = layer.holder(owner)
+  let _ = h.over(view::Live::Is(true))
+  h.show(fn() { st.open.get() }, leave=comma_tokens::ms_state_change, fn(s : view::View) -> Unit {
+    let title = fn() { let c = shown(); if c.title != "" { c.title } else { msg("chat_image_compare_title") } }
+    let fade = comma_ui::Eased::new(0.0)
+    signals::untracked(fn() { fade.go(s, 1.0, comma_tokens::ms_icon_swap, comma_tokens::ease_surface_smooth_out) })
+    let _ = s.over(view::Live::Is(true)).modal(view::Live::By(fn() { st.open.get() })).says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=title())) }))
+    let _ = s.on_key(fn(k : view::Key) -> Bool {
+      let plain = (k.mods & (ui::mod_ctrl | ui::mod_alt | ui::mod_cmd)) == 0
+      if k.code == ui::key_escape {
+        close()
+        true
+      } else if count > 1 && plain && (k.code == ui::key_code_left || k.code == ui::key_code_right) {
+        // (the arrows go to the next comparison except where they already do something: on the divider and the
+        // opacity slider (their own keys come first), and in a pane that scrolls sideways (a set zoom past the pane))
+        step(if k.code == ui::key_code_left { -1 } else { 1 })
+        true
+      } else {
+        false
+      }
+    })
+    let _ = s.focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
+    // (the ground: a press on it closes)
+    let _ = headless::button(s, fn() { msg("common_close") }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+      let _ = c.over(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_overlay, 0.8) })).alpha(view::Live::By(fn() { comma_ui::ground_share(fade.shown(c)) }))
+    })
+    // (`.chat-panel-image-compare-viewer`: the preview's area (the overlay's `3xl` in), `padding-xl`, rows of the header,
+    // the stage and the toolbar `gap-xl` apart, in white)
+    let _ = s.box(fn(v : view::View) -> Unit {
+      let inset = comma_tokens::space_3xl
+      let _ = v
+      .over(view::Live::Is(true), edges=(Some(inset), Some(inset), Some(inset), Some(inset)))
+      .points(view::Live::Is(false))
+      .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+      .gap(view::Live::Is(comma_tokens::space_xl))
+      .alpha(view::Live::By(fn() { comma_ui::words_share(fade.shown(v)) }))
+      // (the header: the title on the close button's line and clear of it; with several, the pager in the middle)
+      let _ = v.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((0.0, 0.0, if count > 1 { 0.0 } else { comma_tokens::space_7xl }, 0.0)))
+        let _ = head.box(fn(t : view::View) -> Unit {
+          let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(t, title, comma_ui::with_line(comma_tokens::type_scale_text_md, comma_tokens::space_5xl), fn() { comma_tokens::palette_base_white }, weight=comma_tokens::weight_semibold, max_lines=1)
+        })
+        if count > 1 {
+          // (ComparePager: `gap-xxs p-xxs rounded-lg` on bg-secondary, an alpha-white-10 ring and shadow-sm)
+          let _ = head.box(fn(pg : view::View) -> Unit {
+            let _ = pg.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).shrink(view::Live::Is(0.0))
+            comma_ui::face(pg, fn() { comma_tokens::radius_lg }, fn() { comma_ui::dark_colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::palette_alpha_white10) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+            let _ = pager_button(pg, ic("ChevronLeftSmallIcon"), fn() { msg("chat_image_compare_previous") }, fn() { step(-1) })
+            let _ = pg.box(fn(pos : view::View) -> Unit {
+              let _ = pos.min_width(view::Live::Is(Some(comma_tokens::space_5xl))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let _ = pos.words(view::Live::By(fn() { "\{shown_at() + 1} / \{count}" }), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, max_lines=1)).words_tabular(view::Live::Is(Some(true))).ink(view::Live::Is(comma_tokens::palette_base_white))
+            })
+            let _ = pager_button(pg, ic("ChevronRightSmallIcon"), fn() { msg("chat_image_compare_next") }, fn() { step(1) })
+            // (read out as it changes: "Comparison 2 of 3: checkout.png")
+            let _ = pg.box(fn(o : view::View) -> Unit {
+              let _ = o.points(view::Live::Is(false)).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("chat_image_compare_position", args=[("count", count.to_string()), ("position", (shown_at() + 1).to_string()), ("title", title())]))) }))
+            })
+          })
+          let _ = head.box(fn(t : view::View) -> Unit {
+            let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+          })
+        }
+      })
+      // (the stage: another comparison starts from its top left corner, with none of the last one's pictures)
+      let _ = v.box(fn(stage : view::View) -> Unit {
+        let _ = stage.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0)))
+        // (made again for another comparison, another way, or the viewer crossing 600 wide)
+        let narrow_now = fn() { let (ww, _) = s.window(); ww - (comma_tokens::space_3xl + comma_tokens::space_xl) * 2.0 < 600.0 }
+        stage.switch_by(fn() { (shown().id, st.mode.get(), narrow_now()) }, fn(sv : view::View, key : (String, Int, Bool)) -> Unit {
+          let _ = sv.fill()
+          // (the stage's room: the viewer's less its padding, the header's line, the toolbar and the gaps between)
+          let area = fn() {
+            let (ww, wh) = s.window()
+            let inset = (comma_tokens::space_3xl + comma_tokens::space_xl) * 2.0
+            let toolbar = comma_ui::tw(7.0) + comma_tokens::space_xxs * 2.0
+            (ww - inset, wh - inset - comma_tokens::space_5xl - toolbar - comma_tokens::space_xl * 2.0)
+          }
+          compare_stage(sv, m, st, signals::untracked(shown), mode_at(key.1), area)
+        })
+      })
+      // (the toolbar: the ways and the zooms, `gap-lg`, each group on an alpha-white-10 ring and shadow-sm)
+      let _ = v.box(fn(tb : view::View) -> Unit {
+        let _ = tb.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_lg))).lies_along(view::Live::Is(view::Lies::Middle)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+        let group = fn(labels : Array[String], chosen : signals::Signal[Int], label : String) {
+          let _ = tb.box(fn(g : view::View) -> Unit {
+            let _ = g.radius(view::Live::Is(comma_tokens::radius_lg)).shrink(view::Live::Is(0.0))
+            comma_ui::face(g, fn() { comma_tokens::radius_lg }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::palette_alpha_white10) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+            let _ = comma_ui::segmented_button_group_node(g, labels, chosen, label~, dark=true)
+          })
+        }
+        group([msg("chat_image_compare_mode_side_by_side"), msg("chat_image_compare_mode_swipe"), msg("chat_image_compare_mode_onion_skin"), msg("chat_image_compare_mode_difference")], st.mode, msg("chat_image_compare_mode_label"))
+        group([msg("chat_image_compare_zoom_fit"), "100%", "200%"], st.zoom, msg("chat_image_compare_zoom_label"))
+      })
+    })
+    // (Close at the top's end, `xl` in from the overlay's `3xl` padding)
+    let _ = s.box(fn(top : view::View) -> Unit {
+      let inset = comma_tokens::space_3xl + comma_tokens::space_xl
+      let _ = top.over(view::Live::Is(true), edges=(None, Some(inset), Some(inset), None)).alpha(view::Live::By(fn() { comma_ui::words_share(fade.shown(top)) }))
+      let _ = viewer_round_button(top, ic("CrossLargeIcon"), fn() { msg("common_close") }, close)
+    })
+  })
+}
+
+// (the frame's size in a view `vw` × `vh` (the legend's room taken off): at Fit as large as the view allows with the
+// pictures' ratio kept and at most twice their size; at a set zoom their size at it)
+fn frame_size(natural : Option[(Int, Int)], zoom : Int, vw : Double, vh : Double) -> (Double, Double) {
+  let r = ratio_of(natural)
+  match natural {
+    Some((nw, nh)) if zoom > 0 => {
+      let z = if zoom == 1 { 1.0 } else { 2.0 }
+      (nw.to_double() * z, nh.to_double() * z)
+    }
+    _ => {
+      let most = match natural { Some((nw, _)) => nw.to_double() * 2.0; None => vw }
+      let w0 = if vw < vh * r { vw } else { vh * r }
+      let w = if w0 < most { w0 } else { most }
+      (if w > 0.0 { w } else { 0.0 }, if w > 0.0 { w / r } else { 0.0 })
+    }
+  }
+}
+
+// (a picture's caption (CompareCaption): Before / After, `font-medium`, then its facts in alpha-white-60, `gap-md`)
+fn compare_caption(parent : view::View, m : comma_app_state::AppModel, im : ComparedImage, before : Bool, role : comma_tokens::TypeRole) -> Unit {
+  let _ = parent.box(fn(cap : view::View) -> Unit {
+    let _ = cap.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+    let _ = words_node(cap, fn() { msg(if before { "chat_image_compare_before" } else { "chat_image_compare_after" }) }, role, fn() { comma_tokens::palette_base_white }, weight=comma_tokens::weight_medium, max_lines=1)
+    cap.show(fn() { compare_image_facts(natural_of(m, im.key), im.size) != "" }, fn(f : view::View) -> Unit {
+      let _ = f.words(view::Live::By(fn() { compare_image_facts(natural_of(m, im.key), im.size) }), look=comma_ui::words_in(role, max_lines=1)).words_tabular(view::Live::Is(Some(true))).ink(view::Live::Is(comma_tokens::palette_alpha_white60))
+    })
+  })
+}
+
+// (the stage of `c` in `mode`: one view, or two as large as each other side by side (one above the other in a viewer
+// narrower than 600))
+fn compare_stage(sv : view::View, m : comma_app_state::AppModel, st : CompareState, c : ImageComparison, mode : CompareMode, area : () -> (Double, Double)) -> Unit {
+  let natural = fn() { compare_union(natural_of(m, c.before.key), natural_of(m, c.after.key)) }
+  let _ = sv.box(fn(room_box : view::View) -> Unit {
+    let room_w = fn() { area().0 }
+    let narrow = fn() { room_w() < 600.0 }
+    let role = fn() { if narrow() { comma_tokens::type_mini } else { comma_tokens::type_small } }
+    let tall = fn() { area().1 }
+    let _ = room_box.fill().row(view::Live::By(fn() { !(mode == CompareMode::SideBySide && narrow()) })).gap(view::Live::By(fn() { if mode == CompareMode::SideBySide && !narrow() { comma_tokens::space_2xl } else { comma_tokens::space_lg } }))
+    // (the legend's room under a pane: `3xl + lg`, twice the line where the slider or the difference has a line of its own)
+    let legend_room = fn() { if narrow() && (mode == CompareMode::OnionSkin || mode == CompareMode::Difference) { comma_tokens::space_3xl * 2.0 + comma_tokens::space_lg } else { comma_tokens::space_3xl + comma_tokens::space_lg } }
+    let view_of = fn(roles : Array[Int], align : view::Along) {
+      let _ = room_box.box(fn(one : view::View) -> Unit {
+        let side_by = mode == CompareMode::SideBySide
+        let vw = fn() { if side_by && !narrow() { (room_w() - comma_tokens::space_2xl) / 2.0 } else { room_w() } }
+        let vh = fn() { if side_by && narrow() { (tall() - comma_tokens::space_lg) / 2.0 } else { tall() } }
+        let _ = one.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
+        .gap(view::Live::Is(comma_tokens::space_lg))
+        .lies_along(view::Live::By(fn() { if side_by && narrow() { if roles[0] == 0 { view::Lies::End } else { view::Lies::Start } } else { view::Lies::Middle } }))
+        .lines_up(view::Live::By(fn() { Some(if side_by && !narrow() { align } else { view::Along::Middle }) }))
+        // (the pane: the pictures' size as the view allows, `rounded-md` with an alpha-white-20 ring; at a set zoom past
+        // the view, they scroll in it under the wheel, both panes together)
+        let fsize = fn() { frame_size(natural(), st.zoom.get(), vw(), vh() - legend_room()) }
+        let pane_size = fn() {
+          let (fw, fh) = fsize()
+          let mw = vw()
+          let mh = vh() - legend_room()
+          (if fw < mw { fw } else { mw }, if fh < mh { fh } else { mh })
+        }
+        let _ = one.box(fn(pane : view::View) -> Unit {
+          let _ = pane
+          .width(view::Live::By(fn() { Some(pane_size().0) }))
+          .height(view::Live::By(fn() { Some(pane_size().1) }))
+          .shrink(view::Live::Is(0.0))
+          .clips(view::Live::Is(true))
+          .radius(view::Live::Is(comma_tokens::radius_md))
+          .ground(view::Live::By(fn() { if mode == CompareMode::Difference { comma_tokens::palette_base_white } else { 0L } }))
+          .on_wheel(fn(w : view::Wheel) {
+            let (fw, fh) = signals::untracked(fsize)
+            let (pw, ph) = signals::untracked(pane_size)
+            let (x, y) = signals::untracked(fn() { st.scroll.get() })
+            let clamp = fn(v : Double, most : Double) { if v < 0.0 { 0.0 } else if v > most { most } else { v } }
+            let nx = clamp(x + w.dx, if fw > pw { fw - pw } else { 0.0 })
+            let ny = clamp(y + w.dy, if fh > ph { fh - ph } else { 0.0 })
+            if (nx, ny) != (x, y) {
+              comma_ui::cause(fn() { st.scroll.set((nx, ny)) })
+            }
+          })
+          let _ = pane.box(fn(frame : view::View) -> Unit {
+            let _ = frame
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+            .width(view::Live::By(fn() { Some(fsize().0) }))
+            .height(view::Live::By(fn() { Some(fsize().1) }))
+            .offset(view::Live::By(fn() {
+              let (fw, fh) = fsize()
+              let (pw, ph) = pane_size()
+              let (x, y) = st.scroll.get()
+              // (a frame smaller than its pane lies in its middle; a larger one where it is scrolled to)
+              (if fw <= pw { (pw - fw) / 2.0 } else { -x }, if fh <= ph { (ph - fh) / 2.0 } else { -y })
+            }))
+            compare_frame(frame, fsize, m, st, c, mode, roles, natural)
+          })
+          let _ = pane.box(fn(ring : view::View) -> Unit {
+            let _ = ring.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_md)).edge(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::palette_alpha_white20)))
+          })
+        })
+        // (the legend: as tall with the slider as without, `gap-3xl`, `text-sm`; side by side as wide as its pane)
+        let _ = one.box(fn(lg : view::View) -> Unit {
+          let _ = lg.row(view::Live::Is(true)).wraps(view::Live::By(fn() { if narrow() { Some(comma_tokens::space_xs) } else { None } })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::By(fn() { if narrow() { comma_tokens::space_xl } else { comma_tokens::space_3xl } })).min_height(view::Live::Is(Some(comma_tokens::space_3xl)))
+          if side_by {
+            let _ = lg.width(view::Live::By(fn() { Some(pane_size().0) }))
+          }
+          let middle = fn() {
+            match mode {
+              CompareMode::OnionSkin => {
+                // (`.chat-panel-image-compare-control`: `w-11xl`; a line of its own over the facts when narrow)
+                let _ = lg.box(fn(ctl : view::View) -> Unit {
+                  let _ = ctl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).width(view::Live::By(fn() { Some(if narrow() { room_w() } else { comma_tokens::space_11xl }) }))
+                  let _ = comma_ui::slider_node(ctl, st.opacity, fn() { msg("chat_image_compare_onion_opacity") }, width=comma_tokens::space_11xl)
+                })
+              }
+              CompareMode::Difference => {
+                let _ = lg.box(fn(sum : view::View) -> Unit {
+                  let _ = sum.lines_up(view::Live::Is(Some(view::Along::Middle))).width(view::Live::By(fn() { if narrow() { Some(room_w()) } else { None } }))
+                  let words = fn() {
+                    match difference_of(m, c).0 {
+                      DiffState::DiffLoading => msg("chat_image_compare_difference_loading")
+                      DiffState::DiffUnavailable => msg("chat_image_compare_difference_unavailable")
+                      DiffState::DiffReady(d, _, _) => if d.changed == 0 { msg("chat_image_compare_no_difference") } else { msg("chat_image_compare_pixels_changed", args=[("percent", changed_percent(d.changed, d.total))]) }
+                    }
+                  }
+                  let _ = sum.words(view::Live::By(words), look=comma_ui::words_in(signals::untracked(role), max_lines=1)).words_tabular(view::Live::Is(Some(true))).ink(view::Live::Is(comma_tokens::palette_alpha_white80)).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=words())) }))
+                })
+              }
+              _ => ()
+            }
+          }
+          if signals::untracked(narrow) {
+            middle()
+          }
+          for r in roles {
+            if r == 0 {
+              compare_caption(lg, m, c.before, true, signals::untracked(role))
+            }
+          }
+          if !signals::untracked(narrow) && roles.length() == 2 {
+            middle()
+          }
+          for r in roles {
+            if r == 1 {
+              compare_caption(lg, m, c.after, false, signals::untracked(role))
+            }
+          }
+        })
+      })
+    }
+    if mode == CompareMode::SideBySide {
+      view_of([0], view::Along::End)
+      view_of([1], view::Along::Start)
+    } else {
+      view_of([0, 1], view::Along::Middle)
+    }
+  })
+}
+
+// (the frame's pictures in `mode`: side by side the one of `roles`; under the divider both, before left of it; blended,
+// after over before at the opacity chosen; the difference, both in greys at half and the changed pixels in the accent
+// colour with a dashed box round each place they lie)
+fn compare_frame(frame : view::View, fsz : () -> (Double, Double), m : comma_app_state::AppModel, st : CompareState, c : ImageComparison, mode : CompareMode, roles : Array[Int], natural : () -> Option[(Int, Int)]) -> Unit {
+  let src_of = fn(role : Int) { fn() { match compared_source(m, if role == 0 { c.before.key } else { c.after.key }) { Some((s, _)) => s; None => "" } } }
+  let share = fn(role : Int) { fn() { share_of(natural_of(m, if role == 0 { c.before.key } else { c.after.key }), natural()) } }
+  let alt = fn(role : Int) { if role == 0 { c.before.alt } else { c.after.alt } }
+  match mode {
+    CompareMode::SideBySide => compare_layer(frame, fsz, src_of(roles[0]), share(roles[0]), alt(roles[0]))
+    CompareMode::OnionSkin => {
+      compare_layer(frame, fsz, src_of(0), share(0), alt(0))
+      compare_layer(frame, fsz, src_of(1), share(1), alt(1), alpha=fn() { st.opacity.get() / 100.0 })
+    }
+    CompareMode::Difference => {
+      // (the ask this frame stands on, let go with the frame if still unanswered)
+      let asked : signals::Ref[Int] = signals::ref_new(0)
+      let diff = fn() {
+        let (d, g) = difference_of(m, c)
+        asked.v = g
+        d
+      }
+      let _ = frame.owns(fn() { let_go_difference(c.id, asked.v) })
+      let grey = fn() { match diff() { DiffState::DiffReady(_, _, a) => a; _ => src_of(1)() } }
+      // (the after picture alone under the changes (ChatPanelImageCompare's frame: `layer("after")`), `filter:
+      // grayscale(1)`, `opacity: var(--opacity-disabled)`)
+      compare_layer(frame, fsz, grey, share(1), alt(1), alpha=fn() { comma_tokens::opacity_disabled })
+      frame.switch_by(diff_ready_key(diff), fn(o : view::View, ready : Bool) -> Unit {
+        if !ready {
+          return
+        }
+        // (the slot over the whole frame: the mask fills it, the regions lie in it)
+        let _ = o.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+        match signals::untracked(diff) {
+          DiffState::DiffReady(d, mask, _) => {
+            let _ = o.box(fn(mk : view::View) -> Unit {
+              let _ = mk.over(view::Live::Is(true)).points(view::Live::Is(false)).image(view::Live::Is(Some((mask, "", 0))))
+            })
+            for r in d.regions {
+              let (x, y, w, h) = r
+              // (`.chat-panel-image-compare-region`: `rounded-xs`, a dashed border-brand outline `xs` out)
+              let _ = o.box(fn(b : view::View) -> Unit {
+                let out = comma_tokens::space_xs + comma_tokens::border_width_default
+                let _ = b
+                .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+                .points(view::Live::Is(false))
+                .offset(view::Live::By(fn() { let (fw, fh) = fsz(); (fw * x.to_double() / d.width.to_double() - out, fh * y.to_double() / d.height.to_double() - out) }))
+                .width(view::Live::By(fn() { let (fw, _) = fsz(); Some(fw * w.to_double() / d.width.to_double() + out * 2.0) }))
+                .height(view::Live::By(fn() { let (_, fh) = fsz(); Some(fh * h.to_double() / d.height.to_double() + out * 2.0) }))
+                .radius(view::Live::Is(comma_tokens::radius_xs + comma_tokens::space_xs))
+                .edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::dark_colors().border_brand) }))
+                .edge_dashed(view::Live::Is(true))
+              })
+            }
+          }
+          _ => ()
+        }
+      })
+    }
+    CompareMode::Swipe => {
+      compare_layer(frame, fsz, src_of(0), share(0), alt(0), to=fn() { st.swipe.get() })
+      compare_layer(frame, fsz, src_of(1), share(1), alt(1), from=fn() { st.swipe.get() })
+      compare_chip(frame, msg("chat_image_compare_before"), true, fn() { swipe_chip_covered(true, st.swipe.get()) })
+      compare_chip(frame, msg("chat_image_compare_after"), false, fn() { swipe_chip_covered(false, st.swipe.get()) })
+      swipe_divider(frame, fsz, st)
+    }
+  }
+}
+
+fn diff_ready_key(diff : () -> DiffState) -> () -> Bool {
+  fn() { match diff() { DiffState::DiffReady(_, _, _) => true; _ => false } }
+}
+
+// (SwipeFrame: the frame takes the pointer (a press anywhere brings the divider there, a drag moves it, `ew-resize`);
+// the divider is the control, a slider named "Divider between before and after" whose keys move it by 2 (10 with
+// Shift), Home and End to its ends: its line `w-xxs` in border-brand, its knob a `size-4xl` white round with the two
+// small chevrons, pressed to `pressed` scale)
+fn swipe_divider(frame : view::View, fsz : () -> (Double, Double), st : CompareState) -> Unit {
+  let set = fn(p : Double) {
+    let q = if p < 0.0 { 0.0 } else if p > 100.0 { 100.0 } else { p }
+    if q != signals::untracked(fn() { st.swipe.get() }) {
+      comma_ui::cause(fn() { st.swipe.set(q) })
+    }
+  }
+  // (the divider where the pointer is along the frame, as drawn in the window)
+  let at_pointer = fn(d : view::Drag) {
+    let (fx, _, fw, _) = frame.rect()
+    if fw > 0.0 {
+      set(((d.wx - fx) / fw * 1000.0).round() / 10.0)
+    }
+  }
+  let _ = frame.box(fn(grab : view::View) -> Unit {
+    let _ = grab
+    .over(view::Live::Is(true))
+    .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+    .on_drag(fn(d : view::Drag) {
+      match d.kind {
+        view::DragIs::Down | view::DragIs::Moved => at_pointer(d)
+        _ => ()
+      }
+    }, captures=true)
+  })
+  let _ = frame.box(fn(dv : view::View) -> Unit {
+    let hit = comma_tokens::space_3xl
+    let _ = dv
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+    .width(view::Live::Is(Some(hit)))
+    .offset(view::Live::By(fn() { let (w, _) = fsz(); (w * st.swipe.get() / 100.0 - hit / 2.0, 0.0) }))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+    .focusable(view::Live::Is(true))
+    .presses(view::Live::Is(true))
+    .says(view::Live::By(fn() {
+      let now = st.swipe.get()
+      Some(view::said(view::Role::Slider, label=msg("chat_image_compare_swipe_handle"), value=now.round().to_int().to_string(), range=(0.0, now, 100.0), actions=[view::Action::Increment, view::Action::Decrement]))
+    }))
+    .on_step(fn(by : Int) { set(signals::untracked(fn() { st.swipe.get() }) + by.to_double() * swipe_key_step) })
+    .on_key_first(fn(k : view::Key) -> Bool {
+      if !dv.focused() || (k.mods & (ui::mod_ctrl | ui::mod_alt | ui::mod_cmd)) != 0 {
+        return false
+      }
+      match swipe_key_target(signals::untracked(fn() { st.swipe.get() }), k.code, (k.mods & ui::mod_shift_key) != 0) {
+        Some(p) => {
+          set(p)
+          true
+        }
+        None => false
+      }
+    })
+    .on_drag(fn(d : view::Drag) {
+      match d.kind {
+        view::DragIs::Down => { let _ = dv.ask_focus() }
+        view::DragIs::Moved => at_pointer(d)
+        _ => ()
+      }
+    }, captures=true)
+    let _ = dv.box(fn(line : view::View) -> Unit {
+      let _ = line.over(view::Live::Is(true), edges=(Some((hit - comma_tokens::space_xxs) / 2.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::space_xxs))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_brand }))
+    })
+    let _ = dv.box(fn(knob : view::View) -> Unit {
+      let _ = knob.width(view::Live::Is(Some(comma_tokens::space_4xl))).height(view::Live::Is(Some(comma_tokens::space_4xl))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).points(view::Live::Is(false))
+      comma_ui::face(knob, fn() { comma_tokens::radius_full }, fn() { comma_tokens::palette_base_white }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::palette_alpha_black10) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
+      for g in [ic("ChevronLeftSmallIcon"), ic("ChevronRightSmallIcon")] {
+        let _ = knob.box(fn(gl : view::View) -> Unit {
+          let _ = gl.margin(view::Live::Is((-comma_tokens::space_xs, 0.0, -comma_tokens::space_xs, 0.0)))
+          let _ = comma_ui::icon_node(gl, g, comma_tokens::space_xl, fn() { comma_tokens::palette_base_black })
+        })
+      }
+      comma_ui::press_scale(knob, comma_tokens::motion_scale_pressed, on=fn() { dv.pressed() })
+    })
+    comma_ui::ring_node(dv, ink=comma_ui::focus_ink_gray())
+  })
+}

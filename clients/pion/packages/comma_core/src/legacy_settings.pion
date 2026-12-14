@@ -36,7 +36,7 @@ let legacy_switches : Array[String] = [
   "systemNotifications", "routerNotifications", "notificationSound", "quickChatEnabled", "showInDock", "pointerCursors",
   "reducedMotion", "windowTranslucency", "usageAnalyticsEnabled", "requestSound", "meetingHideRecorder",
   "meetingSmartSummary", "sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible",
-  "peopleEnabled", "personalMeetingBotEnabled",
+  "peopleEnabled", "personalMeetingBotEnabled", "slashNewTaskRemember",
 ]
 
 let legacy_words : Array[String] = [

@@ -1923,13 +1923,13 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       self.selected_mic = "off"
       let devs = signals::untracked(fn() { self.devices.get() })
       self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingDevices(devs, "off"))))
-      notice(comma_app::en_zh("Could not switch to microphone: " + dev, "无法切换到麦克风：" + dev), comma_app_state::NoticeTone::NoticeFailed)
+      notice(comma_app::msg("recording_switch_microphone_failed", args=[("device", dev)]), comma_app_state::NoticeTone::NoticeFailed)
     }
     AudioEv::SystemAudioDegraded(why) => {
       let msg = if why == "denied" {
-        comma_app::en_zh("System audio permission denied — recording microphone only", "未授予系统音频录制权限，当前仅录制麦克风")
+        comma_app::msg("recording_system_audio_denied")
       } else {
-        comma_app::en_zh("System audio unavailable — recording microphone only", "系统音频不可用，当前仅录制麦克风")
+        comma_app::msg("recording_system_audio_unavailable")
       }
       if signals::untracked(fn() { self.bridge.model.more.meeting_tracks_ready.get() }) {
         let mic_on = signals::untracked(fn() { self.bridge.model.more.meeting_mic_active.get() })
@@ -1969,7 +1969,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
     AudioEv::NoInput => {
       self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingTracks(false, false))))
       self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingCaptureIssue("no_input"))))
-      notice(comma_app::en_zh("No audio input active — select a microphone to resume or stop recording", "当前无音频输入 — 请选择麦克风恢复或停止录制"), comma_app_state::NoticeTone::NoticeFailed)
+      notice(comma_app::msg("recording_no_audio_input"), comma_app_state::NoticeTone::NoticeFailed)
       for f in self.utility {
         f(ev)
       }
@@ -2019,7 +2019,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       self.last_said = "interrupted: " + why
       self.last_bytes = small
       self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingCaptureIssue(why))))
-      notice(comma_app::en_zh("Recording interrupted — partial audio kept: " + why, "录音中途中断，已保留已录音频：" + why), comma_app_state::NoticeTone::NoticeFailed)
+      notice(comma_app::msg("recording_interrupted_partial", args=[("reason", why)]), comma_app_state::NoticeTone::NoticeFailed)
     }
     AudioEv::NoAudio => {
       self.active_path = ""
@@ -2028,7 +2028,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       self.last_path = ""
       self.last_said = "no audio"
       self.last_bytes = [].to_imm()
-      voice_idle(comma_app::en_zh("The microphone gave no sound", "麦克风没有采集到声音"))
+      voice_idle(comma_app::msg("voice_microphone_silent"))
     }
     AudioEv::Cancelled => {
       self.active_path = ""
@@ -2043,7 +2043,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       unwire_meeting()
       self.last_said = "unavailable"
       self.last_bytes = [].to_imm()
-      voice_idle(comma_app::en_zh("No microphone can be opened on this computer", "这台电脑上无法打开麦克风"))
+      voice_idle(comma_app::msg("voice_no_microphone"))
     }
     AudioEv::Denied => {
       self.active_path = ""
@@ -2051,7 +2051,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
       unwire_meeting()
       self.last_said = "denied"
       self.last_bytes = [].to_imm()
-      voice_idle(comma_app::en_zh("The system does not let Comma use the microphone. Allow it in the system's privacy settings.", "系统未允许 Comma 使用麦克风，请在系统隐私设置中允许。"))
+      voice_idle(comma_app::msg("voice_microphone_denied"))
     }
     AudioEv::Failed(why) => {
       self.active_path = ""

@@ -151,7 +151,9 @@ test "people tasks: right-click gates archive on finished tasks, rolls back on f
   let run_rect = t.get(view::Role::Button, label="Running offsite").rect
   t.right_click(run_rect.0 + run_rect.2 / 2.0, run_rect.1 + run_rect.3 / 2.0)
   t.run_for(250.0)
-  debug_assert(!shows(t, msg("tasks_archive")), "running hosted task exposes no Archive menu")
+  debug_assert(!shows(t, msg("tasks_archive")) && shows(t, msg("people_collab_close")), "running hosted task exposes Close collaboration instead of Archive menu")
+  t.key(ui::key_escape)
+  t.run_for(250.0)
   let router_rect = t.get(view::Role::Button, label="Router handoff").rect
   t.right_click(router_rect.0 + router_rect.2 / 2.0, router_rect.1 + router_rect.3 / 2.0)
   t.run_for(250.0)
@@ -299,7 +301,7 @@ test "people rail: a 60-character name ends in … inside its row's padding" {
 
 test "people tasks (#6804): a Task row opens in the right sidebar and the person stays chosen" {
   let m = pp_model()
-  let collab = comma_app_state::CollabRow::{ id: "c1", invited: false, title: "Plan the launch", task: "t_c1", group: "g1", workspace: "ws_a", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 0L }
+  let collab = comma_app_state::CollabRow::{ id: "c1", invited: false, title: "Plan the launch", task: "t_c1", group: "g1", workspace: "ws_a", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 0L, task_status: "" }
   pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_a", "Ann Lee")]), collabs: Some([collab]) })
   m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
   let t = page(m)
@@ -346,8 +348,8 @@ test "people picker: each person with their face, their picture once its bytes a
 
 test "people tasks (#7080): Leave task confirms, hides optimistically, closes sidebar tab, and restores on failure" {
   let m = pp_model()
-  let active_collab = comma_app_state::CollabRow::{ id: "col_active", invited: false, title: "Build Linux together", task: "cnv_member_1", group: "g_cat", workspace: "w_cat", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 800L }
-  let invited_collab = comma_app_state::CollabRow::{ id: "col_invited", invited: true, title: "Pending invite", task: "cnv_invited_1", group: "g_cat", workspace: "w_cat", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 600L }
+  let active_collab = comma_app_state::CollabRow::{ id: "col_active", invited: false, title: "Build Linux together", task: "cnv_member_1", group: "g_cat", workspace: "w_cat", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 800L, task_status: "" }
+  let invited_collab = comma_app_state::CollabRow::{ id: "col_invited", invited: true, title: "Pending invite", task: "cnv_invited_1", group: "g_cat", workspace: "w_cat", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 600L, task_status: "" }
   pp_load(m, comma_app_state::SettingsFeed::{ ..pp_feed([pp_person("u_a", "Ann Lee")]), collabs: Some([active_collab, invited_collab]) })
   m.act(comma_app_state::AppAction::OpenPerson(Some("u_a")))
   let fx : Array[comma_app_state::Effect] = []
@@ -386,8 +388,8 @@ test "home daily collabs (#7080): active member collaboration offers Leave task 
   let m = comma_app_state::AppModel::new()
   let _ = m.dispatch(comma_app_state::AppAction::SignedIn)
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([("peopleEnabled", "true")])))
-  let active_collab = comma_app_state::CollabRow::{ id: "c_home_1", invited: false, title: "Shared Home Task", task: "t_home_1", group: "g1", workspace: "ws1", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 800L }
-  let invited_collab = comma_app_state::CollabRow::{ id: "c_home_2", invited: true, title: "Invited Home Task", task: "t_home_2", group: "g1", workspace: "ws1", host: "u_b", host_name: "Bo", host_avatar: "", members: [], member_people: [], at_ms: 600L }
+  let active_collab = comma_app_state::CollabRow::{ id: "c_home_1", invited: false, title: "Shared Home Task", task: "t_home_1", group: "g1", workspace: "ws1", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 800L, task_status: "" }
+  let invited_collab = comma_app_state::CollabRow::{ id: "c_home_2", invited: true, title: "Invited Home Task", task: "t_home_2", group: "g1", workspace: "ws1", host: "u_b", host_name: "Bo", host_avatar: "", members: [], member_people: [], at_ms: 600L, task_status: "" }
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..m.settings_feed.get(),
     people: Some([pp_person("u_a", "Ann Lee")]),
@@ -412,5 +414,48 @@ test "home daily collabs (#7080): active member collaboration offers Leave task 
   t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::AnswerCollaboration("c_home_1", "leave"))), "Home dispatched leave")
   debug_assert(t.query(view::Role::Button, label="Shared Home Task") is None, "Home row hidden optimistically")
+  t.dispose()
+}
+
+test "home daily collabs: open hosted collaboration offers Close collaboration via ... menu and hides closed member collaborations" {
+  let hosted = comma_app_state::TaskItem::{
+    id: "t_host_open",
+    title: "Hosted Home Collab",
+    state: comma_app_state::TaskState::InProgress,
+    assignee: "Lin",
+    priority: 1,
+    updated_ms: 900L,
+    report: "",
+  }
+  let m = comma_app_state::AppModel::new(tasks=[hosted])
+  let _ = m.dispatch(comma_app_state::AppAction::SignedIn)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::PrefsLoaded([("peopleEnabled", "true")])))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("t_host_open"), together: ["u_me", "u_a"], together_count: 2 },
+  ]))))
+  let closed_member = comma_app_state::CollabRow::{ id: "c_closed_1", invited: false, title: "Closed Member Collab", task: "t_closed_1", group: "g1", workspace: "ws1", host: "u_a", host_name: "Ann Lee", host_avatar: "", members: [], member_people: [], at_ms: 850L, task_status: "cancelled" }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    people: Some([pp_person("u_a", "Ann Lee")]),
+    collabs: Some([closed_member]),
+  })))
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = page(m)
+  t.run_for(500.0)
+
+  debug_assert(t.query(view::Role::Button, label="Closed Member Collab") is None, "closed member collab omitted from Home")
+  let row = t.get(view::Role::Button, label="Hosted Home Collab").rect
+  t.move_to(row.0 + row.2 * 0.5, row.1 + row.3 * 0.5)
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("inbox_item_actions"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("people_collab_close"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("people_collab_close_title")) is Some(_), "Home close dialog shown")
+  t.click(view::Role::Button, label=msg("people_collab_close_confirm"))
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::CloseCollaboration("t_host_open", true))), "Home dispatched CloseCollaboration")
   t.dispose()
 }

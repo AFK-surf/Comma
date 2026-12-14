@@ -1385,12 +1385,18 @@ defmodule SalixAgent.Tools.Schemas do
         "alias" => %{
           "type" => "string",
           "description" =>
-            "Short label for this connected account, unique within (group, provider). Used later in env.exec.credential_env."
+            "Short label for this connected account, unique within (group, provider). Used later in env.exec.credential_env. Optional for feishu or lark in a Team Workspace (defaults to feishu-member / lark-member); required for all other providers and workspaces."
         },
         "scopes" => %{
           "type" => "array",
           "items" => %{"type" => "string"},
           "description" => "Optional scopes to request. Adapter defaults are used when omitted."
+        },
+        "capabilities" => %{
+          "type" => "array",
+          "items" => %{"type" => "string"},
+          "description" =>
+            "Optional capability names for Feishu/Lark user authorization (preferred over raw scopes): #{Enum.join(SalixStore.OAuth.LarkSuite.ScopeCatalog.capabilities(), ", ")}."
         },
         "shared" => %{
           "type" => "boolean",
@@ -1454,7 +1460,7 @@ defmodule SalixAgent.Tools.Schemas do
           "maximum" => 1800
         }
       },
-      "required" => ["provider", "alias", "reason"]
+      "required" => ["provider", "reason"]
     },
     "oauth.complete_authorization" => %{
       "type" => "object",

@@ -198,8 +198,8 @@
 }
 .comma-recorder-close {
   width: var(--spacing-3xl);
-  height: var(--spacing-4xl);
-  border-radius: var(--radius-md);
+  height: var(--spacing-3xl);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-fg-quaternary);
 }

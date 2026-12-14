@@ -12,6 +12,7 @@ defmodule SalixStore.OAuth.LarkDevice do
   """
 
   alias SalixStore.OAuth.Adapter
+  alias SalixStore.OAuth.LarkSuite.ScopeCatalog
 
   @accounts %{
     "feishu" => "https://accounts.feishu.cn",
@@ -22,43 +23,15 @@ defmodule SalixStore.OAuth.LarkDevice do
     "lark" => "https://open.larksuite.com/open-apis"
   }
 
-  # What a member's own sign-in with the app reads for their Routine
-  # (`CommaWeb.RecommendationLarkMemberSource`): messages that mention them
-  # and their direct messages, the chats those are in, and calendar events
-  # that wait for their answer. The names are the platform's user scopes, as
-  # the official larksuite/cli asks for them.
-  @routine_scopes ~w(
-    search:message
-    im:message.group_msg:get_as_user
-    im:message.p2p_msg:get_as_user
-    im:chat:read
-    calendar:calendar.event:read
-  )
-
-  # A member's sign-in also asks for what the connect's own reads and edits
-  # as them need (documents, wiki, meetings, Minutes, tables): the adapter's
-  # `default_scopes/0` and every `on_demand_scopes/0` need. `offline_access`
-  # is no scope of the app: `begin/3` adds it.
-  @member_scopes Map.new(
-                   [
-                     {"feishu", SalixStore.OAuth.Adapters.Feishu},
-                     {"lark", SalixStore.OAuth.Adapters.Lark}
-                   ],
-                   fn {provider, adapter} ->
-                     on_demand = adapter.on_demand_scopes() |> Map.values() |> List.flatten()
-
-                     {provider,
-                      Enum.uniq(@routine_scopes ++ adapter.default_scopes() ++ on_demand) --
-                        ["offline_access"]}
-                   end
-                 )
+  # Derived from `ScopeCatalog` so baseline and desired member scope sets stay
+  # aligned with the single source of truth.
+  @member_scopes ScopeCatalog.member_baseline_scopes()
+  @desired_member_scopes ScopeCatalog.desired_member_scopes()
 
   # The read-only user scopes of a privacy bot's sign-in (`privacy_readonly_scopes/1`):
   # documents and their comments and media, wiki, Drive, spreadsheets, Base
   # and Minutes, read only. Nothing that writes, sends or administers. Every
-  # name is one the adapter already asks for as a user scope (its default
-  # sign-in or its `tables` need), checked when this module compiles: a name
-  # the platform does not know makes the sign-in page refuse the whole request.
+  # name is one the catalog offers as a user scope, checked at compile time.
   @privacy_readonly_scopes ~w(
     docx:document:readonly
     docs:document.comment:read
@@ -82,31 +55,33 @@ defmodule SalixStore.OAuth.LarkDevice do
     minutes:minutes.search:read
   )
 
-  for {provider, adapter} <- [
-        {"feishu", SalixStore.OAuth.Adapters.Feishu},
-        {"lark", SalixStore.OAuth.Adapters.Lark}
-      ] do
-    known = adapter.default_scopes() ++ Map.fetch!(adapter.on_demand_scopes(), "tables")
+  @known_privacy_scopes ScopeCatalog.baseline_user_scopes() ++
+                          Map.fetch!(ScopeCatalog.on_demand_scopes(), "tables")
 
-    case @privacy_readonly_scopes -- known do
-      [] ->
-        :ok
+  case @privacy_readonly_scopes -- @known_privacy_scopes do
+    [] ->
+      :ok
 
-      unknown ->
-        raise "#{provider} privacy scopes not offered as user scopes: #{inspect(unknown)}"
-    end
+    unknown ->
+      raise "privacy scopes not offered as user scopes: #{inspect(unknown)}"
   end
 
   @doc """
-  The user scopes a member's own sign-in with an app of `provider`
-  (`"feishu"` or `"lark"`) asks for: what their Routine reads, and what the
-  connect's own reads and edits as them need. The app must offer every one
-  as a user scope: the sign-in page refuses a request that names a scope the
-  app does not offer.
+  The frozen baseline user scopes a member's own sign-in with an app of
+  `provider` (`"feishu"` or `"lark"`) asks for (excludes `im:message` and
+  `offline_access`).
   """
   @spec member_scopes(String.t()) :: [String.t()]
-  def member_scopes(provider) when is_map_key(@member_scopes, provider),
-    do: @member_scopes[provider]
+  def member_scopes(provider) when is_map_key(@accounts, provider),
+    do: @member_scopes
+
+  @doc """
+  The desired user scopes a member's own sign-in asks for when negotiated
+  against the app's enabled user scopes (`member_scopes/1` + `im:message`).
+  """
+  @spec desired_member_scopes(String.t()) :: [String.t()]
+  def desired_member_scopes(provider) when is_map_key(@accounts, provider),
+    do: @desired_member_scopes
 
   @doc """
   The read-only user scopes a privacy bot's sign-in asks for, the same for

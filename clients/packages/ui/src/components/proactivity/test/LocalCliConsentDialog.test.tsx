@@ -72,7 +72,8 @@ it("names the Mac, the tool, the folder, who it runs as and whose account, and w
   // Multiple tools are offered in a logo dropdown.
   const trigger = shown.getByRole("button", { name: /Coding tool/i });
   expect(trigger).toHaveTextContent("Codex");
-  expect(shown.getByText("/Users/lin/code/acme-web")).toBeInTheDocument();
+  const folderGroup = within(shown.getByRole("group", { name: "Folder" }));
+  expect(folderGroup.getByText("/Users/lin/code/acme-web")).toBeInTheDocument();
   // One quiet line: who, in which workspace, whose sign-in, and that it is remembered.
   expect(
     shown.getByText(
@@ -93,7 +94,7 @@ it("names the Mac, the tool, the folder, who it runs as and whose account, and w
   ).toEqual(["Claude Code", "Codex", "DeepSeek"]);
   await t.user.click(within(listbox).getByRole("option", { name: "DeepSeek" }));
   expect(t.onRuntimeChange).toHaveBeenCalledExactlyOnceWith("dsh");
-  await t.user.click(shown.getByRole("button", { name: "Change…" }));
+  await t.user.click(folderGroup.getByRole("button", { name: "Change…" }));
   expect(t.onChangeDirectory).toHaveBeenCalledOnce();
 });
 
@@ -178,6 +179,7 @@ it("in Chinese, sets a name apart from the words around it only where Han meets 
   ).toHaveTextContent(
     "以陈琳（Acme）的身份运行，使用你的 Codex 登录与额度。之后直接沿用这个选择。"
   );
+  expect(screen.getByRole("group", { name: "工作目录" })).toBeInTheDocument();
   t.show({ user: "Lin Chen", deviceName: "Lin’s MacBook Pro" });
   expect(
     screen.getByRole("dialog", { name: "在 Lin’s MacBook Pro 上运行" })
@@ -220,9 +222,10 @@ it("shows Antigravity and degrades gracefully for unknown station runtimes", asy
 
 it("cannot run before a folder is chosen, or with a tool that cannot run here", async () => {
   const t = sheet({ targetDir: "" });
-  expect(screen.getByText("No folder chosen yet")).toBeInTheDocument();
+  const folderGroup = within(screen.getByRole("group", { name: "Folder" }));
+  expect(folderGroup.getByText("No folder chosen yet")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Run" })).toBeDisabled();
-  await t.user.click(screen.getByRole("button", { name: "Choose folder…" }));
+  await t.user.click(folderGroup.getByRole("button", { name: "Choose folder…" }));
   expect(t.onChangeDirectory).toHaveBeenCalledOnce();
   t.show({ targetDir: "/Users/lin/code/acme-web", runtime: "cursor" });
   expect(screen.getByRole("button", { name: "Run" })).toBeDisabled();

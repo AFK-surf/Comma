@@ -1,0 +1,125 @@
+// The Blender plugin on a computer (Blender.tsx `useBlender`): the host's switch for every workspace, the Blenders found,
+// the windows connected (only a newer snapshot wins); one local ask at a time; installed for this computer's device.
+
+import "signals"
+
+/// The plugin's id (Blender.tsx `BLENDER_PLUGIN_ID`).
+pub let blender_plugin_id : String = "blender"
+
+/// A Blender installed: its executable and its user folder's version ("" unknown).
+#derive(Eq)
+pub struct BlenderInstall { pub path : String; pub version : String }
+
+/// A Blender window connected to Comma: its instance id, version, open file ("" untitled) and unsaved changes.
+#derive(Eq)
+pub struct BlenderWindow {
+  pub id : String
+  pub version : String
+  pub file : String
+  // (None: the window did not say)
+  pub dirty : Option[Bool]
+}
+
+/// What the host says of Blender on this computer (BlenderSnapshot).
+#derive(Eq)
+pub struct BlenderSnapshot {
+  pub revision : Int
+  pub enabled : Bool
+  pub installs : Array[BlenderInstall]
+  pub versions : Array[String]
+  pub instances : Array[BlenderWindow]
+  // Blenders running that are not connected (started before the script was there).
+  pub waiting : Int
+}
+
+/// Blender as the pages read it.
+pub struct BlenderModel {
+  // (said by a host that serves Blender as it starts, before any snapshot)
+  pub supported : signals::Signal[Bool]
+  pub snapshot : signals::Signal[Option[BlenderSnapshot]]
+  pub pending : signals::Signal[Bool]
+}
+
+pub fn BlenderModel::new() -> BlenderModel { BlenderModel::{ supported: signals::signal(false), snapshot: signals::signal(None), pending: signals::signal(false) } }
+
+/// Comma on a computer that serves Blender (Blender.tsx `available`).
+pub fn BlenderModel::available(self : BlenderModel) -> Bool { self.supported.get() }
+
+/// What changes Blender: the host's answers, and the page's asks.
+#derive(Eq)
+pub enum BlenderAct {
+  BlenderSupported
+  BlenderSaid(BlenderSnapshot)
+  // (a local ask answered with nothing more to say)
+  BlenderDone
+  // (Open Blender did not start it: the reason (no_blender, not_blend, start_failed) and the executable tried)
+  BlenderNotOpened(String, String)
+  // (a local ask failed: the host passes no reason)
+  BlenderFailed
+  BlenderSetEnabled(Bool)
+  BlenderOpen
+  BlenderChoose
+  // (the page's workspace)
+  BlenderInstall(String)
+  BlenderUninstall(String)
+}
+
+/// What Blender asks of the host (BlenderProvider `setEnabled`, `open`, `chooseApp`; it reads `state` itself) and of
+/// the bridge (the plugin installed in a workspace for this computer's device).
+#derive(Eq)
+pub enum BlenderFx {
+  BlenderSwitch(Bool)
+  BlenderStart
+  BlenderPick
+  BlenderInstallOn(String)
+}
+
+/// The one line on whether Agents can use Blender on this computer (Blender.tsx `status`): its message and arguments.
+pub fn blender_status(s : BlenderSnapshot, installed : Bool) -> (String, Array[(String, String)]) {
+  let n = s.instances.length()
+  if installed && !s.enabled { return ("plugins_blender_off", []) }
+  if s.installs.length() == 0 { return ("plugins_blender_none", []) }
+  if installed && n > 0 { return ("plugins_blender_connected", [("count", n.to_string()), ("formattedCount", n.to_string())]) }
+  if installed && s.waiting == 0 { return ("plugins_blender_no_windows", []) }
+  let versions : Array[String] = []
+  for x in s.installs { if x.version != "" && !versions.contains(x.version) { versions.push(x.version) } }
+  if versions.length() > 0 { ("plugins_blender_found_versions", [("versions", versions.join(", "))]) } else { ("plugins_blender_found", []) }
+}
+
+/// A window's name on the page: its file's name, "" when it has none (Blender.tsx `windowName`).
+pub fn blender_window_name(file : String) -> String {
+  let mut at = file.length()
+  while at > 0 { let c = file.code_unit_at(at - 1); if c == 0x2F || c == 0x5C { break }; at = at - 1 }
+  file.slice(at, file.length()).to_string()
+}
+
+/// A change of Blender.
+pub fn AppModel::blender_act(self : AppModel, a : BlenderAct) -> Array[Effect] {
+  let b = self.blender
+  let ask = fn(fx : BlenderFx) -> Array[Effect] {
+    if signals::untracked(fn() { b.pending.get() }) { return [] }
+    b.pending.set(true)
+    [Effect::Blender(fx)]
+  }
+  match a {
+    BlenderAct::BlenderSaid(s) => {
+      match signals::untracked(fn() { b.snapshot.get() }) { Some(cur) if cur.revision > s.revision => (); _ => b.snapshot.set(Some(s)) }
+      []
+    }
+    BlenderAct::BlenderSupported => { b.supported.set(true); [] }
+    BlenderAct::BlenderDone => { b.pending.set(false); [] }
+    BlenderAct::BlenderNotOpened(reason, path) => {
+      b.pending.set(false)
+      if reason == "start_failed" { self.say("", said="plugins_blender_start_failed", said_args=[("path", path)], tone=NoticeTone::NoticeFailed) } else {
+        self.say("", said="plugins_blender_none", tone=NoticeTone::NoticeFailed)
+      }
+      []
+    }
+    BlenderAct::BlenderFailed => { b.pending.set(false); self.say("", said="plugins_blender_action_failed", tone=NoticeTone::NoticeFailed); [] }
+    BlenderAct::BlenderSetEnabled(on) => ask(BlenderFx::BlenderSwitch(on))
+    BlenderAct::BlenderOpen => ask(BlenderFx::BlenderStart)
+    BlenderAct::BlenderChoose => ask(BlenderFx::BlenderPick)
+    BlenderAct::BlenderInstall(ws) => [Effect::Blender(BlenderFx::BlenderInstallOn(ws))]
+    BlenderAct::BlenderUninstall(ws) => [Effect::UninstallPlugin(blender_plugin_id, ws)]
+  }
+}

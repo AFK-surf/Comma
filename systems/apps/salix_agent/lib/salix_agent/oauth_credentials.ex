@@ -47,6 +47,7 @@ defmodule SalixAgent.OAuthCredentials do
   """
 
   alias SalixAgent.{OAuthStore, Principal}
+  alias SalixStore.OAuth.{EgressPolicy, EgressProxyToken}
 
   # willow resolver.go: refreshLeeway = 60 * time.Second.
   @refresh_leeway_ms 60_000
@@ -104,15 +105,49 @@ defmodule SalixAgent.OAuthCredentials do
          {:ok, governance} <- governance(refs, group_id, tenant) do
       opts = opts |> Keyword.put(:group_id, group_id) |> Keyword.put(:governance, governance)
 
-      Enum.reduce_while(refs, {:ok, []}, fn ref, {:ok, acc} ->
+      requested_vars = MapSet.new(refs, & &1.env_var)
+
+      Enum.reduce_while(refs, {:ok, [], []}, fn ref, {:ok, acc, extra_acc} ->
         case resolve_one(ref, tenant, bindings, opts) do
-          {:ok, value, secret} -> {:cont, {:ok, [{ref.env_var, value, secret} | acc]}}
-          {:error, reason} -> {:halt, {:error, resolve_error(ref, reason)}}
+          {:ok, value, secret, extras} ->
+            {:cont, {:ok, [{ref.env_var, value, secret} | acc], extras ++ extra_acc}}
+
+          {:ok, value, secret} ->
+            {:cont, {:ok, [{ref.env_var, value, secret} | acc], extra_acc}}
+
+          {:error, reason} ->
+            {:halt, {:error, resolve_error(ref, reason)}}
         end
       end)
       |> case do
-        {:ok, resolved} -> {:ok, Enum.reverse(resolved)}
-        error -> error
+        {:ok, resolved, extras} ->
+          extras
+          |> Enum.reverse()
+          |> Enum.reduce_while({:ok, [], MapSet.new()}, fn {env_var, _val, _sec} = item,
+                                                           {:ok, acc, seen_extra} ->
+            cond do
+              MapSet.member?(requested_vars, env_var) ->
+                {:halt,
+                 {:error,
+                  "oauth credential_env cannot bind #{env_var}: reserved for controlled oauth egress proxy base URL"}}
+
+              MapSet.member?(seen_extra, env_var) ->
+                {:cont, {:ok, acc, seen_extra}}
+
+              true ->
+                {:cont, {:ok, [item | acc], MapSet.put(seen_extra, env_var)}}
+            end
+          end)
+          |> case do
+            {:ok, filtered_extras, _seen} ->
+              {:ok, Enum.reverse(resolved) ++ Enum.reverse(filtered_extras)}
+
+            {:error, _} = err ->
+              err
+          end
+
+        error ->
+          error
       end
     end
   end
@@ -134,7 +169,8 @@ defmodule SalixAgent.OAuthCredentials do
   @spec resolve_for_command(map(), String.t(), term()) ::
           {:ok, %{String.t() => String.t()}, [String.t()]} | {:error, String.t()}
   def resolve_for_command(ctx, agent_id, entries) do
-    with {:ok, resolved} <- resolve_entries(agent_id, entries, acting_for: acting_for(ctx)) do
+    with {:ok, resolved} <-
+           resolve_entries(agent_id, entries, acting_for: acting_for(ctx), for_command: true) do
       {:ok, Map.new(resolved, fn {env_var, value, _secret} -> {env_var, value} end),
        for({_env_var, value, true} <- resolved, do: value)}
     end
@@ -358,12 +394,106 @@ defmodule SalixAgent.OAuthCredentials do
          :ok <- check_binding_enabled(binding),
          {:ok, conn_id} <- connection_id(binding),
          {:ok, conn} <- load_connection(conn_id),
-         :ok <- check_status(conn),
-         {:ok, value} <-
-           resolve_conn_value(ref, tenant, conn_id, conn, Keyword.put(opts, :binding, binding)) do
-      {:ok, value, secret_value?(ref, conn)}
+         :ok <- check_status(conn) do
+      with {:ok, proxy_required?} <- member_egress_proxy_required?(ref, conn, opts) do
+        if proxy_required? do
+          resolve_member_egress_proxy(ref, tenant, conn_id, conn, opts)
+        else
+          with {:ok, value} <-
+                 resolve_conn_value(
+                   ref,
+                   tenant,
+                   conn_id,
+                   conn,
+                   Keyword.put(opts, :binding, binding)
+                 ) do
+            {:ok, value, secret_value?(ref, conn)}
+          end
+        end
+      end
     end
   end
+
+  defp member_egress_proxy_required?(
+         %{provider: provider, alias: alias_name, value: value},
+         conn,
+         opts
+       )
+       when provider in ["feishu", "lark"] do
+    if opts[:for_command] == true and alias_name == "#{provider}-member" and value != "client_id" do
+      case SalixStore.OAuth.LarkSuite.OrgPolicy.for_group(opts[:group_id]) do
+        {:error, :org_policy_unavailable} ->
+          {:error,
+           "organization member IM policy is currently unavailable; refusing to inject raw #{provider}-member credential"}
+
+        {:ok, {:team, %{disabled_personal_im_capabilities: [_ | _]}}} ->
+          {:ok, true}
+
+        {:ok, _other} ->
+          {:ok, EgressPolicy.has_member_im_send_scope?(provider, conn)}
+      end
+    else
+      {:ok, false}
+    end
+  end
+
+  defp member_egress_proxy_required?(_ref, _conn, _opts), do: {:ok, false}
+
+  defp resolve_member_egress_proxy(ref, tenant, conn_id, conn, opts) do
+    owner = opts[:acting_for]
+    base = OAuthStore.public_base_url() |> normalize_public_base_url()
+
+    with {:ok, adapter} <- adapter_for(ref.provider),
+         :ok <- validate_value(adapter, ref.value, conn),
+         :ok <- require_egress_owner(ref.provider, owner),
+         {:ok, base_url} <- require_egress_base_url(ref.provider, base),
+         {:ok, proxy_token} <-
+           EgressProxyToken.mint(%{
+             tenant_id: tenant,
+             group_id: opts[:group_id],
+             provider: ref.provider,
+             alias: ref.alias,
+             connection_id: conn_id,
+             owner: owner
+           }) do
+      base_env_var = "#{String.upcase(ref.provider)}_API_BASE_URL"
+      proxy_url = "#{base_url}/v1/oauth/egress-proxy/#{ref.provider}"
+      {:ok, proxy_token, true, [{base_env_var, proxy_url, false}]}
+    else
+      {:error, reason} when is_binary(reason) -> {:error, reason}
+      {:error, reason} -> {:error, "mint oauth egress proxy token: #{format_reason(reason)}"}
+    end
+  end
+
+  defp require_egress_owner(_provider, owner) when is_binary(owner) and owner != "", do: :ok
+
+  defp require_egress_owner(provider, _owner) do
+    {:error,
+     "#{provider}-member credential with IM send scopes requires an acting owner for oauth egress proxy"}
+  end
+
+  defp require_egress_base_url(_provider, base) when is_binary(base) and base != "",
+    do: {:ok, base}
+
+  defp require_egress_base_url(provider, _base) do
+    {:error,
+     "#{provider}-member credential with IM send scopes requires oauth egress proxy (public_base_url is not configured); use im.call_api for reads or personal_im.send_message for owner-confirmed sends"}
+  end
+
+  defp normalize_public_base_url(url) when is_binary(url) do
+    trimmed = url |> String.trim() |> String.trim_trailing("/")
+
+    case URI.parse(trimmed) do
+      %URI{scheme: scheme, host: host}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        trimmed
+
+      _ ->
+        nil
+    end
+  end
+
+  defp normalize_public_base_url(_url), do: nil
 
   defp resolve_conn_value(ref, tenant, conn_id, conn, opts) do
     if ref.provider == @remote_mcp do

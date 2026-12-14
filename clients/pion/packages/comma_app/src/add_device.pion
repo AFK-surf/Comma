@@ -1,0 +1,385 @@
+// Add device's Comma device (packages/app devices/AddDevice.tsx, AddDeviceOption.tsx; packages/ui settings
+// DeviceSetupContent.tsx/.css, DeviceSettingsContent.tsx's DeviceSettingsRow): the option row in Add device's More
+// options, shown only where this app can set a device up over Bluetooth, and the wizard it opens
+// (`SettingsDialog::SetUpCommaDevice`). The wizard starts a setup as it opens and cancels it as it closes; it shows
+// the core's `deviceSetup` topic step by step: the devices found, pairing, the device's name and Wi-Fi, the setup's
+// phases, done or failed (Try again). The name and the password stay in the wizard until Join, which sends the name
+// first (the core trims and checks it), then the network.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn ds_do(m : comma_app_state::AppModel, kind : String, a~ : String = "", b~ : String = "") -> Unit {
+  act_do(m, comma_app_state::SettingsCmd::DeviceSetup(kind, a, b))
+}
+
+///|
+/// Add device's More options (DeviceSettings.tsx MoreOptions + AddCommaDeviceOption): folded under its label; its
+/// one row (the Comma device's) only where Bluetooth setup is supported.
+fn add_device_more_options(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  parent.show(fn() { m.device_setup.get().supported }, fn(v : view::View) -> Unit {
+    let open = signals::signal(false)
+    let _ = v.gap(view::Live::Is(comma_tokens::space_md))
+    let _ = v.box(fn(t : view::View) -> Unit {
+      let _ = comma_ui::button_node(t, fn() { msg("settings_devices_more_options") }, fn() { comma_ui::cause(fn() { open.set(!open.get()) }) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, trailing=ic("ChevronDownIcon"))
+    })
+    v.show(fn() { open.get() }, fn(c : view::View) -> Unit {
+      // (`rounded-lg border-[0.5px] border-primary`; the row `gap-lg px-lg py-md`)
+      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+      comma_ui::face(c, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+      let _ = c.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+        let _ = words_node(w, fn() { msg("settings_devices_option_comma_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+        let _ = words_node(w, fn() { msg("devices_add_scan_description") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      })
+      row_button(c, fn() { msg("devices_add_comma") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::SetUpCommaDevice) })
+    })
+  })
+}
+
+// (DeviceSetupStatus: `.comma-device-setup-status` p-xl, a 0.5px border-secondary, rounded-lg, bg-secondary; its 48px
+// tile rounded-lg bg-tertiary with a 24px icon (success `fg-success-primary`, warning `fg-warning-primary`); its title
+// `text-sm font-medium text-primary` over its description `text-xs text-tertiary`; a spinner while pending)
+fn setup_status(parent : view::View, title : String, description~ : String = "", tone~ : String = "", pending~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+    if tone == "warning" {
+      let _ = s.says(view::Live::Is(Some(view::said(view::Role::Alert, label=title))))
+    }
+    comma_ui::face(s, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+    let _ = s.box(fn(t : view::View) -> Unit {
+      let _ = t.width(view::Live::Is(Some(comma_tokens::space_6xl))).height(view::Live::Is(Some(comma_tokens::space_6xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      comma_ui::face(t, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_tertiary })
+      let icon = match tone { "success" => "CircleCheckIcon"; "warning" => "CircleInfoIcon"; _ => "DevicesIcon" }
+      let _ = comma_ui::icon_node(t, ic(icon), comma_tokens::space_3xl, fn() {
+        let c = comma_ui::colors()
+        match tone { "success" => c.fg_success_primary; "warning" => c.fg_warning_primary; _ => c.text_tertiary }
+      })
+    })
+    let _ = s.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(w, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+      if description != "" {
+        let _ = words_node(w, fn() { description }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      }
+    })
+    if pending {
+      spins(comma_ui::icon_node(s, ic("LoadingCircleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary }, label=title))
+    }
+  })
+}
+
+// (`.comma-device-setup-list`: a 0.5px border-secondary, rounded-lg; each DeviceSettingsRow `.compute-row` p-xl px-lg
+// gap-xl, its title `text-sm font-medium`, its description `text-sm text-quaternary`, a hairline between rows)
+fn setup_list(parent : view::View, rows : Array[(String, String, String, () -> Unit, String)]) -> Unit {
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    let _ = card.clips(view::Live::Is(true))
+    comma_ui::face(card, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+    for i, x in rows {
+      let (title, description, action, press, named) = x
+      let _ = card.box(fn(r : view::View) -> Unit {
+        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl)))
+        if i > 0 {
+          device_rule(r)
+        }
+        let _ = r.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+          let _ = words_node(w, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+          if description != "" {
+            let _ = words_node(w, fn() { description }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+          }
+        })
+        // (named by its `aria-label` where it has one)
+        let _ = comma_ui::button_node(r, fn() { if named == "" { action } else { named } }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, words_shown=fn() { action })
+      })
+    }
+  })
+}
+
+// (InputField `w-full`: its label `text-sm font-medium text-secondary` over it, its hint `text-sm text-tertiary` under
+// it, `gap-1.5`)
+fn setup_field(parent : view::View, label : String, hint : String, input : (view::View, String) -> Unit) -> Unit {
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let _ = c.gap(view::Live::Is(comma_ui::tw(1.5)))
+    let _ = words_node(c, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+    input(c, label)
+    if hint != "" {
+      let _ = words_node(c, fn() { hint }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    }
+  })
+}
+
+fn setup_note(parent : view::View, words : String, alert~ : Bool = false) -> Unit {
+  let n = words_node(parent, fn() { words }, comma_tokens::type_mini, fn() { if alert { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_tertiary } }, wrap=true)
+  if alert {
+    let _ = n.says(view::Live::Is(Some(view::said(view::Role::Alert, label=words))))
+  }
+}
+
+fn setup_problem(p : String) -> String {
+  msg(match p {
+    "bluetooth" => "devices_problem_bluetooth"
+    "connect_failed" => "devices_problem_connect"
+    "pairing_failed" => "devices_problem_pairing"
+    "disconnected" => "devices_problem_disconnected"
+    "timeout" => "devices_problem_timeout"
+    "rejected" => "devices_problem_rejected"
+    "save_failed" => "devices_problem_save"
+    "not_online" => "devices_problem_not_online"
+    "connector_rejected" => "devices_problem_connector_rejected"
+    "storage" => "devices_problem_storage"
+    "server" => "devices_problem_server"
+    _ => "devices_problem_network"
+  })
+}
+
+fn setup_title(s : comma_app_state::DeviceSetupFeed) -> String {
+  let name = [("name", s.name)]
+  match s.step {
+    "pairing" => msg("devices_add_code_title", args=name)
+    "wifi" => msg("devices_add_wifi_title")
+    "setup" => msg("devices_add_setup_title", args=name)
+    "done" => msg(if s.online { "devices_add_done_title" } else { "devices_add_almost_title" })
+    "failed" => msg("devices_add_failed_title")
+    _ => msg("devices_add_scan_title")
+  }
+}
+
+///|
+/// The wizard (AddDevice): made once on the layer, shown while the dialog is `SetUpCommaDevice`.
+fn comma_device_setup_dialog(f : Frame) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let help = signals::signal(false)
+  // (the network picked, "" none; the name as typed for the device it was typed for; the password)
+  let network = signals::signal("")
+  let name = ui::Field::new()
+  let named_for = signals::signal("")
+  let password = ui::Field::new()
+  let feed = fn() { m.device_setup.get() }
+  let picked = fn() -> Option[comma_app_state::SetupNetworkRow] {
+    let s = feed()
+    if s.step != "wifi" {
+      return None
+    }
+    for n in s.networks.unwrap_or([]) {
+      if n.ssid == network.get() {
+        return Some(n)
+      }
+    }
+    None
+  }
+  let close = fn() {
+    ds_do(m, "cancel")
+    password.set("")
+    act_do(m, comma_app_state::SettingsCmd::RefreshDevices)
+    comma_ui::cause(fn() { open.set(false) })
+    if signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::SetUpCommaDevice {
+      open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+    }
+  }
+  // (a setup for the workspace shown, from nothing typed: AddDevice's effect on `workspace`)
+  let begin = fn(ws : String) {
+    network.set("")
+    name.set("")
+    password.set("")
+    named_for.set("")
+    help.set(false)
+    ds_do(m, "start", a=ws)
+  }
+  let _ = f.layer.node().reacts(fn() { m.settings_dialog.get() == comma_app_state::SettingsDialog::SetUpCommaDevice }, fn(on : Bool) {
+    if on && !signals::untracked(fn() { open.get() }) {
+      begin(signals::untracked(fn() { m.ui.workspace_id.get() }))
+      comma_ui::cause(fn() { open.set(true) })
+    } else if !on && signals::untracked(fn() { open.get() }) {
+      close()
+    }
+  })
+  // (another workspace while it shows: this setup is cancelled and one for that workspace starts)
+  let _ = f.layer.node().reacts(fn() { m.ui.workspace_id.get() }, fn(ws : String) {
+    if signals::untracked(fn() { open.get() }) {
+      ds_do(m, "cancel")
+      begin(ws)
+    }
+  }, at_start=false)
+  // (the name field follows the device's name until typed for that device)
+  let _ = f.layer.node().reacts(fn() { let s = feed(); (if s.step == "wifi" { s.device } else { "" }, named_for.get()) }, fn(k : (String, String)) {
+    let (d, was) = k
+    if d != "" && d != was {
+      named_for.set(d)
+      name.set(signals::untracked(feed).name)
+    }
+  })
+  let join = fn() {
+    let s = signals::untracked(feed)
+    let n = name.text()
+    let pw = password.text()
+    password.set("")
+    if n.trim().to_string() != s.name {
+      ds_do(m, "rename", a=n)
+    }
+    ds_do(m, "join", a=signals::untracked(fn() { network.get() }), b=pw)
+  }
+  let join_off = fn() {
+    match picked() {
+      Some(n) => !comma_app_state::device_setup_password_ok(n.secure, password.text()) || !comma_app_state::device_setup_name_ok(name.text())
+      None => true
+    }
+  }
+  // (Enter runs what the footer's primary action is now: Try again, Join or Done)
+  let enter = fn() -> Option[(() -> Unit, () -> Bool)] {
+    match feed().step {
+      "failed" => Some((fn() { ds_do(m, "retry") }, fn() { false }))
+      "wifi" => Some((join, join_off))
+      "done" => Some((close, fn() { false }))
+      _ => None
+    }
+  }
+  // (`ScrollArea max-h-96`, held within the window: the dialog's head and footer stay on screen; its head, footer,
+  // paddings and gaps the rest of the window's height)
+  let most = fn() {
+    let room = ui::window_size_now().1 - 4.0 * comma_tokens::space_xl - comma_tokens::space_2xl - comma_tokens::space_lg - comma_tokens::type_regular.line - comma_tokens::type_mini.line - comma_tokens::space_4xl
+    if room < comma_ui::tw(96.0) { if room < comma_tokens::space_6xl { comma_tokens::space_6xl } else { room } } else { comma_ui::tw(96.0) }
+  }
+  comma_ui::dialog_node(f.layer, open, fn() { setup_title(feed()) }, description=fn() { if feed().step == "scanning" { msg("devices_add_scan_description") } else { "" } }, close_button=true, close_label=fn() { msg("common_close") }, enter_by=enter, body=fn(group : view::View) {
+    // (its own box under the dialog's head: only the body scrolls)
+    let _ = group.box(fn(outer : view::View) -> Unit {
+    let _ = outer.max_height(view::Live::By(fn() { Some(most()) })).clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=msg("devices_add")))))
+    // (ScrollArea's `edgeEffect: mask`: faded at its top and foot only where more goes on past them, as deep as what
+    // goes on, `space-3xl` at most (scroll_area_node's): a cut row never shows a sliver of itself)
+    let sc = view::Scroll::new()
+    let _ = outer.fades(view::Live::By(fn() {
+      let at = sc.drawn(outer.tree)
+      let rest = sc.reach() - at
+      let bound = fn(d : Double) { if d < 0.0 { 0.0 } else if d > comma_tokens::space_3xl { comma_tokens::space_3xl } else { d } }
+      (0.0, bound(at), 0.0, bound(rest))
+    }))
+    let _ = outer.scrolls(sc, fn(b : view::View) {
+    let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
+    b.switch_by(fn() { (feed(), network.get(), help.get()) }, fn(v : view::View, k : (comma_app_state::DeviceSetupFeed, String, Bool)) -> Unit {
+      let (s, net, helped) = k
+      let _ = v.gap(view::Live::Is(comma_tokens::space_lg))
+      if s.bluetooth == "off" {
+        setup_note(v, msg("devices_add_bluetooth_off"))
+      } else if s.bluetooth == "denied" {
+        setup_note(v, msg("devices_add_bluetooth_permission"))
+      }
+      let who = [("name", s.name)]
+      match s.step {
+        "scanning" => {
+          setup_status(v, msg("devices_add_scanning"), description=msg(if s.quiet && s.devices.length() == 0 { "devices_add_scan_empty" } else { "devices_add_scan_hint" }), pending=true)
+          if s.devices.length() > 0 {
+            let _ = words_node(v, fn() { msg("devices_add_found") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+            let rows : Array[(String, String, String, () -> Unit, String)] = []
+            for d in s.devices {
+              let id = d.0
+              rows.push((d.1, "", msg("devices_add_pair_action"), fn() { ds_do(m, "pick", a=id) }, msg("devices_add_code_title", args=[("name", d.1)])))
+            }
+            setup_list(v, rows)
+          }
+          // (DeviceSetupHelp: a disclosure, `aria-expanded`)
+          let hb = comma_ui::button_node(v, fn() { msg("devices_add_pairing_help") }, fn() { comma_ui::cause(fn() { help.set(!helped) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=ic("HelpCircleIcon"), trailing=ic("ChevronDownSmallIcon"))
+          let _ = hb.says(view::Live::Is(Some(view::said(view::Role::Button, label=msg("devices_add_pairing_help"), expanded=helped))))
+          if helped {
+            setup_note(v, msg("devices_add_scan_body"))
+          }
+        }
+        "pairing" => {
+          setup_status(v, s.name, description=msg("devices_add_connecting_body", args=who), pending=true)
+          setup_note(v, msg("devices_add_code_body", args=who))
+        }
+        "wifi" => {
+          setup_field(v, msg("devices_add_name"), "", fn(c : view::View, l : String) { let _ = comma_ui::input_node(c, name, label=l, invalid=fn() { !comma_app_state::device_setup_name_ok(name.text()) }) })
+          let mut chosen : Option[comma_app_state::SetupNetworkRow] = None
+          for n in s.networks.unwrap_or([]) {
+            if n.ssid == net {
+              chosen = Some(n)
+            }
+          }
+          if chosen is None {
+            setup_note(v, msg("devices_add_wifi_band"))
+          }
+          if s.failure != "" {
+            let words = match s.failure {
+              "wrong_password" => msg("devices_add_wifi_wrong_password", args=[("name", net)])
+              "scan_failed" => msg("devices_add_wifi_scan_failed")
+              _ => msg("devices_add_wifi_failed", args=[("name", net)])
+            }
+            setup_note(v, words, alert=true)
+          }
+          if s.scanning {
+            setup_note(v, msg("devices_add_wifi_scanning"))
+          }
+          let secured = fn(n : comma_app_state::SetupNetworkRow) { msg(if n.secure { "devices_add_wifi_secured" } else { "devices_add_wifi_open" }) }
+          match chosen {
+            Some(n) => {
+              setup_list(v, [(n.ssid, secured(n), msg("devices_add_wifi_change"), fn() {
+                password.set("")
+                comma_ui::cause(fn() { network.set("") })
+              }, "")])
+              if n.secure {
+                setup_field(v, msg("devices_add_wifi_password_description"), msg("devices_add_wifi_password_hint"), fn(c : view::View, l : String) {
+                  let _ = comma_ui::input_node(c, password, label=l, secret=true, max_length=64, submitted=fn(_t : String) { if !join_off() { join() } })
+                })
+              }
+            }
+            None => {
+              let rows : Array[(String, String, String, () -> Unit, String)] = []
+              for n in s.networks.unwrap_or([]) {
+                let ssid = n.ssid
+                let secure = n.secure
+                rows.push((ssid, secured(n), msg("devices_add_wifi_select"), fn() {
+                  password.set("")
+                  comma_ui::cause(fn() { network.set(ssid) })
+                  // (selection replaces the picker: the focus goes into its password, `autoFocus`)
+                  if secure {
+                    password.focus()
+                  }
+                }, ssid))
+              }
+              if rows.length() > 0 {
+                setup_list(v, rows)
+              }
+              let _ = comma_ui::button_node(v, fn() { msg("devices_add_wifi_rescan") }, fn() { ds_do(m, "rescan") }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, disabled=fn() { feed().scanning })
+            }
+          }
+        }
+        "setup" => {
+          let phase = match s.phase {
+            "joining" => msg("devices_add_setup_wifi", args=[("name", s.ssid)])
+            "minting" => msg("devices_add_setup_credentials")
+            "saving" => msg("devices_add_setup_save")
+            _ => msg("devices_add_setup_online")
+          }
+          setup_status(v, phase, description=msg("devices_add_setup_body"), pending=true)
+        }
+        "done" => setup_status(v, s.name, description=msg(if s.online { "devices_add_done_body" } else { "devices_add_almost_body" }, args=who), tone=if s.online { "success" } else { "" })
+        "failed" => setup_status(v, setup_problem(s.problem), tone="warning")
+        _ => ()
+      }
+    })
+    }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
+    })
+  }, actions=fn(a : view::View) {
+    a.switch_by(fn() { feed().step }, fn(x : view::View, step : String) -> Unit {
+      let _ = x.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg))
+      let done = step == "done"
+      let _ = comma_ui::dialog_action_node(x, fn() { msg(if done { "devices_add_finish" } else { "settings_profile_cancel" }) }, close, hierarchy=if done { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::SecondaryGray })
+      if step == "failed" {
+        let _ = comma_ui::dialog_action_node(x, fn() { msg("devices_add_try_again") }, fn() { ds_do(m, "retry") }, hierarchy=comma_ui::Hierarchy::Primary)
+      } else if step == "wifi" {
+        let _ = comma_ui::dialog_action_node(x, fn() { msg("devices_add_wifi_join") }, join, hierarchy=comma_ui::Hierarchy::Primary, disabled=join_off)
+      }
+    })
+  })
+  // (closed by its close button, Escape or the veil: the setup is cancelled)
+  let _ = f.layer.node().reacts(fn() { open.get() }, fn(on : Bool) {
+    if !on && signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::SetUpCommaDevice {
+      close()
+    }
+  }, at_start=false)
+}

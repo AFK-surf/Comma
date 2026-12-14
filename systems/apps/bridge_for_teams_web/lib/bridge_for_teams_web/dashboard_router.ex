@@ -317,7 +317,8 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     get("/orgs/:org/projects/:id/overview", DashboardAPIController, :project_overview)
 
     # AI colleagues (`BridgeForTeams.Operators`): the hire form, the one-step
-    # hire, and one Swarm's badge, changes and pause (Swarm admins write).
+    # hire, and one Swarm's badge, changes, pause and corrections of its plan
+    # and memory (Swarm admins write).
     get("/orgs/:org/operators/hire-options", DashboardAPIController, :operator_hire_options)
     post("/orgs/:org/operators/hire", DashboardAPIController, :hire_operator)
     get("/orgs/:org/projects/:id/operator", DashboardAPIController, :project_operator)
@@ -327,6 +328,12 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       "/orgs/:org/projects/:id/operator/pause",
       DashboardAPIController,
       :pause_project_operator
+    )
+
+    put(
+      "/orgs/:org/projects/:id/operator/docs/:doc",
+      DashboardAPIController,
+      :update_project_operator_doc
     )
 
     # One Agent Swarm's React pages: Agents (with the agent detail rail),
@@ -552,6 +559,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       post("/skills", DashboardAPIController, :create_project_skill)
       post("/skills/upload", DashboardAPIController, :upload_project_skill)
       get("/skills/:skill_id", DashboardAPIController, :project_skill)
+      put("/skills/:skill_id", DashboardAPIController, :update_project_skill)
       delete("/skills/:skill_id", DashboardAPIController, :delete_project_skill)
       get("/websites", DashboardAPIController, :project_websites)
       get("/tasks", DashboardAPIController, :project_tasks)
@@ -688,27 +696,8 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       post("/reveal", DashboardAPIController, :reveal_lark_triage_text)
     end
 
-    # Slack triage: owner/admin pages for one router Agent (`agent` param).
+    # Triage knowledge: owner/admin page for one router Agent (`agent` param).
     scope "/orgs/:org/triage" do
-      get("/", DashboardAPIController, :triage)
-      get("/evaluation", DashboardAPIController, :triage_evaluation)
-      get("/channels", DashboardAPIController, :triage_channels)
-      put("/sources/:connect_id", DashboardAPIController, :set_triage_source)
-      post("/sources/:connect_id/channels", DashboardAPIController, :add_triage_channels)
-
-      put(
-        "/sources/:connect_id/channels/:channel_id",
-        DashboardAPIController,
-        :set_triage_channel
-      )
-
-      get("/worker", DashboardAPIController, :triage_worker)
-      put("/worker", DashboardAPIController, :save_triage_worker)
-      get("/activity", DashboardAPIController, :triage_activity)
-      post("/reveal", DashboardAPIController, :reveal_triage_text)
-      get("/heatmap", DashboardAPIController, :triage_heatmap)
-      get("/processing", DashboardAPIController, :triage_processing)
-      get("/delegation", DashboardAPIController, :triage_delegation)
       get("/knowledge", DashboardAPIController, :triage_knowledge)
     end
 
@@ -820,6 +809,24 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       "/orgs/:org/settings/swarm-governance",
       DashboardAPIController,
       :update_settings_swarm_governance
+    )
+
+    get(
+      "/orgs/:org/settings/member-im-policy",
+      DashboardAPIController,
+      :settings_member_im_policy
+    )
+
+    put(
+      "/orgs/:org/settings/member-im-policy",
+      DashboardAPIController,
+      :update_settings_member_im_policy
+    )
+
+    get(
+      "/orgs/:org/settings/member-im-policy/health",
+      DashboardAPIController,
+      :settings_member_im_policy_health
     )
 
     get("/orgs/:org/settings/cxo-global-read", DashboardAPIController, :settings_cxo_global_read)

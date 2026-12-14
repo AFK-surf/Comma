@@ -1,0 +1,80 @@
+// D-03: the `@` menu as the Electron app has it: a Slack person's face (RequestPersonAvatar, `size="compact"`: their
+// picture where the server signed one, else their initials), and Drive's files listed a page at a time, the next page
+// asked for by ↓ from the last row (AiInputMenuBrowsePanel's `onLoadMore`).
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+test "D-03 Slack: a person's face key round-trips; their face asks for their picture where one is signed, their initials drawn" {
+  debug_assert(slack_avatar_of_key(slack_avatar_key("ref-1")) == Some("ref-1"), "the reference it names")
+  debug_assert(slack_avatar_of_key("team-avatar:1:2") is None && slack_avatar_of_key("slack-avatar:") is None, "not one")
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let with_picture = comma_app_state::SlackPersonRow::{ id: "U1", name: "Kai Moreno", handle: "kai", team: "T1", avatar: slack_avatar_key("ref-1") }
+  let initials_only = comma_app_state::SlackPersonRow::{ id: "U2", name: "Mia Chen", handle: "mia", team: "T1", avatar: "" }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.row(view::Live::Is(true)).gap(view::Live::Is(8.0))
+    (slack_face(m, with_picture))(root)
+    (slack_face(m, initials_only))(root)
+  }, w=200.0, h=60.0)
+  t.run_for(100.0)
+  let mut asked = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadMedia(k)) => {
+        debug_assert(k == slack_avatar_key("ref-1"), "only the signed picture is asked for: \{k}")
+        asked += 1
+      }
+      _ => ()
+    }
+  }
+  debug_assert(asked == 1, "the picture asked for once: \{asked}")
+  debug_assert(shows(t, "KM") && shows(t, "MC"), "their initials while no picture is here: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "D-03 Drive: behind View more, a page of files; ↓ from the last row asks for the next page while more match, the row kept" {
+  let m = mention_home()
+  let rows : Array[comma_app_state::MentionRow] = []
+  for i in 0..<12 {
+    rows.push(comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: "f-\{i}", label: "brief-\{i}.md", detail: "Lin's Mac / docs" })
+  }
+  more_fed(m, comma_app_state::MoreFeed::Mentions(rows))
+  more_fed(m, comma_app_state::MoreFeed::MentionDriveMore(true))
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(400.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("@brief")
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("chat_menu_drive_view_more"))
+  t.run_for(300.0)
+  debug_assert(shows(t, "brief-11.md"), "every file listed behind View more: \{joined(drawn_words(t))}")
+  let asked = fn() {
+    let mut n = 0
+    for e in fx {
+      if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::MoreMentionDrive) {
+        n += 1
+      }
+    }
+    n
+  }
+  // (a list whose end is within a viewport of the top asks for the next page as it shows (ScrollAreaLoadMore))
+  let shown_asked = asked()
+  debug_assert(shown_asked <= 1, "at most once as it shows: \{shown_asked}")
+  for _ in 0..<11 {
+    t.key(ui::key_code_down)
+    t.run_for(30.0)
+  }
+  debug_assert(asked() == shown_asked, "not by the keys before the last row")
+  t.key(ui::key_code_down)
+  t.run_for(30.0)
+  debug_assert(asked() == shown_asked + 1, "↓ from the last row: the next page")
+  more_fed(m, comma_app_state::MoreFeed::MentionDriveMore(false))
+  t.run_for(100.0)
+  t.key(ui::key_code_down)
+  t.run_for(30.0)
+  debug_assert(asked() == shown_asked + 1, "nothing more to ask for: ↓ goes round as before")
+  t.dispose()
+}

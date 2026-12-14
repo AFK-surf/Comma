@@ -250,15 +250,19 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         axStateLock.lock()
         enabledAXApps.removeValue(forKey: pid); observedAXPids.remove(pid); attemptedAXPids.removeValue(forKey: pid)
         axStateLock.unlock()
-        probeAX(pid: pid, bundleId: bundleId, fallback: false)
-        if useFallback { probeAX(pid: pid, bundleId: bundleId, fallback: true) }
+        probeAX(pid: pid, bundleId: bundleId, fallback: false, bypassCooldown: true)
+        if useFallback { probeAX(pid: pid, bundleId: bundleId, fallback: true, bypassCooldown: true) }
     }
 
-    private func probeAX(pid: pid_t, bundleId: String, fallback: Bool) {
+    private func probeAX(pid: pid_t, bundleId: String, fallback: Bool, bypassCooldown: Bool = false) {
+        let now = DispatchTime.now()
+        let bit: UInt8 = fallback ? 4 : 1
         axStateLock.lock()
         let flags = attemptedAXPids[pid] ?? 0
-        let skip = exiting || (fallback ? ((flags & 2) == 0 || (flags & 4) != 0) : ((flags & 1) != 0))
-        if !skip { attemptedAXPids[pid] = flags | (fallback ? 4 : 1) }
+        let coolingDown = !bypassCooldown && !observedAXPids.contains(pid)
+            && (lastReprobeAt[pid].map({ now < $0 + .seconds(5) }) ?? false)
+        let skip = exiting || coolingDown || (fallback ? ((flags & 2) == 0 || (flags & 4) != 0) : ((flags & 1) != 0))
+        if !skip { attemptedAXPids[pid] = flags | bit }
         axStateLock.unlock()
         if skip { return }
         let attr = fallback ? "AXEnhancedUserInterface" : "AXManualAccessibility"
@@ -266,7 +270,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         AXUIElementSetMessagingTimeout(app, ProactivitySensor.axMessagingTimeout)
         var raw: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(app, attr as CFString, &raw)
-        if !fallback && (err == .attributeUnsupported || err == .notImplemented || err == .noValue) {
+        if !fallback && ProactivityAXBatch.attribute(forAXError: err.rawValue) == .absent {
             axStateLock.lock(); if !exiting { attemptedAXPids[pid] = (attemptedAXPids[pid] ?? 1) | 2 }; axStateLock.unlock()
             return
         }
@@ -275,8 +279,18 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             return
         }
         let canEnable = (err == .success && (raw as? Bool) == false) || (fallback && err == .noValue)
-        guard canEnable,
-              AXUIElementSetAttributeValue(app, attr as CFString, kCFBooleanTrue) == .success else { return }
+        let setErr: AXError? = canEnable ? AXUIElementSetAttributeValue(app, attr as CFString, kCFBooleanTrue) : nil
+        guard canEnable, setErr == .success else {
+            axStateLock.lock()
+            let next = ProactivityAXActivationPolicy.nextAttemptFlags(
+                current: attemptedAXPids[pid] ?? 0, fallback: fallback,
+                readError: err.rawValue, setError: setErr?.rawValue
+            )
+            if next.flags == 0 { attemptedAXPids.removeValue(forKey: pid) } else { attemptedAXPids[pid] = next.flags }
+            if next.clearedTransient { lastReprobeAt[pid] = DispatchTime.now() }
+            axStateLock.unlock()
+            return
+        }
         axStateLock.lock()
         for p in Array(attemptedAXPids.keys) where kill(p, 0) != 0 && errno == ESRCH {
             enabledAXApps.removeValue(forKey: p); observedAXPids.remove(p)
@@ -397,7 +411,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         case let .copyFile(requestId, path):
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
-            let ok = pasteboard.writeObjects([URL(fileURLWithPath: path) as NSURL])
+            let ok = writeFileToPasteboard(path: path, to: pasteboard)
             let count = pasteboard.changeCount
             noteOwnWrite(count)
             send(.copyResult(requestId: requestId, ok: ok, changeCount: count))
@@ -432,6 +446,18 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             geometryTimer = nil
         case .shutdown:
             exitNow()
+        }
+    }
+
+    private func writeFileToPasteboard(path: String, to pasteboard: NSPasteboard) -> Bool {
+        switch ProactivityClipboardScreenshot.pasteboardPayload(atPath: path, inDir: clipShotDir.path) {
+        case let .fileAndPNG(url, png):
+            let item = NSPasteboardItem()
+            item.setData(url.dataRepresentation, forType: .fileURL)
+            item.setData(png, forType: .png)
+            return pasteboard.writeObjects([item])
+        case let .fileOnly(url):
+            return pasteboard.writeObjects([url as NSURL])
         }
     }
 
@@ -478,7 +504,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             return reject(.writeFailed)
         }
         let raw: [[(type: String, data: Data)]] = items.map { item in
-            item.types.compactMap { type in item.data(forType: type).map { (type: type.rawValue, data: $0) } }
+            item.types.compactMap { type in type.rawValue == ProactivityClipboardSnapshot.internalRestoreType ? nil : item.data(forType: type).map { (type: type.rawValue, data: $0) } }
         }
         guard pasteboard.changeCount == snapCount else { return reject(.clipboardChanged) }
         // Secret or short-lived items are never copied; a clipboard too large to keep is not replaced at all.
@@ -506,16 +532,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
                 self.noteOwnWrite(pasteboard.changeCount)
             }
         )
-        let url = URL(fileURLWithPath: path)
-        let wrote: Bool
-        if let png = ProactivityClipboardScreenshot.readPrivatePNG(atPath: path, inDir: clipShotDir.path) {
-            let item = NSPasteboardItem()
-            item.setData(url.dataRepresentation, forType: .fileURL)
-            item.setData(png, forType: .png)
-            wrote = pasteboard.writeObjects([item])
-        } else {
-            wrote = pasteboard.writeObjects([url as NSURL])
-        }
+        let wrote = writeFileToPasteboard(path: path, to: pasteboard)
         guard wrote else {
             // The saved clipboard goes back only if nothing else was written since the clear.
             _ = ProactivityPaste.restoreIfStillOurs(&target, writtenChangeCount: cleared)
@@ -582,7 +599,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
     private func restore(_ items: [[(type: String, data: Data)]], on pasteboard: NSPasteboard) {
         let restored = items.map { entries -> NSPasteboardItem in
             let item = NSPasteboardItem()
-            for entry in entries { item.setData(entry.data, forType: NSPasteboard.PasteboardType(entry.type)) }
+            for entry in entries where entry.type != ProactivityClipboardSnapshot.internalRestoreType { item.setData(entry.data, forType: NSPasteboard.PasteboardType(entry.type)) }
             return item
         }
         pasteboard.clearContents()
@@ -606,9 +623,12 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         let count = pasteboard.changeCount
         guard count != lastChangeCount else { return }
         lastChangeCount = count
-        // The sensor's own writes (paste, copy, restore) are not the person copying a file.
-        if ownWrites.contains(count) { return }
         let types = Set((pasteboard.types ?? []).map(\.rawValue))
+        switch ProactivityClipboardSnapshot.pollAction(changeCount: count, ownWrites: ownWrites, types: types) {
+        case .ignore: return
+        case .syncCountOnly: send(.clipboard(changeCount: count, filePaths: [])); return
+        case .inspect: break
+        }
         var paths: [String] = []
         if types.isDisjoint(with: ProactivitySensor.concealedPasteboardTypes),
            types.contains(NSPasteboard.PasteboardType.fileURL.rawValue)
@@ -907,7 +927,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         send(.focus(focus))
     }
 
-    /// The focused window of `pid`: AX focused window (1 IPC) and its attributes (1 batched IPC), and its CGWindowID
+    /// The focused window of `pid`: AX focused/main window (1-2 IPC) and its attributes (1 batched IPC), and its CGWindowID
     /// by strict pid + bounds match. Cached briefly (1s TTL) when windowId and frame are present, or until a window
     /// notification or app switch.
     private func readWindow(pid: pid_t) -> ProactivityWindowInfo? {
@@ -918,13 +938,17 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, ProactivitySensor.axMessagingTimeout)
         var raw: CFTypeRef?
-        let focused = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &raw)
+        var err = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &raw)
         let untrusted = ProactivityWindowInfo(
             windowId: nil, title: nil, frame: nil, documentPath: nil, fullscreen: false, metadataTrusted: false
         )
-        // No focused window is a plain answer; any other error leaves the window unjudgeable (not cached).
-        if focused == .noValue || focused == .attributeUnsupported || focused == .notImplemented { return nil }
-        guard focused == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return untrusted }
+        if ProactivityWindowFallback.shouldFallbackToMainWindow(focusedError: err.rawValue) {
+            raw = nil
+            err = AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &raw)
+        }
+        // No focused/main window is a plain answer; any other error leaves the window unjudgeable (not cached).
+        if ProactivityWindowFallback.shouldFallbackToMainWindow(focusedError: err.rawValue) { return nil }
+        guard err == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return untrusted }
         let window = raw as! AXUIElement
         let names = [kAXTitleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXDocumentAttribute, "AXFullScreen"]
         // A title or full-screen read that failed is never taken as "" or false.

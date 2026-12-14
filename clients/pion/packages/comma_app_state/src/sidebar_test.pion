@@ -116,3 +116,27 @@ test "sidebar toggle: opened with nothing in it, it opens on a blank browser pag
   let _ = m2.dispatch(AppAction::ToggleRightSidebar)
   debug_assert(m2.right_sidebar_open.get() && m2.sidebar_view().items.length() == 1 && m2.sidebar_view().active() == "file:a", "its file, no page added")
 }
+
+test "P1 ⌥⌘B: the first time on a Task the sidebar opens on a blank browser page (New tab), not the Task's Context; again, as it was" {
+  let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, Some("t-smoke")))
+  debug_assert(find_task(m.tasks.get(), "t-smoke") is Some(_), "a Task of the board")
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  let v = m.sidebar_view()
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_tab.get() == SidebarTab::Browser, "open on the browser (old behavior: the Context report)")
+  let pages = m.ui.browser_tabs.get().length()
+  debug_assert(pages == 1 && v.panel != SidebarPanel::PanelContext, "one blank page: \{pages}")
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  debug_assert(!m.right_sidebar_open.get(), "closed")
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  debug_assert(m.right_sidebar_open.get() && m.ui.browser_tabs.get().length() == 1 && m.sidebar_tab.get() == SidebarTab::Browser, "opened again as it was, no second page")
+}
+
+test "P1 ⌥⌘B: a Task whose sidebar was opened on its Context before opens on it again" {
+  let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, Some("t-smoke")))
+  // (Show task details: its Context, the sidebar open)
+  let _ = m.dispatch(AppAction::SetSidebarTab(SidebarTab::Context))
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  debug_assert(!m.right_sidebar_open.get(), "closed")
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_view().panel == SidebarPanel::PanelContext && m.ui.browser_tabs.get().length() == 0, "its Context, no page made")
+}

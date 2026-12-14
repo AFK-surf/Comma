@@ -82,7 +82,7 @@ pub fn system_locale_of(tags : Array[String]) -> comma_i18n::Locale {
 ///|
 /// The locale the pages speak now. Tracks `locale_said` inside reactive bindings, effects, and `switch_by`/`show`
 /// conditions (`active_sub() is Some(_)`), and returns the creation snapshot inside branch builders (2,200+ `msg()` /
-/// `en_zh()` call sites already sit inside `switch_by(..., locale())` branches).
+/// `en_zh` call sites already sit inside `switch_by(..., locale())` branches).
 pub fn locale() -> comma_i18n::Locale {
   if signals::active_sub() is Some(_) { locale_said.get() } else { locale_said.untracked() }
 }

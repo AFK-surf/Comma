@@ -53,13 +53,29 @@ first: `im_api.lark.fetch_doc`, `update_doc`, `create_doc`, and the other
 documents shared with a chat it is in, shared with the app, or open by link
 inside the company.
 
-A Group without a Lark bot whose member signed in with the organization's
-app has the connect `lark-member` instead (`member_only`). It reads and
-writes only as that member, for that member's own requests: there is no app
-step, and `account` is always the member. It has the document, wiki, table,
-Minutes, search, cloud space and meeting operations only, and no chat,
-message or directory operations. If the member's sign-in expired or lacks a
-scope, ask them to reconnect the Lark plugin in Comma.
+A Team Workspace whose member signed in with the organization's app has the
+connect `lark-member` (`member_only`), which also coexists alongside any
+personal bot connect. It reads and writes only as that member, for that
+member's own requests: there is no app step, and `account` is always the
+member. It natively supports the member's documents, wiki, tables, Minutes,
+cloud space, meetings, and personal IM reads (`list_chats`, `search_chats`,
+`get_chat`, `list_chat_members`, `get_chat_history`, `get_thread_replies`,
+`get_message`, `list_chat_files`, `fetch_message_resource`,
+`read_message_link`, `list_reactions`, `list_pins`, and
+`search_user_messages` via OpenAPI) — use these native `im_api.lark.*`
+operations instead of hand-writing `curl` calls for personal chat reads. Bot local-mirror search (`search_messages`), directory lookups, and IM send/write
+operations stay outside `lark-member`. To send or reply to a Lark message as
+the signed-in sole Workspace owner in an interactive Comma conversation, use the
+Router-only `personal_im.send_message` tool (`provider: "lark"`): by default it
+shows a pre-send confirmation card bound to the content SHA-256 digest (targets
+in the owner's trusted allowlist send directly; Workers, schedules, loops,
+colleague task requests, and `privacy` Groups are refused; every attempt is
+recorded in immutable send audits, with optional personal or org-enforced
+attribution suffix). If `im_speak` (`im:message` + `im:message.send_as_user`) is
+missing, call `oauth.request_authorization(provider: "lark", capabilities:
+["im_speak"])` first. If the member's sign-in expired or lacks a scope, ask them
+to reconnect the Lark plugin in Comma (or call `oauth.request_authorization`
+with `provider: "lark"` and the required `capabilities`).
 
 Read a document, spreadsheet or Base in this order:
 
@@ -71,8 +87,8 @@ Read a document, spreadsheet or Base in this order:
    authorization again, call `oauth.request_authorization` with provider
    `lark`, send its `authorization_url` in the chat the request came from,
    and read with their account when it completes. The default sign-in reads
-   documents only. For a spreadsheet or Base, pass `scopes`
-   `["sheets:spreadsheet:readonly", "bitable:app:readonly"]`, also when
+   documents only. For a spreadsheet or Base, pass `capabilities: ["tables_read"]`
+   (or `scopes` `["sheets:spreadsheet:readonly", "bitable:app:readonly"]`), also when
    their account exists but lacks them. Such a sign-in keeps the default
    scopes.
 4. If their account is denied too, offer to ask the owner for access as them
@@ -82,9 +98,11 @@ The person may prefer to share the document with the chat. That is their
 choice, not your first answer. A missing app scope (error 99991672) is not a
 sharing problem: a tenant admin must enable the scope in the Lark developer
 console and publish a new app version. If a sign-in lacks a scope (error
-99991679), call `oauth.request_authorization` again with that scope in
-`scopes`. If the authorization page refuses it (error 20027), a tenant admin
-must enable it as a user scope first.
+99991679), prefer passing `capabilities` (e.g. `["im_speak"]`, `["im_read"]`,
+`["tables_read"]`, `["docs_write"]`) to `oauth.request_authorization` rather
+than copying app-only scopes such as `im:message:send` or `im:message:send_as_bot`
+from the error text. If the app does not enable the required user scopes, a
+tenant admin must enable them as user scopes and publish a new app version.
 
 Write in the same order. If the app may not edit the document, ask the
 person who asked if you may write as them, because the edit history shows
@@ -135,10 +153,25 @@ Connect the person's account once and let Comma keep it:
    ask them for a secret in the chat. For a customer's own app, pass
    `own_app: true`: the card asks a Workspace owner for its App ID and App
    Secret first. For work the default scopes do not cover, such as sending as
-   the person, pass `scopes` (`im:message.send_as_user`). The app must offer
+   the person, pass `capabilities: ["im_speak"]` (never app-only scopes like
+   `im:message:send` or `im:message:send_as_bot`). The app must offer
    each one as a user scope, have the redirect URL the card shows, and have
    "Refresh user_access_token" on.
-3. Install the CLI if it is missing, then run each command with a fresh token:
+3. When a `lark-member` credential holds IM send scopes (`im:message` or
+   `im:message.send_as_user`), `comma exec` / `compute.exec` never injects the
+   raw `u-...` token into the sandbox. Instead, Comma automatically mints a
+   short-lived controlled egress proxy token (`cpx1....`) and injects
+   `LARK_API_BASE_URL`.
+   - For Base, spreadsheet, document, wiki, calendar, or Drive API calls from
+     scripts (`curl`, Python, Node), send `Authorization: Bearer "$TOKEN"` to
+     `"$LARK_API_BASE_URL/open-apis/..."` (never hardcode
+     `https://open.larksuite.com`).
+   - Do not pass `cpx1.` proxy tokens to `lark-cli`; when the injected token
+     starts with `cpx1.`, call `$LARK_API_BASE_URL/open-apis/...` directly
+     from HTTP scripts. The proxy blocks IM write endpoints — use
+     `personal_im.send_message` to send IM messages as the user.
+   - For read-only `lark-member` grants (without IM send scopes) or personal
+     custom aliases, you may also run `lark-cli` with a fresh token:
 
    ```sh
    comma exec \

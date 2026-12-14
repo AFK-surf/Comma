@@ -364,7 +364,7 @@ defmodule SalixAgent.Tools.Compute do
         put_in(
           base,
           ["properties", "credential_env"],
-          get_in(SalixAgent.Tools.Schemas.schema("env.exec"), ["properties", "credential_env"])
+          compute_credential_env_schema()
         )
       else
         base
@@ -381,6 +381,18 @@ defmodule SalixAgent.Tools.Compute do
     else
       base
     end
+  end
+
+  defp compute_credential_env_schema do
+    schema = get_in(SalixAgent.Tools.Schemas.schema("env.exec"), ["properties", "credential_env"])
+    base_desc = Map.get(schema, "description", "")
+
+    Map.put(
+      schema,
+      "description",
+      base_desc <>
+        " For feishu-member or lark-member credentials with IM send scopes, Salix automatically mints a short-lived controlled egress proxy token instead of a raw token and injects FEISHU_API_BASE_URL or LARK_API_BASE_URL; scripts must call $FEISHU_API_BASE_URL/open-apis/... or $LARK_API_BASE_URL/open-apis/... (IM write endpoints are blocked by the proxy — use personal_im.send_message instead)."
+    )
   end
 
   @public_errors %{

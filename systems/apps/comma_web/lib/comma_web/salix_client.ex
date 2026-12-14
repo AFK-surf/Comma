@@ -1307,12 +1307,13 @@ defmodule CommaWeb.SalixClient do
     end)
   end
 
-  # A Task Request the owner accepted (`Comma.TaskRequests`) becomes a Task like
-  # one the owner asked for: the Router delegates it, the Group's Task agent
-  # runs it, and the first Message is the owner's. Its origin is the request,
-  # whose sender's name the Task list shows. An auto-accepted request
-  # (`stations: false`) is placed first, and refused when its place is a
-  # station: the owner's own machine runs only what the owner accepted.
+  # A Task Request the owner accepted (`Comma.TaskRequests`) becomes a Task in
+  # the owner's Group: the Router delegates it, the Group's Task agent runs it,
+  # and when another person sent the request, the first Message is authored by
+  # that requester (while command authority stays with the accepting owner).
+  # An auto-accepted request (`stations: false`) is placed first, and refused
+  # when its place is a station: the owner's own machine runs only what the
+  # owner accepted.
   @impl true
   def create_requested_task(workspace, attrs, opts) do
     observe_salix(:salix_boundary, fn ->
@@ -1321,13 +1322,17 @@ defmodule CommaWeb.SalixClient do
            {:ok, %{"router_agent_id" => router} = group} when is_binary(router) <-
              SalixIM.GroupDirectory.get_group(group_id),
            request = attrs["task_request"],
+           external_requester? =
+             request["content_edited"] != true and
+               is_binary(request["sender_user_id"]) and request["sender_user_id"] != "" and
+               request["sender_user_id"] != attrs["owner_user_id"],
            task =
              %{
                "title" => attrs["title"],
                "content" => attrs["content"],
                "client_request_id" => attrs["client_request_id"],
                "owner_user_id" => attrs["owner_user_id"],
-               "initial_author" => "owner",
+               "initial_author" => if(external_requester?, do: "task_requester", else: "owner"),
                "source_refs" => %{
                  "origin_agent_id" => router,
                  "task_request" => Map.take(request, ~w(id sender_user_id))
@@ -1337,10 +1342,25 @@ defmodule CommaWeb.SalixClient do
                  "task_request" =>
                    Map.take(
                      request,
-                     ~w(id sender_user_id sender_name sender_avatar_id workspace_id)
+                     ~w(id sender_user_id sender_name sender_avatar_id workspace_id content_edited own_request cft_personal)
                    )
                }
              }
+             |> then(fn map ->
+               if external_requester? do
+                 sender_name = request["sender_name"]
+
+                 map
+                 |> Map.put("initial_author_user_id", request["sender_user_id"])
+                 |> then(fn m ->
+                   if is_binary(sender_name) and String.trim(sender_name) != "",
+                     do: Map.put(m, "initial_author_user_name", String.trim(sender_name)),
+                     else: m
+                 end)
+               else
+                 map
+               end
+             end)
              |> Map.merge(Map.take(attrs, ~w(runs_on model repo account_id))),
            :ok <- requested_task_place(group, group_id, task, Keyword.get(opts, :stations, true)),
            {:ok, created} <-
@@ -1691,25 +1711,10 @@ defmodule CommaWeb.SalixClient do
 
   defp owned_computer_device_ids(workspace, viewer_user_id)
        when is_binary(viewer_user_id) and viewer_user_id != "" do
-    group_id = workspace["default_group_id"]
-    tenant_id = workspace["salix_tenant_id"]
-
-    if SalixStore.StationTaskIndex.has_unenrolled_device_rows?(group_id) do
-      case SalixEnv.Control.page_owned_environments(group_id, tenant_id, viewer_user_id,
-             limit: 50
-           ) do
-        {:ok, %{records: records}} when is_list(records) ->
-          Enum.flat_map(records, fn
-            %{"device_id" => id} when is_binary(id) and id != "" -> [id]
-            _ -> []
-          end)
-
-        _ ->
-          []
-      end
-    else
-      []
-    end
+    SalixIM.Ports.StationHostedTasks.owned_device_ids(
+      %{tenant_id: workspace["salix_tenant_id"], group_id: workspace["default_group_id"]},
+      viewer_user_id
+    )
   end
 
   defp owned_computer_device_ids(_workspace, _viewer_user_id), do: []
@@ -1718,9 +1723,13 @@ defmodule CommaWeb.SalixClient do
   def read_station_task(workspace, station_id, thread, opts)
       when is_map(workspace) and is_binary(station_id) and is_binary(thread) and is_map(opts) do
     observe_salix(:salix_boundary, fn ->
-      with {:ok, workspace} <- resolve_workspace_scope(workspace) do
+      with {:ok, resolved} <- resolve_workspace_scope(workspace) do
         SalixIM.Ports.StationHostedTasks.read(
-          %{tenant_id: workspace["salix_tenant_id"], group_id: workspace["default_group_id"]},
+          %{
+            tenant_id: resolved["salix_tenant_id"],
+            group_id: resolved["default_group_id"],
+            viewer_user_id: workspace["viewer_user_id"]
+          },
           station_id,
           thread,
           opts

@@ -1,0 +1,257 @@
+// Unit tests for `/c/<token>` external email guest collaboration (`collab_guest.pion`).
+
+import "comma_app_state"
+import "comma_ui"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+struct FakeGuestState {
+  fetches : Array[(Int, String, String, Array[(String, String)], Option[String])]
+  sse_opens : Array[(Int, String)]
+  sse_closes : Array[Int]
+  uploads : Array[(Int, String, String)]
+  downloads : Array[(String, String)]
+  storage : Map[String, String]
+  navs : Array[String]
+  titles : Array[String]
+  mut now : Int64
+  wakes : Array[Double]
+}
+
+fn fake_guest_host() -> (FakeGuestState, CollabGuestHost) {
+  let st = FakeGuestState::{
+    fetches: [],
+    sse_opens: [],
+    sse_closes: [],
+    uploads: [],
+    downloads: [],
+    storage: Map::new(),
+    navs: [],
+    titles: [],
+    now: 10000L,
+    wakes: [],
+  }
+  let host = CollabGuestHost::{
+    fetch: fn(id : Int, method : String, url : String, headers : Array[(String, String)], body : Option[String]) {
+      st.fetches.push((id, method, url, headers, body))
+    },
+    sse_open: fn(id : Int, url : String) { st.sse_opens.push((id, url)) },
+    sse_close: fn(id : Int) { st.sse_closes.push(id) },
+    pick_and_upload: fn(id : Int, url : String, tok : String) { st.uploads.push((id, url, tok)) },
+    download: fn(url : String, name : String) { st.downloads.push((url, name)) },
+    storage_get: fn(k : String) { st.storage.get(k).unwrap_or("") },
+    storage_set: fn(k : String, v : String) { st.storage.set(k, v) },
+    storage_del: fn(k : String) { st.storage.remove(k) },
+    navigate: fn(href : String) { st.navs.push(href) },
+    set_title: fn(t : String) { st.titles.push(t) },
+    now_ms: fn() { st.now },
+    wake_after: fn(ms : Double) { st.wakes.push(ms) },
+  }
+  (st, host)
+}
+
+test "collab_guest: route parsing, adoption, and WebRoute::CollabGuest" {
+  debug_assert(comma_app_state::collab_guest_token("/c/inv_tok_123", "") == Some("inv_tok_123"), "pathname /c/<token>")
+  debug_assert(comma_app_state::collab_guest_token("/", "#/c/inv_tok_456") == Some("inv_tok_456"), "hash #/c/<token>")
+  debug_assert(comma_app_state::collab_guest_token("/c/..", "") == None, "rejects dotdot traversal")
+  debug_assert(comma_app_state::adopt_link_location("/c/inv_abc") == Some("/#/c/inv_abc"), "adopts /c/ to hash")
+  debug_assert(comma_app_state::parse_web_route("/c/inv_abc") == Some(comma_app_state::WebRoute::CollabGuest("inv_abc")), "parses WebRoute::CollabGuest")
+  debug_assert(comma_app_state::WebRoute::CollabGuest("inv_abc").open_signed_out(), "CollabGuest opens signed out")
+  debug_assert(resolve_web_route("/c/inv_xyz", "") == Some("/c/inv_xyz"), "resolve_web_route matches /c/<token>")
+}
+
+test "collab_guest: error code mapping, privacy redaction, and @comma mention detection" {
+  debug_assert(parse_guest_error(410, "{}") == CollabGuestErrorCode::InviteExpired, "410 -> InviteExpired")
+  debug_assert(parse_guest_error(404, "{}") == CollabGuestErrorCode::NotFound, "404 -> NotFound")
+  debug_assert(parse_guest_error(403, "{\"error\":\"email_mismatch\"}") == CollabGuestErrorCode::EmailMismatch, "403 email_mismatch")
+  debug_assert(parse_guest_error(429, "{\"error\":\"rate_limited\",\"retry_after_seconds\":45}") == CollabGuestErrorCode::RateLimited(45), "429 rate_limited")
+  debug_assert(parse_guest_error(401, "{\"error\":\"invalid_code\"}") == CollabGuestErrorCode::InvalidCode, "401 invalid_code")
+  debug_assert(parse_guest_error(401, "{\"error\":\"challenge_expired\"}") == CollabGuestErrorCode::ChallengeExpired, "401 challenge_expired")
+  debug_assert(parse_guest_error(401, "{\"error\":\"guest_session_revoked\"}") == CollabGuestErrorCode::GuestSessionRevoked, "401 guest_session_revoked")
+  debug_assert(parse_guest_error(413, "{}") == CollabGuestErrorCode::FileTooLarge, "413 -> FileTooLarge")
+  debug_assert(parse_guest_error(500, "{}") == CollabGuestErrorCode::Unavailable, "500 -> Unavailable")
+
+  // Privacy rule (4.2): other members never expose email or email_hint even if present in payload.
+  let raw_task = "{\"guest\":{\"email\":\"guest@example.com\",\"name\":\"Guest\"},\"task\":{\"group_id\":\"g1\",\"conversation_id\":\"c1\",\"title\":\"Q3 Plan\",\"status\":\"in_progress\",\"host_name\":\"Lin\",\"members\":[{\"role\":\"host\",\"name\":\"Lin\",\"email\":\"secret@example.com\",\"email_hint\":\"s***@example.com\",\"status\":\"active\"},{\"role\":\"member\",\"name\":null,\"status\":\"invited\",\"is_guest\":true,\"is_self\":false}]},\"messages\":[]}"
+  match decode_guest_task_data(raw_task) {
+    Some(td) => {
+      debug_assert(td.task.members.length() == 2, "2 members decoded")
+      debug_assert(td.task.members[0].role == "host" && td.task.members[0].name == Some("Lin"), "host member")
+      debug_assert(td.task.members[1].name == None && td.task.members[1].is_guest, "anonymous invited guest")
+    }
+    None => debug_assert(false, "expected decoded task data")
+  }
+
+  // @comma / @worker mention detection
+  debug_assert(detect_mention_comma("@comma please summarize"), "@comma at start")
+  debug_assert(detect_mention_comma("Hey @WORKER, check this"), "@WORKER case-insensitive")
+  debug_assert(detect_mention_comma("请 @comma 帮忙看看"), "CJK before @comma")
+  debug_assert(!detect_mention_comma("contact hello@comma.surf"), "email address is not a mention")
+  debug_assert(!detect_mention_comma("talk to @commas"), "word suffix is not a mention")
+}
+
+test "collab_guest: untrusted ?api= fails closed with zero host IO and channel API resolves cleanly" {
+  debug_assert(resolve_standalone_api_base("", "prod", "https://app.comma.surf") == "https://salix.comma.surf", "prod channel -> salix.comma.surf")
+  debug_assert(resolve_standalone_api_base("", "staging", "https://app-staging.comma.surf") == "https://salix-staging.comma.surf", "staging channel -> salix-staging.comma.surf")
+  debug_assert(resolve_standalone_api_base("http://127.0.0.1:4200", "prod", "http://127.0.0.1:8080") == "http://127.0.0.1:4200", "explicit ?api= wins")
+  debug_assert(resolve_standalone_api_base("", "", "http://127.0.0.1:8080") == "http://127.0.0.1:8080", "local mock falls back to page_origin")
+
+  let (st, host) = fake_guest_host()
+  let app = CollabGuestApp::new("https://evil.example", "inv-evil", host, page_origin="https://app.comma.surf")
+  app.bootstrap()
+  debug_assert(app.screen.get() == CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable), "fails closed to StatusUnavailable")
+  app.request_otp()
+  app.verify_otp(code_override="123456")
+  app.send_message()
+  app.trigger_upload()
+  app.download_file("a.txt", "a.txt")
+  app.confirm_leave()
+  debug_assert(st.fetches.length() == 0, "untrusted api makes zero fetch calls")
+  debug_assert(st.sse_opens.length() == 0, "untrusted api makes zero sse_open calls")
+  debug_assert(st.uploads.length() == 0, "untrusted api makes zero upload calls")
+  debug_assert(st.downloads.length() == 0, "untrusted api makes zero download calls")
+}
+
+test "collab_guest: full OTP -> workspace -> SSE -> send -> upload -> leave lifecycle" {
+  let (st, host) = fake_guest_host()
+  let app = CollabGuestApp::new("https://salix-staging.comma.surf", "inv-001", host, page_origin="https://app-staging.comma.surf")
+  app.bootstrap()
+  debug_assert(st.fetches.length() == 1 && st.fetches[0].1 == "GET" && st.fetches[0].2 == "https://salix-staging.comma.surf/v1/comma/public/collaborations/invites/inv-001", "fetches invite")
+
+  // 1. Invite loaded -> OTP gate
+  app.on_http_response(st.fetches[0].0, 200, "{\"invite\":{\"status\":\"invited\",\"email_hint\":\"g***@example.com\",\"expires_at\":\"2026-12-31T00:00:00Z\",\"title\":\"Launch Review\",\"host_name\":\"Lin\"}}")
+  match app.screen.get() {
+    CollabGuestScreen::ScreenOtp(inv) => debug_assert(inv.title == "Launch Review" && inv.email_hint == "g***@example.com", "in OTP screen")
+    _ => debug_assert(false, "expected ScreenOtp")
+  }
+  debug_assert(st.titles.length() == 1 && st.titles[0] == "Launch Review", "document title set")
+
+  // 2. Request OTP -> countdown timer
+  app.display_name.set("Alex")
+  app.request_otp()
+  debug_assert(st.fetches.length() == 2 && st.fetches[1].1 == "POST" && st.fetches[1].2.ends_with("/invites/inv-001/otp/request"), "POST otp/request")
+  app.on_http_response(st.fetches[1].0, 200, "{\"challenge_id\":\"ch-1\",\"expires_in_seconds\":600,\"resend_after_seconds\":3,\"email_hint\":\"g***@example.com\"}")
+  debug_assert(app.otp_step.get() == "code" && app.resend_seconds.get() == 3, "switched to code step with 3s countdown")
+  st.now = st.now + 1000L
+  app.tick(st.now)
+  debug_assert(app.resend_seconds.get() == 2, "countdown decremented")
+
+  // 3. Verify OTP -> stores session in sessionStorage and loads task + files
+  app.otp_code.set("123456")
+  app.verify_otp()
+  debug_assert(st.fetches.length() == 3 && st.fetches[2].2.ends_with("/invites/inv-001/otp/verify"), "POST otp/verify")
+  app.on_http_response(st.fetches[2].0, 200, "{\"token\":\"gst_tok_99\",\"expires_at\":\"2026-12-31T00:00:00Z\",\"guest\":{\"email\":\"alex@example.com\",\"name\":\"Alex\"},\"task\":{\"group_id\":\"g1\",\"conversation_id\":\"c1\",\"title\":\"Launch Review\",\"status\":\"in_progress\"}}")
+  debug_assert(st.storage.get("comma:collab-guest:v1:inv-001").is_some(), "guest session stored in sessionStorage")
+  debug_assert(st.fetches.length() == 5, "GET /task and GET /task/files issued")
+
+  app.on_http_response(st.fetches[3].0, 200, "{\"guest\":{\"email\":\"alex@example.com\",\"name\":\"Alex\"},\"task\":{\"group_id\":\"g1\",\"conversation_id\":\"c1\",\"title\":\"Launch Review\",\"status\":\"in_progress\",\"host_name\":\"Lin\",\"members\":[{\"role\":\"host\",\"name\":\"Lin\",\"status\":\"active\"},{\"role\":\"member\",\"name\":\"Alex\",\"status\":\"active\",\"is_guest\":true,\"is_self\":true}]},\"messages\":[{\"id\":\"m1\",\"role\":\"assistant\",\"text\":\"Welcome!\"}]}")
+  app.on_http_response(st.fetches[4].0, 200, "{\"entries\":[{\"path\":\"docs/spec.pdf\",\"size\":2048,\"content_type\":\"application/pdf\"}]}")
+  match app.screen.get() {
+    CollabGuestScreen::ScreenActive(tok) => {
+      debug_assert(tok == "gst_tok_99" && app.messages.get().length() == 1 && app.files.get().length() == 1, "active workspace loaded")
+    }
+    _ => debug_assert(false, "expected ScreenActive")
+  }
+  debug_assert(st.sse_opens.length() == 1 && st.sse_opens[0].1 == "https://salix-staging.comma.surf/v1/comma/public/collaborations/task/events?token=gst_tok_99", "SSE opened")
+
+  // 4. SSE message + delta preserves ScreenActive variant and in-progress composer draft!
+  app.draft.set("unsent draft text")
+  let sse1 = st.sse_opens[0].0
+  app.on_sse_event(sse1, "open", "")
+  app.on_sse_event(sse1, "message_created", "{\"message\":{\"id\":\"m2\",\"role\":\"user\",\"sender_name\":\"Lin\",\"text\":\"Hello Alex\"}}")
+  app.on_sse_event(sse1, "delta", "{\"type\":\"delta\",\"message_id\":\"m3\",\"delta\":\"Working...\"}")
+  debug_assert(app.screen.get() == CollabGuestScreen::ScreenActive("gst_tok_99"), "SSE delta does not change top-level ScreenActive")
+  debug_assert(app.draft.get() == "unsent draft text", "SSE delta preserves composer draft")
+  debug_assert(app.messages.get().length() == 3 && app.messages.get()[2].text == "Working...", "SSE messages merged")
+  app.on_sse_error(sse1)
+  debug_assert(st.wakes[st.wakes.length() - 1] == 1000.0, "first SSE backoff is 1000ms")
+  st.now = st.now + 1000L
+  app.tick(st.now)
+  debug_assert(st.sse_opens.length() == 2, "SSE reconnected after 1s")
+
+  // 5. Send message with @comma mention
+  app.draft.set("Hi @comma check docs")
+  app.send_message()
+  let send_req = st.fetches[st.fetches.length() - 1]
+  debug_assert(send_req.1 == "POST" && send_req.2.ends_with("/task/messages"), "POST /task/messages")
+  debug_assert(send_req.4.unwrap_or("").contains("\"mention_comma\":true"), "mention_comma detected")
+  app.on_http_response(send_req.0, 200, "{\"message\":{\"id\":\"m4\",\"role\":\"user\",\"is_self\":true,\"text\":\"Hi @comma check docs\"}}")
+  debug_assert(app.draft.get() == "", "draft cleared on send")
+
+  // 6. Upload size limit & download URL
+  debug_assert(!app.validate_upload_size(max_guest_file_bytes + 1L), "rejects >25 MiB")
+  debug_assert(app.upload_error.get() != "", "sets upload error on >25 MiB")
+  app.download_file("docs/spec.pdf", "spec.pdf")
+  debug_assert(st.downloads.length() == 1 && st.downloads[0].0 == "https://salix-staging.comma.surf/v1/comma/public/collaborations/task/files/download?path=docs%2Fspec.pdf&token=gst_tok_99", "download URL exact")
+
+  // 7. Leave task clears storage and switches to revoked screen
+  app.confirm_leave()
+  let leave_req = st.fetches[st.fetches.length() - 1]
+  debug_assert(leave_req.1 == "POST" && leave_req.2.ends_with("/task/leave"), "POST /task/leave")
+  app.on_http_response(leave_req.0, 200, "{}")
+  debug_assert(st.storage.get("comma:collab-guest:v1:inv-001").is_none(), "sessionStorage cleared on leave")
+  debug_assert(app.screen.get() == CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusRevoked), "screen switched to StatusRevoked")
+}
+
+test "collab_guest: dual 401 on cold start triggers only one fetch_invite" {
+  let (st, host) = fake_guest_host()
+  st.storage.set("comma:collab-guest:v1:inv-race", "{\"token\":\"expired-tok\"}")
+  let app = CollabGuestApp::new("https://salix-staging.comma.surf", "inv-race", host, page_origin="https://app-staging.comma.surf")
+  app.bootstrap()
+  debug_assert(st.fetches.length() == 2, "cold start fetches task and files")
+  app.on_http_response(st.fetches[0].0, 401, "{\"error\":\"guest_session_revoked\"}")
+  app.on_http_response(st.fetches[1].0, 401, "{\"error\":\"guest_session_revoked\"}")
+  let mut invite_calls = 0
+  for f in st.fetches {
+    if f.2.contains("/invites/inv-race") {
+      invite_calls = invite_calls + 1
+    }
+  }
+  debug_assert(invite_calls == 1, "deduplicates concurrent 401 fallback to single fetch_invite")
+}
+
+test "collab_guest: renders OTP, Status, and Workspace without scroll faults" {
+  let (_, host) = fake_guest_host()
+  let app = CollabGuestApp::new("https://salix-staging.comma.surf", "inv-render", host, page_origin="https://app-staging.comma.surf")
+  let t = ui::Tester::tree(fn(root : view::View) { render_collab_guest(root, app) }, w=1280.0, h=800.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  debug_assert(t.drawn().length() > 0 && t.scroll_faults().length() == 0, "loading screen renders cleanly")
+  app.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusExpired))
+  t.frame()
+  debug_assert(t.drawn().length() > 0 && t.scroll_faults().length() == 0, "expired status screen renders cleanly")
+  app.screen.set(CollabGuestScreen::ScreenOtp(CollabGuestInvite::{
+    status: "invited",
+    email_hint: "a***@example.com",
+    expires_at: "2026-12-31T00:00:00Z",
+    title: "Design Review",
+    host_name: "Lin",
+  }))
+  t.frame()
+  debug_assert(t.drawn().length() > 0 && t.scroll_faults().length() == 0, "OTP gate renders cleanly")
+  app.task_data.set(Some(CollabGuestTaskData::{
+    guest: CollabGuestIdentity::{ email: "a@example.com", name: "Alex" },
+    task: CollabGuestTaskInfo::{
+      group_id: "g1",
+      conversation_id: "c1",
+      title: "Design Review",
+      status: "in_progress",
+      host_name: "Lin",
+      members: [CollabGuestMember::{ role: "host", name: Some("Lin"), status: "active", is_guest: false, is_self: false }],
+    },
+    messages: [],
+    next_cursor: None,
+  }))
+  app.messages.set([CollabGuestMessage::{ id: "m1", role: "assistant", sender_name: None, is_guest_sender: false, is_self: false, created_at: "", text: "Ready!", mini_apps: [], attachments: [], reply_to_message_id: None, thread_root_message_id: None, streaming: false }])
+  app.files.set([CollabGuestFileEntry::{ path: "notes.md", size: Some(512L), updated_at: None, content_type: Some("text/markdown") }])
+  app.screen.set(CollabGuestScreen::ScreenActive("tok-1"))
+  t.frame()
+  debug_assert(t.drawn().length() > 0 && t.scroll_faults().length() == 0, "active workspace renders cleanly")
+  // Verify SSE delta updates message list in-place while preserving composer draft.
+  app.draft.set("still typing")
+  app.messages.set(merge_guest_messages(app.messages.get(), CollabGuestMessage::{ id: "m2", role: "assistant", sender_name: None, is_guest_sender: false, is_self: false, created_at: "", text: "Streaming...", mini_apps: [], attachments: [], reply_to_message_id: None, thread_root_message_id: None, streaming: true }))
+  t.frame()
+  debug_assert(app.draft.get() == "still typing" && t.scroll_faults().length() == 0, "SSE update keeps draft & zero scroll faults")
+  t.dispose()
+}

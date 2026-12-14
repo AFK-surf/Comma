@@ -1,5 +1,5 @@
 import type { CallFn } from "@comma/core-client";
-import type { DriveDownloaded } from "@comma/core/contract";
+import type { DriveBatchDownloaded, DriveDownloaded } from "@comma/core/contract";
 import { messages, type CommaLocale } from "@comma/i18n";
 import { getNativeBridge, type CommaNativeBridge } from "@comma/native-bridge";
 import { toast } from "@comma/ui/components/toast";
@@ -192,18 +192,24 @@ export async function downloadDriveFile(
   return true;
 }
 
+export interface DriveBatchDownloadOptions {
+  baseFolderPath?: string | undefined;
+  rootFolderName?: string | undefined;
+}
+
 /**
- * Downloads a selection as one operation: every file gets its own transfer
- * row, but the toasts collapse into a single summary, so picking ten files
- * does not stack ten progress cards in the corner. Files that fail fail their
- * own row, as they would alone, and are counted in the summary.
+ * Downloads a selection as one folder operation: on desktop the core creates a
+ * folder in Downloads preserving the selected directory tree (and the toast
+ * offers Reveal in Finder for that folder); on web the core packs the same
+ * folder tree into a single `.zip` archive for the browser to save.
  */
 export async function downloadDriveFiles(
   files: readonly Pick<DriveFile, "id" | "name">[],
-  deps: DriveTransferDeps
+  deps: DriveTransferDeps,
+  options?: DriveBatchDownloadOptions
 ): Promise<void> {
   if (files.length === 0) return;
-  const { locale } = deps;
+  const { bridge = getNativeBridge(), call, locale } = deps;
   const toastId = "comma-drive-download-all";
   toast(messages.ui_file_downloading(undefined, { locale }), {
     description: messages.drive_download_all_progress(
@@ -215,16 +221,17 @@ export async function downloadDriveFiles(
     testId: toastId,
   });
 
-  const outcomes = await Promise.all(
-    files.map((file) => downloadDriveFile(file, { ...deps, quiet: true }))
-  );
-  const saved = outcomes.filter(Boolean).length;
-  const failed = outcomes.length - saved;
-
-  if (saved === 0) {
+  let outcome: DriveBatchDownloaded;
+  try {
+    outcome = await call("drive.downloadBatch", {
+      files: files.map((file) => file.id),
+      ...(options?.baseFolderPath ? { baseFolderPath: options.baseFolderPath } : {}),
+      ...(options?.rootFolderName ? { rootFolderName: options.rootFolderName } : {}),
+    });
+  } catch {
     toast.error(messages.file_download_failed_title(undefined, { locale }), {
       description: messages.drive_download_all_failed(
-        { count: String(failed) },
+        { count: String(files.length) },
         { locale }
       ),
       id: toastId,
@@ -232,12 +239,55 @@ export async function downloadDriveFiles(
     });
     return;
   }
+
+  if (outcome.archive) {
+    saveThroughBrowser(
+      new Blob([outcome.archive.bytes as Uint8Array<ArrayBuffer>], {
+        type: "application/zip",
+      }),
+      outcome.archive.fileName
+    );
+  }
+
+  if (outcome.saved === 0) {
+    toast.error(messages.file_download_failed_title(undefined, { locale }), {
+      description: messages.drive_download_all_failed(
+        { count: String(outcome.failed || files.length) },
+        { locale }
+      ),
+      id: toastId,
+      testId: toastId,
+    });
+    return;
+  }
+
+  const folder = outcome.folder;
   toast.success(messages.file_download_complete_title(undefined, { locale }), {
+    ...(folder
+      ? {
+          actions: [
+            {
+              hierarchy: "secondary-gray" as const,
+              label: revealLabel(bridge.os, locale),
+              onPress: () =>
+                revealDriveDownload(
+                  bridge,
+                  folder.downloadRef,
+                  folder.folderName,
+                  locale
+                ),
+            },
+          ],
+        }
+      : {}),
     description:
-      failed === 0
-        ? messages.drive_download_all_complete({ count: String(saved) }, { locale })
+      outcome.failed === 0
+        ? messages.drive_download_all_complete(
+            { count: String(outcome.saved) },
+            { locale }
+          )
         : messages.drive_download_all_partial(
-            { failed: String(failed), saved: String(saved) },
+            { failed: String(outcome.failed), saved: String(outcome.saved) },
             { locale }
           ),
     id: toastId,

@@ -40,6 +40,16 @@ defmodule SalixAgent.ToolDisclosure do
     web.search
   )
 
+  # Core internal Task/Conversation lookup tools shown as one-line summaries in
+  # a Router's initial Tool Disclosure so the Router knows to list or read
+  # Tasks started directly from the Tasks UI without a prior `im.provider_apis_list`
+  # discovery round.
+  @router_summary_im_tools ~w(
+    im_api.internal.task.list
+    im_api.internal.search_conversations
+    im_api.internal.read_conversation
+  )
+
   # Pre-disclosed only for Worker sessions holding a `triage_investigation` grant.
   # Non-triage tools remain callable and helpable but stay hidden from the
   # initial prompt listing to keep uncached per-batch Triage prompts lean.
@@ -571,7 +581,7 @@ defmodule SalixAgent.ToolDisclosure do
       "prompt_visibility" =>
         if(name in @internal_controls,
           do: @hidden,
-          else: default_visibility(candidate, triage_investigation?)
+          else: default_visibility(candidate, normalize_role(role), triage_investigation?)
         ),
       "summary" => candidate["summary"] || "",
       "manual_available" => candidate["manual_available"] != false,
@@ -690,7 +700,7 @@ defmodule SalixAgent.ToolDisclosure do
     candidates
     |> maybe_reject_family("group.", fn -> group_search_configured?(ctx) end)
     |> maybe_reject_family("swarm.", fn -> Map.get(ctx, :cross_swarm_ask) == true end)
-    |> maybe_reject_family(SalixAgent.Tools.OperatorProbation.tool_name(), fn ->
+    |> maybe_reject_family(SalixAgent.Tools.OperatorLeadBriefing.tool_name(), fn ->
       Map.get(ctx, :operator_swarm) == true
     end)
     |> maybe_reject_family("cxo.", fn ->
@@ -700,6 +710,9 @@ defmodule SalixAgent.ToolDisclosure do
       SalixAgent.Tools.CxoDreaming.enabled?(tenant_id(ctx), group_id(ctx))
     end)
     |> maybe_reject_family("station.", fn -> SalixAgent.Stations.offered?(ctx) end)
+    |> maybe_reject_family("personal_im.", fn ->
+      SalixAgent.Tools.PersonalIMSend.disclosed?(ctx)
+    end)
     |> maybe_reject_family("video.generate", fn -> video_configured?(ctx) end)
     |> reject_unconfigured_colab(ctx)
   end
@@ -893,17 +906,22 @@ defmodule SalixAgent.ToolDisclosure do
 
   defp triage_investigation_origin?(_origin), do: false
 
-  defp default_visibility(%{"name" => name}, true)
+  defp default_visibility(%{"name" => name}, _role, true)
        when name in @triage_manual_tools or name in @triage_common_manual_tools,
        do: @manual
 
-  defp default_visibility(%{"name" => name}, true)
+  defp default_visibility(%{"name" => name}, _role, true)
        when name in @triage_summary_tools or name in @triage_worker_summary_tools,
        do: @summary
 
-  defp default_visibility(_candidate, true), do: @hidden
+  defp default_visibility(_candidate, _role, true), do: @hidden
 
-  defp default_visibility(candidate, _triage_investigation?), do: default_visibility(candidate)
+  defp default_visibility(%{"name" => name}, "router", false)
+       when name in @router_summary_im_tools,
+       do: @summary
+
+  defp default_visibility(candidate, _role, _triage_investigation?),
+    do: default_visibility(candidate)
 
   defp default_visibility(%{"name" => name}) when name in @common_tools, do: @manual
 
@@ -932,6 +950,9 @@ defmodule SalixAgent.ToolDisclosure do
   # `help("plugin")` round. It answers `installed` for an installed plugin
   # and the catalog for an unknown id. Plugin definitions stay hidden.
   defp default_visibility(%{"name" => "plugin.request_install"}), do: @manual
+  defp default_visibility(%{"name" => "task.request_create"}), do: @manual
+
+  defp default_visibility(%{"name" => "personal_im.send_message"}), do: @manual
 
   defp default_visibility(%{"name" => name}) do
     if Enum.any?(discovery_namespaces(), &String.starts_with?(name, &1 <> ".")),

@@ -1,0 +1,167 @@
+// The desktop's port for the Bluetooth setup of a Comma device (core device_setup.pion's `Effect::DeviceSetup`;
+// Electron's `DeviceSetupHost`, apps/electron/src/main/modules/device-setup/index.ts). The render thread holds the
+// port: each call of the core's is either a record's (`put`, `remove`, `records`: `DeviceRecordStore` on a thread of
+// its own, the platform's secret store under it) or the radio's, handed to CoreBluetooth
+// (native/darwin/bluetooth_mac.m), which answers on a queue of its own and wakes the host; every answer comes back to
+// the core before a frame (`DeviceSetupHost::drain`). No call blocks the render thread.
+//
+// The radio's calls of a session no longer open (another account signed in, none) are refused here, as Electron's host
+// refuses them when the lease it was asked under changed; a stop, a disconnect and a close always go through, and the
+// records too (a revocation's mark outlives a sign-out). Off macOS there is no Bluetooth setup: the host never says it
+// has, and every call is refused. The app's end closes the radio (`close`): its scan stopped and its link dropped.
+//
+// Bounds: 64 radio calls unanswered (one more refused at once), the store's calls one at a time.
+
+import "comma_core"
+import "comma_host"
+import "comma_net"
+import "comma_protocol"
+import "json"
+import "ui"
+
+extern "C" fn comma_ble_here() -> Int
+extern "C" fn comma_ble_request(id : Int, op : Ptr, input : Ptr) -> Int
+extern "C" fn comma_ble_poll(id : Ptr, ok : Ptr, len : Ptr) -> Ptr
+extern "C" fn comma_ble_free(p : Ptr) -> Unit
+extern "C" fn comma_ble_close() -> Unit
+
+///|
+/// A record call for the store's thread (its call id, op and JSON input).
+pub struct DeviceStoreCmd {
+  id : Int
+  op : String
+  input : String
+}
+
+///|
+/// The store's answer to a call: its JSON value, or why not.
+pub struct DeviceStoreEv {
+  id : Int
+  ok : Bool
+  text : String
+}
+
+///|
+/// The radio's calls the port lets through whatever session is open (Electron's `disconnect`, `close`, `stopScan`).
+pub fn device_setup_ungated(op : String) -> Bool {
+  op == "disconnect" || op == "close" || op == "stopScan"
+}
+
+///|
+/// Whether `op` is a record call (the store's), not the radio's.
+pub fn device_setup_record_op(op : String) -> Bool {
+  op == "put" || op == "remove" || op == "records"
+}
+
+///|
+/// Whether a radio call made for `input`'s account and audience may go now that `lease` and `account` are open.
+pub fn device_setup_same_session(input : String, lease : Option[comma_protocol::SessionLease], account : String) -> Bool {
+  let v = match json::parse(input) {
+    Ok(v) => v
+    Err(_) => return false
+  }
+  let said = fn(k : String) { match v.get(k) { Some(json::Json::Str(s)) => s; _ => "" } }
+  match lease {
+    Some(l) => account != "" && said("account") == account && said("audience") == l.audience
+    None => false
+  }
+}
+
+pub struct DeviceSetupHost {
+  core : comma_core::Core
+  store : ui::Worker[DeviceStoreCmd, DeviceStoreEv]
+  supported : Bool
+  // (answers made on the render thread itself, handed to the core with the next frame's)
+  answers : Array[(Int, Result[String, String])]
+}
+
+///|
+/// The port for `core`, its records through `store`; it has the radio where the native host does (macOS).
+pub fn DeviceSetupHost::new(core : comma_core::Core, store : ui::Worker[DeviceStoreCmd, DeviceStoreEv]) -> DeviceSetupHost {
+  DeviceSetupHost::{ core, store, supported: comma_ble_here() == 1, answers: [] }
+}
+
+pub fn DeviceSetupHost::supported(self : DeviceSetupHost) -> Bool {
+  self.supported
+}
+
+///|
+/// One call of the core's, taken (always: one this host cannot make is answered as refused).
+pub fn DeviceSetupHost::call(self : DeviceSetupHost, id : Int, op : String, input : String) -> Bool {
+  if !self.supported {
+    self.answer(id, Err("unsupported"))
+  } else if device_setup_record_op(op) {
+    if !self.store.send(DeviceStoreCmd::{ id, op, input }) {
+      self.answer(id, Err("Device setup operation failed"))
+    }
+  } else if !device_setup_ungated(op) && !device_setup_same_session(input, self.core.lease(), self.core.user_id()) {
+    self.answer(id, Err("Device setup session changed"))
+  } else {
+    let rc = comma_ble_request(id, op.as_cstr(), input.as_cstr())
+    let _ = op.length() + input.length()
+    if rc != 0 {
+      self.answer(id, Err("Invalid or busy Bluetooth request"))
+    }
+  }
+  true
+}
+
+fn DeviceSetupHost::answer(self : DeviceSetupHost, id : Int, r : Result[String, String]) -> Unit {
+  self.answers.push((id, r))
+  ui::wake_now()
+}
+
+///|
+/// Every answer come since the last frame, each given to `done` (the core's `Input::DeviceSetupDone`).
+pub fn DeviceSetupHost::drain(self : DeviceSetupHost, done : (Int, Result[String, String]) -> Unit) -> Unit {
+  let mine : Array[(Int, Result[String, String])] = []
+  for a in self.answers {
+    mine.push(a)
+  }
+  self.answers.clear()
+  let _ = self.store.drain(fn(ev : DeviceStoreEv) { mine.push((ev.id, if ev.ok { Ok(ev.text) } else { Err(ev.text) })) })
+  if self.supported {
+    let idp = ptr_alloc(8L)
+    let okp = ptr_alloc(8L)
+    let lenp = ptr_alloc(8L)
+    while true {
+      let p = comma_ble_poll(idp, okp, lenp)
+      if ptr_is_null(p) {
+        break
+      }
+      let n = ptr_read_i64(lenp, 0L).to_int()
+      let text = if n > 0 { bytes_from_ptr(p, n).to_string() } else { "" }
+      comma_ble_free(p)
+      let id = ptr_read_i64(idp, 0L).to_int()
+      mine.push((id, if ptr_read_i64(okp, 0L) == 1L { Ok(text) } else { Err(text) }))
+    }
+    ptr_free(idp)
+    ptr_free(okp)
+    ptr_free(lenp)
+  }
+  for a in mine {
+    done(a.0, a.1)
+  }
+}
+
+///|
+/// The app ends: the radio's scan stopped, its link dropped, every call of it waiting answered.
+pub fn DeviceSetupHost::close(self : DeviceSetupHost) -> Unit {
+  if self.supported {
+    comma_ble_close()
+  }
+}
+
+///|
+/// The store's thread: each record call answered in turn (the secret store's calls may wait on the system).
+pub fn run_device_store(ctx : ui::WorkerCtx[DeviceStoreCmd, DeviceStoreEv], place : comma_host::Place) -> Unit {
+  let secrets : dyn comma_net::SecretStore = if place.memory { comma_net::MemorySecretStore::new() } else { comma_host::open_secret_store(place) }
+  let store = DeviceRecordStore::new(secrets)
+  ctx.run_loop(fn(cmd : DeviceStoreCmd, emit : (DeviceStoreEv) -> Unit) {
+    match store.call(cmd.op, cmd.input) {
+      Ok(t) => emit(DeviceStoreEv::{ id: cmd.id, ok: true, text: t })
+      Err(e) => emit(DeviceStoreEv::{ id: cmd.id, ok: false, text: e })
+    }
+    ui::wake_now()
+  })
+}

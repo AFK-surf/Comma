@@ -39,6 +39,11 @@ defmodule SalixWeb.Auth do
       conn.method == "POST" and SalixWeb.StationLLM.path?(path) ->
         SalixWeb.StationLLM.admit(conn, token)
 
+      # Controlled OAuth egress proxy for sandbox scripts: self-authenticated via
+      # short-lived HMAC-signed `cpx1.` tokens in `SalixWeb.OAuthEgressProxy`.
+      oauth_egress_proxy_path?(path) ->
+        assign(conn, :auth_role, :oauth_egress_proxy)
+
       public_path?(path) ->
         conn
 
@@ -132,6 +137,10 @@ defmodule SalixWeb.Auth do
   @doc false
   def remote_shell_callback_path?(path),
     do: Regex.match?(~r{\A/v1/remote-shell/[^/]+/registrations/[^/]+\z}, path)
+
+  @doc false
+  def oauth_egress_proxy_path?(path),
+    do: String.starts_with?(path, "/v1/oauth/egress-proxy/")
 
   @doc false
   def loop_webhook_path?(path),

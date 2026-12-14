@@ -1,0 +1,73 @@
+// Blender's page held to Blender.tsx `BlenderDetail`: the catalog's page where the host serves no Blender; here, This
+// computer in place of its MCP row, Choose Blender… always and Open Blender once one is found, the switch once
+// installed and what each asks the host, the connected windows and the one opened before the bridge.
+
+import "comma_app_state"
+import "signals"
+import "view"
+
+fn pbt_snap(revision : Int, enabled~ : Bool = true, found~ : Bool = true, windows~ : Array[comma_app_state::BlenderWindow] = [], waiting~ : Int = 0) -> comma_app_state::BlenderSnapshot {
+  let installs = if found { [comma_app_state::BlenderInstall::{ path: "/Applications/Blender.app/Contents/MacOS/Blender", version: "4.2" }] } else { [] }
+  comma_app_state::BlenderSnapshot::{ revision, enabled, installs, versions: ["4.2"], instances: windows, waiting }
+}
+
+fn pbt_catalog(installed : Bool) -> Array[comma_app_state::Plugin] {
+  let b = pcg_plugin("blender", "Aa", if installed { comma_app_state::PluginStatus::Connected } else { comma_app_state::PluginStatus::Available })
+  [comma_app_state::Plugin::{ ..b, tools: ["Blender MCP"], mcp_ids: ["blender"] }]
+}
+
+fn pbt_said(m : comma_app_state::AppModel, s : comma_app_state::BlenderSnapshot) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::Blender(comma_app_state::BlenderAct::BlenderSaid(s)))
+}
+
+test "plugins blender: no host, the catalog's page; here, This computer from the start, its first snapshot in place" {
+  let (_m0, _fx0, t0) = pcg_page(pbt_catalog(false))
+  t0.click(view::Role::Button, label=pcg_open("blender"))
+  t0.run_for(400.0)
+  debug_assert(shows(t0, "Blender MCP") && !shows(t0, msg("plugins_blender_computer")), "no host: its MCP row, no This computer")
+  t0.dispose()
+  let (m, fx, t) = pcg_page(pbt_catalog(false))
+  let _ = m.dispatch(comma_app_state::AppAction::Blender(comma_app_state::BlenderAct::BlenderSupported))
+  t.click(view::Role::Button, label=pcg_open("blender"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("plugins_blender_computer")) && !shows(t, "Blender MCP") && t.query(view::Role::Button, label=msg("plugins_blender_choose")) is None, "served here, no snapshot yet: This computer, no actions: \{joined(drawn_words(t))}")
+  // (Add to Comma before the first snapshot: still for this computer's device)
+  t.click(view::Role::Button, label=msg("plugins_add_to_comma"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Blender(comma_app_state::BlenderFx::BlenderInstallOn(signals::untracked(fn() { m.ui.workspace_id.get() })))), "installed for this computer's device")
+  pbt_said(m, pbt_snap(1, enabled=false, found=false))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("plugins_blender_none")) && t.query(view::Role::Button, label=msg("plugins_blender_open")) is None, "the first snapshot in place; none found: no Open Blender")
+  debug_assert(t.query(view::Role::Switch, label=msg("plugins_blender_switch")) is None, "no switch until installed")
+  t.click(view::Role::Button, label=msg("plugins_blender_choose"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Blender(comma_app_state::BlenderFx::BlenderPick)), "Choose Blender… asks the system's picker")
+  let _ = m.dispatch(comma_app_state::AppAction::Blender(comma_app_state::BlenderAct::BlenderDone))
+  pbt_said(m, pbt_snap(2, enabled=false))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("plugins_blender_found_versions", args=[("versions", "4.2")])), "found, with its version")
+  t.click(view::Role::Button, label=msg("plugins_blender_open"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Blender(comma_app_state::BlenderFx::BlenderStart)), "Open Blender starts it")
+  t.dispose()
+}
+
+test "plugins blender: installed, the switch asks the host; on, the windows connected and the one to reload" {
+  let (m, fx, t) = pcg_page(pbt_catalog(true))
+  let _ = m.dispatch(comma_app_state::AppAction::Blender(comma_app_state::BlenderAct::BlenderSupported))
+  let win = comma_app_state::BlenderWindow::{ id: "a", version: "4.2.3", file: "/w/robot.blend", dirty: Some(true) }
+  pbt_said(m, pbt_snap(1, windows=[win, comma_app_state::BlenderWindow::{ ..win, id: "b", file: "", dirty: None }], waiting=1))
+  t.click(view::Role::Button, label=pcg_open("blender"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("plugins_blender_connected", args=[("count", "2"), ("formattedCount", "2")])), "connected: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "robot.blend") && shows(t, "4.2.3 · " + msg("plugins_blender_unsaved")) && shows(t, msg("plugins_blender_untitled")), "each window, its file and changes")
+  debug_assert(shows(t, msg("plugins_blender_waiting")) && shows(t, msg("plugins_blender_switch_note")), "Reload Scripts said, and whose switch it is")
+  t.click(view::Role::Switch, label=msg("plugins_blender_switch"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Blender(comma_app_state::BlenderFx::BlenderSwitch(false))), "the switch turned off asks the host")
+  let _ = m.dispatch(comma_app_state::AppAction::Blender(comma_app_state::BlenderAct::BlenderDone))
+  pbt_said(m, pbt_snap(2, enabled=false))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("plugins_blender_off")) && !shows(t, "robot.blend") && t.query(view::Role::Button, label=msg("plugins_blender_choose")) is None, "off: said, no windows, no actions")
+  t.dispose()
+}

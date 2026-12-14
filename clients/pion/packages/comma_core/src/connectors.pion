@@ -15,6 +15,7 @@
 // starts from nothing (`forget_connectors`), a closed lease drops what was under way (`close_connectors`).
 
 import "comma_protocol"
+import "comma_workspace"
 import "json"
 
 ///|
@@ -726,7 +727,7 @@ fn Core::on_conn_ws_cmd(self : Core, ws : String, cmd : ConnectorCmd) -> Unit {
 
 // `personalChannels`: a person's own workspace (also with no kind) and a guest's.
 fn personal(kind : String) -> Bool {
-  kind == "" || kind == "standard" || kind == "guest"
+  comma_workspace::workspace_grants(kind).personal_channels
 }
 
 // Telegram's or Linear's sign-in: the page the host opens, then the link followed until it lands.

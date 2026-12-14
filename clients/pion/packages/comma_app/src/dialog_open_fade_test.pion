@@ -1,0 +1,77 @@
+// Settings and New task come in as one group (SettingsDialog.tsx / Dialog.tsx `fade-in` on the Modal, a group's
+// opacity as CSS `opacity` is): on the frames just after they open (+16 ms, +32 ms) the card's ground is never seen
+// ahead of its words, so no whole white card shows while what it holds is still unseen (P1 A8, 33 ms of white shell);
+// the Tester's motion gate holds every frame to no words over words meanwhile.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn dof_moving(m : comma_app_state::AppModel) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+}
+
+// (how opaque `d` is seen: its own opacity times every group opacity bound to change that holds it)
+fn dof_seen(d : view::Drawn) -> Double {
+  let mut a = d.alpha
+  match ui::view_tree() {
+    Some(tree) => tree.group_alpha_bound_each(fn(id, ga) { if id == d.id || tree.holds(id, d.id) { a = a * ga } })
+    None => ()
+  }
+  a
+}
+
+// (the card: the largest ground of the popup's colour drawn now, and words `w` in it, each as seen)
+fn dof_card_and_words(t : ui::Tester, w : String) -> (Double, Double) {
+  let popup = comma_ui::colors().bg_popup_primary
+  let mut area = 0.0
+  let mut card = -1.0
+  let mut words = -1.0
+  for d in t.drawn() {
+    if d.ground == popup && d.w * d.h > area {
+      area = d.w * d.h
+      card = dof_seen(d)
+    }
+    if d.words == w && words < 0.0 {
+      words = dof_seen(d)
+    }
+  }
+  (card, words)
+}
+
+fn dof_check(t : ui::Tester, w : String, what : String) -> Unit {
+  let mut at = 0.0
+  for step in [16.0, 16.0] {
+    t.run_shown(step)
+    at = at + step
+    let (card, words) = dof_card_and_words(t, w)
+    debug_assert(card > 0.0 && card < 1.0, "\{what} +\{at} ms: the card fading in, not whole at once (\{card})")
+    debug_assert(words >= 0.0, "\{what} +\{at} ms: 「\{w}」 drawn in the card")
+    debug_assert((words - card).abs() < 1.0e-6, "\{what} +\{at} ms: words as seen as the card under them (card \{card}, words \{words}): never a white card ahead of its words")
+  }
+  t.run_shown(600.0)
+  let (card, words) = dof_card_and_words(t, w)
+  debug_assert(card == 1.0 && words == 1.0, "\{what} at rest: whole (card \{card}, words \{words})")
+}
+
+test "Settings comes in as one group: on its first frames its words are seen as its card is (no white shell)" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = dof_moving(m)
+  t.run_shown(600.0)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+  dof_check(t, msg("settings_theme"), "Settings")
+  t.dispose()
+}
+
+test "New task comes in as one group: on its first frames its words are seen as its card is (no white shell)" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = dof_moving(m)
+  t.run_shown(600.0)
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  dof_check(t, msg("station_task_new"), "New task")
+  t.dispose()
+}

@@ -9,58 +9,62 @@ version = "0.1.0"
 license = "UNLICENSED"
 
 [dependencies]
-comma_protocol = { path = "../comma_protocol" }
-comma_core = { path = "../comma_core" }
-comma_store = { path = "../comma_store" }
-comma_net = { path = "../comma_net" }
-comma_tls = { path = "../comma_tls" }
-comma_tokens = { path = "../comma_tokens" }
-comma_icons = { path = "../comma_icons" }
-comma_i18n = { path = "../comma_i18n" }
-comma_ui = { path = "../comma_ui" }
-comma_app_state = { path = "../comma_app_state" }
-comma_app = { path = "../comma_app" }
-comma_bridge = { path = "../comma_bridge" }
-comma_host = { path = "../comma_host" }
-comma_mesh = { path = "../comma_mesh" }
-json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.2", subdir = "packages/base64" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.1", subdir = "packages/crypto" }
+url = { workspace = true }
+comma_protocol = { workspace = true }
+comma_core = { workspace = true }
+comma_store = { workspace = true }
+comma_net = { workspace = true }
+comma_tls = { workspace = true }
+comma_tokens = { workspace = true }
+comma_icons = { workspace = true }
+comma_i18n = { workspace = true }
+comma_ui = { workspace = true }
+comma_app_state = { workspace = true }
+comma_app = { workspace = true }
+comma_bridge = { workspace = true }
+comma_host = { workspace = true }
+comma_mesh = { workspace = true }
+json = { workspace = true }
+base64 = { workspace = true }
+crypto = { workspace = true }
 # (a Velopack package read as the zip it is, before the inheriting build lets Velopack near its install: src/velopack.pion;
 # the workspace's pin of it)
-ooxml_zip = { package = "zip", git = "https://github.com/AFK-surf/pion-packages.git", tag = "zip-v0.1.2", subdir = "packages/zip" }
-psl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "psl-v0.1.0", subdir = "packages/psl" }
+ooxml_zip = { workspace = true }
+psl = { workspace = true }
 # (usage analytics' event and anonymous ids: UUIDv7, design v3.1 §3.4)
-uuid = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "uuid-v0.1.1", subdir = "packages/uuid" }
+uuid = { workspace = true }
 # Pion's std/proc: the nearby helpers (OpenDropKit, dns-sd, curl) run with their output read as it comes
 # (nearby_io.pion), and `synch` with `keep_tree_on_close` so the daemon it starts outlives it on Windows
 # (synchronicity.pion; AFK-surf/pion#639).
-proc = { git = "https://github.com/AFK-surf/pion.git", rev = "5ce344985b67f6bfa312951ac6c9618674e11ed7", subdir = "std/proc" }
-# AFK-surf/invar at the workspace's pin (clients/pion/pion.toml): comma_ui is built on it, so one rev for both.
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/signals" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/view" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/ui" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/hostapi" }
-host = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/host" }
-film = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/film" }
-updater = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/updater" }
-utf16 = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/utf16" }
+proc = { workspace = true }
+signals = { workspace = true }
+view = { workspace = true }
+ui = { workspace = true }
+# (the screen's pointer drawn over a remote screen's picture: remote_screen.pion)
+ui_svg = { workspace = true }
+hostapi = { workspace = true }
+host = { workspace = true }
+film = { workspace = true }
+updater = { workspace = true }
+utf16 = { workspace = true }
 
+# A Comma device's Bluetooth setup (native/darwin/bluetooth_mac.m, CoreBluetooth; native/bluetooth_stub.c elsewhere).
 # The microphone (native/audio_*.c, audio_host.pion): each system's own capture API, nothing of ours beside it; the
-# system's preferred languages (native/locale_*.c, os.pion); the applications that open a file (native/open_with.c,
+# system's randomness, location, calendar and sleep guard (native/locale_*.c, os.pion; its preferred languages are
+# hostapi::preferred_languages); the applications that open a file (native/open_with.c,
 # open_with.pion: Launch Services, GIO loaded at run time, the shell's handlers).
 [link.macos]
-c_sources = ["native/audio_mac.c", "native/locale_mac.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c", "native/point_mac.m"]
-frameworks = ["Foundation", "Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit", "AudioToolbox", "CoreAudio", "CoreServices", "ApplicationServices"]
+c_sources = ["native/audio_mac.c", "native/locale_mac.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c", "native/point_mac.m", "native/darwin/bluetooth_mac.m"]
+frameworks = ["Foundation", "Cocoa", "CoreBluetooth", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit", "AudioToolbox", "CoreAudio", "CoreServices", "ApplicationServices"]
 
 # Linux: PulseAudio's simple API, loaded at run time (dlopen): the program needs no audio library to start.
 [link.linux]
-c_sources = ["native/audio_linux.c", "native/locale_linux.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c", "native/point_stub.c"]
+c_sources = ["native/audio_linux.c", "native/locale_linux.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c", "native/point_stub.c", "native/bluetooth_stub.c"]
 
 # Windows (pionc driving clang for x86_64-pc-windows-msvc, PION_WIN_ABI=msvc, as Invar's host needs): a windowed
 # program (no console) with the app icon and the host's settings as resources (assets/comma.rc).
 [link.windows]
 rc_sources = ["assets/comma.rc"]
-c_sources = ["native/audio_win.c", "native/locale_win.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c", "native/point_stub.c"]
+c_sources = ["native/audio_win.c", "native/locale_win.c", "native/browser_import_native.c", "native/user_home.c", "native/open_with.c", "native/velopack.c", "native/host_data.c", "native/point_stub.c", "native/bluetooth_stub.c"]
 libs = ["winmm", "advapi32", "ole32", "shell32", "shlwapi", "uuid"]
 flags = ["-mwindows"]

@@ -486,8 +486,7 @@ defmodule SalixAgent.ExternalToolCallTest do
              "parameters" => %{
                "content" => "Task command",
                "own_work" => "Router own work flag",
-               "source_message_id" => "Human source selector",
-               "triage_delegation_ref" => "Triage handoff selector"
+               "source_message_id" => "Human source selector"
              }
            }
          ]
@@ -506,31 +505,14 @@ defmodule SalixAgent.ExternalToolCallTest do
     end
   end
 
-  test "mixed CMFT Router turn with overwritten token allows triage_delegation_ref and own_work while blocking forged, unsigned, and truncated bypasses",
+  test "mixed CMFT Router turn with overwritten token allows signed human source and own_work while blocking unsigned human impersonation",
        %{agent_id: agent_id} do
     {:ok, agent} = SalixAgent.AgentControl.get_record(agent_id)
     group_id = agent["group_id"]
 
-    triage_ref = "triage-delegation:ob-mixed-1:0"
     schedule_id = "schedule:sch_brief:1700000000"
     human_1_id = "slack:C_EARLY:1700000000.000100"
     human_id = "slack:C_LATER:1700000001.000100"
-
-    triage_origin = %{
-      "source_actor_type" => "provider_system",
-      "provider" => "slack",
-      "source_message_id" => triage_ref,
-      "agent_group_id" => group_id,
-      "triage_delegation" => %{
-        "schema" => "comma.triage-delegation-origin.v1",
-        "namespace_key" => "triage-mixed",
-        "obligation_id" => "ob-mixed-1",
-        "index" => 0,
-        "request_id" => triage_ref,
-        "router_agent_id" => agent_id,
-        "group_id" => group_id
-      }
-    }
 
     human_1_origin =
       origin(human_1_id, "T_EARLY")
@@ -541,7 +523,6 @@ defmodule SalixAgent.ExternalToolCallTest do
       |> Map.put("agent_group_id", group_id)
 
     stage(agent_id, schedule_id, nil, origin: nil)
-    stage(agent_id, triage_ref, nil, origin: triage_origin)
     stage(agent_id, human_1_id, "T_EARLY", origin: human_1_origin)
     stage(agent_id, human_id, "T_LATER", origin: human_origin)
 
@@ -565,37 +546,12 @@ defmodule SalixAgent.ExternalToolCallTest do
     # Active MCP token only signs `human_id` (the newest dispatch), while `_meta` carries the batch.
     mixed_opts = [
       role: "router",
-      source_message_ids: [schedule_id, triage_ref, human_1_id, human_id],
+      source_message_ids: [schedule_id, human_1_id, human_id],
       requester_source_message_ids: [human_id],
       origins: %{human_id => human_origin}
     ]
 
-    assert {:ok, %{error: false, content: triage_content}} =
-             ExternalToolCall.execute(
-               agent_id,
-               @session,
-               "im_api.internal.task.create",
-               %{
-                 "connect_id" => "internal",
-                 "content" => "Investigate TD07",
-                 "triage_delegation_ref" => triage_ref
-               },
-               mixed_opts
-             )
-
-    assert triage_content =~ "cnv_mixed_turn"
-    assert_received {:mixed_turn_task_create, triage_args}
-    assert triage_args["tool_context"]["acting"]["kind"] == "source"
-    assert triage_args["tool_context"]["acting"]["origin"] == triage_origin
-    batch_ids = [schedule_id, triage_ref, human_1_id, human_id]
-
-    assert triage_args["tool_context"]["trusted_origins"] == [triage_origin]
-    assert triage_args["tool_context"]["source_message_ids"] == [triage_ref]
-    assert triage_args["tool_context"]["activation_source_message_ids"] == batch_ids
-    refute Map.has_key?(triage_args["tool_context"], "reply_origin")
-
-    # Selecting the signed human source in the same mixed batch strips triage_ref
-    # from authorization `source_message_ids` while keeping activation correlation.
+    # Selecting the signed human source in the mixed batch succeeds.
     assert {:ok, %{error: false, content: human_content}} =
              ExternalToolCall.execute(
                agent_id,
@@ -614,7 +570,6 @@ defmodule SalixAgent.ExternalToolCallTest do
     assert human_args["tool_context"]["acting"]["kind"] == "person"
     assert human_args["tool_context"]["source_message_ids"] == [human_id]
     assert human_args["tool_context"]["trusted_origins"] == [human_origin]
-    assert triage_ref in human_args["tool_context"]["activation_source_message_ids"]
 
     # Unsigned human source in the same batch cannot be impersonated.
     assert {:ok, %{error: true, error_class: "task_source_invalid"}} =
@@ -632,7 +587,7 @@ defmodule SalixAgent.ExternalToolCallTest do
 
     refute_received {:mixed_turn_task_create, _}
 
-    # Scheduled own_work Task in the same mixed batch strips Triage provenance.
+    # Scheduled own_work Task in the same mixed batch clears person provenance.
     assert {:ok, %{error: false, content: own_work_content}} =
              ExternalToolCall.execute(
                agent_id,
@@ -646,128 +601,6 @@ defmodule SalixAgent.ExternalToolCallTest do
     assert_received {:mixed_turn_task_create, own_work_args}
     assert own_work_args["tool_context"]["person_source_superseded"] == true
     assert own_work_args["tool_context"]["acting"] == %{"kind" => "none"}
-    refute triage_ref in List.wrap(own_work_args["tool_context"]["source_message_ids"])
     assert List.wrap(own_work_args["tool_context"]["trusted_origins"]) == []
-
-    # Truncated source_message_ids fail closed on mixed-turn own_work.
-    assert {:ok, %{error: true, error_class: "triage_delegation_ref_required"}} =
-             ExternalToolCall.execute(
-               agent_id,
-               @session,
-               "im_api.internal.task.create",
-               %{
-                 "connect_id" => "internal",
-                 "content" => "Truncated own_work",
-                 "own_work" => true
-               },
-               Keyword.put(mixed_opts, :source_message_ids_truncated, true)
-             )
-
-    refute_received {:mixed_turn_task_create, _}
-
-    # Forged triage ref never reaches the provider.
-    assert {:ok, %{error: true, error_class: "triage_delegation_ref_unknown"}} =
-             ExternalToolCall.execute(
-               agent_id,
-               @session,
-               "im_api.internal.task.create",
-               %{
-                 "connect_id" => "internal",
-                 "content" => "Forged",
-                 "triage_delegation_ref" => "triage-delegation:ob-never-delivered:0"
-               },
-               mixed_opts
-             )
-
-    refute_received {:mixed_turn_task_create, _}
-
-    # Pure Triage batch with a forged non-dedupe schedule id still blocks own_work.
-    assert {:ok, %{error: true, error_class: "triage_delegation_ref_required"}} =
-             ExternalToolCall.execute(
-               agent_id,
-               @session,
-               "im_api.internal.task.create",
-               %{"connect_id" => "internal", "content" => "Bypass attempt", "own_work" => true},
-               role: "router",
-               source_message_ids: [triage_ref, "schedule:never_delivered:1"],
-               requester_source_message_ids: [triage_ref],
-               origins: %{triage_ref => triage_origin}
-             )
-
-    refute_received {:mixed_turn_task_create, _}
-
-    # A Triage-only batch does not point at own_work, which it would refuse.
-    assert {:ok,
-            %{error: true, error_class: "triage_delegation_ref_required", content: triage_only}} =
-             ExternalToolCall.execute(
-               agent_id,
-               @session,
-               "im_api.internal.task.create",
-               %{"connect_id" => "internal", "content" => "No source"},
-               role: "router",
-               source_message_ids: [triage_ref],
-               requester_source_message_ids: [triage_ref],
-               origins: %{triage_ref => triage_origin}
-             )
-
-    refute triage_only =~ "own_work"
-
-    # A scheduled duty beside a Triage handoff, with no person: a Task that
-    # names no source is refused, and the refusal names the path that admits it.
-    schedule_beside_triage = [
-      role: "router",
-      source_message_ids: [schedule_id, triage_ref],
-      requester_source_message_ids: [triage_ref],
-      origins: %{triage_ref => triage_origin}
-    ]
-
-    assert {:ok, %{error: true, error_class: "triage_delegation_ref_required", content: refusal}} =
-             ExternalToolCall.execute(
-               agent_id,
-               @session,
-               "im_api.internal.task.create",
-               %{"connect_id" => "internal", "content" => "PR merge brief"},
-               schedule_beside_triage
-             )
-
-    assert refusal =~ "own_work: true"
-    refute_received {:mixed_turn_task_create, _}
-
-    assert {:ok, %{error: false}} =
-             ExternalToolCall.execute(
-               agent_id,
-               @session,
-               "im_api.internal.task.create",
-               %{"connect_id" => "internal", "content" => "PR merge brief", "own_work" => true},
-               schedule_beside_triage
-             )
-
-    assert_received {:mixed_turn_task_create, _}
-
-    # A proactive_handoff in the same batch still blocks own_work.
-    proactive_id = "proactive:hand_1"
-
-    proactive_origin = %{
-      "provider" => "internal",
-      "source_actor_type" => "system",
-      "source_message_id" => proactive_id,
-      "proactive_handoff" => true
-    }
-
-    stage(agent_id, proactive_id, nil, origin: proactive_origin)
-
-    assert {:ok, %{error: true, error_class: "triage_delegation_ref_required"}} =
-             ExternalToolCall.execute(
-               agent_id,
-               @session,
-               "im_api.internal.task.create",
-               %{"connect_id" => "internal", "content" => "Proactive bypass", "own_work" => true},
-               role: "router",
-               source_message_ids: [schedule_id, triage_ref, proactive_id],
-               requester_source_message_ids: [human_id],
-               origins: %{human_id => human_origin}
-             )
-
-    refute_received {:mixed_turn_task_create, _}
   end
 end

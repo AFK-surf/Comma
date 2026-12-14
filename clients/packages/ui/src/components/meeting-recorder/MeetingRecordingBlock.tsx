@@ -1,5 +1,5 @@
 import { useCommaMessages } from "@comma/i18n/react";
-import { Button } from "../Button";
+import { Button, CloseButton } from "../Button";
 import { meetingWaveformLevel } from "./waveformLevel";
 import {
   ExclamationTriangleIcon,
@@ -8,7 +8,6 @@ import {
   PlayIcon,
   ReloadIcon,
   StopIcon,
-  XIcon,
 } from "../icons";
 import { CommaMark } from "../login/BrandMarks";
 import { AiInputVoiceWaveform } from "../ai-input/voice/AiInputVoiceWaveform";
@@ -120,14 +119,10 @@ export function MeetingRecordingBlock({
             {title}
           </span>
           {onDismiss && (
-            <Button
-              size="xs"
-              hierarchy="tertiary-gray"
-              iconOnly
-              iconLeading={<XIcon />}
-              className="size-6 shrink-0 rounded-sm [&_.comma-icon-slot]:size-3.5"
+            <CloseButton
               aria-label={m.ui_meeting_recorder_block_dismiss()}
               onPress={onDismiss}
+              size="md"
             />
           )}
         </div>

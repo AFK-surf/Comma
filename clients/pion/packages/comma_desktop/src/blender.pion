@@ -1,0 +1,265 @@
+// Where Blender is and how Comma's bridge script (the Electron app's `comma_bridge.py`) gets into each version's user
+// `scripts/startup` folder, loaded at start and on Reload Scripts with no add-on preference (install.ts).
+
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+import "hostapi"
+import "proc"
+
+/// The first line of every script Comma writes; uninstall removes only files that start with it.
+pub let BLENDER_SCRIPT_MARK : String = "# Comma's bridge in Blender."
+
+/// Where Blender's files are for this OS user: the home, Windows' `APPDATA` and program folders, `XDG_CONFIG_HOME`.
+pub struct BlenderPlace {
+  pub os : DesktopOs
+  pub home : String
+  pub appdata : String
+  pub program_files : Array[String]
+  pub xdg : String
+}
+
+/// This computer's place, from its variables.
+pub fn blender_place_of(w : World, os : DesktopOs, home : String) -> BlenderPlace {
+  let env = fn(k : String) -> String { env_get(w, k).unwrap_or("") }
+  let pf : Array[String] = []
+  for k in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] { if env(k) != "" && !pf.contains(env(k)) { pf.push(env(k)) } }
+  BlenderPlace::{ os, home, appdata: env("APPDATA"), program_files: pf, xdg: env("XDG_CONFIG_HOME") }
+}
+
+/// `a` and `b` joined by the system's separator.
+pub fn bl_join(os : DesktopOs, a : String, b : String) -> String { a + (if os == DesktopOs::Windows { "\\" } else { "/" }) + b }
+
+/// Blender's per-user folder, holding one folder per version (`userRoot`).
+pub fn blender_user_root(p : BlenderPlace) -> String {
+  match p.os {
+    DesktopOs::MacOS => p.home + "/Library/Application Support/Blender"
+    DesktopOs::Windows => (if p.appdata != "" { p.appdata } else { p.home + "\\AppData\\Roaming" }) + "\\Blender Foundation\\Blender"
+    _ => (if p.xdg != "" { p.xdg } else { p.home + "/.config" }) + "/blender"
+  }
+}
+
+/// Where the script goes for `version`.
+pub fn blender_script_path(p : BlenderPlace, version : String) -> String {
+  let j = fn(a : String, b : String) { bl_join(p.os, a, b) }
+  j(j(j(j(blender_user_root(p), version), "scripts"), "startup"), "comma_bridge.py")
+}
+
+/// "4.2" of "4.2.3 LTS" (`majorMinor`), "" when it starts otherwise.
+pub fn blender_major_minor(v : String) -> String {
+  let mut i = 0
+  let mut dot = -1
+  while i < v.length() && ((v.code_unit_at(i) >= 0x30 && v.code_unit_at(i) <= 0x39) || (v.code_unit_at(i) == 0x2E && dot < 0 && i > 0)) {
+    if v.code_unit_at(i) == 0x2E { dot = i }
+    i = i + 1
+  }
+  if dot > 0 && i > dot + 1 { v.slice(0, i).to_string() } else { "" }
+}
+// (the first `X.Y` after `after` in `s`)
+fn bl_version_after(s : String, after : String) -> String {
+  let at = s.index_of(after)
+  if at < 0 { "" } else { blender_major_minor(s.slice(at + after.length(), s.length()).to_string()) }
+}
+
+/// The Blenders installed in the usual places (`findInstalls`).
+pub fn blender_find_installs(w : World, p : BlenderPlace) -> Array[comma_app_state::BlenderInstall] {
+  let found : Array[comma_app_state::BlenderInstall] = []
+  let add = fn(path : String, version : String) { found.push(comma_app_state::BlenderInstall::{ path, version }) }
+  if p.os == DesktopOs::MacOS {
+    for dir in ["/Applications", p.home + "/Applications"] {
+      for name in fs_list_dir(w, dir) {
+        let lower = comma_protocol::ascii_lower(name)
+        if lower.starts_with("blender") && lower.ends_with(".app") {
+          let plist = fs_read(w, dir + "/" + name + "/Contents/Info.plist").unwrap_or("")
+          let key = plist.index_of("<key>CFBundleShortVersionString</key>")
+          add(dir + "/" + name + "/Contents/MacOS/Blender", if key < 0 { "" } else { bl_version_after(plist.slice(key, plist.length()).to_string(), "<string>") })
+        }
+      }
+    }
+  } else if p.os == DesktopOs::Windows {
+    for root in p.program_files {
+      for name in fs_list_dir(w, root + "\\Blender Foundation") {
+        let exe = root + "\\Blender Foundation\\" + name + "\\blender.exe"
+        // (its folder's first `X.Y`: "Blender 4.2", "blender-4.2.3")
+        let mut v = ""
+        for i in 0..<name.length() { if v == "" && (i == 0 || !(name.code_unit_at(i - 1) >= 0x30 && name.code_unit_at(i - 1) <= 0x39)) { v = blender_major_minor(name.slice(i, name.length()).to_string()) } }
+        if fs_exists(w, exe) { add(exe, v) }
+      }
+      if fs_exists(w, root + "\\Steam\\steamapps\\common\\Blender\\blender.exe") { add(root + "\\Steam\\steamapps\\common\\Blender\\blender.exe", "") }
+    }
+  }
+  found
+}
+
+/// What `argv` writes, once it has ended well within `ms` ("" otherwise: it could not start, it failed, or it was
+/// stopped). Never started once `stop` is set; stopped at once, killed, when `stop` is set or its time is up. Its output
+/// ending is not its end: it is waited for, still stoppable.
+pub fn blender_run(w : World, argv : Array[String], ms : Int64, stop : AtomicInt) -> String {
+  if stop.load() != 0 { return "" }
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), stdin: proc::Stdio::Null, stdout: proc::Stdio::Pipe, stderr: proc::Stdio::Null }
+  let ch = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(_) => return ""
+  }
+  let until = clock_now_ms(w) + ms
+  let out = StringBuilder::new()
+  let mut reading = true
+  let mut ended : Option[proc::ExitStatus] = None
+  while ended is None && stop.load() == 0 && clock_now_ms(w) < until {
+    if reading {
+      match proc::child_read_stdout_timeout(w, ch, 65536, 100) {
+        Ok(proc::ReadChunk::Data(b)) => out.write_string(b.to_string())
+        Ok(proc::ReadChunk::Timeout) => ()
+        Ok(proc::ReadChunk::Eof) => reading = false
+        // (a read that failed is no end: killed below, nothing taken)
+        Err(_) => break
+      }
+    } else {
+      match proc::child_wait_timeout(w, ch, 100) {
+        Ok(Some(st)) => ended = Some(st)
+        Ok(None) => ()
+        Err(_) => break
+      }
+    }
+  }
+  if ended is None {
+    let _ = proc::child_signal_tree(w, ch, 9)
+    let _ = proc::child_wait_timeout(w, ch, 1000)
+  }
+  proc::child_close(w, ch)
+  match ended {
+    Some(st) if st.success() => out.to_string()
+    _ => ""
+  }
+}
+
+/// The version a Blender's `--version` said ("" none).
+pub fn blender_version_said(text : String) -> String {
+  bl_version_after(text, "Blender ")
+}
+
+/// The version folders in Blender's user folder, sorted.
+pub fn blender_user_versions(w : World, p : BlenderPlace) -> Array[String] {
+  let out : Array[String] = []
+  for n in fs_list_dir(w, blender_user_root(p)) { if n != "" && blender_major_minor(n) == n { out.push(n) } }
+  out
+}
+
+/// The versions to install into: every user folder `there` and every installed Blender's (`targetVersions`).
+pub fn blender_target_versions(there : Array[String], installs : Array[comma_app_state::BlenderInstall], version_of : (String) -> String) -> Array[String] {
+  let out = there.copy()
+  for x in installs { let v = if x.version != "" { x.version } else { version_of(x.path) }; if v != "" && !out.contains(v) { out.push(v) } }
+  out.sort()
+  out
+}
+
+/// The bridge script pointing at the bridge file (`renderScript`).
+pub fn blender_render_script(template : String, bridge_file : String) -> String {
+  template.replace("\"__COMMA_BRIDGE_FILE__\"", comma_protocol::encode(json::Json::str(bridge_file)))
+}
+
+// (`text` put at `path` whole: written beside it, then renamed over it, so a write that fails (a full disk) never cuts
+// what was there short; what it left beside it removed)
+fn bl_put(w : World, path : String, text : String) -> Bool {
+  let staged = path + ".comma.tmp"
+  if fs_write(w, staged, text) is Ok(_) && fs_rename(w, staged, path) { return true }
+  let _ = fs_remove(w, staged)
+  false
+}
+
+/// Writes `script` for each version (staged, then renamed over), all or none. Every version's file as it was is read
+/// first (one that cannot be read: nothing is written); when one cannot be written, those written are put back from
+/// these. The files as they were, to put back later (`blender_restore_scripts`), or None when nothing changed.
+pub fn blender_install_scripts(w : World, p : BlenderPlace, versions : Array[String], script : String) -> Option[Array[(String, Option[String])]] {
+  let before : Array[(String, Option[String])] = []
+  for v in versions {
+    let path = blender_script_path(p, v)
+    match fs_read_if_exists(w, path) {
+      Ok(x) => before.push((path, x))
+      Err(_) => return None
+    }
+  }
+  let written : Array[(String, Option[String])] = []
+  for x in before {
+    let _ = fs_mkdir_p(w, parent_of_path(x.0))
+    if bl_put(w, x.0, script) {
+      written.push(x)
+    } else {
+      if !blender_restore_scripts(w, written) { hostapi::log("blender: a script could not be put back after an install failed") }
+      return None
+    }
+  }
+  Some(before)
+}
+
+/// The scripts put back as they were (`blender_install_scripts`' files): whether each one is.
+pub fn blender_restore_scripts(w : World, before : Array[(String, Option[String])]) -> Bool {
+  let mut ok = true
+  for x in before {
+    let back = match x.1 {
+      Some(text) => bl_put(w, x.0, text) && (match fs_read(w, x.0) { Ok(t) => t == text; Err(_) => false })
+      None => { let _ = fs_remove(w, x.0); !fs_exists(w, x.0) }
+    }
+    ok = ok && back
+  }
+  ok
+}
+
+/// The versions whose user folder holds Comma's script (`installedVersions`).
+pub fn blender_installed_versions(w : World, p : BlenderPlace) -> Array[String] {
+  let out : Array[String] = []
+  for v in blender_user_versions(w, p) { if fs_read(w, blender_script_path(p, v)).unwrap_or("").starts_with(BLENDER_SCRIPT_MARK) { out.push(v) } }
+  out
+}
+
+/// Removes Comma's script from every version, and Blender's compiled copy of it; leaves any other file alone.
+pub fn blender_remove_scripts(w : World, p : BlenderPlace) -> Unit {
+  for v in blender_installed_versions(w, p) {
+    let script = blender_script_path(p, v)
+    let _ = fs_remove(w, script)
+    let cache = bl_join(p.os, parent_of_path(script), "__pycache__")
+    for name in fs_list_dir(w, cache) { if name.starts_with("comma_bridge.") { let _ = fs_remove(w, bl_join(p.os, cache, name)) } }
+  }
+}
+
+/// The executable inside what the person picked: the file itself, or a macOS app's binary; "" when it is no Blender.
+pub fn blender_executable(picked : String) -> String {
+  if comma_protocol::ascii_lower(picked).ends_with(".app") { return picked + "/Contents/MacOS/Blender" }
+  let mut at = picked.length()
+  while at > 0 && picked.code_unit_at(at - 1) != 0x2F && picked.code_unit_at(at - 1) != 0x5C { at = at - 1 }
+  let name = comma_protocol::ascii_lower(picked.slice(at, picked.length()).to_string())
+  if name == "blender" || name == "blender.exe" { picked } else { "" }
+}
+
+/// A connected window as `session` lists it (`#describe`).
+pub fn blender_window_json(x : comma_app_state::BlenderWindow) -> json::Json {
+  let pairs = [("id", json::Json::str(x.id)), ("version", json::Json::str(x.version))]
+  if x.file != "" { pairs.push(("file", json::Json::str(x.file))) }
+  match x.dirty {
+    Some(d) => pairs.push(("dirty", json::Json::bool(d)))
+    None => ()
+  }
+  json::Json::obj(pairs)
+}
+
+/// A snapshot as the Blender thread tells it (`BlenderSnapshot`'s JSON) and as the render thread reads it back.
+pub fn blender_snapshot_json(s : comma_app_state::BlenderSnapshot) -> json::Json {
+  let installs : Array[json::Json] = []
+  for x in s.installs { installs.push(json::Json::obj([("path", json::Json::str(x.path)), ("version", json::Json::str(x.version))])) }
+  let wins : Array[json::Json] = []
+  for x in s.instances { wins.push(blender_window_json(x)) }
+  let versions : Array[json::Json] = []
+  for v in s.versions { versions.push(json::Json::str(v)) }
+  json::Json::obj([("revision", json::Json::int(s.revision.to_int64())), ("enabled", json::Json::bool(s.enabled)), ("installs", json::Json::arr(installs)), ("versions", json::Json::arr(versions)), ("instances", json::Json::arr(wins)), ("waiting", json::Json::int(s.waiting.to_int64()))])
+}
+
+pub fn blender_snapshot_of(text : String) -> Option[comma_app_state::BlenderSnapshot] {
+  let v = match json::parse(text) { Ok(x) => x; Err(_) => return None }
+  let installs : Array[comma_app_state::BlenderInstall] = []
+  for x in v.get_array("installs").unwrap_or([]) { installs.push(comma_app_state::BlenderInstall::{ path: x.get_str("path").unwrap_or(""), version: x.get_str("version").unwrap_or("") }) }
+  let wins : Array[comma_app_state::BlenderWindow] = []
+  for x in v.get_array("instances").unwrap_or([]) { wins.push(comma_app_state::BlenderWindow::{ id: x.get_str("id").unwrap_or(""), version: x.get_str("version").unwrap_or(""), file: x.get_str("file").unwrap_or(""), dirty: x.get_bool("dirty") }) }
+  let versions : Array[String] = []
+  for x in v.get_array("versions").unwrap_or([]) { versions.push(x.as_str().unwrap_or("")) }
+  Some(comma_app_state::BlenderSnapshot::{ revision: v.get_i64("revision").unwrap_or(0L).to_int(), enabled: v.get_bool("enabled") == Some(true), installs, versions, instances: wins, waiting: v.get_i64("waiting").unwrap_or(0L).to_int() })
+}

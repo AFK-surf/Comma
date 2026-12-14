@@ -1,0 +1,10 @@
+// DriveRoute.tsx's Keep Offline toasts: one file by its name, several by their count, a refusal in the node's words.
+
+test "Keep Offline toasts: one file named, several counted, a refusal said with the node's words" {
+  let (s1, d1) = kept_offline_words(true, ["brief.md"], "")
+  debug_assert(s1 == "drive_keep_offline_on_title" && d1 == comma_app::msg("drive_keep_offline_on_description", args=[("name", "brief.md")]), "one kept")
+  let (s2, d2) = kept_offline_words(false, ["a.md", "b.md"], "")
+  debug_assert(s2 == "drive_keep_offline_off_title" && d2 == comma_app::msg("drive_keep_offline_off_many", args=[("count", "2")]), "several let go")
+  let (s3, d3) = kept_offline_words(true, [], "pin: not reachable")
+  debug_assert(s3 == "drive_keep_offline_failed_title" && d3 == "pin: not reachable", "refused")
+}

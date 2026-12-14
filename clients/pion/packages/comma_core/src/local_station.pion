@@ -5,6 +5,7 @@
 // And `SendLocalFiles` (`chat/http.ts:551-597`) for sending registered `lfi1_` local-file snapshots in chat.
 
 import "comma_protocol"
+import "comma_workspace"
 import "json"
 
 pub enum HostRpcCmd {
@@ -70,7 +71,7 @@ pub fn Core::session_id(self : Core) -> String {
 pub fn Core::workspace_local_drive(self : Core, ws : String) -> Bool {
   // (the kinds of the listed workspaces: one not listed has none)
   match self.ws_meta.get(ws) {
-    Some((k, _, _)) => k == "" || k == "standard"
+    Some((k, _, _)) => comma_workspace::workspace_grants(k).local_drive
     None => false
   }
 }

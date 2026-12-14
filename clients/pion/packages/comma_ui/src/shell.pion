@@ -675,9 +675,10 @@ fn inline_runs(inl : Array[markdown::Inline], out : Array[text::Run], weight : I
       markdown::Inline::Link(href, _title, xs) => {
         let inner : Array[text::Run] = []
         inline_runs(xs, inner, comma_tokens::weight_medium, italic, strike)
+        // (underlined, as `.markdown-stream .markdown-stream-link` is: ui styles.css)
         for r in inner {
           let linked = text::link(r.text, href)
-          out.push(text::Run::{ ..r, link: linked.link })
+          out.push(text::Run::{ ..r, link: linked.link, underline: true })
         }
       }
       markdown::Inline::Image(_url, _title, alt) => inline_runs(alt, out, weight, italic, strike)

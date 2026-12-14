@@ -96,13 +96,14 @@ defmodule SalixIM.GroupTriageTest do
     end
   end
 
-  # An AI colleague on probation.
+  # An AI colleague as a CFT node of an earlier release (with a probation)
+  # still answers during a rollout.
   defmodule LeadVoice do
     @moduledoc false
     def triage_voice(_group_id), do: {:ok, :lead}
   end
 
-  # A confirmed AI colleague.
+  # An AI colleague.
   defmodule OperatorVoice do
     @moduledoc false
     def triage_voice(_group_id), do: {:ok, :operator}
@@ -650,7 +651,7 @@ defmodule SalixIM.GroupTriageTest do
       at = Integer.to_string(SystemsClock.system_time(:millisecond))
       decide(fn _request, _identity -> {:ok, %{"kind" => "wake"}} end)
 
-      # On probation, in a chat without outside members.
+      # From a CFT node of an earlier release, in a chat without outside members.
       inside = colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
       deliver(@provider, connect, envelope("om_lead", thread: "omt_lead", at: at))
 
@@ -668,7 +669,6 @@ defmodule SalixIM.GroupTriageTest do
       assert %{"message_id" => "om_lead", "chat_id" => @chat} = metadata
       assert content =~ "(target message: om_lead)"
       assert content =~ "- om_lead someone (ou_alice): 部署失败了，谁知道原因？"
-      assert content =~ "you are currently on probation"
       refute content =~ "outside the organization"
       refute content =~ "Post"
 
@@ -883,31 +883,35 @@ defmodule SalixIM.GroupTriageTest do
     assert byte_size(messages) <= 8_000
   end
 
-  test "the probation fact in a wake-up is the one read at the hand-off, not at the start",
+  # During a rollout a CFT node of an earlier release may answer `:lead` (an
+  # AI colleague it still reads as on probation), at the start or at the
+  # hand-off: the Router hears the same wake-up as from `:operator`.
+  test "a wake-up is the same whether a CFT node answers :lead or :operator",
        %{connects: connects} do
     connect = connects["lark"]
     at = Integer.to_string(SystemsClock.system_time(:millisecond))
     inside = colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
     decide(fn _request, _identity -> {:ok, %{"kind" => "wake"}} end)
 
-    for {turn, on_probation?} <- [{[:operator, :lead], true}, {[:lead, :operator], false}] do
-      voices(turn)
-      name = Enum.map_join(turn, "_", &Atom.to_string/1)
-      deliver("lark", connect, envelope("om_#{name}", thread: "omt_#{name}", at: at))
+    contents =
+      for turn <- [[:operator, :operator], [:operator, :lead], [:lead, :operator], [:lead, :lead]] do
+        voices(turn)
+        name = Enum.map_join(turn, "_", &Atom.to_string/1)
+        deliver("lark", connect, envelope("om_#{name}", thread: "omt_#{name}", at: at))
 
-      assert [{id, "applied"}] =
-               run(
-                 voice_port: TurningVoice,
-                 provider_call: inside,
-                 router_handoff: colleague_handoff()
-               )
+        assert [{id, "applied"}] =
+                 run(
+                   voice_port: TurningVoice,
+                   provider_call: inside,
+                   router_handoff: colleague_handoff()
+                 )
 
-      assert row(id) == ["applied", "delegate", "operator_wake"]
-      assert_received {:router_handoff, _group, content, _metadata, _source, [assigned: false]}
+        assert row(id) == ["applied", "delegate", "operator_wake"]
+        assert_received {:router_handoff, _group, content, _metadata, _source, [assigned: false]}
+        String.replace(content, name, "voice")
+      end
 
-      assert content =~ "Status from CFT at handoff: you are currently on probation" ==
-               on_probation?
-    end
+    assert [_one] = Enum.uniq(contents)
   end
 
   test "a target message too long alone is cut and marked, and the wake-up stays within 8,000 bytes",
@@ -1635,7 +1639,7 @@ defmodule SalixIM.GroupTriageTest do
         end
       end
 
-      start = DateTime.from_unix!(now + 5_000, :millisecond)
+      start = DateTime.from_unix!(now + 9_000, :millisecond)
 
       assert length(run(task_delegator: ThreadDelegator, investigation_reader: read, now: start)) ==
                3
@@ -2566,6 +2570,266 @@ defmodule SalixIM.GroupTriageTest do
         refute_received {:router_handoff, _, _, _, _, _}
         assert Platform.writes() == []
       end
+    end
+  end
+
+  describe "Stage-1 intake pre-gate across :triage, :operator, :router, external, and :paused" do
+    test "silences :triage, :operator, and :router without calling evaluator or router_handoff, and fails open on :investigate or raise",
+         %{connects: connects} do
+      owner = SystemsRuntime.Proc.self()
+      connect = connects["lark"]
+      at = Integer.to_string(SystemsClock.system_time(:millisecond))
+
+      silence_chatter_gate = fn request, identity ->
+        SystemsRuntime.Proc.send(owner, {:gated, request, identity})
+        {:silence, "ambient_chatter"}
+      end
+
+      silence_peer_gate = fn request, identity ->
+        SystemsRuntime.Proc.send(owner, {:gated_peer, request, identity})
+        {:silence, "no_useful_addition"}
+      end
+
+      raising_gate = fn _request, _identity -> raise "jev unavailable" end
+      investigate_gate = fn _request, _identity -> :investigate end
+
+      # 1a. :triage silenced by gate with ambient_chatter -> evaluator never called
+      decide(fn _request, _identity ->
+        SystemsRuntime.Proc.send(owner, :evaluator_called)
+        {:ok, %{"kind" => "silence", "reason_code" => "ambient_chatter"}}
+      end)
+
+      deliver("lark", connect, envelope("om_gate_t1", thread: "omt_gate_t1", at: at, text: "收到"))
+
+      assert [{_id, "applied"}] =
+               run(
+                 provider_call:
+                   colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
+                 intake_gate: silence_chatter_gate
+               )
+
+      assert_received {:gated, %{"provider" => "lark"}, %{session_id: "group_triage_gate:" <> _}}
+      refute_received :evaluator_called
+
+      # 1b. :triage gate returns no_useful_addition (peer coordination) -> STILL enters evaluator so knowledge candidates are preserved
+      decide(fn _request, _identity ->
+        SystemsRuntime.Proc.send(owner, :evaluator_called_for_peer)
+
+        {:ok,
+         %{
+           "kind" => "silence",
+           "reason_code" => "no_useful_addition",
+           "context_candidates" => [
+             %{
+               "kind" => "decision",
+               "confidence" => "explicit",
+               "subject" => "release_owner",
+               "value" => "Alice owns v2.5 release",
+               "source_message_ids" => ["om_gate_t2"]
+             }
+           ]
+         }}
+      end)
+
+      deliver(
+        "lark",
+        connect,
+        envelope("om_gate_t2", thread: "omt_gate_t2", at: at, text: "Alice owns v2.5 release")
+      )
+
+      {:ok, [peer_batch]} = Store.claim_due_batches("w-peer", 1, later())
+
+      peer_outcome =
+        GroupTriage.process_batch(
+          peer_batch,
+          [
+            evaluator: Evaluator,
+            provider_call:
+              colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
+            intake_gate: silence_peer_gate
+          ] ++ knowledge_seams()
+        )
+
+      assert_received {:gated_peer, _, _}
+      assert_received :evaluator_called_for_peer
+      assert peer_outcome.state == "applied"
+      assert peer_outcome.decision_kind == "silence"
+      assert [%{"subject" => "release_owner"}] = peer_outcome.context_write.candidates
+
+      :ok = Store.complete_batch(peer_batch.id, "w-peer", peer_outcome, later())
+
+      # Restore simple evaluator for remaining operator/router checks
+      decide(fn _request, _identity ->
+        SystemsRuntime.Proc.send(owner, :evaluator_called)
+        {:ok, %{"kind" => "silence", "reason_code" => "ambient_chatter"}}
+      end)
+
+      # 2. :operator silenced by gate -> evaluator never called and router_handoff never called
+      deliver(
+        "lark",
+        connect,
+        envelope("om_gate_op1", thread: "omt_gate_op1", at: at, text: "好的")
+      )
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 provider_call:
+                   colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
+                 router_handoff: colleague_handoff(),
+                 intake_gate: silence_peer_gate
+               )
+
+      assert_received {:gated_peer, _, _}
+      refute_received :evaluator_called
+      refute_received {:router_handoff, _, _, _, _, _}
+
+      # 3. :operator gate raises -> fails open to evaluator
+      deliver(
+        "lark",
+        connect,
+        envelope("om_gate_op2", thread: "omt_gate_op2", at: at, text: "帮查下")
+      )
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 provider_call:
+                   colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
+                 router_handoff: colleague_handoff(),
+                 intake_gate: raising_gate
+               )
+
+      assert_received :evaluator_called
+
+      # 4. :router silenced by gate -> router_handoff never called
+      deliver("lark", connect, envelope("om_gate_r1", thread: "omt_gate_r1", at: at, text: "ok"))
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 provider_call:
+                   colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
+                 router_handoff: colleague_handoff(),
+                 intake_gate: silence_peer_gate
+               )
+
+      assert_received {:gated_peer, _, _}
+      refute_received {:router_handoff, _, _, _, _, _}
+
+      # 5. :router gate returns :investigate -> proceeds to router_handoff
+      deliver("lark", connect, envelope("om_gate_r2", thread: "omt_gate_r2", at: at, text: "警报"))
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 provider_call:
+                   colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
+                 router_handoff: colleague_handoff(),
+                 intake_gate: investigate_gate
+               )
+
+      assert_received {:router_handoff, _, _, _, _, _}
+    end
+
+    test "LarkSuite recent_context annotates self_bot, other_bot, and human speaker roles" do
+      batch = %{
+        id: "ltb_role_1",
+        provider: "feishu",
+        chat_id: "oc_role_1",
+        thread_key: "",
+        router_agent_id: "agt_role_1",
+        message_ids: ["om_cur"],
+        messages_json: [%{"message_id" => "om_cur", "sent_at_ms" => 4_000}]
+      }
+
+      connect = %{"bot_open_id" => "ou_self_bot", "app_id" => "cli_self"}
+
+      read = fn "feishu", _, _, "get_chat_history", _ ->
+        {:ok,
+         %{
+           "messages" => [
+             %{
+               "message_id" => "om_3",
+               "sent_at_ms" => 3_000,
+               "sender_id" => "ou_human_1",
+               "sender_type" => "user",
+               "sender_name" => "Lin",
+               "text" => "thanks"
+             },
+             %{
+               "message_id" => "om_2",
+               "sent_at_ms" => 2_000,
+               "sender_id" => "cli_other_app",
+               "sender_type" => "app",
+               "sender_name" => "AlertBot",
+               "text" => "build green"
+             },
+             %{
+               "message_id" => "om_1",
+               "sent_at_ms" => 1_000,
+               "sender_id" => "ou_self_bot",
+               "sender_type" => "app",
+               "sender_name" => "Comma",
+               "text" => "Should I merge?"
+             }
+           ]
+         }}
+      end
+
+      ctx = GroupTriage.LarkSuite.recent_context(batch, connect, provider_call: read)
+      assert Enum.map(ctx, & &1["speaker_role"]) == ["self_bot", "other_bot", "human"]
+    end
+
+    test "AI colleague external chat and :paused state never invoke the intake gate", %{
+      connects: connects
+    } do
+      owner = SystemsRuntime.Proc.self()
+      connect = connects["lark"]
+      at = Integer.to_string(SystemsClock.system_time(:millisecond))
+
+      spy_gate = fn _request, _identity ->
+        SystemsRuntime.Proc.send(owner, :gate_called)
+        :investigate
+      end
+
+      # External sender on AI colleague (:operator) must fail closed BEFORE intake gate
+      deliver(
+        "lark",
+        connect,
+        envelope("om_gate_ext", thread: "omt_gate_ext", at: at, text: "hi")
+      )
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 provider_call:
+                   colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => true}}),
+                 router_handoff: colleague_handoff(),
+                 intake_gate: spy_gate
+               )
+
+      refute_received :gate_called
+      refute_received {:router_handoff, _, _, _, _, _}
+
+      # :paused must silence BEFORE intake gate
+      deliver(
+        "lark",
+        connect,
+        envelope("om_gate_paused", thread: "omt_gate_paused", at: at, text: "hi")
+      )
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: PausedVoice,
+                 provider_call:
+                   colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
+                 router_handoff: colleague_handoff(),
+                 intake_gate: spy_gate
+               )
+
+      refute_received :gate_called
+      refute_received {:router_handoff, _, _, _, _, _}
     end
   end
 end

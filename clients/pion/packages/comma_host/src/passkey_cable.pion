@@ -1,0 +1,645 @@
+// A phone's passkey for a page of the app's browser, over caBLE v2 ("hybrid"): the side that shows the QR code, as the
+// Electron app's `browser-sidebar/hybrid/cable.ts` and `tunnel.ts` (#7555) port Chromium's `device/fido/cable`. Here:
+// the CTAP2 canonical CBOR the QR code and the phone speak, the QR code's `FIDO:/` digits (written and read), the keys
+// a QR code's secret gives, the tunnel server a phone's advert names, and the way to that server: through the system's
+// HTTP(S) proxy first, directly when the proxy is none or fails before it answers CONNECT. Keys, secrets and tunnel ids
+// never reach a log line.
+
+import "base64"
+import "crypto"
+import "url"
+
+// --- CBOR (RFC 8949, CTAP2 canonical) ------------------------------------------------------------------------------------
+
+///|
+/// One CBOR value: unsigned and negative integers (`Neg(n)` is -1-n), byte and text strings, arrays, maps, booleans.
+pub enum Cbor {
+  UInt(Int64)
+  Neg(Int64)
+  Bin(Bytes)
+  Text(String)
+  List(Array[Cbor])
+  Dict(Array[(Cbor, Cbor)])
+  Flag(Bool)
+  Nil
+}
+
+///|
+/// An integer as CBOR.
+pub fn cbor_int(n : Int64) -> Cbor {
+  if n >= 0L { Cbor::UInt(n) } else { Cbor::Neg(-1L - n) }
+}
+
+///|
+/// Whether two CBOR values are the same value (maps in their order).
+pub fn cbor_eq(a : Cbor, b : Cbor) -> Bool {
+  match (a, b) {
+    (Cbor::UInt(x), Cbor::UInt(y)) => x == y
+    (Cbor::Neg(x), Cbor::Neg(y)) => x == y
+    (Cbor::Bin(x), Cbor::Bin(y)) => x == y
+    (Cbor::Text(x), Cbor::Text(y)) => x == y
+    (Cbor::Flag(x), Cbor::Flag(y)) => x == y
+    (Cbor::Nil, Cbor::Nil) => true
+    (Cbor::List(xs), Cbor::List(ys)) => {
+      if xs.length() != ys.length() {
+        return false
+      }
+      for i in 0..<xs.length() {
+        if !cbor_eq(xs[i], ys[i]) {
+          return false
+        }
+      }
+      true
+    }
+    (Cbor::Dict(xs), Cbor::Dict(ys)) => {
+      if xs.length() != ys.length() {
+        return false
+      }
+      for i in 0..<xs.length() {
+        if !cbor_eq(xs[i].0, ys[i].0) || !cbor_eq(xs[i].1, ys[i].1) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Whether `o` holds `v`.
+pub fn cbor_is(o : Option[Cbor], v : Cbor) -> Bool {
+  match o {
+    Some(x) => cbor_eq(x, v)
+    None => false
+  }
+}
+
+///|
+/// The value under integer key `k` of a map, None for none (or not a map).
+pub fn cbor_get(m : Cbor, k : Int64) -> Option[Cbor] {
+  cbor_at(m, cbor_int(k))
+}
+
+///|
+/// The value under text key `k` of a map.
+pub fn cbor_field(m : Cbor, k : String) -> Option[Cbor] {
+  cbor_at(m, Cbor::Text(k))
+}
+
+fn cbor_at(m : Cbor, k : Cbor) -> Option[Cbor] {
+  match m {
+    Cbor::Dict(es) => {
+      for e in es {
+        if cbor_eq(e.0, k) {
+          return Some(e.1)
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn put_head(out : Array[Int], major : Int, v : Int64) -> Unit {
+  let m = major * 32
+  if v < 24L {
+    out.push(m + v.to_int())
+  } else {
+    let n = if v < 256L { 1 } else if v < 65536L { 2 } else if v < 4294967296L { 4 } else { 8 }
+    out.push(m + (if n == 1 { 24 } else if n == 2 { 25 } else if n == 4 { 26 } else { 27 }))
+    let mut i = n - 1
+    while i >= 0 {
+      out.push(((v >> (i * 8)) & 255L).to_int())
+      i = i - 1
+    }
+  }
+}
+
+fn put_cbor(out : Array[Int], v : Cbor) -> Unit {
+  match v {
+    Cbor::UInt(n) => put_head(out, 0, n)
+    Cbor::Neg(n) => put_head(out, 1, n)
+    Cbor::Bin(b) => {
+      put_head(out, 2, b.length().to_int64())
+      for i in 0..<b.length() {
+        out.push(b[i].to_int())
+      }
+    }
+    Cbor::Text(s) => {
+      let b = s.to_bytes()
+      put_head(out, 3, b.length().to_int64())
+      for i in 0..<b.length() {
+        out.push(b[i].to_int())
+      }
+    }
+    Cbor::List(xs) => {
+      put_head(out, 4, xs.length().to_int64())
+      for x in xs {
+        put_cbor(out, x)
+      }
+    }
+    Cbor::Dict(es) => {
+      // (CTAP2 canonical: keys by their encoding, shorter first, then byte by byte)
+      let keyed : Array[(Array[Int], Cbor)] = []
+      for e in es {
+        let k : Array[Int] = []
+        put_cbor(k, e.0)
+        keyed.push((k, e.1))
+      }
+      for i in 1..<keyed.length() {
+        let mut j = i
+        while j > 0 && key_order(keyed[j - 1].0, keyed[j].0) > 0 {
+          let t = keyed[j]
+          keyed[j] = keyed[j - 1]
+          keyed[j - 1] = t
+          j = j - 1
+        }
+      }
+      put_head(out, 5, keyed.length().to_int64())
+      for e in keyed {
+        for c in e.0 {
+          out.push(c)
+        }
+        put_cbor(out, e.1)
+      }
+    }
+    Cbor::Flag(b) => out.push(if b { 0xF5 } else { 0xF4 })
+    Cbor::Nil => out.push(0xF6)
+  }
+}
+
+fn key_order(a : Array[Int], b : Array[Int]) -> Int {
+  if a.length() != b.length() {
+    return a.length() - b.length()
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return a[i] - b[i]
+    }
+  }
+  0
+}
+
+///|
+/// `v` in CTAP2 canonical CBOR.
+pub fn cbor_encode(v : Cbor) -> Bytes {
+  let out : Array[Int] = []
+  put_cbor(out, v)
+  cable_bytes(out)
+}
+
+///|
+/// The first CBOR item of `b` from `at` and where it ends, None where it is not well formed (or nests deeper than 16,
+/// or claims more items than bytes are left: a hostile phone holds no more than it sent).
+pub fn cbor_decode_at(b : Bytes, at : Int, depth~ : Int = 0) -> Option[(Cbor, Int)] {
+  if at >= b.length() || depth > 16 {
+    return None
+  }
+  let first = b[at].to_int()
+  let major = first / 32
+  let info = first % 32
+  let mut p = at + 1
+  let mut v = 0L
+  if info < 24 {
+    v = info.to_int64()
+  } else if info <= 27 {
+    let n = if info == 24 { 1 } else if info == 25 { 2 } else if info == 26 { 4 } else { 8 }
+    if p + n > b.length() {
+      return None
+    }
+    for i in 0..<n {
+      v = (v << 8) | b[p + i].to_int().to_int64()
+    }
+    p = p + n
+    if v < 0L {
+      return None
+    }
+  } else {
+    return None
+  }
+  let left = (b.length() - p).to_int64()
+  match major {
+    0 => Some((Cbor::UInt(v), p))
+    1 => Some((Cbor::Neg(v), p))
+    2 | 3 => {
+      if v > left {
+        return None
+      }
+      let n = v.to_int()
+      let s = Bytes::new(n)
+      b.blit_to(s, p, 0, n)
+      Some((if major == 2 { Cbor::Bin(s) } else { Cbor::Text(s.to_string()) }, p + n))
+    }
+    4 | 5 => {
+      if v > left {
+        return None
+      }
+      let xs : Array[Cbor] = []
+      let es : Array[(Cbor, Cbor)] = []
+      for _i in 0..<v.to_int() {
+        let (k, q) = cbor_decode_at(b, p, depth=depth + 1)?
+        p = q
+        if major == 4 {
+          xs.push(k)
+        } else {
+          let (x, r) = cbor_decode_at(b, p, depth=depth + 1)?
+          p = r
+          es.push((k, x))
+        }
+      }
+      Some((if major == 4 { Cbor::List(xs) } else { Cbor::Dict(es) }, p))
+    }
+    7 => if info == 20 || info == 21 { Some((Cbor::Flag(info == 21), p)) } else if info == 22 { Some((Cbor::Nil, p)) } else { None }
+    _ => None
+  }
+}
+
+///|
+/// `b` as one CBOR item and nothing after it.
+pub fn cbor_decode(b : Bytes) -> Option[Cbor] {
+  match cbor_decode_at(b, 0) {
+    Some((v, end)) => if end == b.length() { Some(v) } else { None }
+    None => None
+  }
+}
+
+///|
+/// Bytes of `a`'s values (0..255).
+pub fn cable_bytes(a : Array[Int]) -> Bytes {
+  let b = Bytes::new(a.length())
+  for i in 0..<a.length() {
+    b[i] = a[i].to_byte()
+  }
+  b
+}
+
+fn sub(b : Bytes, from : Int, to : Int) -> Bytes {
+  let s = Bytes::new(to - from)
+  b.blit_to(s, from, 0, to - from)
+  s
+}
+
+// --- The QR code ---------------------------------------------------------------------------------------------------------
+
+let qr_prefix : String = "FIDO:/"
+// (the tunnel servers assigned by number, `kAssignedDomains`)
+let assigned_domains : Array[String] = ["cable.ua5v.com", "cable.auth.com"]
+// (digits for a last chunk of 0..7 bytes, `v2_handshake.cc` kWidths)
+let chunk_digits : Array[Int] = [0, 3, 5, 8, 10, 13, 15, 17]
+
+///|
+/// `b` as `FIDO:/` digits: 7-byte little-endian chunks, each in decimal at its width.
+pub fn qr_digits(b : Bytes) -> String {
+  let sb = StringBuilder::new()
+  let mut at = 0
+  while at < b.length() {
+    let n = if b.length() - at < 7 { b.length() - at } else { 7 }
+    let mut v = 0L
+    let mut i = n - 1
+    while i >= 0 {
+      v = (v << 8) | b[at + i].to_int().to_int64()
+      i = i - 1
+    }
+    let s = v.to_string()
+    for _k in s.length()..<chunk_digits[n] {
+      sb.write_string("0")
+    }
+    sb.write_string(s)
+    at = at + 7
+  }
+  sb.to_string()
+}
+
+///|
+/// The bytes `FIDO:/` digits stand for, None where they are not such digits.
+pub fn qr_digits_bytes(s : String) -> Option[Bytes] {
+  let out : Array[Int] = []
+  let mut at = 0
+  while at < s.length() {
+    let part = s.slice(at, if s.length() - at < 17 { s.length() } else { at + 17 })
+    let mut n = -1
+    for i in 1..<8 {
+      if chunk_digits[i] == part.length() {
+        n = i
+      }
+    }
+    if n < 0 {
+      return None
+    }
+    let mut v = 0L
+    for i in 0..<part.length() {
+      let c = part.code_unit_at(i)
+      if c < 0x30 || c > 0x39 {
+        return None
+      }
+      v = v * 10L + (c - 0x30).to_int64()
+    }
+    if n < 7 && (v >> (n * 8)) != 0L || n == 7 && (v >> 56) != 0L {
+      return None
+    }
+    for _i in 0..<n {
+      out.push((v & 255L).to_int())
+      v = v >> 8
+    }
+    at = at + 17
+  }
+  Some(cable_bytes(out))
+}
+
+///|
+/// One QR code of one request: what it shows, and the keys its secret gives (the EID key the phone's advert is
+/// encrypted under, the tunnel id). Made new for every request; never logged.
+pub struct CableQr {
+  pub uri : String
+  pub qr_secret : Bytes
+  pub eid_key : Bytes
+  pub tunnel_id : Bytes
+}
+
+// (HKDF-SHA256 of the QR secret, no salt, info the little-endian uint32 `kind`: 1 EID key, 2 tunnel id, 3 PSK)
+fn derived(secret : Bytes, kind : Int, n : Int) -> Result[Bytes, String] {
+  match crypto::hkdf_sha256(Bytes::new(0), secret, cable_bytes([kind, 0, 0, 0]), n) {
+    Ok(b) => Ok(b)
+    Err(_) => Err("the QR secret's keys could not be derived")
+  }
+}
+
+///|
+/// The QR code of a request (`kind` "ga" a sign-in, "mc" a new passkey) for the identity key `identity` (32-byte P-256
+/// secret) and the 16-byte `qr_secret`, made at `now_s` (Unix seconds); Err where the keys are not such keys.
+pub fn cable_qr(kind : String, identity : Bytes, qr_secret : Bytes, now_s : Int64) -> Result[CableQr, String] {
+  if qr_secret.length() != 16 {
+    return Err("the QR secret is not 16 bytes")
+  }
+  let public = match crypto::p256_public_key(identity) {
+    Ok(p) => p
+    Err(_) => return Err("the identity key is not a P-256 key")
+  }
+  // (compressed: 02 or 03 by Y's parity, then X)
+  let point = Bytes::new(33)
+  point[0] = (2 + public[64].to_int() % 2).to_byte()
+  public.blit_to(point, 1, 1, 32)
+  let body = Cbor::Dict([
+    (Cbor::UInt(0L), Cbor::Bin(point)),
+    (Cbor::UInt(1L), Cbor::Bin(qr_secret)),
+    (Cbor::UInt(2L), Cbor::UInt(assigned_domains.length().to_int64())),
+    (Cbor::UInt(3L), Cbor::UInt(now_s)),
+    // (linking is not offered for WebAuthn; Chromium always writes the key)
+    (Cbor::UInt(4L), Cbor::Flag(false)),
+    (Cbor::UInt(5L), Cbor::Text(kind)),
+  ])
+  let eid_key = match derived(qr_secret, 1, 64) {
+    Ok(k) => k
+    Err(e) => return Err(e)
+  }
+  let tunnel_id = match derived(qr_secret, 2, 16) {
+    Ok(k) => k
+    Err(e) => return Err(e)
+  }
+  Ok(CableQr::{ uri: qr_prefix + qr_digits(cbor_encode(body)), qr_secret, eid_key, tunnel_id })
+}
+
+///|
+/// What a `FIDO:/` URI says: the compressed identity key, the secret, how many tunnel servers it knows, when it was
+/// made and the request's kind. None where it is not such a URI.
+#derive(Eq)
+pub struct CableQrRead {
+  pub identity : Bytes
+  pub secret : Bytes
+  pub domains : Int64
+  pub made_s : Int64
+  pub kind : String
+}
+
+///|
+/// The `FIDO:/` URI `uri` read back.
+pub fn cable_qr_read(uri : String) -> Option[CableQrRead] {
+  if !uri.starts_with(qr_prefix) {
+    return None
+  }
+  let body = cbor_decode(qr_digits_bytes(uri.slice(qr_prefix.length(), uri.length()))?)?
+  let identity = match cbor_get(body, 0L)? { Cbor::Bin(b) => if b.length() == 33 { b } else { return None }; _ => return None }
+  let secret = match cbor_get(body, 1L)? { Cbor::Bin(b) => if b.length() == 16 { b } else { return None }; _ => return None }
+  let num = fn(k : Int64) -> Int64 { match cbor_get(body, k) { Some(Cbor::UInt(n)) => n; _ => 0L } }
+  let kind = match cbor_get(body, 5L) { Some(Cbor::Text(t)) => t; _ => "ga" }
+  Some(CableQrRead::{ identity, secret, domains: num(2L), made_s: num(3L), kind })
+}
+
+// --- The phone's advert and its tunnel server ----------------------------------------------------------------------------
+
+///|
+/// The tunnel server a domain id names (`tunnelserver::DecodeDomain`), None for an unassigned small id.
+pub fn cable_tunnel_domain(id : Int) -> Option[String] {
+  // (a 16-bit id: none outside it)
+  if id < 0 || id > 65535 {
+    return None
+  }
+  if id < 256 {
+    return if id < assigned_domains.length() { Some(assigned_domains[id]) } else { None }
+  }
+  let input = Bytes::new(31)
+  input.copy_from_string(0, "caBLEv2 tunnel server domain", 0, 28)
+  input[28] = (id % 256).to_byte()
+  input[29] = (id / 256).to_byte()
+  let hashed = crypto::sha256(input)
+  // (the first 8 bytes little-endian, an unsigned 64-bit value: shifted right as one)
+  let mut v = 0L
+  let mut i = 7
+  while i >= 0 {
+    v = (v << 8) | hashed[i].to_int().to_int64()
+    i = i - 1
+  }
+  let tld = ["com", "org", "net", "info"][(v & 3L).to_int()]
+  v = (v >> 2) & 0x3FFFFFFFFFFFFFFFL
+  let abc = "abcdefghijklmnopqrstuvwxyz234567"
+  let sb = StringBuilder::new()
+  sb.write_string("cable.")
+  while v != 0L {
+    let c = (v & 31L).to_int()
+    sb.write_string(abc.slice(c, c + 1))
+    v = v >> 5
+  }
+  Some(sb.to_string() + "." + tld)
+}
+
+///|
+/// A phone's advert that this request's QR code asked for: its plaintext, routing id and tunnel server.
+pub struct CableAdvert {
+  pub plaintext : Bytes
+  pub routing_id : Bytes
+  pub domain : String
+}
+
+///|
+/// A 20-byte caBLE service-data advert decrypted with this request's EID key; None for another phone's or request's
+/// (the tag fails), or one naming no tunnel server.
+pub fn cable_advert(advert : Bytes, eid_key : Bytes) -> Option[CableAdvert] {
+  if advert.length() != 20 || eid_key.length() != 64 {
+    return None
+  }
+  let cipher = sub(advert, 0, 16)
+  let tag = crypto::hmac_sha256(sub(eid_key, 32, 64), cipher)
+  let mut diff = 0
+  for i in 0..<4 {
+    diff = diff | (tag[i].to_int() ^ advert[16 + i].to_int())
+  }
+  if diff != 0 {
+    return None
+  }
+  let plain = match crypto::aes256_decrypt_block(sub(eid_key, 0, 32), cipher) {
+    Ok(p) => p
+    Err(_) => return None
+  }
+  if plain[0].to_int() != 0 {
+    return None
+  }
+  let domain = cable_tunnel_domain(plain[14].to_int() + plain[15].to_int() * 256)?
+  Some(CableAdvert::{ plaintext: plain, routing_id: sub(plain, 11, 14), domain })
+}
+
+///|
+/// The tunnel's WebSocket URL for this QR code and the phone's advert.
+pub fn cable_connect_url(qr : CableQr, advert : CableAdvert) -> String {
+  "wss://" + advert.domain + "/cable/connect/" + base64::hex_encode_upper(advert.routing_id) + "/" + base64::hex_encode_upper(qr.tunnel_id)
+}
+
+// --- The way to the tunnel server: the system's proxy first, then directly ----------------------------------------------
+
+///|
+/// The proxy of Chromium's answer for a URL ("DIRECT", "PROXY host:port", "HTTPS host:port", "SOCKS5 host:port", several
+/// joined by ";") as an origin, None for none: only the first choice, and only an HTTP or HTTPS proxy (the tunnel is
+/// opened with CONNECT).
+pub fn tunnel_proxy(answer : String) -> Option[String] {
+  // (the first choice's words, split at runs of whitespace as JS's `/\s+/`: ASCII's and NBSP's)
+  let words : Array[String] = []
+  let first = answer.split(";")[0]
+  let mut from = 0
+  let mut i = 0
+  while i <= first.length() {
+    let c = if i < first.length() { first.code_unit_at(i) } else { 0x20 }
+    let nbsp = c == 0xC2 && i + 1 < first.length() && first.code_unit_at(i + 1) == 0xA0
+    if c == 0x20 || (c >= 0x09 && c <= 0x0D) || nbsp {
+      if i > from {
+        words.push(first.slice(from, i))
+      }
+      i = i + (if nbsp { 2 } else { 1 })
+      from = i
+    } else {
+      i = i + 1
+    }
+  }
+  if words.length() < 2 {
+    return None
+  }
+  let kind = ascii_lower(words[0])
+  let scheme = if kind == "proxy" { "http" } else if kind == "https" { "https" } else { return None }
+  // (the address's origin as WHATWG's `new URL(...).origin`: host and port only, nothing else in it)
+  match url::Url::parse(scheme + "://" + words[1]) {
+    Ok(u) => {
+      let bare = u.username() == "" && u.password() is None && (u.path() == "" || u.path() == "/") && u.query() is None && u.fragment() is None
+      if bare && u.host_and_port() != "" { Some(u.scheme() + "://" + u.host_and_port()) } else { None }
+    }
+    Err(_) => None
+  }
+}
+
+///|
+/// Where the tunnel's connection is (`proxiedConnection`): asking the system for the proxy of an `http(s):` URL, opening
+/// a CONNECT tunnel through a proxy, connecting directly, connected (`through_proxy`), or failed with a transport error.
+#derive(Eq)
+pub enum TunnelStep {
+  LookUp(String)
+  ThroughProxy(String)
+  Direct
+  Connected(Bool)
+  Failed(String)
+}
+
+///|
+/// The tunnel's way to its server, one step at a time; `log` holds what a person debugging it needs (proxy hosts and
+/// reasons, never the URL's routing or tunnel ids).
+pub struct TunnelRoute {
+  mut step : TunnelStep
+  mut proxy : String
+  log : Array[String]
+}
+
+///|
+/// The way to the tunnel at `url` (`wss:`): the proxy lookup first where the system can say one (`can_look_up`).
+pub fn TunnelRoute::new(url : String, can_look_up : Bool) -> TunnelRoute {
+  let query = if url.starts_with("wss:") { "https:" + url.slice(4, url.length()) } else if url.starts_with("ws:") { "http:" + url.slice(3, url.length()) } else { url }
+  TunnelRoute::{ step: if can_look_up { TunnelStep::LookUp(query) } else { TunnelStep::Direct }, proxy: "", log: [] }
+}
+
+///|
+/// Where it is now.
+pub fn TunnelRoute::step(self : TunnelRoute) -> TunnelStep {
+  self.step
+}
+
+///|
+/// What it said so far.
+pub fn TunnelRoute::log(self : TunnelRoute) -> Array[String] {
+  self.log
+}
+
+///|
+/// The lookup ended: Chromium's answer, None where it failed, `timed_out` where it took longer than the proxy's time.
+pub fn TunnelRoute::looked_up(self : TunnelRoute, answer : Option[String], timed_out~ : Bool = false) -> Unit {
+  if !(self.step is TunnelStep::LookUp(_)) {
+    return
+  }
+  if timed_out {
+    self.log.push("[browser-passkeys] the proxy lookup took too long; connecting directly")
+  }
+  let proxy = match answer {
+    Some(a) => tunnel_proxy(a)
+    None => None
+  }
+  match proxy {
+    Some(p) if !timed_out => {
+      self.proxy = p
+      self.step = TunnelStep::ThroughProxy(p)
+    }
+    _ => self.step = TunnelStep::Direct
+  }
+}
+
+///|
+/// The proxy failed, `answered` whether it had said 200 to CONNECT: before, the tunnel is opened directly; after, the
+/// request fails as the tunnel's own failure.
+pub fn TunnelRoute::proxy_failed(self : TunnelRoute, answered : Bool, reason : String) -> Unit {
+  if !(self.step is TunnelStep::ThroughProxy(_)) {
+    return
+  }
+  if answered {
+    self.step = TunnelStep::Failed("The tunnel failed through the proxy: " + reason)
+  } else {
+    self.log.push("[browser-passkeys] the proxy " + host_of(self.proxy) + " did not open the tunnel (" + reason + "); connecting directly")
+    self.step = TunnelStep::Direct
+  }
+}
+
+///|
+/// The WebSocket to the tunnel server opened.
+pub fn TunnelRoute::opened(self : TunnelRoute) -> Unit {
+  match self.step {
+    TunnelStep::ThroughProxy(_) => self.step = TunnelStep::Connected(true)
+    TunnelStep::Direct => self.step = TunnelStep::Connected(false)
+    _ => ()
+  }
+}
+
+///|
+/// The direct connection failed: the request fails.
+pub fn TunnelRoute::direct_failed(self : TunnelRoute, reason : String) -> Unit {
+  if self.step == TunnelStep::Direct {
+    self.step = TunnelStep::Failed(reason)
+  }
+}
+
+fn host_of(origin : String) -> String {
+  let at = origin.index_of("://")
+  if at < 0 { origin } else { origin.slice(at + 3, origin.length()) }
+}

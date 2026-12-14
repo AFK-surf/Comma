@@ -1,0 +1,157 @@
+// Model & API's changes as models.ts makes them (Wave 4.4A): an endpoint's models listed before its profile
+// (`POST /model-discovery`), a ChatGPT plan's `use_credits`, a profile's models turned on or off in order, a plan's quota
+// reset (its request id reused while its outcome is unknown) and the Router renamed.
+
+import "comma_protocol"
+
+fn ms_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_ms", "sess_ms", "u1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_ms\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"}]}")
+  h
+}
+
+fn ms_profile(id : String, version : String, extra~ : String = "") -> String {
+  "{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"credential_kind\":\"subscription_oauth\",\"source\":\"codex\",\"disabled\":false,\"status\":\"active\",\"version\":\"" + version + "\"" + extra + "}"
+}
+
+fn ms_load(h : FakeHost, profiles : Array[String]) -> Unit {
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("models")))
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[" + profiles.join(",") + "],\"next\":\"\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/agent-models", 200, "{\"workspace_id\":\"ws_1\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\"}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}},\"task_place\":{\"place\":{\"kind\":\"salix\"},\"sandboxes\":false}}")
+  let _ = h.respond("GET", "/v1/comma/model-catalog", 200, "{\"sources\":{\"custom\":{\"name\":\"Custom\",\"kind\":\"api_key\",\"base_url\":null}},\"models\":[]}")
+}
+
+fn ms_body(h : FakeHost, method : String, path : String) -> String {
+  match h.find(method, path) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => ""
+  }
+}
+
+fn ms_use_credits(h : FakeHost) -> Option[Bool] {
+  match ms_profile_of(h, "p1") { Some(p) => Some(p.use_credits); None => None }
+}
+
+fn ms_disabled(h : FakeHost) -> Option[Array[String]] {
+  match ms_profile_of(h, "p1") { Some(p) => Some(p.disabled_models); None => None }
+}
+
+fn ms_version(h : FakeHost) -> Option[String] {
+  match ms_profile_of(h, "p1") { Some(p) => Some(p.version); None => None }
+}
+
+fn ms_profile_of(h : FakeHost, id : String) -> Option[comma_protocol::ModelProfile] {
+  for p in h.core.extra().profiles {
+    if p.id == id {
+      return Some(p)
+    }
+  }
+  None
+}
+
+test "model-discovery: an endpoint's models are listed first and the profile serves the ids it listed" {
+  let h = ms_host()
+  ms_load(h, [])
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddEndpointProfile("custom", "sk-x", "", "https://API.example.com/v1", "chat_completions", true)))
+  let d = ms_body(h, "POST", "/v1/comma/workspaces/ws_1/model-discovery")
+  debug_assert(d.contains("\"base_url\":\"https://API.example.com/v1\"") && d.contains("\"protocol\":\"chat_completions\"") && d.contains("\"api_key\":\"sk-x\""), "discovery asks the endpoint with its address, protocol and key: " + d)
+  debug_assert(!h.has_request("POST", "/v1/comma/workspaces/ws_1/subscription-accounts"), "no profile before its models are listed")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/model-discovery", 200, "{\"data\":[{\"id\":\"m-a\"},{\"id\":\"m-b\"},{\"id\":\"m-a\"},{\"id\":\"\"}]}"), "listed")
+  let c = ms_body(h, "POST", "/v1/comma/workspaces/ws_1/subscription-accounts")
+  debug_assert(c.contains("\"models\":[\"m-a\",\"m-b\"]") && c.contains("\"base_url\":\"https://API.example.com/v1\"") && c.contains("\"name\":\"api.example.com\"") && c.contains("\"protocol\":\"chat_completions\""), "the profile serves the ids listed once each, named for its host: " + c)
+  debug_assert(h.core.extra().busy.contains("model:profile"), "busy until the profile is made")
+  let made = "{\"id\":\"p_c\",\"name\":\"api.example.com\",\"credential_kind\":\"provider_api_key\",\"source\":\"custom\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\",\"models\":[\"m-a\",\"m-b\"],\"connection\":{\"endpoint\":\"https://API.example.com/v1\",\"protocol\":\"openai_completions\"}}"
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/subscription-accounts", 200, made), "made")
+  debug_assert(!h.core.extra().busy.contains("model:profile") && ms_profile_of(h, "p_c").is_some(), "the profile shows once made")
+}
+
+test "model-discovery: none listed says no_models, a refused address says discover_error, and no profile is made" {
+  let h = ms_host()
+  ms_load(h, [])
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddEndpointProfile("custom", "", "", "https://x.example.com/v1", "responses", true)))
+  debug_assert(!ms_body(h, "POST", "/v1/comma/workspaces/ws_1/model-discovery").contains("api_key"), "no key, none sent")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/model-discovery", 200, "{\"data\":[]}"), "empty")
+  debug_assert(h.core.extra().failed == Some(("model:profile", "no_models")), "none listed: no_models")
+  debug_assert(!h.has_request("POST", "/v1/comma/workspaces/ws_1/subscription-accounts"), "no profile made")
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddEndpointProfile("custom", "k", "", "https://x.example.com/v1", "responses", true)))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/model-discovery", 422, "{\"error\":{\"code\":\"invalid\",\"message\":\"bad\"}}"), "refused")
+  debug_assert(h.core.extra().failed == Some(("model:profile", "discover_error")), "refused: discover_error")
+  debug_assert(!h.core.extra().busy.contains("model:profile"), "settled")
+}
+
+test "use_credits: the toggle saves the boolean at the version read and the answer shows it" {
+  let h = ms_host()
+  ms_load(h, [ms_profile("p1", "v1")])
+  debug_assert(ms_use_credits(h) == Some(false), "off as read")
+  h.cmd(CoreCmd::Extra(ExtraCmd::ChangeProfile("p1", "use_credits", "true")))
+  let b = ms_body(h, "PATCH", "/v1/comma/workspaces/ws_1/subscription-accounts/p1")
+  debug_assert(b.contains("\"use_credits\":true") && b.contains("\"version\":\"v1\""), "a boolean at the version read: " + b)
+  debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/subscription-accounts/p1", 200, ms_profile("p1", "v2", extra=",\"use_credits\":true")), "saved")
+  debug_assert(ms_use_credits(h) == Some(true), "on once saved")
+}
+
+test "models.offer: shown at once, a second change waits for the first and is saved from what shows" {
+  let h = ms_host()
+  ms_load(h, [ms_profile("p1", "v1")])
+  h.cmd(CoreCmd::Extra(ExtraCmd::OfferModels("p1", ["a", "b"], false)))
+  debug_assert(ms_disabled(h) == Some(["a", "b"]), "off at once")
+  debug_assert(ms_body(h, "PATCH", "/v1/comma/workspaces/ws_1/subscription-accounts/p1").contains("\"disabled_models\":[\"a\",\"b\"]"), "first save")
+  h.cmd(CoreCmd::Extra(ExtraCmd::OfferModels("p1", ["a"], true)))
+  debug_assert(ms_disabled(h) == Some(["b"]), "the second shows at once too")
+  debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/subscription-accounts/p1", 200, ms_profile("p1", "v2", extra=",\"disabled_models\":[\"a\",\"b\"]")), "first answered")
+  debug_assert(ms_disabled(h) == Some(["b"]), "the first answer does not undo the second")
+  let second = ms_body(h, "PATCH", "/v1/comma/workspaces/ws_1/subscription-accounts/p1")
+  debug_assert(second.contains("\"disabled_models\":[\"b\"]") && second.contains("\"version\":\"v2\""), "the second goes after, at the new version: " + second)
+}
+
+test "quota reset: a kind at the version read; no answer keeps the request id for the retry; the outcome shows" {
+  let h = ms_host()
+  let resets = ",\"quota\":{\"resets\":[{\"kind\":\"weekly\",\"left\":2,\"usable\":true,\"expiries\":[\"2026-12-20T00:00:00Z\"]},{\"kind\":\"session\",\"left\":1,\"usable\":false}]}"
+  ms_load(h, [ms_profile("p1", "v1", extra=resets)])
+  match ms_profile_of(h, "p1") {
+    Some(p) => debug_assert(p.resets.length() == 2 && p.resets[0].kind == "weekly" && p.resets[0].left == 2 && p.resets[1].usable == false, "resets read")
+    None => debug_assert(false, "p1")
+  }
+  h.cmd(CoreCmd::Extra(ExtraCmd::ResetQuota("p1", "weekly")))
+  let first = ms_body(h, "POST", "/v1/comma/workspaces/ws_1/subscription-accounts/p1/quota/reset")
+  debug_assert(first.contains("\"kind\":\"weekly\"") && first.contains("\"version\":\"v1\"") && first.contains("\"request_id\":"), "kind and version: " + first)
+  debug_assert(h.fail("POST", "/v1/comma/workspaces/ws_1/subscription-accounts/p1/quota/reset", "offline"), "no answer")
+  match h.core.extra().reset {
+    Some(r) => debug_assert(r.outcome == "reset_pending" && !r.settled, "pending, retryable")
+    None => debug_assert(false, "outcome")
+  }
+  h.cmd(CoreCmd::Extra(ExtraCmd::ResetQuota("p1", "weekly")))
+  let again = ms_body(h, "POST", "/v1/comma/workspaces/ws_1/subscription-accounts/p1/quota/reset")
+  debug_assert(again == first, "the retry reuses the request: " + again)
+  let answer = "{\"outcome\":\"reset\",\"quota_refreshed\":false,\"account\":" + ms_profile("p1", "v2") + "}"
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/subscription-accounts/p1/quota/reset", 200, answer), "answered")
+  match h.core.extra().reset {
+    Some(r) => debug_assert(r.outcome == "reset" && r.settled && !r.refreshed, "reset, quota not read again")
+    None => debug_assert(false, "outcome")
+  }
+  debug_assert(ms_version(h) == Some("v2"), "the profile as answered")
+  h.cmd(CoreCmd::Extra(ExtraCmd::ResetQuota("p1", "")))
+  debug_assert(!ms_body(h, "POST", "/v1/comma/workspaces/ws_1/subscription-accounts/p1/quota/reset").contains(first.slice(first.index_of("request_id"), first.length())), "a new reset is a new request")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/subscription-accounts/p1/quota/reset", 409, "{\"error\":{\"code\":\"reset_in_progress\",\"message\":\"busy\"}}"), "409")
+  match h.core.extra().reset {
+    Some(r) => debug_assert(r.outcome == "reset_in_progress" && !r.settled, "another reset holds it")
+    None => debug_assert(false, "outcome")
+  }
+  h.cmd(CoreCmd::Extra(ExtraCmd::ClearReset))
+  debug_assert(h.core.extra().reset.is_none(), "put away")
+}
+
+test "renameAgent: PATCH the Router's agent with its name; the name shows once saved" {
+  let h = ms_host()
+  ms_load(h, [])
+  h.cmd(CoreCmd::Extra(ExtraCmd::RenameAgent("  Atlas  ")))
+  debug_assert(ms_body(h, "PATCH", "/v1/comma/workspaces/ws_1/agents/ag_r") == "{\"name\":\"Atlas\"}", "the trimmed name")
+  debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/agents/ag_r", 200, "{}"), "saved")
+  match h.core.extra().models {
+    Some(mm) => debug_assert(mm.router_name == "Atlas", "renamed")
+    None => debug_assert(false, "models")
+  }
+}

@@ -19,6 +19,7 @@
 // Bounds: per held workspace, one list read when held, one per roster change, and one event stream.
 
 import "comma_protocol"
+import "comma_workspace"
 import "json"
 
 /// The pauses before a workspace's station events open again (`RETRY_MS`).
@@ -563,5 +564,5 @@ pub fn Core::workspace_local_computers(self : Core, ws : String) -> Bool {
     Some((k, _, _)) => k
     None => ""
   }
-  kind == "" || kind == "standard" || kind == "guest" || kind == "team"
+  comma_workspace::workspace_grants(kind).local_computers
 }

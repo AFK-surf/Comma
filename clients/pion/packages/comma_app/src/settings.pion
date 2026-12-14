@@ -30,7 +30,7 @@ fn tab_icon(t : comma_app_state::SettingsTab) -> comma_icons::Icon {
     comma_app_state::SettingsTab::UsageBilling => ic("CreditCard2Icon")
     comma_app_state::SettingsTab::Meeting => ic("VideoIcon")
     comma_app_state::SettingsTab::Briefing => ic("ShapesPlusXSquareCircleIcon")
-    comma_app_state::SettingsTab::Proactivity => ic("SparklesIcon")
+    comma_app_state::SettingsTab::Proactivity => ic("FileSparkleIcon")
     comma_app_state::SettingsTab::Channels => ic("ChainLink3Icon")
     comma_app_state::SettingsTab::Browser => ic("GlobeIcon")
     comma_app_state::SettingsTab::Labels => ic("TagLabelIcon")
@@ -172,13 +172,26 @@ fn sidebar_row(parent : view::View, m : comma_app_state::AppModel, t : comma_app
 // (a section: `flex-col gap-md`; its label `min-h-6 px-xl text-sm font-medium text-quaternary`; its card `rounded-2xl
 // border-[0.5px] border-primary bg-main-panel-item-bg`, its note `px-xl text-xs text-tertiary`)
 // (`note_of`: a note that follows what the rows change, as a section's description computed from the draft)
-fn section(parent : view::View, label : String, rows : (view::View) -> Unit, note~ : String = "", note_of? : () -> String) -> Unit {
+fn section(parent : view::View, label : String, rows : (view::View) -> Unit, note~ : String = "", note_of? : () -> String, action? : (view::View) -> Unit) -> Unit {
   let _ = parent.box(fn(s : view::View) -> Unit {
     let _ = s.gap(view::Live::Is(comma_tokens::space_md))
     if label != "" {
       let _ = s.box(fn(l : view::View) -> Unit {
         let _ = l.min_height(view::Live::Is(Some(comma_tokens::space_3xl))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).lies_along(view::Live::Is(view::Lies::Middle))
-        let _ = words_node(l, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+        match action {
+          // (SettingsPanel.tsx's `titleAction`: the section's own action at the end of its title's line)
+          Some(act) => {
+            let _ = l.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+            let _ = l.box(fn(w : view::View) -> Unit {
+              let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = words_node(w, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+            })
+            act(l)
+          }
+          None => {
+            let _ = words_node(l, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+          }
+        }
       })
     }
     let _ = s.box(fn(card : view::View) -> Unit {
@@ -203,16 +216,35 @@ fn section(parent : view::View, label : String, rows : (view::View) -> Unit, not
 // (a row: `min-h-[calc(7xl+lg)] items-center gap-xl px-xl py-xl`, a 0.5px border-primary rule under all but the last;
 // its title text-primary and description `line-clamp-2 text-quaternary` on the text-sm line; optional leading mark; its control at its end)
 // (`dense`: SettingsPanel's `density: "dense"` row, `items-center gap-xl px-xl py-md` with no least height)
-fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false, dense~ : Bool = false, leading? : (view::View) -> Unit) -> Unit {
-  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~, dense~, leading?=leading)
+// (`whole`: the panel's `wholeDescription` row, its description shown whole however long it is)
+fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit) -> Unit {
+  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~, dense~, whole~, leading?=leading)
+}
+
+// (a stacked row (SettingsPanel's `layout: "stack"`): `flex-col items-stretch gap-md px-lg py-lg`, its control the
+// row's whole width and its title said only (`sr-only`), the rule under all but the last)
+fn stack_row(card : view::View, title : String, control : (view::View) -> Unit, last~ : Bool = false) -> Unit {
+  let _ = card.box(fn(r : view::View) -> Unit {
+    note_settings_row(title, r)
+    let _ = r.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg + (if last { 0.0 } else { comma_tokens::border_width_0_5 }))))
+    let _ = r.box(fn(c : view::View) -> Unit {
+      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).fills_across(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
+      control(c)
+    })
+    if !last {
+      let _ = r.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+    }
+  })
 }
 
 // (a row whose description changes: shown while it says something)
-fn row_by(card : view::View, title : String, description : () -> String, control : (view::View) -> Unit, last~ : Bool = false) -> Unit {
-  row_with(card, title, Some(description), control, last~, dim=false, live=true)
+fn row_by(card : view::View, title : String, description : () -> String, control : (view::View) -> Unit, last~ : Bool = false, whole~ : Bool = false) -> Unit {
+  row_with(card, title, Some(description), control, last~, dim=false, live=true, whole~)
 }
 
-fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false, dense~ : Bool = false, leading? : (view::View) -> Unit) -> Unit {
+fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false, dense~ : Bool = false, whole~ : Bool = false, leading? : (view::View) -> Unit) -> Unit {
   let _ = card.box(fn(r : view::View) -> Unit {
     // (the row a search result jumps to takes the focus, read out by its title: SettingsPanel's `data-setting-id`
     // row, `tabIndex={-1}`)
@@ -243,10 +275,10 @@ fn row_with(card : view::View, title : String, description : Option[() -> String
         Some(d) =>
         if live {
           copy.show(fn() { d() != "" }, fn(w : view::View) -> Unit {
-            let _ = words_node(w, d, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
+            let _ = words_node(w, d, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=if whole { 0 } else { 2 })
           })
         } else {
-          let _ = words_node(copy, d, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
+          let _ = words_node(copy, d, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=if whole { 0 } else { 2 })
         }
         None => ()
       }
@@ -511,24 +543,29 @@ fn general_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
   let is_web = fn() { m.can(comma_app_state::web_sign_in) }
   let ask_desktop = desktop_app_prompt_dialog(c, f.layer, m)
-  // (Reply style: the Router's, read with Model & API's agents; empty until it is read)
-  section(c, msg("settings_tone"), fn(card : view::View) {
-    row_by(card, msg("settings_reply_style"), fn() { if m.settings_failed("model:style") { msg("settings_reply_style_failed") } else { workspace_scoped(m, msg("settings_reply_style_description")) } }, fn(x : view::View) {
-      let _ = choice(x, f.layer, msg("settings_reply_style"), fn() { [("chat", msg("settings_reply_style_chat")), ("default", msg("settings_reply_style_standard"))] }, fn() { match m.settings_feed.get().models { Some(v) => v.reply_style; None => "" } }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetReplyStyle(id)) }, placeholder=msg("settings_reply_style_chat"), disabled=fn() { m.settings_feed.get().models == None })
-    }, last=true)
-  })
-  // (System prompt: the Router's instructions, edited in their dialog)
-  section(c, msg("settings_system_prompt"), fn(card : view::View) {
-    row_by(card, msg("settings_system_prompt_custom"), fn() {
-      let fd = m.settings_feed.get()
-      if fd.instructions_failed {
-        msg("settings_system_prompt_load_failed")
-      } else {
-        workspace_scoped(m, if fd.instructions.unwrap_or("") == "" { msg("settings_system_prompt_description") } else { msg("settings_system_prompt_set") })
-      }
-    }, fn(x : view::View) {
-      row_button(x, fn() { msg("settings_system_prompt_edit") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::SystemPrompt) }, busy=fn() { m.settings_feed.get().instructions == None || m.settings_busy("instructions") })
-    }, last=true)
+  // (a guest's session has no Router to set the tone or the instructions of: AppSettingsRoute.tsx
+  // `guestHiddenSettingsSectionIds` `general.tone`, `general.system-prompt`)
+  c.show(fn() { !m.more.guest_session.get() }, fn(g : view::View) -> Unit {
+    let _ = g.gap(view::Live::Is(comma_tokens::space_3xl))
+    // (Reply style: the Router's, read with Model & API's agents; empty until it is read)
+    section(g, msg("settings_tone"), fn(card : view::View) {
+      row_by(card, msg("settings_reply_style"), fn() { if m.settings_failed("model:style") { msg("settings_reply_style_failed") } else { workspace_scoped(m, msg("settings_reply_style_description")) } }, fn(x : view::View) {
+        let _ = choice(x, f.layer, msg("settings_reply_style"), fn() { [("chat", msg("settings_reply_style_chat")), ("default", msg("settings_reply_style_standard"))] }, fn() { match m.settings_feed.get().models { Some(v) => v.reply_style; None => "" } }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetReplyStyle(id)) }, placeholder=msg("settings_reply_style_chat"), disabled=fn() { m.settings_feed.get().models == None })
+      }, last=true)
+    })
+    // (System prompt: the Router's instructions, edited in their dialog)
+    section(g, msg("settings_system_prompt"), fn(card : view::View) {
+      row_by(card, msg("settings_system_prompt_custom"), fn() {
+        let fd = m.settings_feed.get()
+        if fd.instructions_failed {
+          msg("settings_system_prompt_load_failed")
+        } else {
+          workspace_scoped(m, if fd.instructions.unwrap_or("") == "" { msg("settings_system_prompt_description") } else { msg("settings_system_prompt_set") })
+        }
+      }, fn(x : view::View) {
+        row_button(x, fn() { msg("settings_system_prompt_edit") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::SystemPrompt) }, busy=fn() { m.settings_feed.get().instructions == None || m.settings_busy("instructions") })
+      }, last=true)
+    })
   })
   section(c, msg("settings_general"), fn(card : view::View) {
     row(card, msg("settings_default_home_view"), msg("settings_default_home_view_description"), fn(x : view::View) {
@@ -594,12 +631,12 @@ fn general_category(c : view::View, f : Frame) -> Unit {
     }
     // Quick Chat toggle (shown only when the desktop host attaches QuickChat; trigger matches quick_chat.pion).
     if show_quick_chat {
-      let qc_desc = if mac {
-        msg("settings_quick_chat_enabled_description", args=[("trigger", en_zh("Double-tap ⌘", "双击 ⌘"))])
-      } else {
-        msg("settings_quick_chat_enabled_description_windows", args=[("trigger", en_zh("Double-tap Ctrl", "双击 Ctrl"))])
+      // (AppSettingsRoute.tsx `app.quick-chat`: the shortcut as kept, or the platform's own, in the platform's words)
+      let qc_desc = fn() {
+        let trigger = quick_chat_trigger_words(m)
+        msg(if mac { "settings_quick_chat_enabled_description" } else { "settings_quick_chat_enabled_description_windows" }, args=[("trigger", trigger)])
       }
-      row(card, msg("settings_quick_chat"), qc_desc, fn(x : view::View) {
+      row_by(card, msg("settings_quick_chat"), qc_desc, fn(x : view::View) {
         pref_toggle(x, m, "quickChatEnabled", true, msg("settings_quick_chat"))
       }, last=!show_keep_awake)
     }
@@ -663,6 +700,17 @@ fn general_category(c : view::View, f : Frame) -> Unit {
       })
     }
   })
+  // (`/new-task`: whether its card makes the Task by itself with the choices it last made, on this device, and those
+  // choices while it does; a guest's session has none, `general.new-task`)
+  c.show(fn() { !m.more.guest_session.get() }, fn(g : view::View) -> Unit {
+    section(g, msg("settings_new_task_title"), fn(card : view::View) {
+      row(card, msg("settings_new_task_remember"), msg("settings_new_task_remember_description"), fn(x : view::View) {
+        pref_toggle(x, m, comma_app_state::slash_new_task_remember_pref, false, msg("settings_new_task_remember"))
+      }, last=true)
+      // (what `/new-task` then makes, chosen as on its card: in this workspace, on this device (the item's `content`))
+      new_task_choices(card, f.layer, m)
+    })
+  })
   // AirDrop reception (shown only on macOS desktop when the host exposes `airdrop`; includes device name row when on).
   if m.platform == comma_app_state::Platform::MacOS && !signals::untracked(is_web) && signals::untracked(fn() { m.can("airdrop") }) {
     let airdrop_editing : signals::Signal[Bool] = signals::signal(false)
@@ -675,54 +723,61 @@ fn general_category(c : view::View, f : Frame) -> Unit {
       let saved = m.pref("airDropName", "").trim(" \t\r\n").to_string()
       if saved != "" { saved } else { airdrop_default_name() }
     }
-    section(c, msg("settings_airdrop"), fn(card : view::View) {
-      row(card, msg("settings_show_in_airdrop"), msg("settings_show_in_airdrop_description"), fn(x : view::View) {
-        pref_toggle(x, m, "showInAirDrop", true, msg("settings_show_in_airdrop"))
-      }, last=false)
-      // Named only while nearby devices can see Comma (AppSettingsRoute.tsx:1544).
-      card.show(fn() { m.pref_on("showInAirDrop", true) }, fn(name_slot : view::View) -> Unit {
-        let name_desc = fn() -> String {
-          if airdrop_editing.get() && airdrop_field.text().trim(" \t\r\n").to_string().length() > 64 {
-            msg("settings_airdrop_name_too_long")
-          } else {
-            msg("settings_airdrop_name_description")
-          }
-        }
-        row_by(name_slot, msg("settings_airdrop_name"), name_desc, fn(x : view::View) {
-          x.switch_by(fn() { airdrop_editing.get() }, fn(ctrl : view::View, editing : Bool) -> Unit {
-            if !editing {
-              let _ = comma_ui::button_node(
-                ctrl,
-                airdrop_current_name,
-                fn() {
-                  airdrop_field.set(signals::untracked(airdrop_current_name))
-                  airdrop_editing.set(true)
-                },
-                hierarchy=comma_ui::Hierarchy::LinkGray,
-                size=comma_ui::Size::Sm,
-              )
+    // (a guest's session: `general.airdrop` hidden, its overlay naming this device from the account gone)
+    c.show(fn() { !m.more.guest_session.get() }, fn(g : view::View) -> Unit {
+      section(g, msg("settings_airdrop"), fn(card : view::View) {
+        row(card, msg("settings_show_in_airdrop"), msg("settings_show_in_airdrop_description"), fn(x : view::View) {
+          pref_toggle(x, m, "showInAirDrop", true, msg("settings_show_in_airdrop"))
+        }, last=false)
+        // Named only while nearby devices can see Comma (AppSettingsRoute.tsx:1544).
+        card.show(fn() { m.pref_on("showInAirDrop", true) }, fn(name_slot : view::View) -> Unit {
+          let name_desc = fn() -> String {
+            if airdrop_editing.get() && airdrop_field.text().trim(" \t\r\n").to_string().length() > 64 {
+              msg("settings_airdrop_name_too_long")
             } else {
-              let _ = ctrl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-              let _ = ctrl.box(fn(inp : view::View) -> Unit {
-                let _ = inp.width(view::Live::Is(Some(168.0)))
-                let _ = comma_ui::input_node(inp, airdrop_field, placeholder=signals::untracked(airdrop_default_name), label=msg("settings_airdrop_name"), size=comma_ui::ControlSize::ControlSm)
-              })
-              row_button(ctrl, fn() { msg("settings_profile_save") }, fn() {
-                let typed = airdrop_field.text().trim(" \t\r\n").to_string()
-                if typed.length() > 64 {
-                  return
-                }
-                let def = signals::untracked(airdrop_default_name)
-                let next = if typed == "" || typed == def { "" } else { typed }
-                act_do(m, comma_app_state::SettingsCmd::SetPref("airDropName", next))
-                airdrop_editing.set(false)
-              }, busy=fn() { airdrop_field.text().trim(" \t\r\n").to_string().length() > 64 }, hierarchy=comma_ui::Hierarchy::Primary)
-              row_button(ctrl, fn() { msg("settings_profile_cancel") }, fn() {
-                airdrop_editing.set(false)
-              })
+              msg("settings_airdrop_name_description")
             }
-          })
-        }, last=true)
+          }
+          row_by(name_slot, msg("settings_airdrop_name"), name_desc, fn(x : view::View) {
+            x.switch_by(fn() { airdrop_editing.get() }, fn(ctrl : view::View, editing : Bool) -> Unit {
+              if !editing {
+                // (useAirDropNameSetting.tsx: `link-gray` sm, `gap-xs text-quaternary`, its name then
+                // `ChevronRightSmallIcon` `size-4`)
+                let _ = comma_ui::button_node(
+                  ctrl,
+                  airdrop_current_name,
+                  fn() {
+                    airdrop_field.set(signals::untracked(airdrop_current_name))
+                    airdrop_editing.set(true)
+                  },
+                  hierarchy=comma_ui::Hierarchy::LinkGray,
+                  size=comma_ui::Size::Sm,
+                  trailing=ic("ChevronRightSmallIcon"),
+                  rest_ink=fn() { comma_ui::colors().text_quaternary },
+                )
+              } else {
+                let _ = ctrl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+                let _ = ctrl.box(fn(inp : view::View) -> Unit {
+                  let _ = inp.width(view::Live::Is(Some(168.0)))
+                  let _ = comma_ui::input_node(inp, airdrop_field, placeholder=signals::untracked(airdrop_default_name), label=msg("settings_airdrop_name"), size=comma_ui::ControlSize::ControlSm)
+                })
+                row_button(ctrl, fn() { msg("settings_profile_save") }, fn() {
+                  let typed = airdrop_field.text().trim(" \t\r\n").to_string()
+                  if typed.length() > 64 {
+                    return
+                  }
+                  let def = signals::untracked(airdrop_default_name)
+                  let next = if typed == "" || typed == def { "" } else { typed }
+                  act_do(m, comma_app_state::SettingsCmd::SetPref("airDropName", next))
+                  airdrop_editing.set(false)
+                }, busy=fn() { airdrop_field.text().trim(" \t\r\n").to_string().length() > 64 }, hierarchy=comma_ui::Hierarchy::Primary)
+                row_button(ctrl, fn() { msg("settings_profile_cancel") }, fn() {
+                  airdrop_editing.set(false)
+                })
+              }
+            })
+          }, last=true)
+        })
       })
     })
   }
@@ -732,9 +787,23 @@ fn general_category(c : view::View, f : Frame) -> Unit {
   if show_notch || show_cu_notch {
     section(c, msg("settings_notch"), fn(card : view::View) {
       if show_notch {
-        row(card, msg("settings_show_in_notch"), msg("settings_show_in_notch_description"), fn(x : view::View) {
-          pref_toggle(x, m, "showInNotch", false, msg("settings_show_in_notch"))
-        }, last=!show_cu_notch)
+        let _ = card.box(fn(group : view::View) -> Unit {
+          row(group, msg("settings_show_in_notch"), msg("settings_show_in_notch_description"), fn(x : view::View) {
+            pref_toggle(x, m, "showInNotch", false, msg("settings_show_in_notch"))
+          }, last=true)
+          // (AppSettingsRoute.tsx `app.notch`'s content: while the Notch is shown, its width's preview and slider under
+          // the row (NotchWidthSetting), opening and closing its way down the card as SettingsRowContent's Collapse does)
+          let shown = fn() { m.pref_on("showInNotch", false) }
+          group.show(shown, fn(sub : view::View) -> Unit {
+            comma_ui::fold_look(sub, shown)
+            notch_width_setting(sub, m)
+          })
+          if show_cu_notch {
+            let _ = group.box(fn(rule : view::View) -> Unit {
+              let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+            })
+          }
+        })
       }
       if show_cu_notch {
         row(card, msg("settings_computer_use_notch"), msg("settings_computer_use_notch_description"), fn(x : view::View) {
@@ -744,20 +813,23 @@ fn general_category(c : view::View, f : Frame) -> Unit {
     })
   }
   // Onboarding replay (AppSettingsRoute.tsx:1600; stays clickable while first-run auto-launch is not yet wired in hosts).
-  section(c, msg("settings_onboarding"), fn(card : view::View) {
-    row(card, msg("settings_onboarding_replay"), msg("settings_onboarding_replay_description"), fn(x : view::View) {
-      row_button(x, fn() { msg("settings_onboarding_replay_action") }, fn() {
-        let desktop_host = !signals::untracked(is_web)
-        let mac_host = m.platform == comma_app_state::Platform::MacOS && desktop_host
-        let has_shortcut = mac_host && signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) != ""
-        m.act(comma_app_state::AppAction::CloseSettings)
-        if desktop_host {
-          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(mac_host, has_shortcut)))
-        } else {
-          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBegin(false, false)))
-        }
-      })
-    }, last=true)
+  // A guest's session has none to replay (`general.onboarding` hidden).
+  c.show(fn() { !m.more.guest_session.get() }, fn(g : view::View) -> Unit {
+    section(g, msg("settings_onboarding"), fn(card : view::View) {
+      row(card, msg("settings_onboarding_replay"), msg("settings_onboarding_replay_description"), fn(x : view::View) {
+        row_button(x, fn() { msg("settings_onboarding_replay_action") }, fn() {
+          let desktop_host = !signals::untracked(is_web)
+          let mac_host = m.platform == comma_app_state::Platform::MacOS && desktop_host
+          let has_shortcut = mac_host && signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) != ""
+          m.act(comma_app_state::AppAction::CloseSettings)
+          if desktop_host {
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(mac_host, has_shortcut)))
+          } else {
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBegin(false, false)))
+          }
+        })
+      }, last=true)
+    })
   })
 }
 
@@ -812,7 +884,7 @@ fn say_update(m : comma_app_state::AppModel, u : comma_app_state::UpdateView) ->
     comma_app_state::UpdateView::ReadyOnRestart(v) =>
       m.say("", said="update_ready_title", detail=msg("update_ready_description", args=[("productName", "Comma"), ("version", v)]), tone=comma_app_state::NoticeTone::NoticeDone, actions=[("update_restart_now", comma_app_state::AppAction::RestartToUpdate)], key=update_toast, stays=true)
     comma_app_state::UpdateView::UpdateFailed(_) =>
-      m.say("Could not check for updates", title_zh="检查更新失败", detail=en_zh("Check your connection and try again.", "请检查网络连接后重试。"), tone=comma_app_state::NoticeTone::NoticeFailed, key=update_toast)
+      m.say("Could not check for updates", title_zh="检查更新失败", detail=msg("collab_guest_unavailable_body"), tone=comma_app_state::NoticeTone::NoticeFailed, key=update_toast)
   }
 }
 
@@ -947,6 +1019,53 @@ fn appearance_category(c : view::View, f : Frame, studio_open : signals::Signal[
   })
 }
 
+// Settings › General › Notch's width (AppSettingsRoute.tsx `notchSideWidth`, NotchWidthSetting): a width released shows
+// at once and stays until the preference says it, so a refused write glides back to the width kept; Preview on notch
+// shows the width the field shows once on the real Notch with the preview's title.
+fn notch_width_setting(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let saved = fn() -> Int { comma_app_state::notch_side_width_of(m.pref("notchSideWidth", "")) }
+  let draft : signals::Signal[Option[Int]] = signals::signal(None)
+  let _ = parent.box(fn(pad : view::View) -> Unit {
+    // (the row content's room: `px-xl pb-xl`, as Window transparency's)
+    let _ = pad.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_xl)))
+    pad.reacts(saved, fn(w : Int) -> Unit {
+      if signals::untracked(fn() { draft.get() }) == Some(w) {
+        draft.set(None)
+      }
+    }, at_start=false)
+    let _ = comma_ui::notch_width_setting_node(
+      pad,
+      fn() { (match draft.get() { Some(w) => w; None => saved() }).to_double() },
+      comma_app_state::notch_side_width_default.to_double(),
+      comma_app_state::notch_side_width_least.to_double(),
+      comma_app_state::notch_side_width_most.to_double(),
+      fn(w : Double) {
+        let n = comma_app_state::notch_side_width_of(w.round().to_int().to_string())
+        draft.set(Some(n))
+        act_do(m, comma_app_state::SettingsCmd::SetPref("notchSideWidth", n.to_string()))
+      },
+      fn() { msg("settings_notch_width") },
+      fn() { msg("settings_notch_width_reset") },
+      fn(w : Double) { msg("settings_notch_width_value", args=[("points", w.round().to_int().to_string())]) },
+      fn() { msg("settings_notch_preview_task") },
+      // (CommaLogoAnimation `size={14}`, white, its nested aperture the Notch's ink)
+      fn(slot : view::View, side : Double) {
+        let _ = comma_logo_animation_node(slot, side, fn() { comma_tokens::palette_base_white }, aperture=fn() { comma_tokens::palette_base_black })
+      },
+      on_preview=fn(w : Double) {
+        let n = comma_app_state::notch_side_width_of(w.round().to_int().to_string())
+        // (saved first, so the real Notch keeps what it showed)
+        if n != signals::untracked(saved) {
+          draft.set(Some(n))
+          act_do(m, comma_app_state::SettingsCmd::SetPref("notchSideWidth", n.to_string()))
+        }
+        act_do(m, comma_app_state::SettingsCmd::PreviewNotch(n, msg("settings_notch_preview_task")))
+      },
+      preview_label=fn() { msg("settings_notch_preview_on_notch") },
+    )
+  })
+}
+
 // --- Model & API (models/useModelsCategory.tsx) ---------------------------------------------------------------------
 
 fn profile_ok(p : comma_app_state::ProfileRow) -> Bool {
@@ -1047,8 +1166,9 @@ fn agent_picker(x : view::View, f : Frame, mv : signals::Signal[Option[comma_app
     let (all, profiles) = k
     let now = signals::untracked(chosen)
     let served : Array[comma_app_state::PickModel] = []
+    // (`pickerModels`: the one chosen, else a listed model some usable profile serves)
     for pm in all {
-      if pm.serving.length() > 0 || pm.id == now.0 {
+      if pm.id == now.0 || (pm.serving.length() > 0 && pm.listed) {
         served.push(pm)
       }
     }
@@ -1137,12 +1257,23 @@ fn models_waiting(card : view::View, m : comma_app_state::AppModel, failed : sig
       })
     } else {
       // (the profiles' row offers Add profile meanwhile, as `models.profiles.add`)
-      row_button(x, fn() { msg("settings_providers_add_profile") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::AddProvider) })
+      row_button(x, fn() { msg("settings_providers_add_profile") }, fn() { open_models_pick(m) })
     }
   }, last=true)
 }
 
 fn models_category(c : view::View, f : Frame) -> Unit {
+  c.switch_by(fn() { settings_subpage_now(comma_app_state::SettingsTab::Models) }, fn(v : view::View, sub : Option[SettingsSubpage]) -> Unit {
+    let _ = v.gap(view::Live::Is(comma_tokens::space_3xl))
+    match sub {
+      Some(SettingsSubpage::ModelsPick) => models_pick_page(v, f)
+      Some(SettingsSubpage::ModelsTokenDance) => models_token_dance_page(v, f)
+      _ => models_page(v, f)
+    }
+  })
+}
+
+fn models_page(c : view::View, f : Frame) -> Unit {
   let m = f.model
   // (the page's one read of the feed, kept apart from it: a change of the feed wakes this one effect, and the page's
   // rows only as what they show changes)
@@ -1154,16 +1285,37 @@ fn models_category(c : view::View, f : Frame) -> Unit {
   })
   let listed = fn() { match mv.get() { Some(v) => v.listed; None => false } }
   let _ = c.box(fn(sec : view::View) -> Unit {
-    sec.switch_by(listed, fn(s : view::View, ready : Bool) -> Unit {
+    // (made again as the Router is renamed: its row says its name)
+    sec.switch_by(fn() { (listed(), match mv.get() { Some(v) => v.router_name; None => "" }) }, fn(s : view::View, k : (Bool, String)) -> Unit {
+      let ready = k.0
       section(s, msg("settings_providers_agents"), fn(card : view::View) {
         if !ready {
           models_waiting(card, m, failed, msg("settings_providers_agents"), retry=true)
           return
         }
-        row(card, "Comma", msg("settings_providers_router_role"), fn(x : view::View) { agent_picker(x, f, mv, "router", "Comma") })
+        // (the Router: its own name, its role in a line ("Router ·" only where its name is its own), its rename the row's
+        // overflow action before the picker, so the Router's and the Worker's pickers end on one edge)
+        let rname = if k.1.trim(" ").to_string() != "" { k.1 } else { "Comma" }
+        let named = !is_router_word(rname.trim(" ").to_string())
+        row(card, rname, if named { msg("settings_providers_router_role") } else { msg("settings_providers_router_role_plain") }, fn(x : view::View) {
+          let more_open = signals::signal(false)
+          // (`.comma-settings-row-overflow`: shown while the row is under a mouse, holds the focus or has its menu open,
+          // and always where nothing hovers, only its opacity moving (`--motion-duration-state-change`))
+          let row_of = x.parent()
+          let _ = x.box(fn(ov : view::View) -> Unit {
+            let shown = fn() {
+              ui::pointing() != ui::Pointing::Mouse || more_open.get() || ov.focus_within() || (match row_of { Some(r) => r.pointer_within(); None => true })
+            }
+            let lit = comma_ui::eased_by(ov, shown, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+            let _ = ov.shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { if more_open.get() || ui::pointing() != ui::Pointing::Mouse { 1.0 } else { lit.shown(ov) } }))
+            let more = comma_ui::button_node(ov, fn() { msg("settings_providers_actions", args=[("name", rname)]) }, fn() { comma_ui::cause(fn() { more_open.set(!signals::untracked(fn() { more_open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=ic("MoreHorizontalIcon"), icon_only=true)
+            comma_ui::menu_node(f.layer, more, more_open, fn() { [comma_ui::menu_item(msg("settings_providers_rename"), fn() { open_dialog(m, comma_app_state::SettingsDialog::RenameAgent) })] }, label=msg("settings_providers_actions", args=[("name", rname)]), width=comma_ui::tw(48.0), ground_first=true)
+          })
+          agent_picker(x, f, mv, "router", rname)
+        })
         row(card, msg("settings_providers_worker"), msg("settings_providers_worker_role"), fn(x : view::View) { agent_picker(x, f, mv, "task", msg("settings_providers_worker")) })
-        row(card, en_zh("Task place", "任务运行位置"), en_zh("Where a Task runs when the Router names no place", "Router 未指定位置时任务的运行位置"), fn(x : view::View) {
-          let _ = choice(x, f.layer, en_zh("Task place", "任务运行位置"), fn() {
+        row(card, msg("settings_task_place"), msg("settings_task_place_hint"), fn(x : view::View) {
+          let _ = choice(x, f.layer, msg("settings_task_place"), fn() {
             let out = [("salix", msg("task_panel_run_place_comma"))]
             match mv.get() {
               Some(v) => if v.sandboxes { out.push(("sandbox", msg("task_panel_run_place_sandbox_plain"))) }
@@ -1179,8 +1331,14 @@ fn models_category(c : view::View, f : Frame) -> Unit {
   // (the provider profiles, off ones included: each its mark, name and plan, its quota left, what needs the person or
   // that it is off; pressed, its page; Add provider profile opens its dialog)
   let _ = c.box(fn(sec : view::View) -> Unit {
-    sec.switch_by(fn() { if listed() { match mv.get() { Some(v) => Some((v.profiles, v.more_profiles)); None => None } } else { None } }, fn(s : view::View, shown : Option[(Array[comma_app_state::ProfileRow], Bool)]) -> Unit {
-      section(s, msg("settings_providers_profiles"), fn(card : view::View) {
+    sec.switch_by(fn() { if listed() { match mv.get() { Some(v) => Some((v.profiles, v.more_profiles, active_local_models(m.local_models.get()))); None => None } } else { None } }, fn(s : view::View, shown3 : Option[(Array[comma_app_state::ProfileRow], Bool, Array[comma_app_state::LocalModelRuntimeView])]) -> Unit {
+      let shown = match shown3 { Some((a, b, _)) => Some((a, b)); None => None }
+      // (Add profile is the list's own action over it, as Devices' Add device is; with none yet, the card offers it)
+      let any = match shown3 { Some((ps, _, ls)) => ps.length() > 0 || ls.length() > 0; None => false }
+      let add = fn(t : view::View) {
+        let _ = comma_ui::button_node(t, fn() { msg("settings_providers_add_profile") }, fn() { open_models_pick(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"))
+      }
+      section(s, msg("settings_providers_profiles"), action?=if any { Some(add) } else { None }, fn(card : view::View) {
         let (profiles, more) = match shown {
           Some(ps) => ps
           None => {
@@ -1188,15 +1346,18 @@ fn models_category(c : view::View, f : Frame) -> Unit {
             return
           }
         }
-        if profiles.length() == 0 {
+        // (a server on this computer counts as one: the card offers Add profile only while there is none at all)
+        let locals = active_local_models(signals::untracked(fn() { m.local_models.get() }))
+        if profiles.length() == 0 && locals.length() == 0 {
           row(card, msg("settings_providers_empty_title"), msg("settings_providers_empty_hint"), fn(x : view::View) {
-            row_button(x, fn() { msg("settings_providers_add_profile") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::AddProvider) })
+            row_button(x, fn() { msg("settings_providers_add_profile") }, fn() { open_models_pick(m) })
           }, last=true)
           return
         }
-        for p in profiles {
+        for pi, p in profiles {
           let id = p.id
-          let src = p.source
+          let is_last = pi + 1 == profiles.length() && !more && locals.length() == 0
+          let brand = signals::untracked(fn() { profile_brand(m, p) })
           let pname = p.name
           let problem = profile_problem(p)
           row(card, p.name, profile_line(p, false), fn(x : view::View) {
@@ -1208,31 +1369,20 @@ fn models_category(c : view::View, f : Frame) -> Unit {
               let _ = words_node(x, fn() { meters }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
             }
             let _ = comma_ui::button_node(x, fn() { msg("settings_providers_open_named", args=[("name", p.name)]) }, fn() { open_dialog(m, comma_app_state::SettingsDialog::ManageProfile(id)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=comma_icons::outlined_chevron_right_small, icon_only=true)
-          }, leading=fn(g : view::View) {
-            if src == "custom" {
-              let _ = comma_ui::icon_node(g, ic("ApiConnectionIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
-            } else if src == "local-model" {
-              let _ = comma_ui::icon_node(g, ic("MacbookIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
-            } else if comma_icons::has_model_vendor_mark(src) {
-              let _ = comma_ui::model_vendor_icon_node(g, src, side=comma_tokens::space_xl, tint=true)
-            } else {
-              let ch = if pname.length() > 0 { pname.view(0, 1).to_string() } else { "?" }
-              let _ = g.box(fn(b : view::View) -> Unit {
-                let _ = b.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::radius_xs)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
-                let _ = words_node(b, fn() { ch }, comma_tokens::type_micro, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
-              })
-            }
+          }, last=is_last, leading=fn(g : view::View) {
+            device_tile(g, comma_tokens::space_4xl, comma_tokens::radius_md, fn(t : view::View, _ink : () -> Int64) { provider_mark(t, brand, pname) })
           })
         }
         // (another page of profiles, after them: `models.profiles.more`)
         if more {
           row(card, msg("settings_providers_more_profiles"), "", fn(x : view::View) {
             row_button(x, fn() { msg("settings_providers_more_profiles") }, fn() { act_do(m, comma_app_state::SettingsCmd::MoreProfiles) })
-          })
+          }, last=locals.length() == 0)
         }
-        row(card, msg("settings_providers_add_profile"), "", fn(x : view::View) {
-          row_button(x, fn() { msg("settings_providers_add_profile") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::AddProvider) })
-        }, last=true)
+        // (each server on this computer an Agent uses, after the profiles: `activeLocalModels.map(localModelRow)`)
+        for i, rt in locals {
+          local_model_row(card, m, rt, last=i + 1 == locals.length())
+        }
       })
     })
   })
@@ -1246,74 +1396,6 @@ fn models_category(c : view::View, f : Frame) -> Unit {
         let _ = words_node(l, fn() { msg("settings_providers_local_model") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
       })
       local_hold_notice(s, m)
-    })
-  })
-  // (local model servers on this computer (useLocalModelServers.ts): desktop-only when local Station IPC is available)
-  let _ = c.box(fn(sec : view::View) -> Unit {
-    sec.switch_by(fn() { m.local_models.get() }, fn(s : view::View, lm : comma_app_state::LocalModelsFeed) -> Unit {
-      if !lm.available {
-        return
-      }
-      section(s, msg("settings_providers_local_model"), fn(card : view::View) {
-        if lm.error != "" && lm.runtimes.length() == 0 {
-          let err_text = if lm.error == "WORKSPACE_MISSING" {
-            msg("settings_providers_local_model_workspace_missing")
-          } else {
-            msg("settings_providers_local_model_station_unavailable")
-          }
-          row(card, msg("settings_providers_local_model"), err_text, fn(x : view::View) {
-            row_button(x, fn() { msg("common_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::RefreshLocalModels) })
-          }, last=true)
-          return
-        }
-        let runtime_ids = ["codex", "claude"]
-        let find_rt = fn(rt : String) -> Option[comma_app_state::LocalModelRuntimeView] {
-          for r in lm.runtimes.to_array() {
-            if r.runtime == rt {
-              return Some(r)
-            }
-          }
-          None
-        }
-        for i, rt in runtime_ids {
-          let agent_name = if rt == "claude" { "Claude Code" } else { "Codex" }
-          let last = i + 1 == runtime_ids.length()
-          let cur = find_rt(rt)
-          let local_ep = match cur {
-            Some(r) if r.source == "endpoint" => r.local
-            _ => None
-          }
-          let title = msg("settings_providers_local_model_named", args=[("agent", agent_name)])
-          let subtitle = match local_ep {
-            Some(ep) =>
-              if ep.base_url != "" {
-                msg("settings_providers_local_model_row_address", args=[("address", ep.base_url)])
-              } else {
-                msg("settings_providers_local_model_missing")
-              }
-            None => msg("settings_providers_local_model_tile_hint")
-          }
-          row(card, title, subtitle, fn(x : view::View) {
-            match local_ep {
-              Some(ep) => {
-                if ep.status == "failed" {
-                  let _ = comma_ui::badge_node(x, fn() { msg("settings_providers_local_model_unreachable") }, tone=comma_ui::Tone::Warning)
-                } else if ep.status == "ok" || ep.status == "connected" {
-                  let _ = comma_ui::badge_node(x, fn() { msg("settings_providers_connected") }, tone=comma_ui::Tone::Gray)
-                } else if ep.status == "checking" {
-                  let _ = comma_ui::badge_node(x, fn() { msg("settings_providers_checking") }, tone=comma_ui::Tone::Gray)
-                }
-                let _ = comma_ui::button_node(x, fn() { msg("settings_providers_local_model_edit") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::LocalModelDetail(rt)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
-              }
-              None => {
-                row_button(x, fn() { msg("settings_providers_local_model_connect_title") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::LocalModelConnect(rt)) })
-              }
-            }
-          }, last=last, leading=fn(g : view::View) {
-            let _ = comma_ui::icon_node(g, ic("MacbookIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
-          })
-        }
-      })
     })
   })
 }
@@ -1672,6 +1754,10 @@ pub enum SettingsSubpage {
   // Settings › Requests: a waiting request's Review (the request as it was opened), and Enter invite.
   TaskRequestReview(comma_app_state::IncomingRequestRow)
   TaskRequestInvite
+  // Settings › Model & API: the Add profile page (useModelsCategory.tsx `view.kind === "pick"`), and TokenDance's
+  // one-click connect (`view.kind === "tokendance"`).
+  ModelsPick
+  ModelsTokenDance
 }
 
 let settings_subpage_stack : signals::Signal[Array[(comma_app_state::SettingsTab, SettingsSubpage)]] = signals::signal([])
@@ -1793,6 +1879,10 @@ pub fn settings_modal(f : Frame) -> Unit {
   // the trail itself showed (a step back or forward) no step)
   let was_open = [false]
   f.layer.node().reacts(fn() { (m.settings.get(), m.ui.workspace_id.get(), m.account.get().workspace) }, fn(st : (Option[comma_app_state::SettingsTab], String, String)) {
+    // (TokenDance's page left: its sign-in goes on, shown nowhere (useTokenDanceConnect.ts `clear`))
+    if signals::untracked(fn() { settings_subpage_now(comma_app_state::SettingsTab::Models) }) == Some(SettingsSubpage::ModelsTokenDance) {
+      act_do(m, comma_app_state::SettingsCmd::SignInClear)
+    }
     settings_clear_subpages()
     match st.0 {
       Some(tab) => {
@@ -1816,9 +1906,19 @@ pub fn settings_modal(f : Frame) -> Unit {
   // (its own menus float in the same layer, made after it, so over it)
   let _ = f.layer.node().box(fn(host : view::View) -> Unit {
     let _ = host.over(view::Live::Is(true))
-    // (Settings opens as Comma's dialog does: the scrim fading in and the card from 0.97 over dialog-enter on
-    // surface-smooth-out, both gone over dialog-exit on sharp-in: floating.pion `dialog_node`, Dialog.tsx)
+    // (Settings opens as SettingsDialog.tsx's modal does: the scrim fading in and the card as one from 0.97 over
+    // dialog-enter on surface-smooth-out (`fade-in zoom-in-[0.97]`), both gone the same way over dialog-exit on
+    // sharp-in (`fade-out zoom-out-[0.97]`))
     let open = fn() { m.settings.get() != None }
+    // (the category it last showed, kept while it leaves: closing never empties its title or its page under the
+    // fading card, as the unmounting React modal keeps its last render; opened again it shows the new one at once)
+    let held : signals::Signal[Option[comma_app_state::SettingsTab]] = signals::signal(signals::untracked(fn() { m.settings.get() }))
+    host.reacts(fn() { m.settings.get() }, fn(t : Option[comma_app_state::SettingsTab]) -> Unit {
+      if t != None {
+        held.set(t)
+      }
+    }, at_start=false)
+    let shown_tab = fn() -> Option[comma_app_state::SettingsTab] { settings_shown_tab(m.settings.get(), held.get()) }
     host.reacts(open, fn(on : Bool) -> Unit {
       if !on && signals::untracked(fn() { studio_open.get() }) {
         studio_open.set(false)
@@ -1840,7 +1940,7 @@ pub fn settings_modal(f : Frame) -> Unit {
       let menus = comma_ui::Layer::new()
       let sf = Frame::{ layer: menus, model: m }
       // (the scrim, `comma-dialog-scrim`: alpha-black-10, dark alpha-black-30; a press on it closes Settings)
-      let _ = plain_button(o, fn() { msg("settings_close") }, fn() { m.act(comma_app_state::AppAction::CloseSettings) }, fn(sc : view::View) {
+      let _ = plain_button(o, fn() { msg("settings_close") }, fn() { if signals::untracked(open) { m.act(comma_app_state::AppAction::CloseSettings) } }, fn(sc : view::View) {
         let _ = sc.over(view::Live::Is(true)).alpha(view::Live::By(fn() { e.shown(sc) })).ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
       })
       // (while Theme Studio is open a press beside the card closes it alone, as the topmost overlay's is: it takes the press
@@ -1852,11 +1952,14 @@ pub fn settings_modal(f : Frame) -> Unit {
       comma_ui::layer_node(o, menus)
       studio_popover(menus, m, studio_open)
       let make_card = fn(card : view::View) -> Unit {
+        // (coming in and leaving, the card and all it holds fade as one, a group's opacity as CSS `opacity` is
+        // (`fade-in` / `fade-out` on the Modal): its ground, its rail and its page together, never a whole white card
+        // ahead of its words nor its words gone ahead of an empty card; while it leaves it takes no press, so nothing
+        // in it reopens what is closing)
         let _ = card
         .scale(view::Live::By(fn() { dialog_from + (1.0 - dialog_from) * e.shown(card) }))
-        .alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(card)) }))
-        // (its ground whole before its words come: `words_share` on what it holds)
-        let words_in = fn(v : view::View) { let _ = v.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(card)) })) }
+        .group_alpha(view::Live::By(fn() { settings_card_alpha(e.shown(card)) }))
+        .presses(view::Live::By(open))
         // (`h-[750px] max-h-full w-[1180px] max-w-full` in the overlay's `p-xl`: never past the window's edges; at
         // `settingsTabsMaxWidth` or narrower the categories go to a row over the content)
         let card_w = fn() { fit(1180.0, ui::window_size_now().0 - 2.0 * comma_tokens::space_xl) }
@@ -1871,7 +1974,10 @@ pub fn settings_modal(f : Frame) -> Unit {
           // (the platform's own modifier: ⌘ on the Mac (Ctrl+[ left to the system), Ctrl elsewhere)
           let primary = if m.platform == comma_app_state::Platform::MacOS { (k.mods / ui::mod_cmd) % 2 == 1 && (k.mods / ui::mod_ctrl) % 2 == 0 } else { (k.mods / ui::mod_ctrl) % 2 == 1 }
           let alt = (k.mods / ui::mod_alt) % 2 == 1
-          if k.code == ui::key_escape && signals::untracked(fn() { m.settings.get() }) != None {
+          if !signals::untracked(open) {
+            // (leaving: its keys are no longer its own)
+            false
+          } else if k.code == ui::key_escape {
             if settings_pop_subpage() {
               true
             } else {
@@ -1896,7 +2002,6 @@ pub fn settings_modal(f : Frame) -> Unit {
         // card a row over the content instead: `w-full min-h-6xl border-b-[0.5px] border-primary pl-lg
         // pr-[calc(lg+5xl+sm)]`, clear of the close button, its categories alone)
         let _ = card.box(fn(side : view::View) -> Unit {
-          words_in(side)
           let _ = side
           .width(view::Live::By(fn() { if tabs() { None } else { Some(286.0) } }))
           .height(view::Live::By(fn() { if tabs() { Some(comma_tokens::space_6xl) } else { None } }))
@@ -1916,27 +2021,31 @@ pub fn settings_modal(f : Frame) -> Unit {
         })
         // (category: `mx-auto w-[640px] px-xl py-3xl`, title `px-xl text-xl font-medium`, sections `gap-3xl`)
         let _ = card.box(fn(content : view::View) -> Unit {
-          words_in(content)
           let _ = content.fill()
           let content_scroll = view::Scroll::new()
           follow_settings_jump(content, content_scroll)
           let _ = settings_scroll_area_node(content, scroll=content_scroll, fn(s : view::View) {
             let _ = s.lines_up(view::Live::Is(Some(view::Along::Middle)))
             let _ = s.box(fn(col : view::View) -> Unit {
-              // (a page that lays out a table takes the content's whole width (`px-5xl`): the Inbound API's keys)
-              let wide = fn() { let t = m.settings.get(); t == Some(comma_app_state::SettingsTab::InboundApi) || t == Some(comma_app_state::SettingsTab::Labels) }
-              let _ = col.width(view::Live::By(fn() { Some(if wide() { 892.0 - 2.0 * comma_tokens::space_5xl + 2.0 * comma_tokens::space_xl } else { 640.0 }) })).max_width(view::Live::By(fn() { Some(if wide() { 892.0 } else { 640.0 }) })).shrink(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).gap(view::Live::By(fn() { if (match m.settings.get() { Some(t) => settings_detail_open(t); None => false }) { 0.0 } else { comma_tokens::space_3xl } }))
+              // (a page that lays out a table takes the content's whole width, whatever the window leaves it
+              // (`.comma-task-labels-page`: `w-full`, `px-5xl`, its own head at the 5xl): the Inbound API's keys and the
+              // labels' table, inset `5xl - xl` with the column's own `xl` making up the rest; every other page
+              // `mx-auto w-[640px] max-w-full`)
+              let wide = fn() { let t = shown_tab(); t == Some(comma_app_state::SettingsTab::InboundApi) || t == Some(comma_app_state::SettingsTab::Labels) }
+              let _ = col.width(view::Live::By(fn() { if wide() { None } else { Some(640.0) } })).max_width(view::Live::By(fn() { if wide() { None } else { Some(640.0) } })).fills_across(view::Live::By(wide)).margin(view::Live::By(fn() { if wide() { (comma_tokens::space_5xl - comma_tokens::space_xl, 0.0, comma_tokens::space_5xl - comma_tokens::space_xl, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } })).shrink(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).gap(view::Live::By(fn() { if (match shown_tab() { Some(t) => settings_detail_open(t); None => false }) { 0.0 } else { comma_tokens::space_3xl } }))
               let _ = col.box(fn(h : view::View) -> Unit {
                 let _ = h.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
                 // (the title, a page's own action beside it (Devices' Add device) and its description under it)
                 // (a page of the category's own (Tailscale's connection settings) brings its own head)
-                h.switch_by(fn() { let t = m.settings.get(); (match t { Some(x) => if settings_detail_open(x) { None } else { t }; None => None }, locale()) }, fn(hv : view::View, k : (Option[comma_app_state::SettingsTab], comma_i18n::Locale)) -> Unit {
+                h.switch_by(fn() { let t = shown_tab(); (match t { Some(x) => if settings_detail_open(x) { None } else { t }; None => None }, locale()) }, fn(hv : view::View, k : (Option[comma_app_state::SettingsTab], comma_i18n::Locale)) -> Unit {
                   match k.0 {
                     Some(t) => {
                       let (action, about) = category_head(t)
                       let _ = hv.gap(view::Live::Is(comma_tokens::space_xxs))
                       let _ = hv.box(fn(r : view::View) -> Unit {
-                        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+                        // (its end clear of the close button over the card's corner, where a narrow card brings the
+                        // column under it: `settings_head_clearance`)
+                        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::By(fn() { (0.0, 0.0, if tabs() { 0.0 } else { settings_head_clearance(card_w(), wide()) }, 0.0) }))
                         let _ = r.box(fn(w : view::View) -> Unit {
                           let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
                           let _ = words_node(w, fn() { page_title(t) }, comma_tokens::type_scale_text_xl, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
@@ -1967,7 +2076,7 @@ pub fn settings_modal(f : Frame) -> Unit {
               })
               let _ = col.box(fn(body : view::View) -> Unit {
                 // (every category has its body: settings_pages.pion `category_body`)
-                body.switch_by(fn() { (m.settings.get(), locale()) }, fn(c : view::View, k : (Option[comma_app_state::SettingsTab], comma_i18n::Locale)) -> Unit {
+                body.switch_by(fn() { (shown_tab(), locale()) }, fn(c : view::View, k : (Option[comma_app_state::SettingsTab], comma_i18n::Locale)) -> Unit {
                   match k.0 {
                     Some(tab) => category_body(c, sf, tab, studio_open)
                     None => ()
@@ -1977,13 +2086,12 @@ pub fn settings_modal(f : Frame) -> Unit {
             })
           }, label=msg("nav_settings"))
         })
-        // (close: `absolute right-lg top-lg`, a tertiary-gray md icon button with the 24 X)
+        // (close: `<CloseButton size="lg">`, 28 across with its 20 X, `absolute right-lg top-lg`, lit on
+        // `sidebar-bg-item`)
         let _ = card.box(fn(x : view::View) -> Unit {
-          words_in(x)
-          // (in the tab row's corner on a narrow card: `data-[layout=tabs]:top-xs`)
-          let _ = x.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_lg), Some(comma_tokens::space_lg), None)).offset(view::Live::By(fn() { (0.0, if tabs() { comma_tokens::space_xs - comma_tokens::space_lg } else { 0.0 }) }))
-          // (`[&_.comma-icon-slot]:size-6`: the X in a 24 slot, its box 40, not the md slot's 20)
-          let _ = comma_ui::button_node(x, fn() { msg("settings_close") }, fn() { m.act(comma_app_state::AppAction::CloseSettings) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Md, leading=ic("XIcon"), icon_only=true, icon_side=comma_ui::tw(6.0), hover_ground=fn() { comma_ui::colors().sidebar_bg_item })
+          // (in the tab row's 48 on a narrow card, on the tabs' centre line: `data-[layout=tabs]:top-2.5`)
+          let _ = x.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_lg), Some(comma_tokens::space_lg), None)).offset(view::Live::By(fn() { (0.0, if tabs() { comma_ui::tw(2.5) - comma_tokens::space_lg } else { 0.0 }) }))
+          let _ = comma_ui::close_button_node(x, fn() { msg("settings_close") }, fn() { if signals::untracked(open) { m.act(comma_app_state::AppAction::CloseSettings) } })
         })
       }
       make_card(card_at)
@@ -1999,6 +2107,38 @@ pub fn settings_modal(f : Frame) -> Unit {
       settings_dialogs(f)
     }
   })
+}
+
+///|
+/// The category Settings shows: the one open, or while it leaves the one it last showed (`held`), so the card fades
+/// out with its title and page still in it.
+pub fn settings_shown_tab(open : Option[comma_app_state::SettingsTab], held : Option[comma_app_state::SettingsTab]) -> Option[comma_app_state::SettingsTab] {
+  match open {
+    Some(t) => Some(t)
+    None => held
+  }
+}
+
+///|
+/// The Settings card's opacity at `shown` (0 gone, 1 there, already eased): the modal's own `fade-in` / `fade-out`,
+/// the whole card at once (SettingsDialog.tsx `modalMotion`), never its ground ahead of its words.
+pub fn settings_card_alpha(shown : Double) -> Double {
+  if shown < 0.0 { 0.0 } else if shown > 1.0 { 1.0 } else { shown }
+}
+
+///|
+/// How far a category's head row (its title and its action: Reset all to defaults, Add device) keeps its end in from
+/// where the column puts it, so nothing in it lies under the close button over the card's corner: the button's place
+/// (`right-lg`, its box at most `5xl`) and `sm` beside it, as the narrow card's tab row keeps clear of it
+/// (`pr-[calc(lg+5xl+sm)]`). `card_w` the card's width with its rail beside the content (286), `wide` a page that
+/// takes the content's whole width (inset `5xl - xl`), every other page's column `w-[640px] max-w-full` in the middle;
+/// the column's `px-xl` and the head's own `px-xl` already keep it in. 0 where the card is wide enough.
+pub fn settings_head_clearance(card_w : Double, wide : Bool) -> Double {
+  let content = card_w - 286.0
+  let col = if wide { content - 2.0 * (comma_tokens::space_5xl - comma_tokens::space_xl) } else { fit(640.0, content) }
+  let end_in = (content - col) / 2.0 + 2.0 * comma_tokens::space_xl
+  let clear = comma_tokens::space_lg + comma_tokens::space_5xl + comma_tokens::space_sm
+  if end_in >= clear { 0.0 } else { clear - end_in }
 }
 
 ///|
@@ -2070,8 +2210,12 @@ pub fn settings_items(m : comma_app_state::AppModel, tabs : Array[comma_app_stat
   for t in tabs {
     match t {
       comma_app_state::SettingsTab::General => {
-        add(t, msg("settings_tone"), msg("settings_reply_style"), msg("settings_reply_style_description"), ["tone", "style", "chat", "standard", "语气", "风格", "聊天感", "标准"])
-        add(t, msg("settings_system_prompt"), msg("settings_system_prompt_custom"), msg("settings_system_prompt_description"), [])
+        // (a guest's General has no tone, system prompt or onboarding: `guestHiddenSettingsSectionIds`)
+        let guest = signals::untracked(fn() { m.more.guest_session.get() })
+        if !guest {
+          add(t, msg("settings_tone"), msg("settings_reply_style"), msg("settings_reply_style_description"), ["tone", "style", "chat", "standard", "语气", "风格", "聊天感", "标准"])
+          add(t, msg("settings_system_prompt"), msg("settings_system_prompt_custom"), msg("settings_system_prompt_description"), [])
+        }
         let g = msg("settings_general")
         add(t, g, msg("settings_default_home_view"), msg("settings_default_home_view_description"), [])
         add(t, g, msg("settings_language"), msg("settings_language_description"), [])
@@ -2080,7 +2224,10 @@ pub fn settings_items(m : comma_app_state::AppModel, tabs : Array[comma_app_stat
         if dock_shown(m) {
           add(t, g, msg("settings_show_in_dock"), msg("settings_show_in_dock_description"), [])
         }
-        add(t, msg("settings_onboarding"), msg("settings_onboarding_replay"), msg("settings_onboarding_replay_description"), [])
+        if !guest {
+          add(t, msg("settings_new_task_title"), msg("settings_new_task_remember"), msg("settings_new_task_remember_description"), ["/new-task", "new task", "remember", "记住选择", "新建任务"])
+          add(t, msg("settings_onboarding"), msg("settings_onboarding_replay"), msg("settings_onboarding_replay_description"), [])
+        }
       }
       comma_app_state::SettingsTab::Privacy => {
         add(t, "", msg("settings_share_location"), msg("settings_share_location_description"), [])
@@ -2281,11 +2428,12 @@ fn settings_rail(side : view::View, m : comma_app_state::AppModel) -> Unit {
     }
   }, at_start=false)
   let selected_tab : signals::Keyed[String] = signals::keyed()
+  // (Settings closing keeps its category chosen while the card fades: only a category shown changes it)
   let sync_selected = fn(cur : Option[comma_app_state::SettingsTab]) -> Unit {
-    selected_tab.set(match cur {
-      Some(t) => [t.id()]
-      None => []
-    })
+    match cur {
+      Some(t) => selected_tab.set([t.id()])
+      None => ()
+    }
   }
   sync_selected(signals::untracked(fn() { m.settings.get() }))
   side.reacts(fn() { m.settings.get() }, sync_selected, at_start=false)
@@ -2293,11 +2441,11 @@ fn settings_rail(side : view::View, m : comma_app_state::AppModel) -> Unit {
     let _ = sc.fill()
     let _ = comma_ui::scroll_area_node(sc, fn(s : view::View) {
       // (what the search finds changes with what the pages show: Model & API's agents once its catalog is read)
-      s.switch_by(fn() { (m.settings_query.get(), locale(), m.settings_feed.get().team, team_name(m), m.can(comma_app_state::web_sign_in), m.condensed_workspace_visible(), models_agents_shown(m), m.settings_feed.get().proactivity_enabled) }, fn(g : view::View, k : (String, comma_i18n::Locale, Bool, String, Bool, Bool, Bool, Bool)) -> Unit {
+      s.switch_by(fn() { (m.settings_query.get(), locale(), (m.settings_feed.get().team, m.more.guest_session.get()), team_name(m), m.can(comma_app_state::web_sign_in), m.condensed_workspace_visible(), models_agents_shown(m), m.settings_feed.get().proactivity_enabled) }, fn(g : view::View, k : (String, comma_i18n::Locale, (Bool, Bool), String, Bool, Bool, Bool, Bool)) -> Unit {
         // (the nav: `gap-xl pb-xl pr-[calc(var(--scroll-area-scrollbar-size)+var(--scroll-area-scrollbar-inset)+var(--spacing-xs))]`,
         // its rows clear of the scrollbar)
         let _ = g.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((0.0, 0.0, comma_tokens::css_scroll_area_scrollbar_size + comma_tokens::css_scroll_area_scrollbar_inset + comma_tokens::space_xs, comma_tokens::space_xl)))
-        let groups = comma_app_state::settings_groups_for("", tab_label, team=k.2, platform=m.platform, web=k.4, condensed=k.5, proactivity=k.7)
+        let groups = comma_app_state::settings_groups_for("", tab_label, team=k.2.0, guest=k.2.1, platform=m.platform, web=k.4, condensed=k.5, proactivity=k.7)
         if k.0.trim(" ").to_string() != "" {
           let tabs : Array[comma_app_state::SettingsTab] = []
           for grp in groups {
@@ -2333,19 +2481,20 @@ fn settings_tab_row(v : view::View, m : comma_app_state::AppModel) -> Unit {
   let tabs : Array[(comma_app_state::SettingsTab, view::View)] = []
   follow_settings_tab(v, m, scroll, tabs)
   let selected_tab : signals::Keyed[String] = signals::keyed()
+  // (Settings closing keeps its category chosen while the card fades: only a category shown changes it)
   let sync_selected = fn(cur : Option[comma_app_state::SettingsTab]) -> Unit {
-    selected_tab.set(match cur {
-      Some(t) => [t.id()]
-      None => []
-    })
+    match cur {
+      Some(t) => selected_tab.set([t.id()])
+      None => ()
+    }
   }
   sync_selected(signals::untracked(fn() { m.settings.get() }))
   v.reacts(fn() { m.settings.get() }, sync_selected, at_start=false)
   let _ = comma_ui::scroll_area_x_node(v, scroll~, fn(s : view::View) {
-    s.switch_by(fn() { (locale(), m.settings_feed.get().team, m.can(comma_app_state::web_sign_in), m.condensed_workspace_visible(), m.settings_feed.get().proactivity_enabled) }, fn(r : view::View, k : (comma_i18n::Locale, Bool, Bool, Bool, Bool)) -> Unit {
+    s.switch_by(fn() { (locale(), (m.settings_feed.get().team, m.more.guest_session.get()), m.can(comma_app_state::web_sign_in), m.condensed_workspace_visible(), m.settings_feed.get().proactivity_enabled) }, fn(r : view::View, k : (comma_i18n::Locale, (Bool, Bool), Bool, Bool, Bool)) -> Unit {
       let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_3xl, 0.0))).min_height(view::Live::Is(Some(comma_tokens::space_6xl)))
       tabs.clear()
-      for grp in comma_app_state::settings_groups_for("", tab_label, team=k.1, platform=m.platform, web=k.2, condensed=k.3, proactivity=k.4) {
+      for grp in comma_app_state::settings_groups_for("", tab_label, team=k.1.0, guest=k.1.1, platform=m.platform, web=k.2, condensed=k.3, proactivity=k.4) {
         for t in grp.1 {
           tabs.push((t, settings_tab(r, m, t, selected_tab)))
         }

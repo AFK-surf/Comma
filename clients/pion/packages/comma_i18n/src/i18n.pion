@@ -210,12 +210,58 @@ pub fn fill(s : String, args : Array[(String, String)]) -> String {
 ///|
 /// `key`'s message in `loc` with `args` filled in (`[("org", "Acme")]`).
 pub fn format(loc : Locale, key : Key, args : Array[(String, String)]) -> String {
-  let s = text(loc, key)
   if args.is_empty() {
-    s
-  } else {
-    fill(s, args)
+    return text(loc, key)
   }
+  // (a plural message given its `count` takes the form its count calls for (the inlang `countPlural = count: plural`
+  // matcher): "1 member", never "1 members")
+  let s = match count_of(args) {
+    Some(n) => plural_text(loc, key, n)
+    None => text(loc, key)
+  }
+  fill(s, args)
+}
+
+// (the `count` argument as a whole number, if it is one: a formatted one ("1,000") is no "one")
+fn count_of(args : Array[(String, String)]) -> Option[Int] {
+  for a in args {
+    if a.0 == "count" {
+      let w = a.1
+      if w.length() == 0 || w.length() > 9 {
+        return None
+      }
+      let mut n = 0
+      let neg = w.code_unit_at(0) == 0x2D && w.length() > 1
+      let mut i = if neg { 1 } else { 0 }
+      while i < w.length() {
+        let c = w.code_unit_at(i).to_int()
+        if c < 0x30 || c > 0x39 {
+          return None
+        }
+        n = n * 10 + (c - 0x30)
+        i += 1
+      }
+      return Some(if neg { -n } else { n })
+    }
+  }
+  None
+}
+
+// (`key`'s text in `loc` for `count`: its one form where `count` calls for it and it has one, else its text)
+fn plural_text(loc : Locale, key : Key, count : Int) -> String {
+  if plural_category(loc, count) == "one" {
+    let ones = match loc {
+      Locale::En => ones_en
+      Locale::ZhCn => ones_zh_cn
+    }
+    for p in ones {
+      let (id, one) = p
+      if id == key.id {
+        return one
+      }
+    }
+  }
+  text(loc, key)
 }
 
 ///|
@@ -231,20 +277,7 @@ pub fn plural_category(loc : Locale, count : Int) -> String {
 /// A plural message (`countPlural = count: plural`) in `loc` for `count`, with `args` filled in (`count` given as
 /// the number unless `args` gives it). A message without plural forms is `format`'s.
 pub fn plural(loc : Locale, key : Key, count : Int, args : Array[(String, String)]) -> String {
-  let ones = match loc {
-    Locale::En => ones_en
-    Locale::ZhCn => ones_zh_cn
-  }
-  let mut s = text(loc, key)
-  if plural_category(loc, count) == "one" {
-    for p in ones {
-      let (id, one) = p
-      if id == key.id {
-        s = one
-        break
-      }
-    }
-  }
+  let s = plural_text(loc, key, count)
   if args.is_empty() {
     return fill(s, [("count", "\{count}")])
   }

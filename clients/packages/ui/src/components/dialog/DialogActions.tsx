@@ -1,7 +1,7 @@
 import { useContext } from "react";
-import { Button } from "../Button";
+import { Button, CloseButton } from "../Button";
 import { OverlayTriggerStateContext } from "react-aria-components";
-import { LoadingCircleIcon, XIcon } from "../icons";
+import { LoadingCircleIcon } from "../icons";
 import { definedProps } from "../utils";
 import { DialogShortcutIcon } from "./DialogShortcutIcon";
 import {
@@ -77,18 +77,15 @@ export const DialogCloseButton = ({
   compact = false,
   onPress,
 }: {
-  /** The compose variant's: an xs button on its one-chip title row. */
+  /** Kept for compatibility; default and compose dialogs share the 28px lg close tier. */
   compact?: boolean;
   onPress?: () => void;
 }) => (
-  <Button
+  <CloseButton
     {...definedProps({ onPress })}
     aria-label="Close dialog"
     className={compact ? dialogComposeCloseButton : dialogCloseButton}
-    hierarchy="tertiary-gray"
-    iconLeading={<XIcon />}
-    iconOnly
-    size={compact ? "xs" : "md"}
+    size="lg"
     style={dialogCloseButtonStyle}
   />
 );

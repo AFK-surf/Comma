@@ -63,8 +63,23 @@ defmodule CommaWeb.CollaborationEndpoints do
     end
   end
 
-  def start(conn, workspace_id),
-    do: run(conn, 201, &Collaborations.start(&1, &2, workspace_id, body(conn)))
+  @impl SalixIM.Ports.Collaborations
+  def list_for_router(group_id, user_id), do: Collaborations.router_list(group_id, user_id)
+
+  def start(conn, workspace_id) do
+    attrs = body(conn)
+
+    run(conn, 201, fn user, session ->
+      case Collaborations.start(user, session, workspace_id, attrs) do
+        {:ok, %{"task" => %{"id" => task_id}} = started} ->
+          tell_collaboration_started(workspace_id, user["id"], attrs, task_id)
+          {:ok, started}
+
+        other ->
+          other
+      end
+    end)
+  end
 
   def members(conn, workspace_id, task_id),
     do: run(conn, 200, &Collaborations.members(&1, &2, workspace_id, task_id))
@@ -126,6 +141,42 @@ defmodule CommaWeb.CollaborationEndpoints do
         json(conn, 401, %{error: "unauthorized"})
     end
   end
+
+  # Tell the host's Router that a Collaborative Task started from the window,
+  # without waking it and without its words or title: no Router reads a shared
+  # task, and a title may be the first line of a forwarded message.
+  # Each Collaborative Task lives in its own router-less Group, so the notice
+  # goes to the host Workspace's default Group (`default_group_id`).
+  defp tell_collaboration_started(workspace_id, user_id, attrs, task_id)
+       when is_binary(workspace_id) and workspace_id != "" and is_binary(task_id) and
+              task_id != "" do
+    with {:ok, %{"default_group_id" => home_group_id}}
+         when is_binary(home_group_id) and home_group_id != "" <-
+           Comma.Workspaces.get(workspace_id) do
+      request_key =
+        case attrs["client_request_id"] do
+          id when is_binary(id) and id != "" -> id
+          _ -> task_id
+        end
+
+      context =
+        "The person started a Task together (conversation #{task_id}) from the New task " <>
+          "window, so you were not asked. You cannot read it: its title and what is said in it " <>
+          "belong to its people. Its status is in the collaborations of " <>
+          "im_api.internal.task.list. This is context only, not a request."
+
+      SalixIM.ModelMentionTask.tell_router_later(
+        home_group_id,
+        "window-collaboration:" <> to_string(user_id) <> ":" <> request_key,
+        context,
+        "shared_task"
+      )
+    else
+      _ -> :ok
+    end
+  end
+
+  defp tell_collaboration_started(_workspace_id, _user_id, _attrs, _task_id), do: :ok
 
   # The host hears in Home that a member declined or left
   # (`CommaWeb.CollaborationNotice`). The answer is already kept: a notice that

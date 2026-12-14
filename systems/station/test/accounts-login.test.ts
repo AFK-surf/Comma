@@ -82,6 +82,32 @@ test("the machine's Claude sign-in keeps its login where Claude Code reads it fi
   }
 });
 
+test("claude auth login receives privacy defaults and preserves explicit overrides", async () => {
+  const dir = temp("login-privacy");
+  const seen = join(dir, "seen");
+  const fake = join(dir, "fake-claude");
+  script(
+    fake,
+    `#!/bin/sh
+printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$DISABLE_ERROR_REPORTING" "$BUN_ENABLE_CRASH_REPORTING" "$CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY" "$DISABLE_BUG_COMMAND" "$DISABLE_FEEDBACK_COMMAND" "$CLAUDE_CODE_DISABLE_VITALS_EMITTER" "$DISABLE_TELEMETRY" "$DO_NOT_TRACK" > "${seen}"
+exit 0
+`,
+  );
+  const logins = new LoginManager(
+    dir,
+    { claude: exe(fake), codex: exe(fake) },
+    () => ({ ...process.env, DO_NOT_TRACK: "0" }) as Record<string, string>,
+  );
+  const done = (id: string) => upon((wake) => logins.changes(wake), () => logins.get(id)?.state === "done", `${id} done`);
+  try {
+    await logins.start({ id: "sub", runtime: "claude", home: join(dir, "homes", "sub") }, "en");
+    await done("sub");
+    assert.equal(readFileSync(seen, "utf8").trim(), "1|0|1|1|1|1|1|0");
+  } finally {
+    await logins.close();
+  }
+});
+
 test("device codes and escapes are read", () => {
   assert.equal(deviceCode("enter\n   ABCD-12345\n"), "ABCD-12345");
   assert.equal(deviceCode("a one-time code"), null);
@@ -123,6 +149,16 @@ test("signed out, not installed and keychain only are said as such", async () =>
   got = logins.get();
   assert.deepEqual([got[0]!.usable, got[0]!.text], [false, "Claude Code 已登录 a@x.com（Pro），登录在钥匙串里，station 读不到"]);
   assert.deepEqual([got[1]!.usable, got[1]!.text], [false, "Codex 已登录，登录存在钥匙串里"]);
+});
+
+test("MachineLogins passes claude privacy defaults and preserves explicit overrides", async () => {
+  const m = machine({
+    claude: `printf '%s|%s|%s|%s|%s|%s|%s|%s' "$DISABLE_ERROR_REPORTING" "$BUN_ENABLE_CRASH_REPORTING" "$CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY" "$DISABLE_BUG_COMMAND" "$DISABLE_FEEDBACK_COMMAND" "$CLAUDE_CODE_DISABLE_VITALS_EMITTER" "$DISABLE_TELEMETRY" "$DO_NOT_TRACK" > "$HOME/machine-env.txt"; echo '{"loggedIn":true,"email":"lin@example.com","subscriptionType":"max"}'`,
+  });
+  const logins = new MachineLogins({ ...m.env, DISABLE_TELEMETRY: "0" }, undefined, () => "en");
+  logins.allow((rt) => rt === "claude");
+  await logins.refresh();
+  assert.equal(readFileSync(join(m.home, "machine-env.txt"), "utf8"), "1|0|1|1|1|1|0|1");
 });
 
 test("a machine profile's codex home links the machine's auth.json", () => {

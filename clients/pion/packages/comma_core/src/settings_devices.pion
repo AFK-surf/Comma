@@ -9,7 +9,9 @@
 //
 // Changes are one request each, then one read: an access level (`off`, `read`, `full`; a refusal counted for the page
 // to say until the next, the row as it was), a rename and a removal (one at a time: the page's dialog says the refusal's code, and
-// counts what was done). A Comma device's voice keys are revoked before it is removed.
+// counts what was done). A Comma device's voice keys are revoked before it is removed, and the
+// credentials this app kept for it revoked with its record (device_setup.pion); the first page's read settles the records
+// still pending.
 //
 // Bounds: one list read in flight (another asked meanwhile follows it once); probes two at a time, at most 50 per
 // visit, each given up after 35 s; one poll timer and one timer for the next readiness expiry, both only while shown.
@@ -411,7 +413,11 @@ fn Core::on_devices_cmd(self : Core, cmd : DevicesCmd) -> Unit {
         }
       }
       let op = x.manage_op + 1
-      let sent = if comma {
+      let sent = if comma && self.device_setup_forgets() {
+        // (the credentials this app kept for it revoked with its record first: `deviceSetup.remove`, device_setup.pion)
+        self.device_setup_forget(x.workspace, device, op)
+        true
+      } else if comma {
         self.sdev_request("GET", comma_protocol::voice_keys_path(x.workspace), None, DevReq::VoiceKeys(op, x.workspace, device))
       } else {
         self.sdev_request("DELETE", comma_protocol::device_path(x.workspace, device), None, DevReq::Remove(op, x.workspace, device))
@@ -446,6 +452,10 @@ fn Core::sdev_read(self : Core, cursor : String) -> Unit {
   let ws = x.workspace
   if ws == "" {
     return
+  }
+  // (the first page read: the Comma devices this app set up and still pending settled, `devices.ts` `#read`)
+  if cursor == "" {
+    self.device_setup_reconcile(ws)
   }
   if !self.sdev_request("GET", comma_protocol::devices_page_path(ws, cursor), None, DevReq::Page(x.visit, ws, cursor)) {
     return
@@ -930,6 +940,20 @@ fn Core::sdev_keys_settled(self : Core, op : Int, ws : String, device : String) 
     return
   }
   if !self.sdev_request("DELETE", comma_protocol::device_path(ws, device), None, DevReq::Remove(op, ws, device)) {
+    self.sdev_manage_failed("failed")
+  }
+}
+
+// A Comma device's kept credentials settled (device_setup.pion): its voice keys and the device are removed next, or
+// the removal fails as a refused one does.
+fn Core::sdev_forget_settled(self : Core, op : Int, ws : String, device : String, ok : Bool) -> Unit {
+  let x = self.sdev
+  if op != x.manage_op || x.manage_busy != device || ws != x.workspace {
+    return
+  }
+  if !ok {
+    self.sdev_manage_failed("failed")
+  } else if !self.sdev_request("GET", comma_protocol::voice_keys_path(ws), None, DevReq::VoiceKeys(op, ws, device)) {
     self.sdev_manage_failed("failed")
   }
 }

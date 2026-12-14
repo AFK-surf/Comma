@@ -374,21 +374,36 @@ defmodule SalixIM.Provider.Slack do
   takes rendered blocks rather than model text, and the destination is a user
   id the runtime resolved.
   """
-  @spec post_direct_surface(term(), map(), String.t(), String.t(), [map()]) ::
+  @spec post_direct_surface(term(), map(), String.t(), String.t(), [map()], keyword()) ::
           {:ok, map()} | {:error, term()}
-  def post_direct_surface(tenant, connect, user_id, text, blocks)
-      when is_binary(user_id) and is_binary(text) and is_list(blocks) do
-    with {:ok, token} <- slack_token(tenant, connect),
+  def post_direct_surface(tenant, connect, user_id, text, blocks, opts \\ [])
+      when is_binary(user_id) and is_binary(text) and is_list(blocks) and is_list(opts) do
+    trimmed_user = str(user_id)
+    verify_internal? = Keyword.get(opts, :verify_internal_user?, false)
+    ambiguous_write? = Keyword.get(opts, :ambiguous_write?, false)
+
+    with :ok <- verify_direct_surface_user(connect, trimmed_user, verify_internal?),
+         {:ok, token} <- slack_token(tenant, connect),
          {:ok, conversation} <-
-           slack_request(token, "conversations.open", %{"users" => str(user_id)}),
+           slack_request(token, "conversations.open", %{"users" => trimmed_user}),
          {:ok, channel_id} <- dm_channel_id(conversation) do
       write_slack_message(
         tenant,
         connect,
         :post,
         %{"channel" => channel_id, "text" => text, "blocks" => blocks, "render_mode" => "blocks"},
-        block_policy: :trusted_product
+        block_policy: :trusted_product,
+        ambiguous_write?: ambiguous_write?
       )
+    end
+  end
+
+  defp verify_direct_surface_user(_connect, _user_id, false), do: :ok
+
+  defp verify_direct_surface_user(connect, user_id, true) do
+    case SalixIM.OperatorAudience.classify_slack_user(connect, user_id) do
+      :internal_only -> :ok
+      _other -> {:error, :lead_not_internal}
     end
   end
 
@@ -488,6 +503,9 @@ defmodule SalixIM.Provider.Slack do
 
         "slack.leave_thread" ->
           leave_router_thread(scope, connect, params)
+
+        "slack.triage_digest_snapshot" ->
+          SalixIM.GroupTriage.SlackDigestSnapshot.snapshot(scope, tenant, connect, params)
 
         _other ->
           call(agent_id, tenant, connect, api, params)
@@ -736,6 +754,10 @@ defmodule SalixIM.Provider.Slack do
 
   def call(_agent_id, tenant, connect, "slack.get_channel_history", params) do
     MessageRead.history(tenant, connect, params)
+  end
+
+  def call(agent_id, tenant, connect, "slack.triage_digest_snapshot", params) do
+    SalixIM.GroupTriage.SlackDigestSnapshot.snapshot(agent_id, tenant, connect, params)
   end
 
   def call(_agent_id, tenant, connect, "slack.search", params) do

@@ -54,6 +54,7 @@ fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLe
         self.forget_account_state()
         self.account_key = user
         self.open_account_from_cache()
+        self.panel_open_account()
         // (what held a workspace's stations holds them again, for this account)
         self.stations_rehold()
       }
@@ -873,8 +874,31 @@ fn Core::open_task(self : Core, conv : String) -> Unit {
   }
   match self.started_group(conv) {
     Some(group) => self.open_chat(group, conv)
-    None => ()
+    // (a Task none of the lists read so far holds (an older one the command palette found, a link's): asked of the
+    // open workspace's Group, as the palette's route carries its scope's group (AppCommandPalette.tsx:675-686,
+    // ConversationRoute.tsx:27-34); its detail and messages are read by `(group, conversation)`, a failure said, never
+    // a page left Loading for good)
+    None => {
+      let group = self.current_group()
+      if group != "" {
+        self.open_chat(group, conv)
+      }
+    }
   }
+}
+
+// The open workspace's Group ("" none, or the workspaces not read yet).
+fn Core::current_group(self : Core) -> String {
+  let ws = self.current_workspace.unwrap_or("")
+  if ws == "" {
+    return ""
+  }
+  for w in self.workspaces {
+    if w.id == ws {
+      return w.group_id
+    }
+  }
+  ""
 }
 
 // Host metadata for a Station-hosted Task (`station:<station_id>:<thread>`), if present in the workspace's station list.

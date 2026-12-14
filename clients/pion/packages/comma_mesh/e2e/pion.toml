@@ -8,5 +8,5 @@ version = "0.1.0"
 # (examples/salix_relay.rs, COMMA_SALIX_URL) to a second one carried there (COMMA_CARRIED_ID, COMMA_CARRIED_ADDR).
 # e2e/run.sh builds them and runs it. No outside network.
 [dependencies]
-comma_mesh = { path = ".." }
-json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
+comma_mesh = { workspace = true }
+json = { workspace = true }

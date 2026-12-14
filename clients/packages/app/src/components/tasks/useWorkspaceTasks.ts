@@ -1,4 +1,4 @@
-import { useTaskArchive, archiveDisabledReason } from "./useTaskArchive";
+import { useTaskArchive, useTaskClose, archiveDisabledReason } from "./useTaskArchive";
 import { useCommaMessages } from "@comma/i18n/react";
 import { useCommaLocale } from "@comma/i18n/react";
 import {
@@ -90,6 +90,7 @@ export function useWorkspaceTasks({
 }: UseWorkspaceTasksOptions = {}): WorkspaceTasksState {
   const locale = useCommaLocale();
   const archive = useTaskArchive();
+  const closeTask = useTaskClose();
   const messages = useCommaMessages();
   // While disabled, every source holds the value it had when the surface was
   // last active, so nothing derived from it changes: a hidden rail does not
@@ -126,7 +127,7 @@ export function useWorkspaceTasks({
         const fresh = toTaskViewModel(item, messages, locale, loopClock);
         fresh.archiveVersion = item.archiveVersion;
         // One the core says cannot be archived from here (a Task a station hosts) offers no archive.
-        if (!item.unsupported?.includes("archive"))
+        if (!item.unsupported?.includes("archive")) {
           fresh.archiveAction = {
             disabledReason: item.archiveAvailability?.allowed
               ? undefined
@@ -141,12 +142,33 @@ export function useWorkspaceTasks({
                 "archive"
               ),
           };
+          if (
+            (item.together?.length ?? 0) > 0 &&
+            (item.status === "active" ||
+              item.status === "ready_for_review" ||
+              item.status === "escalated") &&
+            typeof item.archiveVersion === "number" &&
+            item.archiveVersion > 0 &&
+            item.runsOn?.kind !== "stillfail"
+          ) {
+            fresh.closeAction = {
+              run: () =>
+                closeTask({
+                  id: item.conversationId,
+                  group_id: item.groupId,
+                  updated_at: item.archiveVersion,
+                }),
+            };
+          }
+        }
         const cached = previous.get(fresh.id);
         const model =
           cached &&
           cached.archiveVersion === fresh.archiveVersion &&
           sameTaskViewModel(cached, fresh) &&
-          cached.archiveAction?.disabledReason === fresh.archiveAction?.disabledReason
+          cached.archiveAction?.disabledReason ===
+            fresh.archiveAction?.disabledReason &&
+          Boolean(cached.closeAction) === Boolean(fresh.closeAction)
             ? cached
             : fresh;
         next.set(model.id, model);
@@ -154,7 +176,7 @@ export function useWorkspaceTasks({
       });
     taskCache.current = next;
     return list;
-  }, [result, archive, locale, messages]);
+  }, [result, archive, closeTask, locale, messages]);
   const selectedWorkspaceId = result?.activeWorkspaceId || activeWorkspaceId;
   const activeGroupId = useMemo(
     () =>

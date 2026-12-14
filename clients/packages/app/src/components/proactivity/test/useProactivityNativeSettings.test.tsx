@@ -386,7 +386,7 @@ it("keeps Forget's late failure from the device Main has left off the device it 
   expect(row("proactivity.local-cli.choice")).not.toHaveTextContent("Couldn’t save");
 });
 
-it("clears a remembered choice projected as null by Station even when no tools are offered or another tool is on (B1)", async () => {
+it("collapses coding tools when none are offered with null choice, and clears a projected-null choice once a tool is offered (B1)", async () => {
   // Case 1: agy was remembered then became unavailable; Station projects choice: null and no tools are offered.
   const onlyAgyUnavailable = allTools.map((each) => ({
     ...each,
@@ -396,11 +396,10 @@ it("clears a remembered choice projected as null by Station even when no tools a
   const t = await openPage(
     ready(scopeD1, { preferences: onlyAgyUnavailable, choice: null })
   );
-  const trigger = defaultToolTrigger();
-  expect(trigger).toBeEnabled();
-  await t.user.click(trigger);
-  await t.user.click(screen.getByRole("option", { name: "Ask on the next run" }));
-  expect(t.bridge.clearLocalCliChoice).toHaveBeenCalledTimes(1);
+  expect(
+    document.querySelector('[data-setting-id="proactivity.local-cli.choice"]')
+  ).toBeNull();
+  expect(row("proactivity.local-cli.manage")).toBeInTheDocument();
 
   // Case 2: claude is enabled while agy is unavailable; Station projects choice: null.
   const claudeOnAgyUnavailable = allTools.map((each) => ({
@@ -411,9 +410,11 @@ it("clears a remembered choice projected as null by Station even when no tools a
   await t.publish(
     ready(scopeD1, { preferences: claudeOnAgyUnavailable, choice: null })
   );
-  await t.user.click(defaultToolTrigger());
+  const trigger = defaultToolTrigger();
+  expect(trigger).toBeEnabled();
+  await t.user.click(trigger);
   await t.user.click(screen.getByRole("option", { name: "Ask on the next run" }));
-  expect(t.bridge.clearLocalCliChoice).toHaveBeenCalledTimes(2);
+  expect(t.bridge.clearLocalCliChoice).toHaveBeenCalledTimes(1);
 });
 
 it("renders only the switches returned by a legacy 4-tool Station without adding Antigravity (S1)", async () => {

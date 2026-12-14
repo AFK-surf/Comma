@@ -1,0 +1,857 @@
+// A computer's screen end to end over a way scripted here (`remote_screen.pion`): the station's frames decoded by the
+// Tester's host and acknowledged, live once one shows; Control said on the open view and then the pointer and the
+// keyboard sent as fractions of the picture, nothing while it watches; a view that went opens again by itself, one
+// refused fails; the panel let go closes the view and its decoder.
+
+import "comma_app"
+import "comma_i18n"
+import "comma_mesh"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+// The scripted way: what was opened, written and closed, and the open view's ends to speak through.
+struct RsWay {
+  asks : Array[String]
+  writes : Array[(Int, Bytes)]
+  closes : Array[Int]
+  mut next : Int
+  mut bytes : (Bytes) -> Unit
+  mut ended : (String, String) -> Unit
+  // The screen as the station listed it for the view (its clipboard's types).
+  mut listed : json::Json
+}
+
+fn rs_way() -> RsWay {
+  RsWay::{ asks: [], writes: [], closes: [], next: 0, bytes: fn(_b : Bytes) { () }, ended: fn(_c : String, _w : String) { () }, listed: json::Json::Null }
+}
+
+fn RsWay::way(self : RsWay) -> ScreenWay {
+  ScreenWay::{
+    open: fn(_device : String, _task : String, _screen : String, ask : String, bytes : (Bytes) -> Unit, ended : (String, String) -> Unit) {
+      self.asks.push(ask)
+      self.bytes = bytes
+      self.ended = ended
+      self.next += 1
+      self.next
+    },
+    write: fn(id : Int, b : Bytes) { self.writes.push((id, b)) },
+    close: fn(id : Int) { self.closes.push(id) },
+    listed: fn(_id : Int) { self.listed },
+  }
+}
+
+fn rs_wait(t : ui::Tester, ms : Double) -> Unit {
+  t.advance(ms)
+  t.draw()
+}
+
+fn rs_json(kind : Int, text : String) -> Bytes {
+  comma_mesh::screen_frame(kind, text.to_bytes())
+}
+
+fn rs_video(key : Bool, ts : Int64) -> Bytes {
+  let p = Bytes::new(9 + 4)
+  p[0] = (if key { 1 } else { 0 }).to_byte()
+  for i in 0..<8 {
+    p[1 + i] = ((ts >> (8 * (7 - i)).to_int64()) & 0xFFL).to_int().to_byte()
+  }
+  comma_mesh::screen_frame(comma_mesh::SCREEN_VIDEO, p)
+}
+
+// What the client wrote since `from`, each frame's kind and its payload as text.
+fn RsWay::said(self : RsWay, from : Int) -> Array[(Int, String)] {
+  let r = comma_mesh::ScreenFrameReader::new()
+  let out : Array[(Int, String)] = []
+  for i in from..<self.writes.length() {
+    match r.push(self.writes[i].1) {
+      Ok(fs) => {
+        for f in fs {
+          out.push((f.0, f.1.to_string()))
+        }
+      }
+      Err(_) => abort("a frame written whole")
+    }
+  }
+  out
+}
+
+fn rs_inputs(said : Array[(Int, String)]) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for s in said {
+    if s.0 == comma_mesh::SCREEN_INPUT {
+      match json::parse(s.1) {
+        Ok(v) => out.push(v)
+        Err(_) => abort("input JSON")
+      }
+    }
+  }
+  out
+}
+
+fn rs_str(v : json::Json, k : String) -> String {
+  match v.get(k) { Some(json::Json::Str(s)) => s; _ => "" }
+}
+
+// Each event's type.
+fn rs_of(ins : Array[json::Json]) -> Array[String] {
+  let out : Array[String] = []
+  for e in ins {
+    out.push(rs_str(e, "type"))
+  }
+  out
+}
+
+fn rs_of_type(ins : Array[json::Json], kind : String) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for e in ins {
+    if rs_str(e, "type") == kind {
+      out.push(e)
+    }
+  }
+  out
+}
+
+fn rs_num(v : json::Json, k : String) -> Double {
+  match v.get(k) { Some(n) => n.as_f64().unwrap_or(-1.0); None => -1.0 }
+}
+
+// The screen in a 400 × 300 stage, and under it (y 300..340) another field that takes the keys when pressed.
+fn rs_start(w : RsWay, shown : signals::Signal[Bool], codecs~ : Array[String] = ["h264"], screen~ : String = "display") -> (comma_app::ScreenPort, ui::Tester) {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let port = remote_screen_port(w.way(), codecs=fn() { codecs.copy() })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(stage : view::View) {
+      let _ = stage.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0))).shrink(view::Live::Is(0.0))
+      stage.show(fn() { shown.get() }, fn(v : view::View) {
+        let _ = v.fill()
+        let _ = (port.mount)(v, "dev_1", "", screen)
+      })
+    })
+    let _ = ui::key_catcher_node(root, "elsewhere", fn(_k : ui::KeyIn) { () }, fn(e : view::View) {
+      let _ = e.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(40.0)))
+    })
+  }, w=400.0, h=340.0, h264=true)
+  (port, t)
+}
+
+// The station says it switches, sends its picture's config and a key frame; the Tester's host decodes it.
+fn rs_live(w : RsWay, t : ui::Tester, port : comma_app::ScreenPort) -> Int {
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true}"))
+  (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"" + comma_protocol::base64_encode("avcc".to_bytes()) + "\"}").concat(rs_video(true, 1000L)))
+  t.draw()
+  let id = t.stream_ids()[0]
+  let fed = t.stream_fed(id)
+  debug_assert(fed.length() >= 2 && fed[0].starts_with("h264 1600x1000") && fed[1].contains("key=true"), "config, then the key frame, to the decoder: \{fed.length()}")
+  debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenConnecting, "nothing shown yet")
+  t.stream_shows(id, 1000.0, 1600, 1000)
+  t.draw()
+  t.draw()
+  id
+}
+
+test "remote screen: frames go live and are acknowledged; Control sends the pointer and keys as the picture's fractions; Watch sends none" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  debug_assert(w.asks == ["{\"codecs\":[\"h264\"],\"control\":false}"], "opened to watch, with what this host decodes")
+  let _ = rs_live(w, t, port)
+  debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenLive, "live once a frame shows")
+  debug_assert(w.said(0).contains((comma_mesh::SCREEN_ACK, comma_mesh::screen_ack(1000L).slice(5, 13).to_string())), "the frame acknowledged")
+  // Watch: a press sends nothing.
+  let before = w.writes.length()
+  t.tap(200.0, 150.0)
+  debug_assert(rs_inputs(w.said(before)).length() == 0, "watching: no input")
+  // Control, on the open view.
+  (port.choose)("dev_1", true)
+  debug_assert(w.said(before).contains((comma_mesh::SCREEN_CONTROL, "{\"control\":true}")), "Control said on the open view")
+  let at = w.writes.length()
+  // (1600 × 1000 in 400 × 300: 400 × 250 from y 25; the middle is the picture's middle, a point in its letterbox its edge)
+  t.tap(200.0, 150.0)
+  t.tap(100.0, 10.0)
+  t.key(ui::key_escape)
+  t.key_release(ui::key_escape)
+  t.key(ui::key_of_char('a'))
+  let ins = rs_inputs(w.said(at))
+  let kinds = rs_of(ins)
+  debug_assert(kinds.contains("down") && kinds.contains("up") && kinds.contains("keydown") && kinds.contains("keyup") && kinds.contains("text"), "pointer and keys: \{kinds.join(",")}")
+  let down = rs_of_type(ins, "down")
+  debug_assert(down.length() == 2, "two presses")
+  debug_assert((rs_num(down[0], "x") - 0.5).abs() < 0.001 && (rs_num(down[0], "y") - 0.5).abs() < 0.001 && rs_num(down[0], "button") == 0.0, "the middle")
+  debug_assert((rs_num(down[1], "x") - 0.25).abs() < 0.001 && rs_num(down[1], "y") == 0.0, "held to the top edge")
+  let key = rs_of_type(ins, "keydown")[0]
+  debug_assert(rs_str(key, "code") == "Escape" && rs_str(key, "key") == "Escape", "the key's place and what it is")
+  debug_assert(rs_str(rs_of_type(ins, "text")[0], "text") == "a", "a letter typed goes as text")
+  // Back to Watch: nothing more.
+  (port.choose)("dev_1", false)
+  let after = w.writes.length()
+  t.tap(200.0, 150.0)
+  t.key(ui::key_of_char('b'))
+  debug_assert(rs_inputs(w.said(after)).length() == 0, "watching again: no input")
+  // Let go: the view and its decoder close, its timers stop.
+  shown.set(false)
+  t.draw()
+  debug_assert(w.closes == [1], "the view closed")
+  debug_assert(t.stream_ids().length() == 0, "the decoder closed")
+  let n = w.writes.length()
+  (w.bytes)(rs_video(false, 2000L))
+  rs_wait(t, 10000.0)
+  debug_assert(w.writes.length() == n && w.asks.length() == 1, "nothing more sent or opened")
+  t.dispose()
+}
+
+test "remote screen: a view that went after it showed opens again by itself; a refusal, or five ends in a row, fails until Try again" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let _ = rs_live(w, t, port)
+  (w.ended)("disconnected", "The connection went.")
+  t.draw()
+  debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenConnecting && (port.again)("dev_1"), "reconnecting, the picture kept")
+  rs_wait(t, 600.0)
+  debug_assert(w.asks.length() == 2, "opened again after 0.5 s")
+  // The station refuses the next view.
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":false,\"ended\":\"Capture was refused.\",\"endedCode\":\"screen_refused\"}"))
+  (w.ended)("", "")
+  t.draw()
+  debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenFailed("screen_refused"), "a refusal is not tried again")
+  rs_wait(t, 20000.0)
+  debug_assert(w.asks.length() == 2, "nothing opened meanwhile")
+  (port.retry)("dev_1")
+  debug_assert(w.asks.length() == 3 && (port.now)("dev_1") == comma_app::ScreenNow::ScreenConnecting, "Try again opens it")
+  // (it showed before: each end opens it again, 0.5 to 8 s on, five times, then it fails)
+  for i in 0..<5 {
+    (w.ended)("unreachable", "The mesh did not reach that computer.")
+    rs_wait(t, 8500.0)
+    debug_assert(w.asks.length() == 4 + i, "opened again: \{i}")
+  }
+  (w.ended)("unreachable", "The mesh did not reach that computer.")
+  t.draw()
+  debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenFailed("unreachable"), "after its five waits it fails")
+  t.dispose()
+}
+
+test "remote screen: an app that went is not opened again by itself, though the view had shown" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let _ = rs_live(w, t, port)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"ended\":\"App was not found: Notes\"}"))
+  (w.ended)("", "")
+  t.draw()
+  debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenFailed("App was not found: Notes"), "failed with its words")
+  debug_assert(comma_app::screen_failure_kind("App was not found: Notes") == comma_app::ScreenFailureKind::FailureAppGone, "an app that went")
+  rs_wait(t, 20000.0)
+  debug_assert(w.asks.length() == 1 && !(port.again)("dev_1"), "not opened again")
+  t.dispose()
+}
+
+test "remote screen: Control asked of a station that does not switch is refused back; its refusal is said" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  (port.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false}"))
+  debug_assert(!(port.control)("dev_1"), "a station from before keeps what the view opened with")
+  (port.retry)("dev_1")
+  (port.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true,\"refused\":\"Only members who may drive this computer can control it\"}"))
+  debug_assert(!(port.control)("dev_1") && (port.refused)("dev_1").contains("may drive"), "refused: back to Watch, and why")
+  t.dispose()
+}
+
+test "remote screen: input helpers fit the picture, name the modifiers and split long text whole characters at a time" {
+  debug_assert(picture_fraction(200.0, 150.0, 400.0, 300.0, 1600, 1000) == (0.5, 0.5), "middle")
+  debug_assert(picture_fraction(0.0, 0.0, 400.0, 300.0, 0, 0) == (0.0, 0.0), "no picture yet")
+  let m = screen_key(true, "A", "KeyA", ui::key_in_shift | ui::key_in_meta)
+  debug_assert(json::stringify(m).unwrap_or("") == ("{\"type\":\"keydown\",\"code\":\"KeyA\",\"key\":\"A\",\"mods\":[\"shift\",\"meta\"]}"), "a key with its modifiers")
+  let long = StringBuilder::new()
+  for _i in 0..<3000 {
+    long.write_string("é")
+  }
+  let pieces = screen_texts(long.to_string())
+  debug_assert(pieces.length() == 2, "6000 bytes in two")
+  let first = rs_str(pieces[0], "text")
+  debug_assert(first.length() <= 4000 && first.length() % 2 == 0 && first.length() + rs_str(pieces[1], "text").length() == 6000, "no character split")
+  let sent : Array[json::Json] = []
+  let later : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+  let f = InputFrame::new(fn(e : json::Json) { sent.push(e) }, later=fn(run : () -> Unit) { later.v = Some(run) })
+  f.moved((0.1, 0.1))
+  f.moved((0.2, 0.2))
+  f.wheeled((0.2, 0.2), 0.0, 10.0)
+  f.wheeled((0.3, 0.3), 0.0, 5.0)
+  debug_assert(sent.length() == 0, "waits for the frame")
+  match later.v { Some(run) => run(); None => abort("a frame asked") }
+  debug_assert(sent.length() == 2 && rs_num(sent[0], "x") == 0.2 && rs_num(sent[1], "dy") == 15.0, "the last move, the wheel summed")
+}
+
+// The core's way, over a FakeHost signed in to ws_1: the device's station read, linked, its list, then the view.
+fn rs_core_view(h : comma_core::FakeHost, device : String) -> Unit {
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/" + device, 200, "{\"id\":\"" + device + "\",\"station_id\":\"mac-1\"}"), "the device's station read")
+  if h.mesh_opens.length() == 0 {
+    debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[],\"route_policy\":\"\"}"), "me")
+    h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+    debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "a credential")
+  }
+  let (list, req) = h.mesh_asks[h.mesh_asks.length() - 1]
+  debug_assert(req.path == "/screens", "its screens listed first: \{req.path}")
+  h.mesh_done(list, comma_core::MeshResult::MeshAnswered(200, [], "{\"screens\":[{\"id\":\"display\"}]}".to_bytes()))
+}
+
+test "remote screen: the core's way opens the device's display, writes in order, hands each piece on, and closes it" {
+  let (h, _sigs, _b) = bh_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("ws_1", "Lin", "standard")])), "workspaces")
+  let hooks : Array[() -> Unit] = []
+  let way = core_screen_way(h.core, fn(c : comma_core::CoreCmd) { h.cmd(c) }, each_frame=fn(f : () -> Unit) {
+    hooks.push(f)
+    7
+  }, stop_frames=fn(_i : Int) { hooks.clear() })
+  let got : Array[Bytes] = []
+  let ends : Array[(String, String)] = []
+  let ask = comma_mesh::screen_ask(["h264"], false)
+  let id = (way.open)("dev_1", "", "display", ask, fn(b : Bytes) { got.push(b) }, fn(c : String, w : String) { ends.push((c, w)) })
+  debug_assert(hooks.length() == 1, "followed each frame while open")
+  rs_core_view(h, "dev_1")
+  let (sid, req) = h.mesh_duplexes[0]
+  debug_assert(req.method == "POST" && req.path == "/screens/display/view" && req.headers == [(comma_mesh::SCREEN_HEADER, ask)], "its view, with its ask")
+  (way.write)(id, comma_mesh::screen_ack(5L))
+  h.mesh_head(sid, 200, [])
+  debug_assert(h.mesh_writes.length() == 1 && h.mesh_writes[0].1.to_string() == comma_mesh::screen_ack(5L).to_string(), "what was written before its head goes once it opened")
+  (way.write)(id, comma_mesh::screen_input(json::Json::obj([("type", json::Json::Str("keydown"))])))
+  debug_assert(h.mesh_writes.length() == 2, "then at once")
+  let frame = rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true}")
+  h.mesh_chunk(sid, frame.to_string())
+  hooks[0]()
+  debug_assert(got.length() == 1 && got[0].to_string() == frame.to_string() && ends.length() == 0, "the piece handed on, not ended")
+  (way.close)(id)
+  debug_assert(hooks.length() == 0 && h.mesh_cancels.contains(sid), "closed: given up in the core, no longer followed")
+  // A second view the station refuses: its end said, with the refusal's code.
+  let id2 = (way.open)("dev_1", "", "display", ask, fn(b : Bytes) { got.push(b) }, fn(c : String, w : String) { ends.push((c, w)) })
+  rs_core_view(h, "dev_1")
+  let sid2 = h.mesh_duplexes[1].0
+  h.mesh_head(sid2, 403, [])
+  h.mesh_chunk(sid2, "{\"error\":\"Not yours.\"}")
+  h.mesh_done(sid2, comma_core::MeshResult::MeshAnswered(403, [], Bytes::new(0)))
+  hooks[0]()
+  debug_assert(ends == [("forbidden", "Not yours.")] && hooks.length() == 0, "refused: forbidden, in the station's words")
+  (way.write)(id2, Bytes::new(1))
+  debug_assert(h.mesh_writes.length() == 2, "nothing written on a view that ended")
+}
+
+test "remote screen: what is held down is let go of before it watches, as its keys lose the focus, as a drag is called off, and as it closes" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let _ = rs_live(w, t, port)
+  (port.choose)("dev_1", true)
+  // A key held, then the focus taken elsewhere: let go of.
+  t.tap(200.0, 150.0)
+  let a = w.writes.length()
+  t.key(ui::key_escape)
+  t.tap(200.0, 320.0)
+  let ins = rs_inputs(w.said(a))
+  debug_assert(rs_of(ins) == ["keydown", "keyup"] && rs_str(ins[1], "code") == "Escape", "keyup as the focus went: \{rs_of(ins).join(",")}")
+  // A button held, then Watch chosen: its up goes before the view watches, nothing after.
+  t.hold_drag(200.0, 150.0, 220.0, 160.0, steps=2)
+  let b = w.writes.length()
+  (port.choose)("dev_1", false)
+  let said = w.said(b)
+  debug_assert(said.length() == 2 && said[0].0 == comma_mesh::SCREEN_INPUT && rs_str(rs_inputs(said)[0], "type") == "up" && said[1] == (comma_mesh::SCREEN_CONTROL, "{\"control\":false}"), "up, then Watch")
+  t.release(220.0, 160.0)
+  debug_assert(rs_inputs(w.said(b)).length() == 1, "the release after it watches sends nothing")
+  // Held while the panel goes: let go of before the view closes.
+  (port.choose)("dev_1", true)
+  t.hold_drag(200.0, 150.0, 210.0, 150.0, steps=1)
+  let c = w.writes.length()
+  shown.set(false)
+  t.draw()
+  let last = rs_inputs(w.said(c))
+  debug_assert(last.length() == 1 && rs_str(last[0], "type") == "up" && w.closes == [1], "up, then closed")
+  t.dispose()
+}
+
+// The view open now is given up, the next opened after its wait: the decoder of the one before kept to speak late.
+fn rs_reopened(w : RsWay, t : ui::Tester) -> Unit {
+  (w.ended)("disconnected", "")
+  t.draw()
+  rs_wait(t, 600.0)
+  debug_assert(w.asks.length() == 2, "the next view")
+}
+
+test "remote screen: the view before's decoder, late with the same frame's time, acknowledges nothing and makes nothing live" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let a = rs_live(w, t, port)
+  (w.bytes)(rs_video(false, 2000L))
+  t.draw()
+  rs_reopened(w, t)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"AQID\"}").concat(rs_video(true, 2000L)))
+  t.draw()
+  let b = t.stream_ids()[t.stream_ids().length() - 1]
+  debug_assert(a != b, "a decoder of its own")
+  let n = w.writes.length()
+  t.stream_shows(a, 2000.0, 1600, 1000)
+  t.draw()
+  t.draw()
+  debug_assert(w.writes.length() == n && (port.now)("dev_1") == comma_app::ScreenNow::ScreenConnecting, "the late 2000 of the view before: nothing")
+  t.stream_shows(b, 2000.0, 1600, 1000)
+  t.draw()
+  t.draw()
+  debug_assert(w.said(n).contains((comma_mesh::SCREEN_ACK, comma_mesh::screen_ack(2000L).slice(5, 13).to_string())) && (port.now)("dev_1") == comma_app::ScreenNow::ScreenLive, "its own 2000: acknowledged, live")
+  t.dispose()
+}
+
+test "remote screen: the view before's decoder breaking late asks nothing of the view open now" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let a = rs_live(w, t, port)
+  rs_reopened(w, t)
+  let n = w.writes.length()
+  t.stream_broken(a)
+  t.draw()
+  t.draw()
+  debug_assert(w.writes.length() == n && w.closes.length() == 0, "no key frame asked, the view kept")
+  t.dispose()
+}
+
+test "remote screen: frames handed over and none done for 5 s, the station alive meanwhile, give the view up and open it again" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true}"))
+  (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"AQID\"}").concat(rs_video(true, 1000L)))
+  t.draw()
+  for i in 0..<6 {
+    (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true}"))
+    rs_wait(t, 1000.0)
+    debug_assert(i >= 4 || w.closes.length() == 0, "still waiting at \{i}")
+  }
+  debug_assert(w.closes == [1] && (port.now)("dev_1") == comma_app::ScreenNow::ScreenConnecting, "given up after 5 s of nothing done")
+  rs_wait(t, 600.0)
+  debug_assert(w.asks.length() == 2, "and opened again after its wait")
+  t.dispose()
+}
+
+// The first event of `t` (and `kind`, where given).
+fn rs_first(ins : Array[json::Json], t : String, kind~ : String = "") -> json::Json {
+  for e in ins {
+    if rs_str(e, "t") == t && (kind == "" || rs_str(e, "kind") == kind) {
+      return e
+    }
+  }
+  abort("no \{t} \{kind}")
+}
+
+fn rs_bytes(xs : Array[Int]) -> Bytes {
+  let b = Bytes::new(xs.length())
+  for i, x in xs {
+    b[i] = x.to_byte()
+  }
+  b
+}
+
+// Each event's `t` (a device's form of input).
+fn rs_t(ins : Array[json::Json]) -> Array[String] {
+  let out : Array[String] = []
+  for e in ins {
+    out.push(rs_str(e, "t") + (if rs_str(e, "kind") != "" { ":" + rs_str(e, "kind") } else { "" }))
+  }
+  out
+}
+
+test "remote screen: a device is driven in its own form: one finger, the wheel, keys with bit modifiers, text as t" {
+  for screen in ["android:emu-5554", "simulator:A1B2"] {
+    let w = rs_way()
+    let shown = signals::signal(true)
+    let (port, t) = rs_start(w, shown, screen~)
+    let _ = rs_live(w, t, port)
+    (port.choose)("dev_1", true)
+    debug_assert((port.control)("dev_1"), "Control chosen: \{screen}")
+    let n = w.writes.length()
+    // (a hover moves no finger; a press and its lift at the picture's middle)
+    t.tap(200.0, 150.0)
+    t.key(ui::key_escape, mods=ui::mod_shift_key | ui::mod_ctrl)
+    t.key_release(ui::key_escape)
+    t.key(ui::key_of_char('a'))
+    t.wheel(200.0, 150.0, 40.0)
+    rs_wait(t, 20.0)
+    let ins = rs_inputs(w.said(n))
+    let kinds = rs_t(ins)
+    debug_assert(kinds.contains("pointer:down") && kinds.contains("pointer:up") && kinds.contains("key:down") && kinds.contains("key:up") && kinds.contains("text") && kinds.contains("wheel"), "a device's events: \{kinds.join(",")}")
+    for e in ins {
+      debug_assert(rs_str(e, "type") == "", "no desktop event goes to a device")
+    }
+    let down = rs_first(ins, "pointer", kind="down")
+    let up = rs_first(ins, "pointer", kind="up")
+    debug_assert((rs_num(down, "x") - 0.5).abs() < 0.001 && (rs_num(down, "y") - 0.5).abs() < 0.001 && rs_num(down, "buttons") == 1.0 && rs_num(up, "buttons") == 0.0, "the finger down at the middle, lifted")
+    let key = rs_first(ins, "key", kind="down")
+    debug_assert(rs_str(key, "code") == "Escape" && rs_num(key, "mods") == 10.0, "ctrl 2 + shift 8: \{rs_num(key, "mods")}")
+    debug_assert(rs_str(rs_first(ins, "text"), "text") == "a", "a letter as text")
+    t.dispose()
+  }
+}
+
+test "remote screen: a device's finger held when it goes to Watch, or when the panel goes, lifts where it last was" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown, screen="android:emu-5554")
+  let _ = rs_live(w, t, port)
+  (port.choose)("dev_1", true)
+  t.hold_drag(200.0, 150.0, 300.0, 150.0, steps=3)
+  rs_wait(t, 20.0)
+  let a = w.writes.length()
+  (port.choose)("dev_1", false)
+  let said = w.said(a)
+  let ins = rs_inputs(said)
+  debug_assert(rs_t(ins) == ["pointer:up"] && (rs_num(ins[0], "x") - 0.75).abs() < 0.001, "lifted where it was dragged to: \{rs_t(ins).join(",")}")
+  debug_assert(said[said.length() - 1] == (comma_mesh::SCREEN_CONTROL, "{\"control\":false}"), "then Watch")
+  t.release(300.0, 150.0)
+  debug_assert(rs_inputs(w.said(a)).length() == 1, "the release while watching sends nothing")
+  (port.choose)("dev_1", true)
+  t.hold_drag(200.0, 150.0, 210.0, 150.0, steps=1)
+  let b = w.writes.length()
+  shown.set(false)
+  t.draw()
+  debug_assert(rs_t(rs_inputs(w.said(b))) == ["pointer:up"] && w.closes == [1], "lifted, then closed")
+  t.dispose()
+}
+
+test "remote screen: a Task's sandbox is only watched: Control is not asked of it" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let port = remote_screen_port(w.way(), codecs=fn() { ["h264"] })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(stage : view::View) {
+      let _ = stage.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0)))
+      stage.show(fn() { shown.get() }, fn(v : view::View) {
+        let _ = v.fill()
+        let _ = (port.mount)(v, "dev_1", "task_1", "display")
+      })
+    })
+  }, w=400.0, h=300.0, h264=true)
+  let _ = rs_live(w, t, port)
+  let n = w.writes.length()
+  (port.choose)("dev_1", true)
+  t.tap(200.0, 150.0)
+  debug_assert(!(port.control)("dev_1"), "still watching")
+  for f in w.said(n) {
+    debug_assert(f.0 != comma_mesh::SCREEN_CONTROL && f.0 != comma_mesh::SCREEN_INPUT, "no control, no input")
+  }
+  t.dispose()
+}
+
+test "remote screen: a paste goes onto the screen's clipboard where its listing carries text, else it is typed; a copy there comes here" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let _ = rs_live(w, t, port)
+  // Watching: a paste and a copy there do nothing.
+  t.tap(200.0, 150.0)
+  let a = w.writes.length()
+  t.paste("hello")
+  (w.bytes)(comma_mesh::screen_frame(4, rs_bytes([1, 0x68, 0x69])))
+  debug_assert(w.writes.length() == a && (port.copied)("dev_1") == (0, false), "watching: nothing pasted, nothing copied here")
+  (port.choose)("dev_1", true)
+  // A station from before lists no clipboard: typed.
+  let b = w.writes.length()
+  t.paste("hello")
+  let typed = rs_inputs(w.said(b))
+  debug_assert(rs_of(typed) == ["text"] && rs_str(typed[0], "text") == "hello", "typed: \{rs_of(typed).join(",")}")
+  // One that carries text: onto its clipboard and pasted there (flags 1, type 1, the bytes).
+  w.listed = json::Json::obj([("id", json::Json::Str("display")), ("clipboard", json::Json::Array([json::Json::Str("text"), json::Json::Str("png")]))])
+  let c = w.writes.length()
+  t.paste("héllo")
+  let said = w.said(c)
+  debug_assert(said.length() == 1 && said[0].0 == 21, "one clipboard frame: \{said.length()}")
+  let r = comma_mesh::ScreenFrameReader::new()
+  match r.push(w.writes[w.writes.length() - 1].1) {
+    Ok(fs) => {
+      let p = fs[0].1
+      debug_assert(p[0].to_int() == 1 && p[1].to_int() == 1 && p.slice(2, p.length()).to_string() == "héllo", "paste it, text, its bytes")
+    }
+    Err(_) => abort("a frame")
+  }
+  // A copy made there while it drives: onto this device's clipboard, said once each.
+  (w.bytes)(comma_mesh::screen_frame(4, rs_bytes([1, 0x68, 0x69])))
+  debug_assert((port.copied)("dev_1") == (1, true), "a text copied here")
+  (w.bytes)(comma_mesh::screen_frame(4, rs_bytes([2, 0x89, 0x50])))
+  debug_assert((port.copied)("dev_1") == (2, false), "a picture copied here")
+  (w.bytes)(comma_mesh::screen_frame(4, rs_bytes([7, 1])))
+  debug_assert((port.copied)("dev_1") == (2, false), "an unknown kind of clip: nothing")
+  t.dispose()
+}
+
+test "remote screen: its figures come from its config, its frames and the station's states; another view starts them again" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  debug_assert((port.stats)("dev_1") is None, "nothing shows: no figures")
+  let _ = rs_live(w, t, port)
+  rs_wait(t, 1000.0)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"rtt\":420,\"loss\":2.5,\"latency\":{\"frame\":31,\"before\":12},\"video\":{\"capture\":\"ScreenCaptureKit\",\"hardware\":true,\"encoder\":\"vt\"}}"))
+  (w.bytes)(rs_video(false, 2000L))
+  t.draw()
+  match (port.stats)("dev_1") {
+    Some(s) => {
+      debug_assert(s.codec == "h264" && s.width == 1600 && s.height == 1000, "its config")
+      debug_assert(s.frames == 2 && s.bytes == 8L, "two frames of 4 bytes: \{s.frames} \{s.bytes}")
+      debug_assert(s.rtt == Some(420.0) && s.loss == Some(2.5) && s.latency == Some((31.0, 12.0)) && s.capture == "ScreenCaptureKit" && s.hardware == Some(true), "what the station said")
+      debug_assert(comma_app::screen_link_tone(s) == 1, "a weak link")
+    }
+    None => abort("live: its figures")
+  }
+  rs_wait(t, 1000.0)
+  match (port.stats)("dev_1") {
+    Some(s) =>
+    match s.rate {
+      Some((fps, bps)) => debug_assert((fps - 1.0).abs() < 0.05 && (bps - 32.0).abs() < 2.0, "one frame of 4 bytes over its last second: \{fps} \{bps}")
+      None => abort("a rate after two readings")
+    }
+    None => abort("live")
+  }
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true}"))
+  debug_assert(match (port.stats)("dev_1") { Some(s) => s.rtt == Some(420.0); None => false }, "a state that says nothing of it keeps it")
+  rs_reopened(w, t)
+  debug_assert((port.stats)("dev_1") is None, "reconnecting: none")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":800,\"height\":600,\"description\":\"AQID\"}").concat(rs_video(true, 3000L)))
+  t.draw()
+  let b = t.stream_ids()[t.stream_ids().length() - 1]
+  t.stream_shows(b, 3000.0, 800, 600)
+  t.draw()
+  t.draw()
+  match (port.stats)("dev_1") {
+    Some(s) => debug_assert(s.frames == 1 && s.width == 800 && s.rtt is None && s.rate is None, "counted again from the new view's first frame")
+    None => abort("live again")
+  }
+  t.dispose()
+}
+
+test "remote screen: device and clipboard helpers name what the station's deviceInput and clipboard frame take" {
+  debug_assert(screen_is_device("android:emu-5554") && screen_is_device("simulator:A1") && !screen_is_device("display"), "devices")
+  debug_assert(device_mods(ui::key_in_alt | ui::key_in_meta) == 5 && device_mods(ui::key_in_shift) == 8, "bit 0 alt, 1 ctrl, 2 meta, 3 shift")
+  debug_assert(json::stringify(device_key(true, "a", "KeyA", ui::key_in_ctrl)).unwrap_or("") == "{\"t\":\"key\",\"kind\":\"down\",\"key\":\"a\",\"code\":\"KeyA\",\"mods\":2}", "a device's key")
+  debug_assert(json::stringify(device_pointer("move", (0.25, 0.5))).unwrap_or("") == "{\"t\":\"pointer\",\"kind\":\"move\",\"x\":0.25,\"y\":0.5,\"buttons\":1}", "a finger's move")
+  debug_assert(rs_str(screen_texts("hi", device=true)[0], "t") == "text", "a device's text")
+  debug_assert(listed_clip_types(json::Json::obj([("clipboard", json::Json::Array([json::Json::Str("text"), json::Json::Str("files")]))])) == ["text"], "only the types it knows")
+  debug_assert(listed_clip_types(json::Json::Null) == [], "none listed")
+  debug_assert(screen_clip_paste("x", ["png"]) == ClipPaste::ClipTyped && screen_clip_paste("", ["text"]) == ClipPaste::ClipTyped, "no text carried, or nothing to paste: typed")
+  let big = StringBuilder::new()
+  for _i in 0..<1048577 {
+    big.write_string("a")
+  }
+  debug_assert(screen_clip_paste(big.to_string(), ["text"]) == ClipPaste::ClipRefused, "over 1 MiB where text is carried: refused, not typed")
+  debug_assert(screen_clip_paste(big.to_string(), []) == ClipPaste::ClipTyped, "where none is carried: typed as before")
+  // (a reading late by a second: its rates over the two seconds that went)
+  debug_assert(screen_rate(120, 1000000L, 2000.0) == Some((60.0, 4000000.0)), "120 frames and 1 MB over 2 s")
+  debug_assert(screen_rate(5, 10L, 0.0) is None && screen_rate(5, 10L, -16.0) is None, "no time between: no rate")
+  debug_assert(screen_rate(0, 5000000000L, 1000.0) == Some((0.0, 40000000000.0)), "bytes past 32 bits")
+  debug_assert(station_clip(rs_bytes([1])) is None, "empty")
+}
+
+// (`n` bytes: a byte of type `t` and `n - 1` of 0x61)
+fn rs_clip(t : Int, n : Int) -> Bytes {
+  let b = Bytes::new(n)
+  b[0] = t.to_byte()
+  for i in 1..<n {
+    b[i] = 0x61.to_byte()
+  }
+  b
+}
+
+test "remote screen: a device's finger goes down only on a picture it drives, moves only while down, and after its lift nothing moves" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown, screen="android:emulator-5554")
+  // Control asked before any picture: a press touches nothing.
+  (port.choose)("dev_1", true)
+  let a = w.writes.length()
+  t.tap(200.0, 150.0)
+  t.hold_drag(200.0, 150.0, 260.0, 150.0, steps=2)
+  t.release(260.0, 150.0)
+  debug_assert(rs_inputs(w.said(a)).length() == 0, "no picture: no finger")
+  let _ = rs_live(w, t, port)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":true,\"switches\":true}"))
+  // Dragged, then its keys' focus taken mid-drag: one lift, no move after it, even as frames go on.
+  t.hold_drag(200.0, 150.0, 300.0, 150.0, steps=3)
+  t.hold_move(320.0, 150.0)
+  let b = w.writes.length()
+  t.tap(200.0, 320.0)
+  rs_wait(t, 50.0)
+  rs_wait(t, 50.0)
+  let after = rs_t(rs_inputs(w.said(b)))
+  debug_assert(after == ["pointer:up"], "one lift and nothing more: \{after.join(",")}")
+  let all = rs_t(rs_inputs(w.said(0)))
+  let mut ups = 0
+  let mut moved_after = false
+  for k in all {
+    if k == "pointer:up" {
+      ups += 1
+    } else if ups > 0 && k == "pointer:move" {
+      moved_after = true
+    }
+  }
+  debug_assert(ups == 1 && !moved_after, "a single lift, no move with the finger up: \{all.join(",")}")
+  // The finger's release after its lift sends nothing either.
+  t.release(320.0, 150.0)
+  rs_wait(t, 50.0)
+  debug_assert(rs_inputs(w.said(b)).length() == 1, "nothing after the lift")
+  t.dispose()
+}
+
+test "remote screen: a device's finger goes down only once a frame shows: not on a config and a frame handed over, nor on a view opened again" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown, screen="android:emulator-5554")
+  (port.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":true,\"switches\":true}"))
+  (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"AQID\"}").concat(rs_video(true, 1000L)))
+  t.draw()
+  let a = w.writes.length()
+  t.tap(200.0, 150.0)
+  debug_assert(rs_inputs(w.said(a)).length() == 0, "a config and a frame handed over, none shown: no finger")
+  t.stream_shows(t.stream_ids()[0], 1000.0, 1600, 1000)
+  t.draw()
+  t.draw()
+  let b = w.writes.length()
+  t.tap(200.0, 150.0)
+  debug_assert(rs_t(rs_inputs(w.said(b))) == ["pointer:down", "pointer:up"], "shown: down and up")
+  // The view goes and opens again: no finger until its own picture shows.
+  rs_reopened(w, t)
+  let c = w.writes.length()
+  t.tap(200.0, 150.0)
+  debug_assert(rs_inputs(w.said(c)).length() == 0, "opened again, no config yet: no finger")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"AQID\"}").concat(rs_video(true, 2000L)))
+  t.draw()
+  t.tap(200.0, 150.0)
+  debug_assert(rs_inputs(w.said(c)).length() == 0, "its config, nothing shown yet: no finger")
+  let sid = t.stream_ids()[t.stream_ids().length() - 1]
+  t.stream_shows(sid, 2000.0, 1600, 1000)
+  t.draw()
+  t.draw()
+  let d = w.writes.length()
+  t.tap(200.0, 150.0)
+  debug_assert(rs_t(rs_inputs(w.said(d))) == ["pointer:down", "pointer:up"], "its picture shown: down and up")
+  t.dispose()
+}
+
+test "remote screen: a paste over 1 MiB where the clipboard carries text is refused, not typed; 1 MiB exactly and a split character go whole" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let _ = rs_live(w, t, port)
+  (port.choose)("dev_1", true)
+  t.tap(200.0, 150.0)
+  w.listed = json::Json::obj([("clipboard", json::Json::Array([json::Json::Str("text")]))])
+  let mib = StringBuilder::new()
+  for _i in 0..<524288 {
+    mib.write_string("é")
+  }
+  let exact = mib.to_string()
+  debug_assert(exact.to_bytes().length() == 1048576, "1 MiB of two-byte characters")
+  let a = w.writes.length()
+  t.paste(exact)
+  let said = w.said(a)
+  debug_assert(said.length() == 1 && said[0].0 == 21 && said[0].1.to_bytes().length() == 2 + 1048576, "1 MiB exactly: its clipboard frame")
+  let b = w.writes.length()
+  t.paste(exact + "a")
+  t.paste("a" + exact)
+  debug_assert(w.writes.length() == b, "1 MiB and a byte, at either end: nothing sent, nothing typed")
+  t.dispose()
+}
+
+test "remote screen: a copy there over its type's bound, or while it watches, is not put here" {
+  debug_assert(station_clip(rs_clip(1, 1 + 1048576)) is Some(_) && station_clip(rs_clip(1, 2 + 1048576)) is None, "text: 1 MiB, not a byte more")
+  debug_assert(station_clip(rs_clip(2, 1 + 8388608)) is Some(_) && station_clip(rs_clip(2, 2 + 8388608)) is None, "a PNG: 8 MiB, not a byte more")
+  debug_assert(station_clip(rs_clip(1, 1)) is None && station_clip(rs_clip(3, 4)) is None, "empty, or of no type known")
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let _ = rs_live(w, t, port)
+  (w.bytes)(comma_mesh::screen_frame(4, rs_clip(1, 8)))
+  (w.bytes)(comma_mesh::screen_frame(4, rs_clip(2, 8)))
+  debug_assert((port.copied)("dev_1") == (0, false), "watching: none put here")
+  (port.choose)("dev_1", true)
+  (w.bytes)(comma_mesh::screen_frame(4, rs_clip(1, 2 + 1048576)))
+  (w.bytes)(comma_mesh::screen_frame(4, rs_clip(2, 2 + 8388608)))
+  debug_assert((port.copied)("dev_1") == (0, false), "over the bound: none put here, nothing said")
+  (w.bytes)(comma_mesh::screen_frame(4, rs_clip(1, 1 + 1048576)))
+  debug_assert((port.copied)("dev_1") == (1, true), "at the bound: put here")
+  t.dispose()
+}
+
+test "remote screen: H.265 that breaks before it showed is given up for H.264 at once; three breaks open the view again after a wait" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown, codecs=["h265", "h264"])
+  t.set_h265(true)
+  debug_assert(w.asks == ["{\"codecs\":[\"h265\",\"h264\"],\"control\":false}"], "H.265 first")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h265\",\"width\":1600,\"height\":1000,\"description\":\"AQID\"}").concat(rs_video(true, 1000L)))
+  t.draw()
+  t.stream_broken(t.stream_ids()[0])
+  t.draw()
+  debug_assert(w.asks.length() == 2 && w.asks[1] == "{\"codecs\":[\"h264\"],\"control\":false}" && w.closes == [1], "opened again at once, for H.264")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"AQID\"}").concat(rs_video(true, 3000L)))
+  t.draw()
+  let sid = t.stream_ids()[0]
+  for _i in 0..<3 {
+    t.stream_broken(sid)
+    t.draw()
+  }
+  debug_assert(w.closes == [1, 2] && (port.now)("dev_1") == comma_app::ScreenNow::ScreenConnecting, "the third break gives the view up")
+  rs_wait(t, 600.0)
+  debug_assert(w.asks.length() == 3, "and opens it again after its wait")
+  t.dispose()
+}
+
+test "remote screen: the core's way says nothing more of a view closed from what it was handed, and keeps a sandbox's screen asked" {
+  let (h, _sigs, _b) = bh_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("ws_1", "Lin", "standard")])), "workspaces")
+  let hooks : Array[() -> Unit] = []
+  let sent : Array[comma_core::CoreCmd] = []
+  let way = core_screen_way(h.core, fn(c : comma_core::CoreCmd) {
+    sent.push(c)
+    h.cmd(c)
+  }, each_frame=fn(f : () -> Unit) {
+    hooks.push(f)
+    7
+  }, stop_frames=fn(_i : Int) { hooks.clear() })
+  let got : Array[Bytes] = []
+  let ends : Array[(String, String)] = []
+  let ask = comma_mesh::screen_ask(["h264"], false)
+  let id_ref = signals::ref_new(0)
+  let id = (way.open)("dev_1", "", "display", ask, fn(b : Bytes) {
+    got.push(b)
+    (way.close)(id_ref.v)
+  }, fn(c : String, w : String) { ends.push((c, w)) })
+  id_ref.v = id
+  rs_core_view(h, "dev_1")
+  let sid = h.mesh_duplexes[0].0
+  h.mesh_head(sid, 200, [])
+  h.mesh_chunk(sid, "a")
+  h.mesh_chunk(sid, "b")
+  let before = sent.length()
+  hooks[0]()
+  let mut closes = 0
+  for c in sent {
+    if c is comma_core::CoreCmd::DuplexClose(_) {
+      closes += 1
+    }
+  }
+  debug_assert(got.length() == 1 && ends.length() == 0 && closes == 1 && sent.length() == before + 1 && hooks.length() == 0, "one piece, one close, no end said")
+  let _ = (way.open)("dev_1", "t_1", "display", ask, fn(_b : Bytes) { () }, fn(_c : String, _w : String) { () })
+  match sent[sent.length() - 1] {
+    comma_core::CoreCmd::KeepSandboxScreen(key, task) => debug_assert(key == "screen-view-2" && task == "t_1", "its key and Task")
+    _ => abort("a sandbox's view keeps its screen asked")
+  }
+}

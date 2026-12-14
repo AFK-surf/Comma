@@ -37,9 +37,7 @@ defmodule SalixIM.ConversationDelivery do
           | {:error, term(), boolean(), {:provider_notice, map()}}
           | {:unknown, term(), term()}
   def deliver(%{"participant_actor_type" => "provider"} = rec) do
-    if SalixIM.Triage.Investigation.delivery?(rec),
-      do: SalixIM.Triage.Investigation.deliver(rec),
-      else: deliver_provider(rec)
+    deliver_provider(rec)
   end
 
   @doc """
@@ -49,13 +47,7 @@ defmodule SalixIM.ConversationDelivery do
   """
   @spec verify(map()) :: {:ok, term()} | {:missing, term()} | {:unknown, term()}
   def verify(rec) when is_map(rec) do
-    cond do
-      SalixIM.Triage.Investigation.delivery?(rec) ->
-        SalixIM.Triage.Investigation.verify(rec)
-
-      true ->
-        verify_provider_delivery(rec)
-    end
+    verify_provider_delivery(rec)
   end
 
   @doc false
@@ -102,10 +94,7 @@ defmodule SalixIM.ConversationDelivery do
         |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" or value == %{} end)
         |> Map.new()
 
-      with :ok <-
-             SalixIM.Triage.Investigation.prepare_worker_delivery(rec, payload.trusted_origin) do
-        {:ok, agent_id, payload, agent_delivery_opts(rec, source_id)}
-      end
+      {:ok, agent_id, payload, agent_delivery_opts(rec, source_id)}
     else
       # Local snapshots are available only while the exact owner device/run is
       # connected. Participant delivery already has bounded durable retry
@@ -1512,6 +1501,8 @@ defmodule SalixIM.ConversationDelivery do
       "conversation_id" => rec["conversation_id"],
       "conversation_kind" => rec["conversation_kind"],
       "message_id" => rec["message_id"],
+      "message_seq" =>
+        if(is_integer(rec["message_seq"]) and rec["message_seq"] > 0, do: rec["message_seq"]),
       "thread_root_message_id" =>
         if(rec["conversation_kind"] == "user_chat", do: rec["thread_root_message_id"]),
       "participant_id" => rec["participant_id"],
@@ -1540,7 +1531,6 @@ defmodule SalixIM.ConversationDelivery do
     |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
     |> Map.new()
     |> with_meeting_authority(rec)
-    |> with_triage_authority(rec)
   end
 
   defp short_session_retention(rec, schedule, attachments) do
@@ -1548,18 +1538,6 @@ defmodule SalixIM.ConversationDelivery do
          is_nil(get_in(rec, ["message_metadata", "task_schedule"])) and
          attachments in [nil, []] and is_nil(rec["owner_uploads"]),
        do: "short"
-  end
-
-  defp with_triage_authority(origin, rec) do
-    case SalixIM.Triage.InvestigationAuthority.seal_conversation(rec) do
-      {:ok, scope, principal} ->
-        origin
-        |> Map.put("triage_investigation", scope)
-        |> Map.put("authority", SalixAgent.Principal.command(principal))
-
-      :none ->
-        origin
-    end
   end
 
   defp with_meeting_authority(origin, rec) do
@@ -1594,13 +1572,15 @@ defmodule SalixIM.ConversationDelivery do
   # Server-sealed member principal for source-bound requests, including
   # identified provider app messages. Anonymous system, scheduled and
   # background activations do not manufacture a sender.
-  # subject_id is the canonical source Message's user id, never its recipient.
+  # subject_id is the canonical source Message's user id, except on seq 1 of an
+  # accepted external Task Request where command authority stays with the
+  # accepting workspace owner (`SalixIM.TaskRequestContext.principal_subject_id/1`).
   defp sealed_principal_ref(rec, source_provider) do
     ProviderPrincipalRef.seal(%{
       "source_actor_type" => rec["source_actor_type"],
       "provider" => source_provider,
       "group_id" => rec["agent_group_id"],
-      "subject_id" => rec["source_user_id"],
+      "subject_id" => SalixIM.TaskRequestContext.principal_subject_id(rec),
       "provider_context" => rec["message_metadata"],
       "connect_id" => get_in(rec, ["message_metadata", "connect_id"])
     })
@@ -1644,7 +1624,8 @@ defmodule SalixIM.ConversationDelivery do
       known_task_context_guidance(trusted_inline_task_ref_ids),
       dynamic_ui_result_guidance(rec),
       loop_task_guidance(rec),
-      SalixIM.Triage.ReadSourceContext.content(rec),
+      SalixIM.TaskRequestContext.content(rec),
+      SalixIM.TaskRequestTask.worker_guidance(rec),
       redelivery_guidance(rec),
       source_context_guidance(rec)
     ]

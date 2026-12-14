@@ -24,6 +24,7 @@ defmodule SalixIM.StationTaskQuestionSync do
   """
 
   alias SalixIM.{
+    ConversationMessage,
     ConversationQuestion,
     Conversations,
     GroupDirectory,
@@ -431,10 +432,13 @@ defmodule SalixIM.StationTaskQuestionSync do
     CAS check (`stale_card`) because the card was already answered or replaced
   - `{:fallback_to_router, extra_metadata}` when forwarding failed (for example,
     the station is offline) so the Router wakes and informs the user
+  - `{:invalid_answer, reason}` when an unanswered bound card carries a
+    malformed or unadmitted `question_answer`, failing before any station RPC
   """
   @spec prepare_user_answer(String.t(), map(), map()) ::
           :passthrough
           | {:already_answered, String.t()}
+          | {:invalid_answer, term()}
           | {:handled, term(), map()}
           | {:stale_card, String.t(), String.t(), map()}
           | {:fallback_to_router, map()}
@@ -451,27 +455,32 @@ defmodule SalixIM.StationTaskQuestionSync do
            ),
          %{"conversation_id" => ref} = binding <-
            get_in(question_message, ["metadata", "station_task_question"]),
-         {station_id, thread} <- StationHostedTasks.parse(ref),
-         :ok <- ConversationQuestion.admit_answer(answer, question_message) do
+         {station_id, thread} <- StationHostedTasks.parse(ref) do
       case find_existing_question_answer(group_id, conversation["conversation_id"], question_id) do
         {:ok, existing_id} ->
           {:already_answered, existing_id}
 
         :none ->
-          if answer["skipped"] == true do
-            {:handled, {:dismissed, ref, question_id}, %{"dismissed_station_task" => ref}}
+          with {:ok, _prepared} <-
+                 ConversationMessage.prepare(Map.put(attrs, "actor_type", "user")),
+               :ok <- ConversationQuestion.admit_answer(answer, question_message) do
+            if answer["skipped"] == true do
+              {:handled, {:dismissed, ref, question_id}, %{"dismissed_station_task" => ref}}
+            else
+              forward_answer(
+                group_id,
+                conversation,
+                attrs,
+                answer,
+                question_message,
+                binding,
+                ref,
+                station_id,
+                thread
+              )
+            end
           else
-            forward_answer(
-              group_id,
-              conversation,
-              attrs,
-              answer,
-              question_message,
-              binding,
-              ref,
-              station_id,
-              thread
-            )
+            {:error, reason} -> {:invalid_answer, reason}
           end
       end
     else

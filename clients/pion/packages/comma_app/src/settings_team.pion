@@ -1108,6 +1108,10 @@ fn team_plugin_detail_page(page : view::View, f : Frame, plugin_id : String) -> 
           }, last=true)
         })
       }
+      // (TeamPluginConfiguration: Feishu's and Lark's personal IM settings, in the team's workspace)
+      if p.id == "feishu" || p.id == "lark" {
+        personal_im_settings_section(page, m, p.id, signals::untracked(fn() { team_admin_now(m).workspace }), Some(f.layer))
+      }
     }
   }
 }

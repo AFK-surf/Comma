@@ -81,7 +81,14 @@ defmodule SalixStore.OAuth.Adapter do
   """
   @callback token_refused?(host :: String.t(), status :: integer, body :: term) :: boolean
 
-  @optional_callbacks token_refused?: 3
+  @doc """
+  True when `host` is allowed to receive credentials belonging to this provider
+  (for example in `web.http_request`). Adapters that do not implement this
+  callback do not restrict destination hosts.
+  """
+  @callback credential_host_allowed?(host :: String.t()) :: boolean
+
+  @optional_callbacks token_refused?: 3, credential_host_allowed?: 1
 
   # Credential value names a model can request (willow `CredentialAccessToken`).
   @credential_access_token "access_token"

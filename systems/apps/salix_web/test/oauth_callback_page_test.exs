@@ -88,4 +88,27 @@ defmodule SalixWeb.OAuthCallbackPageTest do
     refute html =~ "You can close this window now."
     refute html =~ "<script>"
   end
+
+  test "Feishu and Lark callbacks show product name and escape connected account identity" do
+    for {provider, label} <- [{"feishu", "Feishu"}, {"lark", "Lark"}] do
+      html =
+        OAuthCallbackPage.render(provider, nil, %{
+          "name" => "Lin <script>x</script>",
+          "open_id" => "ou_lin_<b>1</b>",
+          "alias" => "#{provider}-member",
+          "workspace_name" => "Acme <Team>",
+          "tenant" => "ten_internal_secret"
+        })
+
+      assert html =~ "Successfully connected to #{label}"
+      assert html =~ "Connected account:"
+      assert html =~ "Lin &lt;script&gt;x&lt;/script&gt;"
+      assert html =~ "ou_lin_&lt;b&gt;1&lt;/b&gt;"
+      assert html =~ "#{provider}-member"
+      assert html =~ "Acme &lt;Team&gt;"
+      refute html =~ "ten_internal_secret"
+      refute html =~ "<script>"
+      refute html =~ "<b>1</b>"
+    end
+  end
 end

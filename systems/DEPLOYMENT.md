@@ -220,7 +220,7 @@ Before Drive provisioning, configure the Synchronicity control plane:
 4. Register that provider's confidential client in Comma Admin with Synchronicity's exact `/auth/callback/oidc` redirect URI.
 5. Copy its one-time secret into the Synchronicity OIDC provider configuration.
 
-The production OTP release does not ship Mix. Provision one Workspace or a bounded batch through the running Comma node:
+The production OTP release does not ship Mix. Provision one Workspace or a bounded batch (both its Synchronicity org/network mapping and its Salix Drive binding) through the running Comma node:
 
 ```sh
 kubectl --context "$COMMA_KUBE_CONTEXT" -n comma exec pod/comma-0 -c comma -- \

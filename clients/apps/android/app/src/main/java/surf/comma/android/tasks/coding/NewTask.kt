@@ -415,10 +415,12 @@ class NewTaskForm(
     var modelsValue: JSONObject? = null; private set
     var modelsLoaded = false; private set
     private var stationProfiles: List<JSONObject> = emptyList()
-    private var profilesStation: String? = null
+    var profilesStation: String? = null; private set
     var profilesLoaded = false; private set
     var profilesError: String? = null; private set
     private var profileGeneration = 0
+    private var autoPickedStation: String? = null
+    private val exhaustedAutoStations = HashSet<String>()
     var starting = false; private set
     var repoId = ""
         private set
@@ -749,8 +751,12 @@ class NewTaskForm(
         val firstReached = if (calls.workspaceKind == "team") SALIX else mergedStations.firstOrNull { it.online }?.id ?: SALIX
         val saved = choiceStore.read(calls.workspaceId)
         val preferred = saved?.machine
+        var autoPicked = false
         val resolved = when {
-            preferred.isNullOrEmpty() -> firstReached
+            preferred.isNullOrEmpty() -> {
+                autoPicked = true
+                firstReached
+            }
             preferred == SALIX || preferred == SANDBOX -> preferred
             preferred == RETIRED_PLAIN_SANDBOX -> SALIX
             parseStillfailMachine(preferred) != null -> {
@@ -762,12 +768,20 @@ class NewTaskForm(
                     if (ws != null && ws.isOnline) {
                         if (stationId != null && ws.stationChoices?.any { it.id == stationId } == true) preferred
                         else stillfailMachineKey(ws.id)
-                    } else firstReached
+                    } else {
+                        autoPicked = true
+                        firstReached
+                    }
                 }
             }
-            else -> if (mergedStations.any { it.id == preferred && it.online }) preferred else firstReached
+            mergedStations.any { it.id == preferred && it.online } -> preferred
+            else -> {
+                autoPicked = true
+                firstReached
+            }
         }
         environmentId = resolved
+        autoPickedStation = if (autoPicked && calls.workspaceKind != "team" && resolved != SALIX) resolved else null
         if (saved != null &&
             (resolved == preferred ||
                 (parseStillfailMachine(resolved)?.first != null &&
@@ -799,7 +813,23 @@ class NewTaskForm(
 
     /** Picks where the Task runs; remembers per workspace and restores saved model/repo for it. */
     fun chooseEnvironment(id: String) {
-        if (id == environmentId) return
+        if (id == environmentId) {
+            val probingOther = autoPickedStation != null && autoPickedStation != id && id in exhaustedAutoStations
+            autoPickedStation = null
+            exhaustedAutoStations.clear()
+            if (probingOther) {
+                profileGeneration++
+                stationProfiles = emptyList()
+                profilesStation = id
+                profilesLoaded = true
+                profilesError = null
+                onChange()
+            }
+            return
+        }
+        profileGeneration++
+        autoPickedStation = null
+        exhaustedAutoStations.clear()
         environmentId = id
         val saved = choiceStore.update(calls.workspaceId) { it.copy(machine = id) }
         restoreSelections(id, saved)
@@ -852,17 +882,51 @@ class NewTaskForm(
         stationProfiles = emptyList(); profilesStation = null; profilesLoaded = false; profilesError = null
         onChange()
         if (inCloud || inSandbox || inStillfail || environmentId.isEmpty()) return
-        val station = environmentId
-        try {
-            val answer = calls.call("stations.profiles", JSONObject().put("station", station).put("workspace", calls.workspaceId))
-            if (mine != profileGeneration || environmentId != station) return
-            stationProfiles = (answer as? JSONArray).objects()
-            profilesStation = station
-            profilesLoaded = true
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (failure: Exception) {
-            if (calls.current && mine == profileGeneration) { profilesError = WorkspaceCalls.message(failure); profilesLoaded = true }
+        val initialStation = environmentId
+        var candidate = initialStation
+        while (true) {
+            try {
+                val answer = calls.call("stations.profiles", JSONObject().put("station", candidate).put("workspace", calls.workspaceId))
+                if (mine != profileGeneration || environmentId != initialStation) return
+                if (candidate != initialStation && autoPickedStation != candidate) return
+                val fetched = (answer as? JSONArray).objects()
+                val hasRuns = fetched.any { profile ->
+                    profile.text("id") != null && strings(profile.optJSONArray("runtimes")).isNotEmpty()
+                }
+                val stillAutoProbing = autoPickedStation == candidate && calls.workspaceKind != "team"
+                if (stillAutoProbing && !hasRuns) {
+                    exhaustedAutoStations.add(candidate)
+                    val nextStation = mergedStations.firstOrNull { it.online && it.id != candidate && it.id !in exhaustedAutoStations }
+                    if (nextStation != null) {
+                        autoPickedStation = nextStation.id
+                        candidate = nextStation.id
+                        continue
+                    }
+                    autoPickedStation = null
+                    environmentId = SALIX
+                    stationProfiles = emptyList()
+                    profilesStation = null
+                    profilesLoaded = false
+                    profilesError = null
+                    break
+                }
+                environmentId = candidate
+                stationProfiles = fetched
+                profilesStation = candidate
+                profilesLoaded = true
+                break
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (calls.current && mine == profileGeneration && environmentId == initialStation) {
+                    if (candidate != initialStation && autoPickedStation != candidate) return
+                    environmentId = candidate
+                    profilesStation = candidate
+                    profilesError = WorkspaceCalls.message(failure)
+                    profilesLoaded = true
+                }
+                break
+            }
         }
         onChange()
     }

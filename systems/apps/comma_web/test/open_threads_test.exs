@@ -667,7 +667,7 @@ defmodule CommaWeb.OpenThreadsTest do
 
     targets =
       Enum.map(
-        ~w(still_quiet judged_open judged_closed unjudged_news unreadable github_closed),
+        ~w(still_quiet judged_open judged_closed unjudged_news unreadable github_post_merge github_pr_review),
         mk
       )
 
@@ -677,23 +677,68 @@ defmodule CommaWeb.OpenThreadsTest do
          "still_quiet" => [],
          "judged_open" => [%{"ts" => "100.1", "from" => "other", "text" => "any update?"}],
          "judged_closed" => [%{"ts" => "100.2", "from" => "you", "text" => "done and uploaded"}],
-         "unjudged_news" => [%{"ts" => "100.3", "from" => "you", "text" => "maybe done"}]
+         "unjudged_news" => [%{"ts" => "100.3", "from" => "you", "text" => "maybe done"}],
+         "github_post_merge" => [],
+         "github_pr_review" => []
        }}
 
+    github_evidence = %{
+      "github_post_merge" => [
+        %{
+          "url" => "https://github.com/AFK-surf/Cue/pull/7621",
+          "state" => "closed",
+          "merged" => true
+        }
+      ],
+      "github_pr_review" => [
+        %{
+          "url" => "https://github.com/AFK-surf/Cue/pull/7622",
+          "state" => "closed",
+          "merged" => true
+        }
+      ]
+    }
+
+    # Merged GitHub PRs are NEVER force-closed without model verification: both
+    # github_post_merge and github_pr_review reach judge_fun with Slack messages intact;
+    # judge keeps post-merge release obligation open and closes the PR review obligation.
     result =
-      OpenThreads.partition_verification(targets, ["github_closed"], read_ok, fn _news,
-                                                                                 _tracked ->
-        # Model judged judged_open and judged_closed, but omitted unjudged_news.
-        {["judged_open", "judged_closed"], ["judged_closed"]}
+      OpenThreads.partition_verification(targets, github_evidence, read_ok, fn news, _tracked ->
+        assert Map.has_key?(news, "github_post_merge")
+        assert Map.has_key?(news, "github_pr_review")
+        refute Map.has_key?(news, "still_quiet")
+
+        {
+          ["judged_open", "judged_closed", "github_post_merge", "github_pr_review"],
+          ["judged_closed", "github_pr_review"]
+        }
       end)
 
-    assert Enum.sort(result.closed_ids) == ["github_closed", "judged_closed"]
+    assert Enum.sort(result.closed_ids) == ["github_pr_review", "judged_closed"]
+    refute "github_post_merge" in result.closed_ids
+    assert "github_post_merge" in result.read_ids
     assert result.checked == %{"judged_open" => "100.1", "judged_closed" => "100.2"}
 
+    # build_verification_input forwards live linked GitHub state alongside Slack messages.
+    ver_input =
+      OpenThreads.build_verification_input(
+        %{"github_post_merge" => [%{"from" => "other", "text" => "merged! ready for release?"}]},
+        Map.new(targets, &{&1.id, &1}),
+        github_evidence
+      )
+
+    assert [%{"id" => "github_post_merge", "linked" => [%{"merged" => true}], "messages" => [_]}] =
+             ver_input["items"]
+
     outage =
-      OpenThreads.partition_verification(targets, [], {:error, :slack_unavailable}, fn _, _ ->
-        {[], []}
-      end)
+      OpenThreads.partition_verification(
+        targets,
+        github_evidence,
+        {:error, :slack_unavailable},
+        fn _, _ ->
+          {[], []}
+        end
+      )
 
     assert outage.read_ids == []
     assert outage.closed_ids == []

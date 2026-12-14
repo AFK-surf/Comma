@@ -227,6 +227,26 @@ pub fn public_share_token(pathname : String, hash : String) -> Option[String] {
   None
 }
 
+pub fn collab_guest_token(pathname : String, hash : String) -> Option[String] {
+  if pathname.starts_with("/c/") {
+    let rest = pathname.slice(3, pathname.length())
+    let seg = rest.slice(0, first_of(rest, 0x2F, 0x3F))
+    let decoded = percent_decode(seg, false)
+    if id_segment(decoded) {
+      return Some(decoded)
+    }
+  }
+  if hash.starts_with("#/c/") {
+    let rest = hash.slice(4, hash.length())
+    let seg = rest.slice(0, first_of(rest, 0x2F, 0x3F))
+    let decoded = percent_decode(seg, false)
+    if id_segment(decoded) {
+      return Some(decoded)
+    }
+  }
+  None
+}
+
 ///|
 /// The hash route a page opened at a link's path moves to before routing (sign-in and reloads keep it), or None.
 pub fn adopt_link_location(pathname : String) -> Option[String] {
@@ -239,7 +259,11 @@ pub fn adopt_link_location(pathname : String) -> Option[String] {
     None => ()
   }
   match public_share_token(pathname, "") {
-    Some(t) => Some("/#/s/" + t)
+    Some(t) => return Some("/#/s/" + t)
+    None => ()
+  }
+  match collab_guest_token(pathname, "") {
+    Some(t) => Some("/#/c/" + t)
     None => None
   }
 }
@@ -258,6 +282,11 @@ pub enum WebRoute {
   DocumentWindow(String, String, String, String)
   // A credential-free Public Task or Document Share (`/s/<43-char-token>`).
   PublicShare(String)
+  // An external email guest collaboration page (`/c/<invite-token>`).
+  CollabGuest(String)
+  // A standalone Telegram Mini App / embedded Task panel (`/task-panel.html?...`):
+  // (group_id, conversation_id, workspace_id, app_id).
+  TaskPanel(String, String, String, String)
 }
 
 fn id_segment(s : String) -> Bool {
@@ -348,6 +377,16 @@ pub fn parse_web_route(path : String) -> Option[WebRoute] {
   if segs.length() == 2 && segs[0] == "s" && share_token_units(segs[1]) {
     return Some(WebRoute::PublicShare(segs[1]))
   }
+  if segs.length() == 2 && segs[0] == "c" && id_segment(segs[1]) {
+    return Some(WebRoute::CollabGuest(segs[1]))
+  }
+  if segs.length() == 1 && (segs[0] == "task-panel" || segs[0] == "task-panel.html") {
+    let g = query_param(query, "group_id")
+    let c = query_param(query, "conversation_id")
+    let w = query_param(query, "workspace_id")
+    let a = query_param(query, "app_id")
+    return Some(WebRoute::TaskPanel(g, c, w, a))
+  }
   if segs.length() == 3 && segs[0] == "apps" && segs[1] == "link" && token_units(segs[2]) {
     return Some(WebRoute::AppLink(segs[2]))
   }
@@ -372,7 +411,7 @@ pub fn parse_web_route(path : String) -> Option[WebRoute] {
 /// it).
 pub fn WebRoute::open_signed_out(self : WebRoute) -> Bool {
   match self {
-    WebRoute::ImClaim(_) | WebRoute::AppLink(_) | WebRoute::PublicShare(_) => true
+    WebRoute::ImClaim(_) | WebRoute::AppLink(_) | WebRoute::PublicShare(_) | WebRoute::CollabGuest(_) | WebRoute::TaskPanel(_, _, _, _) => true
     _ => false
   }
 }

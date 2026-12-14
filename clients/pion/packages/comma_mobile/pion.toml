@@ -1,7 +1,7 @@
 # Comma on the phone (iOS and Android, one code): the shell and pages of the native iOS app (clients/apps/apple/iOS)
 # drawn with Invar over comma_app_state's model, kept in step with the headless core (comma_core) by the bridge the
 # desktop and browser apps share (comma_bridge). No IO and no native host: `pionc test packages/comma_mobile` runs it
-# on Linux without a GPU (outside the workspace, as comma_bridge is). The app entry with Invar's native host is the
+# on Linux without a GPU. The app entry with Invar's native host is the
 # nested package `app/` (scripts/build-mobile.sh).
 [package]
 name = "comma_mobile"
@@ -9,21 +9,20 @@ version = "0.1.0"
 license = "UNLICENSED"
 
 [dependencies]
-comma_tokens = { path = "../comma_tokens" }
-comma_icons = { path = "../comma_icons" }
-comma_i18n = { path = "../comma_i18n" }
-comma_ui = { path = "../comma_ui" }
-comma_app_state = { path = "../comma_app_state" }
-comma_app = { path = "../comma_app" }
-comma_protocol = { path = "../comma_protocol" }
-comma_core = { path = "../comma_core" }
-comma_bridge = { path = "../comma_bridge" }
-markdown = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "markdown-v0.4.1", subdir = "packages/markdown" }
-# AFK-surf/invar at the workspace's pin (clients/pion/pion.toml): comma_ui is built on it, so one rev for both.
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/signals" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/view" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/ui" }
-headless = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/headless" }
-paint = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/paint" }
+comma_tokens = { workspace = true }
+comma_icons = { workspace = true }
+comma_i18n = { workspace = true }
+comma_ui = { workspace = true }
+comma_app_state = { workspace = true }
+comma_app = { workspace = true }
+comma_protocol = { workspace = true }
+comma_core = { workspace = true }
+comma_bridge = { workspace = true }
+markdown = { workspace = true }
+signals = { workspace = true }
+view = { workspace = true }
+ui = { workspace = true }
+headless = { workspace = true }
+paint = { workspace = true }
 # The floating controls' Liquid Glass (CommaGlass.swift's `.commaGlass`).
-lg = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/lg" }
+lg = { workspace = true }

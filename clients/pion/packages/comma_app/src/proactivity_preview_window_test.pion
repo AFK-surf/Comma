@@ -180,3 +180,42 @@ test "proactivity_preview_window: Discard -> Undo countdown and Run on this Mac 
   t.dispose()
   comma_ui::set_dark(None)
 }
+
+// LocalCliConsentDialog.test.tsx (#7611): the folder is a labeled group (its visible label, a 36px bordered box with
+// the path, and its picker), the tool has its visible label too, and the sheet is no wider than the standard dialog.
+test "proactivity_preview_window: Run on this Mac names the tool and the folder, the folder in a 36px box beside its picker" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Open, draft=Some(sample_preview_draft(ProactivePreviewKind::Prd)), local_run=sample_local_run())
+  let picked = signals::ref_new(0)
+  let cb = ProactivePreviewWindowCallbacks::{ ..ProactivePreviewWindowCallbacks::noop(), on_pick_directory: fn() { picked.v += 1; None } }
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m, cb=cb) }, w=1200.0, h=800.0)
+  t.set_a11y(true)
+  t.run_for(32.0)
+  t.click(view::Role::Button, label=msg("ui_proactive_draft_this_mac", args=[("runtime", "Claude Code")]))
+  t.run_for(32.0)
+  let group = t.get(view::Role::Group, label=msg("ui_local_cli_consent_folder")).rect
+  debug_assert(group.2 <= 444.0, "within the standard dialog width: \{group.2}")
+  let mut label_y = -1.0
+  let mut tool_y = -1.0
+  let mut path_y = -1.0
+  for d in t.drawn() {
+    if d.words == msg("ui_local_cli_consent_folder") { label_y = d.y }
+    if d.words == msg("ui_local_cli_consent_tool") { tool_y = d.y }
+    if d.words == "~/workspace/acme-app" { path_y = d.y }
+  }
+  debug_assert(tool_y >= 0.0 && label_y > tool_y && path_y > label_y, "the tool's label, then the folder's, then its path")
+  // (the path box: its border, 36 tall (text-sm line + md * 2), round the path)
+  let mut boxed = false
+  for d in t.drawn() {
+    if d.edge.0 > 0.0 && (d.h - 36.0).abs() < 0.5 && d.y <= path_y && d.y + d.h >= path_y && d.x >= group.0 - 0.5 {
+      boxed = true
+    }
+  }
+  debug_assert(boxed, "the folder in a bordered 36px box")
+  t.click(view::Role::Button, label=msg("ui_local_cli_consent_change_folder"))
+  t.run_for(16.0)
+  debug_assert(picked.v == 1, "its picker asks for a folder")
+  t.dispose()
+  comma_ui::set_dark(None)
+}

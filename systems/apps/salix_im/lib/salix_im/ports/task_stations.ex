@@ -104,7 +104,11 @@ defmodule SalixIM.Ports.TaskStations do
   @doc "Adds a dynamically created secondary worker session to a station or sandbox Task."
   @callback add_session(entry :: map()) :: :ok | {:error, term()}
 
-  @doc "Queries all active session statuses (`task.status {all: true}`) on a station/sandbox Task."
+  @doc """
+  Queries all active session statuses (`task.status {all: true}`) on a station/sandbox Task.
+  Each slot and the aggregate status may include optional `last_turn_outcome`
+  (`:completed | :failed | :aborted | :none | :unknown`) when reported by the station.
+  """
   @callback session_statuses(group_id :: String.t(), conversation_id :: String.t()) ::
               {:ok, map()} | :unknown
 
@@ -189,16 +193,20 @@ defmodule SalixIM.Ports.TaskStations do
   `:gone` (the station has no thread of the Task, or no such Session takes
   part); `pending` counts the Messages not handed to the Session yet; `for_ms`
   is how long it has been in the state (a duration, so the clocks need not
-  agree), nil when it does not know. `:unknown` when the station cannot be asked now, did not answer
+  agree), nil when it does not know; optional `last_turn_outcome` reports the
+  latest settled turn outcome (`:completed | :failed | :aborted | :none | :unknown`)
+  when the station provides it. `:unknown` when the station cannot be asked now, did not answer
   in time, or does not know the request (a station from before it).
   """
   @callback session_status(group_id :: String.t(), conversation_id :: String.t()) ::
               {:ok,
                %{
-                 state: :running | :waiting | :idle | :cannot_start | :gone,
-                 pending: non_neg_integer(),
-                 for_ms: non_neg_integer() | nil,
-                 last_failure: String.t() | nil
+                 required(:state) => :running | :waiting | :idle | :cannot_start | :gone,
+                 required(:pending) => non_neg_integer(),
+                 required(:for_ms) => non_neg_integer() | nil,
+                 required(:last_failure) => String.t() | nil,
+                 optional(:last_turn_outcome) =>
+                   :completed | :failed | :aborted | :none | :unknown
                }}
               | :unknown
 

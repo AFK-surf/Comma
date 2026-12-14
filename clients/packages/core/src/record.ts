@@ -998,8 +998,14 @@ export class Recorder {
         // Each upload's bytes as base64.
         pickAttachments: (request) =>
           port("HOST", "chatPick", desktop.pickAttachments(request), recordChatPick),
-        saveDownload: (fileName, content) =>
-          port("HOST", "saveDownload", desktop.saveDownload(fileName, content)),
+        saveDownload: (fileName, content, relativeDir) =>
+          port(
+            "HOST",
+            "saveDownload",
+            desktop.saveDownload(fileName, content, relativeDir)
+          ),
+        allocateDownloadDir: (folderName) =>
+          port("HOST", "allocateDownloadDir", desktop.allocateDownloadDir(folderName)),
         saveOpen: (fileName) => port("HOST", "saveOpen", desktop.saveOpen(fileName)),
         saveWrite: (id, bytes) =>
           Effect.asVoid(port("HOST", "saveWrite", desktop.saveWrite(id, bytes))),

@@ -15,6 +15,8 @@ interface Env {
   ASSETS: {
     fetch(request: Request): Promise<Response>;
   };
+  // Set to "1" on the Pion Web Staging Worker so /s/<token> and /c/<token> open the single-bundle Pion SPA.
+  PION_SPA?: string;
 }
 
 const commaApiPrefix = "/v1";
@@ -141,10 +143,14 @@ function serve(request: Request, pathname: string, env: Env): Promise<Response> 
     );
   }
   if (publicSharePath.test(pathname)) {
-    return serveTokenPage(request, env, "/share.html");
+    return env.PION_SPA === "1"
+      ? serveMiniAppLink(request, env)
+      : serveTokenPage(request, env, "/share.html");
   }
   if (collabGuestPath.test(pathname)) {
-    return serveTokenPage(request, env, "/collab.html");
+    return env.PION_SPA === "1"
+      ? serveMiniAppLink(request, env)
+      : serveTokenPage(request, env, "/collab.html");
   }
   if (pathname === htmlPreviewWebRuntimePath) {
     return Promise.resolve(serveHtmlPreviewRuntime(request));

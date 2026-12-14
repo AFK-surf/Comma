@@ -18,7 +18,7 @@ fn dp_drive() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui:
 }
 
 fn dp_md_file(id : String, name : String, body : String) -> comma_app_state::DriveFile {
-  comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size: 2048L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body }
+  comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size: 2048L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body, mime: "" }
 }
 
 fn dp_checked(t : ui::Tester, label : String) -> Bool {

@@ -243,6 +243,7 @@ pub fn build_instance_config_json(
   mesh~ : Bool,
   synch_data_dir~ : String,
   computer_use_helper_app~ : String = "",
+  client_control~ : (String, String) = ("", ""),
 ) -> String {
   let effective_scope = if token.station_device_cutover {
     comma_protocol::LOCAL_FILE_READ_SCOPE
@@ -274,11 +275,15 @@ pub fn build_instance_config_json(
     conn_pairs.push(("mesh", json::Json::Bool(true)))
   }
   // (what the station adds to every command an Agent runs here: only the app's own keys, as Electron writes them:
-  // `SYNCH_DATA_DIR`, this computer's Drive node, for the `synch` in `bin_dir` (`COMMA_CLIENT_CONTROL_*` not carried:
-  // this app serves no client control). The mint answer's `env` (`SALIX_SERVER`, `SALIX_CONNECTOR_TOKEN`) never goes
+  // `SYNCH_DATA_DIR`, this computer's Drive node, for the `synch` in `bin_dir`, and this app's client control, where the
+  // station reaches the MCP servers it serves (`client_mcp`: Blender, blender_serve.pion). The mint answer's `env` (`SALIX_SERVER`, `SALIX_CONNECTOR_TOKEN`) never goes
   // here: the station connects with `connector.server` and `connector.connector_token`, and this device's credential
   // is no command's to read)
   let env_pairs : Array[(String, json::Json)] = []
+  if client_control.0 != "" {
+    env_pairs.push(("COMMA_CLIENT_CONTROL_TOKEN", comma_protocol::jstr(client_control.1)))
+    env_pairs.push(("COMMA_CLIENT_CONTROL_URL", comma_protocol::jstr(client_control.0)))
+  }
   if synch_data_dir != "" {
     env_pairs.push(("SYNCH_DATA_DIR", comma_protocol::jstr(synch_data_dir)))
   }
@@ -326,6 +331,8 @@ pub struct WorkspaceConnectorRuntime {
   pub mut synch_bin : String
   pub synch_data_dir : String
   pub computer_use_helper_app : String
+  // This app's client control (its URL and bearer), "" while it serves none
+  pub mut client_control : (String, String)
   // Whether each connection's file says `mesh` (`build_instance_config_json`): as the core's `own_computers()` was
   // when the last credential came (`StationCmd::DeviceMesh`); on until told, as Electron's default is
   pub mut mesh : Bool
@@ -363,6 +370,7 @@ pub fn WorkspaceConnectorRuntime::new(
     bin_dir,
     root_dir,
     computer_use_helper_app,
+    client_control: ("", ""),
     mesh: true,
     drive_grants,
     device_name,
@@ -627,6 +635,7 @@ pub fn WorkspaceConnectorRuntime::apply_token(
         proxy,
         computer_use_helper_app=self.computer_use_helper_app,
         synch_data_dir=if drive { self.synch_data_dir } else { "" },
+        client_control=self.client_control,
         mesh=self.mesh,
       )
       if fs_write_atomic(cfg_path, json_text, mode_0600=true) { Ok(cfg_path) } else { Err("write_instance_config_failed") }
@@ -837,6 +846,7 @@ fn WorkspaceConnectorRuntime::rewrite_instance(self : WorkspaceConnectorRuntime,
     slot.proxy,
     computer_use_helper_app=self.computer_use_helper_app,
     synch_data_dir=if drive { self.synch_data_dir } else { "" },
+    client_control=self.client_control,
     mesh=self.mesh,
   )
   fs_write_atomic(connector_instance_config_path(self.station_data_dir, workspace_id), json_text, mode_0600=true)

@@ -365,3 +365,121 @@ test "the gallery's toast is opaque once settled" {
   debug_assert(seen, "the toast's title is drawn whole")
   t.dispose()
 }
+
+// (the drawn icon left of a row's words, on its line: the one with a tint)
+fn menu_row_icon_tint(t : ui::Tester, words : String) -> (Int64, Double) {
+  let mut row_y = -1.0
+  let mut row_x = 0.0
+  let mut row_h = 0.0
+  let mut row_alpha = 0.0
+  for d in t.drawn() {
+    if d.words == words {
+      row_y = d.y
+      row_x = d.x
+      row_h = d.h
+      row_alpha = d.alpha
+    }
+  }
+  debug_assert(row_y >= 0.0, "the row \{words} is drawn")
+  let mid = row_y + row_h / 2.0
+  for d in t.drawn() {
+    if d.tint != 0L && d.x < row_x && d.y <= mid && d.y + d.h >= mid {
+      return (d.tint, row_alpha)
+    }
+  }
+  debug_assert(false, "the row \{words} draws its icon")
+  (0L, row_alpha)
+}
+
+test "menu: icons take their row's ink as Menu.tsx (text-secondary, a destroying row's text-error-primary), half opacity when unavailable" {
+  for dark in [false, true] {
+    let open = signals::signal(false)
+    let t = layered(fn(p : view::View, layer : Layer) {
+      let a = button_node(p, fn() { "Actions" }, fn() { open.set(true) }, hierarchy=Hierarchy::SecondaryGray)
+      menu_node(layer, a, open, fn() {
+        [
+          menu_item("Archive", fn() { () }, icon=comma_icons::outlined_plus_large),
+          menu_item("Locked", fn() { () }, icon=comma_icons::outlined_plus_large, disabled=true),
+          menu_item("Delete", fn() { () }, icon=comma_icons::outlined_plus_large, danger=true, divided=true),
+        ]
+      })
+    })
+    set_dark(Some(dark))
+    t.click(view::Role::Button, label="Actions")
+    t.run_shown(400.0)
+    let c = colors()
+    let (plain, plain_alpha) = menu_row_icon_tint(t, "Archive")
+    debug_assert(plain == c.text_secondary, "a row's icon at rest is its words' text-secondary, never the paler fg-quaternary (dark=\{dark})")
+    debug_assert(plain_alpha == 1.0, "an available row is whole")
+    let (danger, _) = menu_row_icon_tint(t, "Delete")
+    debug_assert(danger == c.text_error_primary, "a destroying row's icon is text-error-primary as its words are (dark=\{dark})")
+    let (locked, locked_alpha) = menu_row_icon_tint(t, "Locked")
+    debug_assert(locked == c.text_secondary, "an unavailable row keeps its ink")
+    debug_assert((locked_alpha - comma_tokens::opacity_disabled).abs() < 0.001, "an unavailable row dims to opacity-50 as a whole")
+    t.dispose()
+  }
+  set_dark(Some(false))
+}
+
+test "menu: the icon's ink under the pointer lights only a row that does not destroy (iconHovered), never an unavailable one" {
+  for dark in [false, true] {
+    let c = colors_at(dark)
+    debug_assert(menu_icon_ink(c) == c.text_secondary, "rest")
+    debug_assert(menu_icon_ink(c, hovered=true) == c.fg_secondary, "hovered: text-fg-secondary")
+    debug_assert(menu_icon_ink(c, danger=true) == c.text_error_primary, "destroying, rest")
+    debug_assert(menu_icon_ink(c, danger=true, hovered=true) == c.text_error_primary, "destroying, hovered: stays text-error-primary")
+    debug_assert(menu_icon_ink(c, disabled=true, hovered=true) == c.text_secondary, "unavailable: never lit")
+    debug_assert(menu_row_ink(c, danger=true) == c.text_error_primary && menu_row_ink(c) == c.text_secondary, "words")
+  }
+  debug_assert(menu_row_alpha(disabled=false, note=false) == (1.0, 1.0), "available")
+  debug_assert(menu_row_alpha(disabled=true, note=false) == (comma_tokens::opacity_disabled, 1.0), "unavailable: the whole row")
+  debug_assert(menu_row_alpha(disabled=true, note=true) == (1.0, comma_tokens::opacity_disabled), "unavailable with a note: its leading part only")
+}
+
+test "menu of several choices (PeoplePicker's `selectionMode=\"multiple\"`): a row checks or unchecks, its tick following, the menu kept open; keys move and Space toggles; a press outside closes it" {
+  let open = signals::signal(false)
+  let picked : signals::Signal[Array[String]] = signals::signal([])
+  let flip = fn(id : String) {
+    let now = picked.get()
+    let next : Array[String] = []
+    for x in now {
+      if x != id {
+        next.push(x)
+      }
+    }
+    if next.length() == now.length() {
+      next.push(id)
+    }
+    picked.set(next)
+  }
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "People" }, fn() { open.set(true) }, hierarchy=Hierarchy::SecondaryGray)
+    menu_node(layer, a, open, fn() {
+      [
+        menu_toggle("Kai Moreno", fn() { picked.get().contains("kai") }, fn() { flip("kai") }),
+        menu_toggle("Mia Chen", fn() { picked.get().contains("mia") }, fn() { flip("mia") }),
+      ]
+    }, label="Add people")
+  })
+  t.click(view::Role::Button, label="People")
+  t.run_shown(400.0)
+  debug_assert(t.get(view::Role::MenuItemCheckbox, label="Kai Moreno").check == Some(view::Check::Off), "unchecked at first")
+  t.click(view::Role::MenuItemCheckbox, label="Kai Moreno")
+  t.run_shown(300.0)
+  debug_assert(picked.get() == ["kai"] && open.get(), "checked, the menu still open")
+  debug_assert(t.get(view::Role::MenuItemCheckbox, label="Kai Moreno").check == Some(view::Check::On), "its tick follows")
+  t.click(view::Role::MenuItemCheckbox, label="Kai Moreno")
+  t.run_shown(300.0)
+  debug_assert(picked.get() == [] && open.get(), "pressed again: unchecked")
+  // (the keys: ↓ to a row, Enter checks it, the menu stays open with the keys on it)
+  let before = picked.get().length()
+  t.key(ui::key_code_down)
+  t.run_shown(100.0)
+  t.key(ui::key_enter)
+  t.run_shown(300.0)
+  debug_assert(picked.get().length() == before + 1 && open.get(), "a row checked from the keys, the menu open: \{picked.get().join(",")}")
+  t.tap(850.0, 650.0)
+  t.run_shown(400.0)
+  debug_assert(!open.get(), "a press outside closes it")
+  t.dispose()
+}

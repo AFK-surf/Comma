@@ -12,11 +12,14 @@ import { messages } from "./messages";
 import {
   hireOptionsSchema,
   hireReplySchema,
+  operatorDocReplySchema,
   operatorReplySchema,
   pauseReplySchema,
   type HireOptions,
   type OperatorBadgeData,
   type OperatorChange,
+  type OperatorDoc,
+  type OperatorDocName,
 } from "./operatorModel";
 import { usageSchema, usageSearch, type Usage, type UsageQuery } from "./usageApi";
 import {
@@ -2255,7 +2258,11 @@ const swarmSkillSchema = z.object({
 
 /** One skill with its `SKILL.md`, read when the viewer opens it. */
 export const swarmSkillDetailSchema = z.object({
-  skill: swarmSkillSchema.extend({ content: z.string().catch("") }),
+  skill: swarmSkillSchema.extend({
+    content: z.string(),
+    /** The version of `content` a change names (SHA-256). */
+    revision: z.string().optional().catch(undefined),
+  }),
 });
 
 /**
@@ -2748,67 +2755,8 @@ export const dataPolicyBlocksSchema = z.object({
 });
 
 /** A Slack source (connect) of a router Agent, as Slack triage shows it. */
-const triageSourceSchema = z.object({
-  connect_id: z.string(),
-  bot_name: nullableText,
-  bot_username: nullableText,
-  workspace_name: nullableText,
-  // `false`: the source's record could not be read; nothing but "off" is offered.
-  complete: z.boolean().catch(false),
-  enabled: z.boolean().catch(false),
-  authority_valid: z.boolean().catch(false),
-  // `false`: the channel list is known to be incomplete; `null`: not reported.
-  channel_scope_complete: nullableBoolean,
-  channel_controls: z.boolean().catch(false),
-  channels: z
-    .array(
-      z.object({
-        id: z.string(),
-        name: nullableText,
-        enabled: z.boolean().catch(false),
-      })
-    )
-    .catch([]),
-});
-
 export const triageAgentStates = ["ready", "partial", "empty", "unavailable"] as const;
 const okOrUnavailable = z.enum(["ok", "unavailable"]).catch("unavailable");
-
-/** Every router Agent of the org with its Slack sources. */
-export const triageOverviewSchema = z.object({
-  agents_status: okOrUnavailable,
-  agents: z.array(
-    z.object({
-      id: z.string(),
-      name: z.string().catch(""),
-      project_id: z.string(),
-      project_name: nullableText,
-      state: z.enum(triageAgentStates).catch("unavailable"),
-      sources: z.array(triageSourceSchema).catch([]),
-    })
-  ),
-  posture_status: okOrUnavailable,
-  has_sources: z.boolean().catch(false),
-  unavailable_projects: z.array(nullableText).catch([]),
-});
-
-export const triageEvaluationSchema = z.object({
-  readiness: z.enum(["ready", "unavailable", "unknown"]).catch("unknown"),
-  checked_at_ms: nullableNumber,
-});
-
-export const triageChannelsSchema = z.object({
-  channels: z
-    .array(
-      z.object({
-        id: z.string(),
-        name: z.string().catch(""),
-        private: z.boolean().catch(false),
-      })
-    )
-    .catch([]),
-  next_cursor: nullableText,
-});
 
 export const triageNoticeSchema = z.object({ notice: z.string().catch("") });
 
@@ -2911,207 +2859,6 @@ export const larkTriageRevealSchema = z.object({
  * `tools_ready` is false when the swarm's plugins turn off a Triage tool,
  * null when unknown.
  */
-export const triageTaskSettingsSchema = z.object({
-  settings_href: z.string(),
-  tools_ready: nullableBoolean,
-});
-
-const triageContextSchema = z.object({
-  id: nullableText,
-  kind: nullableText,
-  state: nullableText,
-  resolved_reason: nullableText,
-  subject: z.string().catch(""),
-  value: z.string().catch(""),
-  confidence: nullableText,
-  source_count: nullableNumber,
-  basis: nullableText,
-  next_check_at_ms: nullableNumber,
-});
-
-const triageThreadSchema = z.object({
-  connect_id: nullableText,
-  channel_id: nullableText,
-  thread_ts: nullableText,
-  message_count: nullableNumber,
-  latest_activity_at_ms: nullableNumber,
-  url: nullableText,
-});
-
-/** A Slack message of an activity row; its text is read through `revealTriageText`. */
-const triageMessageSchema = z.object({
-  ref: z.string(),
-  speaker: nullableText,
-  actor_kind: nullableText,
-  at: nullableNumber,
-  files: z
-    .object({
-      total: z.number().int().catch(0),
-      truncated: z.boolean().catch(false),
-      items: z
-        .array(z.object({ name: z.string().catch(""), kind: nullableText }))
-        .catch([]),
-    })
-    .nullable()
-    .catch(null),
-});
-
-const counts = z.record(z.string(), z.number()).catch({});
-
-const triageOutcomeSchema = z.object({
-  kind: z.literal("outcome"),
-  id: z.string(),
-  obligation_id: nullableText,
-  at: nullableNumber,
-  updated_at: nullableNumber,
-  state: nullableText,
-  attempts: nullableNumber,
-  source: triageThreadSchema,
-  messages: z.array(triageMessageSchema).catch([]),
-  communication: z.object({
-    kind: nullableText,
-    reason: nullableText,
-    status: nullableText,
-    text: nullableText,
-    emoji: nullableText,
-    explanation: nullableText,
-  }),
-  effect: z.object({
-    adapter: nullableText,
-    status: nullableText,
-    external_writes: nullableNumber,
-  }),
-  companion: z
-    .object({
-      kind: nullableText,
-      emoji: nullableText,
-      state: nullableText,
-      external_writes: nullableNumber,
-    })
-    .nullable()
-    .catch(null),
-  evidence: counts,
-  context: counts,
-  related_context: z.array(triageContextSchema).catch([]),
-  delegations: z
-    .array(
-      z.object({
-        index: nullableNumber,
-        status: nullableText,
-        task: z.string().catch(""),
-      })
-    )
-    .catch([]),
-});
-
-const triageProcessingSchema = z.object({
-  kind: z.literal("processing"),
-  id: z.string(),
-  at: nullableNumber,
-  state: nullableText,
-  terminal_status: nullableText,
-  suggested_action: nullableText,
-  source: triageThreadSchema,
-  messages: z.array(triageMessageSchema).catch([]),
-});
-
-/** One Timeline page: at most 20 outcomes, plus received messages on the first page. */
-export const triageActivitySchema = z.object({
-  items: z.array(
-    z.discriminatedUnion("kind", [triageOutcomeSchema, triageProcessingSchema])
-  ),
-  next_cursor: nullableText,
-  intake_status: okOrUnavailable,
-  // `null`: follow-ups could not be read.
-  follow_ups: z.array(triageContextSchema).nullable().catch(null),
-  context: z.array(triageContextSchema).catch([]),
-});
-
-export const triageRevealSchema = z.object({
-  messages: z.record(
-    z.string(),
-    z.object({
-      parts: z
-        .array(
-          z.object({
-            kind: z.enum(["text", "mention", "link"]).catch("text"),
-            text: z.string().catch(""),
-            url: nullableText,
-          })
-        )
-        .catch([]),
-      speaker: nullableText,
-    })
-  ),
-});
-
-export const triageHeatmapSchema = z.object({
-  since_ms: z.number(),
-  truncated: z.boolean().catch(false),
-  cells: z
-    .array(
-      z.object({
-        connect_id: nullableText,
-        channel_id: z.string(),
-        at_ms: z.number(),
-        reply: z.number().catch(0),
-        reaction: z.number().catch(0),
-        silence: z.number().catch(0),
-        total: z.number().catch(0),
-      })
-    )
-    .catch([]),
-});
-
-export const triageProcessingDetailSchema = z.object({
-  state: nullableText,
-  terminal_status: nullableText,
-  suggested_action: nullableText,
-  source: z.record(z.string(), z.string().nullable()).catch({}),
-  milestones: z.record(z.string(), z.number().nullable()).catch({}),
-  evaluator: z
-    .object({
-      model: nullableText,
-      provider: nullableText,
-      prompt_ref: nullableText,
-      policy_ref: nullableText,
-      request_count: nullableNumber,
-      tool_names: z.array(z.string()).nullable().catch(null),
-      retry: nullableBoolean,
-    })
-    .nullable()
-    .catch(null),
-  trace_ref: nullableText,
-  decision_reason: nullableText,
-});
-
-export const triageDelegationSchema = z.object({
-  state: z.enum(["created", "not_created", "unavailable"]).catch("unavailable"),
-  href: nullableText,
-  preview: z
-    .object({
-      title: nullableText,
-      status: nullableText,
-      delivery_error: z.boolean().catch(false),
-      participation: z
-        .object({ kind: nullableText, reason_code: nullableText })
-        .nullable()
-        .catch(null),
-      messages: z
-        .array(
-          z.object({
-            id: nullableText,
-            actor: nullableText,
-            at: nullableNumber,
-            text: z.string().catch(""),
-          })
-        )
-        .catch([]),
-    })
-    .nullable()
-    .catch(null),
-});
-
 const triageUseSchema = z.object({
   id: z.string(),
   session_id: nullableText,
@@ -3415,6 +3162,48 @@ const swarmGovernanceSchema = z.object({
 
 export type BftSwarmGovernance = z.infer<typeof swarmGovernanceSchema>;
 
+const memberImPolicySchema = z.object({
+  require_directory_email_match: z.boolean(),
+  personal_im_attribution_suffix: z.boolean(),
+  disabled_personal_im_capabilities: z.array(z.string()).default([]),
+});
+
+export type BftMemberImPolicy = z.infer<typeof memberImPolicySchema>;
+
+const memberImCapabilityHealthSchema = z.object({
+  id: z.string(),
+  enabled: z.boolean(),
+  status: z.enum(["ok", "missing", "disabled"]),
+  granted_count: z.number().int(),
+  required_count: z.number().int(),
+  missing_scopes: z.array(z.string()).default([]),
+});
+
+const memberImDirectoryLookupHealthSchema = z.object({
+  scope: z.string(),
+  granted: z.boolean(),
+  required_by_policy: z.boolean(),
+});
+
+const memberImProviderHealthSchema = z.object({
+  provider: z.string(),
+  configured: z.boolean(),
+  probe_status: z.enum(["ok", "not_configured", "error"]),
+  error_code: z.string().nullish(),
+  client_id: z.string().nullish(),
+  all_ok: z.boolean().default(false),
+  capabilities: z.array(memberImCapabilityHealthSchema).default([]),
+  directory_lookup: memberImDirectoryLookupHealthSchema.nullish(),
+  missing_batch_import_json: z.string().nullish(),
+});
+
+const memberImPolicyHealthSchema = z.object({
+  providers: z.array(memberImProviderHealthSchema),
+});
+
+export type BftMemberImProviderHealth = z.infer<typeof memberImProviderHealthSchema>;
+export type BftMemberImPolicyHealth = z.infer<typeof memberImPolicyHealthSchema>;
+
 export const swarmRequestStatuses = [
   "pending",
   "approved",
@@ -3481,13 +3270,6 @@ export type BftDataPolicyPendingRequest = z.infer<
 export type BftDataPolicyDepartmentRule = z.infer<
   typeof dataPolicyDepartmentRuleSchema
 >;
-export type BftTriageOverview = z.infer<typeof triageOverviewSchema>;
-export type BftTriageAgent = BftTriageOverview["agents"][number];
-export type BftTriageSource = z.infer<typeof triageSourceSchema>;
-export type BftTriageEvaluation = z.infer<typeof triageEvaluationSchema>;
-export type BftTriageChannels = z.infer<typeof triageChannelsSchema>;
-export type BftTriageTaskSettings = z.infer<typeof triageTaskSettingsSchema>;
-export type BftTriageActivity = z.infer<typeof triageActivitySchema>;
 export type BftLarkTriageOverview = z.infer<typeof larkTriageOverviewSchema>;
 export type BftLarkTriageAgent = BftLarkTriageOverview["agents"][number];
 export type BftLarkTriageSource = BftLarkTriageAgent["sources"][number];
@@ -3501,22 +3283,7 @@ export interface BftLarkTriageFilter {
   chat: string | null;
   cursor: string | null;
 }
-export type BftTriageItem = BftTriageActivity["items"][number];
-export type BftTriageOutcome = z.infer<typeof triageOutcomeSchema>;
-export type BftTriageContext = z.infer<typeof triageContextSchema>;
-export type BftTriageMessage = z.infer<typeof triageMessageSchema>;
-export type BftTriageReveal = z.infer<typeof triageRevealSchema>["messages"];
-export type BftTriageHeatmap = z.infer<typeof triageHeatmapSchema>;
-export type BftTriageProcessingDetail = z.infer<typeof triageProcessingDetailSchema>;
-export type BftTriageDelegation = z.infer<typeof triageDelegationSchema>;
 export type BftTriageKnowledge = z.infer<typeof triageKnowledgeSchema>;
-/** The Timeline page a request is for; `before` and `channel` come from the heatmap. */
-export interface BftTriageNav {
-  kind: string;
-  channel: string | null;
-  before: number | null;
-  cursor: string | null;
-}
 export type BftMeetingCalendarScope = "selected" | "members";
 /** Whose calendars a team preparation reads. */
 export type BftMeetingCalendarSource = "google" | "feishu_lark";
@@ -3743,6 +3510,17 @@ export interface BftApi {
     project: string,
     paused: boolean
   ): Promise<{ paused: boolean }>;
+  /**
+   * Replaces one of its documents with `content`, made from the version
+   * `baseRevision` names (null: it did not exist); refused when it changed.
+   */
+  updateOperatorDoc(
+    org: string,
+    project: string,
+    doc: OperatorDocName,
+    content: string,
+    baseRevision: string | null
+  ): Promise<OperatorDoc>;
   /** One page of Agent Swarms matching `query`; `cursor` continues a page. */
   swarms(
     org: string,
@@ -4385,6 +4163,16 @@ export interface BftApi {
     project: string,
     file: { filename: string; content: string }
   ): Promise<{ notice: string }>;
+  /**
+   * Changes a custom skill's name, description and instructions in place,
+   * made from the version `base_revision` names; refused when it changed.
+   */
+  updateSkill(
+    org: string,
+    project: string,
+    skillId: string,
+    skill: Omit<BftSkillDraft, "activation"> & { base_revision: string }
+  ): Promise<{ notice: string }>;
   deleteSkill(
     org: string,
     project: string,
@@ -4490,62 +4278,6 @@ export interface BftApi {
   ): Promise<unknown>;
   /** Sends one member's brief on the delivery worker's next minute. */
   requestDailyBrief(org: string, member: string): Promise<unknown>;
-  /** Router Agents and their Slack sources (owner/admin). */
-  triage(org: string, signal?: AbortSignal): Promise<BftTriageOverview>;
-  /** AI evaluation status; `refresh` drops the cached answer first. */
-  triageEvaluation(
-    org: string,
-    agent: string,
-    refresh: boolean,
-    signal?: AbortSignal
-  ): Promise<BftTriageEvaluation>;
-  /** One page (at most 100) of the Slack channels a source can add. */
-  triageChannels(
-    org: string,
-    agent: string,
-    connect: string,
-    cursor: string | null
-  ): Promise<BftTriageChannels>;
-  setTriageSource(
-    org: string,
-    agent: string,
-    connect: string,
-    enabled: boolean
-  ): Promise<string>;
-  setTriageChannel(
-    org: string,
-    agent: string,
-    connect: string,
-    channel: string,
-    enabled: boolean
-  ): Promise<string>;
-  addTriageChannels(
-    org: string,
-    agent: string,
-    connect: string,
-    channelIds: string[]
-  ): Promise<string>;
-  triageTaskSettings(
-    org: string,
-    agent: string,
-    signal?: AbortSignal
-  ): Promise<BftTriageTaskSettings>;
-  triageActivity(
-    org: string,
-    agent: string,
-    nav: BftTriageNav,
-    signal?: AbortSignal
-  ): Promise<BftTriageActivity>;
-  /**
-   * Message text, audited per message before it is returned. With `nav` the
-   * messages are on that Timeline page; without it, received in the last 7 days.
-   */
-  revealTriageText(
-    org: string,
-    agent: string,
-    refs: string[],
-    nav: BftTriageNav | null
-  ): Promise<BftTriageReveal>;
   /** Router Agents and their Feishu and Lark connects (owner/admin). */
   larkTriage(org: string, signal?: AbortSignal): Promise<BftLarkTriageOverview>;
   /** The bot's group chats, or the one chat a pasted `oc_` ID names. */
@@ -4587,23 +4319,6 @@ export interface BftApi {
     agent: string,
     batch: string
   ): Promise<BftLarkTriageReveal>;
-  triageHeatmap(
-    org: string,
-    agent: string,
-    signal?: AbortSignal
-  ): Promise<BftTriageHeatmap>;
-  triageProcessing(
-    org: string,
-    agent: string,
-    ref: string,
-    signal?: AbortSignal
-  ): Promise<BftTriageProcessingDetail>;
-  triageDelegation(
-    org: string,
-    agent: string,
-    obligation: string,
-    index: number
-  ): Promise<BftTriageDelegation>;
   triageKnowledge(
     org: string,
     agent: string,
@@ -4618,6 +4333,15 @@ export interface BftApi {
   ): Promise<BftTaskHandoffPolicy>;
   swarmGovernance(org: string, signal?: AbortSignal): Promise<BftSwarmGovernance>;
   setSwarmGovernance(org: string, strict: boolean): Promise<BftSwarmGovernance>;
+  memberImPolicy(org: string, signal?: AbortSignal): Promise<BftMemberImPolicy>;
+  setMemberImPolicy(
+    org: string,
+    patch: Partial<BftMemberImPolicy>
+  ): Promise<BftMemberImPolicy>;
+  memberImPolicyHealth(
+    org: string,
+    opts?: { provider?: "feishu" | "lark"; refresh?: boolean; signal?: AbortSignal }
+  ): Promise<BftMemberImPolicyHealth>;
   dataPolicy(
     org: string,
     project: string,
@@ -5152,6 +4876,13 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       send("POST", swarmPath(org, project, "/operator/pause"), pauseReplySchema, {
         paused,
       }),
+    updateOperatorDoc: (org, project, doc, content, baseRevision) =>
+      send(
+        "PUT",
+        swarmPath(org, project, `/operator/docs/${encodeURIComponent(doc)}`),
+        operatorDocReplySchema,
+        { content, base_revision: baseRevision }
+      ).then((reply) => reply.doc),
     swarms: (org, query, cursor, signal) => {
       const params = new URLSearchParams();
       if (query.trim()) params.set("query", query.trim());
@@ -5806,6 +5537,13 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       send("POST", swarmPath(org, project, "/skills"), noticeSchema, skill),
     uploadSkill: (org, project, file) =>
       send("POST", swarmPath(org, project, "/skills/upload"), noticeSchema, file),
+    updateSkill: (org, project, skillId, skill) =>
+      send(
+        "PUT",
+        swarmPath(org, project, `/skills/${encodeURIComponent(skillId)}`),
+        noticeSchema,
+        skill
+      ),
     deleteSkill: (org, project, skillId) =>
       send(
         "DELETE",
@@ -5928,67 +5666,6 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         `${orgPath(org)}/daily-brief/members/${encodeURIComponent(member)}/send`,
         dailyBriefRequestSchema
       ),
-    triage: (org, signal) => getJson(triagePath(org), triageOverviewSchema, signal),
-    triageEvaluation: (org, agent, refresh, signal) =>
-      getJson(
-        triagePath(org, "/evaluation", { agent, refresh: refresh ? "1" : null }),
-        triageEvaluationSchema,
-        signal
-      ),
-    triageChannels: (org, agent, connect, cursor) =>
-      getJson(
-        triagePath(org, "/channels", { agent, connect, cursor }),
-        triageChannelsSchema
-      ),
-    setTriageSource: (org, agent, connect, enabled) =>
-      send(
-        "PUT",
-        triagePath(org, `/sources/${encodeURIComponent(connect)}`),
-        triageNoticeSchema,
-        {
-          agent,
-          enabled,
-        }
-      ).then((data) => data.notice),
-    setTriageChannel: (org, agent, connect, channel, enabled) =>
-      send(
-        "PUT",
-        triagePath(
-          org,
-          `/sources/${encodeURIComponent(connect)}/channels/${encodeURIComponent(channel)}`
-        ),
-        triageNoticeSchema,
-        { agent, enabled }
-      ).then((data) => data.notice),
-    addTriageChannels: (org, agent, connect, channelIds) =>
-      send(
-        "POST",
-        triagePath(org, `/sources/${encodeURIComponent(connect)}/channels`),
-        triageNoticeSchema,
-        { agent, channel_ids: channelIds }
-      ).then((data) => data.notice),
-    triageTaskSettings: (org, agent, signal) =>
-      getJson(triagePath(org, "/worker", { agent }), triageTaskSettingsSchema, signal),
-    triageActivity: (org, agent, nav, signal) =>
-      getJson(
-        triagePath(org, "/activity", {
-          agent,
-          kind: nav.kind,
-          channel: nav.channel,
-          before: nav.before === null ? null : String(nav.before),
-          cursor: nav.cursor,
-        }),
-        triageActivitySchema,
-        signal
-      ),
-    revealTriageText: (org, agent, refs, nav) =>
-      send(
-        "POST",
-        triagePath(org, "/reveal"),
-        triageRevealSchema,
-        { agent, refs, ...(nav ? { activity: nav } : {}) },
-        false
-      ).then((data) => data.messages),
     larkTriage: (org, signal) =>
       getJson(larkTriagePath(org), larkTriageOverviewSchema, signal),
     larkTriageChats: (org, agent, connect, chatId) =>
@@ -6039,19 +5716,6 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         { agent, batch },
         false
       ),
-    triageHeatmap: (org, agent, signal) =>
-      getJson(triagePath(org, "/heatmap", { agent }), triageHeatmapSchema, signal),
-    triageProcessing: (org, agent, ref, signal) =>
-      getJson(
-        triagePath(org, "/processing", { agent, ref }),
-        triageProcessingDetailSchema,
-        signal
-      ),
-    triageDelegation: (org, agent, obligation, index) =>
-      getJson(
-        triagePath(org, "/delegation", { agent, obligation, index: String(index) }),
-        triageDelegationSchema
-      ),
     triageKnowledge: (org, agent, signal) =>
       getJson(triagePath(org, "/knowledge", { agent }), triageKnowledgeSchema, signal),
     describePersonalLink: (sealedRequest) =>
@@ -6084,6 +5748,31 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       send("PUT", `${orgPath(org)}/settings/swarm-governance`, swarmGovernanceSchema, {
         strict_swarm_governance: strict,
       }),
+    memberImPolicy: (org, signal) =>
+      getJson(
+        `${orgPath(org)}/settings/member-im-policy`,
+        memberImPolicySchema,
+        signal
+      ),
+    setMemberImPolicy: (org, patch) =>
+      send(
+        "PUT",
+        `${orgPath(org)}/settings/member-im-policy`,
+        memberImPolicySchema,
+        patch
+      ),
+    memberImPolicyHealth: (org, opts) => {
+      const query = searchOf({
+        provider: opts?.provider ?? null,
+        refresh: opts?.refresh ? "true" : null,
+      });
+      const suffix = query ? `?${query}` : "";
+      return getJson(
+        `${orgPath(org)}/settings/member-im-policy/health${suffix}`,
+        memberImPolicyHealthSchema,
+        opts?.signal
+      );
+    },
     dataPolicy: (org, project, signal) =>
       getJson(dataPolicyPath(org, project), dataPolicySchema, signal),
     dataPolicyPeople: (org, project, connect, query) =>

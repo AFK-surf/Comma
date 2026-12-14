@@ -1,0 +1,449 @@
+// Personal IM (a Feishu or Lark message sent as the sole Workspace owner's own account): the send confirmation a Router
+// asks for (`personal_im_send`, agentRequests.ts:203), its canonical content digest (personalImDigest.ts) and the
+// owner's settings and send log (personalIm.ts: `/v1/comma/groups/:group/personal-im/...`).
+
+import "crypto"
+import "json"
+
+///|
+/// What a `personal_im_send` request asks to send (`AgentPersonalImSendRequest.personalImSend`, contract.ts:2139):
+/// feishu | lark, chat_id | open_id. `digest_matches`: the 9-key SHA-256 recomputed here equals `content_sha256`.
+#derive(Eq)
+pub struct PersonalImSend {
+  pub provider : String
+  pub sender_open_id : Option[String]
+  pub sender_name : Option[String]
+  pub target_type : String
+  pub target_id : String
+  pub target_label : Option[String]
+  pub target_label_verified : Bool
+  pub reply_to_message_id : Option[String]
+  pub reply_in_thread : Bool
+  pub text : String
+  pub text_preview : Option[String]
+  pub content_sha256 : String
+  pub digest_matches : Bool
+  pub attribution_applied : Bool
+  pub attribution_text : Option[String]
+  pub message_id : Option[String]
+  pub error : Option[String]
+}
+
+// --- The canonical digest (personalImDigest.ts; `Comma.PersonalIM.content_sha256/1`) --------------------------------
+
+// (`normalizeOptionalString`: trimmed, and None when nothing is left)
+fn digest_optional(v : Option[String]) -> Option[String] {
+  match v {
+    Some(s) => {
+      let t = js_trim(s)
+      if t == "" { None } else { Some(t) }
+    }
+    None => None
+  }
+}
+
+fn hex_nibble(n : Int) -> Int {
+  if n < 10 { 0x30 + n } else { 0x61 + n - 10 }
+}
+
+// (a string as `JSON.stringify` writes it: `"` and `\` escaped, the control characters as `\b \t \n \f \r` or `\u00xx`
+// (lowercase hex), everything else as it is)
+fn write_js_string(sb : StringBuilder, s : String) -> Unit {
+  sb.write_byte((0x22).to_byte())
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x22 || c == 0x5C {
+      sb.write_byte((0x5C).to_byte())
+      sb.write_byte(c.to_byte())
+    } else if c == 0x08 {
+      sb.write_string("\\b")
+    } else if c == 0x09 {
+      sb.write_string("\\t")
+    } else if c == 0x0A {
+      sb.write_string("\\n")
+    } else if c == 0x0C {
+      sb.write_string("\\f")
+    } else if c == 0x0D {
+      sb.write_string("\\r")
+    } else if c < 0x20 {
+      sb.write_string("\\u00")
+      sb.write_byte(hex_nibble(c >> 4).to_byte())
+      sb.write_byte(hex_nibble(c & 0x0F).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.write_byte((0x22).to_byte())
+}
+
+fn write_js_optional(sb : StringBuilder, v : Option[String]) -> Unit {
+  match v {
+    Some(s) => write_js_string(sb, s)
+    None => sb.write_string("null")
+  }
+}
+
+///|
+/// `canonicalPersonalImSendJson` (personalImDigest.ts:96): the 9 keys in their fixed order as compact JSON, the
+/// optional strings trimmed (None when blank), the flags true only when they are.
+pub fn canonical_personal_im_send_json(
+  provider : String,
+  sender_open_id : Option[String],
+  target_type : String,
+  target_id : String,
+  reply_to_message_id : Option[String],
+  reply_in_thread : Bool,
+  text : String,
+  attribution_applied : Bool,
+  attribution_text : Option[String],
+) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"provider\":")
+  write_js_string(sb, provider)
+  sb.write_string(",\"sender_open_id\":")
+  write_js_optional(sb, digest_optional(sender_open_id))
+  sb.write_string(",\"target_type\":")
+  write_js_string(sb, target_type)
+  sb.write_string(",\"target_id\":")
+  write_js_string(sb, target_id)
+  sb.write_string(",\"reply_to_message_id\":")
+  write_js_optional(sb, digest_optional(reply_to_message_id))
+  sb.write_string(",\"reply_in_thread\":")
+  sb.write_string(if reply_in_thread { "true" } else { "false" })
+  sb.write_string(",\"text\":")
+  write_js_string(sb, text)
+  sb.write_string(",\"attribution_applied\":")
+  sb.write_string(if attribution_applied { "true" } else { "false" })
+  sb.write_string(",\"attribution_text\":")
+  write_js_optional(sb, digest_optional(attribution_text))
+  sb.write_string("}")
+  sb.to_string()
+}
+
+///|
+/// `computePersonalImContentSha256` (personalImDigest.ts:114): the lowercase hex SHA-256 of the canonical JSON's UTF-8.
+pub fn personal_im_content_sha256(
+  provider : String,
+  sender_open_id : Option[String],
+  target_type : String,
+  target_id : String,
+  reply_to_message_id : Option[String],
+  reply_in_thread : Bool,
+  text : String,
+  attribution_applied : Bool,
+  attribution_text : Option[String],
+) -> String {
+  crypto::sha256_hex(canonical_personal_im_send_json(provider, sender_open_id, target_type, target_id, reply_to_message_id, reply_in_thread, text, attribution_applied, attribution_text).to_bytes())
+}
+
+// --- The request (agentRequests.ts:203 `personalImSendSchema`, :353 its decode) -------------------------------------
+
+// (a `text` (at most 4,096) that is absent, null or a string; Err for anything else)
+fn im_text(v : json::Json, key : String) -> Result[Option[String], Unit] {
+  match v.get(key) {
+    None | Some(json::Json::Null) => Ok(None)
+    Some(json::Json::Str(s)) => if s.length() <= 4096 { Ok(Some(s)) } else { Err(()) }
+    Some(_) => Err(())
+  }
+}
+
+// (`z.boolean().default(false)`)
+fn im_flag(v : json::Json, key : String) -> Result[Bool, Unit] {
+  match v.get(key) {
+    None => Ok(false)
+    Some(json::Json::Bool(b)) => Ok(b)
+    Some(_) => Err(())
+  }
+}
+
+fn im_ok[T](r : Result[T, Unit]) -> Option[T] {
+  match r {
+    Ok(x) => Some(x)
+    Err(_) => None
+  }
+}
+
+///|
+/// The `personal_im_send` object of a request (None when it does not read), with its digest checked.
+pub fn decode_personal_im_send(p : json::Json) -> Option[PersonalImSend] {
+  match p {
+    json::Json::Object(_) => ()
+    _ => return None
+  }
+  let provider = p.get_str("provider")?
+  if provider != "feishu" && provider != "lark" {
+    return None
+  }
+  let target_type = p.get_str("target_type")?
+  if target_type != "chat_id" && target_type != "open_id" {
+    return None
+  }
+  let target_id = match im_ok(im_text(p, "target_id"))? {
+    Some(t) => t
+    None => return None
+  }
+  let text = p.get_str("text")?
+  if text.length() > 64000 {
+    return None
+  }
+  let content_sha256 = p.get_str("content_sha256")?
+  if content_sha256 == "" || content_sha256.length() > 128 {
+    return None
+  }
+  let sender_open_id = im_ok(im_text(p, "sender_open_id"))?
+  let reply_to_message_id = im_ok(im_text(p, "reply_to_message_id"))?
+  let reply_in_thread = im_ok(im_flag(p, "reply_in_thread"))?
+  let attribution_applied = im_ok(im_flag(p, "attribution_applied"))?
+  let attribution_text = im_ok(im_text(p, "attribution_text"))?
+  let computed = personal_im_content_sha256(provider, sender_open_id, target_type, target_id, reply_to_message_id, reply_in_thread, text, attribution_applied, attribution_text)
+  // (`messageId` and `error` only when said and not empty)
+  let said = fn(x : Option[String]) -> Option[String] {
+    match x {
+      Some(s) if s != "" => Some(s)
+      _ => None
+    }
+  }
+  Some(PersonalImSend::{
+    provider,
+    sender_open_id,
+    sender_name: im_ok(im_text(p, "sender_name"))?,
+    target_type,
+    target_id,
+    target_label: im_ok(im_text(p, "target_label"))?,
+    target_label_verified: im_ok(im_flag(p, "target_label_verified"))?,
+    reply_to_message_id,
+    reply_in_thread,
+    text,
+    text_preview: im_ok(im_text(p, "text_preview"))?,
+    content_sha256,
+    digest_matches: computed == content_sha256,
+    attribution_applied,
+    attribution_text,
+    message_id: said(im_ok(im_text(p, "message_id"))?),
+    error: said(im_ok(im_text(p, "error"))?),
+  })
+}
+
+///|
+/// `agentRequests.decidePersonalImSend`'s body (agentRequests.ts:547): approved, whether to trust the target, and the
+/// digest approved (said only when there is one).
+pub fn personal_im_send_body(approved : Bool, trust_target : Bool, content_sha256 : String) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("approved", json::Json::Bool(approved)), ("trust_target", json::Json::Bool(trust_target))]
+  let sha = js_trim(content_sha256)
+  if sha != "" {
+    pairs.push(("content_sha256", json::Json::Str(sha)))
+  }
+  jobj(pairs)
+}
+
+// --- The owner's settings and send log (personalIm.ts) ---------------------------------------------------------------
+
+///|
+/// A target the owner trusts (`PersonalImTrustedTarget`): feishu | lark, chat_id | open_id, its id and label.
+#derive(Eq)
+pub struct PersonalImTrustedTarget {
+  pub provider : String
+  pub target_type : String
+  pub target_id : String
+  pub label : String
+  pub added_at : String
+}
+
+///|
+/// The owner's settings (`PersonalImSettings`, contract.ts:2186): the attribution suffix asked for, forced by the
+/// organization or forced because its policy could not be read, the one in effect, its language (zh_Hans | en) and
+/// the trusted targets.
+#derive(Eq)
+pub struct PersonalImSettings {
+  pub attribution_suffix_enabled : Bool
+  pub org_attribution_suffix_forced : Bool
+  pub org_policy_unavailable : Bool
+  pub effective_attribution_suffix : Bool
+  pub attribution_locale : String
+  pub trusted_targets : Array[PersonalImTrustedTarget]
+}
+
+///|
+/// One send of the log (`PersonalImSendAudit`, contract.ts:2195).
+#derive(Eq)
+pub struct PersonalImSendAudit {
+  pub id : String
+  pub provider : String
+  pub sender_open_id : Option[String]
+  pub target_type : String
+  pub target_id : String
+  pub reply_to_message_id : Option[String]
+  pub content_sha256 : String
+  pub attribution_applied : Bool
+  pub approval_mode : String
+  pub request_id : Option[String]
+  pub status : String
+  pub provider_message_id : Option[String]
+  pub error_code : Option[String]
+  pub inserted_at : String
+}
+
+pub fn personal_im_settings_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/personal-im/settings"
+}
+
+// (a query value as `URLSearchParams` writes it (application/x-www-form-urlencoded): ASCII letters, digits and `*-._`
+// as they are, a space as `+`, every other byte of its UTF-8 as `%XX`)
+fn form_enc(s : String) -> String {
+  let sb = StringBuilder::new()
+  let hex = "0123456789ABCDEF"
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2A || c == 0x2D || c == 0x2E || c == 0x5F {
+      sb.write_byte(c.to_byte())
+    } else if c == 0x20 {
+      sb.write_byte((0x2B).to_byte())
+    } else {
+      sb.write_byte((0x25).to_byte())
+      sb.write_byte(hex.code_unit_at(c >> 4).to_byte())
+      sb.write_byte(hex.code_unit_at(c & 0x0F).to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// The DELETE of one trusted target (personalIm.ts:18): the group a path segment, the rest `URLSearchParams`'s query.
+pub fn personal_im_trusted_target_path(group : String, provider : String, target_type : String, target_id : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/personal-im/trusted-targets?provider=" + form_enc(provider) + "&target_type=" + form_enc(target_type) + "&target_id=" + form_enc(target_id)
+}
+
+///|
+/// The send log, at most `limit` rows (capped at 200; none said when not positive).
+pub fn personal_im_audits_path(group : String, limit : Int) -> String {
+  let base = "/v1/comma/groups/" + enc(group) + "/personal-im/audits"
+  if limit > 0 {
+    base + "?limit=" + (if limit > 200 { 200 } else { limit }).to_string()
+  } else {
+    base
+  }
+}
+
+fn bounded_str(v : json::Json, key : String, path : String, min : Int, max : Int) -> Result[String, DecodeError] {
+  req_str_bounded(v, key, path, min, max)
+}
+
+fn bounded_nullish(v : json::Json, key : String, path : String, max : Int) -> Result[Option[String], DecodeError] {
+  match nullish_str(v, key, path)? {
+    Some(s) => if s.length() > max { Err(DecodeError::new(path + "." + key, "string out of bounds")) } else { Ok(Some(s)) }
+    None => Ok(None)
+  }
+}
+
+fn decode_trusted_target(r : json::Json, p : String) -> Result[PersonalImTrustedTarget, DecodeError] {
+  let _ = obj_of(r, p)?
+  let label = match opt_str(r, "label", p)? {
+    Some(s) => if s.length() > 256 { return Err(DecodeError::new(p + ".label", "string out of bounds")) } else { s }
+    None => ""
+  }
+  let added_at = match opt_str(r, "added_at", p)? {
+    Some(s) => if s.length() > 128 { return Err(DecodeError::new(p + ".added_at", "string out of bounds")) } else { s }
+    None => ""
+  }
+  Ok(PersonalImTrustedTarget::{
+    provider: req_enum(r, "provider", p, ["feishu", "lark"])?,
+    target_type: req_enum(r, "target_type", p, ["chat_id", "open_id"])?,
+    target_id: bounded_str(r, "target_id", p, 1, 256)?,
+    label,
+    added_at,
+  })
+}
+
+///|
+/// `settingsResponseSchema` (personalIm.ts:55) and `decodeSettings`: the one in effect is the server's, else forced or
+/// asked for.
+pub fn decode_personal_im_settings(v : json::Json) -> Result[PersonalImSettings, DecodeError] {
+  let _ = obj_of(v, "$")?
+  let d = match opt_obj(v, "data", "$")? {
+    Some(d) => d
+    None => return Err(DecodeError::new("$.data", "expected object"))
+  }
+  let p = "$.data"
+  let enabled = req_bool(d, "attribution_suffix_enabled", p)?
+  let forced = opt_bool(d, "org_attribution_suffix_forced", p)?.unwrap_or(false)
+  let unavailable = opt_bool(d, "org_policy_unavailable", p)?.unwrap_or(false)
+  let effective = match opt_bool(d, "effective_attribution_suffix", p)? {
+    Some(b) => b
+    None => forced || enabled
+  }
+  let locale = match opt_enum(d, "attribution_locale", p, ["zh_Hans", "en"])? {
+    Some(l) => l
+    None => "zh_Hans"
+  }
+  let targets : Array[PersonalImTrustedTarget] = []
+  match opt_array(d, "trusted_targets", p)? {
+    Some(rows) => {
+      if rows.length() > 50 {
+        return Err(DecodeError::new(p + ".trusted_targets", "too many"))
+      }
+      for i, r in rows {
+        targets.push(decode_trusted_target(r, p + ".trusted_targets[" + i.to_string() + "]")?)
+      }
+    }
+    None => ()
+  }
+  Ok(PersonalImSettings::{
+    attribution_suffix_enabled: enabled,
+    org_attribution_suffix_forced: forced,
+    org_policy_unavailable: unavailable,
+    effective_attribution_suffix: effective,
+    attribution_locale: locale,
+    trusted_targets: targets,
+  })
+}
+
+///|
+/// `auditsResponseSchema` (personalIm.ts:91): at most 200 rows.
+pub fn decode_personal_im_audits(v : json::Json) -> Result[Array[PersonalImSendAudit], DecodeError] {
+  let _ = obj_of(v, "$")?
+  let rows = req_array(v, "data", "$")?
+  if rows.length() > 200 {
+    return Err(DecodeError::new("$.data", "too many"))
+  }
+  let out : Array[PersonalImSendAudit] = []
+  for i, r in rows {
+    let p = "$.data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let sha = req_str(r, "content_sha256", p)?
+    if sha.length() > 128 {
+      return Err(DecodeError::new(p + ".content_sha256", "string out of bounds"))
+    }
+    out.push(PersonalImSendAudit::{
+      id: bounded_str(r, "id", p, 1, 256)?,
+      provider: req_enum(r, "provider", p, ["feishu", "lark"])?,
+      sender_open_id: bounded_nullish(r, "sender_open_id", p, 256)?,
+      target_type: req_enum(r, "target_type", p, ["chat_id", "open_id"])?,
+      target_id: bounded_str(r, "target_id", p, 1, 256)?,
+      reply_to_message_id: bounded_nullish(r, "reply_to_message_id", p, 256)?,
+      content_sha256: sha,
+      attribution_applied: req_bool(r, "attribution_applied", p)?,
+      approval_mode: bounded_str(r, "approval_mode", p, 0, 64)?,
+      request_id: bounded_nullish(r, "request_id", p, 256)?,
+      status: bounded_str(r, "status", p, 0, 64)?,
+      provider_message_id: bounded_nullish(r, "provider_message_id", p, 256)?,
+      error_code: bounded_nullish(r, "error_code", p, 256)?,
+      inserted_at: bounded_str(r, "inserted_at", p, 0, 128)?,
+    })
+  }
+  Ok(out)
+}
+
+///|
+/// `personalIm.updateSettings`'s body (personalIm.ts:564): only what is said.
+pub fn personal_im_settings_body(attribution_suffix_enabled : Option[Bool], attribution_locale : Option[String]) -> json::Json {
+  let pairs : Array[(String, json::Json)] = []
+  match attribution_suffix_enabled {
+    Some(b) => pairs.push(("attribution_suffix_enabled", json::Json::Bool(b)))
+    None => ()
+  }
+  match attribution_locale {
+    Some(l) => pairs.push(("attribution_locale", json::Json::Str(l)))
+    None => ()
+  }
+  jobj(pairs)
+}

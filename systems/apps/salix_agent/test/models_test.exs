@@ -30,6 +30,34 @@ defmodule SalixAgent.ModelsTest do
     assert model in Models.listed(~D[2026-12-12])
   end
 
+  test "DeepSeek V4.1 Flash 1214 routes via DeepSeek, OpenRouter, and Hugging Face" do
+    assert {:ok, %{"name" => "DeepSeek V4.1 Flash 1214", "release_date" => "2026-12-14"} = flash} =
+             Models.get("deepseek-flash")
+
+    assert {:ok, %{"model" => "deepseek-flash", "protocol" => "chat_completions"}} =
+             Models.route("deepseek-flash", "deepseek")
+
+    assert {:ok, %{"name" => "DeepSeek V4.1 Flash 1214", "release_date" => "2026-12-14"} = pinned} =
+             Models.get("deepseek-v4.1-flash-1214")
+
+    assert {:ok,
+            %{
+              "model" => "deepseek/deepseek-v4.1-flash-1214",
+              "protocol" => "chat_completions"
+            }} = Models.route("deepseek-v4.1-flash-1214", "openrouter")
+
+    assert {:ok,
+            %{
+              "model" => "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+              "protocol" => "chat_completions"
+            }} = Models.route("deepseek-v4.1-flash-1214", "huggingface")
+
+    assert Models.recent?(flash, ~D[2026-12-14])
+    assert Models.recent?(pinned, ~D[2026-12-14])
+    assert flash in Models.listed(~D[2026-12-14])
+    assert pinned in Models.listed(~D[2026-12-14])
+  end
+
   test "every route names a source and a protocol Salix speaks" do
     for model <- Models.list(), {source, route} <- model["routes"] do
       assert {:ok, _} = Models.source(source), "#{model["id"]} routes to unknown #{source}"

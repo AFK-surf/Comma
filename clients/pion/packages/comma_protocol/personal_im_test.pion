@@ -1,0 +1,116 @@
+// A personal IM send's canonical digest (personalImDigest.test.ts: the vectors `Comma.PersonalIM.content_sha256/1`
+// gives), its request read with the digest checked, and the owner's settings and send log as the server sends them.
+
+import "json"
+
+fn pim_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+test "personal IM digest: Chinese, a newline and an emoji, as Elixir's" {
+  let json = canonical_personal_im_send_json("feishu", Some("  ou_sender_1  "), "chat_id", "oc_chat_1", Some("   "), false, "你好，会议改到明天 10:00\n请确认 🚀", true, Some("经 Comma 发送"))
+  debug_assert(json == "{\"provider\":\"feishu\",\"sender_open_id\":\"ou_sender_1\",\"target_type\":\"chat_id\",\"target_id\":\"oc_chat_1\",\"reply_to_message_id\":null,\"reply_in_thread\":false,\"text\":\"你好，会议改到明天 10:00\\n请确认 🚀\",\"attribution_applied\":true,\"attribution_text\":\"经 Comma 发送\"}", "canonical json: " + json)
+  debug_assert(personal_im_content_sha256("feishu", Some("  ou_sender_1  "), "chat_id", "oc_chat_1", Some("   "), false, "你好，会议改到明天 10:00\n请确认 🚀", true, Some("经 Comma 发送")) == "1e5f57a10983ad2bc36cee27a03350b23c508a1af7d6e5b807cc26ead6acaad0", "its digest")
+}
+
+test "personal IM digest: a Lark reply with quotes and the optional fields null" {
+  let json = canonical_personal_im_send_json("lark", None, "open_id", "ou_peer_2", Some("om_msg_99"), true, "Draft / review \"Q4\" notes", false, Some(""))
+  debug_assert(json == "{\"provider\":\"lark\",\"sender_open_id\":null,\"target_type\":\"open_id\",\"target_id\":\"ou_peer_2\",\"reply_to_message_id\":\"om_msg_99\",\"reply_in_thread\":true,\"text\":\"Draft / review \\\"Q4\\\" notes\",\"attribution_applied\":false,\"attribution_text\":null}", "canonical json: " + json)
+  debug_assert(personal_im_content_sha256("lark", None, "open_id", "ou_peer_2", Some("om_msg_99"), true, "Draft / review \"Q4\" notes", false, Some("")) == "3bebe8cf696acd2c8d9a67f88bde668ce416b937550e4a7216b1e1ef7acbfd83", "its digest")
+}
+
+test "personal IM digest: a literal \\uXXXX kept, tabs, quotes and backslashes as Jason writes them" {
+  let literal = "use \\ucafe or \\u00e9"
+  debug_assert(canonical_personal_im_send_json("feishu", Some("ou_1"), "chat_id", "oc_1", None, false, literal, false, None).contains("\"text\":\"use \\\\ucafe or \\\\u00e9\""), "the backslash escaped, the letters kept")
+  debug_assert(personal_im_content_sha256("feishu", Some("ou_1"), "chat_id", "oc_1", None, false, literal, false, None) == "412c5b5e1a47e70f64f210652d5b1416272a7d622af53c9aa3ec9290486c2636", "its digest")
+  debug_assert(personal_im_content_sha256("feishu", Some("ou_1"), "chat_id", "oc_1", None, false, "line1\tcol2\r\n\"quoted\" \\ 汉字 🚀", true, Some("经 Comma 发送")) == "10606b5e5f1dca421c195dcea06ba40d50db346fa027e4b37a2e9ece0e244965", "mixed")
+}
+
+test "personal IM digest: any field covered changes it" {
+  let base = personal_im_content_sha256("feishu", Some("ou_1"), "chat_id", "oc_1", None, false, "Hello", false, None)
+  debug_assert(personal_im_content_sha256("feishu", Some("ou_1"), "chat_id", "oc_1", None, false, "Hello!", false, None) != base, "the words")
+  debug_assert(personal_im_content_sha256("feishu", Some("ou_1"), "chat_id", "oc_1", None, false, "Hello", true, Some("Sent via Comma")) != base, "the attribution")
+  // (control characters as `\u00xx`, lowercase, as JSON.stringify writes them)
+  debug_assert(canonical_personal_im_send_json("feishu", None, "chat_id", "oc_1", None, false, "a\u{1}b\u{1f}", false, None).contains("\"text\":\"a\\u0001b\\u001f\""), "control characters")
+  // (`trim`'s Unicode white space: a no-break and an ideographic space around an id)
+  debug_assert(js_trim("\u{a0}\u{3000} ou_1 \u{feff}") == "ou_1", "trimmed as JavaScript trims")
+}
+
+fn pim_request(status : String, spec : String) -> String {
+  "{\"id\":\"rq_1\",\"type\":\"personal_im_send\",\"status\":\"" + status + "\",\"outcome\":null,\"expires_at\":1700000300,\"created_at\":1700000000,\"source_message_id\":\"m_1\",\"personal_im_send\":{" + spec + "}}"
+}
+
+let pim_good_spec : String = "\"provider\":\"lark\",\"target_type\":\"open_id\",\"target_id\":\"ou_peer_2\",\"target_label\":\"Lin\",\"target_label_verified\":true,\"reply_to_message_id\":\"om_msg_99\",\"reply_in_thread\":true,\"text\":\"Draft / review \\\"Q4\\\" notes\",\"attribution_applied\":false,\"attribution_text\":\"\",\"content_sha256\":\"3bebe8cf696acd2c8d9a67f88bde668ce416b937550e4a7216b1e1ef7acbfd83\""
+
+test "decode_agent_request: a personal IM send, its digest checked here" {
+  match decode_agent_request(pim_json(pim_request("pending", pim_good_spec))) {
+    Some(r) => {
+      debug_assert(r.status == "pending" && r.expires_at == Some(1700000300000L) && r.source_message_id == Some("m_1"), "its base")
+      match r.kind {
+        AgentRequestKind::PersonalImSend(s) => {
+          debug_assert(s.provider == "lark" && s.target_type == "open_id" && s.target_label == Some("Lin") && s.target_label_verified, "its target")
+          debug_assert(s.reply_in_thread && s.reply_to_message_id == Some("om_msg_99") && s.digest_matches, "the digest matches")
+          debug_assert(s.message_id is None && s.error is None, "nothing said of how it ended")
+        }
+        _ => debug_assert(false, "a personal IM send")
+      }
+    }
+    None => debug_assert(false, "decoded")
+  }
+  // (another digest than the words make: read, but not to be sent)
+  let forged = pim_good_spec.replace("notes", "notes!")
+  match decode_agent_request(pim_json(pim_request("executing", forged))) {
+    Some(r) =>
+      match r.kind {
+        AgentRequestKind::PersonalImSend(s) => debug_assert(!s.digest_matches && r.status == "executing", "mismatch, executing read")
+        _ => debug_assert(false, "a personal IM send")
+      }
+    None => debug_assert(false, "decoded")
+  }
+  // (`executing` is only a personal IM send's; a provider, a target type or an outcome it does not name fails it)
+  debug_assert(decode_agent_request(pim_json("{\"id\":\"rq_2\",\"type\":\"location\",\"status\":\"executing\",\"location\":{\"reason\":\"r\"}}")) is None, "no executing location")
+  debug_assert(decode_agent_request(pim_json(pim_request("pending", pim_good_spec.replace("\"lark\"", "\"slack\"")))) is None, "a provider not named")
+  debug_assert(decode_agent_request(pim_json(pim_request("pending", pim_good_spec.replace("\"open_id\"", "\"email\"")))) is None, "a target type not named")
+  debug_assert(decode_agent_request(pim_json(pim_request("pending", pim_good_spec).replace("\"outcome\":null", "\"outcome\":\"created\""))) is None, "an outcome not named")
+}
+
+test "personal IM send: the decision's body" {
+  debug_assert(encode(personal_im_send_body(true, true, " abc ")) == "{\"approved\":true,\"trust_target\":true,\"content_sha256\":\"abc\"}", "approved with the digest")
+  debug_assert(encode(personal_im_send_body(false, false, "")) == "{\"approved\":false,\"trust_target\":false}", "declined without one")
+}
+
+test "personal IM settings and send log: read as personalIm.ts reads them" {
+  match decode_personal_im_settings(pim_json("{\"data\":{\"attribution_suffix_enabled\":false,\"org_attribution_suffix_forced\":true,\"trusted_targets\":[{\"provider\":\"feishu\",\"target_type\":\"chat_id\",\"target_id\":\"oc_1\",\"label\":\"Team\"}]}}")) {
+    Ok(s) => {
+      debug_assert(s.org_attribution_suffix_forced && s.effective_attribution_suffix && !s.org_policy_unavailable, "forced: in effect")
+      debug_assert(s.attribution_locale == "zh_Hans" && s.trusted_targets.length() == 1 && s.trusted_targets[0].label == "Team" && s.trusted_targets[0].added_at == "", "defaults")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_personal_im_settings(pim_json("{\"data\":{\"attribution_locale\":\"en\"}}")) is Err(_), "the suffix is required")
+  match decode_personal_im_audits(pim_json("{\"data\":[{\"id\":\"a1\",\"provider\":\"lark\",\"target_type\":\"open_id\",\"target_id\":\"ou_1\",\"content_sha256\":\"x\",\"attribution_applied\":true,\"approval_mode\":\"allowlist\",\"status\":\"sent\",\"inserted_at\":\"2026-12-14T09:05:00Z\"}]}")) {
+    Ok(rows) => debug_assert(rows.length() == 1 && rows[0].approval_mode == "allowlist" && rows[0].sender_open_id is None, "one send")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(personal_im_audits_path("g 1", 500) == "/v1/comma/groups/g%201/personal-im/audits?limit=200", "the log capped at 200")
+  debug_assert(personal_im_trusted_target_path("g1", "feishu", "chat_id", "oc_1") == "/v1/comma/groups/g1/personal-im/trusted-targets?provider=feishu&target_type=chat_id&target_id=oc_1", "a target let go")
+  debug_assert(encode(personal_im_settings_body(None, Some("en"))) == "{\"attribution_locale\":\"en\"}", "only what changed")
+  // (`URLSearchParams`: a space `+`, `+` and `~` escaped, UTF-8 as `%XX`; the group a path segment, its space `%20`)
+  debug_assert(personal_im_trusted_target_path("g 1", "lark", "open_id", "a b+~中*-._") == "/v1/comma/groups/g%201/personal-im/trusted-targets?provider=lark&target_type=open_id&target_id=a+b%2B%7E%E4%B8%AD*-._", "as URLSearchParams writes it")
+}
+
+test "personal IM digest: Chinese, 4-byte emoji, a ZWJ sequence, every escaped control, quotes and backslashes, as node's JSON.stringify + sha256" {
+  // (vector: node `JSON.stringify` of the same 9 keys, `crypto.createHash('sha256')` over its UTF-8)
+  let text = "\u{0}\u{1}\u{7}\u{8}\t\n\u{b}\u{c}\r\u{1b}\u{1f} \"q\" \\ \\u00e9 汉字 \u{1f680}\u{1f468}\u{200d}\u{1f469} e\u{301} \u{a0}\u{7f}"
+  let json = canonical_personal_im_send_json("lark", Some("\u{3000}ou_你\u{a0}"), "open_id", "ou_\u{1f680}", Some(" \u{feff} "), false, text, true, Some("经 Comma 发送 \u{1f4ac}"))
+  debug_assert(json.to_bytes().length() == 316, "its UTF-8 length: " + json.to_bytes().length().to_string())
+  debug_assert(json.contains("\"text\":\"\\u0000\\u0001\\u0007\\b\\t\\n\\u000b\\f\\r\\u001b\\u001f \\\"q\\\" \\\\ \\\\u00e9 汉字 "), "the controls escaped as JSON.stringify does: " + json)
+  debug_assert(json.contains("\"sender_open_id\":\"ou_你\"") && json.contains("\"reply_to_message_id\":null"), "Unicode white space trimmed")
+  debug_assert(personal_im_content_sha256("lark", Some("\u{3000}ou_你\u{a0}"), "open_id", "ou_\u{1f680}", Some(" \u{feff} "), false, text, true, Some("经 Comma 发送 \u{1f4ac}")) == "8a6ba71d975160e9ece0771b45e312baa42b9d9d0d1b8ef4dfdfb59fb9883c97", "its digest")
+}

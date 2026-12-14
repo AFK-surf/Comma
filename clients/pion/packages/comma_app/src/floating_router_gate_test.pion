@@ -612,8 +612,8 @@ test "home desk: People collaborations show under Scheduled & Loops, disjoint fr
       comma_app_state::PersonRow::{ id: "u-bob", name: "Bob", email: "bob@example.com", sends: None, receives: "", blocked: false, avatar: "" },
     ]),
     collabs: Some([
-      comma_app_state::CollabRow::{ id: "c-active", invited: false, title: "Mobile release checklist", task: "t-member", group: "g-alice", workspace: "ws-alice", host: "u-alice", host_name: "Alice", host_avatar: "", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "")], at_ms: comma_app_state::fixture_now_ms - 2000L },
-      comma_app_state::CollabRow::{ id: "c-inv", invited: true, title: "Review onboarding copy", task: "t-inv", group: "g-bob", workspace: "ws-bob", host: "u-bob", host_name: "Bob", host_avatar: "", members: [], member_people: [], at_ms: comma_app_state::fixture_now_ms - 5000L },
+      comma_app_state::CollabRow::{ id: "c-active", invited: false, title: "Mobile release checklist", task: "t-member", group: "g-alice", workspace: "ws-alice", host: "u-alice", host_name: "Alice", host_avatar: "", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "")], at_ms: comma_app_state::fixture_now_ms - 2000L, task_status: "" },
+      comma_app_state::CollabRow::{ id: "c-inv", invited: true, title: "Review onboarding copy", task: "t-inv", group: "g-bob", workspace: "ws-bob", host: "u-bob", host_name: "Bob", host_avatar: "", members: [], member_people: [], at_ms: comma_app_state::fixture_now_ms - 5000L, task_status: "" },
     ]),
   })))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Me("u-me")))))
@@ -684,7 +684,7 @@ test "home desk: multi-person collaboration shows overflow +N badge and collab_a
       comma_app_state::PersonRow::{ id: "u-bob", name: "Bob", email: "bob@example.com", sends: None, receives: "", blocked: false, avatar: "" },
     ]),
     collabs: Some([
-      comma_app_state::CollabRow::{ id: "c-ext", invited: false, title: "External sync", task: "t-ext", group: "g-ext", workspace: "ws-ext", host: "u-carol", host_name: "Carol", host_avatar: "rev-c", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "rev-b")], at_ms: comma_app_state::fixture_now_ms - 1000L },
+      comma_app_state::CollabRow::{ id: "c-ext", invited: false, title: "External sync", task: "t-ext", group: "g-ext", workspace: "ws-ext", host: "u-carol", host_name: "Carol", host_avatar: "rev-c", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "rev-b")], at_ms: comma_app_state::fixture_now_ms - 1000L, task_status: "" },
     ]),
   })))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Me("u-me")))))
@@ -706,8 +706,8 @@ test "home desk: a hosted row takes a collaborator's photo from a later collabor
   ]
   let metas = [comma_app_state::TaskMeta::{ ..tbp_meta("t-h"), together: ["u-me", "u-bob"], together_count: 2 }]
   let collabs = [
-    comma_app_state::CollabRow::{ id: "c-1", invited: false, title: "One", task: "t-1", group: "g-1", workspace: "ws-1", host: "u-carol", host_name: "Carol", host_avatar: "", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "")], at_ms: comma_app_state::fixture_now_ms - 2000L },
-    comma_app_state::CollabRow::{ id: "c-2", invited: false, title: "Two", task: "t-2", group: "g-2", workspace: "ws-2", host: "u-carol", host_name: "Carol", host_avatar: "", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "rev-b")], at_ms: comma_app_state::fixture_now_ms - 1000L },
+    comma_app_state::CollabRow::{ id: "c-1", invited: false, title: "One", task: "t-1", group: "g-1", workspace: "ws-1", host: "u-carol", host_name: "Carol", host_avatar: "", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "")], at_ms: comma_app_state::fixture_now_ms - 2000L, task_status: "" },
+    comma_app_state::CollabRow::{ id: "c-2", invited: false, title: "Two", task: "t-2", group: "g-2", workspace: "ws-2", host: "u-carol", host_name: "Carol", host_avatar: "", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "rev-b")], at_ms: comma_app_state::fixture_now_ms - 1000L, task_status: "" },
   ]
   let rows = daily_collabs(tasks, metas, collabs, [], "u-me")
   let mut found = false

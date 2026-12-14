@@ -40,6 +40,7 @@ import {
   madeSchema,
   overviewSchema,
   sentSchema,
+  uninstalledRuntimesFromOverview,
   type StationChatRow,
   type StationJob,
 } from "./station-api.ts";
@@ -761,10 +762,14 @@ export class StationActivity {
       const overview = overviewSchema.safeParse(
         yield* this.#stations.ask(workspace, station, "GET", "/overview")
       );
+      const uninstalled = overview.success
+        ? uninstalledRuntimesFromOverview(overview.data.updates)
+        : new Set<string>();
       const runtimes = new Set(
-        (overview.success ? overview.data.profiles : []).flatMap(
-          (p) => p.runtimes ?? (p.runtime ? [p.runtime] : [])
-        )
+        (overview.success ? overview.data.profiles : []).flatMap((p) => {
+          const raw = p.runtimes ?? (p.runtime ? [p.runtime] : []);
+          return uninstalled.size > 0 ? raw.filter((rt) => !uninstalled.has(rt)) : raw;
+        })
       );
       const runtime = ["claude", "codex"].find((r) => runtimes.has(r));
       if (!runtime)

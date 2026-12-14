@@ -39,4 +39,24 @@ defmodule SalixIM.Provider.LarkSuite.MissingScopeTest do
              "Access denied. One of the following scopes is required: [im:chat:readonly, im:chat]."
            ) == "im:chat:readonly"
   end
+
+  test "99991679 under the user identity skips app-only and retired scopes on Feishu and Lark" do
+    reason =
+      "Unauthorized. required one of these privileges under the user identity: " <>
+        "[im:message:send, im:message.history:readonly, im:message]."
+
+    assert API.missing_scope_alternatives(reason) ==
+             ~w(im:message:send im:message.history:readonly im:message)
+
+    assert API.missing_user_scope(reason) == "im:message"
+
+    for region <- [
+          SalixIM.Provider.LarkSuite.Region.feishu(),
+          SalixIM.Provider.LarkSuite.Region.lark()
+        ] do
+      error = API.provider_error(99_991_679, reason, 400, nil, region)
+      assert error =~ "user permission im:message"
+      refute error =~ "permission im:message:send;"
+    end
+  end
 end

@@ -26,3 +26,34 @@ test "chat file download: streamed by the host at any size, refusal said, a clos
   debug_assert(h.core.media_download("k3") != Some(MediaDownload::Downloaded("/Downloads/late.bin", 4L)), "a closed lease's answer dropped")
   debug_assert(h.saved.get("/Downloads/late.bin") is None, "nothing written for it")
 }
+
+test "chat file download: how far it got is said while under way, let go at its end and with the account" {
+  let h = team_host()
+  h.cmd(mx(ChatMoreCmd::DownloadMedia("p1", MX_ATT, "video.mp4")))
+  let id = match h.find("GET", MX_ATT_PATH) { Some(r) => r.id; None => -1 }
+  debug_assert(id >= 0, "asked")
+  debug_assert(h.core.media_download_progress("p1") is None, "nothing said before its first bytes")
+  let v = h.core.version_chat_more()
+  h.download_progress(id, 19293798L, 67318579L)
+  debug_assert(h.core.media_download_progress("p1") == Some((19293798L, 67318579L)), "its bytes so far and its whole size")
+  debug_assert(h.core.version_chat_more() != v, "the change told")
+  h.download_progress(id, 20000000L, -1L)
+  debug_assert(h.core.media_download_progress("p1") == Some((20000000L, -1L)), "a size not said stays unsaid")
+  // (another download's progress, never asked: none of this one's)
+  h.download_progress(id + 1000, 5L, 10L)
+  debug_assert(h.core.media_download_progress("p1") == Some((20000000L, -1L)), "a stranger's progress dropped")
+  h.answer_id(id, 200, [], "done".to_bytes())
+  debug_assert(h.core.media_download("p1") == Some(MediaDownload::Downloaded("/Downloads/video.mp4", 4L)), "written")
+  debug_assert(h.core.media_download_progress("p1") is None, "let go at its end")
+  h.download_progress(id, 30000000L, 67318579L)
+  debug_assert(h.core.media_download_progress("p1") is None, "a late progress after its end dropped")
+  // (signed out while under way: a progress after it is another lease's, dropped)
+  h.cmd(mx(ChatMoreCmd::DownloadMedia("p2", MX_ATT, "late.mp4")))
+  let id2 = match h.find("GET", MX_ATT_PATH) { Some(r) => r.id; None => -1 }
+  h.download_progress(id2, 1024L, 4096L)
+  debug_assert(h.core.media_download_progress("p2") == Some((1024L, 4096L)), "under way")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.media_download_progress("p2") is None, "let go with the account")
+  h.download_progress(id2, 2048L, 4096L)
+  debug_assert(h.core.media_download_progress("p2") is None, "a closed lease's progress dropped")
+}

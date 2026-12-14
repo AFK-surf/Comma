@@ -1249,6 +1249,135 @@ describe("chat task panel", () => {
       })
     );
   });
+
+  it("offers Dismiss all in the expanded attention popover header for settled tasks while keeping Close and pending cards separate", async () => {
+    const user = userEvent.setup();
+    const onDismiss = vi.fn();
+    const onDismissAll = vi.fn();
+    const baseTask: ChatCreatedTask = {
+      archiveVersion: undefined,
+      conversationId: "cnv_running",
+      groupId: "grp_1",
+      loopStop: undefined,
+      messageId: "msg_a1",
+      needsAttention: false,
+      needsInput: false,
+      statusBucket: "in_progress",
+      title: "Running task",
+      turnKey: "msg_u1",
+      version: 10,
+    };
+    const reviewA: ChatCreatedTask = {
+      ...baseTask,
+      conversationId: "cnv_review_1",
+      statusBucket: "needs_review",
+      title: "Review PR #1",
+      version: 11,
+    };
+    const reviewB: ChatCreatedTask = {
+      ...baseTask,
+      conversationId: "cnv_review_2",
+      statusBucket: "needs_review",
+      title: "Review PR #2",
+      version: 12,
+    };
+    const cardA = {
+      actionLabel: "Answer",
+      expiresAt: null,
+      id: "card_1",
+      kind: "question" as const,
+      kindLabel: "Question",
+      messageId: "msg_q1",
+      priority: 1,
+      title: "Pick a target branch",
+      turnKey: "msg_u1",
+    };
+    const cardB = {
+      ...cardA,
+      id: "card_2",
+      messageId: "msg_q2",
+      title: "Confirm deployment",
+    };
+
+    const { rerender } = render(
+      <ChatTaskPanel
+        items={[reviewA, reviewB, baseTask]}
+        onArchive={vi.fn()}
+        onDismiss={onDismiss}
+        onDismissAll={onDismissAll}
+        onOpen={vi.fn()}
+        onReveal={vi.fn()}
+      />
+    );
+
+    // Collapsed focus bar with 2+ settled tasks offers one-click Dismiss all beside +N without opening the popover.
+    const focusDismissAll = screen.getByTestId("chat-dock-focus-dismiss-all");
+    expect(focusDismissAll).toHaveTextContent("Dismiss all");
+    expect(focusDismissAll).toHaveAccessibleName("Dismiss all 2 tasks");
+    await user.click(focusDismissAll);
+    expect(onDismissAll).toHaveBeenCalledExactlyOnceWith([reviewA, reviewB]);
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("chat-dock-attention-popover")).toBeNull();
+    onDismissAll.mockClear();
+
+    // Active popover never shows Dismiss all.
+    await user.click(screen.getByTestId("chat-task-panel-toggle"));
+    expect(screen.getByTestId("chat-dock-active-popover")).toBeVisible();
+    expect(screen.queryByTestId("chat-dock-attention-dismiss-all")).toBeNull();
+
+    // Attention popover shows Dismiss all beside Close (focus bar omits duplicate while expanded); Close only collapses the popover.
+    await user.click(screen.getByTestId("chat-dock-attention-toggle"));
+    expect(screen.queryByTestId("chat-dock-focus-dismiss-all")).toBeNull();
+    const dismissAllButton = screen.getByTestId("chat-dock-attention-dismiss-all");
+    expect(dismissAllButton).toHaveTextContent("Dismiss all");
+    expect(dismissAllButton).toHaveAccessibleName("Dismiss all 2 tasks");
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByTestId("chat-dock-attention-popover")).toBeNull();
+    expect(screen.getByTestId("chat-dock-focus-dismiss-all")).toBeVisible();
+    expect(onDismissAll).not.toHaveBeenCalled();
+
+    // Clicking Dismiss all passes only settled tasks (not running tasks) and closes the popover.
+    await user.click(screen.getByTestId("chat-dock-attention-toggle"));
+    await user.click(screen.getByTestId("chat-dock-attention-dismiss-all"));
+    expect(onDismissAll).toHaveBeenCalledExactlyOnceWith([reviewA, reviewB]);
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("chat-dock-attention-popover")).toBeNull();
+
+    // With 2 pending cards + 2 settled tasks, focus card leads (no focus Dismiss all); popover Dismiss all dismisses only the tasks and keeps the popover open for the cards.
+    onDismissAll.mockClear();
+    rerender(
+      <ChatTaskPanel
+        attentionCards={[cardA, cardB]}
+        defaultOpenPopover="attention"
+        items={[reviewA, reviewB, baseTask]}
+        onArchive={vi.fn()}
+        onDismiss={onDismiss}
+        onDismissAll={onDismissAll}
+        onOpen={vi.fn()}
+        onReveal={vi.fn()}
+      />
+    );
+    expect(screen.queryByTestId("chat-dock-focus-dismiss-all")).toBeNull();
+    await user.click(screen.getByTestId("chat-dock-attention-toggle"));
+    await user.click(screen.getByTestId("chat-dock-attention-dismiss-all"));
+    expect(onDismissAll).toHaveBeenCalledExactlyOnceWith([reviewA, reviewB]);
+    expect(screen.getByTestId("chat-dock-attention-popover")).toBeVisible();
+
+    // With only pending cards (or 1 card + 1 task), Dismiss all is omitted.
+    rerender(
+      <ChatTaskPanel
+        attentionCards={[cardA, cardB]}
+        items={[reviewA, baseTask]}
+        onArchive={vi.fn()}
+        onDismiss={onDismiss}
+        onDismissAll={onDismissAll}
+        onOpen={vi.fn()}
+        onReveal={vi.fn()}
+      />
+    );
+    expect(screen.queryByTestId("chat-dock-attention-dismiss-all")).toBeNull();
+    expect(screen.queryByTestId("chat-dock-focus-dismiss-all")).toBeNull();
+  });
 });
 
 function inlineTaskPart(conversationId: string, title: string) {

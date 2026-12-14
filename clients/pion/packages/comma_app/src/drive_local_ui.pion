@@ -517,8 +517,8 @@ fn drive_new_file_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel,
       name_field.set("untitled.md")
     }
   })
-  comma_ui::dialog_node(layer, open, fn() { en_zh("New file", "新建文件") }, body=fn(b : view::View) {
-    let _ = comma_ui::input_node(b, name_field, label=en_zh("File name", "文件名"))
+  comma_ui::dialog_node(layer, open, fn() { msg("drive_new_file") }, body=fn(b : view::View) {
+    let _ = comma_ui::input_node(b, name_field, label=msg("drive_file_name"))
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_new_folder_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_new_folder_create") }, fn() {
@@ -550,7 +550,7 @@ fn drive_rename_dialog(
     }
   })
   comma_ui::dialog_node(layer, open, fn() { msg("drive_rename_folder_title") }, body=fn(b : view::View) {
-    let _ = comma_ui::input_node(b, name_field, label=en_zh("New name", "新名称"))
+    let _ = comma_ui::input_node(b, name_field, label=msg("drive_new_name"))
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_new_folder_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_rename_folder_confirm") }, fn() {
@@ -580,13 +580,13 @@ fn drive_move_dialog(
       dest_field.set(at.path.join("/"))
     }
   })
-  comma_ui::dialog_node(layer, open, fn() { en_zh("Move to folder", "移动到文件夹") }, description=fn() {
-    en_zh("Enter a destination folder path inside this space (leave empty for root).", "输入此空间内的目标文件夹路径（留空则移至根目录）。")
+  comma_ui::dialog_node(layer, open, fn() { msg("drive_move_to_folder") }, description=fn() {
+    msg("drive_move_destination_hint")
   }, body=fn(b : view::View) {
-    let _ = comma_ui::input_node(b, dest_field, label=en_zh("Destination folder", "目标文件夹"))
+    let _ = comma_ui::input_node(b, dest_field, label=msg("drive_move_destination"))
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_new_folder_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
-    let _ = comma_ui::dialog_action_node(a, fn() { en_zh("Move", "移动") }, fn() {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_move") }, fn() {
       let raw = dest_field.text().trim(" /").to_string()
       let segs : Array[String] = []
       if raw != "" {

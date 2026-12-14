@@ -21,9 +21,9 @@ defmodule SalixIM.MailInteraction do
   # limited.
   #
   # Only a reserve-eligible matter (`reserve_eligible?/2`) may spend the
-  # reserve, and only after the ordinary pool is closed; it also skips the
-  # notification spacing. Eligibility is checked again at each spend from the
-  # stored assessment, never taken from the caller's `pool` alone, and an
+  # dedicated unspaced reserve pool directly without consuming ordinary quota
+  # or arming ordinary spacing. Eligibility is checked again at each spend from
+  # the stored assessment, never taken from the caller's `pool` alone, and an
   # urgency label never grants it.
   #
   # A login or verification code (`"pool" => "code"`, with `code` true in the
@@ -53,7 +53,7 @@ defmodule SalixIM.MailInteraction do
   @inflight_ttl_ms 90 * 1000
   # Each entry specifies {persisted metadata field, minimum spacing in ms, daily cap}.
   @budgets %{
-    ordinary: %{handoff: {"sent_at", 0, 12}, notification: {"notified_at", 30 * 60 * 1000, 5}},
+    ordinary: %{handoff: {"sent_at", 0, 16}, notification: {"notified_at", 10 * 60 * 1000, 8}},
     reserve: %{handoff: {"reserve_sent_at", 0, 6}, notification: {"reserve_notified_at", 0, 4}},
     code: %{handoff: {"code_sent_at", 0, 6}, notification: {"code_notified_at", 0, 6}},
     prep: %{handoff: {"prep_sent_at", 0, 12}, notification: {"prep_notified_at", 0, 8}},
@@ -226,29 +226,24 @@ defmodule SalixIM.MailInteraction do
     * `:include_inflight` (boolean, default `false`) — when `kind == :notification`,
       counts active short-TTL in-flight automatic handoffs (excluding `:exclude_key`).
     * `:exclude_key` — matter key excluded from in-flight counting.
-    * `:standalone` (boolean, default `false`) — when `true` and `pool == :reserve`,
-      inspects the reserve pool directly instead of ordinary-with-reserve-fallback.
+    * `:standalone` (boolean, default `false`) — retained for caller compatibility;
+      every pool, including `:reserve`, is evaluated independently.
   """
   def pool_budget(conversation, owner, pool, kind, now, opts \\ [])
       when kind in [:handoff, :notification] do
     pool_atom = normalize_pool(pool)
 
-    cond do
-      kind == :notification and Keyword.get(opts, :include_inflight, false) ->
-        handoff_notification_selection(
-          conversation,
-          owner,
-          now,
-          pool_atom,
-          Keyword.get(opts, :exclude_key)
-        )
-        |> elem(1)
-
-      pool_atom == :reserve and not Keyword.get(opts, :standalone, false) ->
-        pooled_budget(conversation, owner, kind, now, true) |> elem(1)
-
-      true ->
-        budget(conversation, owner, budget_for(pool_atom, kind), now, false)
+    if kind == :notification and Keyword.get(opts, :include_inflight, false) do
+      handoff_notification_selection(
+        conversation,
+        owner,
+        now,
+        pool_atom,
+        Keyword.get(opts, :exclude_key)
+      )
+      |> elem(1)
+    else
+      budget(conversation, owner, budget_for(pool_atom, kind), now)
     end
   end
 
@@ -364,39 +359,12 @@ defmodule SalixIM.MailInteraction do
   defp budget_for(pool, :handoff), do: @budgets[pool].handoff
   defp budget_for(pool, _kind), do: @budgets[pool].notification
 
-  # A reserve-eligible matter can bypass ordinary spacing. It spends the
-  # reserve only once the ordinary pool is full.
-  defp pooled_budget(conversation, owner, kind, now, reserve) do
-    ordinary = budget_for(:ordinary, kind)
-
-    case {budget(conversation, owner, ordinary, now, reserve), reserve} do
-      {{:open, _} = open, _} ->
-        {ordinary, open}
-
-      {{:closed, _} = closed, false} ->
-        {ordinary, closed}
-
-      {{:closed, ordinary_at}, true} ->
-        reserve = budget_for(:reserve, kind)
-
-        case budget(conversation, owner, reserve, now, false) do
-          {:open, _} = open -> {reserve, open}
-          {:closed, reserve_at} -> {reserve, {:closed, min(ordinary_at, reserve_at)}}
-        end
-    end
-  end
-
-  defp budget_selection(conversation, owner, kind, now, :reserve),
-    do: pooled_budget(conversation, owner, kind, now, true)
-
   defp budget_selection(conversation, owner, kind, now, pool) do
     selected = budget_for(pool, kind)
-    {selected, budget(conversation, owner, selected, now, false)}
+    {selected, budget(conversation, owner, selected, now)}
   end
 
-  defp budget(conversation, owner, {field, spacing, limit}, now, skip_spacing) do
-    spacing = if skip_spacing, do: 0, else: spacing
-
+  defp budget(conversation, owner, {field, spacing, limit}, now) do
     case spends(conversation, owner, field, now) do
       sent when length(sent) >= limit ->
         {:closed, max(Enum.at(sent, limit - 1) + @window_ms, hd(sent) + spacing)}
@@ -409,26 +377,9 @@ defmodule SalixIM.MailInteraction do
     end
   end
 
-  defp handoff_notification_selection(conversation, owner, now, :reserve, exclude_key) do
-    ordinary = budget_for(:ordinary, :notification)
-
-    case budget_with_inflight(conversation, owner, ordinary, now, true, exclude_key) do
-      {:open, _} = open ->
-        {ordinary, open}
-
-      {:closed, ordinary_at} ->
-        reserve = budget_for(:reserve, :notification)
-
-        case budget_with_inflight(conversation, owner, reserve, now, false, exclude_key) do
-          {:open, _} = open -> {reserve, open}
-          {:closed, reserve_at} -> {reserve, {:closed, min(ordinary_at, reserve_at)}}
-        end
-    end
-  end
-
   defp handoff_notification_selection(conversation, owner, now, pool, exclude_key) do
     selected = budget_for(pool, :notification)
-    {selected, budget_with_inflight(conversation, owner, selected, now, false, exclude_key)}
+    {selected, budget_with_inflight(conversation, owner, selected, now, exclude_key)}
   end
 
   defp budget_with_inflight(
@@ -436,10 +387,8 @@ defmodule SalixIM.MailInteraction do
          owner,
          {field, spacing, limit},
          now,
-         skip_spacing,
          exclude_key
        ) do
-    spacing = if skip_spacing, do: 0, else: spacing
     persisted = spends(conversation, owner, field, now)
     inflight = inflight_spends(conversation, owner, field, now, exclude_key)
     total = length(persisted) + length(inflight)
@@ -679,9 +628,11 @@ defmodule SalixIM.MailInteraction do
   defp renotify?(command, current) do
     command["action"] == "notify" and is_map(current) and
       command["generation"] == current["generation"] and
-      match?(%{"action" => "notify"}, current["last_command"]) and
-      current["last_command"]["generation"] == current["generation"] and
-      match?(%{"decision" => "notify"}, current["decision"])
+      match?(%{"decision" => "notify"}, current["decision"]) and
+      ((match?(%{"action" => "notify"}, current["last_command"]) and
+          current["last_command"]["generation"] == current["generation"]) or
+         (is_binary(current["home_message_id"]) and current["home_message_id"] != "" and
+            current["state"] != "snoozed"))
   end
 
   # The stored matter, not the caller, says whether a notification is automatic.
@@ -1041,7 +992,17 @@ defmodule SalixIM.MailInteraction do
                 base["decision"]
             end,
           "home_message_id" =>
-            if(action in ~w(handled close_advice), do: nil, else: base["home_message_id"]),
+            cond do
+              action in ~w(link_task notify) ->
+                base["home_message_id"]
+
+              action == "snooze" and
+                  (command["account_id"] || base["account_id"]) == "station_task" ->
+                base["home_message_id"]
+
+              true ->
+                nil
+            end,
           "resolution" =>
             cond do
               action in ~w(handled close_advice) and is_map(command["resolution"]) ->
@@ -1066,7 +1027,7 @@ defmodule SalixIM.MailInteraction do
         })
         |> maybe_put_entry_field("channel", command["channel"] || base["channel"])
         |> then(fn map ->
-          if action == "present", do: Map.delete(map, "presented_seq"), else: map
+          if action in ~w(link_task notify), do: map, else: Map.delete(map, "presented_seq")
         end)
 
       {:ok, next}

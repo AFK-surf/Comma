@@ -250,6 +250,11 @@ export function useOptionalCommaClientSettings() {
   return useContext(CommaClientSettingsContext)?.settings;
 }
 
+/** The settings and their `update` where an owner provides them; undefined in an isolated render. */
+export function useOptionalCommaClientSettingsOwner() {
+  return useContext(CommaClientSettingsContext);
+}
+
 export function useCommaClientSettingsPending() {
   return useContext(CommaClientSettingsPendingContext);
 }

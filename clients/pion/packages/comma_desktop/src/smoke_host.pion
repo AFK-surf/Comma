@@ -1552,6 +1552,7 @@ fn smoke_synchronicity_local_drive(w : World, dir : String, mark : (String) -> U
   let remote_file = comma_app_state::DriveFile::{
     id: "rf-1", space: "remote-tasks", path: [], name: "brief.pdf", folder: false,
     size: 4096L, modified_ms: 1000L, versions: 1, kind: comma_app_state::FileKind::KindPdf, body: "",
+    mime: "",
   }
   let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded([remote_space], [remote_file]))
   let worker = SynchLink::new()

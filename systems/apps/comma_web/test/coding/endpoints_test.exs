@@ -1,9 +1,27 @@
 defmodule CommaWeb.Coding.EndpointsTest do
   use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle
 
   alias Comma.{Accounts, Repo}
   alias Comma.Data.{Workspace, WorkspaceMembership}
   alias SalixStore.Ids
+
+  defmodule FakeTaskCreate do
+    @moduledoc false
+    def task_worker(_scope),
+      do: {:ok, SystemsRuntime.fetch_env!(:comma_web, :coding_test_worker_id)}
+
+    def runs_on(_scope, request), do: {:ok, request}
+    def session_model(_scope, choice), do: {:ok, choice}
+
+    def create_task_conversation(group_id, _router_agent_id, _worker_agent_id, attrs) do
+      {:ok,
+       %{
+         "conversation_id" => "cnv_coding_" <> attrs["client_request_id"],
+         "group_id" => group_id
+       }}
+    end
+  end
 
   defmodule GitHub do
     @moduledoc false
@@ -148,6 +166,91 @@ defmodule CommaWeb.Coding.EndpointsTest do
                ctx.owner,
                Map.put(body, "model", %{"provider" => "gemini"})
              )
+  end
+
+  test "starting a coding session stages a no_wake coding_task notice in the Router conversation",
+       ctx do
+    {:ok, tenant} = Salix.Control.Tenants.create(%{"name" => "Coding start notice"})
+    tenant_id = tenant["tenant_id"]
+    {:ok, group} = Salix.Control.Groups.create(%{"name" => "Coding start notice"}, tenant_id)
+    group_id = group["group_id"]
+
+    {:ok, router} =
+      SalixAgent.Control.create(
+        %{"group_id" => group_id, "name" => "Router", "role" => "router"},
+        tenant_id
+      )
+
+    {:ok, worker} =
+      SalixAgent.Control.create(
+        %{"group_id" => group_id, "name" => "Worker", "role" => "worker"},
+        tenant_id
+      )
+
+    {:ok, _group} =
+      SalixStore.CasRecord.update(
+        SalixStore.Keys.ctl_group(group_id),
+        &Map.put(&1, "router_agent_id", router["agent_id"])
+      )
+
+    _workspace =
+      ctx.workspace
+      |> Ecto.Changeset.change(
+        salix_tenant_id: tenant_id,
+        salix_group_id: group_id,
+        salix_router_agent_id: router["agent_id"],
+        salix_worker_agent_id: worker["agent_id"]
+      )
+      |> Repo.update!()
+
+    prev_task_create = SystemsRuntime.get_env(:salix_im, :task_create_mod)
+    prev_worker = SystemsRuntime.get_env(:comma_web, :coding_test_worker_id)
+    SystemsRuntime.put_env(:salix_im, :task_create_mod, FakeTaskCreate)
+    SystemsRuntime.put_env(:comma_web, :coding_test_worker_id, worker["agent_id"])
+
+    on_exit(fn ->
+      if prev_task_create,
+        do: SystemsRuntime.put_env(:salix_im, :task_create_mod, prev_task_create),
+        else: SystemsRuntime.delete_env(:salix_im, :task_create_mod)
+
+      if prev_worker,
+        do: SystemsRuntime.put_env(:comma_web, :coding_test_worker_id, prev_worker),
+        else: SystemsRuntime.delete_env(:comma_web, :coding_test_worker_id)
+    end)
+
+    {:ok, home} = SalixIM.RouterConversationInput.ensure(group_id)
+
+    body = %{
+      "text" => "Fix flaky websocket reconnect\nCheck retry backoff too",
+      "client_request_id" => "req-coding-1",
+      "repo" => %{"owner" => "acme", "name" => "api"}
+    }
+
+    assert %{status: 201, body: %{"task_id" => task_id, "group_id" => ^group_id}} =
+             post(ctx.base <> "/sessions", ctx.owner, body)
+
+    find_notices = fn ->
+      {:ok, msgs} =
+        SalixIM.Conversations.list_group_conversation_messages(group_id, home["conversation_id"])
+
+      Enum.filter(msgs, &(get_in(&1, ["metadata", "event_type"]) == "coding_task"))
+    end
+
+    assert settle_until(fn -> length(find_notices.()) == 1 end)
+
+    [notice] = find_notices.()
+    assert notice["actor_type"] == "system"
+    assert get_in(notice, ["metadata", "provider"]) == "comma"
+    assert inspect(notice) =~ "Fix flaky websocket reconnect"
+    assert inspect(notice) =~ task_id
+    assert inspect(notice) =~ "acme/api"
+
+    # Retrying with the same client_request_id does not duplicate the notice.
+    assert %{status: 201, body: %{"task_id" => ^task_id}} =
+             post(ctx.base <> "/sessions", ctx.owner, body)
+
+    settle()
+    assert length(find_notices.()) == 1
   end
 
   test "a Task that is no coding session of the Workspace is not found", ctx do

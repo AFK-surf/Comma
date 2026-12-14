@@ -1,0 +1,246 @@
+// Wave 4.5A: the structured previews and Drive's actions held to the React sources (ArchiveFilePreview.tsx,
+// CsvFilePreview.tsx, PreviewDataTable.tsx, JsonFilePreview.tsx, DocumentEditor.tsx, DocumentTableControls.tsx,
+// useMediaContextMenu.tsx, DriveFileMenu.tsx, DriveFileList.tsx, DriveRoute.tsx): an archive's tree opened and closed
+// from its rows and the toolbar, a large table's notice, a JSON tree's branches, copy and Source view, a document
+// edited as blocks and saved over its file at its version (a newer one refused), a video's menu, Keep Offline's words
+// and its mark.
+
+import "comma_app_state"
+import "ooxml_zip"
+import "signals"
+import "ui"
+import "view"
+
+fn w45_zip(parts : Array[(String, String)]) -> Bytes {
+  let z = ooxml_zip::ZipWriter::new()
+  for p in parts {
+    match z.add_file_stored(p.0, p.1.to_bytes()) {
+      Ok(_) => ()
+      Err(_) => ()
+    }
+  }
+  match z.finish() {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+fn w45_reader(bytes : Map[String, Bytes]) -> Unit {
+  set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] { match bytes.get(id) { Some(b) => Some(Ok(b)); None => None } }))
+}
+
+test "Wave 4.5A archive: a tree, folders first; a folder's row closes it, the toolbar's Collapse all and Expand all" {
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("w-zip", w45_zip([("proj/src/main.rs", "fn main() {}"), ("proj/src/lib.rs", "pub fn x() {}"), ("proj/README.md", "# p")]))
+  w45_reader(bytes)
+  let (m, _fx, t) = dpp_drive(files=[dpp_file("w-zip", "proj.zip")])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("w-zip")))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::TreeItem, label="proj/src/main.rs") is Some(_) && t.query(view::Role::TreeItem, label="proj/README.md") is Some(_), "every entry of a small archive shown")
+  debug_assert(shows(t, msg("file_preview_archive_files", args=[("count", "3")])), "the top folder's file count")
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_collapse_all")) is Some(_) && t.query(view::Role::Button, label=msg("file_preview_expand_all")) is None, "all open: Collapse all")
+  t.click(view::Role::TreeItem, label="proj/src")
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::TreeItem, label="proj/src/main.rs") is None && t.query(view::Role::TreeItem, label="proj/README.md") is Some(_), "the folder closed, its files hidden")
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_expand_all")) is Some(_), "a folder closed: Expand all")
+  t.click(view::Role::Button, label=msg("file_preview_expand_all"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::TreeItem, label="proj/src/main.rs") is Some(_), "opened again")
+  t.click(view::Role::Button, label=msg("file_preview_collapse_all"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::TreeItem, label="proj/src") is None && t.query(view::Role::TreeItem, label="proj") is Some(_), "all closed: the top folder alone")
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "Wave 4.5A CSV: a table of 500 rows, the rest said over it; a semicolon file split" {
+  let sb = StringBuilder::new()
+  sb.write_string("region;amount\n")
+  for i in 0..<620 {
+    sb.write_string("r\{i};\{i * 3}\n")
+  }
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("w-csv", sb.to_string().to_bytes())
+  w45_reader(bytes)
+  let (m, _fx, t) = dpp_drive(files=[dpp_file("w-csv", "sales.csv")])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("w-csv")))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Table, label="sales.csv") is Some(_) && shows(t, "region") && shows(t, "amount") && shows(t, "r0"), "split at its semicolons")
+  debug_assert(shows(t, msg("file_preview_csv_truncated_rows", args=[("rows", "500")])), "the cut said")
+  debug_assert(t.query(view::Role::Row, label="500") is Some(_) && t.query(view::Role::Row, label="501") is None, "500 rows drawn")
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "Wave 4.5A JSON: a tree whose branches close and open, a value copied, Source in the toolbar" {
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("w-json", "{\"name\":\"comma\",\"tags\":[1,2],\"id\":12345678901234567890}".to_bytes())
+  w45_reader(bytes)
+  let (m, _fx, t) = dpp_drive(files=[dpp_file("w-json", "config.json")])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("w-json")))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::TreeItem, label="name: \"comma\"") is Some(_) && t.query(view::Role::TreeItem, label="id: 12345678901234567890") is Some(_), "keys and values, a 64-bit id as written")
+  debug_assert(t.query(view::Role::TreeItem, label="[0]: 1") is Some(_), "the array open at depth 1")
+  debug_assert((json_key_ink() & 0xFFL) == 0xFFL && (json_string_ink() & 0xFFL) == 0xFFL && (json_number_ink() & 0xFFL) == 0xFFL && (json_null_ink() & 0xFFL) == 0xFFL && json_string_ink() != json_number_ink() && json_key_ink() != json_boolean_ink(), "the tree's hues opaque and told apart")
+  t.click(view::Role::TreeItem, label="tags: […]")
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::TreeItem, label="[0]: 1") is None, "the branch closed")
+  let row = t.get(view::Role::TreeItem, label="name: \"comma\"").rect
+  t.move_to(row.0 + 10.0, row.1 + row.3 / 2.0)
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("file_preview_json_copy_value_of", args=[("key", "name")]))
+  t.run_for(100.0)
+  debug_assert(t.clipboard() == "comma", "the string copied as itself: \{t.clipboard()}")
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_json_copied")) is Some(_), "its check shown")
+  t.run_for(1600.0)
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_json_copied")) is None, "the check gone after 1.5 s")
+  t.click(view::Role::Button, label=msg("file_preview_view_source"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="file-preview-json-source") is Some(_) && t.query(view::Role::TreeItem, label="name: \"comma\"") is None, "the source shown")
+  t.click(view::Role::Button, label=msg("file_preview_view_tree"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("file_preview_collapse_all"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::TreeItem, label="name: \"comma\"") is Some(_) && t.query(view::Role::TreeItem, label="[0]: 1") is None, "collapse all keeps the root open")
+  set_file_reader(None)
+  t.dispose()
+}
+
+test "Wave 4.5A JSON: a broken document shows its source alone; JSON Lines of objects a table" {
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("w-bad", "{\"name\": oops}".to_bytes())
+  bytes.set("w-jl", "{\"id\":1,\"who\":\"lin\"}\n{\"id\":2,\"who\":\"kai\"}\n".to_bytes())
+  w45_reader(bytes)
+  let (m, _fx, t) = dpp_drive(files=[dpp_file("w-bad", "bad.json"), dpp_file("w-jl", "events.jsonl")])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("w-bad")))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Group, label="file-preview-json-source") is Some(_) && t.query(view::Role::Button, label=msg("file_preview_view_source")) is None, "the source, no toggle")
+  m.act(comma_app_state::AppAction::PreviewFile(Some("w-jl")))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Table, label="events.jsonl") is Some(_) && shows(t, "who") && shows(t, "kai"), "a table of the records")
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_view_table")) is Some(_), "the toggle names the table")
+  set_file_reader(None)
+  t.dispose()
+}
+
+fn w45_hosted(body : String) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester, Array[DocSave]) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let spaces = [comma_app_state::DriveSpace::{ id: "comma-drive", name: "Organization Drive", remote: true, synced: true, writable: true }]
+  let f = comma_app_state::DriveFile::{ id: "synch:comma-drive:plan.md", space: "comma-drive", path: [], name: "plan.md", folder: false, size: body.length().to_int64(), modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body, mime: "" }
+  m.act(comma_app_state::AppAction::DriveLoaded(spaces, [f]))
+  let etags : Map[String, String] = Map::new()
+  etags.set(f.id, "etag-1")
+  set_drive_etags(etags)
+  let saves : Array[DocSave] = []
+  set_document_saver(Some(DocumentSaver::{ accepts: fn(sp : String) { sp == "comma-drive" }, save: fn(s : DocSave) { saves.push(s) } }))
+  let fx = effects_of(m)
+  let t = page(m, w=1440.0)
+  m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::PreviewFile(Some(f.id)))
+  t.run_for(600.0)
+  (m, fx, t, saves)
+}
+
+test "Wave 4.5A document editor: Edit opens the blocks, a block turned into a heading and a table's row added, saved at its version" {
+  let (_m, _fx, t, saves) = w45_hosted("# Plan\n\nFirst line.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n")
+  t.click(view::Role::Button, label=msg("drive_editor_edit"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_editor")) is Some(_), "the block editor")
+  let save = t.get(view::Role::Button, label=msg("drive_editor_save"))
+  debug_assert(save.disabled, "nothing changed: Save off")
+  // (the second block's handle: Turn into Heading 2)
+  let handles = t.all(view::Role::Button, label=msg("file_preview_document_blocks"))
+  debug_assert(handles.length() == 3, "a handle per block: \{handles.length()}")
+  let r = handles[1].rect
+  t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("file_preview_document_block_heading", args=[("level", "2")]))
+  t.run_for(300.0)
+  // (the table's Add row)
+  t.click(view::Role::Button, label=msg("file_preview_document_table_add_row"))
+  t.run_for(300.0)
+  debug_assert(!t.get(view::Role::Button, label=msg("drive_editor_save")).disabled, "changed: Save on")
+  t.click(view::Role::Button, label=msg("drive_editor_save"))
+  t.run_for(200.0)
+  debug_assert(saves.length() == 1, "one save")
+  let s = saves[0]
+  debug_assert(s.path == "plan.md" && s.etag == "etag-1", "over the file, at the version it was opened at")
+  debug_assert(s.text == "# Plan\n\n## First line.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n|  |  |\n", "the blocks as Markdown:\n\{s.text}")
+  (s.done)(0, "")
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_editor")) is None && shows(t, msg("drive_editor_saved_title")), "saved: the page read again, said")
+  set_document_saver(None)
+  t.dispose()
+}
+
+test "Wave 4.5A document editor: a newer version refuses the save, said, the edits kept; a colour and a table column" {
+  let (_m, _fx, t, saves) = w45_hosted("Plain words.\n\n| A |\n| --- |\n| 1 |\n")
+  t.click(view::Role::Button, label=msg("drive_editor_edit"))
+  t.run_for(400.0)
+  let handles = t.all(view::Role::Button, label=msg("file_preview_document_blocks"))
+  let r = handles[0].rect
+  t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("file_preview_document_color_ground"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("file_preview_document_color_ground_item", args=[("color", msg("file_preview_document_color_yellow"))]))
+  t.run_for(300.0)
+  // (the column's options: Insert column right)
+  t.click(view::Role::Button, label=msg("file_preview_document_table_column"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("file_preview_document_table_insert_right"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("drive_editor_save"))
+  t.run_for(200.0)
+  debug_assert(saves.length() == 1 && saves[0].text == "<mark data-color=\"yellow\">Plain words.</mark>\n\n| A |  |\n| --- | --- |\n| 1 |  |\n", "the ground and the column:\n\{saves[0].text}")
+  (saves[0].done)(1, "changed")
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("drive_editor_save_failed_title")) && t.query(view::Role::Group, label=msg("file_preview_document_editor")) is Some(_), "refused: said, the editor and its edits kept")
+  set_document_saver(None)
+  t.dispose()
+}
+
+test "Wave 4.5A Keep Offline: the menu names what the press does, the checked cloud on a kept row, only changed files sent" {
+  let (m, fx, t) = drive_local_setup()
+  debug_assert(t.query(view::Role::Image, label=msg("drive_file_kept_offline")) is Some(_), "the kept file's cloud")
+  dpp_right_click(t, "smoke-brief.md")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("drive_file_menu_stop_keeping_offline")) is Some(_), "kept: Stop Keeping Offline")
+  t.click(view::Role::MenuItem, label=msg("drive_file_menu_stop_keeping_offline"))
+  t.run_for(300.0)
+  debug_assert(dl_has(fx, comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::LocalDriveKeepOffline(["f-brief"], false))), "let go")
+  dpp_right_click(t, "greet.ts")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("drive_file_menu_keep_offline")) is Some(_), "not kept: Keep Offline")
+  let _ = m
+  t.dispose()
+}
+
+test "Wave 4.5A video menu: Copy as the host puts files on the clipboard, Copy Current Frame off (no frame read here), Save on" {
+  let bytes : Map[String, Bytes] = Map::new()
+  bytes.set("w-mp4", "0000ftypisom".to_bytes())
+  w45_reader(bytes)
+  let (m, _fx, t) = dpp_drive(files=[dpp_file("w-mp4", "clip.mp4")])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("w-mp4")))
+  t.run_for(600.0)
+  t.clipboard_files_supported(false)
+  let r = t.get(view::Role::Group, label="clip.mp4").rect
+  t.right_click(r.0 + r.2 / 2.0, r.1 + r.3 / 3.0)
+  t.run_for(300.0)
+  let copy = t.query(view::Role::MenuItem, label=msg("common_copy"))
+  let frame = t.query(view::Role::MenuItem, label=msg("video_context_copy_frame"))
+  debug_assert(copy is Some(_) && frame is Some(_) && t.query(view::Role::MenuItem, label=msg("video_context_save")) is Some(_), "Add to context, Copy, Copy Current Frame, Save video")
+  match (copy, frame) {
+    (Some(c), Some(f)) => debug_assert(c.disabled && f.disabled, "both off without a file clipboard")
+    _ => ()
+  }
+  // (a host that puts files on the clipboard: Copy on, the frame still off)
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  t.clipboard_files_supported(true)
+  t.right_click(r.0 + r.2 / 2.0, r.1 + r.3 / 3.0)
+  t.run_for(300.0)
+  debug_assert(!t.get(view::Role::MenuItem, label=msg("common_copy")).disabled, "Copy on with a file clipboard")
+  debug_assert(t.get(view::Role::MenuItem, label=msg("video_context_copy_frame")).disabled, "the frame still off")
+  set_file_reader(None)
+  t.dispose()
+}

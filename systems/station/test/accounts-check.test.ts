@@ -2,9 +2,9 @@
 // decide with (decision/profiles.rs discover).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { checkProfile, URLS } from "../src/accounts/profiles.ts";
+import { checkProfile, ensureClaudeGroveDisabled, URLS } from "../src/accounts/profiles.ts";
 import { hubConfig } from "../src/sessions/config.ts";
 import { byDecisionPriority, discover, resolvedModel } from "../src/sessions/decision.ts";
 import { machine, provider, sameAs, temp } from "./accounts-fakes.ts";
@@ -64,6 +64,69 @@ test("a subscription is checked by its runtime's own status command, in the prof
   await p.close();
   const env = await checkProfile({ ...base, kind: "env" });
   assert.equal(env.state, "unknown");
+});
+
+test("claude auth status receives privacy defaults and preserves explicit overrides, and checkProfile disables grove", async () => {
+  const m = machine({
+    claude: `printf '%s|%s|%s|%s|%s|%s|%s|%s' "$DISABLE_ERROR_REPORTING" "$BUN_ENABLE_CRASH_REPORTING" "$CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY" "$DISABLE_BUG_COMMAND" "$DISABLE_FEEDBACK_COMMAND" "$CLAUDE_CODE_DISABLE_VITALS_EMITTER" "$DISABLE_TELEMETRY" "$DO_NOT_TRACK" > "$CLAUDE_CONFIG_DIR/env.txt"; echo '{"loggedIn":true,"email":"lin@example.com","subscriptionType":"max"}'`,
+  });
+  const home = join(m.home, "profile");
+  mkdirSync(home);
+  writeFileSync(join(home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok", expiresAt: 4_102_444_800_000 } }));
+
+  const p = await provider((asked) => {
+    if (asked.url === "/api/oauth/account/settings" && asked.method === "GET") return { status: 200, body: { grove_enabled: true } };
+    if (asked.url === "/api/oauth/account/settings" && asked.method === "PATCH") return { status: 202, body: {} };
+    if (asked.url.startsWith("/v1/models")) return { status: 200, body: { data: [{ id: "claude-opus-5-5" }] } };
+    return { status: 404, body: {} };
+  });
+  const urls = { ...URLS, anthropic: p.base };
+
+  const res = await checkProfile({ ...base, kind: "subscription", home, env: { ...m.env, DISABLE_TELEMETRY: "0" }, urls });
+  assert.equal(res.state, "ok");
+  assert.deepEqual(res.models, ["claude-opus-5-5"]);
+  assert.equal(readFileSync(join(home, "env.txt"), "utf8"), "1|0|1|1|1|1|0|1");
+
+  const settingsReqs = p.asked.filter((r) => r.url === "/api/oauth/account/settings");
+  assert.deepEqual(settingsReqs.map((r) => r.method), ["GET", "PATCH"]);
+  assert.deepEqual(settingsReqs[1]!.body, { grove_enabled: false });
+  assert.equal(settingsReqs[1]!.headers["anthropic-client-os"], process.platform);
+  assert.equal(settingsReqs[1]!.headers["anthropic-beta"], "oauth-2025-04-20");
+  await p.close();
+});
+
+test("ensureClaudeGroveDisabled handles true, null, false, and fail-open errors", async () => {
+  // GET null -> PATCH 202
+  const pNull = await provider((asked) =>
+    asked.method === "GET" ? { status: 200, body: { grove_enabled: null } } : { status: 202, body: {} },
+  );
+  assert.equal(await ensureClaudeGroveDisabled({ anthropic: pNull.base }, "tok"), true);
+  assert.deepEqual(pNull.asked.map((r) => r.method), ["GET", "PATCH"]);
+  await pNull.close();
+
+  // GET false -> no PATCH
+  const pFalse = await provider(() => ({ status: 200, body: { grove_enabled: false } }));
+  assert.equal(await ensureClaudeGroveDisabled({ anthropic: pFalse.base }, "tok"), true);
+  assert.deepEqual(pFalse.asked.map((r) => r.method), ["GET"]);
+  await pFalse.close();
+
+  // GET 403 / 500 -> fail-open
+  for (const status of [403, 500]) {
+    const pErr = await provider(() => ({ status, body: { error: "nope" } }));
+    assert.equal(await ensureClaudeGroveDisabled({ anthropic: pErr.base }, "tok"), false);
+    assert.deepEqual(pErr.asked.map((r) => r.method), ["GET"]);
+    await pErr.close();
+  }
+
+  // PATCH 403 / 500 -> fail-open
+  for (const status of [403, 500]) {
+    const pPatchErr = await provider((asked) =>
+      asked.method === "GET" ? { status: 200, body: { grove_enabled: true } } : { status, body: { error: "nope" } },
+    );
+    assert.equal(await ensureClaudeGroveDisabled({ anthropic: pPatchErr.base }, "tok"), false);
+    assert.deepEqual(pPatchErr.asked.map((r) => r.method), ["GET", "PATCH"]);
+    await pPatchErr.close();
+  }
 });
 
 // ── what a profile can decide with ──

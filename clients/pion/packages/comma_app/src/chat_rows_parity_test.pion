@@ -53,7 +53,7 @@ test "Task together: another person's message and the preview of it in a reply n
   // Old: the row looked its writer up in the roster by user id (the roster is by seat), so it read `User` over a
   // face with no initials (the placeholder's dashed box), and the reply's preview read `Unnamed member` (UM).
   // New: both read the name the Task's people give the writer's user id, and the face shows its initials.
-  let m = ctw_model([comma_app_state::TaskPerson::{ id: "u-kai", name: "Kai Chen", email: "", seat: "seat-7", at_sign: false, guest: false, role: "active" }])
+  let m = ctw_model([comma_app_state::TaskPerson::{ id: "u-kai", name: "Kai Chen", email: "", seat: "seat-7", at_sign: false, guest: false, role: "active", avatar: "" }])
   let t = page(m)
   t.run_for(400.0)
   let words = ctw_words(t)
@@ -81,7 +81,7 @@ test "Task together: a writer's name comes from the Tasks together the account j
   let feed = signals::untracked(fn() { m.settings_feed.get() })
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..feed,
-    collabs: Some([comma_app_state::CollabRow::{ id: "col-1", invited: false, title: "Fix it", task: "t-smoke", group: "g-1", workspace: "ws-team", host: "u-ann", host_name: "Ann Lee", host_avatar: "", members: ["u-kai"], member_people: [("u-kai", "Kai Chen", "")], at_ms: 0L }]),
+    collabs: Some([comma_app_state::CollabRow::{ id: "col-1", invited: false, title: "Fix it", task: "t-smoke", group: "g-1", workspace: "ws-team", host: "u-ann", host_name: "Ann Lee", host_avatar: "", members: ["u-kai"], member_people: [("u-kai", "Kai Chen", "")], at_ms: 0L, task_status: "" }]),
   })))
   debug_assert(name_in(signals::untracked(fn() { person_names(m, "t-smoke") }), "u-kai") == "Kai Chen", "a member's name")
   debug_assert(name_in(signals::untracked(fn() { person_names(m, "t-smoke") }), "u-ann") == "Ann Lee", "the host's name")
@@ -216,7 +216,7 @@ test "Task together: the people read after the thread shows name its rows and th
   let m = ctw_model([])
   let t = page(m)
   t.run_for(400.0)
-  let people = [comma_app_state::TaskPerson::{ id: "u-kai", name: "Kai Chen", email: "", seat: "seat-7", at_sign: false, guest: false, role: "active" }]
+  let people = [comma_app_state::TaskPerson::{ id: "u-kai", name: "Kai Chen", email: "", seat: "seat-7", at_sign: false, guest: false, role: "active", avatar: "" }]
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::People([comma_app_state::TaskPeople::{ task: "t-smoke", role: "member", membership: "", people, open: false, limit: 0, count: 1 }])))))
   t.run_for(400.0)
   let words = ctw_words(t)

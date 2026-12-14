@@ -7,8 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -22,19 +20,10 @@ const (
 	maxDiscoveredModels   = 1000
 	maxModelPages         = 5
 	maxModelTokens        = 10_000_000
-	// The provider selects the Codex catalog by client version; older versions
-	// omit newer models. Inference keeps the SDK executor's own User-Agent.
-	codexDiscoveryClientVersion = "0.177.1"
 )
 
-var codexDiscoveryVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
-
 func discoveryClientVersion() string {
-	version := os.Getenv("COMMA_CODEX_DISCOVERY_CLIENT_VERSION")
-	if codexDiscoveryVersionPattern.MatchString(version) {
-		return version
-	}
-	return codexDiscoveryClientVersion
+	return CodexDiscoveryClientVersion()
 }
 
 func modelTokenLimit(raw json.RawMessage) int {

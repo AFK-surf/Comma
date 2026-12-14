@@ -238,10 +238,10 @@ pub fn onboarding_node(f : Frame) -> Unit {
               })
             }
           })
-          // (the ×: `absolute -top-sm -right-md`)
+          // (the ×: `<CloseButton size="md">`, `absolute -top-xs -right-xs`)
           let _ = copy.box(fn(x : view::View) -> Unit {
-            let _ = x.over(view::Live::Is(true), edges=(None, Some(0.0 - comma_tokens::space_sm), Some(0.0 - comma_tokens::space_md), None))
-            let _ = comma_ui::icon_button_node(x, ic("XIcon"), fn() { msg("web_intro_close") }, close, size=comma_ui::Size::Xs)
+            let _ = x.over(view::Live::Is(true), edges=(None, Some(0.0 - comma_tokens::space_xs), Some(0.0 - comma_tokens::space_xs), None))
+            let _ = comma_ui::close_button_node(x, fn() { msg("web_intro_close") }, close, size=comma_ui::CloseSize::CloseMd)
           })
         })
         // (the footer: `flex items-center gap-md`; the dots `flex-1 gap-xs`)

@@ -1,0 +1,12 @@
+// A picture Blender made, shown to an Agent as a JPEG no longer than asked on its long edge.
+
+import "pixels"
+
+test "blender: a PNG as a JPEG within its size" {
+  let png = pixels::png(400, 100, FixedArray::make(400 * 100 * 4, 200.to_byte()))
+  match blender_jpeg(png, 256) {
+    Some((jpg, w, h)) => debug_assert(w == 256 && h == 64 && jpg.length() > 2 && jpg[0].to_int() == 0xFF && jpg[1].to_int() == 0xD8, "256×64 JPEG: \{w}×\{h}")
+    None => debug_assert(false, "encoded")
+  }
+  debug_assert(blender_jpeg(Bytes::new(4), 256) is None, "not a PNG")
+}

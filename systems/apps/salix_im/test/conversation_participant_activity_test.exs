@@ -65,6 +65,26 @@ defmodule SalixIM.ConversationParticipantActivityTest do
     refute Map.has_key?(stopped, "wait_tool")
   end
 
+  test "status_result never leaks internal _conversation_sources to external clients" do
+    snapshot = %{
+      "state" => "error",
+      "status" => "rate limited",
+      "updated_at" => 123,
+      "issue" => "rate_limited",
+      "_active_source_message_ids" => ["groupconv:cnv1:msg1:ptp1"],
+      "_conversation_sources" => %{
+        "ptp1" => %{"conversation_id" => "cnv1", "seq" => 1}
+      }
+    }
+
+    result = ConversationParticipantActivity.status_result("group", "cnv1", "ptp1", snapshot)
+    refute Map.has_key?(result, "_conversation_sources")
+    refute Map.has_key?(result["activity"], "_conversation_sources")
+    refute Map.has_key?(result["activity"], "_active_source_message_ids")
+    assert result["activity"]["state"] == "error"
+    assert result["activity"]["issue"] == "rate_limited"
+  end
+
   defp project(snapshot, conversation_id \\ "conversation") do
     ConversationParticipantActivity.status_result(
       "group",

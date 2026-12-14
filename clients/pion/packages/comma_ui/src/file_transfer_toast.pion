@@ -186,7 +186,7 @@ pub fn file_transfer_look(card : view::View, said : () -> TransferSaid, actions 
 }
 
 // (ToastActions.tsx ToastCloseButton: `size-3xl rounded-sm text-toast-icon-primary hover:bg-quaternary
-// hover:text-primary`, XIcon `size-2xl`)
+// hover:text-primary`, XIcon `size-4`)
 fn toast_close_button(parent : view::View, close : () -> Unit, holds : (view::View) -> Unit) -> Unit {
   let _ = headless::button(parent, fn() { "Dismiss notification" }, fn(_v : view::View) { close() }, fn(x : view::View, _b : headless::Button) -> Unit {
     holds(x)
@@ -199,7 +199,7 @@ fn toast_close_button(parent : view::View, close : () -> Unit, holds : (view::Vi
     .lies_along(view::Live::Is(view::Lies::Middle))
     .radius(view::Live::Is(comma_tokens::radius_sm))
     .ground(view::Live::By(fn() { alpha(colors().bg_quaternary, hand.shown(x)) }))
-    let _ = icon_node(x, comma_icons::outlined_cross_small, comma_tokens::space_2xl, fn() { let c = colors(); mix(c.text_primary, hand.shown(x), c.toast_icon_primary) })
+    let _ = icon_node(x, comma_icons::outlined_cross_small, tw(4.0), fn() { let c = colors(); mix(c.text_primary, hand.shown(x), c.toast_icon_primary) })
     ring_node(x, ink=focus_ink_gray())
   })
 }

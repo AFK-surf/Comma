@@ -576,7 +576,7 @@ defmodule BridgeForTeamsWeb.OperatorHandoverTest do
     {:ok, schedules} = Erpc.list_schedules_for_owners([router(project).salix_agent_id], nil)
     ids = MapSet.new(schedules, & &1["id"])
 
-    for kind <- ~w(beat digest probation) do
+    for kind <- ~w(beat digest) do
       assert MapSet.member?(ids, Operators.schedule_id(project, kind)), kind
     end
 

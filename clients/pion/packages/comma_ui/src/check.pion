@@ -19,12 +19,12 @@ pub enum ControlSize {
 
 // (a control's label and hint after it, Checkbox.tsx: `inline-flex min-w-0 flex-1 flex-col gap-0.5`, the label
 // `font-medium text-secondary text-sm`, the hint `text-tertiary text-sm`)
-fn label_column(v : view::View, label : () -> String, hint : String) -> Unit {
+fn label_column(v : view::View, label : () -> String, hint : String, small~ : Bool = false) -> Unit {
   let _ = v.box(fn(t : view::View) -> Unit {
     let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(tw(0.5)))
     let _ = t.box(fn(w : view::View) -> Unit {
       let _ = w
-      .words(view::Live::By(label), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, wrap=true))
+      .words(view::Live::By(label), look=if small { words_in(comma_tokens::type_mini) } else { words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, wrap=true) })
       .ink(view::Live::By(fn() { colors().text_secondary }))
     })
     if hint != "" {
@@ -130,6 +130,8 @@ pub fn check_node(
   size~ : ControlSize = ControlSize::ControlSm,
   hint~ : String = "",
   show_label~ : Bool = false,
+  // (the label `text-xs font-normal`, as a card's foot sets it)
+  small_label~ : Bool = false,
   mixed~ : () -> Bool = fn() { false },
   disabled~ : () -> Bool = fn() { false },
   lazy_look~ : Option[() -> Bool] = None,
@@ -200,7 +202,7 @@ pub fn check_node(
           }
         })
         if show_label {
-          label_column(v, label, hint)
+          label_column(v, label, hint, small=small_label)
         }
       }
     }

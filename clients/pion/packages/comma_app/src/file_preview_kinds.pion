@@ -1,14 +1,13 @@
-// The previews of a file's bytes beyond plain text and pictures (FilePreviewContent.tsx's kinds): a JSON document
-// laid out with its nesting indented and highlighted (`JSON.stringify(value, null, 2)`), a Jupyter notebook's cells
-// (`.ipynb`: Markdown drawn, code highlighted under its `In [n]`, its text outputs under it) and what a ZIP archive
-// holds (each entry's path and size, its folders marked). Each is read once from the bytes the preview has, bounded:
-// a JSON nesting past 64 levels is not laid out, a notebook shows its first `notebook_cells_max` cells and an
-// archive its first `archive_rows_max` entries, the rest counted.
+// The previews of a file's bytes beyond plain text and pictures (FilePreviewContent.tsx's kinds): a JSON value as read
+// (its numbers kept as written) and laid out with its nesting indented (`JSON.stringify(value, null, 2)`), and a
+// Jupyter notebook's cells (`.ipynb`: Markdown drawn, code highlighted under its `In [n]`, its text outputs under it).
+// Each is read once from the bytes the preview has, bounded: a JSON nesting past 512 levels is not read (jsonPreview.ts
+// `maxJsonDepth`), a notebook shows its first `notebook_cells_max` cells, the rest counted. Archives, tables and the
+// JSON tree are file_preview_archive.pion's, file_preview_data.pion's and file_preview_views.pion's.
 
 import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
-import "ooxml_zip"
 import "ui"
 import "view"
 
@@ -29,7 +28,7 @@ struct JsonReader {
   mut at : Int
 }
 
-let json_depth_max : Int = 64
+let json_depth_max : Int = 512
 
 fn JsonReader::peek(self : JsonReader) -> Int {
   if self.at < self.text.length() { self.text.code_unit_at(self.at) } else { -1 }
@@ -408,35 +407,6 @@ pub fn notebook_read(text : String) -> Option[(Array[NotebookCell], Int, String)
   Some((out, cells.length(), if lang == "" { "python" } else { lang }))
 }
 
-///|
-/// An archive's entry: its path, its size once taken out, whether it is a folder.
-#derive(Eq)
-pub struct ArchiveEntry {
-  path : String
-  size : Int64
-  folder : Bool
-}
-
-///|
-/// The most entries an archive's preview lists.
-pub let archive_rows_max : Int = 500
-
-///|
-/// What a ZIP archive holds, in its order (its central directory: nothing is taken out); None where `data` is not
-/// one.
-pub fn archive_read(data : Bytes) -> Option[Array[ArchiveEntry]] {
-  match ooxml_zip::ZipReader::open(data) {
-    Ok(z) => {
-      let out : Array[ArchiveEntry] = []
-      for e in z.entries() {
-        out.push(ArchiveEntry::{ path: e.name, size: e.uncompressed_size, folder: e.name.ends_with("/") })
-      }
-      Some(out)
-    }
-    Err(_) => None
-  }
-}
-
 // (what could not be read as its kind: said, the file's glyph over it)
 fn kind_unread(parent : view::View, words : String) -> Unit {
   office_node(parent, OfficeDoc::OfficeUnread(words))
@@ -473,60 +443,7 @@ pub fn notebook_node(parent : view::View, name : String, text : String) -> Unit 
           })
         }
         if total > cells.length() {
-          let _ = words_node(nb, fn() { en_zh("\{total - cells.length()} more cells not shown", "还有 \{total - cells.length()} 个单元格未显示") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
-        }
-      })
-    }
-  }
-}
-
-///|
-/// What a ZIP archive holds in `parent`: how many entries and their size, then a row each (its folder's or file's
-/// glyph, its path, its size), the first `archive_rows_max`; where it is not an archive, that said.
-pub fn archive_node(parent : view::View, name : String, data : Bytes) -> Unit {
-  match archive_read(data) {
-    None => kind_unread(parent, msg("file_preview_failed"))
-    Some(entries) => {
-      let _ = parent.box(fn(ar : view::View) -> Unit {
-        let _ = ar.gap(view::Live::Is(comma_tokens::space_xxs)).says(view::Live::Is(Some(view::said(view::Role::List, label="archive:" + name))))
-        let mut files = 0
-        let mut total = 0L
-        for e in entries {
-          if !e.folder {
-            files += 1
-            total = total + e.size
-          }
-        }
-        let head = en_zh("\{files} files · ", "\{files} 个文件 · ") + comma_app_state::drive_size_label(total)
-        let _ = ar.box(fn(h : view::View) -> Unit {
-          let _ = h.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_sm)))
-          let _ = words_node(h, fn() { head }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-        })
-        let mut i = 0
-        for e in entries {
-          if i >= archive_rows_max {
-            break
-          }
-          i += 1
-          let entry = e
-          ar.box(fn(r : view::View) -> Unit {
-            let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs))).says(view::Live::Is(Some(view::said(view::Role::ListItem, label=entry.path))))
-            if entry.folder {
-              let _ = comma_ui::icon_node(r, ic("Folder1Icon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
-            } else {
-              let _ = file_type_icon_node(r, entry.path, size=comma_tokens::space_xl)
-            }
-            let _ = r.box(fn(w : view::View) -> Unit {
-              let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-              let _ = words_node(w, fn() { entry.path }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
-            })
-            if !entry.folder {
-              let _ = words_node(r, fn() { comma_app_state::drive_size_label(entry.size) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
-            }
-          })
-        }
-        if entries.length() > archive_rows_max {
-          let _ = words_node(ar, fn() { en_zh("\{entries.length() - archive_rows_max} more not shown", "还有 \{entries.length() - archive_rows_max} 项未显示") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+          let _ = words_node(nb, fn() { msg("file_preview_notebook_more_cells", args=[("count", (total - cells.length()).to_string())]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
         }
       })
     }

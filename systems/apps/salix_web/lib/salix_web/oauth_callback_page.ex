@@ -18,6 +18,12 @@ defmodule SalixWeb.OAuthCallbackPage do
     "slack" => "Slack"
   }
 
+  # Providers with a canonical product display name but no standalone SVG tile.
+  @provider_display_names %{
+    "feishu" => "Feishu",
+    "lark" => "Lark"
+  }
+
   # Remote MCP servers with a branded logo, matched by the resource server's
   # host (the domain or any subdomain), never by the user-chosen alias.
   # Logos are the vendors' published brand marks.
@@ -51,19 +57,28 @@ defmodule SalixWeb.OAuthCallbackPage do
            ".logos>svg{display:block;flex:none}" <>
            ".text{display:flex;flex-direction:column;gap:4px;width:100%;overflow-wrap:anywhere}" <>
            "h1{margin:0;font-size:20px;font-weight:500;line-height:30px;letter-spacing:-.2px;color:#1b1c1d}" <>
-           "p{margin:0;font-size:16px;font-weight:400;line-height:24px;letter-spacing:-.16px;color:#5b5e62}"
+           "p{margin:0;font-size:16px;font-weight:400;line-height:24px;letter-spacing:-.16px;color:#5b5e62}" <>
+           ".account{margin-top:8px;padding:10px 14px;border:1px solid #dfe0e2;border-radius:8px;" <>
+           "background:#fff;font-size:14px;line-height:20px;color:#1b1c1d}" <>
+           ".account code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#5b5e62}"
 
   @doc """
   Renders the page. `service` is a provider key or a user-chosen alias; only a
   known provider key gets its logo and product name. A non-nil `error_message`
-  renders the failure state.
+  renders the failure state. An optional `account_summary` map (`name` /
+  `open_id`) displays the connected account identity on success so the member
+  can verify the right account was linked.
   """
-  @spec render(String.t(), String.t() | nil) :: String.t()
-  def render(service, error_message \\ nil) do
+  @spec render(String.t(), String.t() | nil, map() | nil) :: String.t()
+  def render(service, error_message \\ nil, account_summary \\ nil) do
     key = service |> to_string() |> String.trim() |> String.downcase()
-    name = Map.get(@providers, key, String.trim(to_string(service)))
 
-    render_page(name, key, error_message)
+    name =
+      Map.get(@providers, key) ||
+        Map.get(@provider_display_names, key) ||
+        String.trim(to_string(service))
+
+    render_page(name, key, error_message, "Successfully connected to ", account_summary)
   end
 
   @doc """
@@ -198,11 +213,22 @@ defmodule SalixWeb.OAuthCallbackPage do
   defp slug(value),
     do: value |> String.downcase() |> String.replace(~r/[^a-z0-9]+/, "-") |> String.trim("-")
 
-  defp render_page(name, key, error_message, success \\ "Successfully connected to ") do
+  defp render_page(
+         name,
+         key,
+         error_message,
+         success \\ "Successfully connected to ",
+         account_summary \\ nil
+       ) do
     {heading, body} =
       if error_message,
         do: {"Authorization failed", error_message},
         else: {success <> name, "You can close this window now."}
+
+    account_html =
+      if is_nil(error_message),
+        do: render_account_summary(account_summary),
+        else: ""
 
     ~s(<!doctype html><html lang="en"><head><meta charset="utf-8"><title>) <>
       escape(heading) <>
@@ -212,10 +238,72 @@ defmodule SalixWeb.OAuthCallbackPage do
       logos(key, if(error_message, do: "failed", else: "arrow")) <>
       ~s(</div><div class="text"><h1>) <>
       escape(heading) <>
-      "</h1><p>" <>
+      "</h1>" <>
+      account_html <>
+      "<p>" <>
       escape(body) <>
       "</p></div></main></body></html>"
   end
+
+  defp render_account_summary(%{} = summary) do
+    name = blank_to_nil(summary["name"] || summary[:name] || summary["provider_account_name"])
+
+    open_id =
+      blank_to_nil(summary["open_id"] || summary[:open_id] || summary["provider_account_id"])
+
+    alias_name = blank_to_nil(summary["alias"] || summary[:alias])
+    workspace_name = blank_to_nil(summary["workspace_name"] || summary[:workspace_name])
+
+    account_label =
+      case {name, open_id} do
+        {nil, nil} ->
+          nil
+
+        {name, nil} ->
+          "<strong>" <> escape(name) <> "</strong>"
+
+        {nil, open_id} ->
+          "<code>" <> escape(open_id) <> "</code>"
+
+        {name, open_id} ->
+          "<strong>" <> escape(name) <> "</strong> (<code>" <> escape(open_id) <> "</code>)"
+      end
+
+    target_parts =
+      [
+        if(workspace_name, do: "workspace <strong>" <> escape(workspace_name) <> "</strong>"),
+        if(alias_name, do: "alias <code>" <> escape(alias_name) <> "</code>")
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    target_suffix =
+      case target_parts do
+        [] -> ""
+        parts -> " · " <> Enum.join(parts, " · ")
+      end
+
+    cond do
+      account_label ->
+        ~s(<p class="account">Connected account: ) <> account_label <> target_suffix <> "</p>"
+
+      target_parts != [] ->
+        ~s(<p class="account">Target: ) <> Enum.join(target_parts, " · ") <> "</p>"
+
+      true ->
+        ""
+    end
+  end
+
+  defp render_account_summary(_summary), do: ""
+
+  defp blank_to_nil(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp blank_to_nil(_value), do: nil
 
   defp logos({:mcp, nil}, link),
     do: tile("comma") <> @svgs[link] <> tile("mcp")

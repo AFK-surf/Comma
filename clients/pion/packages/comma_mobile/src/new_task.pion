@@ -190,7 +190,7 @@ pub fn new_task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : 
     m.act(comma_app_state::AppAction::CloseNewTask)
   }
   // (a page sheet the system presents: up from the foot on the drawer curve over the page dimmed, down the same way)
-  sheet_node(parent, fn() { m.new_task.get() != None }, up, fn() { m.window.get().1 }, dim=sheet_scrim, shown~, fn(s : view::View) {
+  sheet_node(parent, fn() { m.new_task.get() != None && m.new_task_for.get() == "" }, up, fn() { m.window.get().1 }, dim=sheet_scrim, shown~, fn(s : view::View) {
     let _ = s.over(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
     // (a press over the dimmed page above the sheet shuts it, as the system's sheet does)
     let _ = comma_app::plain_button(s, fn() { comma_app::msg("common_close") }, close, fn(b : view::View) {

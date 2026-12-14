@@ -72,6 +72,7 @@ pub struct Bridge {
   mut locale_offered : String
   mut user_id_seen : String
   mut guest_state_seen : (Bool, Bool, Bool)
+  mut guest_sign_up_pending_seen : Bool
   mut guest_imports_seen : Int
   mut rename_rev_seen : Int
   mut rename_error_seen : Int
@@ -89,6 +90,12 @@ pub struct Bridge {
   mut open_conv : String
   // The shown conversation's sync warning as last said (thread and kind, "" none).
   mut sync_warning_seen : String
+  // The Tasks that asked for a runtime's update, and the last answer told for each (`runtime_updates_from_core`).
+  runtime_tasks_asked : Array[String]
+  runtime_updates_seen : Map[String, Int]
+  // The core's dismissals as last told, and the Task list the runs were last read from.
+  mut panel_dismissals_seen : Int
+  mut task_runs_from : Array[comma_protocol::TaskConversation]
   mut filter_seen : Option[comma_app_state::TaskState]
   mut studio_seen : comma_app_state::Studio
   mut busy : Bool
@@ -182,7 +189,7 @@ pub struct Bridge {
   more : MoreLink
   wire : MoreWire
   // The New task window: open when last looked at, and the cloud models last given it (live.pion).
-  mut new_task_open : Bool
+  mut new_task_draft_key : String
   mut task_models_seen : Array[comma_protocol::CloudTaskModel]
   mut task_models_loading_seen : Bool
   // Quick Chat sends, live dictation tickets, and clip transcriptions (quick_chat.pion).
@@ -224,6 +231,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     locale_offered: "",
     user_id_seen: "",
     guest_state_seen: (false, false, false),
+    guest_sign_up_pending_seen: false,
     guest_imports_seen: 0,
     rename_rev_seen: 0,
     rename_error_seen: 0,
@@ -240,6 +248,10 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     verified: "",
     open_conv: "",
     sync_warning_seen: "",
+    runtime_tasks_asked: [],
+    runtime_updates_seen: Map::new(),
+    panel_dismissals_seen: -1,
+    task_runs_from: [],
     filter_seen: None,
     studio_seen: signals::untracked(fn() { m.studio.get() }),
     busy: false,
@@ -299,7 +311,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     follow: FollowLink::new(),
     more: MoreLink::new(),
     wire: MoreWire::new(),
-    new_task_open: false,
+    new_task_draft_key: "",
     task_models_seen: [],
     task_models_loading_seen: false,
     qc: QuickChatBridge::new(),
@@ -496,6 +508,8 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::WatchCreditWarning(active) => send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::WatchCreditWarning(active)))
     // (the Mac apps are the desktop host's: the others have none and never say a snapshot)
     comma_app_state::Effect::MacApps(_) => (self.shell)(e)
+    comma_app_state::Effect::Blender(comma_app_state::BlenderFx::BlenderInstallOn(ws)) => self.install_blender(ws)
+    comma_app_state::Effect::Blender(_) => (self.shell)(e)
     // (nearby and AirDrop are the desktop host's: the others have none and never say they are available)
     comma_app_state::Effect::Nearby(_) => (self.shell)(e)
     comma_app_state::Effect::QuickChat(fx) => self.quick_chat_effect(fx)
@@ -600,6 +614,12 @@ fn Bridge::push_from_core(self : Bridge) -> Unit {
     }
     None => ()
   }
+}
+
+///|
+/// Whether an account is signed in, as the bridge last saw the session.
+pub fn Bridge::signed_in(self : Bridge) -> Bool {
+  self.signed_in
 }
 
 // Signs out, as the account menu's Sign out does (`AppAction::SignOut`).
@@ -779,6 +799,11 @@ fn Bridge::from_core(self : Bridge) -> Unit {
   if gstate != self.guest_state_seen {
     self.guest_state_seen = gstate
     self.model_do(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(guest_avail, is_guest, guest_handoff))))
+  }
+  let sign_up_pending = self.ports.core.guest_sign_up_pending()
+  if sign_up_pending != self.guest_sign_up_pending_seen {
+    self.guest_sign_up_pending_seen = sign_up_pending
+    self.model_do(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestSignUpPending(sign_up_pending))))
   }
   let gimp = self.ports.core.guest_imports()
   if gimp > self.guest_imports_seen {
@@ -996,7 +1021,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
         (self.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::UnsubscribeCloudBotReminder))
       }
       self.follow.forget()
-      self.new_task_open = false
+      self.new_task_draft_key = ""
       self.task_models_seen = []
       self.task_models_loading_seen = false
       if switched {
@@ -1510,6 +1535,14 @@ fn thread_rows_of(
           continue
         }
         let at = ms_of(msg.created_at)
+        // (a Task together's line for its people, whoever's message carries it: conversationChannel.ts `memberChangeOf`)
+        match comma_protocol::member_change_of(msg) {
+          Some((status, user)) => {
+            out.push(comma_app_state::Message::{ id: msg.message_id, from: "", at_ms: at, parts: [comma_app_state::Part::MemberChange(status, user)] })
+            continue
+          }
+          None => ()
+        }
         if msg.is_effective_user() {
           let raw_text = msg.visible_text()
           let has_platform = match msg.raw.get("platform_message") {

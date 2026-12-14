@@ -490,48 +490,41 @@ export function readRichSelectionRange(
 }
 
 /**
- * Places the DOM caret at `targetOffset` in `richValue.plainText` coordinates,
- * stepping cleanly past token pills and token spacers.
+ * Resolves `targetOffset` in `richValue.plainText` coordinates to a collapsed DOM
+ * boundary inside `editor`, stepping cleanly past token pills and token spacers.
  */
-export function placeRichCaretAtPlainOffset(
+export function resolvePlainOffsetToBoundary(
   editor: HTMLElement,
   tokenMap: Map<string, AiInputRichTokenSegment>,
   targetOffset: number
-) {
-  const selection = editor.ownerDocument.getSelection();
-  if (!selection) return;
+): Range {
+  const doc = editor.ownerDocument;
   let remaining = Math.max(0, targetOffset);
-  let placed = false;
+  let resolved: Range | null = null;
 
   const setBoundary = (container: Node, offset: number) => {
-    const range = editor.ownerDocument.createRange();
+    const range = doc.createRange();
     range.setStart(container, offset);
     range.collapse(true);
-    selection.removeAllRanges();
-    selection.addRange(range);
-    placed = true;
+    resolved = range;
   };
 
   const setAfter = (node: Node) => {
-    const range = editor.ownerDocument.createRange();
+    const range = doc.createRange();
     range.setStartAfter(node);
     range.collapse(true);
-    selection.removeAllRanges();
-    selection.addRange(range);
-    placed = true;
+    resolved = range;
   };
 
   const setBefore = (node: Node) => {
-    const range = editor.ownerDocument.createRange();
+    const range = doc.createRange();
     range.setStartBefore(node);
     range.collapse(true);
-    selection.removeAllRanges();
-    selection.addRange(range);
-    placed = true;
+    resolved = range;
   };
 
   const walk = (node: Node) => {
-    if (placed) return;
+    if (resolved) return;
     if (node.nodeType === Node.TEXT_NODE) {
       const length = (node.textContent ?? "").length;
       if (remaining <= length) {
@@ -593,12 +586,67 @@ export function placeRichCaretAtPlainOffset(
     }
     for (let i = 0; i < node.childNodes.length; i += 1) {
       walk(node.childNodes[i]!);
-      if (placed) return;
+      if (resolved) return;
     }
   };
 
   walk(editor);
-  if (!placed) {
-    placeCaretAtEnd(editor);
+  if (resolved) return resolved;
+
+  const fallback = doc.createRange();
+  const trailingBreak =
+    editor.lastChild instanceof HTMLElement &&
+    editor.lastChild.dataset.aiInputTrailingBreak !== undefined
+      ? editor.lastChild
+      : null;
+  if (trailingBreak) {
+    fallback.setStartBefore(trailingBreak);
+    fallback.collapse(true);
+  } else {
+    fallback.selectNodeContents(editor);
+    fallback.collapse(false);
   }
+  return fallback;
+}
+
+/**
+ * Places the DOM caret at `targetOffset` in `richValue.plainText` coordinates,
+ * stepping cleanly past token pills and token spacers.
+ */
+export function placeRichCaretAtPlainOffset(
+  editor: HTMLElement,
+  tokenMap: Map<string, AiInputRichTokenSegment>,
+  targetOffset: number
+) {
+  const selection = editor.ownerDocument.getSelection();
+  if (!selection) return;
+  const range = resolvePlainOffsetToBoundary(editor, tokenMap, targetOffset);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+/**
+ * Deletes the `[start, end)` plain-text range from `editor` and collapses the
+ * selection to `start`.
+ */
+export function deletePlainRange(
+  editor: HTMLElement,
+  tokenMap: Map<string, AiInputRichTokenSegment>,
+  start: number,
+  end: number
+) {
+  const selection = editor.ownerDocument.getSelection();
+  if (!selection) return;
+  const from = Math.max(0, Math.min(start, end));
+  const to = Math.max(from, end);
+  const startBoundary = resolvePlainOffsetToBoundary(editor, tokenMap, from);
+  const endBoundary =
+    to === from ? startBoundary : resolvePlainOffsetToBoundary(editor, tokenMap, to);
+  const range = editor.ownerDocument.createRange();
+  range.setStart(startBoundary.startContainer, startBoundary.startOffset);
+  range.setEnd(endBoundary.startContainer, endBoundary.startOffset);
+  range.deleteContents();
+  range.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(range);
 }

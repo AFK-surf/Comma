@@ -19,8 +19,11 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
   voice binding and the real Router intake. The evaluator is scripted: it
   answers `wake` (or, once, a reply the colleague may not get). What is
   checked is what group triage does with it: it only wakes the Router or
-  keeps silent, writes nothing to the chat, and states the probation in the
-  wake-up only while there is one.
+  keeps silent, and writes nothing to the chat.
+
+  The colleague has no probation: from Day 1 to day 90 it works under the
+  same instructions, and no review is due at any time. Nobody answers it
+  in the first week, and nothing changes for it.
 
   Each checkpoint is named. A failed one does not stop the run: at the end
   the test fails with every failed checkpoint and the timeline. Set
@@ -60,12 +63,12 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
   @tz "Asia/Shanghai"
   @day 86_400_000
   @hour 3_600_000
+  # With the retired probation review, whose claims show it never fires.
   @kinds ~w(beat digest probation day1 day1_report)
   @connect "imc_lifecycle"
   # The Feishu app whose group chat group triage hears.
   @group_connect "imc_lifecycle_group"
   @group_chat "oc_support"
-  @probation_fact "Status from CFT at handoff: you are currently on probation"
 
   # Local Feishu OpenAPI stub for live audience reads (chat metadata & members).
   defmodule FeishuApiStub do
@@ -137,19 +140,6 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
     end
   end
 
-  # The chat directory finds the lead by email for the probation decision.
-  defmodule DirectoryClient do
-    use BridgeForTeams.TestSupport.CanonicalAgentClient
-    @moduledoc false
-
-    def data_policy_people(_tenant_id, _group_id, _connect_id, email) do
-      case Map.get(Process.get(:directory, %{}), email) do
-        nil -> {:ok, []}
-        id -> {:ok, [%{"id" => id, "email" => email}]}
-      end
-    end
-  end
-
   # Group triage's model call, scripted: the answer the test sets, and each
   # request kept to look at. It runs in the caller of `process_batch/2`.
   defmodule Evaluator do
@@ -161,6 +151,7 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
   end
 
   setup %{conn: conn} do
+    bind_product_group_port!()
     # Schedules live in the node-global control Postgres, which no test
     # rolls back: the schedules test files run before this one left would
     # fire as this scenario moves the clock 120 days, and wake Routers whose
@@ -224,7 +215,7 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
     t0 = now_ms()
 
     # ---- D0: hire ----
-    note("D0 hire by the org owner; lead is another member; #{@tz}; default probation")
+    note("D0 hire by the org owner; lead is another member; #{@tz}")
 
     %{"project" => %{"id" => id}} =
       owner_conn
@@ -244,8 +235,8 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
     s = %{org: org, project: project, router: router, ids: ids(project)}
 
     check(
-      "D0 beat, report and probation review scheduled",
-      MapSet.subset?(MapSet.new(~w(beat digest probation)), live_kinds(s)),
+      "D0 beat and daily review scheduled, and nothing else before Day 1",
+      live_kinds(s) == MapSet.new(~w(beat digest)),
       inspect(live_kinds(s))
     )
 
@@ -282,7 +273,6 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
     )
 
     prompt = prompt(s)
-    check("D0 prompt names the probation", prompt =~ "You are on probation", excerpt(prompt))
     check("D0 prompt names the lead", prompt =~ lead.email, excerpt(prompt))
 
     check(
@@ -292,66 +282,29 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
     )
 
     check(
-      "D0 on probation group triage hears for a colleague on probation",
-      voice(s) == {:ok, :lead},
+      "D0 group triage hears for an AI colleague",
+      voice(s) == {:ok, :operator},
       inspect(voice(s))
     )
 
     # ---- D0 -> D3: hired, no chat connected yet ----
-    # The probation counts from Day 1: until then its end is tentative.
-    check(
-      "D0 tentative probation end is the hire plus 7 days",
-      ends_ms(s) == t0 + 7 * @day,
-      inspect(ends_ms(s))
-    )
-
     note("D0 no chat is connected for three days")
     run_until(s, t0 + 3 * @day)
     check_claims(s, "D3 no Day 1 before any chat connection", "day1", 0)
-    check_claims(s, "D3 no probation review before Day 1", "probation", 0)
     ledger(s, "D3 work beat on each working day before Day 1", "beat", beat_times(t0, 3))
 
     # ---- D3: first chat connection, Day 1, the AI's own files ----
     connect_chat(s)
     greeted = now_ms()
 
-    check(
-      "D3 probation runs 7 days from Day 1",
-      ends_ms(s) == greeted + 7 * @day,
-      "#{inspect(ends_ms(s))} vs Day 1 #{greeted}"
-    )
-
-    check(
-      "D3 probation review moved to the new end",
-      match?(
-        {:ok, %{"run_at" => at}} when at == greeted + 7 * @day,
-        Schedules.get(s.ids["probation"])
-      ),
-      inspect(Schedules.get(s.ids["probation"]))
-    )
-
-    new_end = format_end(greeted + 7 * @day)
-
-    check(
-      "D3 prompt and /OPERATOR.md give the new end",
-      prompt(s) =~ new_end and file(s, "/OPERATOR.md") =~ new_end,
-      new_end <> " | " <> excerpt(prompt(s))
-    )
-
-    # ---- D3: a group chat the colleague hears, on probation ----
+    # ---- D3: a group chat the colleague hears from Day 1 ----
     hear_group_chat(s)
     heard = hear(s, "om_d3")
 
     check(
-      "D3 on probation group triage wakes the Router and writes nothing to the chat",
+      "D3 on Day 1 group triage wakes the Router and writes nothing to the chat",
       woke?(heard),
       inspect(heard)
-    )
-
-    check(
-      "D3 on probation the wake-up states the probation",
-      Enum.any?(heard.inputs, &(&1 =~ @probation_fact)),
-      inspect(heard.inputs)
     )
 
     check(
@@ -368,6 +321,11 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
         replied.inputs == [] and replied.writes == [],
       inspect(replied)
     )
+
+    # What it works under on Day 1, to compare with Day 8.
+    drain_all()
+    day1_prompt = prompt(s)
+    day1_profile = file(s, "/OPERATOR.md")
 
     run_until(s, greeted + @day)
     check_claims(s, "D4 Day 1 fired once", "day1", 1)
@@ -410,111 +368,67 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
     run_until(s, now_ms() + @hour)
     check_claims(s, "D4 replayed bootstrap does not deliver Day 1 again", "day1", 1)
 
-    # ---- D4 -> D10: the work beat, the daily review, the probation review ----
-    run_until(s, t0 + 7 * @day + @hour)
-    check_claims(s, "D7 no probation review: it counts from Day 1", "probation", 0)
+    # ---- D4 -> D12: a week with nobody answering it ----
+    # Nobody answers its Day 1 message or its plan. On Day 8 it works under
+    # the same instructions as on Day 1: nothing about its work changes with
+    # time, and a release's refresh of every colleague changes nothing.
+    # Saturday 08:00: Day 8 (Thursday) and the Friday after it have passed.
+    run_until(s, t0 + 12 * @day)
+    check_claims(s, "D12 no review is due at any time", "probation", 0)
 
-    run_until(s, greeted + 7 * @day + @hour)
-    check_claims(s, "D10 probation review fired once at its end", "probation", 1)
-
-    check(
-      "D10 probation review fired at operator_probation_ends_at, 7 days from Day 1",
-      claim_times(s, "probation") == [ends_ms(s)] and ends_ms(s) == greeted + 7 * @day,
-      inspect(claim_times(s, "probation"))
+    ledger(
+      s,
+      "D12 work beat on each working day through Day 8 and after",
+      "beat",
+      beat_times(t0, 12)
     )
 
-    note("D10 the lead extends the probation by 3 days")
-    patch_operator(lead, s, %{"probation_days" => 3})
-    extended = Repo.get!(Project, id).operator_probation_ends_at
-
-    check(
-      "D10 probation review moved to the new end",
-      match?({:ok, %{"run_at" => _}}, Schedules.get(s.ids["probation"])) and
-        elem(Schedules.get(s.ids["probation"]), 1)["run_at"] ==
-          DateTime.to_unix(extended, :millisecond),
-      inspect(Schedules.get(s.ids["probation"]))
+    ledger(
+      s,
+      "D12 daily review on each working day through Day 8 and after, Friday report included",
+      "digest",
+      digest_times(t0, 12)
     )
 
-    run_until(s, t0 + 13 * @day + 2 * @hour)
-    check_claims(s, "D13 probation review fired again after the extension", "probation", 2)
-
-    # A review that has not fired yet moves with each change and goes when
-    # the colleague is confirmed.
-    note("D13 the lead extends the probation again, twice")
-    patch_operator(lead, s, %{"probation_days" => 3})
-    run_until(s, now_ms() + @hour)
-    patch_operator(lead, s, %{"probation_days" => 5})
-    extended = Repo.get!(Project, id).operator_probation_ends_at
-
-    check(
-      "D13 a pending review moves to the new end",
-      match?({:ok, %{"run_at" => _}}, Schedules.get(s.ids["probation"])) and
-        elem(Schedules.get(s.ids["probation"]), 1)["run_at"] ==
-          DateTime.to_unix(extended, :millisecond),
-      inspect(Schedules.get(s.ids["probation"]))
-    )
-
-    run_until(s, t0 + 14 * @day + 2 * @hour)
-    note("D14 a member who is not the lead says confirm in a private chat")
-    Process.put(:directory, %{lead.email => "ou_lead"})
-    refused = decide_in_chat(s, "ou_someone", "p2p")
-
-    check(
-      "D14 only the lead decides the probation",
-      match?({:refused, _}, refused),
-      inspect(refused)
-    )
-
-    note("D14 the lead confirms the colleague in a group chat, then in a private chat")
-    in_group = decide_in_chat(s, "ou_lead", "group")
-
-    check(
-      "D14 a group chat does not decide the probation",
-      match?({:refused, _}, in_group),
-      inspect(in_group)
-    )
-
-    confirmed = decide_in_chat(s, "ou_lead", "p2p")
-
-    check(
-      "D14 the lead confirms in a private chat",
-      match?(%{"status" => "confirmed"}, confirmed),
-      inspect(confirmed)
-    )
-
+    {:ok, %{enqueued: 1}} = Operators.enqueue_prompt_refresh(org_id: org.id)
     drain_all()
 
     check(
-      "D14 probation review gone after confirmation",
-      not MapSet.member?(live_kinds(s), "probation"),
+      "D12 (Day 8) its instructions are the same as on Day 1",
+      prompt(s) == day1_prompt,
+      excerpt(prompt(s))
+    )
+
+    check(
+      "D12 (Day 8) its /OPERATOR.md is the same as on Day 1",
+      file(s, "/OPERATOR.md") == day1_profile,
+      ""
+    )
+
+    check(
+      "D12 (Day 8) its schedules are the beat and the daily review",
+      live_kinds(s) == MapSet.new(~w(beat digest)),
       inspect(live_kinds(s))
+    )
+
+    check(
+      "D12 (Day 8) group triage still hears for it as on Day 1",
+      voice(s) == {:ok, :operator},
+      inspect(voice(s))
     )
 
     reports = "# Reports\n\n## 2027-01-15\n1. 42 tickets. 2. Refund mails. 3. Need FAQ access.\n"
     :ok = write(s, "/REPORTS.md", reports)
     note("D14 the AI keeps its weekly reports in /REPORTS.md")
 
-    prompt = prompt(s)
-
-    check(
-      "D14 prompt says confirmed",
-      prompt =~ "You are confirmed in this role" and not (prompt =~ "You are on probation"),
-      excerpt(prompt)
-    )
-
     heard = hear(s, "om_d14")
-
-    check(
-      "D14 once confirmed group triage wakes the Router, with no probation fact",
-      woke?(heard) and not Enum.any?(heard.inputs, &(&1 =~ @probation_fact)),
-      inspect(heard)
-    )
+    check("D14 group triage wakes the Router", woke?(heard), inspect(heard))
 
     mixed_internal = hear(s, "om_d14_mixed_internal", %{"kind" => "wake"}, true, false)
 
     check(
       "D14 in a mixed group (external: true) an internal colleague still wakes the Router",
-      woke?(mixed_internal) and not Enum.any?(mixed_internal.inputs, &(&1 =~ @probation_fact)),
+      woke?(mixed_internal),
       inspect(mixed_internal)
     )
 
@@ -586,7 +500,7 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
 
     check(
       "D52 resumed group triage wakes the Router again",
-      woke?(resumed) and not Enum.any?(resumed.inputs, &(&1 =~ @probation_fact)),
+      woke?(resumed),
       inspect(resumed)
     )
 
@@ -673,7 +587,7 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
       inspect(Enum.map(Process.get(:loud, []), fn {at, keys} -> {fmt(at), keys} end))
     )
 
-    check_claims(s, "D90 probation review fired twice in all (D10, D13)", "probation", 2)
+    check_claims(s, "D90 no review fired in 90 days", "probation", 0)
     check("D90 the AI's plan, memory and skill unchanged", learned(s) == learned, "")
 
     # ---- Leave: archive with changes still queued ----
@@ -1003,8 +917,7 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
 
   # ---- the colleague ----
 
-  # The colleague's first usable chat connection: Day 1 starts here, and so
-  # does the probation.
+  # The colleague's first usable chat connection: Day 1 starts here.
   defp connect_chat(s) do
     note("D3 a Slack install completes: the first chat connection")
 
@@ -1297,45 +1210,6 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
     )
   end
 
-  # The lead's word in a chat, as the Router's probation tool receives it.
-  defp decide_in_chat(s, open_id, chat_type) do
-    origin = %{
-      "provider" => "feishu",
-      "source_actor_type" => "provider_user",
-      "source_message_id" => "om_decide",
-      "principal_ref" => %{"connect_id" => @connect, "subject_id" => open_id},
-      "provider_context" => %{
-        "connect_id" => @connect,
-        "chat_id" => "oc_#{chat_type}",
-        "chat_type" => chat_type,
-        "message_id" => "om_decide"
-      }
-    }
-
-    ctx = %{
-      role: "router",
-      agent_id: s.router.salix_agent_id,
-      tenant_id: s.org.salix_tenant_id,
-      group_id: s.project.salix_group_id,
-      source_message_ids: ["om_decide"],
-      trusted_origin: origin,
-      trusted_origins: [origin]
-    }
-
-    previous = SystemsRuntime.get_env(:bridge_for_teams_core, :salix_client)
-    SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, DirectoryClient)
-
-    try do
-      Jason.decode!(SalixAgent.Tools.OperatorProbation.decide(%{"decision" => "confirm"}, ctx))
-    rescue
-      error -> {:refused, Exception.message(error)}
-    after
-      if previous,
-        do: SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, previous),
-        else: SystemsRuntime.delete_env(:bridge_for_teams_core, :salix_client)
-    end
-  end
-
   defp ids(project), do: Map.new(@kinds, &{&1, Operators.schedule_id(project, &1)})
 
   defp router(project),
@@ -1356,19 +1230,6 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
 
   defp dispatch_times(s, kind),
     do: for(c <- claims(s, kind), c["disposition"] == "dispatch", do: c["scheduled_for_ms"])
-
-  defp ends_ms(s) do
-    case Repo.get!(Project, s.project.id).operator_probation_ends_at do
-      nil -> nil
-      at -> DateTime.to_unix(at, :millisecond)
-    end
-  end
-
-  # How the prompt and `/OPERATOR.md` write the planned end.
-  defp format_end(ms),
-    do: ms |> DateTime.from_unix!(:millisecond) |> Calendar.strftime("%Y-%m-%d %H:%M UTC")
-
-  defp claim_times(s, kind), do: Enum.map(claims(s, kind), & &1["scheduled_for_ms"])
 
   defp check_claims(s, name, kind, count) do
     times = dispatch_times(s, kind)

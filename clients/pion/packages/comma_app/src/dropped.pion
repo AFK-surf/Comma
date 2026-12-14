@@ -1,0 +1,142 @@
+// Files let go on the window from outside, read by the host (`ui::Pick`), as every drop target takes them: the Task,
+// New task, Inbox and Chat Sidebar surfaces here (`drop_on_surface`), and the window's own root in the browser
+// (`comma_web`) and on the desktop (`comma_host`). One rule for all: the drop's place (workspace, account and the
+// workspace's generation, which a switch or a sign-out moves on, so a way back to the same one is no match) is kept as
+// it is let go, and a Drive drop's folder (space and path) with it; the files are let go unsent if it changed, or the
+// surface that took them is gone, while they were read; a file the host held instead of reading it whole
+// (`Picked.held > 0`: over the drop's read limit) is let go (`hostapi::picked_release`), never sent empty, and said
+// too large.
+
+import "comma_app_state"
+import "hostapi"
+import "signals"
+import "ui"
+
+///|
+/// Where a drop was let go: the workspace, account and the workspace's generation then (`workspace_gen`: moved on by a
+/// switch of workspace and by a sign-out), and Drive's folder where it went to Drive.
+pub struct DropPlace {
+  workspace : String
+  account : String
+  workspace_gen : Int
+  drive : Option[(String, Array[String])]
+}
+
+///|
+/// The drop's place now (called as it is let go).
+pub fn drop_place(m : comma_app_state::AppModel) -> DropPlace {
+  DropPlace::{
+    workspace: signals::untracked(fn() { m.ui.workspace_id.get() }),
+    account: signals::untracked(fn() { m.account.get().email }),
+    workspace_gen: signals::untracked(fn() { m.ui.workspace_gen.get() }),
+    drive: None,
+  }
+}
+
+///|
+/// The drop's place now, going to Drive's folder shown now (called as it is let go).
+pub fn drop_place_in_drive(m : comma_app_state::AppModel) -> DropPlace {
+  let at = signals::untracked(fn() { m.drive.get() })
+  DropPlace::{ ..drop_place(m), drive: Some((at.space, at.path)) }
+}
+
+///|
+/// Whether a drop let go at `p` may still be taken: signed in, in the same workspace and account.
+pub fn drop_place_kept(m : comma_app_state::AppModel, p : DropPlace) -> Bool {
+  if signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Login {
+    return false
+  }
+  let here = drop_place(m)
+  if p.workspace_gen != here.workspace_gen {
+    return false
+  }
+  if !((p.workspace == "" || p.workspace == here.workspace) && (p.account == "" || p.account == here.account)) {
+    return false
+  }
+  match p.drive {
+    // (Drive's folder: still the one shown, and still one that takes files)
+    Some((space, path)) => {
+      let at = signals::untracked(fn() { m.drive.get() })
+      at.space == space && at.path == path && drive_takes_drops(m)
+    }
+    None => true
+  }
+}
+
+///|
+/// The files of a drop to send (their names and bytes): a folder's own entry (named with a "/" at its end) left out,
+/// at most `most`; each file the host held let go, never sent empty. With the name of the first held one ("" none).
+pub fn dropped_files(picked : Array[hostapi::Picked], most~ : Int = 2147483647) -> (Array[(String, Bytes)], String) {
+  let out : Array[(String, Bytes)] = []
+  let mut too_large = ""
+  for p in picked {
+    if p.held > 0 {
+      hostapi::picked_release(p.held)
+      if too_large == "" {
+        too_large = p.name
+      }
+    } else if !p.name.ends_with("/") && out.length() < most {
+      out.push((p.name, p.bytes))
+    }
+  }
+  (out, too_large)
+}
+
+///|
+/// A drop let go unsent: each file the host held for it let go.
+pub fn let_go_dropped(picked : Array[hostapi::Picked]) -> Unit {
+  for p in picked {
+    if p.held > 0 {
+      hostapi::picked_release(p.held)
+    }
+  }
+}
+
+///|
+/// A drop whose surface is gone before it was read: once read, what the host held for it let go, nothing sent.
+pub fn let_go_when_read(pick : ui::Pick) -> Unit {
+  match signals::untracked(fn() { pick.files() }) {
+    Some(got) => {
+      let_go_dropped(got)
+      return
+    }
+    None => ()
+  }
+  let hook = signals::ref_new(0)
+  hook.v = ui::on_before_frame(fn() {
+    match signals::untracked(fn() { pick.files() }) {
+      Some(got) => {
+        ui::remove_before_frame(hook.v)
+        let_go_dropped(got)
+      }
+      None => ui::wake_after(30.0)
+    }
+  })
+  ui::wake_after(30.0)
+}
+
+///|
+/// Tells the person file `name` of their drop was too large to send ("" nothing).
+pub fn tell_dropped_too_large(m : comma_app_state::AppModel, name : String) -> Unit {
+  if name == "" {
+    return
+  }
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+    msg("file_download_too_large_description", args=[("fileName", name)]),
+    "",
+    comma_app_state::NoticeTone::NoticeFailed,
+  )))
+}
+
+///|
+/// A read drop let go at `place` taken: nothing if its place changed (what the host held let go); else the files to
+/// send (at most `most`), a held one said too large.
+pub fn take_dropped(m : comma_app_state::AppModel, place : DropPlace, picked : Array[hostapi::Picked], most~ : Int = 2147483647) -> Array[(String, Bytes)] {
+  if !drop_place_kept(m, place) {
+    let_go_dropped(picked)
+    return []
+  }
+  let (files, too_large) = dropped_files(picked, most~)
+  tell_dropped_too_large(m, too_large)
+  files
+}

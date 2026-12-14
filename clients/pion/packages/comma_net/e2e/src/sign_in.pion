@@ -1,0 +1,334 @@
+// The desktop's loopback sign-ins over real sockets on 127.0.0.1 (comma_net sign_in_host.pion under comma_core's
+// sign_in_loopback.pion): the core (on its offline FakeHost for the Comma API) and the native host's listener, a
+// browser that comes back to it, and TokenDance's key exchange against a stand-in that checks the PKCE pair:
+// - a plan's pages: a stranger's state is shown the invalid page and waited past, the right one received (the app
+//   brought to the front), a denial denied; a path not the return's not found;
+// - a port another app holds is `authorization_port_in_use`; a sign-in closed frees its port at once, so the next
+//   listens there; a return waiting when it closes is shown the invalid page;
+// - TokenDance: its key exchanged once (the stand-in sees the verifier of the challenge sent), never in the view, its
+//   chat models saved; an answer over 16 KiB is refused.
+
+import "comma_core"
+import "comma_net"
+import "comma_store"
+
+struct LbStandIn {
+  fd : Int
+  port : Int
+  // What the exchange answers (its body), and the bodies it was sent.
+  answer : Mutex[Array[String]]
+  bodies : Mutex[Array[String]]
+  stop : AtomicInt
+}
+
+fn lb_events(got : Channel[comma_net::NetEvent], seen : Array[comma_net::NetEvent], ok : (comma_net::NetEvent) -> Bool, ms : Int) -> Option[comma_net::NetEvent] {
+  for e in seen {
+    if ok(e) {
+      return Some(e)
+    }
+  }
+  let mut left = ms
+  while left > 0 {
+    match got.recv_timeout(50L) {
+      Ok(Some(e)) => {
+        seen.push(e)
+        if ok(e) {
+          return Some(e)
+        }
+      }
+      Ok(None) => return None
+      Err(_) => left = left - 50
+    }
+  }
+  None
+}
+
+// (a browser's GET of `target` at the listener, its whole answer once the host answers it)
+fn lb_browse(w : World, port : Int, target : String) -> String {
+  let c = tcp_connect(w, "127.0.0.1", port)
+  if c < 0 {
+    return ""
+  }
+  let _ = tcp_write(w, c, "GET " + target + " HTTP/1.1\r\nHost: localhost:" + port.to_string() + "\r\nAccept: text/html\r\n\r\n")
+  let page = read_all(w, c)
+  tcp_close(w, c)
+  page
+}
+
+// (what the listener answers to these exact bytes)
+fn lb_raw(w : World, port : Int, raw : String) -> String {
+  let c = tcp_connect(w, "127.0.0.1", port)
+  if c < 0 {
+    return ""
+  }
+  let _ = tcp_write(w, c, raw)
+  let page = read_all(w, c)
+  tcp_close(w, c)
+  page
+}
+
+fn lb_serve_stand_in(w : World, t : LbStandIn, c : Int) -> Unit {
+  let head = read_head(w, c)
+  let len = header_of(head, "content-length").to_int().unwrap_or(0)
+  let body = StringBuilder::new()
+  while body.to_string().length() < len {
+    let got = tcp_read(w, c, len - body.to_string().length())
+    if got.length() == 0 {
+      break
+    }
+    body.write_string(got)
+  }
+  t.bodies.with_lock(fn(xs : Array[String]) -> Unit { xs.push(head.split("\r\n")[0] + "\n" + body.to_string()) })
+  let mut answer = ""
+  t.answer.with_lock(fn(a : Array[String]) -> Unit { answer = a[0] })
+  let _ = tcp_write(w, c, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: " + answer.to_bytes().length().to_string() + "\r\nconnection: close\r\n\r\n" + answer)
+  tcp_close(w, c)
+}
+
+// (the core signed in on its offline host, Model & API read)
+fn lb_core() -> comma_core::FakeHost {
+  let h = comma_core::FakeHost::new(comma_core::test_host_info())
+  h.seed_credential("tok_lb", "sess_lb", "u1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_lb\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"}]}")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("models")))
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[],\"next\":\"\"}")
+  h
+}
+
+pub fn sign_in_checks(world : World, failures : Array[String]) -> Unit {
+  io_println("sign-in loopback: the core's listener over 127.0.0.1, a browser coming back, TokenDance's exchange")
+  let sfd = tcp_listen(world, "127.0.0.1", 0)
+  let none : Array[String] = []
+  let t = LbStandIn::{ fd: sfd, port: tcp_local_port(world, sfd), answer: Mutex::new(["{\"key\":\"td-e2e-secret\"}"]), bodies: Mutex::new(none), stop: AtomicInt::new(0) }
+  let calls : Channel[comma_net::NetEvent] = Channel::new(0)
+  let got : Channel[comma_net::NetEvent] = Channel::new(0)
+  let seen : Array[comma_net::NetEvent] = []
+  let call = fn(c : comma_net::HostCall) { calls.send(comma_net::NetEvent::Call(c)) }
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while t.stop.load() == 0 {
+        let c = tcp_accept(world, t.fd)
+        if c < 0 || t.stop.load() != 0 {
+          if c >= 0 {
+            tcp_close(world, c)
+          }
+          break
+        }
+        spawn(s, fn() -> Unit { lb_serve_stand_in(world, t, c) })
+      }
+    })
+    spawn(s, fn() -> Unit {
+      let host = comma_net::NetHost::new(calls, comma_net::MemorySecretStore::new(), comma_store::MemoryStore::new())
+      host.set_provider_fixture(comma_net::Origin::{ scheme: "http", host: "127.0.0.1", port: t.port })
+      host.run(world, fn(ev : comma_net::NetEvent) -> Bool {
+        got.send(ev)
+        true
+      })
+    })
+    let opened = fn(id : Int) -> Option[(Int, String, String, String)] {
+      match lb_events(got, seen, fn(e : comma_net::NetEvent) { match e { comma_net::NetEvent::LoopbackOpened(i, _, _, _, _) | comma_net::NetEvent::LoopbackRefused(i, _) => i == id; _ => false } }, 3000) {
+        Some(comma_net::NetEvent::LoopbackOpened(_, port, v, ch, st)) => Some((port, v, ch, st))
+        _ => None
+      }
+    }
+    let refused = fn(id : Int) -> String {
+      match lb_events(got, seen, fn(e : comma_net::NetEvent) { match e { comma_net::NetEvent::LoopbackRefused(i, _) => i == id; _ => false } }, 3000) {
+        Some(comma_net::NetEvent::LoopbackRefused(_, why)) => why
+        _ => ""
+      }
+    }
+    let visit = fn(id : Int, n : Int) -> String {
+      match lb_events(got, seen, fn(e : comma_net::NetEvent) { match e { comma_net::NetEvent::LoopbackVisit(i, v, _, _) => i == id && v == n; _ => false } }, 3000) {
+        Some(comma_net::NetEvent::LoopbackVisit(_, _, target, _)) => target
+        _ => ""
+      }
+    }
+    let fronted = fn() -> Int {
+      // (everything said in the next 300 ms taken in, so a later one is counted too)
+      let mut left = 300
+      while left > 0 {
+        match got.recv_timeout(50L) {
+          Ok(Some(e)) => seen.push(e)
+          Ok(None) => left = 0
+          Err(_) => left = left - 50
+        }
+      }
+      let mut n = 0
+      for e in seen {
+        if e is comma_net::NetEvent::ReturnToApp {
+          n = n + 1
+        }
+      }
+      n
+    }
+    // 1. A plan's listener at a port: a stranger's state waited past, a stray path not found, the right one received.
+    call(comma_net::HostCall::LoopbackListen(9001, 0, "/auth/callback", "subscription", "comma-dev"))
+    match opened(9001) {
+      Some((port, verifier, challenge, state)) => {
+        check(world, port > 0 && verifier.length() == 43 && challenge == comma_net::pkce_challenge(verifier) && state.length() == 43, "a listener on 127.0.0.1, with a PKCE pair and a state of the system's randomness", failures)
+        // (a browser's idle preconnect: it sends nothing, and holds no one up)
+        let idle = tcp_connect(world, "127.0.0.1", port)
+        let stray = lb_browse(world, port, "/favicon.ico")
+        let bad_host = lb_raw(world, port, "GET /auth/callback?code=x&state=" + state + " HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+        let two_hosts = lb_raw(world, port, "GET /auth/callback?code=x&state=" + state + " HTTP/1.1\r\nHost: localhost:" + port.to_string() + "\r\nHost: evil.example\r\n\r\n")
+        let garbage = lb_raw(world, port, "NOT A REQUEST\r\n\r\n")
+        check(world, bad_host.starts_with("HTTP/1.1 404") && two_hosts.starts_with("HTTP/1.1 400") && garbage.starts_with("HTTP/1.1 400"), "another Host is not found; two Hosts or a malformed head are invalid at once, while an idle connection stays open", failures)
+        check(world, stray.starts_with("HTTP/1.1 404") && stray.contains("Page not found") && !stray.contains("id=\"comma-return\""), "a stray path: not found, no way back", failures)
+        let pages : Mutex[Array[String]] = Mutex::new([])
+        spawn(s, fn() -> Unit {
+          let p = lb_browse(world, port, "/auth/callback?code=c0&state=stranger")
+          pages.with_lock(fn(xs : Array[String]) -> Unit { xs.push(p) })
+        })
+        let first = visit(9001, 1)
+        call(comma_net::HostCall::LoopbackReply(9001, 1, "invalid"))
+        let _ = ph_wait(world, fn() { let mut n = 0; pages.with_lock(fn(xs : Array[String]) -> Unit { n = xs.length() }); n == 1 }, 3000)
+        spawn(s, fn() -> Unit {
+          let p = lb_browse(world, port, "/auth/callback?code=c1&state=" + state)
+          pages.with_lock(fn(xs : Array[String]) -> Unit { xs.push(p) })
+        })
+        let second = visit(9001, 2)
+        call(comma_net::HostCall::LoopbackReply(9001, 2, "received"))
+        let _ = ph_wait(world, fn() { let mut n = 0; pages.with_lock(fn(xs : Array[String]) -> Unit { n = xs.length() }); n == 2 }, 3000)
+        let shown : Array[String] = []
+        pages.with_lock(fn(xs : Array[String]) -> Unit {
+          shown.clear()
+          for x in xs {
+            shown.push(x)
+          }
+        })
+        check(world, first == "/auth/callback?code=c0&state=stranger" && second.contains("state=" + state), "each return told the core, in its turn", failures)
+        check(world, shown.length() == 2 && shown[0].starts_with("HTTP/1.1 400") && shown[0].contains("This link is no longer valid") && shown[0].contains("content-security-policy: default-src 'none'"), "a stranger's state: the invalid page, under the strict policy", failures)
+        check(world, shown.length() == 2 && shown[1].starts_with("HTTP/1.1 200") && shown[1].contains("Authorization received") && shown[1].contains("href=\"comma-dev://authorization/return\"") && shown[1].contains("data-auto-close=\"true\""), "received: Return to Comma, closing itself", failures)
+        check(world, fronted() == 1, "received brings the app to the front, invalid does not", failures)
+        spawn(s, fn() -> Unit {
+          let p = lb_browse(world, port, "/auth/callback?error=access_denied&state=" + state)
+          pages.with_lock(fn(xs : Array[String]) -> Unit { xs.push(p) })
+        })
+        let _ = visit(9001, 3)
+        call(comma_net::HostCall::LoopbackReply(9001, 3, "denied"))
+        let _ = ph_wait(world, fn() { let mut n = 0; pages.with_lock(fn(xs : Array[String]) -> Unit { n = xs.length() }); n == 3 }, 3000)
+        check(world, fronted() == 2, "denied brings the app to the front too", failures)
+        if idle >= 0 {
+          tcp_close(world, idle)
+        }
+        // 2. Closed: the port is free at once and the same port listens again (a sign-in replacing another).
+        call(comma_net::HostCall::LoopbackClose(9001))
+        call(comma_net::HostCall::LoopbackListen(9002, port, "/auth/callback", "subscription", "comma-dev"))
+        check(world, opened(9002) is Some(_), "closed, its port listens again at once", failures)
+        // 3. Another app holds the port: said; the held one keeps it.
+        call(comma_net::HostCall::LoopbackListen(9003, port, "/auth/callback", "subscription", "comma-dev"))
+        check(world, refused(9003) == "authorization_port_in_use", "a port in use is authorization_port_in_use", failures)
+        // 4. A return waiting when its sign-in ends: the invalid page; denied fronts the app.
+        spawn(s, fn() -> Unit {
+          let p = lb_browse(world, port, "/auth/callback?error=access_denied&state=x")
+          pages.with_lock(fn(xs : Array[String]) -> Unit { xs.push(p) })
+        })
+        let _ = visit(9002, 1)
+        call(comma_net::HostCall::LoopbackClose(9002))
+        let _ = ph_wait(world, fn() { let mut n = 0; pages.with_lock(fn(xs : Array[String]) -> Unit { n = xs.length() }); n == 4 }, 3000)
+        pages.with_lock(fn(xs : Array[String]) -> Unit {
+          shown.clear()
+          for x in xs {
+            shown.push(x)
+          }
+        })
+        check(world, shown.length() == 4 && shown[3].starts_with("HTTP/1.1 400") && shown[3].contains("This link is no longer valid") && port_closed(world, port), "closed with a return waiting: shown the invalid page, the port let go", failures)
+      }
+      None => check(world, false, "the plan's listener opened", failures)
+    }
+    // 5. TokenDance through the core: its page, the browser's return, the key exchanged with the PKCE pair.
+    let run_token_dance = fn(answer : String) -> (comma_core::FakeHost, Array[comma_net::NetEvent]) {
+      t.answer.with_lock(fn(a : Array[String]) -> Unit { a[0] = answer })
+      let h = lb_core()
+      // (each run's core numbers its sign-ins from the start again: what the last run saw is put away)
+      seen.clear()
+      h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::TokenDanceConnect("TokenDance")))
+      let l = h.loop_listens[h.loop_listens.length() - 1]
+      call(comma_net::HostCall::LoopbackListen(l.0, l.1, l.2, l.3, "comma-dev"))
+      match opened(l.0) {
+        Some(o) => h.loopback_opened(l.0, Ok(o))
+        None => return (h, [])
+      }
+      let page = h.browsers[h.browsers.length() - 1]
+      let back = comma_core::query_all(page, "callback_url")
+      // (`http://127.0.0.1:<port>/callback?state=...`)
+      let rest = back[0].slice("http://127.0.0.1:".length(), back[0].length())
+      let port = rest.slice(0, rest.index_of("/")).to_int().unwrap_or(0)
+      let pages : Mutex[Array[String]] = Mutex::new([])
+      // (TokenDance sends the browser back with its code after the state it was given)
+      let returned = back[0].slice(back[0].index_of("/callback"), back[0].length()) + "&code=td_code"
+      spawn(s, fn() -> Unit {
+        let p = lb_browse(world, port, returned)
+        pages.with_lock(fn(xs : Array[String]) -> Unit { xs.push(p) })
+      })
+      let target = visit(l.0, 1)
+      h.loopback_visit(l.0, 1, target)
+      for r in h.loop_replies {
+        call(comma_net::HostCall::LoopbackReply(r.0, r.1, r.2))
+      }
+      for c in h.loop_closes {
+        call(comma_net::HostCall::LoopbackClose(c))
+      }
+      match h.find("POST", comma_core::TOKENDANCE + "/portal/api/v1/auth/keys") {
+        Some(r) => {
+          call(comma_net::HostCall::ProviderFetch(r.id, r.req.path, r.req.headers.to_imm(), r.req.body.unwrap_or(""), comma_core::TOKENDANCE_ANSWER_MAX))
+          match lb_events(got, seen, fn(e : comma_net::NetEvent) { match e { comma_net::NetEvent::Http(i, _, _, _) | comma_net::NetEvent::HttpFailed(i, _) => i == r.id; _ => false } }, 5000) {
+            Some(comma_net::NetEvent::Http(_, status, _, body)) => { let _ = h.respond("POST", r.req.path, status, body) }
+            Some(comma_net::NetEvent::HttpFailed(_, why)) => { let _ = h.fail("POST", r.req.path, why) }
+            _ => ()
+          }
+        }
+        None => ()
+      }
+      let _ = ph_wait(world, fn() { let mut n = 0; pages.with_lock(fn(xs : Array[String]) -> Unit { n = xs.length() }); n == 1 }, 3000)
+      let mine : Array[comma_net::NetEvent] = []
+      for e in seen {
+        mine.push(e)
+      }
+      (h, mine)
+    }
+    let (h, evs) = run_token_dance("{\"key\":\"td-e2e-secret\"}")
+    let mut sent = ""
+    t.bodies.with_lock(fn(xs : Array[String]) -> Unit { if xs.length() > 0 { sent = xs[xs.length() - 1] } })
+    let mut verifier = "?"
+    for e in evs {
+      match e {
+        comma_net::NetEvent::LoopbackOpened(_, _, v, _, _) => verifier = v
+        _ => ()
+      }
+    }
+    check(world, sent.starts_with("POST /portal/api/v1/auth/keys ") && sent.contains("\"code\":\"td_code\"") && sent.contains("\"code_verifier\":\"" + verifier + "\"") && h.browsers[0].contains("code_challenge=" + comma_net::pkce_challenge(verifier)), "the exchange sends the code and the verifier of the challenge the page carried", failures)
+    let disc = match h.find("POST", "/v1/comma/workspaces/ws_1/model-discovery") { Some(r) => r.req.body.unwrap_or(""); None => "" }
+    check(world, disc.contains("\"api_key\":\"td-e2e-secret\""), "the key goes on to list TokenDance's models", failures)
+    let _ = h.respond("POST", "/v1/comma/workspaces/ws_1/model-discovery", 200, "{\"data\":[{\"id\":\"td-chat\",\"supported_protocols\":[\"chat_completions\"]}]}")
+    let _ = h.respond("POST", "/v1/comma/workspaces/ws_1/subscription-accounts", 201, "{\"id\":\"pf_td\",\"name\":\"TokenDance\",\"credential_kind\":\"provider_api_key\",\"source\":\"custom\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\"}")
+    let x = h.core.extra()
+    let mut leaked = (x.token_dance + x.sign_in_error).contains("td-e2e-secret")
+    for e in evs {
+      match e {
+        comma_net::NetEvent::Http(_, _, _, _) => ()
+        comma_net::NetEvent::LoopbackVisit(_, _, target, _) => if target.contains("td-e2e-secret") { leaked = true }
+        _ => ()
+      }
+    }
+    check(world, x.token_dance == "" && x.profiles.length() == 1 && !leaked, "saved as one profile; the key in no view and no other event", failures)
+    // 6. An answer past 16 KiB is refused, the sign-in failed.
+    let big = StringBuilder::new()
+    big.write_string("{\"key\":\"")
+    for _ in 0..<17000 {
+      big.write_string("k")
+    }
+    big.write_string("\"}")
+    let (h2, _) = run_token_dance(big.to_string())
+    check(world, h2.core.extra().token_dance == "authorization_failed" && !h2.has_request("POST", "/v1/comma/workspaces/ws_1/model-discovery"), "an exchange's answer over 16 KiB: refused, nothing listed", failures)
+    calls.send(comma_net::NetEvent::Quit)
+    t.stop.store(1)
+    let wake = tcp_connect(world, "127.0.0.1", t.port)
+    if wake >= 0 {
+      tcp_close(world, wake)
+    }
+    tcp_close(world, t.fd)
+  })
+}

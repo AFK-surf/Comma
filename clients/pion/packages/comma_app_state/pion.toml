@@ -8,6 +8,8 @@ license = "UNLICENSED"
 [dependencies]
 signals = { workspace = true }
 comma_tokens = { workspace = true }
+# (a workspace's kind and grants: the one place its string is read)
+comma_workspace = { workspace = true }
 dmath = { workspace = true }
-json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
-url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.3", subdir = "packages/url" }
+json = { workspace = true }
+url = { workspace = true }

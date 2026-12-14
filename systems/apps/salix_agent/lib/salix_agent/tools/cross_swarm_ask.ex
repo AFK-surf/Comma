@@ -163,7 +163,7 @@ defmodule SalixAgent.Tools.CrossSwarmAsk do
       "#{tool} is only for people on this Swarm's inbound whitelist: someone in this turn is not on it"
 
   @doc false
-  # The one person's message a tool acts for (also `SalixAgent.Tools.OperatorProbation`).
+  # The one person's message a tool acts for.
   def pick(_tool, [{_id, principal, origin}], ""), do: {principal, origin}
 
   def pick(tool, people, "") do

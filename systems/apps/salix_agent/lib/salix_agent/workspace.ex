@@ -55,7 +55,11 @@ defmodule SalixAgent.Workspace do
   @doc """
   Write `body` to `path`. With `if_none_match: true` the write only creates:
   when `path` exists at commit it answers `{:error, :destination_exists}` and
-  leaves the file as it is.
+  leaves the file as it is. A replace only of a known version is
+  `replace_if_hash/5`. A conditional write that must be checked each time it
+  is sent passes its own `idempotency_key` per request: without one, a write
+  with the same body and condition as one committed earlier is taken as that
+  one.
   """
   def write(agent_id, raw_path, body, opts \\ []) when is_binary(body) and is_list(opts) do
     path = normalize_path(raw_path)
@@ -75,12 +79,52 @@ defmodule SalixAgent.Workspace do
          {:ok, result} <-
            SalixAgent.AgentActor.commit_workspace_operation(
              agent_id,
-             operation_id("vfs:put", agent_id, path, opts, [event["hash"], event["size"]]),
+             operation_id("vfs:put", agent_id, path, opts, write_fingerprint(event, opts)),
              file,
              [event],
              storage_auth_opts(opts, "storage_write")
            ) do
       {:ok, result}
+    end
+  end
+
+  @doc """
+  Replace `path` with `body` only while its content still has the SHA-256
+  `expected_hash` (lowercase hex): `{:error, :hash_mismatch}` when it is
+  another version at commit, or none. Its commit goes to the owner through
+  `AgentActor.commit_conditional_workspace_operation/6`: an owner of an
+  older release, which would not check the hash, refuses it
+  (`{:error, :unavailable}`); so does this function's absence on an older
+  entry node, for the caller. Pass an `idempotency_key` per request.
+  """
+  def replace_if_hash(agent_id, raw_path, body, expected_hash, opts \\ [])
+      when is_binary(body) and is_binary(expected_hash) and expected_hash != "" and
+             is_list(opts) do
+    path = normalize_path(raw_path)
+    opts = Keyword.put(opts, :if_match_hash, expected_hash)
+
+    with {:ok, _agent} <- Control.get(agent_id),
+         :ok <- validate_mutable_path(path),
+         {:ok, opts} <-
+           authorize_storage_write(
+             agent_id,
+             [%{"type" => "vfs_write", "path" => path}],
+             opts,
+             "storage_write"
+           ),
+         {:ok, event} <- AgentWorkspace.prepare_write(agent_id, path, body),
+         event = put_create_only(event, opts),
+         file = file_json(path, event) do
+      case SalixAgent.AgentActor.commit_conditional_workspace_operation(
+             agent_id,
+             operation_id("vfs:put", agent_id, path, opts, write_fingerprint(event, opts)),
+             file,
+             [event],
+             storage_auth_opts(opts, "storage_write")
+           ) do
+        {:error, :session_owner_outdated} -> {:error, :unavailable}
+        other -> other
+      end
     end
   end
 
@@ -502,9 +546,25 @@ defmodule SalixAgent.Workspace do
 
   # The commit checks it against the manifest it writes (`AgentWorkspace`).
   defp put_create_only(event, opts) do
-    if Keyword.get(opts, :if_none_match) == true,
-      do: Map.put(event, "if_none_match", true),
-      else: event
+    cond do
+      Keyword.get(opts, :if_none_match) == true ->
+        Map.put(event, "if_none_match", true)
+
+      is_binary(Keyword.get(opts, :if_match_hash)) ->
+        Map.put(event, "if_match_hash", Keyword.fetch!(opts, :if_match_hash))
+
+      true ->
+        event
+    end
+  end
+
+  # A conditional replace is its own operation per base, so a retry of the
+  # same body over a newer version is checked again, not taken as done.
+  defp write_fingerprint(event, opts) do
+    case Keyword.get(opts, :if_match_hash) do
+      base when is_binary(base) -> [event["hash"], event["size"], base]
+      _none -> [event["hash"], event["size"]]
+    end
   end
 
   defp storage_auth_opts(opts, entrypoint) do

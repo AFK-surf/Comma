@@ -369,7 +369,11 @@ export type UtilitySessionCall =
   | { op: "updateDownload"; input: AppRelease }
   | { op: "updateApply"; input: AppRelease }
   | { op: "chatPick"; input: ChatPickRequest }
-  | { op: "saveDownload"; input: { fileName: string; content: Uint8Array } }
+  | {
+      op: "saveDownload";
+      input: { fileName: string; content: Uint8Array; relativeDir?: string };
+    }
+  | { op: "allocateDownloadDir"; input: { folderName: string } }
   | { op: "saveOpen"; input: { fileName: string } }
   | { op: "saveWrite"; input: { id: number; bytes: Uint8Array } }
   | { op: "saveClose"; input: { id: number; keep: boolean } }
@@ -402,6 +406,7 @@ export type UtilitySessionAnswer = {
   updateApply: boolean;
   chatPick: ChatPickAnswer;
   saveDownload: { downloadRef: string; fileName: string } | null;
+  allocateDownloadDir: { downloadRef: string; dirName: string } | null;
   saveOpen: { id: number };
   saveWrite: null;
   saveClose: { downloadRef: string; fileName: string } | null;

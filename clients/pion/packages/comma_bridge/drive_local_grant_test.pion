@@ -112,7 +112,7 @@ fn ldg_why(b : Bridge) -> String {
 
 fn ldg_node_said(b : Bridge) -> Unit {
   let mine = comma_app_state::DriveSpace::{ id: "s-mine", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }
-  let note = comma_app_state::DriveFile::{ id: "local:s-mine:notes.md", space: "s-mine", path: [], name: "notes.md", folder: false, size: 12L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "" }
+  let note = comma_app_state::DriveFile::{ id: "local:s-mine:notes.md", space: "s-mine", path: [], name: "notes.md", folder: false, size: 12L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" }
   b.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([mine], [note], []))
   b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(comma_app_state::fixture_drive_local())))
 }

@@ -159,6 +159,8 @@ struct TeamState {
   mut doc_list : Option[Array[comma_protocol::DocumentShareRow]]
   mut doc_cursor : Option[String]
   mut doc_group : String
+  // (the Group's document links' last read failed: said, with a way to read them again)
+  mut doc_failed : Bool
   slugs : Map[String, comma_protocol::SlugAvailability]
   // The last create that did not succeed: (name, slug, key), sent again as it was.
   mut last_create : Option[(String, String, String)]
@@ -197,6 +199,7 @@ fn new_team_state() -> TeamState {
     doc_list: None,
     doc_cursor: None,
     doc_group: "",
+    doc_failed: false,
     slugs: Map::new(),
     last_create: None,
     created: None,
@@ -296,6 +299,12 @@ pub fn Core::document_share(self : Core, group : String, conv : String, file : S
 
 pub fn Core::document_shares(self : Core) -> (Option[Array[comma_protocol::DocumentShareRow]], Bool) {
   (self.team.doc_list, self.team.doc_cursor.is_some())
+}
+
+///|
+/// Whether the Group's document links' last read failed (a page asked again clears it).
+pub fn Core::document_shares_failed(self : Core) -> Bool {
+  self.team.doc_failed
 }
 
 pub fn Core::slug_availability(self : Core, slug : String) -> Option[comma_protocol::SlugAvailability] {
@@ -561,6 +570,7 @@ fn Core::on_team_cmd(self : Core, cmd : TeamCmd) -> Unit {
       if more && cursor.is_none() {
         return
       }
+      t.doc_failed = false
       let _ = self.team_request("GET", comma_protocol::document_shares_path(group, cursor), None, TeamReq::DocList(group, more))
     }
     TeamCmd::CheckTeamSlug(raw) => {
@@ -857,9 +867,9 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
               t.doc_list = Some(all)
               t.doc_cursor = next
             }
-            Err(_) => ()
+            Err(_) => t.doc_failed = true
           }
-        Err(_) => ()
+        Err(_) => t.doc_failed = true
       }
     }
     TeamReq::Slug(slug) =>

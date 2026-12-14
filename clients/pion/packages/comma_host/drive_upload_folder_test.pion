@@ -1,0 +1,99 @@
+// Drive's Upload folder (DriveToolbar.tsx's menu, DriveRoute.tsx's `webkitdirectory` input): the system's folder
+// picker asked, never its files picker (which greys every folder on the Mac); the folder picked read off the render
+// thread, each file named by its path under the folder, into the Transfers list.
+
+import "comma_app_state"
+import "comma_bridge"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+// (a folder made up: `Proj/a.txt`, `Proj/link` a link, `Proj/sub/b.txt`, `Proj/sub/big.bin` past the bytes' bound)
+fn uf_kind(path : String) -> (String, Int64) {
+  match path {
+    "/x/Proj/a.txt" => ("file", 3L)
+    "/x/Proj/link" => ("link", 10L)
+    "/x/Proj/sub" => ("dir", 0L)
+    "/x/Proj/sub/b.txt" => ("file", 2L)
+    "/x/Proj/sub/big.bin" => ("file", FOLDER_BYTES_MAX)
+    _ => ("", -1L)
+  }
+}
+
+fn uf_list(path : String) -> Array[String] {
+  match path {
+    "/x/Proj" => ["a.txt", "link", "sub"]
+    "/x/Proj/sub" => ["b.txt", "big.bin"]
+    _ => []
+  }
+}
+
+fn uf_read(path : String, size : Int64) -> Result[Bytes, String] {
+  if path.ends_with(".txt") { Ok(Bytes::new(size.to_int())) } else { Err("not read") }
+}
+
+test "P-59 Upload folder asks the system's folder picker (PickKind::Folder, which the Mac lets choose a folder with); Upload files its files picker" {
+  debug_assert(pick_kind_for(comma_app_state::PickFor::PickUploadFolder) == hostapi::PickKind::Folder, "Upload folder: a folder")
+  debug_assert(pick_kind_for(comma_app_state::PickFor::PickUpload) == hostapi::PickKind::Files && pick_kind_for(comma_app_state::PickFor::PickAttach) == hostapi::PickKind::Files, "files otherwise")
+  let b = signed_in()
+  let waits : Array[PickWait] = []
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::Surface(fx) => pick_effect(b, waits, fx)
+      _ => ()
+    }
+  })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    follow_picks(b, waits)
+    let _ = root.fill()
+  })
+  t.picks_by_hand()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickUploadFolder)))
+  t.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickUpload)))
+  t.frame(ms=16.0)
+  debug_assert(t.pick_asks() == [hostapi::PickKind::Folder, hostapi::PickKind::Files], "asked: a folder, then files")
+  t.dispose()
+}
+
+test "P-59 a folder read: its files by their path under it, its folders walked in name order, a link never followed, past the bounds left out and counted" {
+  let (got, skipped) = read_folder_with("/x/Proj", "Proj", uf_list, uf_kind, uf_read)
+  let names : Array[String] = []
+  for f in got {
+    names.push(f.0)
+  }
+  debug_assert(names == ["Proj/a.txt", "Proj/sub/b.txt"], "files: " + names.join(","))
+  debug_assert(got[0].1.length() == 3 && got[1].1.length() == 2, "their bytes")
+  debug_assert(skipped == 2, "the link and the file past the bytes' bound left out: \{skipped}")
+  // (no disk on this worker: said, never pretended)
+  let said : Array[FilesEv] = []
+  files_step(FilesCmd::ReadFolder(1, "/x/Proj", "Proj"), fn(e : FilesEv) { said.push(e) })
+  debug_assert(said.length() == 1 && (match said[0] { FilesEv::FolderRead(1, n, _, -1) => n.length() == 0; _ => false }), "unread said")
+}
+
+test "P-59 a folder picked for Upload folder: read on the files worker, its files into Drive's Transfers named Proj/…, as Electron's relative paths" {
+  let b = signed_in()
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill() })
+  // (the worker reads the made-up folder)
+  let worker = ui::Worker::inline(fn(c : FilesCmd, emit : (FilesEv) -> Unit) {
+    match c {
+      FilesCmd::ReadFolder(id, root, name) => emit(folder_read_ev(id, read_folder_with(root, name, uf_list, uf_kind, uf_read)))
+      _ => files_step(c, emit)
+    }
+  })
+  let h = install_files(b, worker)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let folder = hostapi::Picked::{ name: "Proj", bytes: Bytes::new(0), held: 0, size: 0.0, src: "/x/Proj" }
+  debug_assert(picked_folders([folder]).length() == 1, "the folder itself, by its path")
+  take_picked_folders(b, b.model.thread_now(), [folder])
+  t.frame(ms=16.0)
+  let names : Array[String] = []
+  for tr in signals::untracked(fn() { b.model.ui.transfers.get() }) {
+    names.push(tr.name)
+  }
+  debug_assert(names == ["Proj/a.txt", "Proj/sub/b.txt"], "into Transfers: " + names.join(","))
+  h.close()
+  t.dispose()
+}

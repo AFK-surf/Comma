@@ -87,7 +87,7 @@ test "Chat @ mention menu resolves 23+ vendors with proper display names and ded
     let pid = "p-" + i.to_string()
     let mid = v.0 + "/model-1"
     profiles.push(comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: pid, name: v.1, source: v.0, models: [mid] })
-    catalog.push(comma_app_state::PickModel::{ id: mid, name: v.1 + " 1", family: v.1, vendor: v.0, efforts: [], serving: [pid] })
+    catalog.push(comma_app_state::PickModel::{ listed: true, id: mid, name: v.1 + " 1", family: v.1, vendor: v.0, efforts: [], serving: [pid] })
   }
   let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
@@ -131,9 +131,9 @@ test "Chat @ mention menu groups OpenRouter-served Claude by model vendor (anthr
     models: ["anthropic/claude-opus-4-6", "deepseek/deepseek-r1"],
   }
   let catalog = [
-    comma_app_state::PickModel::{ id: "anthropic/claude-opus-4-6", name: "Claude Opus 4.6", family: "Claude", vendor: "anthropic", efforts: ["high"], serving: ["p-or"] },
-    comma_app_state::PickModel::{ id: "deepseek/deepseek-r1", name: "DeepSeek R1", family: "DeepSeek", vendor: "deepseek", efforts: [], serving: ["p-or"] },
-    comma_app_state::PickModel::{ id: "openai/gpt-5-unserved", name: "Unserved GPT-5", family: "OpenAI", vendor: "openai", efforts: [], serving: [] },
+    comma_app_state::PickModel::{ listed: true, id: "anthropic/claude-opus-4-6", name: "Claude Opus 4.6", family: "Claude", vendor: "anthropic", efforts: ["high"], serving: ["p-or"] },
+    comma_app_state::PickModel::{ listed: true, id: "deepseek/deepseek-r1", name: "DeepSeek R1", family: "DeepSeek", vendor: "deepseek", efforts: [], serving: ["p-or"] },
+    comma_app_state::PickModel::{ listed: true, id: "openai/gpt-5-unserved", name: "Unserved GPT-5", family: "OpenAI", vendor: "openai", efforts: [], serving: [] },
   ]
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,

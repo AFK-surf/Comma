@@ -21,6 +21,8 @@ export type ChatAttentionCardKind =
   | "location"
   | "phone"
   | "plugin"
+  | "task_create"
+  | "personal_im_send"
   | "labels";
 
 export type ChatAttentionCard = {
@@ -89,6 +91,18 @@ function classifyRequest(
         actionLabel: messages.chat_dock_action_review(),
         kind: "plugin",
         kindLabel: messages.chat_dock_card_plugin(),
+      };
+    case "task_create":
+      return {
+        actionLabel: messages.chat_dock_action_review(),
+        kind: "task_create",
+        kindLabel: messages.chat_dock_card_task_create(),
+      };
+    case "personal_im_send":
+      return {
+        actionLabel: messages.chat_dock_action_review(),
+        kind: "personal_im_send",
+        kindLabel: messages.chat_dock_card_personal_im_send(),
       };
   }
 }

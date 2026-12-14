@@ -84,10 +84,7 @@ fn notify_unsupported_held(bridge : comma_bridge::Bridge, count : Int) -> Unit {
     return
   }
   bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-    comma_app::en_zh(
-      "Skipped " + count.to_string() + (if count == 1 { " file" } else { " files" }) + " (could not read host-held file)",
-      "已跳过 " + count.to_string() + " 个文件（无法读取宿主托管文件）",
-    ),
+    comma_app::msg("chat_attach_skipped_unreadable", args=[("count", count.to_string())]),
     "",
     comma_app_state::NoticeTone::NoticeFailed,
   )))
@@ -341,6 +338,9 @@ pub fn follow_picks(bridge : comma_bridge::Bridge, waits : Array[PickWait]) -> U
               take_rebind_attachment(bridge, conv, crid, att_id, files)
             _ if pick_is_chat_attachment(w.purpose) =>
               take_picked_attachments(bridge, pick_target_thread(w.purpose, w.thread), files)
+            // (Drive's Upload folder on the desktop: the folder itself, by its path, its files read off the render thread)
+            comma_app_state::PickFor::PickUploadFolder if picked_folders(files).length() > 0 =>
+              take_picked_folders(bridge, w.thread, files)
             _ => {
               let got : Array[(String, Bytes)] = []
               for f in files {
@@ -365,11 +365,75 @@ pub fn follow_picks(bridge : comma_bridge::Bridge, waits : Array[PickWait]) -> U
   })
 }
 
+///|
+/// The system's picker a pick for `p` asks (DriveRoute.tsx: Upload folder's `webkitdirectory` input, the folder's
+/// files; every other pick's its files): a folder for Drive's Upload folder, files otherwise.
+pub fn pick_kind_for(p : comma_app_state::PickFor) -> hostapi::PickKind {
+  match p {
+    comma_app_state::PickFor::PickUploadFolder => hostapi::PickKind::Folder
+    _ => hostapi::PickKind::Files
+  }
+}
+
+///|
+/// The folders among what a picker answered: the desktop's folder picker gives the folder itself (its name, its local
+/// path in `src`, no bytes), never its files.
+pub fn picked_folders(files : Array[hostapi::Picked]) -> Array[hostapi::Picked] {
+  let out : Array[hostapi::Picked] = []
+  for f in files {
+    if f.held == 0 && f.src != "" && f.bytes.length() == 0 && f.size == 0.0 {
+      out.push(f)
+    }
+  }
+  out
+}
+
+// (folders picked for Drive's Upload folder: each read whole on the files worker, its files then taken as Upload
+// folder's are, named by their path under it; what was left out said)
+fn take_picked_folders(bridge : comma_bridge::Bridge, thread : String, files : Array[hostapi::Picked]) -> Unit {
+  for f in files {
+    if f.held > 0 {
+      hostapi::picked_release(f.held)
+    }
+  }
+  if files_hosts.length() == 0 {
+    notify_folder_unread(bridge)
+    return
+  }
+  for f in picked_folders(files) {
+    let name = if f.name != "" { f.name } else { "folder" }
+    let ok = files_hosts[0].read_folder(f.src, name, fn(got : Array[(String, Bytes)], skipped : Int) {
+      if skipped < 0 {
+        notify_folder_unread(bridge)
+        return
+      }
+      if got.length() > 0 {
+        bridge.picked_for(thread, comma_app_state::PickFor::PickUploadFolder, got)
+      }
+      if skipped > 0 {
+        bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("chat_upload_failed_count", args=[("count", skipped.to_string())]), "", comma_app_state::NoticeTone::NoticeFailed)))
+      }
+    })
+    if !ok {
+      notify_folder_unread(bridge)
+    }
+  }
+}
+
+fn notify_folder_unread(bridge : comma_bridge::Bridge) -> Unit {
+  bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("chat_upload_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+}
+
 fn start_pick_wait(bridge : comma_bridge::Bridge, waits : Array[PickWait], p : comma_app_state::PickFor, explicit_thread : String) -> Unit {
   let ask = if pick_is_chat_attachment(p) {
     hostapi::pick(hostapi::PickKind::Files, hold=true, by_path=true)
   } else {
-    hostapi::pick(hostapi::PickKind::Files)
+    match hostapi::pick(pick_kind_for(p)) {
+      Some(a) => Some(a)
+      // (a host with no folder picker (the phone's): its files, as before)
+      None if pick_kind_for(p) == hostapi::PickKind::Folder => hostapi::pick(hostapi::PickKind::Files)
+      None => None
+    }
   }
   match ask {
     Some(ask) => {
@@ -383,7 +447,7 @@ fn start_pick_wait(bridge : comma_bridge::Bridge, waits : Array[PickWait], p : c
       waits.push(PickWait::{ purpose: p, ask, thread, workspace, account, stale: false })
       ui::wake_after(100.0)
     }
-    None => bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("This system has no file picker for the app", "此系统没有可供应用使用的文件选择器"), "", comma_app_state::NoticeTone::NoticeFailed)))
+    None => bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("desktop_no_file_picker"), "", comma_app_state::NoticeTone::NoticeFailed)))
   }
 }
 
@@ -395,7 +459,7 @@ pub fn pick_effect(bridge : comma_bridge::Bridge, waits : Array[PickWait], fx : 
     comma_app_state::SurfaceFx::PickFiles(p) => start_pick_wait(bridge, waits, p, "")
     comma_app_state::SurfaceFx::PickFilesFor(thread, p) => start_pick_wait(bridge, waits, p, thread)
     comma_app_state::SurfaceFx::StartVoice => {
-      let why = if voice_why != "" { voice_why } else { comma_app::en_zh("This app takes no microphone input yet; type the message instead.", "此应用暂不支持麦克风输入，请直接输入文字。") }
+      let why = if voice_why != "" { voice_why } else { comma_app::msg("voice_no_mic_input_app_yet") }
       bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable(why))))
     }
     _ => ()

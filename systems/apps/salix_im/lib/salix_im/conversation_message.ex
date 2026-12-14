@@ -660,6 +660,28 @@ defmodule SalixIM.ConversationMessage do
         _none -> delivery
       end
 
+    # For agent_task deliveries, carry the Task owner and bounded Task Request
+    # provenance so Workers and Delegators see the real requester while command
+    # authority stays bound to the accepting owner.
+    delivery =
+      if conversation["kind"] == "agent_task" do
+        delivery
+        |> then(fn d ->
+          case trim(conversation["owner_user_id"]) do
+            "" -> d
+            owner_id -> Map.put(d, "conversation_owner_user_id", owner_id)
+          end
+        end)
+        |> then(fn d ->
+          case SalixIM.TaskRequestContext.from_conversation(conversation) do
+            %{} = request -> Map.put(d, "conversation_task_request", request)
+            nil -> d
+          end
+        end)
+      else
+        delivery
+      end
+
     case ProviderRecipientIdentity.from_owner_record(message) do
       nil -> delivery
       identity -> Map.put(delivery, ProviderRecipientIdentity.owner_field(), identity)

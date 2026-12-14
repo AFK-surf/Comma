@@ -78,7 +78,7 @@ defmodule CommaWeb.HomeMail do
           draft_action(user, session, ctx, home, args)
 
         action when action in ~w(snooze handled resume link_task notify quiet) ->
-          mutate(ctx, home, args)
+          mutate(workspace, ctx, home, args)
           |> maybe_enqueue_unread_fallback(workspace, user, home, args)
           |> maybe_close_obligations(workspace, user, args)
 
@@ -95,6 +95,12 @@ defmodule CommaWeb.HomeMail do
          home,
          %{"action" => "notify"} = args
        ) do
+    request_id =
+      case entry["home_message_id"] do
+        id when is_binary(id) and id != "" -> "direct:" <> id
+        _ -> args["request_id"]
+      end
+
     _ =
       CommaWeb.ProactiveUnreadFallback.maybe_enqueue(
         workspace,
@@ -102,7 +108,7 @@ defmodule CommaWeb.HomeMail do
         home,
         args["key"],
         entry,
-        args["request_id"]
+        request_id
       )
 
     result
@@ -254,7 +260,7 @@ defmodule CommaWeb.HomeMail do
          {:ok, mail} <- ProactiveMail.read(Map.take(args, ~w(message_id connection_id)), ctx),
          key = MailInteraction.key(mail["source"]["connection_id"], mail["thread_id"]),
          {:ok, value, ^user} <- entry(ctx, home, key) do
-      mutate(ctx, home, %{
+      mutate(workspace, ctx, home, %{
         "action" => "handled",
         "key" => key,
         "generation" => value["generation"],
@@ -486,26 +492,35 @@ defmodule CommaWeb.HomeMail do
     end
   end
 
-  defp mutate(ctx, home, args) do
+  defp mutate(workspace, ctx, home, args) do
     case entry(ctx, home, args["key"]) do
       {:error, :mail_source_not_found} -> finish_pre_split(ctx, home, args)
-      found -> mutate_entry(ctx, home, args, found)
+      found -> mutate_entry(workspace, ctx, home, args, found)
     end
   end
 
-  defp mutate_entry(ctx, home, args, found) do
+  defp mutate_entry(workspace, ctx, home, args, found) do
     with {:ok, value, user} <- found,
          :ok <- expected_generation(value, args),
          :ok <- quietable_account(value, args),
-         {:ok, _} <- resume_pending(ctx, home, user, value) do
+         :ok <- if(args["action"] == "resume", do: :ok, else: valid_action_target(args, ctx)),
+         {:ok, resumed_direct} <-
+           resume_pending(workspace, ctx, home, user, value,
+             enqueue_direct_fallback?: args["action"] not in ~w(handled snooze quiet)
+           ) do
       if args["action"] == "resume" do
         with {:ok, current, _} <- entry(ctx, home, args["key"]),
              do: {:ok, MailInteraction.public(current)}
       else
-        with :ok <- valid_action_target(args, ctx) do
-          command = Map.take(args, @command_fields)
+        command = Map.take(args, @command_fields)
 
-          ConversationServer.mail_interaction(ctx.group_id, home, user, ctx.agent_id, command)
+        case ConversationServer.mail_interaction(ctx.group_id, home, user, ctx.agent_id, command) do
+          {:ok, _} = ok ->
+            ok
+
+          error ->
+            maybe_enqueue_deferred_direct_fallback(workspace, user, home, resumed_direct)
+            error
         end
       end
     end
@@ -555,16 +570,57 @@ defmodule CommaWeb.HomeMail do
       else: {:error, :mail_source_changed}
   end
 
-  defp resume_pending(_ctx, _home, _user, %{"pending" => nil}), do: {:ok, nil}
+  defp resume_pending(_workspace, _ctx, _home, _user, %{"pending" => nil}, _opts), do: {:ok, nil}
 
-  defp resume_pending(ctx, home, user, value) do
+  defp resume_pending(workspace, ctx, home, user, value, opts) do
     case value["pending"] do
       nil ->
         {:ok, nil}
 
       %{"command" => command} ->
-        ConversationServer.mail_interaction(ctx.group_id, home, user, ctx.agent_id, command)
+        case ConversationServer.mail_interaction(ctx.group_id, home, user, ctx.agent_id, command) do
+          {:ok, resumed_entry} ->
+            direct_info =
+              if command["action"] == "present" and is_map(command["direct_home"]) and
+                   is_binary(command["key"]) and is_binary(command["request_id"]) do
+                %{key: command["key"], entry: resumed_entry, request_id: command["request_id"]}
+              else
+                nil
+              end
+
+            if direct_info && Keyword.get(opts, :enqueue_direct_fallback?, false) do
+              maybe_enqueue_deferred_direct_fallback(workspace, user, home, direct_info)
+              {:ok, nil}
+            else
+              {:ok, direct_info}
+            end
+
+          error ->
+            error
+        end
     end
+  end
+
+  defp maybe_enqueue_deferred_direct_fallback(_workspace, _user, _home, nil), do: :ok
+
+  defp maybe_enqueue_deferred_direct_fallback(
+         workspace,
+         user,
+         home,
+         %{key: key, entry: entry, request_id: request_id}
+       ) do
+    _ =
+      CommaWeb.ProactiveDirectHome.enqueue_unread_fallback(
+        workspace,
+        user,
+        home,
+        key,
+        entry,
+        request_id,
+        Comma.Accounts.present?(user)
+      )
+
+    :ok
   end
 
   def receive_schedule(payload, opts) do
@@ -581,17 +637,23 @@ defmodule CommaWeb.HomeMail do
 
       cond do
         pending_due ->
-          with {:ok, _, ctx, home} <-
+          with {:ok, workspace, ctx, home} <-
                  authorize(%{"id" => value["owner_id"]}, %{}, payload["group_id"]),
-               {:ok, _} <- resume_pending(ctx, home, value["owner_id"], value),
+               {:ok, _} <-
+                 resume_pending(workspace, ctx, home, value["owner_id"], value,
+                   enqueue_direct_fallback?: true
+                 ),
                do: {:ok, :fired}
 
         is_map(value) and value["state"] == "snoozed" and
           value["generation"] == payload["generation"] and
             value["schedule_id"] == opts[:schedule_id] ->
-          with {:ok, _, ctx, home} <-
+          with {:ok, workspace, ctx, home} <-
                  authorize(%{"id" => value["owner_id"]}, %{}, payload["group_id"]),
-               {:ok, _} <- resume_pending(ctx, home, value["owner_id"], value),
+               {:ok, _} <-
+                 resume_pending(workspace, ctx, home, value["owner_id"], value,
+                   enqueue_direct_fallback?: true
+                 ),
                {:ok, fresh_conv} <-
                  Conversations.get_group_conversation_record(ctx.group_id, home) do
             fresh = MailInteraction.entries(fresh_conv)[payload["key"]]

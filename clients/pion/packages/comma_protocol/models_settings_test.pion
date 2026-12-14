@@ -1,0 +1,126 @@
+// Model & API's wire (Wave 4.4A, models.ts / model-view.ts / comma/schemas.ts): `POST /model-discovery`, a profile's
+// credits, resets and reset attempt, `POST /quota/reset`, the Add profile tiles and the id a profile's requests name.
+
+import "json"
+
+fn ms_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => {
+      debug_assert(false, "bad json in test: " + s)
+      json::Json::Null
+    }
+  }
+}
+
+fn ms_str(v : json::Json) -> String {
+  match json::stringify(v) {
+    Ok(s) => s
+    Err(_) => ""
+  }
+}
+
+test "model-discovery: path, body and the listed ids kept as a profile keeps them" {
+  debug_assert(model_discovery_path("ws 1") == "/v1/comma/workspaces/ws%201/model-discovery", "path")
+  debug_assert(ms_str(model_discovery_body("https://e.example.com/v1", "anthropic", "")) == "{\"base_url\":\"https://e.example.com/v1\",\"protocol\":\"anthropic\"}", "no key, none sent")
+  debug_assert(ms_str(model_discovery_body("https://e.example.com/v1", "responses", "k")).contains("\"api_key\":\"k\""), "key sent")
+  let mut long = ""
+  for _i in 0..<201 {
+    long = long + "x"
+  }
+  match decode_discovered_models(ms_json("{\"data\":[{\"id\":\"a\"},{\"id\":\"\"},{\"id\":\"a\"},{\"id\":\"" + long + "\"},{\"id\":\"b\"}]}"), "$") {
+    Ok(ids) => debug_assert(ids == ["a", "b"], "once each, none empty or over 200 bytes")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_discovered_models(ms_json("{\"models\":[]}"), "$") is Err(_), "data required")
+  let body = ms_str(create_profile_body("custom", "", "e.example.com", base_url="https://e.example.com/v1", protocol="responses", models=["a", "b"]))
+  debug_assert(body.contains("\"models\":[\"a\",\"b\"]") && body.contains("\"base_url\":") && body.contains("\"protocol\":\"responses\"") && !body.contains("\"api_key\""), body)
+}
+
+test "profile: use_credits, credits, resets (unknown shapes dropped), reset credits, reset attempt and endpoint" {
+  let v = ms_json("{\"id\":\"p\",\"credential_kind\":\"subscription_oauth\",\"source\":\"codex\",\"disabled\":false,\"status\":\"active\",\"version\":\"v\",\"use_credits\":true,\"connection\":{\"endpoint\":\"https://tokendance.space/gateway/v1\"},\"reset_attempt\":{\"request_id\":\"r1\",\"outcome\":\"pending\"},\"quota\":{\"credits\":{\"has_credits\":true,\"unlimited\":false,\"balance\":\"1234.5\"},\"reset_credits\":{\"available_count\":3},\"resets\":[{\"kind\":\"model\",\"model\":\"Fable\",\"left\":1,\"usable\":true,\"expiries\":[\"2026-12-20T00:00:00Z\"]}]}}")
+  match decode_model_profile(v, "$") {
+    Ok(p) => {
+      debug_assert(p.use_credits && p.credits == Some((true, false, "1234.5")) && p.reset_credits == Some(3), "credits")
+      debug_assert(p.resets.length() == 1 && p.resets[0].kind == "model" && p.resets[0].model == "Fable" && p.resets[0].expiries.length() == 1, "resets")
+      debug_assert(p.reset_attempt == Some(("r1", "pending")) && p.endpoint == "https://tokendance.space/gateway/v1", "attempt and endpoint")
+      debug_assert(!is_token_dance(p), "a plan is never TokenDance")
+      debug_assert(is_token_dance(ModelProfile::{ ..p, source: "custom" }), "a Custom endpoint at TokenDance's gateway is")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  let odd = ms_json("{\"id\":\"p\",\"credential_kind\":\"subscription_oauth\",\"source\":\"codex\",\"disabled\":false,\"status\":\"active\",\"version\":\"v\",\"quota\":{\"resets\":[{\"kind\":\"weekly\",\"left\":1,\"usable\":true},{\"kind\":\"monthly\",\"left\":1,\"usable\":true}]}}")
+  match decode_model_profile(odd, "$") {
+    Ok(p) => debug_assert(p.resets.length() == 0 && p.reset_credits.is_none() && !p.use_credits, "a kind this client does not know drops the list (`.catch`)")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}
+
+test "quota reset: body with and without a kind, and its answer" {
+  debug_assert(ms_str(quota_reset_body("v1", "r1", "")) == "{\"version\":\"v1\",\"request_id\":\"r1\"}", "no kind")
+  debug_assert(ms_str(quota_reset_body("v1", "r1", "weekly")).contains("\"kind\":\"weekly\""), "kind")
+  debug_assert(quota_reset_path("ws", "p") == "/v1/comma/workspaces/ws/subscription-accounts/p/quota/reset", "path")
+  let a = ms_json("{\"outcome\":\"already_redeemed\",\"quota_refreshed\":true,\"account\":{\"id\":\"p\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"disabled\":false,\"status\":\"active\",\"version\":\"v2\"}}")
+  match decode_quota_reset(a, "$") {
+    Ok((outcome, p, refreshed)) => debug_assert(outcome == "already_redeemed" && p.version == "v2" && refreshed, "answer")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_quota_reset(ms_json("{\"outcome\":\"maybe\",\"quota_refreshed\":true,\"account\":{}}"), "$") is Err(_), "unknown outcome")
+  debug_assert(agent_path("ws", "ag") == "/v1/comma/workspaces/ws/agents/ag", "rename path")
+}
+
+test "catalogPresets: known tiles trimmed to the catalog, a new source in Gateways, in group order; presetForSource" {
+  let c = match decode_model_catalog(ms_json("{\"sources\":{" +
+    "\"openai\":{\"name\":\"OpenAI\",\"kind\":\"api_key\"},\"codex\":{\"name\":\"ChatGPT\",\"kind\":\"subscription\"}," +
+    "\"deepseek\":{\"name\":\"DeepSeek\",\"kind\":\"api_key\"},\"azure-openai\":{\"name\":\"Azure\",\"kind\":\"api_key\",\"protocols\":[\"chat_completions\",\"responses\"]}," +
+    "\"custom\":{\"name\":\"Custom\",\"kind\":\"api_key\",\"base_url\":null},\"newlab\":{\"name\":\"New Lab\",\"kind\":\"api_key\",\"base_url\":null}," +
+    "\"newplan\":{\"name\":\"New Plan\",\"kind\":\"subscription\"}},\"models\":[]}"), "$") {
+    Ok(c) => c
+    Err(e) => {
+      debug_assert(false, e.to_string())
+      return
+    }
+  }
+  let ps = catalog_presets(c)
+  let ids : Array[String] = []
+  for e in ps {
+    ids.push(e.id)
+  }
+  debug_assert(ids == ["openai", "deepseek", "newlab", "newplan", "azure-openai", "ollama", "custom"], "group order: " + ids.join(","))
+  let openai = ps[0]
+  debug_assert(openai.key_source == "openai" && openai.subscription_source == "codex" && openai.device_sign_in && openai.group == "labs", "OpenAI: a key and the ChatGPT plan")
+  for e in ps {
+    if e.id == "custom" {
+      debug_assert(e.base_url && e.key_optional && e.discover && e.discover_protocol == "", "Custom lists its models over any protocol")
+    }
+    if e.id == "ollama" {
+      debug_assert(e.key_source == "custom" && e.discover_protocol == "chat_completions" && e.name == "Ollama", "Ollama is a Custom endpoint")
+    }
+    if e.id == "newlab" {
+      debug_assert(e.group == "gateways" && e.base_url && e.key_source == "newlab", "a new key source asks for its address")
+    }
+    if e.id == "newplan" {
+      debug_assert(e.subscription_source == "newplan" && e.key_source == "", "a new plan signs in")
+    }
+  }
+  debug_assert(preset_for_source(ps, "codex") == "openai" && preset_for_source(ps, "custom") == "custom" && preset_for_source(ps, "nowhere") == "", "the tile a profile came from")
+}
+
+test "servable_request: the id a profile's requests name a model by" {
+  let c = match decode_model_catalog(ms_json("{\"sources\":{\"openrouter\":{\"name\":\"OpenRouter\",\"kind\":\"api_key\"}},\"models\":[{\"id\":\"gpt\",\"name\":\"GPT\",\"vendor\":\"openai\",\"efforts\":[],\"routes\":{\"openrouter\":{\"model\":\"openai/gpt\",\"protocol\":\"chat_completions\"}}}]}"), "$") {
+    Ok(c) => c
+    Err(e) => {
+      debug_assert(false, e.to_string())
+      return
+    }
+  }
+  let key = match decode_model_profile(ms_json("{\"id\":\"k\",\"credential_kind\":\"provider_api_key\",\"source\":\"openrouter\",\"disabled\":false,\"status\":\"active\",\"version\":\"v\"}"), "$") {
+    Ok(p) => p
+    Err(e) => {
+      debug_assert(false, e.to_string())
+      return
+    }
+  }
+  debug_assert(servable_request(c.models[0], key, c) == Some("openai/gpt"), "the route's request id")
+  debug_assert(servable_request(c.models[0], ModelProfile::{ ..key, source: "groq" }, c) is None, "no route")
+}

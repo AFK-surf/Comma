@@ -139,19 +139,6 @@ defmodule SalixIM.SlackMessageMirrorBackfillTest do
   end
 
   describe "a fresh channel" do
-    test "shared discovery publishes its page and a listening failure does not block archive" do
-      connect = claimed_connect!()
-      channels = [%{"id" => "C1"}]
-
-      slack =
-        start_slack(%{conversations: [{:ok, channels, nil}], history: %{"C1" => [{:ok, []}]}})
-
-      start_writer()
-      assert {:ok, :idle} = run(connect, channel_observer: ChannelObserver)
-      assert_received {:member_channels_observed, _, ^channels}
-      assert Enum.count(FakeSlack.calls(slack), &match?({:conversations, _}, &1)) == 1
-    end
-
     test "is written page by page, the watermark follows, and Slack's end exhausts it" do
       connect = claimed_connect!()
 

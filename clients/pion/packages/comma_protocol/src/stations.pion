@@ -143,8 +143,31 @@ fn station_efforts(check : json::Json, out : Array[(String, String, Array[String
   }
 }
 
+fn uninstalled_runtimes_from_overview(v : json::Json) -> Array[String] {
+  let missing : Array[String] = []
+  let items = match v.get("updates") {
+    Some(json::Json::Array(xs)) => xs
+    _ => return missing
+  }
+  for u in items {
+    match (u.get("id"), u.get("installed")) {
+      (Some(json::Json::Str(id)), Some(json::Json::Bool(false))) => {
+        if id == "station" {
+          return []
+        }
+        if !missing.contains(id) {
+          missing.push(id)
+        }
+      }
+      _ => ()
+    }
+  }
+  missing
+}
+
 pub fn decode_station_profiles(v : json::Json, path : String) -> Result[Array[StationProfile], DecodeError] {
   let _ = obj_of(v, path)?
+  let uninstalled = uninstalled_runtimes_from_overview(v)
   let out : Array[StationProfile] = []
   let items = match v.get("profiles") {
     Some(json::Json::Array(xs)) => xs
@@ -157,13 +180,27 @@ pub fn decode_station_profiles(v : json::Json, path : String) -> Result[Array[St
       Some(json::Json::Str(s)) => if s == "" { id } else { s }
       _ => id
     }
-    let runtimes = match p.get("runtimes") {
+    let raw_runtimes = match p.get("runtimes") {
       Some(json::Json::Array(_)) => station_str_list(p.get("runtimes"), 16)
       _ =>
       match p.get("runtime") {
         Some(json::Json::Str(r)) => if r == "" { [] } else { [r] }
         _ => []
       }
+    }
+    let runtimes : Array[String] = if uninstalled.length() > 0 {
+      let kept : Array[String] = []
+      for rt in raw_runtimes {
+        if !uninstalled.contains(rt) {
+          kept.push(rt)
+        }
+      }
+      if kept.length() == 0 {
+        continue
+      }
+      kept
+    } else {
+      raw_runtimes
     }
     let model = match p.get("model") {
       Some(json::Json::Str(m)) => Some(m)

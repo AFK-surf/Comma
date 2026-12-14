@@ -89,18 +89,29 @@ defmodule Salix.Bindings.MCPCredentials do
   end
 
   def resolve(%{"oauth_binding_refs" => refs} = mcp_binding) when is_map(refs) do
-    resolve_refs(mcp_binding)
+    resolve_refs(mcp_binding, block_member_im_send: true)
   end
 
   def resolve(_binding), do: {:ok, %{}}
 
-  defp resolve_refs(%{"oauth_binding_refs" => refs} = mcp_binding) do
+  @doc """
+  Trusted server-side credential resolution for internal Comma/Salix readers
+  (Routine member sources, Team Collab document imports) that never expose raw
+  tokens to external stdio/remote MCP servers.
+  """
+  def resolve_internal(%{"oauth_binding_refs" => refs} = binding) when is_map(refs) do
+    resolve_refs(binding, block_member_im_send: false)
+  end
+
+  def resolve_internal(_binding), do: {:ok, %{}}
+
+  defp resolve_refs(%{"oauth_binding_refs" => refs} = mcp_binding, opts \\ []) do
     group_id = to_string(mcp_binding["group_id"] || "")
     tenant_id = to_string(mcp_binding["tenant_id"] || "")
 
     refs
     |> Enum.reduce_while({:ok, %{}}, fn {name, ref}, {:ok, acc} ->
-      case resolve_ref(tenant_id, group_id, to_string(name), ref) do
+      case resolve_ref(tenant_id, group_id, to_string(name), ref, mcp_binding, opts) do
         {:ok, {env_name, value}} -> {:cont, {:ok, Map.put(acc, env_name, value)}}
         {:error, reason} -> {:halt, {:error, {:missing_oauth, reason}}}
       end
@@ -187,7 +198,7 @@ defmodule Salix.Bindings.MCPCredentials do
       else: :ok
   end
 
-  defp resolve_ref(tenant_id, group_id, name, ref) do
+  defp resolve_ref(tenant_id, group_id, name, ref, mcp_binding, opts) do
     with {:ok, normalized} <- normalize_ref(name, ref),
          {:ok, binding} <- find_binding(group_id, normalized),
          :ok <- ensure_binding_scope(binding, tenant_id, group_id),
@@ -201,14 +212,52 @@ defmodule Salix.Bindings.MCPCredentials do
          # The stored binding's provider decides; a reference that names
          # another one is refused (`SalixAgent.SwarmGovernance`).
          :ok <- ensure_governed_lead(tenant_id, group_id, binding, normalized.provider, conn),
+         :ok <- ensure_owner_access(tenant_id, group_id, binding, conn, mcp_binding),
          provider <- nonblank(normalized.provider, binding["provider"]),
          {:ok, adapter} <- adapter(provider),
          :ok <- adapter.validate_credential_value(normalized.credential, conn["scopes"] || []),
+         :ok <-
+           ensure_mcp_im_send_policy(
+             group_id,
+             provider,
+             binding,
+             normalized.credential,
+             conn,
+             Keyword.get(opts, :block_member_im_send, true)
+           ),
          {:ok, conn} <- maybe_refresh(tenant_id, provider, conn_id, conn, adapter),
          {:ok, token} <- adapter.resolve_credential_value(conn, normalized.credential) do
       {:ok, {normalized.env_name, token}}
     end
   end
+
+  defp ensure_mcp_im_send_policy(group_id, provider, binding, credential, conn, true)
+       when provider in ["feishu", "lark"] and credential != "client_id" do
+    if binding["alias"] == "#{provider}-member" do
+      if SalixStore.OAuth.EgressPolicy.has_member_im_send_scope?(provider, conn) do
+        {:error,
+         "#{provider}-member credential with IM send scopes cannot be injected into MCP servers; use im.call_api for reads, personal_im.send_message for owner-confirmed sends, or compute.exec/env.exec controlled egress proxy for scripts"}
+      else
+        case SalixStore.OAuth.LarkSuite.OrgPolicy.for_group(group_id) do
+          {:ok, {:team, %{disabled_personal_im_capabilities: [_ | _]}}} ->
+            {:error,
+             "#{provider}-member credential cannot be injected into MCP servers while organization policy disables personal IM capabilities; use im.call_api or compute.exec/env.exec controlled egress proxy instead"}
+
+          {:error, :org_policy_unavailable} ->
+            {:error,
+             "organization member IM policy is currently unavailable; refusing to inject #{provider}-member credential into MCP server fail-closed"}
+
+          {:ok, _other} ->
+            :ok
+        end
+      end
+    else
+      :ok
+    end
+  end
+
+  defp ensure_mcp_im_send_policy(_group_id, _provider, _binding, _credential, _conn, _block?),
+    do: :ok
 
   defp normalize_ref(name, ref) when is_map(ref) do
     ref = stringify(ref)
@@ -299,6 +348,87 @@ defmodule Salix.Bindings.MCPCredentials do
       {:error, :group_unavailable} ->
         {:error, "Cannot read who may use accounts in this Agent Swarm. Retry the request."}
     end
+  end
+
+  # Personal (owned) OAuth credentials cannot be borrowed by an unowned
+  # Group-level MCP binding in a shared non-governed Group. They resolve only
+  # when:
+  #   1. the MCP binding/caller explicitly matches the credential owner
+  #      (`owner`, `acting_for`, or device-binding `owner_user_id`),
+  #   2. the Group is under strict Swarm governance AND the provider is a
+  #      governed provider (`feishu`/`lark`, already verified as current lead
+  #      by `ensure_governed_lead/5`), or
+  #   3. the Group belongs to a sole-owner Workspace whose sole active member
+  #      is that owner.
+  defp ensure_owner_access(tenant_id, group_id, binding, conn, mcp_binding) do
+    cred_owner = nonblank(conn["owner"], binding["owner"])
+
+    if cred_owner == "" do
+      :ok
+    else
+      cond do
+        mcp_owner_matches?(mcp_binding, cred_owner) ->
+          :ok
+
+        SalixAgent.SwarmGovernance.governed_provider?(binding["provider"]) and
+            strict_governed_group?(group_id, tenant_id) ->
+          :ok
+
+        sole_workspace_owner?(group_id, cred_owner) ->
+          :ok
+
+        true ->
+          {:error,
+           "OAuth binding #{binding["provider"]}/#{binding["alias"]} belongs to a personal owner and cannot be used by a shared MCP binding"}
+      end
+    end
+  end
+
+  defp mcp_owner_matches?(mcp_binding, cred_owner) when is_map(mcp_binding) do
+    explicit_owner = nonblank(mcp_binding["owner"], mcp_binding["acting_for"])
+    owner_user_id = string(mcp_binding["owner_user_id"])
+
+    cond do
+      explicit_owner != "" and explicit_owner == cred_owner ->
+        true
+
+      owner_user_id != "" and
+          (owner_user_id == cred_owner or
+             SalixAgent.Principal.encode!({:comma_user, owner_user_id}) == cred_owner) ->
+        true
+
+      true ->
+        false
+    end
+  end
+
+  defp mcp_owner_matches?(_mcp_binding, _cred_owner), do: false
+
+  defp strict_governed_group?(group_id, tenant_id) do
+    case SalixAgent.SwarmGovernance.group(group_id, tenant_id) do
+      {:ok, group} -> SalixAgent.SwarmGovernance.strict?(group)
+      _ -> false
+    end
+  end
+
+  defp sole_workspace_owner?(group_id, cred_owner) do
+    workspaces = SystemsRuntime.get_env(:salix_agent, :workspaces_mod, :"Elixir.Comma.Workspaces")
+
+    if Code.ensure_loaded?(workspaces) and function_exported?(workspaces, :sole_owner_user_id, 1) do
+      case apply(workspaces, :sole_owner_user_id, [group_id]) do
+        {:ok, owner_user_id} when is_binary(owner_user_id) and owner_user_id != "" ->
+          SalixAgent.Principal.encode!({:comma_user, owner_user_id}) == cred_owner
+
+        _ ->
+          false
+      end
+    else
+      false
+    end
+  rescue
+    _ -> false
+  catch
+    :exit, _ -> false
   end
 
   defp ensure_enabled(binding) do

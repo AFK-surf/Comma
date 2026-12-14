@@ -104,6 +104,9 @@ defmodule SalixIM.RouterConversationInput do
           {:already_answered, existing_id} ->
             {:ok, %{"message_id" => existing_id, "inserted" => false}}
 
+          {:invalid_answer, reason} ->
+            {:error, reason}
+
           {:stale_card, _ref, question_id, binding} ->
             locale =
               case attrs["client_metadata"] do
@@ -140,31 +143,36 @@ defmodule SalixIM.RouterConversationInput do
                   {attrs, false, nil}
               end
 
+            dismiss_only? =
+              not command? and station_sync == :passthrough and
+                question_dismiss_only?(group_id, conversation["conversation_id"], attrs)
+
             # A message naming a model starts a Task with it instead of the Router's turn;
             # one naming a person (and no model) sends them a Task request.
             model_task =
-              if command? or station_handled?,
+              if command? or station_handled? or dismiss_only?,
                 do: :none,
                 else: ModelMentionTask.parse(said_text(attrs["content"]), attrs["content"])
 
             # One naming people for a shared task starts it with them (and sends no requests).
             share =
-              if command? or station_handled? or model_task != :none,
+              if command? or station_handled? or dismiss_only? or model_task != :none,
                 do: :none,
                 else: ShareMention.parse(said_text(attrs["content"]), attrs["content"])
 
             request =
-              if command? or station_handled? or model_task != :none or share != :none,
-                do: :none,
-                else: RequestMention.parse(said_text(attrs["content"]), attrs["content"])
+              if command? or station_handled? or dismiss_only? or model_task != :none or
+                   share != :none,
+                 do: :none,
+                 else: RequestMention.parse(said_text(attrs["content"]), attrs["content"])
 
             message =
               user_message(
                 conversation,
                 attrs,
                 if(
-                  command? or station_handled? or model_task != :none or share != :none or
-                    request != :none,
+                  command? or station_handled? or dismiss_only? or model_task != :none or
+                    share != :none or request != :none,
                   do: [],
                   else: [conversation["router_participant_id"]]
                 )
@@ -546,6 +554,34 @@ defmodule SalixIM.RouterConversationInput do
     case trim(group["router_agent_id"]) do
       "" -> {:error, :router_not_configured}
       agent_id -> GroupDirectory.get_agent(agent_id)
+    end
+  end
+
+  defp question_dismiss_only?(group_id, conversation_id, attrs) do
+    with content when is_list(content) <- attrs["content"],
+         :ok <- SalixIM.ConversationQuestion.validate_blocks(content),
+         %{"question_message_id" => qid} = answer when is_binary(qid) <-
+           SalixIM.ConversationQuestion.answer_block(content),
+         true <- trim(answer["other"]) == "",
+         true <- attrs["reply_to_message_id"] == qid,
+         {:ok, question_msg} <-
+           SalixIM.Conversations.get_group_conversation_message(group_id, conversation_id, qid),
+         %{"type" => "question"} = question <-
+           SalixIM.ConversationQuestion.question_block(question_msg["content"]),
+         :ok <- SalixIM.ConversationQuestion.admit_answer(answer, question_msg) do
+      cond do
+        answer["skipped"] == true ->
+          question["skip_behavior"] == "dismiss"
+
+        is_list(answer["choice_ids"]) and answer["choice_ids"] != [] ->
+          by_id = Map.new(question["choices"] || [], &{&1["id"], &1})
+          Enum.all?(answer["choice_ids"], &(get_in(by_id, [&1, "action"]) == "close"))
+
+        true ->
+          false
+      end
+    else
+      _ -> false
     end
   end
 

@@ -1,0 +1,283 @@
+// A view of a station's screen on `comma/mesh/1` (`clients/packages/mesh/src/screen-wire.ts`, the station's side
+// `systems/station/src/mesh/screens.ts`): one request stream, `POST /screens/<id>/view` with its ask in the
+// `x-comma-screen` header, answered `application/x-comma-screen`; then both ways carry frames until either side
+// finishes, each a kind byte, its payload's length (4 bytes, big-endian) and the payload. No IO: bytes in, frames out.
+//
+// What this client reads: `config` (1, JSON {codec, width, height, description}: the avcC or hvcC in base64; the next
+// video frame is a key frame), `video` (2: 1 byte flags, bit 0 a key frame, 8 bytes timestamp in µs big-endian, then
+// the access unit in AVCC) and `state` (3, JSON). What it writes: `input` (16, one event's JSON), `ack` (17, the
+// timestamp of the last frame shown: the station paces the next by these), `keyframe` (18, empty: the decoder lost
+// its state) and `control` (19, JSON {control}: Watch or Control on the open view). The other kinds (clipboard,
+// sound) are read past.
+
+import "json"
+
+pub let SCREEN_HEADER : String = "x-comma-screen"
+pub let SCREEN_CONFIG : Int = 1
+pub let SCREEN_VIDEO : Int = 2
+pub let SCREEN_STATE : Int = 3
+pub let SCREEN_INPUT : Int = 16
+pub let SCREEN_ACK : Int = 17
+pub let SCREEN_KEYFRAME : Int = 18
+pub let SCREEN_CONTROL : Int = 19
+/// The largest frame a client takes from a station (`MAX_SCREEN_OUT`).
+pub let SCREEN_MAX_OUT : Int = 33554432
+
+///|
+/// One frame's bytes: its kind, its payload's length, the payload.
+pub fn screen_frame(kind : Int, payload : Bytes) -> Bytes {
+  let n = payload.length()
+  let out = Bytes::new(5 + n)
+  out[0] = (kind & 0xFF).to_byte()
+  out[1] = ((n >> 24) & 0xFF).to_byte()
+  out[2] = ((n >> 16) & 0xFF).to_byte()
+  out[3] = ((n >> 8) & 0xFF).to_byte()
+  out[4] = (n & 0xFF).to_byte()
+  for i in 0..<n {
+    out[5 + i] = payload[i]
+  }
+  out
+}
+
+fn u64_be(v : Int64) -> Bytes {
+  let out = Bytes::new(8)
+  let v = if v < 0L { 0L } else { v }
+  for i in 0..<8 {
+    out[i] = ((v >> (8 * (7 - i)).to_int64()) & 0xFFL).to_int().to_byte()
+  }
+  out
+}
+
+fn read_u64_be(b : Bytes, at : Int) -> Int64 {
+  let mut v = 0L
+  for i in 0..<8 {
+    v = (v << 8L) | b[at + i].to_int().to_int64()
+  }
+  v
+}
+
+fn json_frame(kind : Int, v : json::Json) -> Bytes {
+  screen_frame(kind, match json::stringify(v) { Ok(s) => s.to_bytes(); Err(_) => Bytes::new(0) })
+}
+
+///|
+/// An `ack`: frame `ts` was shown (or let go), what the station sends next goes by it.
+pub fn screen_ack(ts : Int64) -> Bytes {
+  screen_frame(SCREEN_ACK, u64_be(ts))
+}
+
+///|
+/// A `keyframe`: the decoder lost its state.
+pub fn screen_keyframe() -> Bytes {
+  screen_frame(SCREEN_KEYFRAME, Bytes::new(0))
+}
+
+///|
+/// A `control`: Watch (false) or Control (true) on the open view, the picture going on as it was.
+pub fn screen_control(on : Bool) -> Bytes {
+  json_frame(SCREEN_CONTROL, json::Json::obj([("control", json::Json::Bool(on))]))
+}
+
+///|
+/// An `input`: one event (`screenStreamInput.ts` `ScreenStreamInput`), dropped by the station unless the view drives.
+pub fn screen_input(event : json::Json) -> Bytes {
+  json_frame(SCREEN_INPUT, event)
+}
+
+///|
+/// What a client asks of a view (`ScreenAsk`, the `x-comma-screen` header): the codecs it decodes, the one it would
+/// rather have first, and whether it drives from its start.
+pub fn screen_ask(codecs : Array[String], control : Bool) -> String {
+  let cs : Array[json::Json] = []
+  for c in codecs {
+    cs.push(json::Json::Str(c))
+  }
+  match json::stringify(json::Json::obj([("codecs", json::Json::Array(cs)), ("control", json::Json::Bool(control))])) {
+    Ok(s) => s
+    Err(_) => ""
+  }
+}
+
+///|
+/// The view's path for screen `target` (`display`, `app`, a device's id), as `encodeURIComponent` writes it.
+pub fn screen_view_path(target : String) -> String {
+  let hex = "0123456789ABCDEF"
+  let sb = StringBuilder::new()
+  let b = target.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    let plain = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2D || c == 0x5F || c == 0x2E || c == 0x21 || c == 0x7E || c == 0x2A || c == 0x27 || c == 0x28 || c == 0x29
+    if plain {
+      sb.write_byte(c.to_byte())
+    } else {
+      sb.write_byte(0x25.to_byte())
+      sb.write_byte(hex.code_unit_at(c >> 4).to_byte())
+      sb.write_byte(hex.code_unit_at(c & 15).to_byte())
+    }
+  }
+  "/screens/" + sb.to_string() + "/view"
+}
+
+///|
+/// The whole frames in a view's bytes as they arrive (`ScreenFrameReader`): a frame over the limit is an error, and
+/// the view ends with it. The pieces of a frame not whole yet are kept apart and joined once, when all of it came.
+pub struct ScreenFrameReader {
+  chunks : Array[Bytes]
+  mut size : Int
+  limit : Int
+}
+
+pub fn ScreenFrameReader::new(limit~ : Int = SCREEN_MAX_OUT) -> ScreenFrameReader {
+  ScreenFrameReader::{ chunks: [], size: 0, limit }
+}
+
+/// At least `n` bytes together in the first piece (`#gather`): all the pieces joined, once, when the first is shorter.
+fn ScreenFrameReader::gather(self : ScreenFrameReader, n : Int) -> Bytes {
+  if self.chunks[0].length() >= n {
+    return self.chunks[0]
+  }
+  let joined = Bytes::new(self.size)
+  let mut at = 0
+  for c in self.chunks {
+    c.blit_to(joined, 0, at, c.length())
+    at += c.length()
+  }
+  self.chunks.clear()
+  self.chunks.push(joined)
+  joined
+}
+
+///|
+/// Bytes in: the frames they complete, each its kind and payload; Err once a frame is larger than the limit.
+pub fn ScreenFrameReader::push(self : ScreenFrameReader, chunk : Bytes) -> Result[Array[(Int, Bytes)], String] {
+  if chunk.length() > 0 {
+    self.chunks.push(chunk)
+    self.size += chunk.length()
+  }
+  let out : Array[(Int, Bytes)] = []
+  while self.size >= 5 {
+    let head = self.gather(5)
+    let n = (head[1].to_int() << 24) | (head[2].to_int() << 16) | (head[3].to_int() << 8) | head[4].to_int()
+    if n < 0 || n > self.limit {
+      return Err("screen frame too large")
+    }
+    if self.size < 5 + n {
+      break
+    }
+    let whole = self.gather(5 + n)
+    out.push((whole[0].to_int(), whole.slice(5, 5 + n)))
+    self.chunks[0] = whole.slice(5 + n, whole.length())
+    self.size -= 5 + n
+    if self.chunks[0].length() == 0 {
+      let _ = self.chunks.remove(0)
+    }
+  }
+  Ok(out)
+}
+
+///|
+/// A `config`: the codec (`h264`, `h265`), the picture's size, its decoder's configuration in base64.
+#derive(Eq)
+pub struct ScreenConfig {
+  pub codec : String
+  pub width : Int
+  pub height : Int
+  pub description : String
+}
+
+///|
+/// What a `state` says that this client acts on: the station says it is alive (every 2 s), whether the view drives
+/// now (`control`, with `refused` when Control was asked and not let), whether it takes `control` frames on the open
+/// view (`switches`, in its first state), how it ended (`ended`, `ended_code`: "" none), and the screen's pointer where
+/// the pictures leave it out (`cursor`: x, y as 0..1 of the picture, a CSS cursor's name, `none` hidden).
+#derive(Eq)
+pub struct ScreenState {
+  pub alive : Bool
+  pub cursor : Option[(Double, Double, String)]
+  pub control : Option[Bool]
+  pub switches : Bool
+  pub refused : String
+  pub ended : String
+  pub ended_code : String
+}
+
+///|
+/// A frame from the station, read.
+#derive(Eq)
+pub enum ScreenEvent {
+  Config(ScreenConfig)
+  // a key frame, its timestamp (µs), its access unit
+  Video(Bool, Int64, Bytes)
+  State(ScreenState)
+}
+
+fn s_str(v : json::Json, key : String) -> String {
+  match v.get(key) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn s_int(v : json::Json, key : String) -> Option[Int] {
+  match v.get(key) {
+    Some(n) =>
+    match n.as_f64() {
+      Some(d) if d >= 0.0 && d <= 1000000.0 && d == d.floor() => Some(d.to_int())
+      _ => None
+    }
+    None => None
+  }
+}
+
+fn s_bool(v : json::Json, key : String) -> Option[Bool] {
+  match v.get(key) {
+    Some(json::Json::Bool(b)) => Some(b)
+    _ => None
+  }
+}
+
+// (a station's word is not trusted to be in range: a pointer off the picture, or not one, is none)
+fn s_cursor(v : json::Json) -> Option[(Double, Double, String)] {
+  let c = match v.get("cursor") { Some(c) => c; None => return None }
+  match (c.get("x"), c.get("y"), c.get("shape")) {
+    (Some(x), Some(y), Some(json::Json::Str(shape))) =>
+    match (x.as_f64(), y.as_f64()) {
+      (Some(x), Some(y)) if x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0 && shape.length() <= 64 => Some((x, y, shape))
+      _ => None
+    }
+    _ => None
+  }
+}
+
+///|
+/// The frame of `kind` read, None for a kind this client lets be or one that is not what its kind says.
+pub fn screen_event(kind : Int, payload : Bytes) -> Option[ScreenEvent] {
+  if kind == SCREEN_VIDEO {
+    if payload.length() < 9 {
+      return None
+    }
+    return Some(ScreenEvent::Video((payload[0].to_int() & 1) == 1, read_u64_be(payload, 1), payload.slice(9, payload.length())))
+  }
+  if kind != SCREEN_CONFIG && kind != SCREEN_STATE {
+    return None
+  }
+  let v = match json::parse_bytes(payload) {
+    Ok(json::Json::Object(o)) => json::Json::Object(o)
+    _ => return None
+  }
+  if kind == SCREEN_STATE {
+    return Some(ScreenEvent::State(ScreenState::{
+      alive: s_bool(v, "alive") == Some(true),
+      cursor: s_cursor(v),
+      control: s_bool(v, "control"),
+      switches: s_bool(v, "switches") == Some(true),
+      refused: s_str(v, "refused"),
+      ended: s_str(v, "ended"),
+      ended_code: s_str(v, "endedCode"),
+    }))
+  }
+  match (v.get("codec"), s_int(v, "width"), s_int(v, "height"), v.get("description")) {
+    (Some(json::Json::Str(codec)), Some(w), Some(h), Some(json::Json::Str(d))) => Some(ScreenEvent::Config(ScreenConfig::{ codec, width: w, height: h, description: d }))
+    _ => None
+  }
+}

@@ -1,4 +1,5 @@
 import { Button } from "@comma/ui/components/Button";
+import { Checkbox } from "@comma/ui/components/checkbox";
 import { ChoiceList } from "@comma/ui/components/choice-list";
 import { Dropdown } from "@comma/ui/components/dropdown";
 import { Toggle } from "@comma/ui/components/toggle";
@@ -8,6 +9,9 @@ import {
   type BftCli,
   type BftM2squareCountry,
   type BftM2squareRenewal,
+  type BftMemberImPolicy,
+  type BftMemberImPolicyHealth,
+  type BftMemberImProviderHealth,
   type BftOrgRole,
   type BftSettingsGeneral,
   type BftSwarmGovernance,
@@ -124,6 +128,10 @@ export function SettingsGeneralPage({
         <UnmanagedTeamsBilling memberCount={data.billing_policy?.member_count} />
       ) : null}
       <SwarmGovernanceSection canChange={role === "owner"} org={org} />
+      <MemberImPolicySection
+        canChange={role === "owner" || role === "admin"}
+        org={org}
+      />
       <CliSection
         cli={cli}
         onRevoke={(id) => api.revokeCliSession(org, id).then(setCli)}
@@ -238,6 +246,367 @@ function SwarmGovernanceSection({
         />
       ) : null}
     </FormSection>
+  );
+}
+
+const MEMBER_IM_CAPABILITY_GROUPS = [
+  { id: "docs", items: ["docs_read", "docs_write", "tables_read"] },
+  {
+    id: "messaging",
+    items: ["im_read", "im_speak", "meetings_read", "calendar", "directory_read"],
+  },
+  { id: "automation", items: ["routine"] },
+] as const;
+
+const MEMBER_IM_CAPABILITY_TOTAL = MEMBER_IM_CAPABILITY_GROUPS.reduce(
+  (sum, group) => sum + group.items.length,
+  0
+);
+
+/**
+ * Organization-level member personal IM policies (security rules, grouped
+ * capability checklist, and on-demand live app permission health check).
+ * Owners and admins can update switches and run checks.
+ */
+function MemberImPolicySection({
+  org,
+  canChange,
+}: {
+  org: string;
+  canChange: boolean;
+}) {
+  const api = useApi();
+  const cache = useContext(ResourceCacheContext);
+  const key = `member-im-policy:${org}`;
+  const [resource, retry] = useResource(key, (signal) =>
+    api.memberImPolicy(org, signal)
+  );
+  const [written, setWritten] = useState<{
+    base: typeof resource;
+    data: BftMemberImPolicy;
+  }>();
+  const [confirmingDirectoryMatch, setConfirmingDirectoryMatch] = useState(false);
+  const [busyField, setBusyField] = useState<string | null>(null);
+  const [error, setError] = useState<string>();
+  const [health, setHealth] = useState<BftMemberImPolicyHealth | null>(null);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [healthError, setHealthError] = useState<string>();
+
+  if (resource.state !== "ready") {
+    return resource.state === "error" ? (
+      <FormSection
+        description={t.memberImPolicyDescription}
+        id="member-im-policy"
+        title={t.memberImPolicyTitle}
+      >
+        <p className="bft-quiet bft-quiet-inline" role="alert">
+          {t.memberImPolicyUnavailable}
+        </p>
+        <Button hierarchy="secondary-gray" onPress={retry} size="sm">
+          {messages.states.retry}
+        </Button>
+      </FormSection>
+    ) : null;
+  }
+
+  const policy = written?.base === resource ? written.data : resource.data;
+  const disabledSet = new Set(policy.disabled_personal_im_capabilities);
+  const enabledCount = Math.max(0, MEMBER_IM_CAPABILITY_TOTAL - disabledSet.size);
+
+  const updatePolicy = (fieldKey: string, patch: Partial<BftMemberImPolicy>) => {
+    if (!canChange || busyField !== null) return;
+    setBusyField(fieldKey);
+    setError(undefined);
+    api.setMemberImPolicy(org, patch).then(
+      (data) => {
+        cache?.set(key, data);
+        setWritten({ base: resource, data });
+        setBusyField(null);
+        setConfirmingDirectoryMatch(false);
+      },
+      (caught: unknown) => {
+        setBusyField(null);
+        setError(writeErrorMessage(caught));
+      }
+    );
+  };
+
+  const toggleCapability = (capId: string, enabled: boolean) => {
+    const nextDisabled = enabled
+      ? policy.disabled_personal_im_capabilities.filter((id) => id !== capId)
+      : [...policy.disabled_personal_im_capabilities, capId];
+    updatePolicy(`cap:${capId}`, {
+      // oxlint-disable-next-line unicorn/no-array-sort
+      disabled_personal_im_capabilities: [...new Set(nextDisabled)].sort(),
+    });
+  };
+
+  const runHealthCheck = () => {
+    if (!canChange || healthLoading) return;
+    setHealthLoading(true);
+    setHealthError(undefined);
+    api.memberImPolicyHealth(org, { refresh: true }).then(
+      (data) => {
+        setHealth(data);
+        setHealthLoading(false);
+      },
+      (caught: unknown) => {
+        setHealthLoading(false);
+        setHealthError(writeErrorMessage(caught));
+      }
+    );
+  };
+
+  return (
+    <FormSection
+      description={t.memberImPolicyDescription}
+      id="member-im-policy"
+      title={t.memberImPolicyTitle}
+    >
+      <div className="bft-im-policy">
+        <div className="bft-im-block">
+          <div className="bft-im-card">
+            <div className="bft-im-switch-row">
+              <div className="bft-im-switch-copy">
+                <p className="bft-im-switch-title">
+                  {t.memberImPolicyRequireDirectoryEmail}
+                </p>
+                <p className="bft-im-switch-hint">
+                  {t.memberImPolicyRequireDirectoryEmailHint}
+                </p>
+              </div>
+              <div className="bft-im-switch-control">
+                <Toggle
+                  aria-label={t.memberImPolicyRequireDirectoryEmail}
+                  checked={policy.require_directory_email_match}
+                  disabled={!canChange || busyField !== null}
+                  onChange={(event) => {
+                    if (event.target.checked) {
+                      setError(undefined);
+                      setConfirmingDirectoryMatch(true);
+                    } else {
+                      updatePolicy("require_directory_email_match", {
+                        require_directory_email_match: false,
+                      });
+                    }
+                  }}
+                  size="sm"
+                />
+              </div>
+            </div>
+            <div className="bft-im-switch-row">
+              <div className="bft-im-switch-copy">
+                <p className="bft-im-switch-title">
+                  {t.memberImPolicyAttributionSuffix}
+                </p>
+                <p className="bft-im-switch-hint">
+                  {t.memberImPolicyAttributionSuffixHint}
+                </p>
+              </div>
+              <div className="bft-im-switch-control">
+                <Toggle
+                  aria-label={t.memberImPolicyAttributionSuffix}
+                  checked={policy.personal_im_attribution_suffix}
+                  disabled={!canChange || busyField !== null}
+                  onChange={(event) =>
+                    updatePolicy("personal_im_attribution_suffix", {
+                      personal_im_attribution_suffix: event.target.checked,
+                    })
+                  }
+                  size="sm"
+                />
+              </div>
+            </div>
+          </div>
+          {canChange ? null : (
+            <p className="bft-im-admin-note">{t.memberImPolicyAdminOnly}</p>
+          )}
+        </div>
+
+        <div className="bft-im-block">
+          <div className="bft-im-subhead">
+            <div className="bft-im-subhead-copy">
+              <p className="bft-im-subhead-title">{t.memberImCapabilitiesHeading}</p>
+              <p className="bft-im-subhead-desc">{t.memberImCapabilitiesDescription}</p>
+            </div>
+            <span className="bft-im-subhead-meta">
+              {t.memberImCapabilitiesCount(enabledCount, MEMBER_IM_CAPABILITY_TOTAL)}
+            </span>
+          </div>
+          <div className="bft-im-card">
+            {MEMBER_IM_CAPABILITY_GROUPS.map((group) => (
+              <div className="bft-im-cap-group" key={group.id}>
+                <p className="bft-im-cap-group-label">
+                  {t.memberImCapabilityGroups[group.id] ?? group.id}
+                </p>
+                <div className="bft-im-cap-grid">
+                  {group.items.map((capId) => {
+                    const hint = t.memberImCapabilityHints[capId];
+                    return (
+                      <Checkbox
+                        checked={!disabledSet.has(capId)}
+                        disabled={!canChange || busyField !== null}
+                        {...(hint ? { hint } : {})}
+                        key={capId}
+                        label={t.memberImCapabilities[capId] ?? capId}
+                        onChange={(event) =>
+                          toggleCapability(capId, event.target.checked)
+                        }
+                        size="sm"
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="bft-im-block">
+          <div className="bft-im-subhead">
+            <div className="bft-im-subhead-copy">
+              <p className="bft-im-subhead-title">{t.memberImHealthHeading}</p>
+              <p className="bft-im-subhead-desc">{t.memberImHealthDescription}</p>
+            </div>
+            <Button
+              hierarchy="secondary-gray"
+              isDisabled={!canChange || healthLoading}
+              onPress={runHealthCheck}
+              size="xs"
+            >
+              {healthLoading
+                ? t.memberImHealthChecking
+                : health !== null
+                  ? t.memberImHealthRecheck
+                  : t.memberImHealthCheck}
+            </Button>
+          </div>
+          {healthError ? <FieldError message={healthError} /> : null}
+          {health ? (
+            <div className="bft-im-card">
+              {health.providers.map((item) => (
+                <MemberImProviderHealthRow item={item} key={item.provider} />
+              ))}
+            </div>
+          ) : null}
+        </div>
+
+        {error && !confirmingDirectoryMatch ? <FieldError message={error} /> : null}
+      </div>
+      {confirmingDirectoryMatch ? (
+        <ConfirmDialog
+          busy={busyField !== null}
+          confirmLabel={t.memberImPolicyRequireDirectoryEmailConfirmAction}
+          description={t.memberImPolicyRequireDirectoryEmailConfirmBody}
+          error={error}
+          onClose={() => {
+            if (busyField === null) {
+              setConfirmingDirectoryMatch(false);
+              setError(undefined);
+            }
+          }}
+          onConfirm={() =>
+            updatePolicy("require_directory_email_match", {
+              require_directory_email_match: true,
+            })
+          }
+          title={t.memberImPolicyRequireDirectoryEmailConfirmTitle}
+        />
+      ) : null}
+    </FormSection>
+  );
+}
+
+function MemberImProviderHealthRow({ item }: { item: BftMemberImProviderHealth }) {
+  const providerLabel = t.memberImHealthProviderName[item.provider] ?? item.provider;
+  const consoleName = t.memberImHealthProviderConsole[item.provider] ?? providerLabel;
+
+  const isNotConfigured = !item.configured || item.probe_status === "not_configured";
+  const isError = !isNotConfigured && item.probe_status === "error";
+  const isOk = !isNotConfigured && !isError && item.all_ok;
+  const isMissing = !isNotConfigured && !isError && !isOk;
+
+  const missingCaps = isMissing
+    ? item.capabilities.filter((cap) => cap.enabled && cap.status === "missing")
+    : [];
+  const directoryMissing =
+    isMissing &&
+    item.directory_lookup !== null &&
+    item.directory_lookup !== undefined &&
+    !item.directory_lookup.granted;
+
+  const uniqueMissingScopes = new Set<string>();
+  for (const cap of missingCaps) {
+    for (const scope of cap.missing_scopes) {
+      uniqueMissingScopes.add(scope);
+    }
+  }
+  const totalMissing = uniqueMissingScopes.size + (directoryMissing ? 1 : 0);
+
+  let statusTone: "ok" | "warn" | "error" | undefined;
+  let statusText: string;
+  if (isNotConfigured) {
+    statusTone = undefined;
+    statusText = t.memberImHealthStatusNotConfigured;
+  } else if (isError) {
+    statusTone = "error";
+    statusText = t.memberImHealthStatusError;
+  } else if (isOk) {
+    statusTone = "ok";
+    statusText = t.memberImHealthStatusOk;
+  } else {
+    statusTone = "warn";
+    statusText = t.memberImHealthStatusMissing(totalMissing);
+  }
+
+  return (
+    <div className="bft-im-health-provider">
+      <div className="bft-im-health-top">
+        <div className="bft-im-health-id">
+          <span className="bft-im-health-name">{providerLabel}</span>
+          <span className="bft-status" data-tone={statusTone}>
+            {statusText}
+          </span>
+        </div>
+        {isMissing && item.missing_batch_import_json ? (
+          <CopyButton
+            label={t.memberImHealthCopyJsonAria(providerLabel)}
+            text={item.missing_batch_import_json}
+          >
+            {t.memberImHealthCopyJson}
+          </CopyButton>
+        ) : null}
+      </div>
+      {isMissing && (missingCaps.length > 0 || directoryMissing) ? (
+        <div className="bft-im-health-details">
+          <ul className="bft-im-health-list">
+            {missingCaps.map((cap) => (
+              <li className="bft-im-health-row" key={cap.id}>
+                <span className="bft-im-health-row-label">
+                  {t.memberImCapabilities[cap.id] ?? cap.id}
+                </span>
+                <span className="bft-im-health-row-value">
+                  {t.memberImHealthCapMissing(cap.missing_scopes.length)}
+                </span>
+              </li>
+            ))}
+            {directoryMissing ? (
+              <li className="bft-im-health-row">
+                <span className="bft-im-health-row-label">
+                  {t.memberImHealthDirectoryLabel}
+                </span>
+                <span className="bft-im-health-row-value">
+                  {t.memberImHealthDirectoryMissingValue}
+                </span>
+              </li>
+            ) : null}
+          </ul>
+          <p className="bft-im-health-guide">
+            {t.memberImHealthImportGuide(consoleName)}
+          </p>
+        </div>
+      ) : null}
+    </div>
   );
 }
 

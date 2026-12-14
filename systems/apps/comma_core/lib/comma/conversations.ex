@@ -1243,10 +1243,6 @@ defmodule Comma.Conversations do
              version
            ),
          {:ok, [task]} <- present_tasks(workspace, [conversation], user) do
-      if action in [:archive, :unarchive] do
-        Comma.Collaborations.notify_invited_changed(conversation_id)
-      end
-
       {:ok, task}
     else
       {:error, _} = error -> error
@@ -1547,12 +1543,6 @@ defmodule Comma.Conversations do
             "conversation_id" => conversation_id,
             "initiator_kind" => "human"
           }
-        )
-      end
-
-      if status == "cancelled" do
-        Comma.Collaborations.notify_invited_changed(
-          ended["conversation_id"] || salix_conversation_id(binding)
         )
       end
 

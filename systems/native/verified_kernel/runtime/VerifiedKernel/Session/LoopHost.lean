@@ -151,7 +151,7 @@ def resolutionEvents (sessionId result fallback : Term) : KernelM (List Term) :=
   let (operation, params) ← operationAndParams result fallback
   if operation == b "" then return []
   -- A Task the Router marks as its own work carries nobody's request.
-  let handed := if operation == taskCreate && ov params "triage_delegation_ref" == nil &&
+  let handed := if operation == taskCreate &&
       ov params "own_work" != a "true" then
       let source := ov params "source_message_id"
       [Term.map ([(b "type", b "provider_reply_obligation_resolved"), (b "session_id", sessionId),
@@ -178,8 +178,8 @@ def resolutionEvents (sessionId result fallback : Term) : KernelM (List Term) :=
 obligation of a successful Task creation. -/
 def cardObligationEvents (sessionId result fallback : Term) : KernelM (List Term) := do
   if !result.isMap || !successfulTerminal result then return []
-  let (operation, params) ← operationAndParams result fallback
-  if operation != taskCreate || ov params "triage_delegation_ref" != nil then return []
+  let (operation, _params) ← operationAndParams result fallback
+  if operation != taskCreate then return []
   if (automaticCardTarget result).isMap || cardNotApplicable result then return []
   let content := decodedContent result
   let conversation := match textKey content "conversation_id" with

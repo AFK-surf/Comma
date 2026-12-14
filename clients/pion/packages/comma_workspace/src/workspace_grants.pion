@@ -1,0 +1,151 @@
+// A workspace's kind and its grants (clients/packages/core/src/workspace-capabilities.ts `getWorkspaceCapabilities`):
+// the only place in clients/pion that reads a kind's string. The API still authorizes each operation.
+
+///|
+/// A workspace's kind as the server names it (contract.ts `WorkspaceKind`): a person's own (`standard`), one an older
+/// server names no kind for (also a person's own), a guest's, a Team Workspace, or a kind this client does not know.
+#derive(Eq)
+pub enum WorkspaceKind {
+  Standard
+  Unnamed
+  Guest
+  Team
+  Other
+}
+
+///|
+/// The kind the server's `kind` names ("" none).
+pub fn workspace_kind(kind : String) -> WorkspaceKind {
+  match kind {
+    "standard" => WorkspaceKind::Standard
+    "" => WorkspaceKind::Unnamed
+    "guest" => WorkspaceKind::Guest
+    "team" => WorkspaceKind::Team
+    _ => WorkspaceKind::Other
+  }
+}
+
+///|
+/// Whether `kind` names a Team Workspace.
+pub fn is_team(kind : String) -> Bool {
+  workspace_kind(kind) == WorkspaceKind::Team
+}
+
+///|
+/// Whether `kind` names a guest's workspace.
+pub fn is_guest(kind : String) -> Bool {
+  workspace_kind(kind) == WorkspaceKind::Guest
+}
+
+///|
+/// Whether `kind` names a person's own workspace, as `standard` or as no kind (an older server's).
+pub fn is_own(kind : String) -> Bool {
+  match workspace_kind(kind) {
+    WorkspaceKind::Standard | WorkspaceKind::Unnamed => true
+    _ => false
+  }
+}
+
+///|
+/// What a workspace offers this client, one field per `WorkspaceCapability`.
+#derive(Eq)
+pub struct WorkspaceGrants {
+  pub personal_billing : Bool
+  pub personal_llm_accounts : Bool
+  pub local_computers : Bool
+  pub voice : Bool
+  pub personal_channels : Bool
+  pub public_shares : Bool
+  pub personal_recommendations : Bool
+  pub auto_recover_workspace : Bool
+  pub cft_swarm_requests : Bool
+  pub inherit_location_sharing : Bool
+  pub local_drive : Bool
+  pub preferred_recovery_workspace : Bool
+  pub personal_meeting_bot : Bool
+  pub org_settings : Bool
+  pub org_people : Bool
+  pub org_plugins : Bool
+  pub isolated_browser : Bool
+}
+
+///|
+/// No grants: a kind this client does not know.
+pub let no_grants : WorkspaceGrants = WorkspaceGrants::{
+  personal_billing: false,
+  personal_llm_accounts: false,
+  local_computers: false,
+  voice: false,
+  personal_channels: false,
+  public_shares: false,
+  personal_recommendations: false,
+  auto_recover_workspace: false,
+  cft_swarm_requests: false,
+  inherit_location_sharing: false,
+  local_drive: false,
+  preferred_recovery_workspace: false,
+  personal_meeting_bot: false,
+  org_settings: false,
+  org_people: false,
+  org_plugins: false,
+  isolated_browser: false,
+}
+
+// (`personalCapabilities`: a guest's)
+let personal_grants : WorkspaceGrants = WorkspaceGrants::{
+  ..no_grants,
+  personal_billing: true,
+  personal_llm_accounts: true,
+  local_computers: true,
+  voice: true,
+  personal_channels: true,
+  public_shares: true,
+  personal_recommendations: true,
+  auto_recover_workspace: true,
+}
+
+// (`standardCapabilities`: a person's own)
+let standard_grants : WorkspaceGrants = WorkspaceGrants::{
+  ..personal_grants,
+  cft_swarm_requests: true,
+  inherit_location_sharing: true,
+  local_drive: true,
+  preferred_recovery_workspace: true,
+  personal_meeting_bot: true,
+}
+
+// (`teamCapabilities`)
+let team_grants : WorkspaceGrants = WorkspaceGrants::{
+  ..no_grants,
+  local_computers: true,
+  cft_swarm_requests: true,
+  org_settings: true,
+  org_people: true,
+  org_plugins: true,
+  isolated_browser: true,
+  personal_recommendations: true,
+}
+
+///|
+/// What a workspace of `kind` offers. One an older server names no kind for is a person's own without
+/// `cftSwarmRequests` (`legacyStandardGrants`); a kind this client does not know offers nothing.
+pub fn workspace_grants(kind : String) -> WorkspaceGrants {
+  match workspace_kind(kind) {
+    WorkspaceKind::Standard => standard_grants
+    WorkspaceKind::Unnamed => WorkspaceGrants::{ ..standard_grants, cft_swarm_requests: false }
+    WorkspaceKind::Guest => personal_grants
+    WorkspaceKind::Team => team_grants
+    WorkspaceKind::Other => no_grants
+  }
+}
+
+///|
+/// The name a workspace goes by (contract.ts `workspaceLabel`): a team's its organization's, else its own; a guest's
+/// its own; `personal` for a person's own or where the name is missing.
+pub fn workspace_label(kind : String, name : String, org_name : String, personal : String) -> String {
+  match workspace_kind(kind) {
+    WorkspaceKind::Team => if org_name != "" { org_name } else if name != "" { name } else { personal }
+    WorkspaceKind::Guest => if name != "" { name } else { personal }
+    _ => personal
+  }
+}

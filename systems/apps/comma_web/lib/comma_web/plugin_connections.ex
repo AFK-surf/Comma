@@ -11,6 +11,7 @@ defmodule CommaWeb.PluginConnections do
   alias Salix.Control.PluginSetup
   alias Salix.Control.Plugins, as: SalixPlugins
   alias SalixAgent.PluginStore
+  alias SalixStore.OAuth.LarkSuite.ScopeCatalog
 
   @legacy_connection_kinds ~w(managed_oauth native_mcp_oauth)
   @member_toolkits ~w(slack gmail googlecalendar googledrive outlook)
@@ -379,17 +380,20 @@ defmodule CommaWeb.PluginConnections do
 
   defp optional_unused_native_mcp?(_id, _resolved, _mcps, _required_connections), do: false
 
-  defp member_sign_in_source(workspace, user_id, provider) do
+  @doc false
+  def member_sign_in_source(workspace, user_id, provider) do
     if workspace["owner_user_id"] == user_id do
-      [
-        %{
-          "connectionId" => member_connection_id(provider),
-          "toolkit" => provider,
-          "kind" => "managed_oauth",
-          "state" => member_sign_in_state(workspace, user_id, provider),
-          "candidates" => []
-        }
-      ]
+      {state, account} = member_sign_in_details(workspace, user_id, provider)
+
+      entry = %{
+        "connectionId" => member_connection_id(provider),
+        "toolkit" => provider,
+        "kind" => "managed_oauth",
+        "state" => state,
+        "candidates" => []
+      }
+
+      [if(account, do: Map.put(entry, "account", account), else: entry)]
     else
       []
     end
@@ -403,6 +407,11 @@ defmodule CommaWeb.PluginConnections do
   newer scope still reads what its scopes allow until the owner reconnects.
   """
   def member_sign_in_state(workspace, user_id, provider) when provider in ~w(lark feishu) do
+    {state, _account} = member_sign_in_details(workspace, user_id, provider)
+    state
+  end
+
+  defp member_sign_in_details(workspace, user_id, provider) when provider in ~w(lark feishu) do
     binding =
       workspace["default_group_id"]
       |> OAuthBindings.list()
@@ -420,16 +429,38 @@ defmodule CommaWeb.PluginConnections do
     with %{} <- binding,
          {:ok, _identity} <-
            CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source),
-         {:ok, connection} <- SalixStore.OAuth.get(binding["connection_id"]),
-         true <-
-           SalixIM.Provider.Lark.Registration.member_scopes(provider) --
-             List.wrap(connection["scopes"]) == [] do
-      "ready"
+         {:ok, connection} <- SalixStore.OAuth.get(binding["connection_id"]) do
+      account = %{
+        "name" =>
+          blank_to_nil(connection["provider_account_name"]) ||
+            blank_to_nil(binding["provider_account_name"]),
+        "openId" =>
+          blank_to_nil(connection["provider_account_id"]) ||
+            blank_to_nil(binding["provider_account_id"]),
+        "verificationMethod" => blank_to_nil(connection["verification_method"]),
+        "workspaceName" => blank_to_nil(workspace["name"])
+      }
+
+      state =
+        if ScopeCatalog.member_baseline_scopes() -- List.wrap(connection["scopes"]) == [],
+          do: "ready",
+          else: "needs_reauthorization"
+
+      {state, account}
     else
-      nil -> "needs_authorization"
-      _ -> "needs_reauthorization"
+      nil -> {"needs_authorization", nil}
+      _ -> {"needs_reauthorization", nil}
     end
   end
+
+  defp blank_to_nil(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp blank_to_nil(_value), do: nil
 
   defp member_connection_id(provider), do: provider <> "-member"
 
@@ -1742,7 +1773,8 @@ defmodule CommaWeb.PluginConnections do
   # it has one (`member_app/2`), with the Workspace's own bot app when it has
   # none, and fails closed and says so without either: never with a default
   # app or another organization's.
-  defp member_sign_in(user, workspace, plugin_id, plugin, opts \\ []) do
+  @doc false
+  def member_sign_in(user, workspace, plugin_id, plugin, opts \\ []) do
     with true <- workspace["owner_user_id"] == user["id"],
          true <-
            opts[:again] == true or
@@ -1751,8 +1783,9 @@ defmodule CommaWeb.PluginConnections do
       case SalixWeb.OAuthFlow.begin_member_device(
              workspace["salix_tenant_id"],
              plugin_id,
-             SalixIM.Provider.Lark.Registration.member_scopes(plugin_id),
-             member_app_source(workspace, user, app)
+             SalixIM.Provider.Lark.Registration.desired_member_scopes(plugin_id),
+             member_app_source(workspace, user, app),
+             group_id: workspace["default_group_id"]
            ) do
         {:ok, begun} ->
           {:ok,
@@ -1769,7 +1802,13 @@ defmodule CommaWeb.PluginConnections do
         {:error, reason} ->
           cond do
             app == :organization and member_oauth_fallback?(reason) ->
-              begin_member_oauth_sign_in(user, workspace, plugin_id, plugin, opts[:attempt])
+              case check_browser_oauth_fallback_policy(workspace) do
+                :allow ->
+                  begin_member_oauth_sign_in(user, workspace, plugin_id, plugin, opts[:attempt])
+
+                {:deny, code} ->
+                  failed_member_sign_in(plugin, plugin_id, {:device_refused, code})
+              end
 
             app == :organization ->
               failed_member_sign_in(plugin, plugin_id, reason)
@@ -1806,6 +1845,17 @@ defmodule CommaWeb.PluginConnections do
        do: true
 
   defp member_oauth_fallback?(_reason), do: false
+
+  defp check_browser_oauth_fallback_policy(%{"kind" => "team", "org_id" => org_id})
+       when is_binary(org_id) and org_id != "" do
+    case Comma.Ports.CftBridge.member_im_policy(org_id) do
+      {:ok, %{require_directory_email_match: false}} -> :allow
+      {:ok, %{require_directory_email_match: true}} -> {:deny, "directory_email_match_required"}
+      _error -> {:deny, "directory_policy_unavailable"}
+    end
+  end
+
+  defp check_browser_oauth_fallback_policy(_workspace), do: :allow
 
   defp begin_member_oauth_sign_in(user, workspace, plugin_id, plugin, attempt) do
     connection_id = member_connection_id(plugin_id)
@@ -1894,11 +1944,14 @@ defmodule CommaWeb.PluginConnections do
       workspace["default_group_id"],
       plugin_id,
       %{
-        "alias" => CommaWeb.RecommendationPreviewCatalog.binding_alias(plugin_id),
-        "scopes" => SalixIM.Provider.Lark.Registration.member_scopes(plugin_id)
+        "alias" => CommaWeb.RecommendationPreviewCatalog.binding_alias(plugin_id)
       },
       app_source: %{"kind" => "tenant_oauth_app"},
+      baseline: ScopeCatalog.member_baseline_scopes(),
+      desired_default: SalixIM.Provider.Lark.Registration.desired_member_scopes(plugin_id),
+      fallback_mode: :baseline_cap,
       comma_member: %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+      workspace_name: workspace["name"],
       owner: owner,
       authorized_by: owner,
       comma_operation: %{

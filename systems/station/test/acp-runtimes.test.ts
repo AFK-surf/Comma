@@ -548,4 +548,24 @@ describe("Discovery, machine logins, profile checks, config validation, tool nor
     const kiroCheck = await checkProfile({ runtime: "kiro", kind: "subscription", key: "", via: {}, home: freshHome, env: kiroEnv, machine: true, lang: "en" });
     assert.equal(kiroCheck.state, "login");
   });
+
+  test("commandAuth passes claude privacy defaults and preserves explicit overrides", async () => {
+    const binDir = join(data, "claude-privacy-bin");
+    mkdirSync(binDir, { recursive: true });
+    const dump = join(binDir, "env.txt");
+    const claudeScript = join(binDir, "claude");
+    writeFileSync(
+      claudeScript,
+      `#!/bin/sh
+printf '%s|%s|%s|%s|%s|%s|%s|%s' "$DISABLE_ERROR_REPORTING" "$BUN_ENABLE_CRASH_REPORTING" "$CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY" "$DISABLE_BUG_COMMAND" "$DISABLE_FEEDBACK_COMMAND" "$CLAUDE_CODE_DISABLE_VITALS_EMITTER" "$DISABLE_TELEMETRY" "$DO_NOT_TRACK" > "${dump}"
+echo '{"loggedIn":true}'
+`,
+    );
+    chmodSync(claudeScript, 0o755);
+    const auth = await Effect.runPromise(
+      commandAuth("claude", claudeScript, { PATH: `${binDir}${delimiter}${origPath}`, HOME: data, DO_NOT_TRACK: "0" }),
+    );
+    assert.equal(auth.status, "authenticated");
+    assert.equal(readFileSync(dump, "utf8"), "1|0|1|1|1|1|1|0");
+  });
 });

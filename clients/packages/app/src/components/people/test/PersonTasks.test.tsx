@@ -698,4 +698,67 @@ describe("PersonTasks", () => {
 
     expect(screen.getByText("Unleavable task")).toBeTruthy();
   });
+
+  it("closes an open hosted collaboration via ... menu after confirmation and buckets closed member collaborations", async () => {
+    const hostedOpen = {
+      id: "task_host_open",
+      conversationId: "cnv_host_open",
+      groupId: "g_collab_host",
+      workspaceId: "w_me",
+      kind: "agent_task" as const,
+      title: "Hosted open collab",
+      status: "active",
+      archiveVersion: 1790000099000,
+      updatedAt: 1790000099000,
+      together: ["u_cat"],
+      togetherCount: 2,
+      archiveAvailability: { allowed: false, reason: "not_finished" },
+      source: "salix.conversation" as const,
+      workspaceName: "Work",
+    };
+    const closedMember = memberCollab({
+      id: "col_closed_member",
+      title: "Closed member collab",
+      status: "active",
+      task: { id: "cnv_closed_member", group_id: "g_cat", workspace_id: "w_cat" },
+      task_status: "cancelled",
+    });
+    const { core } = renderPersonTasks([], {
+      sidebar: true,
+      tasks: [hostedOpen],
+      collaborations: [closedMember],
+      calls: (method) => (method === "tasks.setStatus" ? true : null),
+    });
+    await flush();
+
+    // Closed member collaboration is bucketed under Cancelled while preserving history.
+    const groups = screen.getAllByTestId("person-task-group");
+    expect(groups.some((g) => g.textContent?.includes("Cancelled"))).toBe(true);
+    expect(screen.getByText("Closed member collab")).toBeTruthy();
+
+    const hostRow = screen
+      .getByText("Hosted open collab")
+      .closest("[data-testid='person-task']");
+    expect(hostRow).toBeTruthy();
+
+    fireEvent.contextMenu(hostRow!);
+    await flush();
+    await user().click(screen.getByRole("menuitem", { name: "Close collaboration" }));
+    await flush();
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent("Close this collaboration?");
+    await user().click(screen.getByRole("button", { name: "Close collaboration" }));
+    await flush();
+
+    expect(core.sent).toContainEqual([
+      "tasks.setStatus",
+      {
+        group: "g_collab_host",
+        conversation: "cnv_host_open",
+        status: "cancelled",
+        version: 1790000099000,
+      },
+    ]);
+  });
 });

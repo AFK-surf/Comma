@@ -1,0 +1,492 @@
+// This Mac's compute node as the desktop wires it: the cloud's calls and answers over a made-up API (the paths, the
+// idempotency key, every failure install-authorization.ts reads), the disk as the helper reports it, a page action on
+// the service (compute_node_test.pion's made-up Mac), and the helper run as a real process with its deadline.
+
+import "comma_app"
+import "json"
+
+// (the made-up API: each call logged as "METHOD path [key]", answered by `answer`)
+fn ch_cloud(log : Array[String], answer : (String, String) -> (Int, String)) -> ComputeAuthority {
+  compute_cloud(fn(m, p, b, h) {
+    let key = if h.length() > 0 { " " + h[0].0 + "=" + h[0].1 } else { "" }
+    debug_assert((m == "POST") == (b == "{}"), "a POST sends {}, a GET nothing")
+    log.push(m + " " + p + key)
+    answer(m, p)
+  }, fn(ws, reg) { compute_recovery_descriptor("https://api.example/", "tok-lin", ws, reg) })
+}
+
+// (a descriptor with every field api-schemas.ts requires, for `reg`)
+fn ch_descriptor(reg : String, extra~ : String = "") -> String {
+  "{\"version\":1,\"claim_url\":\"https://claim.example/c\",\"expires_at\":\"2026-12-14T11:00:00Z\",\"ticket\":\"tkt-1\",\"registration_id\":\"" + reg + "\"" + extra + "}"
+}
+
+let ch_reg : String = "{\"registration\":{\"id\":\"reg-1\",\"status\":\"ready\",\"host_bound\":true,\"connected\":true,\"device_id\":\"dev-1\",\"work_activity\":\"idle\"}}"
+
+test "cloud: each call's path, method and idempotency key, and the Registration read off its answer" {
+  let log : Array[String] = []
+  let a = ch_cloud(log, fn(_m, p) {
+    if p.ends_with("/registrations") || p.ends_with("/retry") {
+      (201, "{\"descriptor\":" + ch_descriptor("reg-1") + ",\"registration\":{\"id\":\"reg-1\"}}")
+    } else if p.ends_with("/cancel") {
+      (200, "{\"registration\":{\"id\":\"reg-1\",\"status\":\"removed\",\"host_bound\":false}}")
+    } else {
+      (200, ch_reg)
+    }
+  })
+  let base = "/v1/comma/workspaces/ws-1/compute-nodes/agent-vmm"
+  match (a.authorize)("req-1", "ws-1") {
+    Ok((reg, d)) => debug_assert(reg == "reg-1" && d.contains("\"ticket\":\"tkt-1\""), "the descriptor as written")
+    Err(e) => panic(e.message)
+  }
+  debug_assert((a.retry)("ws-1", "reg-1") is Ok(_), "retry")
+  debug_assert((a.configure)("ws-1", "reg-1", true) == Ok("ready") && (a.revoke)("ws-1", "reg-1") == Ok("ready"), "the status left")
+  match (a.inspect)("ws-1", "reg-1") {
+    Ok(r) => debug_assert(r.host_bound == Some(true) && r.connected == Some(true) && r.device_id == "dev-1" && r.work_activity == "idle", "inspect")
+    Err(e) => panic(e.message)
+  }
+  debug_assert((a.cancel_request)("ws-1", "req-1") == Ok(("reg-1", false)), "cancel")
+  debug_assert(log == [
+    "POST " + base + "/registrations idempotency-key=req-1", "POST " + base + "/registrations/reg-1/retry",
+    "POST " + base + "/registrations/reg-1/enable", "POST " + base + "/registrations/reg-1/revoke", "GET " + base + "/registrations/reg-1",
+    "POST " + base + "/registrations/requests/req-1/cancel",
+  ], "paths: " + log.join(" | "))
+  // (a recovery's descriptor is made here, never asked of the API: its URL on the session's origin)
+  match (a.recovery_descriptor)("ws-1", "reg-1") {
+    Ok(d) => {
+      let v = match json::parse(d) { Ok(v) => v; Err(_) => panic("json") }
+      debug_assert(v.get_str("recovery_url") == Some("https://api.example" + base + "/registrations/reg-1/recovery") && v.get_str("authorization") == Some("tok-lin"), "descriptor")
+    }
+    Err(e) => panic(e.message)
+  }
+  debug_assert(log.length() == 6, "no call for the descriptor")
+}
+
+test "cloud: no answer is an unknown outcome; a scoped 404 is not this session's; a retry without a ticket; ids refused" {
+  let gone = ch_cloud([], fn(_m, _p) { (0, "") })
+  match (gone.authorize)("req-1", "ws-1") {
+    Err(e) => debug_assert(e.reason == "outcome_unknown" && e.code == "cloud_unavailable", "no answer")
+    Ok(_) => panic("answered")
+  }
+  let busy = ch_cloud([], fn(_m, _p) { (503, "{\"error\":{\"code\":\"upstream_unavailable\"}}") })
+  debug_assert(match (busy.inspect)("ws-1", "reg-1") { Err(e) => e.code == "cloud_unavailable"; _ => false }, "the proxy's upstream_unavailable")
+  let missing = ch_cloud([], fn(_m, _p) { (404, "{\"error\":{\"code\":\"not_found\"}}") })
+  debug_assert(match (missing.inspect)("ws-1", "reg-1") { Err(e) => e.code == "not_found"; _ => false }, "scoped 404")
+  debug_assert(match (missing.authorize)("req-1", "ws-1") { Err(e) => e.code == "" && e.reason == "command_failed"; _ => false }, "an unscoped 404 is a failure")
+  let spent = ch_cloud([], fn(_m, _p) { (409, "{\"error\":{\"code\":\"registration_not_retryable\"}}") })
+  debug_assert(match (spent.retry)("ws-1", "reg-1") { Err(e) => e.code == "not_retryable"; _ => false }, "no new ticket")
+  // (a descriptor of another Registration is an identity change: no answer it can use)
+  let other = ch_cloud([], fn(_m, _p) { (201, "{\"descriptor\":" + ch_descriptor("reg-2") + ",\"registration\":{\"id\":\"reg-1\"}}") })
+  debug_assert(match (other.authorize)("req-1", "ws-1") { Err(e) => e.reason == "outcome_unknown"; _ => false }, "identity changed")
+  // (a status the contract does not have is no answer)
+  let odd = ch_cloud([], fn(_m, _p) { (200, "{\"registration\":{\"id\":\"reg-1\",\"status\":\"exploded\"}}") })
+  debug_assert(match (odd.inspect)("ws-1", "reg-1") { Err(e) => e.reason == "outcome_unknown"; _ => false }, "unknown status")
+  // (ids are put in the path as they are: anything else never reaches the API)
+  let log : Array[String] = []
+  let a = ch_cloud(log, fn(_m, _p) { (200, ch_reg) })
+  for bad in ["", "../x", "ws 1", "ws/1"] {
+    debug_assert((a.inspect)(bad, "reg-1") is Err(_) && (a.authorize)("req-1", bad) is Err(_), "refused: " + bad)
+  }
+  debug_assert(log.length() == 0, "nothing sent")
+}
+
+test "disk: read on one boot, canonical counts; another boot shows none; a failed read keeps the last, not fresh" {
+  let page = "{\"bootId\":\"b1\",\"collectedAt\":\"2026-12-14T10:00:00Z\",\"environments\":[]}"
+  let disk = "{\"collectedAt\":\"2026-12-14T10:00:00Z\",\"bootId\":\"b1\",\"guestStateFs\":{\"usedBytes\":\"13207024640\",\"capacityBytes\":\"68719476736\",\"importReservationBytes\":\"0\"}}"
+  match compute_disk_of(page, disk) {
+    Ok(Some(d)) => debug_assert(d.used_bytes == "13207024640" && d.capacity_bytes == "68719476736" && d.fresh && d.collected_at == 1797242400000L, "read")
+    _ => panic("not read")
+  }
+  debug_assert(compute_disk_of("{\"bootId\":\"b0\",\"collectedAt\":\"2026-12-14T10:00:00Z\"}", disk) == Ok(None), "another boot")
+  debug_assert(compute_disk_of(page, "{\"collectedAt\":\"2026-12-14T10:00:00Z\",\"bootId\":\"b1\",\"guestStateFs\":{\"usedBytes\":\"-1\",\"capacityBytes\":\"2\"}}") is Err(_), "not a count")
+  debug_assert(compute_disk_of("nope", disk) is Err(_), "unreadable page")
+  let log : Array[String] = []
+  let ports = ComputeHostPorts::{
+    run: fn(_f, a, _i, _t) { log.push(a[0]); Err(compute_failure("gone", reason="outcome_unknown")) }, read: fn(_p) { Err(true) },
+    write: fn(_p, _t) { true }, remove: fn(_p) { true }, now: fn() { 0L }, new_id: fn() { "x" },
+  }
+  let last = comma_app::ComputeDisk::{ used_bytes: "1", capacity_bytes: "2", collected_at: 5L, fresh: true }
+  debug_assert(compute_disk_read(ports, "/helper", Some(last)) == Some({ ..last, fresh: false }), "kept, not fresh")
+  debug_assert(log == ["local-environments"], "the summary is not read once the page failed: " + log.join(","))
+}
+
+test "act: Enable binds the workspace asked in, Disconnect carries the binding, maintenance cannot start here" {
+  let r = cn_rig()
+  cn_healthy(r, "succeeded")
+  r.remote = cn_remote("ready")
+  let s = cn_opened(r)
+  debug_assert(compute_act(s, "enable", "", None) == "action_failed", "no workspace, nothing bound")
+  debug_assert(compute_act(s, "enable", "ws-1", None) == "", "enabled")
+  debug_assert(s.state().binding_workspace_id == "ws-1" && cn_count(r.cloud, "authorize") == 1, "bound to ws-1")
+  for id in ["update_host", "resume_maintenance", "reinstall_reset", "uninstall_reset", "force_recovery", "repair"] {
+    debug_assert(compute_act(s, id, "ws-1", cn_expect(s)) == "local_failed", id)
+  }
+  debug_assert(compute_act(s, "recover", "ws-1", None) == "action_failed", "an unbound recover needs the authorization page")
+  // (a disconnect confirmed on a binding that changed since is refused)
+  let stale = match cn_expect(s) { Some(e) => Some({ ..e, binding_revision: e.binding_revision + 1 }); None => None }
+  debug_assert(compute_act(s, "remove", "ws-1", stale) == "action_failed" && cn_count(r.cloud, "revoke") == 0, "stale binding refused")
+  debug_assert(compute_act(s, "remove", "ws-1", cn_expect(s)) == "" && cn_count(r.cloud, "revoke") == 1, "disconnected")
+}
+
+test "helper: a real process's stdout, its structured failure, its deadline, and a helper not there" (w : World) {
+  debug_assert(compute_run(w, "/bin/sh", ["-c", "cat"], "{\"a\":1}", 5000) == Ok("{\"a\":1}"), "stdin to stdout")
+  match compute_run(w, "/bin/sh", ["-c", "echo '{\"error\":{\"code\":\"owner_busy\",\"reason\":\"busy\",\"requestId\":\"r1\"}}'; exit 3"], "", 5000) {
+    Err(e) => debug_assert(e.reason == "command_failed" && e.code == "owner_busy" && e.native_reason == "busy" && e.request_id == "r1", "structured")
+    Ok(_) => panic("succeeded")
+  }
+  match compute_run(w, "/bin/sh", ["-c", "sleep 30"], "", 300) {
+    Err(e) => debug_assert(e.reason == "outcome_unknown", "timed out")
+    Ok(_) => panic("succeeded")
+  }
+  debug_assert(match compute_run(w, "/nonexistent/agent-vmm-lifecycle", ["status"], "", 1000) { Err(e) => e.reason == "missing"; _ => false }, "missing")
+}
+
+test "uuid: version 4, its variant, from the system's random" {
+  let u = compute_uuid()
+  debug_assert(uuid_ok(u) && u.code_unit_at(14) == 0x34 && ["8", "9", "a", "b"].contains(u.slice(19, 20).to_string()), "uuid: " + u)
+  debug_assert(compute_uuid() != u, "another each time")
+}
+
+test "cloud: a descriptor must be the schema's whole, strict; an absent one is no answer; null is no ticket" {
+  let answer = fn(body : String) { ch_cloud([], fn(_m, _p) { (201, body) }) }
+  let reg = ",\"registration\":{\"id\":\"reg-1\"}}"
+  debug_assert(match ((answer("{\"descriptor\":null" + reg)).authorize)("req-1", "ws-1") { Ok((r, d)) => r == "reg-1" && d == ""; _ => false }, "null: no ticket")
+  for bad in ["{\"registration\":{\"id\":\"reg-1\"}}", "{\"descriptor\":{\"registration_id\":\"reg-1\"}" + reg, "{\"descriptor\":" + ch_descriptor("reg-1", extra=",\"more\":1") + reg, "{\"descriptor\":" + ch_descriptor("reg-1").replace("\"version\":1", "\"version\":2") + reg, "{\"descriptor\":\"x\"" + reg] {
+    debug_assert(match ((answer(bad)).authorize)("req-1", "ws-1") { Err(e) => e.reason == "outcome_unknown"; _ => false }, "refused: " + bad)
+  }
+  debug_assert(compute_descriptor_ok(match json::parse(ch_descriptor("reg-1", extra=",\"request_id\":\"req-1\"")) { Ok(v) => v; Err(_) => panic("json") }, "reg-1"), "with its request")
+  // (a Registration without a valid id is no answer)
+  let noid = ch_cloud([], fn(_m, _p) { (200, "{\"registration\":{\"status\":\"ready\"}}") })
+  debug_assert(match (noid.inspect)("ws-1", "reg-1") { Err(e) => e.reason == "outcome_unknown"; _ => false }, "no id")
+}
+
+test "accounts: each has its own intent; an audience is compared as an origin" {
+  let a = compute_intent_path("/d", "https://api.example", "u1")
+  debug_assert(a.starts_with("/d/compute-node-intent.json.accounts/") && a.ends_with(".json") && a != compute_intent_path("/d", "https://api.example", "u2") && a != compute_intent_path("/d", "https://other.example", "u1"), "one per account")
+  debug_assert(compute_origin("https://API.example.com/") == "https://api.example.com" && compute_origin("https://api.example.com") == "https://api.example.com", "origin")
+}
+
+test "act: an id the page does not have fails, never passes as done" {
+  let r = cn_rig()
+  cn_healthy(r, "succeeded")
+  let s = cn_opened(r)
+  debug_assert(compute_act(s, "explode", "ws-1", None) == "action_failed", "unknown id")
+}
+
+test "helper: Quit ends it at once; stderr written in bulk never blocks stdout; a failed write of its input is unknown" (w : World) {
+  let quit = AtomicInt::new(1)
+  debug_assert(match compute_run(w, "/bin/sh", ["-c", "sleep 30"], "", 30000, cancel=quit) { Err(e) => e.reason == "outcome_unknown"; _ => false }, "quit")
+  debug_assert(compute_run(w, "/bin/sh", ["-c", "head -c 300000 /dev/zero >&2; printf ok"], "", 10000) == Ok("ok"), "stderr drained")
+  // (a character cut across two reads stays whole)
+  debug_assert(compute_run(w, "/bin/sh", ["-c", "printf '\\344\\270'; sleep 0.1; printf '\\255'"], "", 10000) == Ok("中"), "UTF-8 across reads")
+}
+
+test "disk: a boot it does not name, a time that does not read, or no import reservation is no read" {
+  let page = "{\"bootId\":\"b1\"}"
+  let disk = fn(boot : String, at : String, fs : String) { "{\"collectedAt\":\"" + at + "\",\"bootId\":\"" + boot + "\",\"guestStateFs\":" + fs + "}" }
+  let fs = "{\"usedBytes\":\"1\",\"capacityBytes\":\"2\",\"importReservationBytes\":\"0\"}"
+  debug_assert(compute_disk_of(page, disk("b1", "2026-12-14T10:00:00Z", fs)) is Ok(Some(_)), "read")
+  debug_assert(compute_disk_of("{\"bootId\":\"\"}", disk("", "2026-12-14T10:00:00Z", fs)) is Err(_), "no boot named")
+  debug_assert(compute_disk_of(page, disk("b1", "yesterday", fs)) is Err(_), "no time")
+  debug_assert(compute_disk_of(page, disk("b1", "2026-12-14T10:00:00Z", "{\"usedBytes\":\"1\",\"capacityBytes\":\"2\"}")) is Err(_), "no import reservation")
+}
+
+// (the thread's state machine over the made-up Mac (compute_node_test.pion), a made-up vault whose session a test
+// changes, and a made-up API that logs each call with the account whose bearer it carried)
+struct RunRig {
+  r : CnRig
+  mut now : Option[ComputeSession]
+  sent : Array[String]
+  said : Array[ComputeEv]
+  mut on_send : (String) -> Unit
+  mut on_maint : () -> Unit
+  mut on_session : () -> Unit
+  mut maint_reads : Int
+  mut disk_reads : Int
+}
+
+fn run_session(user : String, id : String) -> ComputeSession {
+  ComputeSession::{ bearer: "tok-" + user, id, audience: "https://api.example", user }
+}
+
+fn run_rig() -> RunRig {
+  let r = cn_rig()
+  cn_healthy(r, "succeeded")
+  RunRig::{ r, now: Some(run_session("lin", "s1")), sent: [], said: [], on_send: fn(_p) { () }, on_maint: fn() { () }, on_session: fn() { () }, maint_reads: 0, disk_reads: 0 }
+}
+
+fn RunRig::start(self : RunRig, eligible~ : Bool = true) -> ComputeRun {
+  ComputeRun::new(ComputeRunDeps::{
+    session: fn() { let now = self.now; (self.on_session)(); now },
+    ports: self.r.ports(),
+    send: fn(s, m, p, _b, _h) {
+      self.sent.push(s.user + " " + m + " " + p)
+      (self.on_send)(p)
+      if m == "POST" && p.ends_with("/registrations") {
+        (201, "{\"descriptor\":" + ch_descriptor("reg-1") + ",\"registration\":{\"id\":\"reg-1\"}}")
+      } else {
+        (200, ch_reg)
+      }
+    },
+    descriptor: fn(s, _ws, reg) { Ok("{\"registration_id\":\"" + reg + "\",\"by\":\"" + s.user + "\"}") },
+    maintenance: fn() {
+      self.maint_reads += 1
+      (self.on_maint)()
+      comma_app::HostMaintenanceState::{ installation: "installed", installed_release_id: "1", selected_release_id: "1", update_available: false, operation: None, record_unreadable: false, force_recovery_recommended: false, preparation_phase: "" }
+    },
+    disk: fn(last) { self.disk_reads += 1; last },
+    intent_dir: "/d", helper: "/helper", eligible,
+    emit: fn(ev) { self.said.push(ev) },
+  })
+}
+
+// (as the app starts: the thread made, then the page's first generation told, as its account effect does)
+fn RunRig::begin(self : RunRig, eligible~ : Bool = true) -> ComputeRun {
+  let run = self.start(eligible~)
+  run.session_changed(1)
+  run
+}
+
+fn RunRig::last_state(self : RunRig) -> (Int, Option[comma_app::ComputeNodeState]) {
+  let mut out = (-1, None)
+  for ev in self.said {
+    match ev { ComputeEv::State(_, e, _, n, _, _, _) => out = (e, n); _ => () }
+  }
+  out
+}
+
+test "run: an account switched while an action runs: nothing more goes with either bearer for it; the new account's state is said" {
+  let g = run_rig()
+  let run = g.begin()
+  let (e1, _) = g.last_state()
+  // (the cloud's first answer comes back after another account signed in)
+  g.on_send = fn(_p) { g.now = Some(run_session("kai", "s9")) }
+  run.act(run.ui_gen, run.epoch, "enable", "ws-1", None, "")
+  for x in g.sent {
+    debug_assert(x.starts_with("lin "), "every call with the account it began under: " + x)
+  }
+  debug_assert(g.sent.length() == 1, "nothing after the switch: " + g.sent.join(" | "))
+  let (e2, n) = g.last_state()
+  debug_assert(e2 == e1 + 1 && (match n { Some(s) => s.binding_workspace_id == ""; None => false }), "the new account's own state, a new epoch")
+  debug_assert(match g.said[g.said.length() - 1] { ComputeEv::Done(_, false) => true; _ => false }, "done")
+}
+
+test "run: a slow refresh whose answer comes after the switch is said as the new session's, never the old one's" {
+  let g = run_rig()
+  let run = g.begin()
+  let (e1, _) = g.last_state()
+  run.act(run.ui_gen, run.epoch, "enable", "ws-1", None, "")
+  let (_, bound) = g.last_state()
+  debug_assert(match bound { Some(s) => s.binding_workspace_id == "ws-1"; None => false }, "bound for lin")
+  g.on_send = fn(_p) { g.now = Some(run_session("kai", "s9")) }
+  run.refresh()
+  let (e3, n) = g.last_state()
+  debug_assert(e3 > e1 && (match n { Some(s) => s.binding_workspace_id == ""; None => false }), "kai's state, not lin's binding")
+  // (an action asked under the page's generation before the account change is dropped: nothing is revoked)
+  run.session_changed(run.ui_gen + 1)
+  run.act(run.ui_gen - 1, run.epoch, "remove", "ws-1", None, "")
+  for x in g.sent {
+    debug_assert(!x.contains("/revoke"), "a stale action is dropped: " + x)
+  }
+}
+
+test "run: signed out, or a computer that cannot host one, says nothing is there and reads nothing" {
+  let g = run_rig()
+  g.now = None
+  let run = g.begin()
+  run.refresh()
+  debug_assert(g.maint_reads == 0 && g.disk_reads == 0 && g.r.log.length() == 0, "nothing read")
+  debug_assert(match g.last_state() { (_, None) => true; _ => false }, "nothing said there")
+  // (signing in loads it)
+  g.now = Some(run_session("lin", "s1"))
+  run.refresh()
+  debug_assert(g.maint_reads > 0 && g.disk_reads == 1, "read once signed in")
+  let h = run_rig()
+  let other = h.begin(eligible=false)
+  other.refresh()
+  debug_assert(h.maint_reads == 0 && h.disk_reads == 0 && h.r.log.length() == 0, "an ineligible computer reads nothing")
+}
+
+test "run: a maintenance action on a request no longer the one shown is dropped" {
+  let g = run_rig()
+  let run = g.begin()
+  let (e, _) = g.last_state()
+  run.act(run.ui_gen, run.epoch, "force_recovery", "ws-1", None, "m-old")
+  debug_assert(match g.last_state() { (_, Some(_)) => true; _ => false } && run.err == "", "dropped, no failure said")
+  run.act(run.ui_gen, run.epoch, "force_recovery", "ws-1", None, "")
+  debug_assert(run.err == "local_failed", "the shown one goes (and says it cannot here)")
+}
+
+test "cloud: a targeted answer of another Registration, a bad claim URL, and an optional field of the wrong type are no answer" {
+  let other = ch_cloud([], fn(_m, _p) { (200, ch_reg.replace("\"id\":\"reg-1\"", "\"id\":\"reg-2\"")) })
+  debug_assert(match (other.inspect)("ws-1", "reg-1") { Err(e) => e.reason == "outcome_unknown"; _ => false }, "another Registration's word")
+  debug_assert(match (other.configure)("ws-1", "reg-1", true) { Err(_) => true; _ => false }, "not its ready")
+  for url in ["https://", "https:// x", "ftp://claim.example", "https://claim example/c"] {
+    let d = ch_descriptor("reg-1").replace("https://claim.example/c", url)
+    debug_assert(!compute_descriptor_ok(match json::parse(d) { Ok(v) => v; Err(_) => panic("json") }, "reg-1"), "bad url: " + url)
+  }
+  debug_assert(compute_url_ok("https://claim.example:8443/c?x=1") && compute_url_ok("http://[::1]:80/"), "good urls")
+  let typed = ch_cloud([], fn(_m, _p) { (200, ch_reg.replace("\"connected\":true", "\"connected\":\"yes\"")) })
+  debug_assert(match (typed.inspect)("ws-1", "reg-1") { Err(e) => e.reason == "outcome_unknown"; _ => false }, "connected not a boolean")
+  let extra = ch_cloud([], fn(_m, _p) { (201, "{\"descriptor\":null,\"registration\":{\"id\":\"reg-1\"},\"more\":1}") })
+  debug_assert(match (extra.authorize)("req-1", "ws-1") { Err(e) => e.reason == "outcome_unknown"; _ => false }, "a key the schema does not have")
+}
+
+test "helper: nothing starts once Quit is set; an input past the limit is refused unsent; one that ended its outputs but hangs is ended at the deadline" (w : World) {
+  let quit = AtomicInt::new(1)
+  debug_assert(match compute_run(w, "/nonexistent/x", [], "", 1000, cancel=quit) { Err(e) => e.reason == "outcome_unknown"; _ => false }, "not started")
+  let big = StringBuilder::new()
+  for _i in 0..<(compute_stdin_limit + 1) {
+    big.write_string("x")
+  }
+  debug_assert(match compute_run(w, "/bin/sh", ["-c", "cat"], big.to_string(), 5000) { Err(e) => e.reason == "command_failed"; _ => false }, "too large")
+  // (closes both outputs, then hangs without exiting)
+  debug_assert(match compute_run(w, "/bin/sh", ["-c", "exec >&- 2>&-; sleep 30"], "", 400) { Err(e) => e.reason == "outcome_unknown"; _ => false }, "ended at the deadline")
+}
+
+fn RunRig::phases(self : RunRig) -> Array[(Int, String)] {
+  let out : Array[(Int, String)] = []
+  for ev in self.said {
+    match ev { ComputeEv::State(_, e, p, _, _, _, _) => out.push((e, p)); _ => () }
+  }
+  out
+}
+
+test "run: the session is chosen once per action: a vault that answers another session on its next read never gets the action's calls or writes" {
+  let g = run_rig()
+  let run = g.begin()
+  let (e, _) = g.last_state()
+  let files = g.r.files.length()
+  // (the action's one choice reads lin; every read after it says kai)
+  g.on_session = fn() { g.now = Some(run_session("kai", "s9")); g.on_session = fn() { () } }
+  run.act(run.ui_gen, run.epoch, "enable", "ws-1", None, "")
+  for x in g.sent {
+    debug_assert(!x.starts_with("kai "), "no call with kai's bearer: " + x)
+  }
+  debug_assert(cn_count(g.r.cloud, "authorize") == 0 && g.sent.length() == 0, "nothing configured for the action: " + g.sent.join(" | "))
+  debug_assert(g.r.files.length() == files, "nothing written for it")
+  let (e2, n) = g.last_state()
+  debug_assert(e2 > e && (match n { Some(s) => s.binding_workspace_id == "" && s.confirmation_id == "s9"; None => false }), "kai's clean state said")
+}
+
+test "run: the same account signing in again (s1 to s2) is a new epoch whose service is opened afresh: no confirmation of s1 is kept" {
+  let g = run_rig()
+  let run = g.begin()
+  let (e1, _) = g.last_state()
+  run.act(run.ui_gen, run.epoch, "enable", "ws-1", None, "")
+  let (_, n1) = g.last_state()
+  debug_assert(match n1 { Some(s) => s.confirmation_id == "s1"; None => false }, "s1's")
+  g.now = Some(run_session("lin", "s2"))
+  run.session_changed(run.ui_gen + 1)
+  let (e2, n2) = g.last_state()
+  debug_assert(e2 > e1 && (match n2 { Some(s) => s.confirmation_id == "s2"; None => false }), "s2's, a new epoch")
+  // (an action asked under s1's epoch is dropped)
+  run.act(run.ui_gen - 1, run.epoch, "remove", "ws-1", None, "")
+  for x in g.sent {
+    debug_assert(!x.contains("/revoke"), "dropped, never revoked: " + x)
+  }
+}
+
+test "run: an account switched while the maintenance records are read: the old snapshot is never said; epochs only go up" {
+  let g = run_rig()
+  let run = g.begin()
+  g.on_maint = fn() { g.now = Some(run_session("kai", "s9")); g.on_maint = fn() { () } }
+  run.refresh()
+  let ph = g.phases()
+  for i in 1..<ph.length() {
+    debug_assert(ph[i].0 >= ph[i - 1].0, "epochs only go up")
+  }
+  let (e, n) = g.last_state()
+  debug_assert(e == ph[ph.length() - 1].0 && (match n { Some(s) => s.binding_workspace_id == "" && s.confirmation_id == "s9"; None => false }), "kai's state last")
+  // (lin's read was never said under the new epoch)
+  for x in g.said {
+    match x { ComputeEv::State(_, ep, "ready", Some(s), _, _, _) => debug_assert(!(ep == e && s.confirmation_id == "s1"), "no lin state in kai's epoch"); _ => () }
+  }
+}
+
+test "run: signed out, or unable to host one, is said as unavailable, never as loading" {
+  let g = run_rig()
+  g.now = None
+  let run = g.begin()
+  run.refresh()
+  debug_assert(g.phases().length() > 0, "said")
+  for x in g.phases() {
+    debug_assert(x.1 == "unavailable", "unavailable: " + x.1)
+  }
+}
+
+test "cloud: ports, brackets and colons in a claim URL; null where the schema allows none; a shell phase it does not have" {
+  for bad in ["https://claim.example:65536/", "https://claim.example:1:2/", "https://[::1/", "https://[zz]/", "https://[abc]/", "https://[1::2::3]/", "https://[12345::]/", "https://[1:2:3:4:5:6:7:8:9]/"] {
+    debug_assert(!compute_url_ok(bad), "bad: " + bad)
+  }
+  debug_assert(compute_url_ok("https://claim.example:65535/x") && compute_url_ok("https://[2001:db8::1]:443/c"), "good")
+  for body in [ch_reg.replace("\"work_activity\":\"idle\"", "\"work_activity\":null"), ch_reg.replace("\"work_activity\":\"idle\"", "\"work_activity\":\"idle\",\"shell_phase\":null"), ch_reg.replace("\"work_activity\":\"idle\"", "\"work_activity\":\"idle\",\"shell_phase\":\"exploded\""), ch_reg.replace("\"host_bound\":true", "\"host_bound\":null")] {
+    let a = ch_cloud([], fn(_m, _p) { (200, body) })
+    debug_assert(match (a.inspect)("ws-1", "reg-1") { Err(e) => e.reason == "outcome_unknown"; _ => false }, "refused: " + body)
+  }
+  let ok = ch_cloud([], fn(_m, _p) { (200, ch_reg.replace("\"device_id\":\"dev-1\"", "\"device_id\":null,\"error_code\":null,\"shell_phase\":\"ready\"")) })
+  debug_assert((ok.inspect)("ws-1", "reg-1") is Ok(_), "nullable ones may be null")
+}
+
+test "page: only the thread's words for the page's own generation are taken: A, B, C switched, B's late words never come back" {
+  let v = ComputeUiGen::new()
+  let a = v.account_changed()
+  let b = v.account_changed()
+  let c = v.account_changed()
+  debug_assert(a == 1 && b == 2 && c == 3, "one more each time")
+  debug_assert(!v.takes(b) && !v.takes(a) && v.takes(c), "only C's")
+}
+
+test "run: an account switched while the service opens: loading says no node; the old account's node is never said" {
+  let g = run_rig()
+  // (lin is chosen; the service's first read under it finds kai)
+  let reads = [0]
+  g.on_session = fn() { reads[0] += 1; if reads[0] == 2 { g.now = Some(run_session("kai", "s9")) } }
+  let run = g.start()
+  match g.said[0] { ComputeEv::State(_, _, "loading", None, _, _, _) => (); _ => panic("loading with no node first") }
+  run.session_changed(1)
+  for x in g.said {
+    match x { ComputeEv::State(_, _, _, Some(s), _, _, _) => debug_assert(s.confirmation_id != "s1", "no node of lin's said"); _ => () }
+  }
+  debug_assert(match g.last_state() { (_, Some(s)) => s.confirmation_id == "s9"; _ => false }, "kai's said")
+}
+
+test "run: as the app starts, an action before the first state was said is dropped; after it, it runs" {
+  let g = run_rig()
+  let run = g.start()
+  run.act(0, run.epoch, "enable", "ws-1", None, "")
+  debug_assert(cn_count(g.r.cloud, "authorize") == 0 && g.sent.length() == 0, "dropped before the state was said")
+  run.session_changed(1)
+  run.act(1, run.epoch, "enable", "ws-1", None, "")
+  debug_assert(match g.last_state() { (_, Some(s)) => s.binding_workspace_id == "ws-1"; _ => false }, "ran once ready")
+}
+
+test "run: an action shown on A's state arriving after a refresh moved to B (the page's generation unchanged) is dropped: nothing configured or written" {
+  let g = run_rig()
+  let run = g.begin()
+  let (gen, e) = (run.ui_gen, run.epoch)
+  // (the vault is B's by the time the refresh reads it; the page has not heard of the change yet)
+  g.now = Some(run_session("kai", "s9"))
+  run.refresh()
+  debug_assert(run.epoch == e + 1 && run.ui_gen == gen, "B's epoch, the same generation")
+  let files = g.r.files.length()
+  for id in ["enable", "retry"] {
+    run.act(gen, e, id, "ws-1", None, "")
+  }
+  debug_assert(cn_count(g.r.cloud, "authorize") == 0 && g.sent.length() == 0 && g.r.files.length() == files, "nothing for B: " + g.sent.join(" | "))
+  debug_assert(match g.said[g.said.length() - 1] { ComputeEv::Done(x, false) => x == gen; _ => false }, "done for the generation asked")
+}
+
+test "run: the same account signing in again (s1 to s2) under the same generation: an action shown on s1's state is dropped" {
+  let g = run_rig()
+  let run = g.begin()
+  let (gen, e) = (run.ui_gen, run.epoch)
+  g.now = Some(run_session("lin", "s2"))
+  run.refresh()
+  debug_assert(run.epoch == e + 1 && run.ui_gen == gen, "s2's epoch, the same generation")
+  let files = g.r.files.length()
+  run.act(gen, e, "enable", "ws-1", None, "")
+  debug_assert(cn_count(g.r.cloud, "authorize") == 0 && g.sent.length() == 0 && g.r.files.length() == files, "nothing for s2")
+  // (asked on s2's state, it runs)
+  run.act(gen, run.epoch, "enable", "ws-1", None, "")
+  debug_assert(g.sent.length() > 0 && g.sent[0].starts_with("lin POST") && g.sent[0].ends_with("/registrations"), "s2's own action runs: " + g.sent.join(" | "))
+}

@@ -1,0 +1,397 @@
+// Browser Station Mesh wiring for `comma_web`:
+// - Translates the 7 `comma_core::Effect::Mesh*` effects into browser `mesh-bridge.mjs` calls via `WebMeshPort`
+//   (injectable for native unit tests; browser port invokes `ui::env("__mesh_*")` so `comma_mesh_wasm` stays
+//   strictly lazy-loaded until the first `Effect::MeshOpen`).
+// - Parses `comma.mesh` events back into `comma_core::Input::Mesh*` (all 6 variants), enforces WebSocket URL
+//   trust boundaries for `MeshCarry`, scrubs URL/ticket from errors, and drops late events after cancel/uncarry/reset.
+
+import "comma_core"
+import "comma_protocol"
+import "json"
+import "ui"
+
+pub let mesh_channel : String = "comma.mesh"
+
+pub struct WebMeshPort {
+  pub open : (Int, String, Array[String], String) -> Bool
+  pub ask : (Int, comma_core::MeshAskRequest, Int) -> Bool
+  pub stream : (Int, comma_core::MeshAskRequest, Int) -> Bool
+  pub cancel : (Int) -> Unit
+  pub reset : () -> Unit
+  pub carry : (Int, String, String) -> Bool
+  pub uncarry : (Int) -> Unit
+}
+
+pub struct WebMeshState {
+  port : WebMeshPort
+  inflight : Map[Int, Bool]
+  carries : Map[Int, (String, String)]
+}
+
+pub fn WebMeshState::new(port : WebMeshPort) -> WebMeshState {
+  WebMeshState::{ port, inflight: Map::new(), carries: Map::new() }
+}
+
+fn encode_mesh_ask(id : Int, req : comma_core::MeshAskRequest, timeout_ms : Int) -> String {
+  let relays : Array[json::Json] = []
+  for r in req.relays {
+    relays.push(json::Json::Str(r))
+  }
+  let ips : Array[json::Json] = []
+  for ip in req.ips {
+    ips.push(json::Json::Str(ip))
+  }
+  let headers : Array[json::Json] = []
+  for h in req.headers {
+    headers.push(json::Json::Array([json::Json::Str(h.0), json::Json::Str(h.1)]))
+  }
+  let pairs : Array[(String, json::Json)] = [
+    ("id", json::Json::Int(id.to_int64())),
+    ("link", json::Json::Str(req.link)),
+    ("station", json::Json::Str(req.station)),
+    ("relays", json::Json::Array(relays)),
+    ("ips", json::Json::Array(ips)),
+    ("credential", json::Json::Str(req.credential)),
+    ("method", json::Json::Str(req.method)),
+    ("path", json::Json::Str(req.path)),
+    ("headers", json::Json::Array(headers)),
+    ("timeout_ms", json::Json::Int(timeout_ms.to_int64())),
+  ]
+  match req.body {
+    Some(b) => pairs.push(("body", json::Json::Str(b)))
+    None => ()
+  }
+  comma_protocol::encode(json::Json::obj(pairs))
+}
+
+pub fn browser_mesh_port() -> WebMeshPort {
+  WebMeshPort::{
+    open: fn(id : Int, key_hex : String, relays : Array[String], policy : String) -> Bool {
+      let arr : Array[json::Json] = []
+      for r in relays {
+        arr.push(json::Json::Str(r))
+      }
+      let payload = comma_protocol::encode(json::Json::obj([
+        ("id", json::Json::Int(id.to_int64())),
+        ("key_hex", json::Json::Str(key_hex)),
+        ("relays", json::Json::Array(arr)),
+        ("policy", json::Json::Str(policy)),
+      ]))
+      ui::env("__mesh_open:" + payload) == "1"
+    },
+    ask: fn(id : Int, req : comma_core::MeshAskRequest, timeout_ms : Int) -> Bool {
+      ui::env("__mesh_ask:" + encode_mesh_ask(id, req, timeout_ms)) == "1"
+    },
+    stream: fn(id : Int, req : comma_core::MeshAskRequest, timeout_ms : Int) -> Bool {
+      ui::env("__mesh_stream:" + encode_mesh_ask(id, req, timeout_ms)) == "1"
+    },
+    cancel: fn(id : Int) {
+      let _ = ui::env("__mesh_cancel:" + id.to_string())
+    },
+    reset: fn() {
+      let _ = ui::env("__mesh_reset")
+    },
+    carry: fn(id : Int, url : String, ticket : String) -> Bool {
+      let payload = comma_protocol::encode(json::Json::obj([
+        ("id", json::Json::Int(id.to_int64())),
+        ("url", json::Json::Str(url)),
+        ("ticket", json::Json::Str(ticket)),
+      ]))
+      ui::env("__mesh_carry:" + payload) == "1"
+    },
+    uncarry: fn(id : Int) {
+      let _ = ui::env("__mesh_uncarry:" + id.to_string())
+    },
+  }
+}
+
+fn has_ws_disallowed_chars(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c <= 32 || c == 127 {
+      return true
+    }
+  }
+  false
+}
+
+fn extract_authority(rest : String) -> String {
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 47 || c == 63 || c == 35 {
+      // '/', '?', '#'
+      end = i
+      break
+    }
+  }
+  rest.slice(0, end)
+}
+
+///|
+/// Validates that a `MeshCarry` WebSocket URL points only to a trusted `wss://` Salix/Comma API origin
+/// (or loopback `ws://` during local loopback development). Rejects userinfo (`@`), whitespace, and untrusted hosts.
+pub fn is_trusted_mesh_relay_url(url : String, api_origin~ : String = "", page_origin~ : String = "") -> Bool {
+  let trimmed = url.trim(" ").to_string()
+  if trimmed == "" || has_ws_disallowed_chars(trimmed) {
+    return false
+  }
+  let lower = comma_protocol::ascii_lower(trimmed)
+  let (is_wss, rest) = if lower.starts_with("wss://") {
+    (true, lower.slice(6, lower.length()))
+  } else if lower.starts_with("ws://") {
+    (false, lower.slice(5, lower.length()))
+  } else {
+    return false
+  }
+  let authority = extract_authority(rest)
+  if authority == "" || authority.contains("@") {
+    return false
+  }
+  let norm_api = normalize_origin(api_origin)
+  let norm_page = normalize_origin(page_origin)
+  if is_wss {
+    let https_origin = "https://" + authority
+    if is_trusted_cookie_api_origin(https_origin, page_origin=norm_page) {
+      return true
+    }
+    norm_api != "" && https_origin == norm_api
+  } else {
+    let http_origin = "http://" + authority
+    is_loopback_origin(http_origin) && (is_loopback_origin(norm_page) || is_loopback_origin(norm_api))
+  }
+}
+
+///|
+/// Removes any occurrence of the relay URL or ticket from a `MeshCarried` failure message.
+pub fn scrub_mesh_carry_error(raw : String, url : String, ticket : String) -> String {
+  let mut msg = raw.trim(" ").to_string()
+  if msg == "" {
+    return "relay_closed"
+  }
+  if ticket != "" && msg.contains(ticket) {
+    msg = replace_all_str(msg, ticket, "<redacted>")
+  }
+  if url != "" && msg.contains(url) {
+    msg = replace_all_str(msg, url, "<redacted>")
+  }
+  let qidx = msg.index_of("?ticket=")
+  if qidx >= 0 {
+    msg = msg.slice(0, qidx)
+  }
+  if msg == "" { "relay_closed" } else { msg }
+}
+
+fn replace_all_str(haystack : String, needle : String, repl : String) -> String {
+  if needle == "" {
+    return haystack
+  }
+  let mut cur = haystack
+  let mut out = ""
+  while true {
+    let idx = cur.index_of(needle)
+    if idx >= 0 {
+      out = out + cur.slice(0, idx) + repl
+      cur = cur.slice(idx + needle.length(), cur.length())
+    } else {
+      out = out + cur
+      break
+    }
+  }
+  out
+}
+
+fn parse_headers(v : json::Json) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  match v.get("headers") {
+    Some(json::Json::Array(items)) => {
+      for item in items {
+        match item {
+          json::Json::Array(pair) => {
+            if pair.length() == 2 {
+              match (pair[0], pair[1]) {
+                (json::Json::Str(k), json::Json::Str(val_str)) => out.push((k, val_str))
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn json_bool(v : json::Json, key : String) -> Bool {
+  match v.as_obj() {
+    Some(o) =>
+      match o.get(key) {
+        Some(json::Json::Bool(b)) => b
+        _ => false
+      }
+    None => false
+  }
+}
+
+///|
+/// Decodes a `comma.mesh` bridge message into the corresponding `comma_core::Input`.
+pub fn parse_mesh_event(raw : String, bin : Option[Bytes]) -> Option[comma_core::Input] {
+  let v = match json::parse(raw) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  let kind = v.get_str("kind").unwrap_or("")
+  let id = v.get_i64("id").unwrap_or(-1L).to_int()
+  if id < 0 {
+    return None
+  }
+  if kind == "opened" {
+    if json_bool(v, "ok") {
+      let node_id = v.get_str("node_id").unwrap_or("")
+      let key_hex = v.get_str("key_hex").unwrap_or("")
+      if node_id != "" && key_hex != "" {
+        Some(comma_core::Input::MeshOpened(id, Ok((node_id, key_hex))))
+      } else {
+        Some(comma_core::Input::MeshOpened(id, Err("invalid_endpoint")))
+      }
+    } else {
+      let err = v.get_str("error").unwrap_or("unavailable")
+      Some(comma_core::Input::MeshOpened(id, Err(err)))
+    }
+  } else if kind == "head" {
+    let status = v.get_i64("status").unwrap_or(0L).to_int()
+    Some(comma_core::Input::MeshHead(id, status, parse_headers(v)))
+  } else if kind == "chunk" {
+    let bytes = match bin {
+      Some(b) => b
+      None => Bytes::new(0)
+    }
+    Some(comma_core::Input::MeshChunk(id, bytes))
+  } else if kind == "done" {
+    let result = v.get_str("result").unwrap_or("failed")
+    if result == "answered" {
+      let status = v.get_i64("status").unwrap_or(0L).to_int()
+      let bytes = match bin {
+        Some(b) => b
+        None => Bytes::new(0)
+      }
+      Some(comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshAnswered(status, parse_headers(v), bytes)))
+    } else if result == "refused" {
+      let code = v.get_str("code").unwrap_or("refused")
+      let msg = v.get_str("message").unwrap_or("")
+      Some(comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshRefused(code, msg)))
+    } else {
+      let code = v.get_str("code").unwrap_or("disconnected")
+      let msg = v.get_str("message").unwrap_or("")
+      Some(comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshFailed(code, msg)))
+    }
+  } else if kind == "carried" {
+    if json_bool(v, "ok") {
+      Some(comma_core::Input::MeshCarried(id, Ok(())))
+    } else {
+      let err = v.get_str("error").unwrap_or("relay_closed")
+      Some(comma_core::Input::MeshCarried(id, Err(err)))
+    }
+  } else if kind == "carry_ended" {
+    Some(comma_core::Input::MeshCarryEnded(id))
+  } else {
+    None
+  }
+}
+
+pub fn WebMeshState::open(self : WebMeshState, id : Int, key_hex : String, relays : Array[String], policy : String) -> Option[comma_core::Input] {
+  if !(self.port.open)(id, key_hex, relays, policy) {
+    return Some(comma_core::Input::MeshOpened(id, Err("unavailable")))
+  }
+  None
+}
+
+pub fn WebMeshState::ask(self : WebMeshState, id : Int, req : comma_core::MeshAskRequest, timeout_ms : Int) -> Option[comma_core::Input] {
+  if !(self.port.ask)(id, req, timeout_ms) {
+    return Some(comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshFailed("unavailable", "mesh bridge unavailable")))
+  }
+  self.inflight.set(id, true)
+  None
+}
+
+pub fn WebMeshState::stream(self : WebMeshState, id : Int, req : comma_core::MeshAskRequest, timeout_ms : Int) -> Option[comma_core::Input] {
+  if !(self.port.stream)(id, req, timeout_ms) {
+    return Some(comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshFailed("unavailable", "mesh bridge unavailable")))
+  }
+  self.inflight.set(id, true)
+  None
+}
+
+pub fn WebMeshState::cancel(self : WebMeshState, id : Int) -> Unit {
+  self.inflight.remove(id)
+  (self.port.cancel)(id)
+}
+
+pub fn WebMeshState::reset(self : WebMeshState) -> Unit {
+  self.inflight.clear()
+  self.carries.clear()
+  (self.port.reset)()
+}
+
+///|
+/// Validates the relay WebSocket URL before calling the browser port. Returns `Some(Input::MeshCarried(id, Err(...)))`
+/// immediately if rejected or if the host bridge did not accept the request.
+pub fn WebMeshState::carry(self : WebMeshState, id : Int, url : String, ticket : String, api_origin : String, page_origin : String) -> Option[comma_core::Input] {
+  let trimmed = url.trim(" ").to_string()
+  if !is_trusted_mesh_relay_url(trimmed, api_origin=api_origin, page_origin=page_origin) {
+    return Some(comma_core::Input::MeshCarried(id, Err("untrusted_relay_url")))
+  }
+  if !(self.port.carry)(id, trimmed, ticket) {
+    return Some(comma_core::Input::MeshCarried(id, Err("unavailable")))
+  }
+  self.carries.set(id, (trimmed, ticket))
+  None
+}
+
+pub fn WebMeshState::uncarry(self : WebMeshState, id : Int) -> Unit {
+  self.carries.remove(id)
+  (self.port.uncarry)(id)
+}
+
+///|
+/// Filters and sanitizes an inbound `comma.mesh` event against active inflight requests and carries.
+pub fn WebMeshState::on_message(self : WebMeshState, raw : String, bin : Option[Bytes]) -> Option[comma_core::Input] {
+  let ev = match parse_mesh_event(raw, bin) {
+    Some(e) => e
+    None => return None
+  }
+  match ev {
+    comma_core::Input::MeshOpened(_, _) => Some(ev)
+    comma_core::Input::MeshHead(id, _, _) | comma_core::Input::MeshChunk(id, _) =>
+      if self.inflight.get(id).is_some() { Some(ev) } else { None }
+    comma_core::Input::MeshDone(id, _) =>
+      if self.inflight.get(id).is_some() {
+        self.inflight.remove(id)
+        Some(ev)
+      } else {
+        None
+      }
+    comma_core::Input::MeshCarried(id, res) =>
+      match self.carries.get(id) {
+        Some((url, ticket)) =>
+          match res {
+            Ok(_) => Some(comma_core::Input::MeshCarried(id, Ok(())))
+            Err(why) => {
+              self.carries.remove(id)
+              Some(comma_core::Input::MeshCarried(id, Err(scrub_mesh_carry_error(why, url, ticket))))
+            }
+          }
+        None => None
+      }
+    comma_core::Input::MeshCarryEnded(id) =>
+      if self.carries.get(id).is_some() {
+        self.carries.remove(id)
+        Some(ev)
+      } else {
+        None
+      }
+    _ => None
+  }
+}

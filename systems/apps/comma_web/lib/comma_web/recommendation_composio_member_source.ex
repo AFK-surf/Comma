@@ -125,8 +125,9 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
 
   def mail_identity(_, _, _), do: {:error, :member_source_changed}
 
-  def mail_thread(ws, owner, %{source: source, identity: expected}, id) do
+  def mail_thread(ws, owner, %{source: source, identity: expected}, id, opts \\ []) do
     toolkit = source["toolkit"]
+    deadline = Keyword.get(opts, :deadline) || RecommendationMemberRead.deadline()
 
     read = fn request ->
       with {:ok, subject, mailbox} <- mail_profile(toolkit, request),
@@ -150,9 +151,10 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
              ws,
              source["connectionId"],
              toolkit,
-             RecommendationMemberRead.deadline(),
+             deadline,
              read,
-             true
+             verify_after: true,
+             retry: Keyword.get(opts, :retry, true)
            ),
          {:ok, ^expected} <- mail_identity(ws, owner, source) do
       {:ok, mail}
@@ -306,7 +308,7 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
                  _ -> {:error, :member_identity_or_source_unavailable}
                end
              end,
-             true
+             verify_after: true
            ) do
       {:ok, data}
     else
@@ -345,7 +347,7 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
                    _ -> {:error, :member_identity_or_source_unavailable}
                  end
                end,
-               true
+               verify_after: true
              ) do
         {:ok, data}
       else
@@ -435,7 +437,11 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
   # The account check and the session start are independent; no provider read
   # runs before the account is verified. Each request ends by the read
   # deadline, and cleanup does not spend it.
-  defp with_proxy(settings, workspace, id, toolkit, deadline, read, verify_after? \\ false) do
+  defp with_proxy(settings, workspace, id, toolkit, deadline, read, opts \\ []) do
+    verify_after? = Keyword.get(opts, :verify_after, false)
+    retry? = Keyword.get(opts, :retry, true)
+    call = &RecommendationMemberRead.call(deadline, &1, retry?)
+
     [account, session] =
       RecommendationMemberRead.map(
         [
@@ -446,7 +452,7 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
             )
           end
         ],
-        &RecommendationMemberRead.request(deadline, &1),
+        call,
         2
       )
 
@@ -456,17 +462,13 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
           with {:ok, account} <- account,
                :ok <- account_status(account, workspace, toolkit, id) do
             result =
-              read.(fn method, endpoint, opts ->
-                RecommendationMemberRead.request(deadline, fn ->
-                  proxy(settings, session, toolkit, method, endpoint, opts)
-                end)
+              read.(fn method, endpoint, req_opts ->
+                call.(fn -> proxy(settings, session, toolkit, method, endpoint, req_opts) end)
               end)
 
             if verify_after? do
               with {:ok, ^account} <-
-                     RecommendationMemberRead.request(deadline, fn ->
-                       client().get_connected_account(settings, id)
-                     end) do
+                     call.(fn -> client().get_connected_account(settings, id) end) do
                 result
               else
                 _ -> {:error, :member_identity_or_source_unavailable}

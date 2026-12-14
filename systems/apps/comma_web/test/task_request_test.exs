@@ -177,6 +177,70 @@ defmodule CommaWeb.TaskRequestTest do
     assert is_binary(status)
 
     assert task_ids(owner) == [task_id]
+
+    # The opening Message is authored by the requester (not the owner), while
+    # the owner continues to manage the Task and the requester cannot read or
+    # write it.
+    group_id = accepted["task"]["group_id"]
+
+    assert {:ok, [opening | _]} =
+             SalixIM.Conversations.list_group_conversation_messages(group_id, task_id)
+
+    assert opening["seq"] == 1
+    assert opening["actor_type"] == "user"
+    assert opening["user_id"] == sender_id
+    assert opening["user_name"] == "sender"
+
+    grant_credits!(owner.workspace)
+
+    owner_id = owner.user["id"]
+
+    assert %{
+             "messages" => [
+               %{"seq" => 1, "user_id" => ^sender_id, "role_label" => "task_requester"},
+               %{"seq" => 2, "user_id" => ^owner_id, "role_label" => "requester"}
+             ]
+           } =
+             req(owner, :post, "/v1/comma/groups/#{group_id}/conversations/#{task_id}/messages",
+               json: %{"content" => "Owner follow-up", "client_request_id" => "owner-followup-1"}
+             )
+             |> expect_status(202)
+
+    sender_post =
+      req(sender, :post, "/v1/comma/groups/#{group_id}/conversations/#{task_id}/messages",
+        json: %{"content" => "Sender intrude", "client_request_id" => "sender-intrude-1"}
+      )
+
+    assert sender_post.status in [403, 404]
+
+    sender_get = req(sender, :get, "/v1/comma/groups/#{group_id}/conversations/#{task_id}")
+    assert sender_get.status in [403, 404]
+
+    # When the owner edits the request content on accept, the opening Message
+    # is authored by the owner rather than attributed to the sender.
+    sent_edited =
+      req(sender, :post, send_path,
+        json: %{
+          "content" => "Original words from sender",
+          "client_request_id" => "req-edited-1"
+        }
+      )
+      |> expect_status(201)
+
+    edited_accepted =
+      req(owner, :post, "#{incoming}/#{sent_edited["id"]}/accept",
+        json: %{"content" => "Owner rewritten prompt"}
+      )
+      |> expect_status(200)
+
+    edited_task_id = edited_accepted["task"]["id"]
+
+    assert {:ok, [edited_opening | _]} =
+             SalixIM.Conversations.list_group_conversation_messages(group_id, edited_task_id)
+
+    assert edited_opening["seq"] == 1
+    assert edited_opening["actor_type"] == "user"
+    assert edited_opening["user_id"] == owner_id
   end
 
   test "the Task a request became reports its status and result to the sender and their Router" do
@@ -282,6 +346,2917 @@ defmodule CommaWeb.TaskRequestTest do
     assert inspect(told["content"]) =~ "in the recipient's workspace"
     assert inspect(told["content"]) =~ "not a Task of this workspace"
     refute inspect(told["content"]) =~ "Ignore the person"
+  end
+
+  # The Agents of a Workspace, as the test scripts them: a Worker told the Task
+  # is a Task request answers each step it was given once (by the step's
+  # words) in the Task and tells the test which request it was told it serves;
+  # an Agent asked to decide a request's report (the Router) says so to the
+  # test; every other turn is done at once.
+  defmodule RequestWorker do
+    @moduledoc false
+    @behaviour SalixAgent.LLM
+    use Agent
+
+    def start_link(test),
+      do:
+        Agent.start_link(
+          fn ->
+            %{
+              test: test,
+              steps: [],
+              done: MapSet.new(),
+              hooked: MapSet.new(),
+              routers: MapSet.new()
+            }
+          end,
+          name: __MODULE__
+        )
+
+    def watch_router(conversation_id)
+        when is_binary(conversation_id) and conversation_id != "",
+        do: Agent.update(__MODULE__, &%{&1 | routers: MapSet.put(&1.routers, conversation_id)})
+
+    def answer(step, reply, on_first_call \\ nil),
+      do: Agent.update(__MODULE__, &%{&1 | steps: &1.steps ++ [{step, reply, on_first_call}]})
+
+    @impl true
+    def complete(messages, _tools) do
+      text = inspect(messages, printable_limit: :infinity, limit: :infinity)
+
+      {result, hook} =
+        Agent.get_and_update(__MODULE__, fn state ->
+          cond do
+            Enum.any?(state.routers, &String.contains?(text, &1)) ->
+              send(state.test, :router_asked)
+              {{done(), nil}, state}
+
+            true ->
+              case Enum.find(state.steps, fn {step, _, _} ->
+                     text =~ step and not MapSet.member?(state.done, step)
+                   end) do
+                {step, reply, on_first_call} ->
+                  task = extract_task_id(text)
+
+                  {hook, state} =
+                    if is_function(on_first_call, 1) and not MapSet.member?(state.hooked, step) do
+                      {fn -> on_first_call.(task) end,
+                       %{state | hooked: MapSet.put(state.hooked, step)}}
+                    else
+                      {nil, state}
+                    end
+
+                  case reply do
+                    reply when is_binary(reply) ->
+                      {{{
+                          :assistant,
+                          "",
+                          [
+                            %{
+                              id: "result-#{SystemsRuntime.Proc.unique_integer([:positive])}",
+                              name: "call",
+                              args: %{
+                                "tool" => "im_api.internal.send_message",
+                                "params" => %{
+                                  "connect_id" => "internal",
+                                  "conversation_id" => task,
+                                  "content" => [%{"type" => "text", "text" => reply}]
+                                }
+                              }
+                            }
+                          ]
+                        }, hook}, %{state | done: MapSet.put(state.done, step)}}
+
+                    # A step the Worker keeps ending without a word: the runtime stops it and
+                    # posts its failure report in the Task.
+                    :stall ->
+                      {{done(), hook}, state}
+
+                    # A step with no reply: the Worker stops in silence.
+                    nil ->
+                      {{done(%{"no_reply" => true}), hook}, state}
+                  end
+
+                _none ->
+                  {{done(), nil}, state}
+              end
+          end
+        end)
+
+      if is_function(hook, 0), do: hook.()
+      result
+    end
+
+    defp extract_task_id(text) do
+      case ~r/conversation_id: (cnv\w+)/
+           |> Regex.scan(text, capture: :all_but_first)
+           |> List.flatten()
+           |> Enum.reverse() do
+        [task | _] -> task
+        [] -> nil
+      end
+    end
+
+    defp done(args \\ %{}),
+      do:
+        {:assistant, "",
+         [
+           %{
+             id: "done-#{SystemsRuntime.Proc.unique_integer([:positive])}",
+             name: "end_turn",
+             args: Map.put(args, "outcome", "done")
+           }
+         ]}
+  end
+
+  # Controlled SessionActivity adapter for reproducing split-snapshot races
+  # between `ConversationActor.get_conversation/1` and `read_timeout_messages/2`
+  # inside `SalixIM.TaskWorkerWatch.handle_timeout/3`.
+  defmodule SplitSnapshotSessionActivity do
+    @moduledoc false
+    @behaviour SalixIM.Ports.SessionActivity
+
+    @env_key :test_split_snapshot_session_activity
+
+    def configure(opts) when is_map(opts) do
+      prev = SystemsRuntime.get_env(:salix_im, :session_activity_mod)
+      SystemsRuntime.put_env(:salix_im, @env_key, Map.put(opts, :real_mod, prev))
+      SystemsRuntime.put_env(:salix_im, :session_activity_mod, __MODULE__)
+      prev
+    end
+
+    def restore(prev) do
+      SystemsRuntime.delete_env(:salix_im, @env_key)
+      SystemsRuntime.put_env(:salix_im, :session_activity_mod, prev)
+    end
+
+    @impl true
+    def get(agent_id, session_id) do
+      case SystemsRuntime.get_env(:salix_im, @env_key) do
+        %{
+          agent_id: ^agent_id,
+          session_id: ^session_id,
+          activity: activity,
+          real_mod: real_mod
+        } = cfg ->
+          calls = Map.get(cfg, :calls, 0) + 1
+          SystemsRuntime.put_env(:salix_im, @env_key, Map.put(cfg, :calls, calls))
+
+          if calls == Map.get(cfg, :trigger_on_call, 2) do
+            unless Map.get(cfg, :keep_after_trigger, false) do
+              restore(real_mod)
+            end
+
+            if is_function(cfg[:on_trigger], 0), do: cfg[:on_trigger].()
+          end
+
+          {:ok, activity}
+
+        %{real_mod: real_mod} ->
+          real_mod.get(agent_id, session_id)
+
+        _ ->
+          {:error, :session_activity_not_configured}
+      end
+    end
+
+    @impl true
+    def subscribe(agent_id, session_id), do: delegate_real(:subscribe, [agent_id, session_id])
+
+    @impl true
+    def unsubscribe(agent_id, session_id),
+      do: delegate_real(:unsubscribe, [agent_id, session_id])
+
+    @impl true
+    def subscription_auth_recovered?(agent_id, activity) do
+      case SystemsRuntime.get_env(:salix_im, @env_key) do
+        %{real_mod: real_mod} ->
+          if function_exported?(real_mod, :subscription_auth_recovered?, 2),
+            do: real_mod.subscription_auth_recovered?(agent_id, activity),
+            else: false
+
+        _ ->
+          false
+      end
+    end
+
+    defp delegate_real(fun, args) do
+      case SystemsRuntime.get_env(:salix_im, @env_key) do
+        %{real_mod: real_mod} -> apply(real_mod, fun, args)
+        _ -> :ok
+      end
+    end
+  end
+
+  # Controlled AgentDelivery adapter for reproducing delayed asynchronous worker
+  # delivery while `TaskWorkerWatch` timers or restarts observe stale activity.
+  defmodule DelayedAgentDelivery do
+    @moduledoc false
+    @behaviour SalixIM.Ports.AgentDelivery
+
+    @env_key :test_delayed_agent_delivery
+
+    def hold(agent_id) when is_binary(agent_id) do
+      prev = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
+
+      SystemsRuntime.put_env(:salix_im, @env_key, %{
+        agent_id: agent_id,
+        real_mod: prev,
+        held: true,
+        buffered: []
+      })
+
+      SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, __MODULE__)
+      prev
+    end
+
+    def release! do
+      case SystemsRuntime.get_env(:salix_im, @env_key) do
+        %{real_mod: real_mod, buffered: buffered} = cfg ->
+          SystemsRuntime.put_env(:salix_im, @env_key, %{cfg | held: false, buffered: []})
+          SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, real_mod)
+
+          for {agent_id, source} <- Enum.reverse(buffered) do
+            real_mod.notify_conversation(agent_id, source)
+          end
+
+          :ok
+
+        _ ->
+          :ok
+      end
+    end
+
+    def restore(prev) do
+      SystemsRuntime.delete_env(:salix_im, @env_key)
+      SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, prev)
+    end
+
+    @impl true
+    def notify_conversation(agent_id, source) do
+      case SystemsRuntime.get_env(:salix_im, @env_key) do
+        %{agent_id: ^agent_id, held: true, buffered: buffered} = cfg ->
+          SystemsRuntime.put_env(:salix_im, @env_key, %{
+            cfg
+            | buffered: [{agent_id, source} | buffered]
+          })
+
+          :ok
+
+        %{real_mod: real_mod} ->
+          real_mod.notify_conversation(agent_id, source)
+
+        _ ->
+          {:error, :agent_delivery_not_configured}
+      end
+    end
+
+    @impl true
+    def conversation_progress(agent_id, session_id, participant_id),
+      do: delegate_real(:conversation_progress, [agent_id, session_id, participant_id])
+
+    @impl true
+    def prepare_conversation_input(agent_id),
+      do: delegate_real(:prepare_conversation_input, [agent_id])
+
+    @impl true
+    def get_session(agent_id, session_id, opts),
+      do: delegate_real(:get_session, [agent_id, session_id, opts])
+
+    @impl true
+    def get_session_messages(agent_id, session_id),
+      do: delegate_real(:get_session_messages, [agent_id, session_id])
+
+    @impl true
+    def consult_memory(agent_id, session_id, question, request_id, opts),
+      do: delegate_real(:consult_memory, [agent_id, session_id, question, request_id, opts])
+
+    defp delegate_real(fun, args) do
+      case SystemsRuntime.get_env(:salix_im, @env_key) do
+        %{real_mod: real_mod} -> apply(real_mod, fun, args)
+        _ -> {:error, :agent_delivery_not_configured}
+      end
+    end
+  end
+
+  # Controlled TaskStations adapter for Station Task Request E2E regressions.
+  defmodule ControlledTaskStations do
+    @moduledoc false
+    @behaviour SalixIM.Ports.TaskStations
+
+    @env_key :test_controlled_task_stations
+
+    def configure(opts) when is_map(opts) do
+      prev_stations = SystemsRuntime.get_env(:salix_im, :task_stations_mod)
+      prev_create = SystemsRuntime.get_env(:salix_im, :task_create_mod)
+
+      SystemsRuntime.put_env(
+        :salix_im,
+        @env_key,
+        Map.merge(
+          %{
+            standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}},
+            session: {:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}}
+          },
+          opts
+        )
+      )
+
+      SystemsRuntime.put_env(:salix_im, :task_stations_mod, __MODULE__)
+      SystemsRuntime.put_env(:salix_im, :task_create_mod, CommaWeb.TaskRequestTest.ReadyStations)
+      {prev_stations, prev_create}
+    end
+
+    def update(attrs) when is_map(attrs) do
+      current = SystemsRuntime.get_env(:salix_im, @env_key) || %{}
+      SystemsRuntime.put_env(:salix_im, @env_key, Map.merge(current, attrs))
+    end
+
+    def restore({prev_stations, prev_create}) do
+      SystemsRuntime.delete_env(:salix_im, @env_key)
+      SystemsRuntime.put_env(:salix_im, :task_stations_mod, prev_stations)
+      SystemsRuntime.put_env(:salix_im, :task_create_mod, prev_create)
+    end
+
+    @impl true
+    def invite(_invitation), do: {:ok, "ember:c-1"}
+
+    @impl true
+    def joined(row), do: SalixStore.StationTaskSessions.join(row)
+
+    @impl true
+    def appended(_group_id, _conversation_id), do: :ok
+
+    @impl true
+    def sandbox(_reservation), do: {:error, :no_sandboxes}
+
+    @impl true
+    def task_status(_group_id, _conversation_id, _status), do: :ok
+
+    @impl true
+    def standing(_group_id, _conversation_id) do
+      (SystemsRuntime.get_env(:salix_im, @env_key) || %{})
+      |> Map.get(:standing, :not_station)
+    end
+
+    @impl true
+    def session_status(_group_id, _conversation_id) do
+      (SystemsRuntime.get_env(:salix_im, @env_key) || %{})
+      |> Map.get(:session, :unknown)
+    end
+  end
+
+  # Salix's Task Messages cannot be read for now; the rest is Salix's.
+  defmodule UnreadableMessages do
+    @moduledoc false
+    defdelegate resolve_workspace_scope(workspace), to: CommaWeb.SalixClient
+
+    def get_group_conversation_with_messages(_scope, _task, _opts), do: {:error, :timeout}
+  end
+
+  # Salix's Task Messages are the test's (`:test_task_messages`), read a page
+  # at a time as Salix gives them; the rest is Salix's.
+  defmodule ScriptedMessages do
+    @moduledoc false
+    defdelegate resolve_workspace_scope(workspace), to: CommaWeb.SalixClient
+
+    def get_group_conversation_with_messages(_scope, _task, opts) do
+      send(SystemsRuntime.get_env(:comma_web, :test_pid), {:page_read, opts[:after_seq]})
+
+      messages =
+        :comma_web
+        |> SystemsRuntime.get_env(:test_task_messages)
+        |> Enum.filter(&(&1["seq"] > opts[:after_seq]))
+        |> Enum.take(opts[:limit])
+
+      {:ok, %{"messages" => messages}}
+    end
+  end
+
+  # Salix, except that the Task a request is accepted as has its Worker's
+  # result and waits for review before Comma has named its request.
+  defmodule FinishedBeforeBound do
+    @moduledoc false
+    for {name, arity} <- CommaWeb.SalixClient.__info__(:functions),
+        name != :create_requested_task do
+      args = Macro.generate_arguments(arity, __MODULE__)
+
+      def unquote(name)(unquote_splicing(args)),
+        do: CommaWeb.SalixClient.unquote(name)(unquote_splicing(args))
+    end
+
+    def create_requested_task(workspace, attrs, opts) do
+      with {:ok, %{"group_id" => group, "conversation_id" => task_id}} = created <-
+             CommaWeb.SalixClient.create_requested_task(workspace, attrs, opts) do
+        {:ok, task} = SalixIM.Conversations.get_group_conversation_record(group, task_id)
+        {:ok, scope} = CommaWeb.SalixClient.resolve_workspace_scope(workspace)
+
+        {:ok, _} =
+          SalixIM.ConversationServer.append_group_conversation_agent_message(
+            group,
+            task_id,
+            task["task_worker_agent_id"],
+            %{"content" => "Done early.", "client_request_id" => "done-early-" <> task_id}
+          )
+
+        {:ok, _} =
+          SalixIM.Provider.call_api(
+            scope["router_agent_id"],
+            "internal",
+            "internal.update_conversation",
+            %{
+              "connect_id" => "internal",
+              "params" => %{"conversation_id" => task_id, "status" => "ready_for_review"}
+            }
+          )
+
+        created
+      end
+    end
+  end
+
+  defmodule FailingObserver do
+    @moduledoc false
+    def task_status_changed(_snapshot), do: {:error, :enqueue_failed}
+  end
+
+  defp agent_said(seq, content, metadata \\ %{}),
+    do: %{
+      "seq" => seq,
+      "kind" => "message",
+      "actor_type" => "agent",
+      "agent_id" => "agt_worker",
+      "content" => content,
+      "metadata" => metadata
+    }
+
+  # The Task's Worker hands in files alone: a Message with no words.
+  defp files_only!(group, task_id) do
+    {:ok, task} = SalixIM.Conversations.get_group_conversation_record(group, task_id)
+
+    assert {:ok, %{"seq" => _seq}} =
+             SalixIM.ConversationServer.append_group_conversation_agent_message(
+               group,
+               task_id,
+               task["task_worker_agent_id"],
+               %{
+                 "content" => [
+                   %{
+                     "type" => "file",
+                     "path" => "/task/chart.png",
+                     "file_name" => "chart.png",
+                     "blob_ref" => %{"uuid" => "blob-chart", "size" => 2048, "hash" => "h1"}
+                   }
+                 ],
+                 "client_request_id" =>
+                   "files-only-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+               }
+             )
+
+    :ok
+  end
+
+  # Comma reads the Task as its receipts do, once its status changed.
+  defp take_receipt!(group, task_id) do
+    assert :ok =
+             perform_job(CommaWeb.TaskRequestReceipts, %{
+               "group_id" => group,
+               "task_id" => task_id
+             })
+  end
+
+  defp tell_jobs(id),
+    do: all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"request_id" => id})
+
+  describe "a request the owner accepted as a Task" do
+    setup do
+      SalixAgent.TestSupport.configure_platform_models!()
+      owner = person("direct-owner", workspace: true)
+      sender = person("direct-sender", workspace: true)
+      grant_credits!(owner.workspace)
+      start_supervised!({RequestWorker, self()})
+      SystemsRuntime.put_env(:salix_agent, :llm, RequestWorker)
+      {:ok, scope} = CommaWeb.SalixClient.resolve_workspace_scope(owner.workspace)
+      RequestWorker.watch_router(scope["router_conversation_id"])
+
+      %{
+        owner: owner,
+        sender: sender,
+        scope: scope,
+        group: scope["default_group_id"],
+        incoming: "/v1/comma/workspaces/#{owner.workspace["id"]}/task-requests"
+      }
+    end
+
+    defp ask!(c, settings, content) do
+      %{grant_id: grant_id} = grant!(c.owner, c.sender, settings)
+
+      req(c.sender, :post, "/v1/comma/task-request-targets/#{grant_id}/requests",
+        json: %{
+          "content" => content,
+          "client_request_id" => "ask-" <> String.replace(content, " ", "-"),
+          "sender_workspace_id" => c.sender.workspace["id"]
+        }
+      )
+      |> expect_status(201)
+    end
+
+    defp task_record(c, task_id) do
+      {:ok, task} = SalixIM.Conversations.get_group_conversation_record(c.group, task_id)
+      task
+    end
+
+    defp run_receipts!(task_id) do
+      for job <- all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"task_id" => task_id}),
+          do: assert(:ok = perform_job(CommaWeb.TaskRequestReceipts, job.args))
+    end
+
+    defp in_review!(c, task_id) do
+      # The Worker's turn and the watch's checks run on the test clock.
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
+      assert task_record(c, task_id)["status"] == "ready_for_review"
+      run_receipts!(task_id)
+    end
+
+    defp follow_up!(c, task_id, text) do
+      req(c.owner, :post, "/v1/comma/groups/#{c.group}/conversations/#{task_id}/messages",
+        json: %{
+          "client_request_id" => "follow-up-" <> String.replace(text, " ", "-"),
+          "message" => %{"type" => "text", "text" => text}
+        }
+      )
+      |> expect_status(202)
+
+      settle_after(60_000)
+    end
+
+    defp sent_view(c, id),
+      do: req(c.sender, :get, "/v1/comma/sent-task-requests/#{id}") |> expect_status(200)
+
+    # The Router of the owner's Group was given nothing of the Task (a Task
+    # from before its delegator was made silent: `SalixIM.StationTaskWatchTest`).
+    defp router_kept_out!(c, task_id) do
+      refute_received :router_asked
+
+      {:ok, %{"participants" => participants}} =
+        SalixIM.Conversations.list_group_conversation_participants(c.group, task_id)
+
+      router = Enum.find(participants, &(&1["role_label"] == "delegator"))
+
+      assert router["notification_filter"] == %{"messages" => "none", "statuses" => "none"}
+
+      {:ok, messages} =
+        SalixIM.Conversations.list_group_conversation_messages(c.group, task_id, limit: 50)
+
+      refute Enum.any?(messages, &SalixIM.ConversationMessage.targets_participant?(router, &1))
+    end
+
+    # The sender's Router learns of the result, never its words.
+    defp sender_router_told(c, id) do
+      {:ok, home} = CommaWeb.SalixClient.resolve_workspace_scope(c.sender.workspace)
+
+      {:ok, messages} =
+        SalixIM.Conversations.list_group_conversation_messages(
+          home["default_group_id"],
+          home["router_conversation_id"],
+          limit: 20
+        )
+
+      expected_source_id = "task-request-result:#{id}"
+
+      Enum.filter(
+        messages,
+        &(&1["source_message_id"] == expected_source_id and
+            get_in(&1, ["metadata", "event_type"]) == "task_request")
+      )
+    end
+
+    test "its Worker's result goes straight back to the sender, never through the owner's Router; asked for more, nothing goes twice",
+         c do
+      RequestWorker.answer("Summarize the Q3 numbers", "Q3 revenue was $4M.")
+      sent = ask!(c, %{}, "Summarize the Q3 numbers")
+      :ok = Comma.TaskRequests.subscribe_sent(c.sender.user)
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      # The Worker's reply goes directly to the sender, never through the Router.
+      in_review!(c, task_id)
+
+      sender_id = c.sender.user["id"]
+      assert_received {:sent_task_requests_changed, ^sender_id}
+
+      assert %{task_reply: "Q3 revenue was $4M.", reported_at: %DateTime{}} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, sent["id"])
+
+      assert %{"sender_status" => "replied", "reply" => "Q3 revenue was $4M."} =
+               sent_view(c, sent["id"])
+
+      assert [_tell] = tell_jobs(sent["id"])
+      run_tell()
+      assert [_told] = sender_router_told(c, sent["id"])
+      router_kept_out!(c, task_id)
+
+      # The owner asks the Worker for more: the reply already went, so nothing goes again.
+      RequestWorker.answer("Add the margin too", "Q3 revenue was $4M at a 31% margin.")
+      follow_up!(c, task_id, "Add the margin too")
+      in_review!(c, task_id)
+
+      assert %{task_reply: "Q3 revenue was $4M."} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, sent["id"])
+
+      assert [_one] = tell_jobs(sent["id"])
+      assert [_once] = sender_router_told(c, sent["id"])
+      router_kept_out!(c, task_id)
+    end
+
+    test "a Worker that stops without a result fails the Task, and nothing goes to the sender",
+         c do
+      RequestWorker.answer("Book the room", nil)
+      sent = ask!(c, %{}, "Book the room")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle_after(600_000)
+      settle_until(fn -> task_record(c, task_id)["status"] == "failed" end)
+      assert task_record(c, task_id)["status"] == "failed"
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent["id"])
+      assert tell_jobs(sent["id"]) == []
+      router_kept_out!(c, task_id)
+    end
+
+    test "a Worker the runtime stops posts its failure report, which never goes back: the Task fails",
+         c do
+      RequestWorker.answer("Draft the memo", :stall)
+      sent = ask!(c, %{}, "Draft the memo")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle_after(600_000)
+      settle_until(fn -> task_record(c, task_id)["status"] in ["failed", "ready_for_review"] end)
+
+      {:ok, messages} =
+        SalixIM.Conversations.list_group_conversation_messages(c.group, task_id, limit: 50)
+
+      assert Enum.any?(messages, &(get_in(&1, ["metadata", "worker_task_failure"]) == true))
+      assert task_record(c, task_id)["status"] == "failed"
+      run_receipts!(task_id)
+
+      # Even read as a result, the failure report is no reply.
+      take_receipt!(c.group, task_id)
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent["id"])
+      assert tell_jobs(sent["id"]) == []
+      router_kept_out!(c, task_id)
+    end
+
+    test "a result that could not be read is read again before it goes back", c do
+      RequestWorker.answer("Count the tickets", "17 open tickets.")
+      sent = ask!(c, %{}, "Count the tickets")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
+      jobs = all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"task_id" => task_id})
+      assert jobs != []
+
+      # Salix cannot be read now: the check fails, so Oban runs it again.
+      SystemsRuntime.put_env(:comma_core, :salix_client, UnreadableMessages)
+
+      results =
+        try do
+          for job <- jobs, do: perform_job(CommaWeb.TaskRequestReceipts, job.args)
+        after
+          SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
+        end
+
+      assert Enum.any?(results, &match?({:error, {:task_request_result, :timeout}}, &1))
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent["id"])
+
+      for job <- jobs,
+          do: assert(:ok = perform_job(CommaWeb.TaskRequestReceipts, job.args, attempt: 2))
+
+      assert %{"sender_status" => "replied", "reply" => "17 open tickets."} =
+               sent_view(c, sent["id"])
+    end
+
+    test "a result of files alone tells the sender the Task finished with files they cannot see",
+         c do
+      sent = ask!(c, %{}, "Draw the chart")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle()
+      :ok = files_only!(c.group, task_id)
+
+      if task_record(c, task_id)["status"] != "ready_for_review" do
+        assert {:ok, _} =
+                 SalixIM.Provider.call_api(
+                   c.scope["router_agent_id"],
+                   "internal",
+                   "internal.update_conversation",
+                   %{
+                     "connect_id" => "internal",
+                     "params" => %{"conversation_id" => task_id, "status" => "ready_for_review"}
+                   }
+                 )
+
+        settle()
+      end
+
+      take_receipt!(c.group, task_id)
+
+      assert %{"sender_status" => "replied", "reply" => reply} = sent_view(c, sent["id"])
+      assert reply =~ "file attachments only"
+      refute reply =~ "chart"
+      assert [_tell] = tell_jobs(sent["id"])
+      router_kept_out!(c, task_id)
+    end
+
+    test "what the Worker wrote before the runtime's report that it stopped never goes back",
+         c do
+      sent = ask!(c, %{}, "Audit the vendors")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle()
+      task = task_record(c, task_id)
+
+      for {text, metadata} <- [
+            {"Half of the vendors are checked.", %{}},
+            {"The Worker stopped without a result.", %{"worker_task_failure" => true}}
+          ] do
+        assert {:ok, _} =
+                 SalixIM.ConversationServer.append_group_conversation_agent_message(
+                   c.group,
+                   task_id,
+                   task["task_worker_agent_id"],
+                   %{
+                     "content" => text,
+                     "metadata" => metadata,
+                     "client_request_id" => "audit-" <> text
+                   }
+                 )
+      end
+
+      # Even read as a finished Task, nothing goes to the sender.
+      assert {:ok, _} =
+               SalixIM.Provider.call_api(
+                 c.scope["router_agent_id"],
+                 "internal",
+                 "internal.update_conversation",
+                 %{
+                   "connect_id" => "internal",
+                   "params" => %{"conversation_id" => task_id, "status" => "ready_for_review"}
+                 }
+               )
+
+      settle()
+      take_receipt!(c.group, task_id)
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent["id"])
+      assert tell_jobs(sent["id"]) == []
+    end
+
+    test "the Task's reply is its latest words, past notices and milestones, read back a page at a time",
+         c do
+      sent = ask!(c, %{}, "Find the quote")
+
+      assert %{"task" => %{"id" => _task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      request = Comma.Repo.get!(Comma.Data.TaskRequest, sent["id"])
+      SystemsRuntime.put_env(:comma_core, :salix_client, ScriptedMessages)
+      SystemsRuntime.put_env(:comma_web, :test_pid, self())
+
+      on_exit(fn ->
+        SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
+        SystemsRuntime.delete_env(:comma_web, :test_task_messages)
+        SystemsRuntime.delete_env(:comma_web, :test_pid)
+      end)
+
+      read = fn messages ->
+        SystemsRuntime.put_env(:comma_web, :test_task_messages, messages)
+        tail = messages |> Enum.map(& &1["seq"]) |> Enum.max()
+        Comma.TaskRequests.latest_task_reply(request, %{"message_tail_seq" => tail})
+      end
+
+      milestone = [%{"type" => "milestone", "title" => "Checked a vendor"}]
+
+      # A result followed by 60 milestones and a sandbox notice: found on an earlier page.
+      messages =
+        [agent_said(1, "The quote is $1,200.")] ++
+          for(seq <- 2..61, do: agent_said(seq, milestone)) ++
+          [agent_said(62, "The sandbox was remade.", %{"kind" => "sandbox_notice"})]
+
+      assert {:ok, %{content: "The quote is $1,200.", seq: 1}} = read.(messages)
+      assert_received {:page_read, 12}
+      assert_received {:page_read, 0}
+
+      # Progress, then the runtime's report that the Worker stopped: no reply at all.
+      assert {:ok, nil} =
+               read.([
+                 agent_said(1, "Half of it is done."),
+                 agent_said(2, "The Worker stopped.", %{"worker_task_failure" => true}),
+                 agent_said(3, "The Cloud VM moved.", %{"kind" => "cloud_vm_notice"})
+               ])
+
+      # Progress, then Salix's notice that the sandbox failed for good: no reply either.
+      assert {:ok, nil} =
+               read.([
+                 agent_said(1, "Half of it is done."),
+                 agent_said(2, "The sandbox failed.", %{
+                   "kind" => "sandbox_notice",
+                   "sandbox_interruption" => "sandbox_failed"
+                 })
+               ])
+
+      # A Task of more Messages than are read back has no reply past them without result_seq.
+      far = [agent_said(1, "Long ago.")] ++ for(seq <- 2..600, do: agent_said(seq, milestone))
+      assert {:ok, nil} = read.(far)
+
+      # With first_result_seq recorded, 501+ milestones never hide the result.
+      assert {:ok, %{content: "Long ago.", seq: 1}} =
+               Comma.TaskRequests.latest_task_reply(
+                 request,
+                 %{
+                   "message_tail_seq" => 600,
+                   "metadata" => %{"task_request" => %{"first_result_seq" => 1}}
+                 }
+               )
+
+      # through_seq bounds the read strictly so a reopened round's later progress never replaces A.
+      reopened_messages = [
+        %{
+          "seq" => 1,
+          "actor_type" => "user",
+          "content" => [%{"type" => "text", "text" => "Find the quote"}],
+          "metadata" => %{}
+        },
+        agent_said(2, "Answer A."),
+        %{
+          "seq" => 3,
+          "actor_type" => "user",
+          "content" => [%{"type" => "text", "text" => "Wait, check one more thing"}],
+          "metadata" => %{}
+        },
+        agent_said(4, "Progress B.")
+      ]
+
+      SystemsRuntime.put_env(:comma_web, :test_task_messages, reopened_messages)
+
+      assert {:ok, %{content: "Answer A.", seq: 2}} =
+               Comma.TaskRequests.latest_task_reply(
+                 request,
+                 %{"message_tail_seq" => 4},
+                 through_seq: 2
+               )
+
+      # Even if a later record carried a newer first_result_seq, an earlier
+      # snapshot (no opts[:result_seq], through_seq: 2) must not jump past through_seq.
+      assert {:ok, %{content: "Answer A.", seq: 2}} =
+               Comma.TaskRequests.latest_task_reply(
+                 request,
+                 %{
+                   "message_tail_seq" => 4,
+                   "metadata" => %{"task_request" => %{"first_result_seq" => 4}}
+                 },
+                 through_seq: 2
+               )
+    end
+
+    test "reopening a Task before its ready_for_review receipt runs still sends the completed reply A",
+         c do
+      RequestWorker.answer("Check the price", "Price is $100.")
+      sent = ask!(c, %{}, "Check the price")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
+
+      # Owner immediately reopens the Task with a follow-up before the Oban receipt job runs,
+      # and the Worker posts progress B in the new round.
+      RequestWorker.answer("Also check shipping", "Checking shipping now...")
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task_id,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "Also check shipping",
+                   "client_request_id" => "reopen-before-receipt-" <> task_id
+                 }
+               )
+
+      settle_until(fn -> task_record(c, task_id)["status"] == "active" end)
+      settle()
+
+      # Now drain the queued receipt jobs (including the ready_for_review job from round 1).
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "Price is $100."} =
+               sent_view(c, sent["id"])
+
+      assert %{task_status: "active"} = Comma.Repo.get!(Comma.Data.TaskRequest, sent["id"])
+    end
+
+    test "out-of-order Oban receipts across a reopened round still send the immutable first-round reply",
+         c do
+      RequestWorker.answer("Check the price", "Price is $100.")
+      sent = ask!(c, %{}, "Check the price")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
+
+      round1_record = task_record(c, task_id)
+      first_result_seq = get_in(round1_record, ["metadata", "task_request", "first_result_seq"])
+      assert is_integer(first_result_seq) and first_result_seq > 0
+
+      round1_jobs =
+        all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"task_id" => task_id})
+
+      round1_review_job =
+        Enum.find(round1_jobs, &(&1.args["status"] == "ready_for_review"))
+
+      assert round1_review_job != nil
+      assert round1_review_job.args["result_seq"] == first_result_seq
+
+      # Owner reopens the Task and round 2 also finishes into ready_for_review before any Oban job runs.
+      RequestWorker.answer("Also check shipping", "Checking shipping now...")
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task_id,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "Also check shipping",
+                   "client_request_id" => "reopen-out-of-order-" <> task_id
+                 }
+               )
+
+      settle_until(fn -> task_record(c, task_id)["status"] == "active" end)
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
+
+      # Immutable first_result_seq is never overwritten by round 2.
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
+               first_result_seq
+
+      all_jobs =
+        all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"task_id" => task_id})
+
+      round2_review_job =
+        all_jobs
+        |> Enum.filter(&(&1.args["status"] == "ready_for_review"))
+        |> Enum.max_by(&(&1.args["version"] || 0))
+
+      assert round2_review_job.args["version"] > round1_review_job.args["version"]
+      assert round2_review_job.args["result_seq"] == first_result_seq
+
+      # Execute round 2 receipt BEFORE round 1 receipt (out-of-order queue concurrency).
+      assert :ok = perform_job(CommaWeb.TaskRequestReceipts, round2_review_job.args)
+      assert :ok = perform_job(CommaWeb.TaskRequestReceipts, round1_review_job.args)
+
+      assert %{"sender_status" => "replied", "reply" => "Price is $100."} =
+               sent_view(c, sent["id"])
+    end
+
+    test "Salix Worker reply followed by 60 distinct milestones enters review with immutable first_result_seq",
+         c do
+      RequestWorker.answer("Run milestone job", "Final Salix answer.")
+      sent = ask!(c, %{}, "Run milestone job")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      # Wait for the Worker to publish its reply while the Task is still active (before Watch grace).
+      settle_until(fn ->
+        is_integer(
+          get_in(task_record(c, task_id), ["metadata", "task_request", "pending_result_seq"])
+        )
+      end)
+
+      record = task_record(c, task_id)
+      assert record["status"] == "active"
+      result_seq = get_in(record, ["metadata", "task_request", "pending_result_seq"])
+      worker_agent_id = record["task_worker_agent_id"]
+
+      last_seq =
+        Enum.reduce(1..60, result_seq, fn i, _acc ->
+          assert {:ok, %{"seq" => seq}} =
+                   SalixIM.ConversationServer.append_group_conversation_agent_message(
+                     c.group,
+                     task_id,
+                     worker_agent_id,
+                     %{
+                       "content" => [%{"type" => "milestone", "title" => "Step #{i}"}],
+                       "client_request_id" => "salix-milestone-#{task_id}-#{i}"
+                     }
+                   )
+
+          seq
+        end)
+
+      assert last_seq == result_seq + 60
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
+
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
+               result_seq
+
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "Final Salix answer."} =
+               sent_view(c, sent["id"])
+    end
+
+    test "Salix Worker progress followed by worker_task_failure and 60 distinct milestones fails the Task",
+         c do
+      RequestWorker.answer("Fail after progress", "Intermediate progress.")
+      sent = ask!(c, %{}, "Fail after progress")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle_until(fn ->
+        is_integer(
+          get_in(task_record(c, task_id), ["metadata", "task_request", "pending_result_seq"])
+        )
+      end)
+
+      record = task_record(c, task_id)
+      assert record["status"] == "active"
+      worker_agent_id = record["task_worker_agent_id"]
+
+      assert {:ok, %{"seq" => failure_seq}} =
+               SalixIM.ConversationServer.append_group_conversation_agent_message(
+                 c.group,
+                 task_id,
+                 worker_agent_id,
+                 %{
+                   "content" => "Worker stopped due to runtime failure.",
+                   "metadata" => %{"worker_task_failure" => true},
+                   "client_request_id" => "salix-failure-#{task_id}"
+                 }
+               )
+
+      last_seq =
+        Enum.reduce(1..60, failure_seq, fn i, _acc ->
+          assert {:ok, %{"seq" => seq}} =
+                   SalixIM.ConversationServer.append_group_conversation_agent_message(
+                     c.group,
+                     task_id,
+                     worker_agent_id,
+                     %{
+                       "content" => [%{"type" => "milestone", "title" => "Late step #{i}"}],
+                       "client_request_id" => "salix-fail-milestone-#{task_id}-#{i}"
+                     }
+                   )
+
+          seq
+        end)
+
+      assert last_seq == failure_seq + 60
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] in ["failed", "ready_for_review"] end)
+      assert task_record(c, task_id)["status"] == "failed"
+
+      run_receipts!(task_id)
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent["id"])
+    end
+
+    test "manual completion of a tracked Task after re-delegation without a frozen first_result_seq does not send stale progress",
+         c do
+      RequestWorker.answer("Check the invoice", "Old estimate, still checking.")
+      sent = ask!(c, %{}, "Check the invoice")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      # Worker posts progress at seq=2 while Task is still active (before Watch grace).
+      settle_until(fn ->
+        is_integer(
+          get_in(task_record(c, task_id), ["metadata", "task_request", "pending_result_seq"])
+        )
+      end)
+
+      assert task_record(c, task_id)["status"] == "active"
+
+      # Owner re-delegates (clears pending_result_seq, sets pending_epoch_seq, first_result_seq stays nil).
+      RequestWorker.answer("Wait, re-check the invoice.", nil)
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task_id,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "Wait, re-check the invoice.",
+                   "client_request_id" => "redelegate-before-complete-" <> task_id
+                 }
+               )
+
+      settle()
+
+      record = task_record(c, task_id)
+      assert get_in(record, ["metadata", "task_request", "pending_result_seq"]) == nil
+      assert get_in(record, ["metadata", "task_request", "first_result_seq"]) == nil
+
+      # Owner manually marks the Task completed before any reply to the new delegation.
+      version = record["updated_at"]
+
+      assert {:ok, %{"status" => "completed"}} =
+               SalixIM.ConversationServer.set_task_status(
+                 c.group,
+                 task_id,
+                 "completed",
+                 version,
+                 c.owner.user["id"]
+               )
+
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      run_receipts!(task_id)
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent["id"])
+    end
+
+    test "a frozen first_result_seq is still delivered if round 1 publish failed and a reopened round 2 then fails",
+         c do
+      prev_observer = SystemsRuntime.get_env(:salix_im, :task_status_observer)
+      RequestWorker.answer("Quote the project", "Price is $100.")
+      sent = ask!(c, %{}, "Quote the project")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      # Fail the observer during round 1's ready_for_review publication.
+      SystemsRuntime.put_env(:salix_im, :task_status_observer, FailingObserver)
+
+      on_exit(fn ->
+        SystemsRuntime.put_env(:salix_im, :task_status_observer, prev_observer)
+      end)
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
+
+      round1 = task_record(c, task_id)
+      first_result_seq = get_in(round1, ["metadata", "task_request", "first_result_seq"])
+      assert is_integer(first_result_seq) and first_result_seq > 0
+
+      # Restore observer before round 2 reopens and fails without a reply.
+      SystemsRuntime.put_env(:salix_im, :task_status_observer, prev_observer)
+      RequestWorker.answer("Also check the annex", nil)
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task_id,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "Also check the annex",
+                   "client_request_id" => "reopen-then-fail-" <> task_id
+                 }
+               )
+
+      settle_until(fn -> task_record(c, task_id)["status"] == "active" end)
+      settle_after(600_000)
+      settle_until(fn -> task_record(c, task_id)["status"] == "failed" end)
+
+      failed_record = task_record(c, task_id)
+
+      assert get_in(failed_record, ["metadata", "task_request", "first_result_seq"]) ==
+               first_result_seq
+
+      # Even after status recovery and running all receipts (including the failed-status receipt),
+      # the frozen round-1 reply is delivered.
+      assert {:ok, _} =
+               SalixIM.ConversationServer.recover_log(
+                 c.group,
+                 task_id,
+                 {failed_record["message_tail_seq"], failed_record["provider_status_version"]}
+               )
+
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "Price is $100."} =
+               sent_view(c, sent["id"])
+    end
+
+    test "a new delegation after worker_task_failure clears the stale failure so round 2 enters review instead of failing",
+         c do
+      RequestWorker.answer("Start task", "Initial progress.")
+      sent = ask!(c, %{}, "Start task")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle_until(fn ->
+        is_integer(
+          get_in(task_record(c, task_id), ["metadata", "task_request", "pending_result_seq"])
+        )
+      end)
+
+      record = task_record(c, task_id)
+      worker_agent_id = record["task_worker_agent_id"]
+
+      assert {:ok, %{"seq" => failure_seq}} =
+               SalixIM.ConversationServer.append_group_conversation_agent_message(
+                 c.group,
+                 task_id,
+                 worker_agent_id,
+                 %{
+                   "content" => "Worker stopped due to runtime failure.",
+                   "metadata" => %{"worker_task_failure" => true},
+                   "client_request_id" => "stale-failure-before-redelegate-" <> task_id
+                 }
+               )
+
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "pending_interruption"]) ==
+               %{"reason" => "worker_task_failure", "seq" => failure_seq}
+
+      # Owner immediately sends a new delegation, clearing the stale failure; Worker answers in round 2.
+      RequestWorker.answer("Try another approach", "Fresh round 2 answer.")
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task_id,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "Try another approach",
+                   "client_request_id" => "redelegate-after-failure-" <> task_id
+                 }
+               )
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task_id)["status"] == "ready_for_review"
+
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "Fresh round 2 answer."} =
+               sent_view(c, sent["id"])
+    end
+
+    test "a retry appended during handle_timeout after a stale rate_limited activity is not killed by the old error",
+         c do
+      # Case 1: owner retries after `SessionActivity.get/2` returns old `error(rate_limited)`
+      # inside `handle_timeout` (before `read_timeout_messages`). The Task must NOT fail;
+      # the retry runs and delivers "The correct total is 12." once.
+      RequestWorker.answer("Retry computing total", "The correct total is 12.")
+      RequestWorker.answer("Compute total", nil)
+      sent = ask!(c, %{}, "Compute total")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle()
+      {:ok, owner} = SalixIM.ConversationPlacement.ensure_started(c.group, task_id)
+      {:ok, watch} = SalixIM.ConversationActor.task_worker_watch(owner)
+      watch_state = :sys.get_state(watch, :infinity)
+      [{worker_agent_id, session_id}] = Map.keys(watch_state.workers)
+
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      stale_activity = %{
+        "state" => "error",
+        "version" => "rate-limited-split-v1",
+        "issue" => "rate_limited",
+        "updated_at" => now_ms
+      }
+
+      prev_mod =
+        SplitSnapshotSessionActivity.configure(%{
+          agent_id: worker_agent_id,
+          session_id: session_id,
+          activity: stale_activity,
+          trigger_on_call: 2,
+          on_trigger: fn ->
+            {:ok, _} =
+              SalixIM.ConversationServer.append_group_conversation_message(
+                c.group,
+                task_id,
+                %{
+                  "actor_type" => "user",
+                  "user_id" => c.owner.user["id"],
+                  "content" => "Retry computing total",
+                  "client_request_id" => "split-snapshot-retry-" <> task_id
+                }
+              )
+          end
+        })
+
+      on_exit(fn -> SplitSnapshotSessionActivity.restore(prev_mod) end)
+
+      send(watch, {:session_activity_updated, worker_agent_id, session_id})
+      settle()
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task_id)["status"] == "ready_for_review"
+
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "The correct total is 12."} =
+               sent_view(c, sent["id"])
+
+      assert [_tell] = tell_jobs(sent["id"])
+
+      # Case 2 (control): same `error(rate_limited)` with NO retry fails the Task.
+      RequestWorker.answer("Compute total no retry", nil)
+      sent_fail = ask!(c, %{}, "Compute total no retry")
+
+      assert %{"task" => %{"id" => fail_task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent_fail["id"]}/accept")
+               |> expect_status(200)
+
+      settle()
+      {:ok, fail_owner} = SalixIM.ConversationPlacement.ensure_started(c.group, fail_task_id)
+      {:ok, fail_watch} = SalixIM.ConversationActor.task_worker_watch(fail_owner)
+      fail_watch_state = :sys.get_state(fail_watch, :infinity)
+      [{fail_agent_id, fail_session_id}] = Map.keys(fail_watch_state.workers)
+
+      now_ms2 = SystemsClock.system_time(:millisecond)
+
+      control_activity = %{
+        "state" => "error",
+        "version" => "rate-limited-control-v1",
+        "issue" => "rate_limited",
+        "updated_at" => now_ms2
+      }
+
+      prev_mod2 =
+        SplitSnapshotSessionActivity.configure(%{
+          agent_id: fail_agent_id,
+          session_id: fail_session_id,
+          activity: control_activity,
+          trigger_on_call: 99
+        })
+
+      on_exit(fn -> SplitSnapshotSessionActivity.restore(prev_mod2) end)
+
+      send(fail_watch, {:session_activity_updated, fail_agent_id, fail_session_id})
+      settle()
+
+      settle_after(120_000)
+
+      settle_until(fn ->
+        task_record(c, fail_task_id)["status"] in ["ready_for_review", "failed"]
+      end)
+
+      SplitSnapshotSessionActivity.restore(prev_mod2)
+      assert task_record(c, fail_task_id)["status"] == "failed"
+
+      run_receipts!(fail_task_id)
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent_fail["id"])
+    end
+
+    test "a retry appended 100ms before the 60s rate_limited timer expires with delayed worker delivery is not killed by the old error",
+         c do
+      RequestWorker.answer("Retry 100ms before expiry", "The delayed total is 42.")
+      RequestWorker.answer("Compute delayed total", nil)
+      sent = ask!(c, %{}, "Compute delayed total")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle()
+      {:ok, owner} = SalixIM.ConversationPlacement.ensure_started(c.group, task_id)
+      {:ok, watch} = SalixIM.ConversationActor.task_worker_watch(owner)
+      watch_state = :sys.get_state(watch, :infinity)
+      [{worker_agent_id, session_id}] = Map.keys(watch_state.workers)
+      worker_pid = watch_state.workers[{worker_agent_id, session_id}].participant_id
+
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      stale_activity = %{
+        "state" => "error",
+        "version" => "rate-limited-100ms-v1",
+        "issue" => "rate_limited",
+        "updated_at" => now_ms,
+        "_conversation_sources" => %{
+          worker_pid => %{"conversation_id" => task_id, "seq" => 1}
+        }
+      }
+
+      prev_activity =
+        SplitSnapshotSessionActivity.configure(%{
+          agent_id: worker_agent_id,
+          session_id: session_id,
+          activity: stale_activity,
+          trigger_on_call: 999
+        })
+
+      on_exit(fn -> SplitSnapshotSessionActivity.restore(prev_activity) end)
+
+      send(watch, {:session_activity_updated, worker_agent_id, session_id})
+      settle()
+
+      # 100ms before the 60s grace timer expires, owner retries while worker delivery is delayed 150ms.
+      settle_after(59_900)
+      prev_delivery = DelayedAgentDelivery.hold(worker_agent_id)
+      on_exit(fn -> DelayedAgentDelivery.restore(prev_delivery) end)
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task_id,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "Retry 100ms before expiry",
+                   "client_request_id" => "delayed-100ms-retry-" <> task_id
+                 }
+               )
+
+      # Advance 150ms: the old 60s timer fires at +100ms while worker still has v1 (consumed_seq=1 < 2).
+      settle_after(150)
+      assert task_record(c, task_id)["status"] == "active"
+
+      # Release delayed delivery: worker consumes seq=2 and writes the correct answer.
+      SplitSnapshotSessionActivity.restore(prev_activity)
+      DelayedAgentDelivery.release!()
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task_id)["status"] == "ready_for_review"
+
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "The delayed total is 42."} =
+               sent_view(c, sent["id"])
+
+      assert [_tell] = tell_jobs(sent["id"])
+    end
+
+    test "a delayed retry across retry_later (2100ms) and a watch restart seeing stale rate_limited activity are not killed by the old error",
+         c do
+      # Subcase A: split snapshot triggers retry_later (+2000ms), and worker delivery is delayed 2100ms.
+      RequestWorker.answer("Retry across retry_later", "The 2100ms delayed answer is 99.")
+      RequestWorker.answer("Compute 2100ms delayed total", nil)
+      sent_a = ask!(c, %{}, "Compute 2100ms delayed total")
+
+      assert %{"task" => %{"id" => task_a}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent_a["id"]}/accept") |> expect_status(200)
+
+      settle()
+      {:ok, owner_a} = SalixIM.ConversationPlacement.ensure_started(c.group, task_a)
+      {:ok, watch_a} = SalixIM.ConversationActor.task_worker_watch(owner_a)
+      watch_state_a = :sys.get_state(watch_a, :infinity)
+      [{worker_agent_a, session_a}] = Map.keys(watch_state_a.workers)
+      worker_pid_a = watch_state_a.workers[{worker_agent_a, session_a}].participant_id
+
+      now_ms_a = SystemsClock.system_time(:millisecond)
+
+      stale_a = %{
+        "state" => "error",
+        "version" => "rate-limited-2100ms-v1",
+        "issue" => "rate_limited",
+        "updated_at" => now_ms_a,
+        "_conversation_sources" => %{
+          worker_pid_a => %{"conversation_id" => task_a, "seq" => 1}
+        }
+      }
+
+      prev_delivery_a = DelayedAgentDelivery.hold(worker_agent_a)
+      on_exit(fn -> DelayedAgentDelivery.restore(prev_delivery_a) end)
+
+      prev_activity_a =
+        SplitSnapshotSessionActivity.configure(%{
+          agent_id: worker_agent_a,
+          session_id: session_a,
+          activity: stale_a,
+          trigger_on_call: 2,
+          keep_after_trigger: true,
+          on_trigger: fn ->
+            {:ok, _} =
+              SalixIM.ConversationServer.append_group_conversation_message(
+                c.group,
+                task_a,
+                %{
+                  "actor_type" => "user",
+                  "user_id" => c.owner.user["id"],
+                  "content" => "Retry across retry_later",
+                  "client_request_id" => "delayed-2100ms-retry-" <> task_a
+                }
+              )
+          end
+        })
+
+      on_exit(fn -> SplitSnapshotSessionActivity.restore(prev_activity_a) end)
+
+      send(watch_a, {:session_activity_updated, worker_agent_a, session_a})
+      settle()
+
+      # Advance 60s (handle_timeout sees split snapshot -> schedules retry_later at +2000ms),
+      # then advance 2100ms so retry_later fires while delivery is still held (conv_tail==msg_tail==2).
+      settle_after(60_000)
+      settle_after(2_100)
+      assert task_record(c, task_a)["status"] == "active"
+
+      SplitSnapshotSessionActivity.restore(prev_activity_a)
+      DelayedAgentDelivery.release!()
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_a)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task_a)["status"] == "ready_for_review"
+
+      run_receipts!(task_a)
+
+      assert %{"sender_status" => "replied", "reply" => "The 2100ms delayed answer is 99."} =
+               sent_view(c, sent_a["id"])
+
+      assert [_tell] = tell_jobs(sent_a["id"])
+
+      # Subcase B: Watch restarts/reconciles AFTER retry seq=2 while SessionActivity is still old v1
+      # with consumed_seq=1 < epoch=2 (Fence B protects even when observed_epoch starts at 2).
+      RequestWorker.answer("Retry before watch restart", "Recovered after watch restart.")
+      RequestWorker.answer("Compute watch restart total", nil)
+      sent_b = ask!(c, %{}, "Compute watch restart total")
+
+      assert %{"task" => %{"id" => task_b}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent_b["id"]}/accept") |> expect_status(200)
+
+      settle()
+      {:ok, owner_b} = SalixIM.ConversationPlacement.ensure_started(c.group, task_b)
+      {:ok, watch_b} = SalixIM.ConversationActor.task_worker_watch(owner_b)
+      watch_state_b = :sys.get_state(watch_b, :infinity)
+      [{worker_agent_b, session_b}] = Map.keys(watch_state_b.workers)
+      worker_pid_b = watch_state_b.workers[{worker_agent_b, session_b}].participant_id
+
+      prev_delivery_b = DelayedAgentDelivery.hold(worker_agent_b)
+      on_exit(fn -> DelayedAgentDelivery.restore(prev_delivery_b) end)
+
+      now_ms_b = SystemsClock.system_time(:millisecond)
+
+      stale_b = %{
+        "state" => "error",
+        "version" => "rate-limited-restart-v1",
+        "issue" => "rate_limited",
+        "updated_at" => now_ms_b - 60_000,
+        "_conversation_sources" => %{
+          worker_pid_b => %{"conversation_id" => task_b, "seq" => 1}
+        }
+      }
+
+      prev_activity_b =
+        SplitSnapshotSessionActivity.configure(%{
+          agent_id: worker_agent_b,
+          session_id: session_b,
+          activity: stale_b,
+          trigger_on_call: 999
+        })
+
+      on_exit(fn -> SplitSnapshotSessionActivity.restore(prev_activity_b) end)
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task_b,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "Retry before watch restart",
+                   "client_request_id" => "watch-restart-retry-" <> task_b
+                 }
+               )
+
+      # Restart watch (and its owner) so a fresh Watch reconciles at epoch=2 while seeing stale v1.
+      Process.exit(watch_b, :kill)
+      settle()
+      {:ok, _restarted_owner} = SalixIM.ConversationPlacement.ensure_started(c.group, task_b)
+      settle_after(5_000)
+
+      assert task_record(c, task_b)["status"] == "active"
+
+      SplitSnapshotSessionActivity.restore(prev_activity_b)
+      DelayedAgentDelivery.release!()
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_b)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task_b)["status"] == "ready_for_review"
+
+      run_receipts!(task_b)
+
+      assert %{"sender_status" => "replied", "reply" => "Recovered after watch restart."} =
+               sent_view(c, sent_b["id"])
+
+      assert [_tell] = tell_jobs(sent_b["id"])
+    end
+
+    test "a late worker_task_failure from activation 1 after owner retry seq=2 does not kill epoch 2",
+         c do
+      prev_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
+      on_exit(fn -> DelayedAgentDelivery.restore(prev_delivery) end)
+
+      RequestWorker.answer("Retry after late stall", "Correct total 12.")
+
+      RequestWorker.answer("Stall while owner retries", :stall, fn task_id ->
+        worker_agent_id = task_record(c, task_id)["task_worker_agent_id"]
+        DelayedAgentDelivery.hold(worker_agent_id)
+
+        assert {:ok, %{"seq" => 2}} =
+                 SalixIM.ConversationServer.append_group_conversation_message(
+                   c.group,
+                   task_id,
+                   %{
+                     "actor_type" => "user",
+                     "user_id" => c.owner.user["id"],
+                     "content" => "Retry after late stall",
+                     "client_request_id" => "late-stall-retry-" <> task_id
+                   }
+                 )
+      end)
+
+      sent = ask!(c, %{}, "Stall while owner retries")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      # Wait for activation 1's late failure report (seq=3) and stop, then advance past watch grace (61s).
+      settle()
+      settle_after(61_000)
+
+      {:ok, messages_before_release} =
+        SalixIM.Conversations.list_group_conversation_messages(c.group, task_id, limit: 20)
+
+      assert Enum.any?(
+               messages_before_release,
+               &(&1["seq"] == 3 and get_in(&1, ["metadata", "worker_task_failure"]) == true)
+             )
+
+      assert task_record(c, task_id)["status"] == "active"
+
+      # Release delayed delivery: epoch 2 runs and publishes the correct answer at seq=4.
+      DelayedAgentDelivery.release!()
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
+
+      final_record = task_record(c, task_id)
+      assert final_record["status"] == "ready_for_review"
+      assert get_in(final_record, ["metadata", "task_request", "first_result_seq"]) == 4
+
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "Correct total 12."} =
+               sent_view(c, sent["id"])
+
+      assert [_tell] = tell_jobs(sent["id"])
+    end
+
+    test "a late superseded reply from activation 1 after owner retry seq=2 is ignored for epoch 2",
+         c do
+      prev_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
+      on_exit(fn -> DelayedAgentDelivery.restore(prev_delivery) end)
+
+      # Subcase A: delayed delivery (61s) — late seq=3 reply must not enter review or freeze first_result_seq.
+      RequestWorker.answer("Retry superseded delayed", "Correct total 12.")
+
+      RequestWorker.answer("Compute superseded delayed", "Superseded total 10.", fn task_id ->
+        worker_agent_id = task_record(c, task_id)["task_worker_agent_id"]
+        DelayedAgentDelivery.hold(worker_agent_id)
+
+        assert {:ok, %{"seq" => 2}} =
+                 SalixIM.ConversationServer.append_group_conversation_message(
+                   c.group,
+                   task_id,
+                   %{
+                     "actor_type" => "user",
+                     "user_id" => c.owner.user["id"],
+                     "content" => "Retry superseded delayed",
+                     "client_request_id" => "late-reply-delayed-" <> task_id
+                   }
+                 )
+      end)
+
+      sent_a = ask!(c, %{}, "Compute superseded delayed")
+
+      assert %{"task" => %{"id" => task_a}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent_a["id"]}/accept") |> expect_status(200)
+
+      settle()
+      settle_after(61_000)
+      assert task_record(c, task_a)["status"] == "active"
+
+      DelayedAgentDelivery.release!()
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_a)["status"] in ["ready_for_review", "failed"] end)
+
+      final_a = task_record(c, task_a)
+      assert final_a["status"] == "ready_for_review"
+      assert get_in(final_a, ["metadata", "task_request", "first_result_seq"]) == 4
+
+      run_receipts!(task_a)
+
+      assert %{"sender_status" => "replied", "reply" => "Correct total 12."} =
+               sent_view(c, sent_a["id"])
+
+      assert [_tell] = tell_jobs(sent_a["id"])
+
+      # Subcase B (control): immediate delivery without holding — also delivers only "Correct total 12.".
+      RequestWorker.answer("Retry superseded immediate", "Correct total 12.")
+
+      RequestWorker.answer("Compute superseded immediate", "Superseded total 10.", fn task_id ->
+        assert {:ok, %{"seq" => 2}} =
+                 SalixIM.ConversationServer.append_group_conversation_message(
+                   c.group,
+                   task_id,
+                   %{
+                     "actor_type" => "user",
+                     "user_id" => c.owner.user["id"],
+                     "content" => "Retry superseded immediate",
+                     "client_request_id" => "late-reply-immediate-" <> task_id
+                   }
+                 )
+      end)
+
+      sent_b = ask!(c, %{}, "Compute superseded immediate")
+
+      assert %{"task" => %{"id" => task_b}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent_b["id"]}/accept") |> expect_status(200)
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_b)["status"] in ["ready_for_review", "failed"] end)
+
+      final_b = task_record(c, task_b)
+      assert final_b["status"] == "ready_for_review"
+      assert get_in(final_b, ["metadata", "task_request", "first_result_seq"]) == 4
+
+      run_receipts!(task_b)
+
+      assert %{"sender_status" => "replied", "reply" => "Correct total 12."} =
+               sent_view(c, sent_b["id"])
+
+      assert [_tell] = tell_jobs(sent_b["id"])
+    end
+
+    test "when activation 1 writes a late superseded reply and epoch 2 ends with no_reply, the Task fails and never sends the old reply",
+         c do
+      RequestWorker.answer("Retry adjusted total", nil)
+
+      RequestWorker.answer("Compute adjusted total", "Superseded total 10.", fn task_id ->
+        assert {:ok, %{"seq" => 2}} =
+                 SalixIM.ConversationServer.append_group_conversation_message(
+                   c.group,
+                   task_id,
+                   %{
+                     "actor_type" => "user",
+                     "user_id" => c.owner.user["id"],
+                     "content" => "Retry adjusted total",
+                     "client_request_id" => "late-reply-no-reply-" <> task_id
+                   }
+                 )
+      end)
+
+      sent = ask!(c, %{}, "Compute adjusted total")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle_after(600_000)
+      settle_until(fn -> task_record(c, task_id)["status"] in ["failed", "ready_for_review"] end)
+
+      final_record = task_record(c, task_id)
+      assert final_record["status"] == "failed"
+      assert get_in(final_record, ["metadata", "task_request", "first_result_seq"]) == nil
+
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent["id"])
+      assert tell_jobs(sent["id"]) == []
+    end
+
+    defp accept_station_request!(c, text, device_id) do
+      sent = ask!(c, %{}, text)
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept",
+                 json: %{"runs_on" => %{"kind" => "station", "device_id" => device_id}}
+               )
+               |> expect_status(200)
+
+      settle()
+
+      assert {:ok, [row]} = SalixStore.StationTaskSessions.of_task(c.group, task_id)
+
+      view = %{
+        tenant_id: row.tenant_id,
+        group_id: row.group_id,
+        device_id: row.device_id
+      }
+
+      {sent, task_id, view}
+    end
+
+    test "Station task_turn_failed fails the Task directly and after progress without sending any reply",
+         c do
+      prev =
+        ControlledTaskStations.configure(%{
+          standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}},
+          session: {:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}}
+        })
+
+      on_exit(fn -> ControlledTaskStations.restore(prev) end)
+
+      # Case 1: direct task_turn_failed
+      {sent1, task1, view1} = accept_station_request!(c, "Run station job 1", "dev-turn-fail-1")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixWeb.StationTasks.post(view1, %{
+                 "task" => task1,
+                 "session" => "ember:c-1",
+                 "text" => "⚠️ This turn failed",
+                 "key" => "turn-fail-direct",
+                 "turn_failed" => "exited",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task1)["status"] in ["failed", "ready_for_review"] end)
+
+      rec1 = task_record(c, task1)
+      assert rec1["status"] == "failed"
+      assert get_in(rec1, ["metadata", "task_request", "first_result_seq"]) == nil
+      run_receipts!(task1)
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent1["id"])
+      assert tell_jobs(sent1["id"]) == []
+
+      # Case 2: intermediate progress then task_turn_failed
+      {sent2, task2, view2} = accept_station_request!(c, "Run station job 2", "dev-turn-fail-2")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixWeb.StationTasks.post(view2, %{
+                 "task" => task2,
+                 "session" => "ember:c-1",
+                 "text" => "Intermediate progress...",
+                 "key" => "turn-fail-progress",
+                 "answered_through_seq" => 1
+               })
+
+      assert {:ok, %{"seq" => 3}} =
+               SalixWeb.StationTasks.post(view2, %{
+                 "task" => task2,
+                 "session" => "ember:c-1",
+                 "text" => "⚠️ This turn failed",
+                 "key" => "turn-fail-after-progress",
+                 "turn_failed" => "exited",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task2)["status"] in ["failed", "ready_for_review"] end)
+
+      rec2 = task_record(c, task2)
+      assert rec2["status"] == "failed"
+      assert get_in(rec2, ["metadata", "task_request", "first_result_seq"]) == nil
+      run_receipts!(task2)
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent2["id"])
+      assert tell_jobs(sent2["id"]) == []
+    end
+
+    test "Station task_run_blocked keeps the Task active without sending progress or error, then delivers the recovered reply once",
+         c do
+      prev =
+        ControlledTaskStations.configure(%{
+          standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}},
+          session:
+            {:ok, %{state: :cannot_start, pending: 1, for_ms: 0, last_failure: "no account"}}
+        })
+
+      on_exit(fn -> ControlledTaskStations.restore(prev) end)
+
+      {sent, task_id, view} = accept_station_request!(c, "Run blocked station job", "dev-blocked")
+
+      # Intermediate progress then task_run_blocked (answered_through_seq: 0)
+      assert {:ok, %{"seq" => 2}} =
+               SalixWeb.StationTasks.post(view, %{
+                 "task" => task_id,
+                 "session" => "ember:c-1",
+                 "text" => "Starting work...",
+                 "key" => "blocked-progress",
+                 "answered_through_seq" => 1
+               })
+
+      assert {:ok, %{"seq" => 3}} =
+               SalixWeb.StationTasks.post(view, %{
+                 "task" => task_id,
+                 "session" => "ember:c-1",
+                 "text" => "⚠️ cannot start: no account",
+                 "key" => "blocked-notice",
+                 "cannot_start" => %{"error" => "no account"},
+                 "answered_through_seq" => 0
+               })
+
+      settle_after(120_000)
+      assert task_record(c, task_id)["status"] == "active"
+
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      assert tell_jobs(sent["id"]) == []
+
+      # Station recovers and posts Current result
+      ControlledTaskStations.update(%{
+        session: {:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}}
+      })
+
+      assert {:ok, %{"seq" => 4}} =
+               SalixWeb.StationTasks.post(view, %{
+                 "task" => task_id,
+                 "session" => "ember:c-1",
+                 "text" => "Current result",
+                 "key" => "blocked-recovered",
+                 "declared" => "all_done",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
+
+      final_rec = task_record(c, task_id)
+      assert final_rec["status"] == "ready_for_review"
+      assert get_in(final_rec, ["metadata", "task_request", "first_result_seq"]) == 4
+
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "Current result"} =
+               sent_view(c, sent["id"])
+
+      assert [_tell] = tell_jobs(sent["id"])
+    end
+
+    test "Station stale answered_through_seq reply and stale task_turn_failed are ignored after owner retry seq=2; current epoch and legacy Station reply once",
+         c do
+      prev =
+        ControlledTaskStations.configure(%{
+          standing: {:ok, %{place: :device, connected?: true, sent: 2, vm_status: nil}},
+          session: {:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}}
+        })
+
+      on_exit(fn -> ControlledTaskStations.restore(prev) end)
+
+      # Case 1A: stale answered_through_seq=1 reply with session :idle
+      {sent_a, task_a, view_a} = accept_station_request!(c, "Stale station A", "dev-stale-a")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task_a,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "Updated instruction A",
+                   "client_request_id" => "stale-station-a-" <> task_a
+                 }
+               )
+
+      assert {:ok, %{"seq" => 3}} =
+               SalixWeb.StationTasks.post(view_a, %{
+                 "task" => task_a,
+                 "session" => "ember:c-1",
+                 "text" => "Old answer",
+                 "key" => "stale-a-old",
+                 "declared" => "all_done",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+      assert task_record(c, task_a)["status"] == "active"
+
+      assert get_in(task_record(c, task_a), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      assert tell_jobs(sent_a["id"]) == []
+
+      assert {:ok, %{"seq" => 4}} =
+               SalixWeb.StationTasks.post(view_a, %{
+                 "task" => task_a,
+                 "session" => "ember:c-1",
+                 "text" => "Current result",
+                 "key" => "stale-a-current",
+                 "declared" => "all_done",
+                 "answered_through_seq" => 2
+               })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_a)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task_a)["status"] == "ready_for_review"
+      assert get_in(task_record(c, task_a), ["metadata", "task_request", "first_result_seq"]) == 4
+
+      run_receipts!(task_a)
+
+      assert %{"sender_status" => "replied", "reply" => "Current result"} =
+               sent_view(c, sent_a["id"])
+
+      assert [_tell] = tell_jobs(sent_a["id"])
+
+      # Case 1B: stale answered_through_seq=1 reply with session :cannot_start, pending: 1
+      ControlledTaskStations.update(%{
+        session: {:ok, %{state: :cannot_start, pending: 1, for_ms: 0, last_failure: "no account"}}
+      })
+
+      {sent_b, task_b, view_b} = accept_station_request!(c, "Stale station B", "dev-stale-b")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task_b,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "Updated instruction B",
+                   "client_request_id" => "stale-station-b-" <> task_b
+                 }
+               )
+
+      assert {:ok, %{"seq" => 3}} =
+               SalixWeb.StationTasks.post(view_b, %{
+                 "task" => task_b,
+                 "session" => "ember:c-1",
+                 "text" => "Old answer",
+                 "key" => "stale-b-old",
+                 "declared" => "all_done",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+      assert task_record(c, task_b)["status"] == "active"
+
+      assert get_in(task_record(c, task_b), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      assert tell_jobs(sent_b["id"]) == []
+
+      ControlledTaskStations.update(%{
+        session: {:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}}
+      })
+
+      assert {:ok, %{"seq" => 4}} =
+               SalixWeb.StationTasks.post(view_b, %{
+                 "task" => task_b,
+                 "session" => "ember:c-1",
+                 "text" => "Current result",
+                 "key" => "stale-b-current",
+                 "declared" => "all_done",
+                 "answered_through_seq" => 2
+               })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_b)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task_b)["status"] == "ready_for_review"
+      assert get_in(task_record(c, task_b), ["metadata", "task_request", "first_result_seq"]) == 4
+
+      run_receipts!(task_b)
+
+      assert %{"sender_status" => "replied", "reply" => "Current result"} =
+               sent_view(c, sent_b["id"])
+
+      assert [_tell] = tell_jobs(sent_b["id"])
+
+      # Case 2: stale task_turn_failed (answered_through_seq=1) after retry seq=2 does not kill epoch 2
+      {sent_c, task_c, view_c} = accept_station_request!(c, "Stale fail C", "dev-stale-c")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task_c,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "Retry after stale fail C",
+                   "client_request_id" => "stale-station-c-" <> task_c
+                 }
+               )
+
+      assert {:ok, %{"seq" => 3}} =
+               SalixWeb.StationTasks.post(view_c, %{
+                 "task" => task_c,
+                 "session" => "ember:c-1",
+                 "text" => "⚠️ Old turn failed",
+                 "key" => "stale-c-fail",
+                 "turn_failed" => "exited",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+      assert task_record(c, task_c)["status"] == "active"
+
+      assert {:ok, %{"seq" => 4}} =
+               SalixWeb.StationTasks.post(view_c, %{
+                 "task" => task_c,
+                 "session" => "ember:c-1",
+                 "text" => "Recovered epoch 2 answer",
+                 "key" => "stale-c-current",
+                 "declared" => "all_done",
+                 "answered_through_seq" => 2
+               })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_c)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task_c)["status"] == "ready_for_review"
+      assert get_in(task_record(c, task_c), ["metadata", "task_request", "first_result_seq"]) == 4
+
+      run_receipts!(task_c)
+
+      assert %{"sender_status" => "replied", "reply" => "Recovered epoch 2 answer"} =
+               sent_view(c, sent_c["id"])
+
+      assert [_tell] = tell_jobs(sent_c["id"])
+
+      # Case 3 (control): normal answered_through_seq=1 and legacy Station (no answered_through_seq) both reply once
+      ControlledTaskStations.update(%{
+        standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}}
+      })
+
+      for {label, extra_params, reply_text} <- [
+            {"normal-seq1", %{"answered_through_seq" => 1}, "Normal station reply"},
+            {"legacy-no-seq", %{}, "Legacy station reply"}
+          ] do
+        {sent_ctl, task_ctl, view_ctl} =
+          accept_station_request!(c, "Control #{label}", "dev-ctl-" <> label)
+
+        assert {:ok, %{"seq" => 2}} =
+                 SalixWeb.StationTasks.post(
+                   view_ctl,
+                   Map.merge(
+                     %{
+                       "task" => task_ctl,
+                       "session" => "ember:c-1",
+                       "text" => reply_text,
+                       "key" => "ctl-" <> label,
+                       "declared" => "all_done"
+                     },
+                     extra_params
+                   )
+                 )
+
+        settle_after(120_000)
+
+        settle_until(fn ->
+          task_record(c, task_ctl)["status"] in ["ready_for_review", "failed"]
+        end)
+
+        assert task_record(c, task_ctl)["status"] == "ready_for_review"
+        run_receipts!(task_ctl)
+
+        assert %{"sender_status" => "replied", "reply" => ^reply_text} =
+                 sent_view(c, sent_ctl["id"])
+
+        assert [_tell] = tell_jobs(sent_ctl["id"])
+      end
+    end
+
+    test "Station station_notice stopped fails the Task without sending the notice or prior progress, and a reopen delivers the new reply; generic station_notice is ignored",
+         c do
+      prev =
+        ControlledTaskStations.configure(%{
+          standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}},
+          session: {:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}}
+        })
+
+      on_exit(fn -> ControlledTaskStations.restore(prev) end)
+
+      # Case 1: direct stop -> failed, 0 tell; reopen -> new answer delivered once.
+      {sent1, task1, view1} = accept_station_request!(c, "Stoppable station job 1", "dev-stop-1")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixWeb.StationTasks.post(view1, %{
+                 "task" => task1,
+                 "session" => "ember:c-1",
+                 "text" => "已停止当前任务",
+                 "key" => "stop-direct",
+                 "station_notice" => "stopped",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task1)["status"] in ["failed", "ready_for_review"] end)
+      assert task_record(c, task1)["status"] == "failed"
+
+      assert get_in(task_record(c, task1), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      run_receipts!(task1)
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent1["id"])
+      assert tell_jobs(sent1["id"]) == []
+
+      # Owner reopens with a new message and Station answers.
+      ControlledTaskStations.update(%{
+        standing: {:ok, %{place: :device, connected?: true, sent: 3, vm_status: nil}}
+      })
+
+      assert {:ok, %{"seq" => 3}} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task1,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "Resume after stop",
+                   "client_request_id" => "reopen-after-stop-" <> task1
+                 }
+               )
+
+      settle_until(fn -> task_record(c, task1)["status"] == "active" end)
+
+      assert {:ok, %{"seq" => 4}} =
+               SalixWeb.StationTasks.post(view1, %{
+                 "task" => task1,
+                 "session" => "ember:c-1",
+                 "text" => "Final answer after reopen",
+                 "key" => "stop-reopen-reply",
+                 "declared" => "all_done",
+                 "answered_through_seq" => 3
+               })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task1)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task1)["status"] == "ready_for_review"
+      assert get_in(task_record(c, task1), ["metadata", "task_request", "first_result_seq"]) == 4
+      run_receipts!(task1)
+
+      assert %{"sender_status" => "replied", "reply" => "Final answer after reopen"} =
+               sent_view(c, sent1["id"])
+
+      assert [_tell] = tell_jobs(sent1["id"])
+
+      # Case 2: intermediate progress then stopped -> failed, neither progress nor stopped notice sent.
+      ControlledTaskStations.update(%{
+        standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}}
+      })
+
+      {sent2, task2, view2} = accept_station_request!(c, "Stoppable station job 2", "dev-stop-2")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixWeb.StationTasks.post(view2, %{
+                 "task" => task2,
+                 "session" => "ember:c-1",
+                 "text" => "Intermediate progress...",
+                 "key" => "stop-progress",
+                 "answered_through_seq" => 1
+               })
+
+      assert {:ok, %{"seq" => 3}} =
+               SalixWeb.StationTasks.post(view2, %{
+                 "task" => task2,
+                 "session" => "ember:c-1",
+                 "text" => "已停止当前任务",
+                 "key" => "stop-after-progress",
+                 "station_notice" => "stopped",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task2)["status"] in ["failed", "ready_for_review"] end)
+      assert task_record(c, task2)["status"] == "failed"
+
+      assert get_in(task_record(c, task2), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      run_receipts!(task2)
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent2["id"])
+      assert tell_jobs(sent2["id"]) == []
+
+      # Case 3: generic station_notice: true is never treated as a reply; subsequent real reply sends once.
+      {sent3, task3, view3} = accept_station_request!(c, "Station notice job 3", "dev-notice-3")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixWeb.StationTasks.post(view3, %{
+                 "task" => task3,
+                 "session" => "ember:c-1",
+                 "text" => "Repository checkout failed",
+                 "key" => "generic-station-notice",
+                 "station_notice" => true,
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+      assert task_record(c, task3)["status"] == "active"
+
+      assert get_in(task_record(c, task3), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      assert tell_jobs(sent3["id"]) == []
+
+      assert {:ok, %{"seq" => 3}} =
+               SalixWeb.StationTasks.post(view3, %{
+                 "task" => task3,
+                 "session" => "ember:c-1",
+                 "text" => "Real answer after notice",
+                 "key" => "generic-station-real-reply",
+                 "declared" => "all_done",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task3)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task3)["status"] == "ready_for_review"
+      assert get_in(task_record(c, task3), ["metadata", "task_request", "first_result_seq"]) == 3
+      run_receipts!(task3)
+
+      assert %{"sender_status" => "replied", "reply" => "Real answer after notice"} =
+               sent_view(c, sent3["id"])
+
+      assert [_tell] = tell_jobs(sent3["id"])
+    end
+
+    test "when the current epoch answer (seq=3) arrives before a late old answer (seq=4), the Task still enters review with seq=3",
+         c do
+      prev =
+        ControlledTaskStations.configure(%{
+          standing: {:ok, %{place: :device, connected?: true, sent: 2, vm_status: nil}},
+          session: {:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}}
+        })
+
+      on_exit(fn -> ControlledTaskStations.restore(prev) end)
+
+      {sent, task_id, view} =
+        accept_station_request!(c, "Current before late old", "dev-cur-before-old")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 c.group,
+                 task_id,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.owner.user["id"],
+                   "content" => "Updated instruction",
+                   "client_request_id" => "cur-before-old-" <> task_id
+                 }
+               )
+
+      # Current answer (epoch 2) lands first at seq=3 without declared.
+      assert {:ok, %{"seq" => 3}} =
+               SalixWeb.StationTasks.post(view, %{
+                 "task" => task_id,
+                 "session" => "ember:c-1",
+                 "text" => "Current answer",
+                 "key" => "cur-before-old-seq3",
+                 "answered_through_seq" => 2
+               })
+
+      # Late old answer (epoch 1) lands afterwards at seq=4 without declared.
+      assert {:ok, %{"seq" => 4}} =
+               SalixWeb.StationTasks.post(view, %{
+                 "task" => task_id,
+                 "session" => "ember:c-1",
+                 "text" => "Late old answer",
+                 "key" => "cur-before-old-seq4",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
+
+      final_rec = task_record(c, task_id)
+      assert final_rec["status"] == "ready_for_review"
+      assert get_in(final_rec, ["metadata", "task_request", "first_result_seq"]) == 3
+
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "Current answer"} =
+               sent_view(c, sent["id"])
+
+      assert [_tell] = tell_jobs(sent["id"])
+    end
+
+    test "Station self-reviewing Task never freezes intermediate progress on :unknown (>10m) and delivers the final answer once :idle",
+         c do
+      prev =
+        ControlledTaskStations.configure(%{
+          standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}},
+          session: {:ok, %{state: :running, pending: 0, for_ms: 0, last_failure: nil}}
+        })
+
+      on_exit(fn -> ControlledTaskStations.restore(prev) end)
+      recheck_ms = SalixIM.StationTaskWatch.config()[:recheck_ms]
+
+      {sent, task_id, view} =
+        accept_station_request!(c, "Long-running station job 1", "dev-unknown-1")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixWeb.StationTasks.post(view, %{
+                 "task" => task_id,
+                 "session" => "ember:c-1",
+                 "text" => "Preliminary estimate 10. Still checking.",
+                 "key" => "unknown-progress-1",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(61_000)
+      settle_after(599_000)
+      assert task_record(c, task_id)["status"] == "active"
+
+      # Inject a single :unknown outage on the next recheck window, then switch back to :running.
+      ControlledTaskStations.update(%{session: :unknown})
+      settle_after(recheck_ms + 1_001)
+
+      ControlledTaskStations.update(%{
+        session: {:ok, %{state: :running, pending: 0, for_ms: 0, last_failure: nil}}
+      })
+
+      assert task_record(c, task_id)["status"] == "active"
+
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      assert tell_jobs(sent["id"]) == []
+
+      # Station finishes and posts the verified final answer.
+      assert {:ok, %{"seq" => 3}} =
+               SalixWeb.StationTasks.post(view, %{
+                 "task" => task_id,
+                 "session" => "ember:c-1",
+                 "text" => "Verified answer 12.",
+                 "key" => "unknown-final-1",
+                 "declared" => "all_done",
+                 "answered_through_seq" => 1
+               })
+
+      ControlledTaskStations.update(%{
+        session: {:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}}
+      })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task_id)["status"] == "ready_for_review"
+
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
+               3
+
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "Verified answer 12."} =
+               sent_view(c, sent["id"])
+
+      assert [_tell] = tell_jobs(sent["id"])
+    end
+
+    test "Station self-reviewing Task that hits :unknown (>10m) and then stops fails without sending intermediate progress",
+         c do
+      prev =
+        ControlledTaskStations.configure(%{
+          standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}},
+          session: {:ok, %{state: :running, pending: 0, for_ms: 0, last_failure: nil}}
+        })
+
+      on_exit(fn -> ControlledTaskStations.restore(prev) end)
+      recheck_ms = SalixIM.StationTaskWatch.config()[:recheck_ms]
+
+      {sent, task_id, view} =
+        accept_station_request!(c, "Long-running station job 2", "dev-unknown-2")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixWeb.StationTasks.post(view, %{
+                 "task" => task_id,
+                 "session" => "ember:c-1",
+                 "text" => "Preliminary estimate 10. Still checking.",
+                 "key" => "unknown-progress-2",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(61_000)
+      settle_after(599_000)
+      ControlledTaskStations.update(%{session: :unknown})
+      settle_after(recheck_ms + 1_001)
+      assert task_record(c, task_id)["status"] == "active"
+
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      assert {:ok, %{"seq" => 3}} =
+               SalixWeb.StationTasks.post(view, %{
+                 "task" => task_id,
+                 "session" => "ember:c-1",
+                 "text" => "已停止当前任务",
+                 "key" => "unknown-stopped-2",
+                 "station_notice" => "stopped",
+                 "answered_through_seq" => 1
+               })
+
+      ControlledTaskStations.update(%{
+        session: {:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}}
+      })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task_id)["status"] == "failed"
+
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      run_receipts!(task_id)
+      assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent["id"])
+      assert tell_jobs(sent["id"]) == []
+    end
+
+    test "Station self-reviewing Task never freezes intermediate progress on :gone and delivers the final answer once :idle",
+         c do
+      prev =
+        ControlledTaskStations.configure(%{
+          standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}},
+          session: {:ok, %{state: :gone, pending: 0, for_ms: 0, last_failure: nil}}
+        })
+
+      on_exit(fn -> ControlledTaskStations.restore(prev) end)
+
+      {sent, task_id, view} =
+        accept_station_request!(c, "Station gone job 3", "dev-gone-3")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixWeb.StationTasks.post(view, %{
+                 "task" => task_id,
+                 "session" => "ember:c-1",
+                 "text" => "Preliminary estimate 10. Still checking.",
+                 "key" => "gone-progress-3",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(61_000)
+      assert task_record(c, task_id)["status"] == "active"
+
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      assert tell_jobs(sent["id"]) == []
+
+      settle_after(660_000)
+      assert task_record(c, task_id)["status"] == "active"
+
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      assert tell_jobs(sent["id"]) == []
+
+      assert {:ok, %{"seq" => 3}} =
+               SalixWeb.StationTasks.post(view, %{
+                 "task" => task_id,
+                 "session" => "ember:c-1",
+                 "text" => "Verified answer 12.",
+                 "key" => "gone-final-3",
+                 "declared" => "all_done",
+                 "answered_through_seq" => 1
+               })
+
+      ControlledTaskStations.update(%{
+        session: {:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}}
+      })
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] in ["ready_for_review", "failed"] end)
+      assert task_record(c, task_id)["status"] == "ready_for_review"
+
+      assert get_in(task_record(c, task_id), ["metadata", "task_request", "first_result_seq"]) ==
+               3
+
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "Verified answer 12."} =
+               sent_view(c, sent["id"])
+
+      assert [_tell] = tell_jobs(sent["id"])
+    end
+
+    test "Station self-reviewing Task fails on idle last_turn_outcome :aborted/:failed when notice is dropped, keeps active on :none, and delivers final answer on reopen :completed",
+         c do
+      prev =
+        ControlledTaskStations.configure(%{
+          standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}},
+          session: {:ok, %{state: :running, pending: 0, for_ms: 0, last_failure: nil}}
+        })
+
+      on_exit(fn -> ControlledTaskStations.restore(prev) end)
+
+      # Case 1 & 2: :aborted and :failed with dropped station notice -> failed, 0 replies; reopen -> :completed delivers final answer once.
+      for {outcome, tag} <- [{:aborted, "aborted"}, {:failed, "failed"}] do
+        ControlledTaskStations.update(%{
+          standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}},
+          session: {:ok, %{state: :running, pending: 0, for_ms: 0, last_failure: nil}}
+        })
+
+        {sent, task_id, view} =
+          accept_station_request!(c, "Dropped notice #{tag}", "dev-outcome-" <> tag)
+
+        assert {:ok, %{"seq" => 2}} =
+                 SalixWeb.StationTasks.post(view, %{
+                   "task" => task_id,
+                   "session" => "ember:c-1",
+                   "text" => "Preliminary estimate 10. Still checking.",
+                   "key" => "outcome-progress-" <> tag,
+                   "answered_through_seq" => 1
+                 })
+
+        # Station stops/fails and its notice is dropped; task.status reports idle + outcome.
+        ControlledTaskStations.update(%{
+          session:
+            {:ok,
+             %{
+               state: :idle,
+               pending: 0,
+               for_ms: 0,
+               last_failure: nil,
+               last_turn_outcome: outcome
+             }}
+        })
+
+        settle_after(120_000)
+
+        settle_until(fn ->
+          task_record(c, task_id)["status"] in ["failed", "ready_for_review"]
+        end)
+
+        failed_rec = task_record(c, task_id)
+        assert failed_rec["status"] == "failed"
+        assert get_in(failed_rec, ["metadata", "task_request", "first_result_seq"]) == nil
+        run_receipts!(task_id)
+        assert %{"sender_status" => "accepted", "reply" => nil} = sent_view(c, sent["id"])
+        assert tell_jobs(sent["id"]) == []
+
+        # Owner sends a follow-up to reopen, Station finishes with :completed.
+        ControlledTaskStations.update(%{
+          standing: {:ok, %{place: :device, connected?: true, sent: 3, vm_status: nil}},
+          session: {:ok, %{state: :running, pending: 0, for_ms: 0, last_failure: nil}}
+        })
+
+        assert {:ok, %{"seq" => 3}} =
+                 SalixIM.ConversationServer.append_group_conversation_message(
+                   c.group,
+                   task_id,
+                   %{
+                     "actor_type" => "user",
+                     "user_id" => c.owner.user["id"],
+                     "content" => "Please retry",
+                     "client_request_id" => "reopen-outcome-" <> tag <> "-" <> task_id
+                   }
+                 )
+
+        settle_until(fn -> task_record(c, task_id)["status"] == "active" end)
+
+        assert {:ok, %{"seq" => 4}} =
+                 SalixWeb.StationTasks.post(view, %{
+                   "task" => task_id,
+                   "session" => "ember:c-1",
+                   "text" => "Final answer 12.",
+                   "key" => "outcome-final-" <> tag,
+                   "declared" => "all_done",
+                   "answered_through_seq" => 3
+                 })
+
+        ControlledTaskStations.update(%{
+          session:
+            {:ok,
+             %{
+               state: :idle,
+               pending: 0,
+               for_ms: 0,
+               last_failure: nil,
+               last_turn_outcome: :completed
+             }}
+        })
+
+        settle_after(120_000)
+
+        settle_until(fn ->
+          task_record(c, task_id)["status"] in ["ready_for_review", "failed"]
+        end)
+
+        final_rec = task_record(c, task_id)
+        assert final_rec["status"] == "ready_for_review"
+        assert get_in(final_rec, ["metadata", "task_request", "first_result_seq"]) == 4
+        run_receipts!(task_id)
+
+        assert %{"sender_status" => "replied", "reply" => "Final answer 12."} =
+                 sent_view(c, sent["id"])
+
+        assert [_tell] = tell_jobs(sent["id"])
+      end
+
+      # Case 3: new station idle + last_turn_outcome: :none stays active and sends nothing.
+      ControlledTaskStations.update(%{
+        standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}},
+        session:
+          {:ok,
+           %{state: :idle, pending: 0, for_ms: 0, last_failure: nil, last_turn_outcome: :none}}
+      })
+
+      {sent_none, task_none, view_none} =
+        accept_station_request!(c, "Outcome none job", "dev-outcome-none")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixWeb.StationTasks.post(view_none, %{
+                 "task" => task_none,
+                 "session" => "ember:c-1",
+                 "text" => "Preliminary estimate 10. Still checking.",
+                 "key" => "outcome-none-progress",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+      assert task_record(c, task_none)["status"] == "active"
+
+      assert get_in(task_record(c, task_none), ["metadata", "task_request", "first_result_seq"]) ==
+               nil
+
+      assert tell_jobs(sent_none["id"]) == []
+
+      # Case 4: legacy station omitting last_turn_outcome still freezes and replies once.
+      ControlledTaskStations.update(%{
+        standing: {:ok, %{place: :device, connected?: true, sent: 1, vm_status: nil}},
+        session: {:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}}
+      })
+
+      {sent_legacy, task_legacy, view_legacy} =
+        accept_station_request!(c, "Legacy outcome job", "dev-outcome-legacy")
+
+      assert {:ok, %{"seq" => 2}} =
+               SalixWeb.StationTasks.post(view_legacy, %{
+                 "task" => task_legacy,
+                 "session" => "ember:c-1",
+                 "text" => "Legacy final answer 12.",
+                 "key" => "outcome-legacy-final",
+                 "declared" => "all_done",
+                 "answered_through_seq" => 1
+               })
+
+      settle_after(120_000)
+
+      settle_until(fn ->
+        task_record(c, task_legacy)["status"] in ["ready_for_review", "failed"]
+      end)
+
+      assert task_record(c, task_legacy)["status"] == "ready_for_review"
+      run_receipts!(task_legacy)
+
+      assert %{"sender_status" => "replied", "reply" => "Legacy final answer 12."} =
+               sent_view(c, sent_legacy["id"])
+
+      assert [_tell] = tell_jobs(sent_legacy["id"])
+    end
+
+    test "a pre-binding finished Task whose observer enqueue fails keeps task_status nil and self-heals on backfill",
+         c do
+      SystemsRuntime.put_env(:comma_core, :salix_client, FinishedBeforeBound)
+      prev_observer = SystemsRuntime.get_env(:salix_im, :task_status_observer)
+      SystemsRuntime.put_env(:salix_im, :task_status_observer, FailingObserver)
+
+      on_exit(fn ->
+        SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
+        SystemsRuntime.put_env(:salix_im, :task_status_observer, prev_observer)
+      end)
+
+      RequestWorker.answer("Finish before bind", nil)
+      sent = ask!(c, %{}, "Finish before bind")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
+      SystemsRuntime.put_env(:salix_im, :task_status_observer, prev_observer)
+
+      # Enqueue failed, so task_status stayed nil for backfill to self-heal.
+      assert %{task_status: nil, task_reply: nil} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, sent["id"])
+
+      assert :ok =
+               CommaWeb.TaskRequestReceipts.perform(%Oban.Job{
+                 args: %{"group_id" => c.group, "task_id" => task_id, "backfill" => true}
+               })
+
+      assert %{"sender_status" => "replied", "reply" => "Done early."} =
+               sent_view(c, sent["id"])
+    end
+
+    test "a request the sender cancelled while its result went back gets no reply; one replied before keeps it",
+         c do
+      RequestWorker.answer("Price the venue", "The venue is $900.")
+      sent = ask!(c, %{}, "Price the venue")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      settle_after(120_000)
+      settle_until(fn -> task_record(c, task_id)["status"] == "ready_for_review" end)
+
+      # The check read the request before the sender cancelled it.
+      read = Comma.Repo.get!(Comma.Data.TaskRequest, sent["id"])
+
+      req(c.sender, :patch, "/v1/comma/sent-task-requests/#{sent["id"]}",
+        json: %{"action" => "cancel"}
+      )
+      |> expect_status(200)
+
+      task = %{"conversation_id" => task_id, "status" => "ready_for_review"}
+
+      assert {:error, :cancelled} =
+               Comma.TaskRequests.record_report(read, c.group, task, "The venue is $900.")
+
+      # An organization's request takes no draft once cancelled either.
+      assert {:error, :cancelled} =
+               Comma.TaskRequests.record_cft_draft(read, c.group, task, "The venue is $900.")
+
+      assert {:error, :cancelled} =
+               CommaWeb.TaskRequestReceipts.report(
+                 sent["id"],
+                 c.group,
+                 task,
+                 "The venue is $900."
+               )
+
+      run_receipts!(task_id)
+
+      assert %{task_reply: nil, reported_at: nil, cft_reply_status: nil} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, sent["id"])
+
+      assert %{"reply" => nil} = sent_view(c, sent["id"])
+      assert tell_jobs(sent["id"]) == []
+
+      # Replied first, then cancelled: the reply stays the sender's.
+      RequestWorker.answer("Book the venue", "Booked for Friday.")
+      replied = ask!(c, %{}, "Book the venue")
+
+      assert %{"task" => %{"id" => booked}} =
+               req(c.owner, :post, "#{c.incoming}/#{replied["id"]}/accept") |> expect_status(200)
+
+      in_review!(c, booked)
+
+      req(c.sender, :patch, "/v1/comma/sent-task-requests/#{replied["id"]}",
+        json: %{"action" => "cancel"}
+      )
+      |> expect_status(200)
+
+      assert %{"sender_status" => "cancelled", "reply" => "Booked for Friday."} =
+               sent_view(c, replied["id"])
+    end
+
+    test "a Task that finished before its request was bound to it still sends its result", c do
+      SystemsRuntime.put_env(:comma_core, :salix_client, FinishedBeforeBound)
+      on_exit(fn -> SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient) end)
+      # The result is already in the Task; its Worker's own turn adds nothing.
+      RequestWorker.answer("Answer quickly", nil)
+      sent = ask!(c, %{}, "Answer quickly")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      SystemsRuntime.put_env(:comma_core, :salix_client, CommaWeb.SalixClient)
+      run_receipts!(task_id)
+
+      assert %{"sender_status" => "replied", "reply" => "Done early."} = sent_view(c, sent["id"])
+    end
+
+    test "a request the sender cancelled gets no reply", c do
+      RequestWorker.answer("Plan the trip", "Day 1: Kyoto.")
+      sent = ask!(c, %{}, "Plan the trip")
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept") |> expect_status(200)
+
+      req(c.sender, :patch, "/v1/comma/sent-task-requests/#{sent["id"]}",
+        json: %{"action" => "cancel"}
+      )
+      |> expect_status(200)
+
+      in_review!(c, task_id)
+
+      assert %{task_reply: nil, reported_at: nil, sender_status: "cancelled"} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, sent["id"])
+
+      assert tell_jobs(sent["id"]) == []
+      router_kept_out!(c, task_id)
+    end
+
+    test "RequestWorker.watch_router/1 detects a real owner Router turn for accepted_as: router",
+         c do
+      sent = ask!(c, %{}, "Route through Router")
+
+      assert %{"status" => "accepted"} =
+               req(c.owner, :post, "#{c.incoming}/#{sent["id"]}/accept",
+                 json: %{"to" => "router"}
+               )
+               |> expect_status(200)
+
+      settle()
+      assert_received :router_asked
+    end
   end
 
   test "limits, decline, withdraw and revoke bound what a sender leaves waiting" do
@@ -1224,34 +4199,30 @@ defmodule CommaWeb.TaskRequestTest do
       }
     end
 
-    test "a Task made on acceptance wakes the owner's Router, whose report alone goes back", c do
+    test "a Task made on acceptance goes back by itself once in review, without the owner's Router",
+         c do
+      start_supervised!({RequestWorker, self()})
+      {:ok, scope} = CommaWeb.SalixClient.resolve_workspace_scope(c.me.workspace)
+      RequestWorker.watch_router(scope["router_conversation_id"])
+      RequestWorker.answer("Sum up my week", "Two Tasks shipped.")
+      SystemsRuntime.put_env(:salix_agent, :llm, RequestWorker)
+
       assert %{"task" => %{"id" => task_id}} =
                req(c.me, :post, "#{c.incoming}/#{c.id}/accept") |> expect_status(200)
 
-      settle()
-      finish!(c.scope, task_id)
+      settle_after(120_000)
 
-      router = __MODULE__.ReportingRouter
-      start_supervised!(router)
-
-      router.report(%{
-        "request_id" => c.id,
-        "task_id" => task_id,
-        "content" => "Two Tasks shipped."
-      })
-
-      SystemsRuntime.put_env(:salix_agent, :llm, router)
-      settle()
+      settle_until(fn ->
+        {:ok, task} = SalixIM.Conversations.get_group_conversation_record(c.group, task_id)
+        task["status"] == "ready_for_review"
+      end)
 
       for job <- all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"task_id" => task_id}),
           do: assert(:ok = perform_job(CommaWeb.TaskRequestReceipts, job.args))
 
+      refute_received :router_asked
       assert chat_results(c.cft, c.cft_router) == []
-
-      settle_until(fn ->
-        all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"tell" => true}) != []
-      end)
-
+      assert %{task_reply: "Two Tasks shipped."} = reload(c.id)
       run_tell()
 
       assert [result] = chat_results(c.cft, c.cft_router)
@@ -3266,6 +6237,22 @@ defmodule CommaWeb.TaskRequestTest do
       Comma.Repo.get!(Comma.Data.TaskRequest, request.id)
     end
 
+    # The member marks the Task done by hand.
+    defp put_done!(group, task_id, user_id) do
+      {:ok, task} = SalixIM.Conversations.get_group_conversation_record(group, task_id)
+
+      if task["status"] != "completed" do
+        assert {:ok, _} =
+                 SalixIM.ConversationServer.set_task_status(
+                   group,
+                   task_id,
+                   "completed",
+                   task["updated_at"],
+                   user_id
+                 )
+      end
+    end
+
     defp publish!(c, request, body \\ %{}) do
       req(c.me, :post, "#{c.incoming}/#{request.id}/cft-reply/publish", json: body)
       |> expect_status(200)
@@ -3600,6 +6587,185 @@ defmodule CommaWeb.TaskRequestTest do
       # Nor does a later draft replace it.
       assert {:error, :already_reported} =
                CommaWeb.TaskRequestReceipts.report(id, group, task, "Draft: DB failover")
+    end
+
+    test "a draft is written once: a later or late result never takes its place", c do
+      request = drafted!(c, "Sum up the incident", "First draft.")
+      group = c.me.workspace["default_group_id"]
+      task = %{"conversation_id" => request.task_id, "status" => "ready_for_review"}
+
+      assert {:error, :already_reported} =
+               Comma.TaskRequests.record_cft_draft(request, group, task, "Other words.")
+
+      # A receipt that reads another result of the Task changes nothing either.
+      take_receipt!(group, request.task_id)
+
+      assert %{cft_reply_status: "pending_review", cft_reply_draft: "First draft."} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, request.id)
+    end
+
+    test "reopening a CFT personal Task before its ready_for_review receipt runs still drafts reply A",
+         c do
+      start_supervised!({RequestWorker, self()})
+      {:ok, scope} = CommaWeb.SalixClient.resolve_workspace_scope(c.me.workspace)
+      RequestWorker.watch_router(scope["router_conversation_id"])
+      SystemsRuntime.put_env(:salix_agent, :llm, RequestWorker)
+      group = c.me.workspace["default_group_id"]
+      RequestWorker.answer("Summarize Q4", "Q4 draft A.")
+      request = send_home!(c, "Summarize Q4", nil)
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.me, :post, "#{c.incoming}/#{request.id}/accept") |> expect_status(200)
+
+      settle_after(120_000)
+
+      settle_until(fn ->
+        match?(
+          {:ok, %{"status" => "ready_for_review"}},
+          SalixIM.Conversations.get_group_conversation_record(group, task_id)
+        )
+      end)
+
+      # Owner immediately reopens the Task before the Oban receipt job runs.
+      RequestWorker.answer("Also add risks", "Working on risks B...")
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 group,
+                 task_id,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.me.user["id"],
+                   "content" => "Also add risks",
+                   "client_request_id" => "reopen-cft-before-receipt-" <> task_id
+                 }
+               )
+
+      settle_until(fn ->
+        match?(
+          {:ok, %{"status" => "active"}},
+          SalixIM.Conversations.get_group_conversation_record(group, task_id)
+        )
+      end)
+
+      settle()
+
+      Oban.drain_queue(Comma.Oban, queue: :comma_external)
+
+      assert %{cft_reply_status: "pending_review", cft_reply_draft: "Q4 draft A."} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, request.id)
+    end
+
+    test "out-of-order Oban receipts across a reopened CFT personal round still draft reply A",
+         c do
+      start_supervised!({RequestWorker, self()})
+      {:ok, scope} = CommaWeb.SalixClient.resolve_workspace_scope(c.me.workspace)
+      RequestWorker.watch_router(scope["router_conversation_id"])
+      SystemsRuntime.put_env(:salix_agent, :llm, RequestWorker)
+      group = c.me.workspace["default_group_id"]
+      RequestWorker.answer("Summarize Q4", "Q4 draft A.")
+      request = send_home!(c, "Summarize Q4", nil)
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.me, :post, "#{c.incoming}/#{request.id}/accept") |> expect_status(200)
+
+      settle_after(120_000)
+
+      settle_until(fn ->
+        match?(
+          {:ok, %{"status" => "ready_for_review"}},
+          SalixIM.Conversations.get_group_conversation_record(group, task_id)
+        )
+      end)
+
+      {:ok, round1_record} = SalixIM.Conversations.get_group_conversation_record(group, task_id)
+      first_result_seq = get_in(round1_record, ["metadata", "task_request", "first_result_seq"])
+      assert is_integer(first_result_seq) and first_result_seq > 0
+
+      round1_review_job =
+        all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"task_id" => task_id})
+        |> Enum.find(&(&1.args["status"] == "ready_for_review"))
+
+      assert round1_review_job != nil
+      assert round1_review_job.args["result_seq"] == first_result_seq
+
+      # Owner reopens the Task and round 2 also finishes before any Oban job runs.
+      RequestWorker.answer("Also add risks", "Working on risks B...")
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.append_group_conversation_message(
+                 group,
+                 task_id,
+                 %{
+                   "actor_type" => "user",
+                   "user_id" => c.me.user["id"],
+                   "content" => "Also add risks",
+                   "client_request_id" => "reopen-cft-out-of-order-" <> task_id
+                 }
+               )
+
+      settle_until(fn ->
+        match?(
+          {:ok, %{"status" => "active"}},
+          SalixIM.Conversations.get_group_conversation_record(group, task_id)
+        )
+      end)
+
+      settle_after(120_000)
+
+      settle_until(fn ->
+        match?(
+          {:ok, %{"status" => "ready_for_review"}},
+          SalixIM.Conversations.get_group_conversation_record(group, task_id)
+        )
+      end)
+
+      round2_review_job =
+        all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"task_id" => task_id})
+        |> Enum.filter(&(&1.args["status"] == "ready_for_review"))
+        |> Enum.max_by(&(&1.args["version"] || 0))
+
+      assert round2_review_job.args["version"] > round1_review_job.args["version"]
+      assert round2_review_job.args["result_seq"] == first_result_seq
+
+      # Execute round 2 receipt BEFORE round 1 receipt.
+      assert :ok = perform_job(CommaWeb.TaskRequestReceipts, round2_review_job.args)
+      assert :ok = perform_job(CommaWeb.TaskRequestReceipts, round1_review_job.args)
+
+      assert %{cft_reply_status: "pending_review", cft_reply_draft: "Q4 draft A."} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, request.id)
+    end
+
+    test "its Worker's result waits as the member's draft, never the Router's; a result of files alone is an empty draft",
+         c do
+      start_supervised!({RequestWorker, self()})
+      {:ok, scope} = CommaWeb.SalixClient.resolve_workspace_scope(c.me.workspace)
+      RequestWorker.watch_router(scope["router_conversation_id"])
+      SystemsRuntime.put_env(:salix_agent, :llm, RequestWorker)
+      group = c.me.workspace["default_group_id"]
+      request = send_home!(c, "Plot the incident", nil)
+
+      assert %{"task" => %{"id" => task_id}} =
+               req(c.me, :post, "#{c.incoming}/#{request.id}/accept") |> expect_status(200)
+
+      settle()
+
+      # Its first result is a file with no words: a draft still waits, empty.
+      :ok = files_only!(group, task_id)
+      put_done!(group, task_id, c.me.user["id"])
+      take_receipt!(group, task_id)
+      refute_received :router_asked
+
+      assert %{cft_reply_status: "pending_review", cft_reply_draft: ""} =
+               Comma.Repo.get!(Comma.Data.TaskRequest, request.id)
+
+      assert all_enqueued(worker: CommaWeb.TaskRequestReceipts, args: %{"tell" => true}) == []
+      req(c.me, :post, "#{c.incoming}/#{request.id}/cft-reply/publish") |> expect_status(400)
+
+      assert %{"cft" => %{"reply" => %{"status" => "publishing"}}} =
+               publish!(c, Comma.Repo.get!(Comma.Data.TaskRequest, request.id), %{
+                 "content" => "The incident chart is in the Task."
+               })
     end
 
     test "a suppressed reply goes nowhere and its words reach no sent view", c do

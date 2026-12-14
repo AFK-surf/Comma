@@ -4,14 +4,15 @@
 // regenerable caches, and refuses an external or dangling link instead of omitting it.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { Effect, Exit } from "effect";
 import { restoreTarGz, writeTarGz } from "../../src/connector/archive.ts";
 import { currentBuildInfo, makeConnector } from "../../src/connector/connector.ts";
-import { tarGzNames } from "./support/tar.ts";
+import { makeTarGz, tarGzNames } from "./support/tar.ts";
 import { tempDir } from "./support/temp.ts";
 
 const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect);
@@ -86,6 +87,45 @@ test("a restore takes the paths a started station seeded: a different link or a 
   put(join(blocked, "bin/linked/kept"), "kept");
   assert.ok(Exit.isFailure(await Effect.runPromiseExit(restoreTarGz(await archiveOf(root), blocked))));
   assert.equal(readFileSync(join(blocked, "bin/linked/kept"), "utf8"), "kept");
+});
+
+test("a restore sets directory modes after their entries, and on directories already there", { skip: process.platform === "win32" && "Windows keeps no Unix modes" }, async () => {
+  const root = tempDir();
+  const restored = tempDir();
+  const mode = (path: string) => lstatSync(path).mode & 0o777;
+  try {
+    put(join(root, "read-only/kept"), "kept");
+    put(join(root, "nested/deep/file"), "deep");
+    mkdirSync(join(root, "open"));
+    mkdirSync(join(root, "existing"));
+    mkdirSync(join(root, "unchanged"));
+    for (const [name, bits] of [["read-only", 0o500], ["nested", 0o710], ["nested/deep", 0o700], ["open", 0o755], ["existing", 0o750], ["unchanged", 0o711]] as const) chmodSync(join(root, name), bits);
+    // What the target's start made there: directories whose modes differ from the archive's, or match it.
+    mkdirSync(join(restored, "existing"), { mode: 0o700 });
+    mkdirSync(join(restored, "unchanged"));
+    chmodSync(join(restored, "unchanged"), 0o711);
+    await run(restoreTarGz(await archiveOf(root), restored));
+    assert.equal(readFileSync(join(restored, "read-only/kept"), "utf8"), "kept");
+    assert.equal(readFileSync(join(restored, "nested/deep/file"), "utf8"), "deep");
+    const modes = Object.fromEntries(["read-only", "nested", "nested/deep", "open", "existing", "unchanged"].map((name) => [name, mode(join(restored, name)).toString(8)]));
+    assert.deepEqual(modes, { "read-only": "500", nested: "710", "nested/deep": "700", open: "755", existing: "750", unchanged: "711" });
+  } finally {
+    for (const dir of [root, restored]) if (existsSync(join(dir, "read-only"))) chmodSync(join(dir, "read-only"), 0o700);
+  }
+});
+
+test("a restore refuses an entry under a link, also below a directory it already checked", { skip: process.platform === "win32" && "needs symlinks" }, async () => {
+  const outside = tempDir();
+  mkdirSync(join(outside, "c"));
+  const restored = tempDir();
+  mkdirSync(join(restored, "a"));
+  symlinkSync(outside, join(restored, "a/b"));
+  // Without directory entries: the first file has the restore check `a`, the second goes on below it through `a/b`.
+  const archive = makeTarGz({ "a/x": "inside", "a/b/c/file": "escaped" });
+  const exit = await Effect.runPromiseExit(restoreTarGz(archive, restored));
+  assert.ok(Exit.isFailure(exit) && String(exit.cause).includes("archive path crosses symlink"), String(exit));
+  assert.ok(!existsSync(join(outside, "c/file")), "a file was written through a link");
+  assert.equal(readFileSync(join(restored, "a/x"), "utf8"), "inside");
 });
 
 test("TestArchiveSkipsALiveRunnersSocketAndPipes", { skip: process.platform === "win32" && "needs a FIFO" }, async () => {
@@ -202,16 +242,22 @@ test("TestArchiveKeepsGitMetadataAndUserFilesWhileSkippingGeneratedCaches", asyn
 test("TestArchiveExportsMoreThanOneHundredThousandEntries", { skip: process.platform === "win32" && "a Cloud VM's archive (Linux), read back by GNU tar" }, async () => {
   const root = tempDir();
   const restored = tempDir();
+  // 100 directories of 1,000 directories: 100,100 entries, made and removed one top directory at a time, in parallel.
+  const buckets = Array.from({ length: 100 }, (_, b) => `entry-${String(b).padStart(3, "0")}`);
   try {
-    for (let i = 0; i <= 100_000; i++) mkdirSync(join(root, `entry-${String(i).padStart(6, "0")}`), { mode: 0o700 });
+    await Promise.all(
+      buckets.map(async (bucket) => {
+        await mkdir(join(root, bucket), { mode: 0o700 });
+        for (let i = 0; i < 1000; i++) await mkdir(join(root, bucket, `entry-${String(i).padStart(4, "0")}`), { mode: 0o700 });
+      }),
+    );
     const archive = await archiveOf(root);
-    assert.equal(tarGzNames(archive).filter((name) => name.startsWith("entry-")).length, 100_001);
+    assert.equal(tarGzNames(archive).filter((name) => name.startsWith("entry-")).length, 100_100);
     await run(restoreTarGz(archive, restored));
-    assert.ok(existsSync(join(restored, "entry-100000")), "the last archive entry is missing after restore");
+    assert.ok(existsSync(join(restored, "entry-099/entry-0999")), "the last archive entry is missing after restore");
   } finally {
-    // Remove the 200,002 temporary directories inside the test so tempDir's
+    // Remove the 200,200 temporary directories inside the test so tempDir's
     // `after()` cleanup does not exceed the watchdog's 30 s post-test grace.
-    rmSync(root, { recursive: true, force: true });
-    rmSync(restored, { recursive: true, force: true });
+    await Promise.all([root, restored].flatMap((dir) => buckets.map((bucket) => rm(join(dir, bucket), { recursive: true, force: true }))));
   }
 });

@@ -1,0 +1,119 @@
+// A conversation's Markdown document in the Chat Sidebar (chat_document.pion): its versions' list, an earlier version
+// shown and restored, two versions compared, the page edited and its edits discarded, and what the next message carries.
+
+fn cd_model() -> (comma_app_state::AppModel, String, String) {
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-doc")),
+    tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-doc", title: "Launch plan" }],
+    threads=[("t-doc", [
+      comma_app_state::Message::{ id: "m-1", from: "Comma", at_ms: 1796880000000L, parts: [comma_app_state::Part::Markdown("First draft")] },
+      comma_app_state::Message::{ id: "m-2", from: "Comma", at_ms: 1796883600000L, parts: [comma_app_state::Part::Markdown("Updated")] },
+    ])],
+  )
+  let v1 = comma_app_state::ChatFile::{ message: "m-1", index: 0, kind: "file", name: "plan.md", mime: "text/markdown", size: 40L, local: false, path: "", hosted: false }
+  let v2 = comma_app_state::ChatFile::{ ..v1, message: "m-2" }
+  let k1 = comma_app_state::chat_file_key(v1)
+  let k2 = comma_app_state::chat_file_key(v2)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([v1, v2]))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(k1, comma_app_state::MediaState::MediaHere("# Launch plan\n\nShip on Monday.".to_bytes(), "text/markdown")))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(k2, comma_app_state::MediaState::MediaHere("# Launch plan\n\nShip on Friday.".to_bytes(), "text/markdown")))))
+  (m, k1, k2)
+}
+
+fn cd_policy() -> ui::AuditPolicy {
+  ui::AuditPolicy::{
+    ..ui::AuditPolicy::default(),
+    room: false,
+    tree_room: false,
+    scroll: false,
+    corner: false,
+    corner_clearance: false,
+    unseen_press: false,
+    focus_visible: false,
+    shadow_clip: false,
+    first_line: false,
+    line_start: true,
+    words_over: true,
+  }
+}
+
+// (the page audited: every fault but the first line's, and the first line's only in the conversation's own file cards
+// (`plan.md` beside `MD · 40 B`, chat.pion's, not this page's); nothing squeezed)
+fn cd_audit(t : ui::Tester, label : String) -> Unit {
+  t.assert_audit_with(cd_policy(), label~)
+  for f in t.first_line_faults() {
+    debug_assert(f.contains("MD · 40 B"), "\{label}: first line: \{f}")
+  }
+  let squeezed = t.squeeze_faults()
+  debug_assert(squeezed.length() == 0, "\{label}: squeezed: \{squeezed.length()}")
+}
+
+test "chat document: the newest version is a page the person edits; the edits saved, carried, and discarded" {
+  let (m, _k1, k2) = cd_model()
+  preview_in_sidebar(m, k2)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_editor")) is Some(_), "the page is its editor")
+  let versions = msg("file_preview_document_versions", args=[("fileName", "plan.md")])
+  debug_assert(t.query(view::Role::Button, label=versions) is Some(_), "the versions' list")
+  cd_audit(t, "chat-document-page")
+  // (a block's words changed: saved as the whole document, for the next message)
+  let key = comma_app_state::doc_edit_key("t-doc", k2, "plan.md")
+  let e = match doc_editing("chat-doc:" + key) {
+    Some(x) => x
+    None => {
+      debug_assert(false, "the page's editing")
+      return
+    }
+  }
+  field_typed(e, 1, -1, "Ship on Saturday.")
+  t.run_for(100.0)
+  let saved = m.doc_edit(key).unwrap_or("")
+  debug_assert(saved.contains("Ship on Saturday."), "saved as made: \{saved}")
+  debug_assert(m.documents_to_carry("t-doc").length() == 1, "the next message carries them")
+  debug_assert(shows(t, msg("file_preview_document_version_unsent")), "the list says the edits are not sent")
+  // (Discard edits from the list: the page is the file again)
+  t.click(view::Role::Button, label=versions)
+  t.run_for(300.0)
+  cd_audit(t, "chat-document-versions-menu")
+  debug_assert(shows(t, msg("file_preview_document_version_current")), "the newest marked current")
+  t.click(view::Role::MenuItem, label=msg("file_preview_document_discard"))
+  t.run_for(300.0)
+  debug_assert(m.doc_edit(key) is None && m.documents_to_carry("t-doc").length() == 0, "discarded")
+  t.dispose()
+}
+
+test "chat document: an earlier version shown, compared with and restored as the newest's edits" {
+  let (m, k1, k2) = cd_model()
+  preview_in_sidebar(m, k2)
+  let t = page(m, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  // (Compare versions: the earlier one's words struck, the newer's added, under the bar naming both)
+  t.click(view::Role::Button, label=msg("file_preview_document_versions", args=[("fileName", "plan.md")]))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("file_preview_document_compare"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="document-diff") is Some(_), "the two compared")
+  debug_assert(shows(t, "Ship on Monday.") && shows(t, "Ship on Friday."), "both lines")
+  cd_audit(t, "chat-document-compare")
+  t.click(view::Role::Button, label=msg("file_preview_document_compare_done"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="document-diff") is None, "the version itself again")
+  // (the earlier version in the tab: its bar restores it, nothing sent; the newest shown with its text as edits)
+  doc_select(m, k2, k1)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_earlier")) is Some(_), "the earlier version's bar")
+  cd_audit(t, "chat-document-earlier")
+  t.click(view::Role::Button, label=msg("file_preview_document_restore"))
+  t.run_for(300.0)
+  let latest = comma_app_state::doc_edit_key("t-doc", k2, "plan.md")
+  debug_assert(m.doc_edit(latest).unwrap_or("").contains("Monday"), "the newest's edits are the earlier text")
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_earlier")) is None && shows(t, msg("file_preview_document_version_unsent")), "the newest shown, with the restored edits")
+  t.dispose()
+}
+
+test "chat document: carried only where the message has room beside its own files" {
+  let docs = [("k", "plan.md", "# P")]
+  debug_assert(doc_carry_fit(docs, 7).length() == 1, "eight in all fit")
+  debug_assert(doc_carry_fit(docs, 8).length() == 0, "no room: it waits for the next message")
+}

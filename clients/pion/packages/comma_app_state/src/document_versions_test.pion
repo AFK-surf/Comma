@@ -1,0 +1,123 @@
+// A chat's documents as versions and a person's edits of them (document_versions.pion): the versions in message order,
+// the edits kept on the device (16 at most, 400,000 letters each), what the next message carries, and restoring.
+
+fn dv_msgs() -> Array[Message] {
+  [
+    Message::{ id: "m1", from: "Comma", at_ms: 1720000000000L, parts: [] },
+    Message::{ id: "m2", from: "", at_ms: 1720000060000L, parts: [] },
+    Message::{ id: "m3", from: "Comma", at_ms: 0L, parts: [] },
+  ]
+}
+
+fn dv_file(message : String, index : Int, name : String, path~ : String = "", local~ : Bool = false) -> ChatFile {
+  ChatFile::{ message, index, name, mime: "", kind: "file", path, size: 10L, local, hosted: false }
+}
+
+fn dv_files() -> Array[ChatFile] {
+  [
+    dv_file("m1", 0, "plan.md"),
+    dv_file("m1", 1, "notes.txt"),
+    dv_file("m2", -1, "plan.md", path="/uploads/plan.md"),
+    dv_file("m2", -1, "plan.md", path="/Users/lin/plan.md", local=true),
+    dv_file("m3", 0, "plan.md"),
+  ]
+}
+
+fn dv_model() -> AppModel {
+  let m = AppModel::new(route=Route::Home, tasks=[], threads=[("t1", dv_msgs())], unread=[])
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatFiles(dv_files()))))
+  m
+}
+
+// (the key of version `i` of plan.md in t1)
+fn dv_key(m : AppModel, i : Int) -> String {
+  doc_edit_key("t1", m.doc_versions("t1", "plan.md")[i].key, "plan.md")
+}
+
+test "document versions: every file of the name in message order, an Agent's or a person's, no local path, no other kind" {
+  let vs = document_versions_in(dv_msgs(), dv_files(), [], "plan.md")
+  debug_assert(vs.length() == 3, "three versions: \{vs.length()}")
+  debug_assert(vs[0].key == "att:m1:0" && vs[1].key == "file:/uploads/plan.md" && vs[2].key == "att:m3:0", "oldest first")
+  debug_assert(vs[0].agent && !vs[1].agent && vs[2].agent, "the Agent's and the person's")
+  debug_assert(vs[0].at_ms == 1720000000000L && vs[2].at_ms == 0L, "when sent, unknown for none")
+  debug_assert(document_versions_in(dv_msgs(), dv_files(), [], "notes.txt").length() == 0, "a file that is no document has none")
+  // (a sender's role says whose it is over its name)
+  let by_role = document_versions_in(dv_msgs(), dv_files(), [ChatSender::{ message: "m1", role: "member", actor: "u2", participant: "", name: "", platform: false, root: "" }], "plan.md")
+  debug_assert(!by_role[0].agent, "a person in the Task together is a person")
+  debug_assert(doc_edit_of(doc_edit_key("t1", "att:m1:0", "plan.md")) == Some(("t1", "plan.md")) && doc_edit_of("nope") is None, "a key says its document")
+}
+
+test "document edits: 16 documents at most, the oldest let go; a saved one is the newest again" {
+  let mut xs : Array[DocEdit] = []
+  for i in 0..<17 {
+    xs = doc_edits_put(xs, "k\{i}", "doc \{i}")
+  }
+  debug_assert(xs.length() == 16 && xs[0].key == "k1" && xs[15].key == "k16", "k0 let go")
+  xs = doc_edits_put(xs, "k1", "again")
+  debug_assert(xs.length() == 16 && xs[15].key == "k1" && xs[15].markdown == "again" && xs[0].key == "k2", "k1 the newest")
+  let sent = doc_edits_marked(xs, "k2", true)
+  debug_assert(sent[0].sent && !sent[1].sent, "marked in place")
+}
+
+test "document edits: kept on the device up to 400,000 letters; a longer text only in the session" {
+  let big = StringBuilder::new()
+  for _i in 0..<400001 {
+    big.write_string("a")
+  }
+  let long = big.to_string()
+  let xs = [DocEdit::{ key: "a", markdown: "# A", sent: true }, DocEdit::{ key: "b", markdown: long, sent: false }]
+  let kept = doc_edits_decode(doc_edits_encode(xs))
+  debug_assert(kept == [DocEdit::{ key: "a", markdown: "# A", sent: true }], "the long one is not kept: \{kept.length()}")
+  let edge = doc_edits_decode(doc_edits_encode([DocEdit::{ key: "c", markdown: long.slice(0, 400000).to_string(), sent: false }]))
+  debug_assert(edge.length() == 1 && edge[0].markdown.length() == 400000, "400,000 letters are kept")
+  debug_assert(doc_edits_decode("not json").length() == 0 && doc_edits_decode("").length() == 0, "what cannot be read is none")
+  let m = dv_model()
+  let fx = m.dispatch(AppAction::DocEdit(DocEditAct::DocSave("b", long)))
+  debug_assert(m.doc_edit("b") == Some(long), "held in the session")
+  debug_assert(fx == [Effect::Settings(SettingsCmd::SetPref(doc_edits_pref, "[]"))], "the device keeps none of it")
+}
+
+test "document carry: only the newest version's edits no message carried; sent ones end once a new version comes" {
+  let m = dv_model()
+  let _ = m.dispatch(AppAction::DocEdit(DocEditAct::DocSave(dv_key(m, 0), "# old edits")))
+  debug_assert(m.documents_to_carry("t1").length() == 0, "an earlier version's edits stay with it")
+  let newest = dv_key(m, 2)
+  let _ = m.dispatch(AppAction::DocEdit(DocEditAct::DocSave(newest, "# new edits")))
+  debug_assert(m.documents_to_carry("t1") == [(newest, "plan.md", "# new edits")], "the newest version's edits go")
+  debug_assert(m.documents_to_carry("t2").length() == 0 && m.documents_to_carry("").length() == 0, "of its own conversation only")
+  let _ = m.dispatch(AppAction::DocEdit(DocEditAct::DocMarkSent("t1", [newest], true)))
+  debug_assert(m.doc_edit_sent(newest) && m.documents_to_carry("t1").length() == 0, "carried once")
+  // (the message that carried them failed and was let go: they did not go after all)
+  let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::DiscardSend("t1", "crid-1"))))
+  debug_assert(!m.doc_edit_sent(newest) && m.documents_to_carry("t1").length() == 1, "back to be carried")
+  let _ = m.dispatch(AppAction::DocEdit(DocEditAct::DocMarkSent("t1", [newest], true)))
+  let _ = m.dispatch(AppAction::DocEdit(DocEditAct::DocArrived([dv_key(m, 0), newest])))
+  debug_assert(m.doc_edit(newest) is None, "sent edits end: they are in the new version")
+  debug_assert(m.doc_carried_count() == 0, "no message is carrying them any more")
+  // (a later failed send of the thread let go changes nothing of them)
+  let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::DiscardSend("t1", "crid-2"))))
+  debug_assert(m.doc_edit(newest) is None && m.doc_edit(dv_key(m, 0)) == Some("# old edits"), "nothing turned back")
+  debug_assert(m.doc_edit(dv_key(m, 0)) == Some("# old edits"), "edits no message carried stay")
+}
+
+test "document restore: an earlier version's text becomes the newest's edits; none where it reads the same" {
+  let m = dv_model()
+  let newest = dv_key(m, 2)
+  let _ = m.dispatch(AppAction::DocEdit(DocEditAct::DocRestore(newest, "# v1", "# v3")))
+  debug_assert(m.doc_edit(newest) == Some("# v1") && !m.doc_edit_sent(newest), "the newest's edits, to be carried")
+  let _ = m.dispatch(AppAction::DocEdit(DocEditAct::DocRestore(newest, "# v3", "# v3")))
+  debug_assert(m.doc_edit(newest) is None, "restoring the newest's own text leaves no edits")
+}
+
+test "document diff: lines in both, taken away and added, in reading order" {
+  // (past 4,000,000 line pairs, the earlier taken away whole and the newer added: never a product that wraps)
+  let big = StringBuilder::new()
+  for _i in 0..<70000 {
+    big.write_string("x\n")
+  }
+  let wide = doc_line_diff(big.to_string(), big.to_string() + "y")
+  debug_assert(wide.length() == 140002 && wide[0].0 == -1, "\{wide.length()}")
+  let d = doc_line_diff("# Plan\nold line\nkeep", "# Plan\nnew line\nkeep\nmore")
+  debug_assert(d == [(0, "# Plan"), (-1, "old line"), (1, "new line"), (0, "keep"), (1, "more")], "\{d.length()}")
+  debug_assert(doc_diff_changed(d) && !doc_diff_changed(doc_line_diff("a\nb", "a\nb")), "changed or the same")
+}

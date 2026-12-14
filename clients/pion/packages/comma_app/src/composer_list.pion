@@ -1,0 +1,118 @@
+import "utf16"
+
+fn ol_len(s : String) -> Int {
+  utf16::len(s)
+}
+
+fn ol_at(s : String, i : Int) -> Int {
+  utf16::code_unit_at(s, i)
+}
+
+fn ol_slice(s : String, a : Int, b : Int) -> String {
+  utf16::slice(s, a, b)
+}
+
+fn ol_is_blank_span(s : String, a : Int, b : Int) -> Bool {
+  let mut i = a
+  while i < b {
+    let c = ol_at(s, i)
+    if c != 0x20 && c != 0x09 {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+///|
+/// Computes the plain-text ordered-list edit for a newline at UTF-16 range `[start, end)`,
+/// returning `(next_text, next_caret)` or `None` when the line is not an ordered-list item.
+pub fn ordered_list_newline(text : String, start : Int, end : Int) -> Option[(String, Int)] {
+  let n = ol_len(text)
+  let lo = if start < end { start } else { end }
+  let hi = if start < end { end } else { start }
+  let from = if lo < 0 { 0 } else if lo > n { n } else { lo }
+  let to = if hi < 0 { 0 } else if hi > n { n } else { hi }
+
+  let mut line_start = from
+  while line_start > 0 && ol_at(text, line_start - 1) != 0x0A {
+    line_start -= 1
+  }
+  let mut line_end = to
+  while line_end < n && ol_at(text, line_end) != 0x0A {
+    line_end += 1
+  }
+
+  let mut i = line_start
+  while i < from && (ol_at(text, i) == 0x20 || ol_at(text, i) == 0x09) {
+    i += 1
+  }
+  let indent_end = i
+  let mut num = 0
+  let mut digits = 0
+  while i < from {
+    let c = ol_at(text, i)
+    if c >= 0x30 && c <= 0x39 {
+      digits += 1
+      if digits > 9 {
+        return None
+      }
+      num = num * 10 + (c - 0x30)
+      i += 1
+    } else {
+      break
+    }
+  }
+  if digits == 0 || i + 1 >= from {
+    return None
+  }
+  if ol_at(text, i) != 0x2E || ol_at(text, i + 1) != 0x20 {
+    return None
+  }
+  let item_start = i + 2
+
+  if from == to && ol_is_blank_span(text, item_start, from) && ol_is_blank_span(text, to, line_end) {
+    let next = ol_slice(text, 0, line_start) + ol_slice(text, line_end, n)
+    return Some((next, line_start))
+  }
+
+  let indent = ol_slice(text, line_start, indent_end)
+  let insert = "\n" + indent + (num + 1).to_string() + ". "
+  let next = ol_slice(text, 0, from) + insert + ol_slice(text, to, n)
+  Some((next, from + ol_len(insert)))
+}
+
+///|
+/// Detects a single `"\n"` insertion between `was` and `now` (e.g. from a software keyboard)
+/// and applies `ordered_list_newline`, returning `None` for any other edit.
+/// When `caret` (>= 0) is the collapsed UTF-16 caret in `now`, it resolves ambiguous newline
+/// insertions at the end of a non-final line (e.g. `"1. first|\n2. second"`).
+pub fn ordered_list_after_single_newline(was : String, now : String, caret~ : Int = -1) -> Option[(String, Int)] {
+  if was == now {
+    return None
+  }
+  let a = ol_len(was)
+  let b = ol_len(now)
+  let mut pre = 0
+  while pre < a && pre < b && ol_at(was, pre) == ol_at(now, pre) {
+    pre += 1
+  }
+  let mut post = 0
+  while post < a - pre && post < b - pre && ol_at(was, a - 1 - post) == ol_at(now, b - 1 - post) {
+    post += 1
+  }
+  let ins_end = b - post
+  if ins_end - pre != 1 || ol_at(now, pre) != 0x0A {
+    return None
+  }
+  if caret >= 1 && caret <= b && ol_at(now, caret - 1) == 0x0A {
+    let ins = caret - 1
+    let suffix = b - caret
+    if ins + suffix <= a &&
+      ol_slice(was, 0, ins) == ol_slice(now, 0, ins) &&
+      ol_slice(was, a - suffix, a) == ol_slice(now, caret, b) {
+      return ordered_list_newline(was, ins, a - suffix)
+    }
+  }
+  ordered_list_newline(was, pre, a - post)
+}

@@ -1,0 +1,243 @@
+// Personal IM (personalIm.ts, agentRequests.ts `agentRequests.decidePersonalImSend`): a Router's personal IM send
+// decided, and the sole owner's settings and send log read and changed in a workspace's group, as the plugin detail
+// page's PersonalImSettingsSection asks. Hidden (no section) when the server says it is not theirs (403/404).
+
+import "comma_protocol"
+import "json"
+
+///|
+/// The owner's personal IM settings and send log as last read in `workspace` (its group `group`): `state` "" never
+/// asked, loading, ready, hidden (403/404: not the sole owner) or error; whether a change is on its way and whether
+/// the last one failed.
+struct PersonalImState {
+  mut workspace : String
+  mut group : String
+  // (each load's number: an answer to an earlier load is dropped)
+  mut load : Int
+  mut state : String
+  mut settings : Option[comma_protocol::PersonalImSettings]
+  mut audits : Array[comma_protocol::PersonalImSendAudit]
+  // (what each of a load's two reads answered, until both have: `Promise.all`)
+  mut read_settings : Option[Result[comma_protocol::PersonalImSettings, Bool]]
+  mut read_audits : Option[Array[comma_protocol::PersonalImSendAudit]]
+  // (each change's number, apart from the loads': a change answers whatever was read since; a read asked while one
+  // is on its way waits for it (`reload`), so what is shown after both is the newest)
+  mut save_seq : Int
+  // (a load's two reads on their way: a change asked meanwhile drops them and reads again once it has answered)
+  mut reading : Bool
+  mut saving : Bool
+  mut save_failed : Bool
+  mut reload : Bool
+}
+
+fn new_personal_im() -> PersonalImState {
+  PersonalImState::{ workspace: "", group: "", load: 0, state: "", settings: None, audits: [], read_settings: None, read_audits: None, save_seq: 0, reading: false, saving: false, save_failed: false, reload: false }
+}
+
+///|
+/// What the settings section shows (`Core::personal_im`): the workspace read and the state, the settings (None until
+/// read), the send log, whether a change is on its way and whether the last one failed.
+pub struct PersonalImView {
+  pub workspace : String
+  pub state : String
+  pub settings : Option[comma_protocol::PersonalImSettings]
+  pub audits : Array[comma_protocol::PersonalImSendAudit]
+  pub saving : Bool
+  pub save_failed : Bool
+}
+
+///|
+pub fn Core::personal_im(self : Core) -> PersonalImView {
+  let p = self.live.plugins.personal_im
+  PersonalImView::{ workspace: p.workspace, state: p.state, settings: p.settings, audits: p.audits, saving: p.saving, save_failed: p.save_failed }
+}
+
+// (the group a workspace belongs to, "" unknown)
+fn Core::personal_im_group(self : Core, ws : String) -> String {
+  for w in self.workspaces {
+    if w.id == ws {
+      return w.group_id
+    }
+  }
+  ""
+}
+
+// (`isHiddenError`: forbidden or not found, by its code, its status or its words)
+fn personal_im_hidden(e : comma_protocol::ApiError) -> Bool {
+  if e.code == "forbidden" || e.code == "not_found" || e.status == Some(403) || e.status == Some(404) {
+    return true
+  }
+  let words = comma_protocol::ascii_lower(e.message)
+  words.contains("forbidden") || words.contains("not_found")
+}
+
+// The settings and the last 20 sends read again (PersonalImSettingsSection's effect): what was shown stays until both
+// have answered.
+fn Core::load_personal_im(self : Core, ws : String) -> Unit {
+  let group = self.personal_im_group(ws)
+  let p = self.live.plugins.personal_im
+  if p.workspace != ws {
+    // (another workspace: what the last one asked is dropped as it answers (its workspace, its numbers))
+    self.live.plugins.personal_im = PersonalImState::{ ..new_personal_im(), workspace: ws, load: p.load, save_seq: p.save_seq }
+  }
+  let p = self.live.plugins.personal_im
+  if p.saving {
+    // (read once the change on its way has answered)
+    p.reload = true
+    return
+  }
+  p.group = group
+  p.save_failed = false
+  if group == "" {
+    p.state = ""
+    self.bump_plugins()
+    return
+  }
+  p.load = p.load + 1
+  p.read_settings = None
+  p.read_audits = None
+  if p.state == "" {
+    p.state = "loading"
+  }
+  p.reading = true
+  let _ = self.live_request("GET", comma_protocol::personal_im_settings_path(group), None, LiveReq::PersonalImSettings(ws, p.load))
+  let _ = self.live_request("GET", comma_protocol::personal_im_audits_path(group, 20), None, LiveReq::PersonalImAudits(ws, p.load))
+  self.bump_plugins()
+}
+
+fn Core::on_personal_im_settings(self : Core, ws : String, load : Int, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  let p = self.live.plugins.personal_im
+  if p.workspace != ws || p.load != load {
+    return
+  }
+  p.read_settings = Some(match r {
+    Ok(v) =>
+      match comma_protocol::decode_personal_im_settings(v) {
+        Ok(s) => Ok(s)
+        Err(_) => Err(false)
+      }
+    Err(e) => Err(personal_im_hidden(e))
+  })
+  self.personal_im_settle()
+}
+
+fn Core::on_personal_im_audits(self : Core, ws : String, load : Int, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  let p = self.live.plugins.personal_im
+  if p.workspace != ws || p.load != load {
+    return
+  }
+  // (a send log that could not be read is an empty one: `.catch(() => [])`)
+  p.read_audits = Some(match r {
+    Ok(v) =>
+      match comma_protocol::decode_personal_im_audits(v) {
+        Ok(rows) => rows
+        Err(_) => []
+      }
+    Err(_) => []
+  })
+  self.personal_im_settle()
+}
+
+fn Core::personal_im_settle(self : Core) -> Unit {
+  let p = self.live.plugins.personal_im
+  match p.read_settings {
+    // (the settings refused: hidden or failed, whatever the log said)
+    Some(Err(hidden)) => {
+      p.settings = None
+      p.state = if hidden { "hidden" } else { "error" }
+    }
+    Some(Ok(s)) =>
+      match p.read_audits {
+        Some(rows) => {
+          p.settings = Some(s)
+          p.audits = rows
+          p.state = "ready"
+        }
+        None => return
+      }
+    None => return
+  }
+  p.read_settings = None
+  p.read_audits = None
+  p.reading = false
+  self.bump_plugins()
+}
+
+// (`personalIm.updateSettings` / `personalIm.removeTrustedTarget`: one change at a time; the settings it answers
+// replace the shown ones)
+fn Core::change_personal_im(self : Core, ws : String, method : String, path : (String) -> String, body : Option[json::Json]) -> Unit {
+  let p = self.live.plugins.personal_im
+  if p.workspace != ws || p.group == "" || p.saving || p.state != "ready" {
+    return
+  }
+  let seq = p.save_seq + 1
+  if self.live_request(method, path(p.group), body, LiveReq::PersonalImSave(ws, seq)) {
+    // (a read on its way answers what was there before this change: dropped (its load's number moved), and read again
+    // once the change has answered)
+    if p.reading {
+      p.load = p.load + 1
+      p.read_settings = None
+      p.read_audits = None
+      p.reading = false
+      p.reload = true
+    }
+    p.save_seq = seq
+    p.saving = true
+    p.save_failed = false
+    self.bump_plugins()
+  }
+}
+
+fn Core::on_personal_im_saved(self : Core, ws : String, seq : Int, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  let p = self.live.plugins.personal_im
+  if p.workspace != ws || p.save_seq != seq || !p.saving {
+    return
+  }
+  p.saving = false
+  let mut failed = false
+  match r {
+    Ok(v) =>
+      match comma_protocol::decode_personal_im_settings(v) {
+        Ok(s) => p.settings = Some(s)
+        Err(_) => failed = true
+      }
+    Err(_) => failed = true
+  }
+  if p.reload {
+    // (the read asked meanwhile, now: the change's failure still said once it answers)
+    p.reload = false
+    self.load_personal_im(ws)
+  }
+  self.live.plugins.personal_im.save_failed = failed
+  self.bump_plugins()
+}
+
+fn Core::personal_im_cmd(self : Core, cmd : PersonalImCmd) -> Unit {
+  match cmd {
+    PersonalImCmd::Load(ws) => self.load_personal_im(ws)
+    PersonalImCmd::SetSuffix(ws, on) =>
+    self.change_personal_im(ws, "PUT", comma_protocol::personal_im_settings_path, Some(comma_protocol::personal_im_settings_body(Some(on), None)))
+    PersonalImCmd::SetLocale(ws, locale) =>
+    if locale == "zh_Hans" || locale == "en" {
+      self.change_personal_im(ws, "PUT", comma_protocol::personal_im_settings_path, Some(comma_protocol::personal_im_settings_body(None, Some(locale))))
+    }
+    PersonalImCmd::RemoveTarget(ws, provider, target_type, target_id) => {
+      let id = comma_protocol::js_trim(target_id)
+      if (provider == "feishu" || provider == "lark") && (target_type == "chat_id" || target_type == "open_id") && id != "" && id.length() <= 256 {
+        self.change_personal_im(ws, "DELETE", fn(group : String) { comma_protocol::personal_im_trusted_target_path(group, provider, target_type, id) }, None)
+      }
+    }
+  }
+}
+
+///|
+/// What is asked of the owner's personal IM settings (`CoreCmd::PersonalIm`), each in a workspace: read them and the
+/// send log; turn the attribution suffix on or off; set its language (zh_Hans | en); let a trusted target go (feishu |
+/// lark, chat_id | open_id, its id).
+#derive(Eq)
+pub enum PersonalImCmd {
+  Load(String)
+  SetSuffix(String, Bool)
+  SetLocale(String, String)
+  RemoveTarget(String, String, String, String)
+}

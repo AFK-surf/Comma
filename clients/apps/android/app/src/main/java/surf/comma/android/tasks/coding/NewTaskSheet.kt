@@ -206,7 +206,9 @@ internal class NewTaskSheet(
             loadedEnvironment = form.environmentId
             environmentJob?.cancel()
             environmentJob = activity.lifecycleScope.launch {
-                form.loadEnvironment()
+                if (!(form.profilesLoaded && form.profilesStation == form.environmentId)) {
+                    form.loadEnvironment()
+                }
                 if (form.inCoding && !form.reposLoaded) form.loadRepos()
             }
         }

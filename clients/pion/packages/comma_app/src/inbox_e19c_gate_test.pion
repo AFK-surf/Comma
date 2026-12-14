@@ -17,6 +17,7 @@ test "P1-112: collaboration invitation appears in Inbox rail and opens Invitatio
     members: ["u-peer"],
     member_people: [("u-peer", "Bo Chen", "")],
     at_ms: comma_app_state::fixture_now_ms - 120000L,
+    task_status: "",
   }
   let sf = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, collabs: Some([inv]) }
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(sf)))

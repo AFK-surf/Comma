@@ -11,6 +11,7 @@ import type { Clock } from "effect";
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { applyClaudePrivacyEnv } from "../agents/claude-privacy-env.ts";
 import { fileCredentials } from "../agents/no-keychain.ts";
 import { cleanEnv } from "../agents/runtime.ts";
 import type { Runtime } from "../agents/profiles.ts";
@@ -99,6 +100,7 @@ export class LoginManager {
         env.CLAUDE_CONFIG_DIR = profile.home;
         fileCredentials(env);
       }
+      applyClaudePrivacyEnv(env);
       [command, args] = [this.commands.claude, ["auth", "login", "--claudeai"]];
     } else {
       if (profile.machine !== true) env.CODEX_HOME = profile.home;

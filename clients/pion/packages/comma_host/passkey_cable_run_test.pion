@@ -1,0 +1,443 @@
+// A whole phone passkey request without IO (`passkey_cable_run`, `passkey_cable_tabs`) against a phone made here: it
+// reads the QR code, sends its advert among a stranger's, answers the KNpsk0 handshake as the responder, gives its
+// getInfo, and makes or signs with a P-256 passkey, as the Electron app's `test-support/cable-phone` does for
+// `hybrid-passkeys.test.ts` (#7555). The proxy's way, the timeouts, cancels and the tabs' rules after passkeys.test.ts.
+
+import "base64"
+import "comma_app"
+import "crypto"
+import "json"
+import "comma_protocol"
+
+fn cable_fill(b : Int, n : Int) -> Bytes {
+  let out = Bytes::new(n)
+  for i in 0..<n {
+    out[i] = b.to_byte()
+  }
+  out
+}
+
+fn cable_join(a : Bytes, b : Bytes) -> Bytes {
+  let out = Bytes::new(a.length() + b.length())
+  a.blit_to(out, 0, 0, a.length())
+  b.blit_to(out, 0, a.length(), b.length())
+  out
+}
+
+fn cable_okc[T](r : Result[T, crypto::CryptoError]) -> T {
+  match r {
+    Ok(v) => v
+    Err(_) => abort("crypto")
+  }
+}
+
+fn parsed(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(j) => j
+    Err(_) => abort("json")
+  }
+}
+
+fn cable_ok[T](r : Result[T, String]) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => abort(e)
+  }
+}
+
+// A phone: its passkeys, what it answers, and the tunnel's state of one connection.
+struct Phone {
+  key : Bytes
+  mut cred : Bytes
+  mut user : Bytes
+  mut deny : Int
+  mut hang_up : Bool
+  mut revision : Int
+  mut identity : Bytes
+  mut secret : Bytes
+  mut noise : Option[Noise]
+  mut crypter : Option[CableCrypter]
+  mut commands : Array[Cbor]
+  mut done : Bool
+}
+
+fn Phone::new() -> Phone {
+  Phone::{ key: cable_fill(0x33, 32), cred: Bytes::new(0), user: Bytes::new(0), deny: 0, hang_up: false, revision: 1, identity: Bytes::new(0), secret: Bytes::new(0), noise: None, crypter: None, commands: [], done: false }
+}
+
+// (the phone scanned the QR code: its advert, encrypted under the code's EID key, routing id 026555, tunnel server 0)
+fn Phone::scan(self : Phone, uri : String) -> Bytes {
+  let r = match cable_qr_read(uri) {
+    Some(r) => r
+    None => abort("not a QR code")
+  }
+  self.identity = cable_okc(crypto::p256_decompress_pubkey(r.identity))
+  self.secret = r.secret
+  let eid = cable_ok(derived(r.secret, 1, 64))
+  let plain = cable_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x02, 0x65, 0x55, 0, 0])
+  let cipher = cable_okc(crypto::aes256_encrypt_block(sub(eid, 0, 32), plain))
+  let tag = crypto::hmac_sha256(sub(eid, 32, 64), cipher)
+  cable_join(cipher, sub(tag, 0, 4))
+}
+
+// (the responder's side of KNpsk0: the initiator's message in, the reply and the phone's first message out)
+fn Phone::handshake(self : Phone, message : Bytes, advert_plain : Bytes) -> Array[Bytes] {
+  let n = Noise::new("Noise_KNpsk0_P256_AESGCM_SHA256")
+  n.mix_hash(cable_bytes([1]))
+  n.mix_hash(self.identity)
+  cable_ok(n.mix_key_and_hash(cable_okc(crypto::hkdf_sha256(advert_plain, self.secret, cable_bytes([3, 0, 0, 0]), 32))))
+  let theirs = sub(message, 0, 65)
+  n.mix_hash(theirs)
+  cable_ok(n.mix_key(theirs))
+  let _ = cable_ok(n.decrypt_and_hash(sub(message, 65, message.length())))
+  let mine_secret = cable_fill(0x44, 32)
+  let mine = cable_okc(crypto::p256_public_key(mine_secret))
+  n.mix_hash(mine)
+  cable_ok(n.mix_key(mine))
+  cable_ok(n.mix_key(cable_okc(crypto::p256_ecdh(mine_secret, theirs))))
+  cable_ok(n.mix_key(cable_okc(crypto::p256_ecdh(mine_secret, self.identity))))
+  let tag = cable_ok(n.encrypt_and_hash(Bytes::new(0)))
+  let keys = cable_ok(from_chaining_key(n.ck, Bytes::new(0), 64))
+  let c = CableCrypter::new(sub(keys, 0, 32), sub(keys, 32, 64))
+  self.crypter = Some(c)
+  self.done = false
+  let info = cbor_encode(Cbor::Dict([(Cbor::UInt(1L), Cbor::List([Cbor::Text("FIDO_2_0")])), (Cbor::UInt(4L), Cbor::Dict([(Cbor::Text("rk"), Cbor::Flag(true)), (Cbor::Text("uv"), Cbor::Flag(true))])), (Cbor::UInt(9L), Cbor::List([Cbor::Text("internal"), Cbor::Text("hybrid")]))]))
+  let first = cbor_encode(Cbor::Dict([(Cbor::UInt(1L), Cbor::Bin(info)), (Cbor::UInt(3L), Cbor::List([Cbor::Text("ctap")]))]))
+  // (revision 0 pads the map and says the padding's length, little-endian, at the end)
+  let sent = if self.revision == 1 { first } else { cable_join(first, cable_bytes([0, 0, 0, 3, 0])) }
+  [cable_join(mine, tag), cable_ok(c.encrypt(sent))]
+}
+
+fn auth_data(rp : String, flags : Int, extra : Bytes) -> Bytes {
+  cable_join(cable_join(crypto::sha256(rp.to_bytes()), cable_bytes([flags, 0, 0, 0, 1])), extra)
+}
+
+// (the command in, its reply out (or nothing: the phone hangs up))
+fn Phone::answer(self : Phone, sealed : Bytes) -> Array[Bytes] {
+  let c = match self.crypter {
+    Some(c) => c
+    None => abort("no channel")
+  }
+  let plain = cable_ok(c.decrypt(sealed))
+  let frame = if self.revision == 1 { sub(plain, 1, plain.length()) } else { plain }
+  let body = match cbor_decode(sub(frame, 1, frame.length())) {
+    Some(b) => b
+    None => abort("command not CBOR")
+  }
+  self.commands.push(body)
+  self.done = true
+  if self.hang_up {
+    return []
+  }
+  let wrap = fn(reply : Bytes) -> Bytes { if self.revision == 1 { cable_join(cable_bytes([cable_ctap]), reply) } else { reply } }
+  if self.deny != 0 {
+    return [cable_ok(c.encrypt(wrap(cable_bytes([self.deny]))))]
+  }
+  // (revision 1 only: a linking update before the reply)
+  let replies = fn(last : Bytes) -> Array[Bytes] {
+    let out : Array[Bytes] = []
+    if self.revision == 1 {
+      out.push(cable_ok(c.encrypt(cable_bytes([cable_update, 0xA0]))))
+    }
+    out.push(cable_ok(c.encrypt(last)))
+    out
+  }
+  if frame[0].to_int() == 1 {
+    let rp = match cbor_get(body, 2L) { Some(r) => match cbor_field(r, "id") { Some(Cbor::Text(t)) => t; _ => "" }; None => "" }
+    self.user = match cbor_get(body, 3L) { Some(u) => match cbor_field(u, "id") { Some(Cbor::Bin(b)) => b; _ => Bytes::new(0) }; None => Bytes::new(0) }
+    self.cred = cable_fill(0x5C, 16)
+    let public = cable_okc(crypto::p256_public_key(self.key))
+    let cose = cbor_encode(Cbor::Dict([(Cbor::UInt(1L), Cbor::UInt(2L)), (Cbor::UInt(3L), cbor_int(-7L)), (cbor_int(-1L), Cbor::UInt(1L)), (cbor_int(-2L), Cbor::Bin(sub(public, 1, 33))), (cbor_int(-3L), Cbor::Bin(sub(public, 33, 65)))]))
+    let attested = cable_join(cable_join(cable_join(Bytes::new(16), cable_bytes([0, 16])), self.cred), cose)
+    let reply = cbor_encode(Cbor::Dict([(Cbor::UInt(1L), Cbor::Text("packed")), (Cbor::UInt(2L), Cbor::Bin(auth_data(rp, 0x45, attested))), (Cbor::UInt(3L), Cbor::Dict([(Cbor::Text("alg"), cbor_int(-7L))]))]))
+    return replies(wrap(cable_join(cable_bytes([0]), reply)))
+  }
+  let rp = match cbor_get(body, 1L) { Some(Cbor::Text(t)) => t; _ => "" }
+  let hash = match cbor_get(body, 2L) { Some(Cbor::Bin(b)) => b; _ => Bytes::new(0) }
+  let auth = auth_data(rp, 0x05, Bytes::new(0))
+  let sig = cable_okc(crypto::p256_sign_es256(self.key, cable_join(auth, hash)))
+  let reply = cbor_encode(Cbor::Dict([(Cbor::UInt(1L), Cbor::Dict([(Cbor::Text("id"), Cbor::Bin(self.cred)), (Cbor::Text("type"), Cbor::Text("public-key"))])), (Cbor::UInt(2L), Cbor::Bin(auth)), (Cbor::UInt(3L), Cbor::Bin(sig)), (Cbor::UInt(4L), Cbor::Dict([(Cbor::Text("id"), Cbor::Bin(self.user))]))]))
+  replies(wrap(cable_join(cable_bytes([0]), reply)))
+}
+
+fn test_keys() -> CableKeys {
+  CableKeys::{ identity: cable_fill(0x11, 32), qr_secret: hex_of("01fea6f7c4807493dc256f9eacf756c9"), ephemeral: cable_fill(0x22, 32) }
+}
+
+fn hex_of(s : String) -> Bytes {
+  match base64::hex_decode(s) {
+    Ok(b) => b
+    Err(_) => abort("hex")
+  }
+}
+
+let test_origin : String = "https://login.example.com"
+let creation : String = "{\"kind\":\"create\",\"options\":{\"challenge\":\"Y3JlYXRl\",\"rp\":{\"id\":\"example.com\",\"name\":\"Example\"},\"user\":{\"id\":\"dXNlci0x\",\"name\":\"lin@example.com\"},\"pubKeyCredParams\":[{\"alg\":-7,\"type\":\"public-key\"}],\"authenticatorSelection\":{\"residentKey\":\"required\"},\"extensions\":{\"credProps\":true}}}"
+let signing : String = "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"example.com\"}}"
+
+// (the host: carries each step to the phone (the user scans the code, the tunnel connects directly) until the
+// request ends; the phases the dialog showed)
+fn drive(bp : BrowserPasskeys, tab : Int, phone : Phone) -> Array[String] {
+  let shown : Array[String] = []
+  let mut advert_plain = Bytes::new(0)
+  let mut rounds = 0
+  while rounds < 40 {
+    rounds = rounds + 1
+    match bp.prompt(tab) {
+      Some(p) => {
+        let w = match p.phase {
+          comma_app::BrowserPasskeyPhase::Scan => "scan"
+          comma_app::BrowserPasskeyPhase::Connecting => "connecting"
+          comma_app::BrowserPasskeyPhase::Phone => "phone"
+          comma_app::BrowserPasskeyPhase::Failed => "failed"
+        }
+        if shown.length() == 0 || shown[shown.length() - 1] != w {
+          shown.push(w)
+        }
+      }
+      None => ()
+    }
+    let steps = bp.take()
+    if steps.length() == 0 {
+      break
+    }
+    for s in steps {
+      match s.1 {
+        CableDo::Scan(true) => {
+          let uri = match bp.prompt(tab) { Some(p) => p.qr; None => "" }
+          bp.bluetooth(comma_app::BrowserPasskeyBluetooth::BluetoothOn)
+          // (a stranger's phone first)
+          bp.advert(cable_fill(0x5A, 20))
+          let advert = phone.scan(uri)
+          advert_plain = cable_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x02, 0x65, 0x55, 0, 0])
+          bp.advert(advert)
+        }
+        CableDo::LookUpProxy(_) => bp.looked_up(s.0, Some("DIRECT"))
+        CableDo::Open(url, o, proxy) => {
+          debug_assert(url == "wss://cable.ua5v.com/cable/connect/026555/367CBBF5F5085DF4098476AFE4B9B1D2" && o == "wss://cable.ua5v.com" && proxy == "", "the tunnel's URL and Origin: " + url)
+          bp.opened(s.0, "fido.cable")
+        }
+        CableDo::Send(m) =>
+        if phone.crypter is None {
+          for r in phone.handshake(m, advert_plain) {
+            bp.message(s.0, r)
+          }
+        } else if !phone.done {
+          let rs = phone.answer(m)
+          if rs.length() == 0 {
+            bp.closed(s.0)
+          }
+          for r in rs {
+            bp.message(s.0, r)
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  shown
+}
+
+fn json_at(j : json::Json, path : Array[String]) -> Option[json::Json] {
+  let mut at = j
+  for k in path {
+    at = match at {
+      json::Json::Object(o) => match o.get(k) { Some(v) => v; None => return None }
+      _ => return None
+    }
+  }
+  Some(at)
+}
+
+fn text_at(j : json::Json, path : Array[String]) -> String {
+  match json_at(j, path) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn settled_one(bp : BrowserPasskeys) -> PasskeyOutcome {
+  let s = bp.take_settled()
+  debug_assert(s.length() == 1, "one outcome, got " + s.length().to_string())
+  s[0].outcome
+}
+
+fn unb64(s : String) -> Bytes {
+  match base64::url_decode_no_pad(s) {
+    Ok(b) => b
+    Err(_) => abort("base64url: " + s)
+  }
+}
+
+test "caBLE run: a passkey made on the phone, then a sign-in with it the site's server verifies" {
+  let phone = Phone::new()
+  let bp = BrowserPasskeys::new(test_keys, can_look_up=true)
+  bp.tick(1767225600000L)
+  bp.ask(7, "doc-1", 1, test_origin, test_origin, creation, false, true)
+  let shown = drive(bp, 7, phone)
+  debug_assert(shown == ["scan", "connecting", "phone"], "the dialog's phases: " + shown.join(","))
+  let made = match settled_one(bp) {
+    PasskeyOutcome::Credential(c) => parsed(c)
+    o => abort("not made: " + passkey_outcome_json(o))
+  }
+  debug_assert(bp.prompt(7) is None, "the dialog closed")
+  let client = unb64(text_at(made, ["response", "clientDataJSON"])).to_string()
+  debug_assert(client == "{\"type\":\"webauthn.create\",\"challenge\":\"Y3JlYXRl\",\"origin\":\"https://login.example.com\",\"crossOrigin\":false}", client)
+  let att = cbor_decode(unb64(text_at(made, ["response", "attestationObject"]))).unwrap_or(Cbor::Nil)
+  debug_assert(cbor_is(cbor_field(att, "fmt"), Cbor::Text("none")) && cbor_is(cbor_field(att, "attStmt"), Cbor::Dict([])), "attestation none: the statement taken away")
+  debug_assert(comma_protocol::encode(json_at(made, ["response", "transports"]).unwrap_or(json::Json::Null)) == "[\"hybrid\",\"internal\"]", "transports")
+  debug_assert(comma_protocol::encode(json_at(made, ["clientExtensionResults"]).unwrap_or(json::Json::Null)) == "{\"credProps\":{\"rk\":true}}", "credProps")
+  debug_assert(comma_protocol::encode(json_at(made, ["response", "publicKeyAlgorithm"]).unwrap_or(json::Json::Null)) == "-7", "ES256")
+  debug_assert(cbor_is(cbor_field(cbor_get(phone.commands[0], 3L).unwrap_or(Cbor::Nil), "displayName"), Cbor::Text("")), "iPhones refuse a request without a display name")
+  // (the sign-in: a new QR code, the same phone)
+  phone.crypter = None
+  bp.ask(7, "doc-1", 2, test_origin, test_origin, signing, false, true)
+  let _ = drive(bp, 7, phone)
+  let signed = match settled_one(bp) {
+    PasskeyOutcome::Credential(c) => parsed(c)
+    o => abort("not signed: " + passkey_outcome_json(o))
+  }
+  debug_assert(text_at(signed, ["id"]) == text_at(made, ["id"]) && text_at(signed, ["response", "userHandle"]) == "dXNlci0x", "the passkey made, the user's handle")
+  let spki = unb64(text_at(made, ["response", "publicKey"]))
+  let point = sub(spki, spki.length() - 65, spki.length())
+  let data = cable_join(unb64(text_at(signed, ["response", "authenticatorData"])), crypto::sha256(unb64(text_at(signed, ["response", "clientDataJSON"]))))
+  debug_assert(crypto::p256_verify_es256(point, data, unb64(text_at(signed, ["response", "signature"]))) is Ok(_), "the signature verifies with the key stored at creation")
+  debug_assert(spki.length() == 91, "an EC P-256 SubjectPublicKeyInfo")
+  let log = bp.take_log().join("\n")
+  debug_assert(log.contains("another QR code") && !log.contains("367CBBF5") && !log.contains("01fea6f7"), "the log: no tunnel id, no secret")
+}
+
+test "caBLE run: the errors a browser gives when the phone refuses or hangs up" {
+  let phone = Phone::new()
+  let bp = BrowserPasskeys::new(test_keys)
+  phone.deny = 0x19
+  bp.ask(1, "d", 1, test_origin, test_origin, creation, false, true)
+  let _ = drive(bp, 1, phone)
+  debug_assert(settled_one(bp) == PasskeyOutcome::Error("InvalidStateError", "The phone already has a passkey for this site."), "excluded")
+  phone.deny = 0x27
+  phone.crypter = None
+  bp.ask(1, "d", 2, test_origin, test_origin, creation, false, true)
+  let _ = drive(bp, 1, phone)
+  debug_assert(settled_one(bp) == PasskeyOutcome::Error("NotAllowedError", "The phone ended the request (0x27)."), "refused")
+  // (a phone that hangs up after connecting: no connection failure for the dialog to show)
+  phone.deny = 0
+  phone.hang_up = true
+  phone.crypter = None
+  bp.ask(1, "d", 3, test_origin, test_origin, creation, false, true)
+  let _ = drive(bp, 1, phone)
+  debug_assert(settled_one(bp) == PasskeyOutcome::Error("NotAllowedError", "The phone ended the request."), "hung up")
+  debug_assert(bp.prompt(1) is None, "no failure dialog")
+}
+
+test "caBLE run: an old phone's revision 0, raw CTAP without type bytes" {
+  let phone = Phone::new()
+  phone.revision = 0
+  let bp = BrowserPasskeys::new(test_keys)
+  bp.ask(1, "d", 1, test_origin, test_origin, creation, false, true)
+  let _ = drive(bp, 1, phone)
+  debug_assert(settled_one(bp) is PasskeyOutcome::Credential(_), "made over revision 0")
+}
+
+test "caBLE run: a relying party that is not the page's site, and options refused by path" {
+  let bp = BrowserPasskeys::new(test_keys)
+  bp.ask(1, "d", 1, test_origin, test_origin, "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"google.com\"}}", false, true)
+  debug_assert(settled_one(bp) == PasskeyOutcome::Error("SecurityError", "The relying party id is invalid for this page."), "another site")
+  bp.ask(1, "d", 2, "https://someone.github.io", "https://someone.github.io", "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"github.io\"}}", false, true)
+  debug_assert(settled_one(bp) is PasskeyOutcome::Error("SecurityError", _), "a public suffix")
+  bp.ask(1, "d", 3, test_origin, test_origin, "{\"kind\":\"get\",\"options\":{}}", false, true)
+  debug_assert(settled_one(bp) == PasskeyOutcome::Error("NotAllowedError", "The request was not allowed."), "invalid options")
+  debug_assert(bp.take_log().join("\n").contains("options.challenge:invalid_type"), "refusals logged by path and code")
+  bp.ask(1, "d", 4, test_origin, "https://other.example.com", signing, false, true)
+  bp.ask(1, "d", 5, test_origin, test_origin, signing, false, false)
+  let both = bp.take_settled()
+  debug_assert(both.length() == 2 && both[0].outcome == PasskeyOutcome::Error("NotAllowedError", "The request was not allowed.") && both[1].outcome == both[0].outcome, "a page that changed, a tab in the background")
+  bp.ask(1, "d", 6, test_origin, test_origin, "{\"kind\":\"get\",\"options\":{\"challenge\":{\"0\":1}}}", false, true)
+  debug_assert(settled_one(bp) == PasskeyOutcome::Native, "a non-BufferSource: the native call")
+  debug_assert(bp.take().length() == 0 && bp.prompt(1) is None, "nothing scanned, no dialog")
+}
+
+test "caBLE run: one request at a time; cancels by the page, the person, a new document and signing out end it at once" {
+  let bp = BrowserPasskeys::new(test_keys)
+  bp.ask(1, "d", 1, test_origin, test_origin, signing, true, true)
+  debug_assert(bp.take() == [(-1, CableDo::Scan(true))], "scanning")
+  match bp.prompt(1) {
+    Some(p) => debug_assert(p.phase == comma_app::BrowserPasskeyPhase::Scan && p.qr.starts_with("FIDO:/") && p.site == "example.com" && p.security_key && !p.create && p.bluetooth == comma_app::BrowserPasskeyBluetooth::BluetoothPending, "the QR code")
+    None => abort("no dialog")
+  }
+  bp.ask(1, "d", 2, test_origin, test_origin, signing, false, true)
+  debug_assert(settled_one(bp) == PasskeyOutcome::Error("NotAllowedError", "A request is already pending."), "one at a time")
+  bp.page_cancelled(1, "d", 9)
+  debug_assert(bp.take_settled().length() == 0, "another request's cancel is not this one's")
+  bp.page_cancelled(1, "d", 1)
+  debug_assert(settled_one(bp) == PasskeyOutcome::Error("NotAllowedError", "The page cancelled the request.") && bp.take() == [(-1, CableDo::Scan(false))] && bp.prompt(1) is None, "the page cancelled: scanning stops")
+  bp.ask(1, "d", 3, test_origin, test_origin, signing, false, true)
+  bp.dismiss(1)
+  debug_assert(settled_one(bp) == PasskeyOutcome::Error("NotAllowedError", "The user cancelled the request."), "the person closed the dialog")
+  bp.ask(1, "d", 4, test_origin, test_origin, signing, false, true)
+  bp.document_changed(1)
+  debug_assert(bp.take_settled().length() == 0 && bp.prompt(1) is None, "a new document: the old one's request ends, its outcome handed to no one")
+  bp.ask(1, "d", 5, test_origin, test_origin, signing, false, true)
+  bp.ask(2, "e", 1, test_origin, test_origin, creation, false, true)
+  let _ = bp.take()
+  bp.close_all()
+  let gone = bp.take_settled()
+  debug_assert(gone.length() == 0 && bp.prompt(1) is None && bp.prompt(2) is None && bp.take() == [(-1, CableDo::Scan(false))], "signing out ends every tab's request")
+}
+
+test "caBLE run: the tunnel through the system's proxy, directly when it fails before CONNECT's 200; timeouts" {
+  let bp = BrowserPasskeys::new(test_keys)
+  let phone = Phone::new()
+  bp.tick(1000L)
+  bp.ask(3, "d", 1, test_origin, test_origin, signing, false, true)
+  let _ = bp.take()
+  let uri = match bp.prompt(3) { Some(p) => p.qr; None => "" }
+  bp.advert(phone.scan(uri))
+  let looked = bp.take()
+  debug_assert(looked == [(3, CableDo::LookUpProxy("https://cable.ua5v.com/cable/connect/026555/367CBBF5F5085DF4098476AFE4B9B1D2")), (-1, CableDo::Scan(false))], "the proxy asked for the https: URL")
+  bp.looked_up(3, Some("PROXY 10.0.0.1:8080"))
+  debug_assert(bp.take() == [(3, CableDo::Open("wss://cable.ua5v.com/cable/connect/026555/367CBBF5F5085DF4098476AFE4B9B1D2", "wss://cable.ua5v.com", "http://10.0.0.1:8080"))], "through the proxy first")
+  bp.proxy_failed(3, false, "HTTP 403")
+  debug_assert(bp.take() == [(3, CableDo::Open("wss://cable.ua5v.com/cable/connect/026555/367CBBF5F5085DF4098476AFE4B9B1D2", "wss://cable.ua5v.com", ""))], "directly once the proxy refused")
+  // (the WebSocket's upgrade never answers: thirty seconds)
+  bp.tick(1000L + 30000L)
+  debug_assert(settled_one(bp) == PasskeyOutcome::Error("NotAllowedError", "Opening handshake has timed out") && bp.take() == [(3, CableDo::Close)], "the tunnel failed")
+  match bp.prompt(3) {
+    Some(p) => debug_assert(p.phase == comma_app::BrowserPasskeyPhase::Failed, "the dialog says the connection failed")
+    None => abort("no failure dialog")
+  }
+  bp.dismiss(3)
+  debug_assert(bp.prompt(3) is None && bp.take_settled().length() == 0, "closed by the person")
+  // (a proxy lookup that never answers: directly after ten seconds; a proxy that failed after its 200: no fallback)
+  bp.ask(3, "d", 2, test_origin, test_origin, signing, false, true)
+  let _ = bp.take()
+  bp.advert(Phone::new().scan(match bp.prompt(3) { Some(p) => p.qr; None => "" }))
+  let _ = bp.take()
+  bp.tick(31000L + 10000L)
+  debug_assert(bp.take() == [(3, CableDo::Open("wss://cable.ua5v.com/cable/connect/026555/367CBBF5F5085DF4098476AFE4B9B1D2", "wss://cable.ua5v.com", ""))], "directly after the lookup's time")
+  bp.dismiss(3)
+  let _ = bp.take_settled()
+  let _ = bp.take()
+  bp.ask(3, "d", 3, test_origin, test_origin, signing, false, true)
+  let _ = bp.take()
+  bp.advert(Phone::new().scan(match bp.prompt(3) { Some(p) => p.qr; None => "" }))
+  bp.looked_up(3, Some("HTTPS proxy.example:8443"))
+  let _ = bp.take()
+  bp.proxy_failed(3, true, "TLS failed")
+  debug_assert(settled_one(bp) == PasskeyOutcome::Error("NotAllowedError", "The tunnel failed through the proxy: TLS failed"), "the tunnel server itself refused through the proxy")
+  // (ten minutes with the QR code: the request ends as a timeout)
+  bp.dismiss(3)
+  bp.ask(3, "d", 4, test_origin, test_origin, signing, false, true)
+  bp.tick(41000L + 600000L)
+  debug_assert(settled_one(bp) == PasskeyOutcome::Error("NotAllowedError", "The operation either timed out or was not allowed."), "timed out")
+}
+
+test "caBLE run: the request's keys are wiped when it ends" {
+  let keys = test_keys()
+  let run = match CableRun::new(test_origin, match cable_request(signing) { CableAsk::Ask(r) => r; _ => abort("req") }, keys, 0L) {
+    Ok(r) => r
+    Err(e) => abort(e.message)
+  }
+  run.cancel("The tab closed.")
+  debug_assert(run.identity == Bytes::new(32) && run.ephemeral == Bytes::new(32) && run.qr.qr_secret == Bytes::new(16) && run.qr.eid_key == Bytes::new(64), "zeros")
+  debug_assert(run.take() == [CableDo::Scan(true), CableDo::Scan(false)], "the scan stopped")
+}

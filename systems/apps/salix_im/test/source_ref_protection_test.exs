@@ -36,23 +36,7 @@ defmodule SalixIM.SourceRefProtectionTest do
              SourceRefProtection.validate_create(%{meeting_activation_refs: @value})
   end
 
-  test "Triage source ownership uses the same generic boundary without protecting ordinary refs" do
-    for key <- ~w(triage_obligation_id triage_delegation_index triage_source_refs) do
-      assert {:error, {:bad_request, message}} =
-               SourceRefProtection.validate_create(%{key => "forged"})
-
-      assert message == "#{key} are product-owned"
-
-      assert {:error, {:bad_request, ^message}} =
-               SourceRefProtection.validate_update(%{}, %{key => "forged"})
-
-      assert :ok =
-               SourceRefProtection.validate_update(
-                 %{key => "original", "ordinary" => "before"},
-                 %{key => "original", "ordinary" => "after"}
-               )
-    end
-
+  test "ordinary refs are not protected" do
     assert :ok = SourceRefProtection.validate_create(%{"ordinary" => "value"})
     assert :ok = SourceRefProtection.validate_update(%{"ordinary" => "before"}, %{})
   end

@@ -368,6 +368,46 @@ test("task.status {all: true} aggregates slot states and task.history returns ta
   assert.equal(hist.task_usage.partial, undefined, "clean idle slots do not mark partial");
 });
 
+test("task.status {all: true} aggregates last_turn_outcome across slots", async (t) => {
+  const b = new Rig();
+  t.after(() => b.close());
+  const tasks = new Tasks(b.hub, () => null);
+  b.hub.setTasks(tasks);
+  tasks.attachHost("salix", async () => ({ seq: 10 }));
+
+  const lead = await tasks.handle("salix", {
+    method: "task.invite",
+    task: "cnv_outcomes",
+    slot: "lead",
+    start: { requester: "usr_alice", runtime: "claude", slot: "lead", is_primary: true },
+  });
+  const reviewer = await tasks.handle("salix", {
+    method: "task.invite",
+    task: "cnv_outcomes",
+    slot: "reviewer",
+    join: true,
+    start: { requester: "usr_alice", runtime: "claude", slot: "reviewer", is_primary: false },
+  });
+
+  // Lead completes normally, reviewer was never woken (null) -> aggregate "completed".
+  b.store.startTurnFor("t_lead_1", lead.session, "input", { profile: "cc", person: "usr_alice", thread: null });
+  b.store.endTurn("t_lead_1", "completed", null, "all_done", null);
+  const completedOnly = await tasks.handle("salix", { method: "task.status", task: "cnv_outcomes", all: true });
+  assert.equal(completedOnly.last_turn_outcome, "completed");
+
+  // Reviewer aborted -> aggregate "aborted".
+  b.store.startTurnFor("t_rev_1", reviewer.session, "input", { profile: "cc", person: "usr_alice", thread: null });
+  b.store.endTurn("t_rev_1", "aborted", "other: stopped", null, null);
+  const withAborted = await tasks.handle("salix", { method: "task.status", task: "cnv_outcomes", all: true });
+  assert.equal(withAborted.last_turn_outcome, "aborted");
+
+  // Reviewer failed -> aggregate "failed".
+  b.store.startTurnFor("t_rev_2", reviewer.session, "input", { profile: "cc", person: "usr_alice", thread: null });
+  b.store.endTurn("t_rev_2", "failed", "exited: boom", null, null);
+  const withFailed = await tasks.handle("salix", { method: "task.status", task: "cnv_outcomes", all: true });
+  assert.equal(withFailed.last_turn_outcome, "failed");
+});
+
 test("R1 regressions: task_usage null/unreadable safety, standing_unknown on error, and retired secondary session does not hijack primary", async (t) => {
   const b = new Rig();
   t.after(() => b.close());

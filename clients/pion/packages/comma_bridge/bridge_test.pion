@@ -57,6 +57,10 @@ fn cmd_name(c : comma_core::CoreCmd) -> String {
     comma_core::CoreCmd::RefreshTasks => "RefreshTasks"
     comma_core::CoreCmd::SelectWorkspace(_) => "SelectWorkspace"
     comma_core::CoreCmd::RefreshChat(c) => "RefreshChat:" + c
+    comma_core::CoreCmd::UploadGroupFileIn(_, _, _, _) => "UploadGroupFileIn"
+    comma_core::CoreCmd::SendAfterUploads(_, _, _) => "SendAfterUploads"
+    comma_core::CoreCmd::SetComposer(_, _) => "SetComposer"
+    comma_core::CoreCmd::Send(_) => "Send"
     _ => "other"
   }
 }

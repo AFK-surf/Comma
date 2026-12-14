@@ -197,12 +197,12 @@ fn home_card_ask_node(
     let t = ui::field(
       pill,
       field,
-      label=en_zh("Tell Comma…", "对 Comma 说点什么…"),
+      label=msg("home_reel_tell_comma"),
       placeholder_by=fn() {
         if sent_sig.get() {
-          en_zh("Sent to Comma, reply in chat", "已发给 Comma，回复在聊天里")
+          msg("home_reel_sent_to_comma")
         } else {
-          en_zh("Tell Comma…", "对 Comma 说点什么…")
+          msg("home_reel_tell_comma")
         }
       },
       min_lines=1,
@@ -231,7 +231,7 @@ fn home_card_ask_node(
       None => ()
     }
     let has_words = fn() { text_sig.get().trim(" ").to_string() != "" }
-    let _ = plain_button(pill, fn() { en_zh("Send to Comma", "发给 Comma") }, submit, fn(b : view::View) {
+    let _ = plain_button(pill, fn() { msg("home_review_send_to_comma") }, submit, fn(b : view::View) {
       let show_k = comma_ui::eased_by(b, has_words, 150.0, reel_ease_out)
       let _ = b
       .width(view::Live::Is(Some(comma_tokens::space_4xl)))
@@ -286,18 +286,31 @@ fn reel_peer_card_node(
     }
     let a_eased : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(signals::untracked(target_alpha)))
     p.reacts(target_alpha, fn(target : Double) -> Unit {
-      a_eased.v.go(p, target, reel_peer_alpha_ms, reel_ease_out)
+      if ui::reduced_motion() {
+        a_eased.v = comma_ui::Eased::new(target)
+      } else {
+        a_eased.v.go(p, target, reel_peer_alpha_ms, reel_ease_out)
+      }
     }, at_start=false)
     let _ = p
     .over(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .lies_along(view::Live::Is(view::Lies::Middle))
     .points(view::Live::Is(false))
-    let peer_k = fn() { a_eased.v.shown(p) * opening_alpha() }
-    let peer_bg = fn() { comma_ui::mix(card_bg(), peer_k(), 0x08080AFFL) }
-    let peer_ink_primary = fn() { comma_ui::mix(comma_ui::colors().text_primary, peer_k(), 0x08080AFFL) }
-    let peer_ink_secondary = fn() { comma_ui::mix(comma_ui::colors().text_secondary, peer_k(), 0x08080AFFL) }
-    let peer_badge_bg = fn() { comma_ui::mix(comma_ui::colors().bg_quaternary, peer_k(), 0x08080AFFL) }
+    // (`.comma-ig-reel-peer { opacity: 0.4 }`, 0.55 hovered: the whole card, its surface, words and shadow, at that
+    // opacity over the scrim, times its opening share; never the card's colors mixed toward the scrim's at full
+    // opacity, which leaves a solid dark card over Home while the scrim fades in or out)
+    let peer_k = fn() { if is_near() { a_eased.v.shown(p) * opening_alpha() } else { 0.0 } }
+    // (its words come once its ground is at least 0.3 over the scrim, whole by its resting 0.4: what is under it never
+    // seen through both, its words never over Home's)
+    let peer_words = fn() {
+      let k = peer_k()
+      let r = (k - 0.3) / (reel_peer_opacity - 0.3)
+      if r < 0.0 { 0.0 } else if r > 1.0 { 1.0 } else { r }
+    }
+    let peer_ink_primary = fn() { comma_ui::colors().text_primary }
+    let peer_ink_secondary = fn() { comma_ui::colors().text_secondary }
+    let peer_badge_bg = fn() { comma_ui::colors().bg_quaternary }
     // Electron `HomeReel.tsx:263` sets `tabIndex={-1}` on side peer cards so keyboard Tab never lands on off-screen peers.
     let _ = headless::button(p, title_of, fn(_v : view::View) { on_press() }, focusable=false, fn(card : view::View, _h : headless::Button) -> Unit {
       let _ = card
@@ -312,11 +325,11 @@ fn reel_peer_card_node(
       .points(view::Live::By(is_near))
       .offset(view::Live::By(fn() { (x_eased.v.shown(card), 0.0) }))
       .scale(view::Live::Is(reel_peer_scale))
-      .alpha(view::Live::By(fn() { if is_near() && opening_alpha() > 0.01 { 1.0 } else { 0.0 } }))
-      comma_ui::face(card, fn() { reel_card_radius }, peer_bg, shadow=fn() { reel_card_shadow })
+      .alpha(view::Live::By(peer_k))
+      comma_ui::face(card, fn() { reel_card_radius }, card_bg, shadow=fn() { reel_card_shadow })
       // Provenance row (32x32 circle glyph + source name)
       card.show(fn() { source_of() != "" }, at_once=true, fn(prov : view::View) -> Unit {
-        let _ = prov.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = prov.alpha(view::Live::By(peer_words)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
         let _ = prov.box(fn(g : view::View) -> Unit {
           let _ = g.width(view::Live::Is(Some(32.0))).height(view::Live::Is(Some(32.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
           comma_ui::face(g, fn() { comma_tokens::radius_full }, peer_badge_bg)
@@ -325,9 +338,10 @@ fn reel_peer_card_node(
         let _ = words_node(prov, source_of, comma_tokens::type_scale_text_sm, peer_ink_primary, weight=comma_tokens::weight_semibold, max_lines=1)
       })
       // Title (text-md semibold, 3 lines)
-      let _ = words_node(card, title_of, comma_tokens::type_scale_text_md, peer_ink_primary, weight=comma_tokens::weight_semibold, wrap=true, max_lines=3)
+      let _ = words_node(card, title_of, comma_tokens::type_scale_text_md, peer_ink_primary, weight=comma_tokens::weight_semibold, wrap=true, max_lines=3).alpha(view::Live::By(peer_words))
       // Summary (text-sm text-secondary)
       card.show(fn() { summary_of() != "" }, at_once=true, fn(sum_v : view::View) -> Unit {
+        let _ = sum_v.alpha(view::Live::By(peer_words))
         let _ = words_node(sum_v, summary_of, comma_tokens::type_scale_text_sm, peer_ink_secondary, wrap=true, max_lines=8)
       })
     })
@@ -605,16 +619,18 @@ pub fn home_reel_node(
           comma_ui::cause(fn() { peer_open_sig.set(true) })
         }
       })
-      let peer_e = comma_ui::eased_by(s, fn() { open() && peer_open_sig.get() }, reel_peer_open_ms, reel_ease_out)
+      // (the peers come in after the card (`reel_peer_open_delay_ms`, then `reel_peer_open_ms`) and leave with the scrim
+      // and the card (`reel_close_ms`), never after them)
+      let peer_e = comma_ui::opening(s, fn() { open() && peer_open_sig.get() }, reel_peer_open_ms, reel_close_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
 
       let _ = s
       .over(view::Live::Is(true))
       .modal(view::Live::Is(true))
-      .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=en_zh("Decisions", "待拍板")))))
+      .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("home_deck_decisions")))))
       let _ = s.focus_opens_first(takes=fn(_sd : view::Said) -> Bool { false })
 
       // Full-window dark scrim (click closes; distinct accessible name so top-right Close button stays unique)
-      let _ = headless::button(s, fn() { en_zh("Dismiss backdrop", "关闭背景") }, fn(_v : view::View) { shut() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+      let _ = headless::button(s, fn() { msg("home_reel_dismiss_backdrop") }, fn(_v : view::View) { shut() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
         let _ = c
         .over(view::Live::Is(true))
         .ground(view::Live::Is(reel_scrim_color))
@@ -691,7 +707,8 @@ pub fn home_reel_node(
               }
               0
             }
-            let peer_vis = comma_ui::eased_by(slot, fn() { open() && peer_open_sig.get() && peer_hold_id.get() != pid }, 120.0, reel_ease_out)
+            let peer_vis_on = fn() { open() && peer_open_sig.get() && peer_hold_id.get() != pid }
+            let peer_vis = comma_ui::eased_by(slot, peer_vis_on, 120.0, reel_ease_out)
             let _ = reel_peer_card_node(
               slot,
               item_fn,
@@ -700,7 +717,7 @@ pub fn home_reel_node(
               off_fn,
               fn() {
                 let b = peer_e.shown(slot)
-                let v = peer_vis.shown(slot)
+                let v = if ui::reduced_motion() { if peer_vis_on() { 1.0 } else { 0.0 } } else { peer_vis.shown(slot) }
                 if b < v { b } else { v }
               },
               fn() {
@@ -940,20 +957,29 @@ pub fn home_reel_node(
                         1.0 - u * u
                       }
                     } else {
-                      // Ordinary step (`homeDeckMotion.ts:191-197`): 1.0 -> 0.4 over [0, 0.5], 0.4 -> 0.0 over [0.5, 0.80],
-                      // reaching 0.0 right as the left peer card fades in underneath (`peer_hold_id` releases at 0.80).
-                      if g < 0.5 {
-                        1.0 - (1.0 - reel_peer_opacity) * (g / 0.5)
-                      } else if g < 0.80 {
-                        reel_peer_opacity * (1.0 - (g - 0.5) / 0.30)
-                      } else {
-                        0.0
-                      }
+                      // (an ordinary step fades the card as one group: `group_alpha` below)
+                      1.0
                     }
                   } else if enter_kind == 3 {
                     1.0
                   } else {
                     enter_fade.v.shown(holder)
+                  }
+                }))
+                // (Ordinary step (`homeDeckMotion.ts:191-197`): 1.0 -> 0.4 over [0, 0.5], 0.4 -> 0.0 over [0.5, 0.80],
+                // reaching 0.0 right as the left peer card fades in underneath (`peer_hold_id` releases at 0.80). The card
+                // slides over Home's words under the scrim, so it fades as one group, CSS `opacity` on the card: its words
+                // never thinner than its ground over Home's)
+                .group_alpha(view::Live::By(fn() {
+                  let g = holder.going()
+                  if !has_item || ui::reduced_motion() || !(g > 0.0) || motion_kind.v == 2 {
+                    1.0
+                  } else if g < 0.5 {
+                    1.0 - (1.0 - reel_peer_opacity) * (g / 0.5)
+                  } else if g < 0.80 {
+                    reel_peer_opacity * (1.0 - (g - 0.5) / 0.30)
+                  } else {
+                    0.0
                   }
                 }))
                 .clips(view::Live::Is(true))
@@ -1112,8 +1138,8 @@ pub fn home_reel_node(
                   })
                 })
               }
-              arrow_btn(-1, fn() { en_zh("Previous", "上一条") }, "ChevronLeftSmallIcon", fn() { pos_of() > 0 })
-              arrow_btn(1, fn() { en_zh("Next", "下一条") }, "ChevronRightSmallIcon", fn() { pos_of() + 1 < items_memo().length() })
+              arrow_btn(-1, fn() { msg("home_reel_previous") }, "ChevronLeftSmallIcon", fn() { pos_of() > 0 })
+              arrow_btn(1, fn() { msg("home_reel_next") }, "ChevronRightSmallIcon", fn() { pos_of() + 1 < items_memo().length() })
             })
           })
 
@@ -1177,9 +1203,19 @@ pub fn home_reel_node(
       // Top-right corner controls: Refresh (left of Close) + Close (`home-reel.css:466-546`, `#7408` `1eda98eda7`).
       // Uses `headless::button` directly with `focus_ring(None)` so pointer clicks never show a system/accent ring;
       // keyboard focus (`focus_shown()`) draws a thin white ring (`1.5px rgb(255 255 255 / 0.5)`) + `0.1` white wash.
+      // Where the window's buttons are the app's to draw (Windows, Linux without a system title bar), they sit in the
+      // window bar's top row, and the host takes the maximize button's place for Snap Layouts whatever covers it: the
+      // controls go under that row (`window_bar_height + space-xs`) so neither ever lies on a window button.
       let _ = s.box(fn(tools : view::View) -> Unit {
         let _ = tools
         .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_xl), Some(comma_tokens::space_xl), None))
+        .offset(view::Live::By(fn() {
+          if ui::window_keys_own_now() {
+            (0.0, comma_app_state::window_bar_height + comma_tokens::space_xs - comma_tokens::space_xl)
+          } else {
+            (0.0, 0.0)
+          }
+        }))
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .gap(view::Live::Is(comma_tokens::space_xs))
@@ -1215,7 +1251,7 @@ pub fn home_reel_node(
           })
           let _ = comma_ui::icon_node(b, ic("ReloadIcon"), 20.0, fn() { 0xFFFFFFE6L })
         })
-        let _ = headless::button(tools, fn() { en_zh("Close", "关闭") }, fn(_v : view::View) { shut() }, fn(b : view::View, _h : headless::Button) -> Unit {
+        let _ = headless::button(tools, fn() { msg("common_close") }, fn(_v : view::View) { shut() }, fn(b : view::View, _h : headless::Button) -> Unit {
           let _ = b
           .width(view::Live::Is(Some(40.0)))
           .height(view::Live::Is(Some(40.0)))

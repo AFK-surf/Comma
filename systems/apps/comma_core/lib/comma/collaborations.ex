@@ -598,6 +598,159 @@ defmodule Comma.Collaborations do
     end
   end
 
+  @router_list_limit 50
+
+  @doc """
+  The Tasks together of `user_id` as the Router of their own Workspace Group
+  `group_id` may know them: those they host from that Workspace and those they
+  were invited to or are a member of in the same domain (`list/3`), newest
+  first, at most #{@router_list_limit}. Metadata only — ids, role, membership,
+  status, how many people and when — never a title or anything said in it: a
+  title may be the first line of a forwarded message. Anyone but the
+  Workspace's owner, or a Group of no active Workspace, gets `[]`.
+  """
+  def router_list(group_id, user_id)
+      when is_binary(group_id) and group_id != "" and is_binary(user_id) and user_id != "" do
+    case Repo.get_by(Workspace,
+           salix_group_id: group_id,
+           owner_user_id: user_id,
+           status: "active"
+         ) do
+      %Workspace{} = workspace ->
+        domain =
+          case workspace do
+            %Workspace{kind: "team", org_id: org_id} when is_binary(org_id) -> {:org, org_id}
+            _ -> :personal
+          end
+
+        (hosted_router_entries(workspace.id, user_id) ++
+           member_router_entries(user_id, domain))
+        |> Enum.sort_by(&{&1["started_at"] || 0, &1["conversation_id"]}, :desc)
+        |> Enum.uniq_by(&{&1["group_id"], &1["conversation_id"]})
+        |> Enum.take(@router_list_limit)
+        |> put_router_task_status()
+
+      _ ->
+        []
+    end
+  end
+
+  def router_list(_group_id, _user_id), do: []
+
+  # The host is never a row: each Task they host is its seats' conversation.
+  defp hosted_router_entries(workspace_id, user_id) do
+    from(c in TaskCollaborator,
+      where: c.host_user_id == ^user_id and c.workspace_id == ^workspace_id,
+      group_by: [c.group_id, c.conversation_id],
+      select: %{
+        group_id: c.group_id,
+        conversation_id: c.conversation_id,
+        started_at: min(c.inserted_at),
+        seated: filter(count(c.id), c.status in @seated)
+      },
+      order_by: [desc: min(c.inserted_at)],
+      limit: @router_list_limit
+    )
+    |> Repo.all()
+    |> Enum.map(fn row ->
+      %{
+        "conversation_id" => row.conversation_id,
+        "group_id" => row.group_id,
+        "role" => "host",
+        "member_count" => row.seated,
+        "started_at" => unix(row.started_at)
+      }
+    end)
+  end
+
+  # Its own seat rows only, with each Task's seated count in one more read:
+  # no titles, names or member lists (`list/3` builds those for its window).
+  # A closed Task's unanswered invite is dropped with the status read in
+  # `put_router_task_status/1`.
+  defp member_router_entries(user_id, domain) do
+    rows =
+      from(c in TaskCollaborator,
+        join: w in Workspace,
+        on: w.id == c.workspace_id and w.status == "active",
+        where: c.user_id == ^user_id and c.status in @seated,
+        order_by: [desc: c.inserted_at, desc: c.id],
+        limit: @router_list_limit,
+        select: %{
+          group_id: c.group_id,
+          conversation_id: c.conversation_id,
+          status: c.status,
+          inserted_at: c.inserted_at
+        }
+      )
+      |> then(fn base ->
+        case domain do
+          {:org, org_id} -> where(base, [_c, w], w.kind == "team" and w.org_id == ^org_id)
+          :personal -> where(base, [_c, w], w.kind != "team")
+        end
+      end)
+      |> Repo.all()
+
+    counts = seated_counts(Enum.map(rows, & &1.conversation_id))
+
+    Enum.map(rows, fn row ->
+      %{
+        "conversation_id" => row.conversation_id,
+        "group_id" => row.group_id,
+        "role" => "member",
+        "membership" => row.status,
+        "member_count" => Map.get(counts, row.conversation_id, 0),
+        "started_at" => unix(row.inserted_at)
+      }
+    end)
+  end
+
+  defp seated_counts([]), do: %{}
+
+  defp seated_counts(conversation_ids) do
+    from(c in TaskCollaborator,
+      where: c.conversation_id in ^Enum.uniq(conversation_ids) and c.status in @seated,
+      group_by: c.conversation_id,
+      select: {c.conversation_id, count(c.id)}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
+
+  # Each Task's own status (running, completed, ...), in one read; a Task the
+  # read misses keeps no status rather than failing the list. An unanswered
+  # invite to a closed Task leaves the list, as in `list/3`.
+  defp put_router_task_status([]), do: []
+
+  defp put_router_task_status(entries) do
+    group_ids = entries |> Enum.map(& &1["group_id"]) |> Enum.uniq()
+    conversation_ids = Enum.map(entries, & &1["conversation_id"])
+
+    statuses =
+      case Comma.Salix.Client.list_groups_conversations(
+             %{},
+             group_ids,
+             kind: "agent_task",
+             archive: "include",
+             limit: length(conversation_ids),
+             conversation_ids: conversation_ids
+           ) do
+        {:ok, %{"data" => conversations}} when is_list(conversations) ->
+          Map.new(conversations, &{{&1["group_id"], &1["conversation_id"]}, &1["status"]})
+
+        _ ->
+          %{}
+      end
+
+    entries
+    |> Enum.map(fn entry ->
+      case statuses[{entry["group_id"], entry["conversation_id"]}] do
+        status when is_binary(status) -> Map.put(entry, "status", status)
+        _ -> entry
+      end
+    end)
+    |> Enum.reject(&(&1["membership"] == "invited" and &1["status"] in @closed_invite_statuses))
+  end
+
   defp resolve_list_domain(user, session, opts) do
     case Keyword.get(opts, :workspace_id) do
       ws_id when is_binary(ws_id) and ws_id != "" ->
@@ -793,18 +946,24 @@ defmodule Comma.Collaborations do
         end
       end)
 
-    rows =
+    {rows, statuses} =
       case status do
         "active" ->
-          domain_scoped
-          |> where([c, _w], c.status == "active")
-          |> Repo.all()
+          rows =
+            domain_scoped
+            |> where([c, _w], c.status == "active")
+            |> Repo.all()
+
+          {rows, fetch_task_statuses(rows)}
 
         "invited" ->
-          domain_scoped
-          |> where([c, _w], c.status == "invited")
-          |> Repo.all()
-          |> filter_open_invites()
+          rows =
+            domain_scoped
+            |> where([c, _w], c.status == "invited")
+            |> Repo.all()
+
+          statuses = fetch_task_statuses(rows)
+          {reject_closed_invites(rows, statuses), statuses}
 
         _all ->
           active_rows =
@@ -816,61 +975,59 @@ defmodule Comma.Collaborations do
             domain_scoped
             |> where([c, _w], c.status == "invited")
             |> Repo.all()
-            |> filter_open_invites()
 
-          (active_rows ++ invited_rows)
-          |> Enum.sort_by(&{DateTime.to_unix(&1.inserted_at, :microsecond), &1.id}, :desc)
-          |> Enum.take(100)
+          statuses = fetch_task_statuses(active_rows ++ invited_rows)
+          invited_rows = reject_closed_invites(invited_rows, statuses)
+
+          rows =
+            (active_rows ++ invited_rows)
+            |> Enum.sort_by(&{DateTime.to_unix(&1.inserted_at, :microsecond), &1.id}, :desc)
+            |> Enum.take(100)
+
+          {rows, statuses}
       end
 
-    list_view(rows)
+    list_view(rows, statuses)
+  end
+
+  # Each Task's own status in one batch read; a missing or failed read returns
+  # an empty map rather than failing the list.
+  defp fetch_task_statuses([]), do: %{}
+
+  defp fetch_task_statuses(rows) do
+    group_ids = rows |> Enum.map(& &1.group_id) |> Enum.uniq()
+    conversation_ids = rows |> Enum.map(& &1.conversation_id) |> Enum.uniq()
+
+    case Comma.Salix.Client.list_groups_conversations(
+           %{},
+           group_ids,
+           kind: "agent_task",
+           archive: "include",
+           limit: length(conversation_ids),
+           conversation_ids: conversation_ids
+         ) do
+      {:ok, %{"data" => conversations}} when is_list(conversations) ->
+        Map.new(conversations, &{{&1["group_id"], &1["conversation_id"]}, &1["status"]})
+
+      _ ->
+        %{}
+    end
   end
 
   # An unanswered invite whose Task was cancelled, archived or deleted stays out
   # of the invitee's list; already-active members keep their Task history.
-  defp filter_open_invites([]), do: []
+  defp reject_closed_invites(rows, statuses) when map_size(statuses) == 0, do: rows
 
-  defp filter_open_invites(rows) do
-    invited = Enum.filter(rows, &(&1.status == "invited"))
-
-    if invited == [] do
-      rows
-    else
-      group_ids = invited |> Enum.map(& &1.group_id) |> Enum.uniq()
-      conversation_ids = invited |> Enum.map(& &1.conversation_id) |> Enum.uniq()
-
-      case Comma.Salix.Client.list_groups_conversations(
-             %{},
-             group_ids,
-             kind: "agent_task",
-             archive: "include",
-             limit: length(conversation_ids),
-             conversation_ids: conversation_ids
-           ) do
-        {:ok, %{"data" => conversations}} when is_list(conversations) ->
-          closed =
-            conversations
-            |> Enum.filter(&(&1["status"] in @closed_invite_statuses))
-            |> MapSet.new(&{&1["group_id"], &1["conversation_id"]})
-
-          if MapSet.size(closed) == 0 do
-            rows
-          else
-            Enum.reject(rows, fn row ->
-              row.status == "invited" and
-                MapSet.member?(closed, {row.group_id, row.conversation_id})
-            end)
-          end
-
-        _ ->
-          rows
-      end
-    end
+  defp reject_closed_invites(rows, statuses) do
+    Enum.reject(rows, fn row ->
+      row.status == "invited" and
+        statuses[{row.group_id, row.conversation_id}] in @closed_invite_statuses
+    end)
   end
 
-  defp list_view([]), do: []
+  defp list_view([], _statuses), do: []
 
-  defp list_view(rows) do
+  defp list_view(rows, statuses) do
     others =
       from(c in TaskCollaborator,
         where:
@@ -888,7 +1045,7 @@ defmodule Comma.Collaborations do
       )
 
     Enum.map(rows, fn row ->
-      %{
+      entry = %{
         "id" => row.id,
         "status" => row.status,
         "title" => row.title,
@@ -906,6 +1063,11 @@ defmodule Comma.Collaborations do
         "member_count" => others |> Map.get(row.conversation_id, []) |> length(),
         "invited_at" => unix(row.inserted_at)
       }
+
+      case statuses[{row.group_id, row.conversation_id}] do
+        task_status when is_binary(task_status) -> Map.put(entry, "task_status", task_status)
+        _ -> entry
+      end
     end)
   end
 
@@ -1164,21 +1326,22 @@ defmodule Comma.Collaborations do
   @doc false
   def broadcast_changed(user_id), do: changed(user_id)
 
-  @doc "Notifies users with unanswered invites to `conversation_id` that their invite list changed."
-  def notify_invited_changed(conversation_id) when is_binary(conversation_id) do
+  @doc "Notifies invited and active members of `conversation_id` that their collaborations list changed."
+  def notify_participants_changed(conversation_id) when is_binary(conversation_id) do
     from(c in TaskCollaborator,
       where:
-        c.conversation_id == ^conversation_id and c.status == "invited" and
+        c.conversation_id == ^conversation_id and c.status in @seated and
           not is_nil(c.user_id),
       select: c.user_id
     )
     |> Repo.all()
+    |> Enum.uniq()
     |> Enum.each(&changed/1)
 
     :ok
   end
 
-  def notify_invited_changed(_conversation_id), do: :ok
+  def notify_participants_changed(_conversation_id), do: :ok
 
   defp changed(nil), do: :ok
 

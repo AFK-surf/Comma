@@ -18,56 +18,11 @@ Salix Admin › Slack commands manages per-App aliases (name, description, usage
 - Outcomes: before update (nothing sent), known rejection, unknown or unverified (Slack may have applied it, including [internal and fatal errors](https://docs.slack.dev/reference/methods/apps.manifest.update/)). Reload and retry pending or failed attempts.
 - Never edit the manifest concurrently in Slack: the Manifest API overwrites unconditionally. Duplicate names in a workspace route to the most recently installed App. Remove aliases and confirm sync before retiring a Connect; deletion does not uninstall the App.
 
-## Triage collaboration
+## Group triage
 
-Triage batches input for its Worker (`VerifiedKernel.Proactive` checks recipient route, intake, double-freshness commit, and 3-attempt stale completion). The Worker owns research, context suggestions, and participation; `station_task.list` (`agent_private` read) lets it defer (`already_handled`) to active same-thread `still.fail` sessions or track blocked ones without leaking private chat text.
-Use Router-authorized reads for other channels and linked threads before any decision, including silence.
-A reply, preview, or promise does not prove correctness or resolution; correct consequential errors with reliable evidence and stay silent when a complete answer needs no addition.
-Check useful next actions without auditing every exchange or duplicating owned investigations. Unaddressed messages default to silence unless verified workspace facts warrant a reply.
-For silence, the Worker records `already_handled`, `no_useful_addition`, or `insufficient_evidence` as its `reason_code`; an unread material source is `insufficient_evidence`, and code records assessments without automatic retries.
-
-After investigation, a help request for unresolved work must include an explicit `agent_owned` follow-up through `internal.triage.complete`.
-Set and cite `follow_up_ref` to update an active follow-up. Identity, interval, and Schedule stay unchanged.
-Reuse needs the same project, target, generation, and current source evidence. Invalid reuse creates nothing. Citations cannot merge goals.
-Rechecks reuse their receipt's entry. Only independent goals use `follow_up_action=create`, with completion evidence and interval.
-Recheck active incidents after one hour, later for access or human availability. No new evidence means no repeated public request.
-Only source-confirmed completion or cancellation resolves a follow-up. An open issue alone does not authorize reminders.
-`TriageProductRuntime.supersede_follow_ups/3` accepts operator-selected duplicates and current snapshots of at most 20 entries in one Project, Agent, and target.
-It keeps payloads, the selected Schedule, and admitted work. Other entries become `superseded`, not resolved. Their old wakes admit no work.
-Router stays silent. Do not restore Worker-return/Router-polish.
-
-Group `triage_worker` owns Worker selection for intake and configuration.
-Triage administrators with project-management permission select an available ordinary Worker in the same Swarm. That Worker can also do other tasks.
-Empty selection pauses intake. Intake cannot create or replace Workers. Existing assignments keep their Worker.
-Only Triage configures assignment. Agents shows the `Used by Triage` badge and links to Triage on archive confirmation.
-Each change audits first (actor, request, previous Worker, revision), then confirms; stale forms fail instead of overwriting.
-Selection freezes with input; accepted assignments and Tasks keep their Worker. Archived or unavailable Workers stop new intake (`triage_worker_unavailable`) with no automatic fallback.
-Configuration filters at most 20 Agents per page and reads at most two runtime statuses (manual pagination, no polling).
-Archiving the selected Worker requires current-revision confirmation, stops new intake, leaves existing Tasks running, and follows the ordinary Agent archive contract.
-Ordinary intake runs a calibrated Stage-1 gate (`SalixIM.Ports.TriageIntakeGate`, `comma.triage-intake-gate.v1`) via `SalixAgent.Decide` (Jev, `settlement: "record"`): high-confidence ambient chatter settles as silence (no Task, no CMFT Router wake, no external write); anything actionable, below threshold, or unconfigured fails open to Worker assignment (`comma.triage-worker-assignment.v1`, or CMFT Router handoff on CMFT `full` swarms), which sends no reply or reaction and keeps no context.
-
-Task creation rechecks current project, Router, Worker, and source authority.
-The decision and Task target is the newest batch message in the source.
-It skips a newer batch message only if the mirror marks it deleted. If all are deleted, the run is `skipped_source_deleted`.
-Otherwise intake stops with `triage_source_target_unavailable`: no Worker, model request, or replacement target.
-The event cutoff stays fixed. Freshness keeps timestamp and version for all frozen messages, including uncited ones.
-For newly materialized ordinary domain-assigned intake, new messages do not stop Task creation. The Worker reads the current target thread before it decides.
-Historical decisions, scheduled effects, and public results stop on unseen non-self messages after the cutoff.
-Edits or deletions of frozen messages, incomplete reads, and authority changes stop intake and public effects.
-Owner decision: receipts and the reader rewrite `Bearer <value>` in text and filenames to `[Bearer-credential withheld]` before hashing.
-Spans with another credential, memory, and other credentials reject. ClickHouse rows and old receipts keep raw text.
-Unmarked immutable obligations keep the strict cutoff and their stored source authority.
+Group triage serves Slack, Feishu, Lark, and Telegram through `SalixIM.GroupTriage` (`SalixIM.GroupTriage.Slack` for Slack, `SalixIM.GroupTriage.LarkSuite` for Feishu/Lark, `SalixIM.GroupTriage.Telegram` for Telegram). The older Slack-only triage engine, its Worker selection, and its `triage_follow_up` schedules are retired; see [DOMAIN_CONCEPTS.md](../architecture/DOMAIN_CONCEPTS.md) for the unified group-triage contract.
 
 See [Conversation log consumption](../salix/conversation-owner-actor.md#conversation-log-consumption) for terminal Worker command escalation, retry, and recovery.
-
-Batch details read at most two Tasks and 20 committed Messages each, with current administrator and project access checks.
-Manual refresh replaces previews even on failure. Previews show the latest submitted Worker decision and silence classification.
-Task metadata supplies unconfirmed-delivery warnings. Successful completion removes them.
-Submission or completion proves neither source resolution nor public delivery.
-New-input suppression does not prove replacement work. Verify the later Task's source reads and result separately.
-
-Pre-Worker batch tests do not prove answer quality, delivery, continuation, duplicate ingress, restart, stale results, or provider failure.
-Owner decision: drain releases pre-transport runs ([see](../../tla/salix/README.md)).
 
 ## Slack history and search
 
@@ -102,4 +57,4 @@ An Agent follows its role's platform model unless it has a choice. An empty allo
 
 Diagnose product admission, then execution, then provider delivery, using the encrypted archive ([Observability](../observability.md), [Release operations](../release-operations.md)). Compute node: `bft compute-node status --json`; the Host's `agent-vmm` contract covers inspect, diagnose, logs, operations, VM actions, repair, update, and cleanup. Local VMM health proves no heartbeat, admission, or completed work.
 VM start and stop use one stable request ID; an untyped transport failure is unknown, so retry only that ID; an interrupted result needs a VM inspection first. A daemon install returns `agent_vmm_administrator_update_required` and the runner never runs `sudo`. After update, recovery moves forward; the old binary is not a rollback target.
-Slack group triage is off by default. Run `SalixIM.Release.slack_group_triage/3` on a serving node via `bin/comma rpc` + `IO.inspect(..., limit: :infinity)` (see `@doc`).
+Group triage serves Slack, Feishu, Lark and Telegram unconditionally through `SalixIM.GroupTriage`.

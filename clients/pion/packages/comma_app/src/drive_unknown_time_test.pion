@@ -26,8 +26,8 @@ fn dut_drawn_exact(t : ui::Tester, words : String) -> Bool {
 test "drive preview: a file whose time is not known shows no date; one whose time is known shows it" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   let files = m.files.get().copy()
-  files.push(comma_app_state::DriveFile::{ id: "p-nt", space: "s-smoke", path: [], name: "no-time.md", folder: false, size: 2048L, modified_ms: 0L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "" })
-  files.push(comma_app_state::DriveFile::{ id: "p-kt", space: "s-smoke", path: [], name: "known-time.md", folder: false, size: 2048L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "" })
+  files.push(comma_app_state::DriveFile::{ id: "p-nt", space: "s-smoke", path: [], name: "no-time.md", folder: false, size: 2048L, modified_ms: 0L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" })
+  files.push(comma_app_state::DriveFile::{ id: "p-kt", space: "s-smoke", path: [], name: "known-time.md", folder: false, size: 2048L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" })
   m.act(comma_app_state::AppAction::DriveLoaded(m.drive_spaces.get(), files))
   let t = page(m, w=1440.0, h=900.0)
   t.run_for(400.0)

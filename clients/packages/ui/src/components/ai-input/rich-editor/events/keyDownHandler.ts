@@ -1,9 +1,12 @@
 import type { KeyboardEvent, KeyboardEventHandler } from "react";
 import { consumeWebKitImeConfirmation, isImeKeyEvent } from "../../../utils";
+import { getOrderedListNewlineEdit } from "../../orderedList";
 import {
+  deletePlainRange,
   isSelectionAtToken,
   placeCaretAfterToken,
   placeCaretBefore,
+  readRichSelectionRange,
   snapCaretPastTrailingTokenSpacer,
   stepArrowAcrossTokenSpacer,
 } from "../dom/caret";
@@ -12,6 +15,7 @@ import {
   insertTextAtSelection,
   removeTokenAndCollapseWhitespace,
 } from "../dom/editing";
+import { readEditorSnapshot } from "../dom/readEditor";
 import { closestTokenElement, findTokenElement } from "../tokens/tokenElement";
 import type { EditorEventContext } from "./editorEventContext";
 import { handleMenuKeyDown } from "./menuKeyDown";
@@ -42,6 +46,7 @@ export function createKeyDownHandler(
     commitEditor,
     disabled,
     editMenu: { openEditContextMenu },
+    effectiveMaxLength,
     immutable,
     onSubmitRequest,
     readOnly,
@@ -52,6 +57,7 @@ export function createKeyDownHandler(
       lastCompositionEndAtRef,
       setActiveTokenId,
       suppressedKeyUpRef,
+      tokenMapRef,
       triggerRangeRef,
     },
     tooltip: { hideTokenTooltip },
@@ -210,8 +216,33 @@ export function createKeyDownHandler(
       event.preventDefault();
       suppressedKeyUpRef.current = event.key;
       snapCaretPastTrailingTokenSpacer(editor);
-      insertTextAtSelection("\n");
-      commitEditor();
+      const snapshot = readEditorSnapshot(editor, tokenMapRef.current);
+      const selection = readRichSelectionRange(editor, tokenMapRef.current);
+      const edit = selection
+        ? getOrderedListNewlineEdit(
+            snapshot.richValue.plainText,
+            selection.start,
+            selection.end
+          )
+        : null;
+      if (edit?.kind === "continue") {
+        const nextLength =
+          snapshot.richValue.plainText.length -
+          (selection!.end - selection!.start) +
+          edit.insertText.length;
+        if (effectiveMaxLength === undefined || nextLength <= effectiveMaxLength) {
+          insertTextAtSelection(edit.insertText);
+        } else {
+          insertTextAtSelection("\n");
+        }
+        commitEditor();
+      } else if (edit?.kind === "exit") {
+        deletePlainRange(editor, tokenMapRef.current, edit.deleteStart, edit.deleteEnd);
+        commitEditor(false);
+      } else {
+        insertTextAtSelection("\n");
+        commitEditor();
+      }
       return;
     }
     if (consumeWebKitImeConfirmation(lastCompositionEndAtRef)) {

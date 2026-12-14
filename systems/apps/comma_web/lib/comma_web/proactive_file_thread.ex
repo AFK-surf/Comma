@@ -38,14 +38,14 @@ defmodule CommaWeb.ProactiveFileThread do
   def fetch(request, user, session, workspace_id, deadline) do
     input = String.trim(request.input_text)
 
-    load = fn -> read(user, session, workspace_id, request.anchor, deadline) end
+    load = fn stop -> read(user, session, workspace_id, request.anchor, deadline, stop) end
 
     case bounded(deadline, load) do
       {[_ | _] = turns, at} when input != "" or at == :undated ->
         {:ok, turns}
 
       {turns, at} when input == "" ->
-        if is_integer(at) and (SystemsClock.system_time(:millisecond) - at) in 0..900_000,
+        if is_integer(at) and (SystemsClock.system_time(:millisecond) - at) in -30_000..900_000,
           do: {:ok, turns},
           else: {:error, "no_peer_turn"}
 
@@ -61,10 +61,12 @@ defmodule CommaWeb.ProactiveFileThread do
   end
 
   defp bounded(deadline, fun) do
-    stop = min(now() + 180, deadline - 180)
+    current = now()
+    remaining = deadline - current
+    stop = min(current + div(remaining, 2), deadline - 180)
 
-    if stop > now() do
-      task = TaskSupervisor.async_nolink(__MODULE__.Tasks, fun)
+    if stop > current do
+      task = TaskSupervisor.async_nolink(__MODULE__.Tasks, fn -> fun.(stop) end)
 
       case SystemsClock.yield(task, max(stop - now(), 0)) ||
              SystemsRuntime.Task.shutdown(task, :brutal_kill) do
@@ -76,17 +78,17 @@ defmodule CommaWeb.ProactiveFileThread do
     :exit, _ -> nil
   end
 
-  defp read(user, session, id, anchor, deadline) do
+  defp read(user, session, id, anchor, deadline, stop) do
     with {:ok, workspace} <- Comma.Workspaces.authorize(user, session, id),
          c = %{workspace: workspace, workspace_id: id, owner_id: user["id"]},
          ports = ProactiveTr.ports(c),
-         {:ok, scope} <- Drafts.scope(c, ports),
+         {:ok, scope} <- Drafts.scope_for(c, ports, anchor["type"]),
          {:ok, root} <- Drafts.root_for(scope, anchor) do
       key = {scope.owner_id, id, root.root_key, root.subject}
       binding = binding(scope, root)
 
       Server.call(__MODULE__, {:get, key, binding}, :infinity) ||
-        load(key, binding, scope, root, ports, deadline)
+        load(key, binding, scope, root, ports, deadline, stop)
     else
       _ -> nil
     end
@@ -99,11 +101,13 @@ defmodule CommaWeb.ProactiveFileThread do
      grant.identity["connection_id"], grant.identity["consent_revision"]}
   end
 
-  defp load(key, binding, scope, root, ports, deadline) do
+  defp load(key, binding, scope, root, ports, deadline, stop) do
+    read_scope = Map.merge(scope, %{read_deadline: max(stop - 50, now()), read_retry: false})
+
     with true <- deadline - now() >= 220,
          {:ok, %{"complete" => true} = read} <-
-           ProactiveAnchorRead.read(scope, root, :file, ports),
-         {:ok, fresh} <- Drafts.scope(scope, ports),
+           ProactiveAnchorRead.read(read_scope, root, :file, ports),
+         {:ok, fresh} <- Drafts.scope_for(scope, ports, root.anchor_type),
          %{subject: subject} when subject == root.subject <- fresh.grants[root.anchor_type],
          ^binding <- binding(fresh, root) do
       value = recent(read["messages"], [root.subject | read["owner_ids"]])

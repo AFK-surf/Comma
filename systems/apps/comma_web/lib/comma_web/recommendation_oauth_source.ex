@@ -24,7 +24,7 @@ defmodule CommaWeb.RecommendationOAuthSource do
          {:ok, binding} <- OAuthBindings.get(group, source["connectionId"]),
          true <- binding["provider"] == provider and binding["alias"] == provider,
          {:ok, %{"TOKEN" => token}} <-
-           Salix.Bindings.MCPCredentials.resolve(%{
+           Salix.Bindings.MCPCredentials.resolve_internal(%{
              "tenant_id" => tenant,
              "group_id" => group,
              "oauth_binding_refs" => %{
@@ -214,7 +214,8 @@ defmodule CommaWeb.RecommendationOAuthSource do
 
   def read_member(workspace, user_id, %{"appId" => provider} = source, deadline)
       when provider in @member_toolkits do
-    with {:ok, identity} <-
+    with {:ok, disabled_caps} <- check_lark_routine_policy(workspace, provider, ["routine"]),
+         {:ok, identity} <-
            CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source),
          {:ok, token} <- member_token(workspace, identity, provider),
          # Each request ends by the source deadline, so a slow one cannot
@@ -230,6 +231,7 @@ defmodule CommaWeb.RecommendationOAuthSource do
              source
              |> Map.put("salix_tenant_id", workspace["salix_tenant_id"])
              |> Map.put("salix_token_fingerprint", slack_token_fingerprint(token))
+             |> Map.put("disabled_personal_im_capabilities", disabled_caps)
            ),
          {:ok, ^identity} <-
            CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source) do
@@ -290,27 +292,41 @@ defmodule CommaWeb.RecommendationOAuthSource do
 
             fetch = fn -> request(kind, token, {:get, url, []}) end
 
-            if Keyword.get(opts, :retry, true),
-              do: RecommendationMemberRead.request(deadline, fetch),
-              else: RecommendationMemberRead.within(deadline, fetch)
+            RecommendationMemberRead.call(deadline, fetch, Keyword.get(opts, :retry, true))
           end
       end
     end
   end
 
   @doc "Checks the member and reads one IM object with the same token and deadline."
-  def member_lark_get(workspace, user_id, %{"appId" => provider} = source, expected, path, params)
+  def member_lark_get(
+        workspace,
+        user_id,
+        %{"appId" => provider} = source,
+        expected,
+        path,
+        params,
+        opts \\ []
+      )
       when provider in ~w(feishu lark) do
-    deadline = RecommendationMemberRead.deadline()
+    deadline = Keyword.get(opts, :deadline) || RecommendationMemberRead.deadline()
+    retry? = Keyword.get(opts, :retry, true)
     resolve = fn -> CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source) end
 
-    with {:ok, identity} <- resolve.(),
+    required_caps = lark_get_required_capabilities(path)
+
+    with {:ok, _disabled} <- check_lark_routine_policy(workspace, provider, required_caps),
+         {:ok, identity} <- resolve.(),
          :ok <- verify_expected_subject(identity, {:ok, expected}),
          {:ok, token} <- member_token(workspace, identity, provider) do
-      get = fn path, params ->
-        RecommendationMemberRead.request(deadline, fn ->
-          request(provider, token, {:get, lark_url(provider, path), [params: params]})
-        end)
+      get = fn req_path, req_params ->
+        RecommendationMemberRead.call(
+          deadline,
+          fn ->
+            request(provider, token, {:get, lark_url(provider, req_path), [params: req_params]})
+          end,
+          retry?
+        )
       end
 
       me = identity["provider_user_id"]
@@ -344,14 +360,18 @@ defmodule CommaWeb.RecommendationOAuthSource do
            CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source),
          :ok <- verify_expected_subject(identity, expected_subject),
          {:ok, token} <- member_token(workspace, identity, "linear") do
-      RecommendationMemberRead.request(deadline, fn ->
-        request(
-          "linear",
-          token,
-          {:post, "https://api.linear.app/graphql",
-           [json: %{"query" => query, "variables" => variables}]}
-        )
-      end)
+      RecommendationMemberRead.call(
+        deadline,
+        fn ->
+          request(
+            "linear",
+            token,
+            {:post, "https://api.linear.app/graphql",
+             [json: %{"query" => query, "variables" => variables}]}
+          )
+        end,
+        Keyword.get(opts, :retry, true)
+      )
     end
   end
 
@@ -663,7 +683,9 @@ defmodule CommaWeb.RecommendationOAuthSource do
         deadline
       )
       when provider in ~w(feishu lark) do
-    with {:ok, identity} <-
+    with {:ok, _disabled} <-
+           check_lark_routine_policy(workspace, provider, ["routine", "im_read"]),
+         {:ok, identity} <-
            CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source),
          {:ok, token} <- member_token(workspace, identity, provider),
          {:ok, own, subject} <-
@@ -727,10 +749,50 @@ defmodule CommaWeb.RecommendationOAuthSource do
 
   defp slack_token_fingerprint(_other), do: nil
 
+  defp check_lark_routine_policy(
+         %{"kind" => "team", "org_id" => org_id},
+         provider,
+         required_caps
+       )
+       when provider in ~w(feishu lark) and is_binary(org_id) and org_id != "" do
+    case Comma.PersonalIM.fetch_org_policy("team", org_id) do
+      {:ok, %{disabled_personal_im_capabilities: disabled}} ->
+        if Enum.any?(required_caps, &(&1 in disabled)),
+          do: {:error, :capability_disabled_by_org_policy},
+          else: {:ok, disabled}
+
+      {:error, :org_policy_unavailable} ->
+        {:error, :org_policy_unavailable}
+    end
+  end
+
+  defp check_lark_routine_policy(_workspace, _provider, _required_caps), do: {:ok, []}
+
+  defp lark_get_required_capabilities(path) when is_binary(path) do
+    normalized_path =
+      if String.starts_with?(path, "/open-apis/"),
+        do: path,
+        else: "/open-apis/" <> String.trim_leading(path, "/")
+
+    case SalixStore.OAuth.EgressPolicy.path_capability("GET", normalized_path) do
+      cap when is_binary(cap) -> Enum.uniq(["routine", cap])
+      _ -> ["routine"]
+    end
+  end
+
+  defp lark_get_required_capabilities(_path), do: ["routine"]
+
   defp member_token(workspace, identity, provider) do
-    case Salix.Bindings.MCPCredentials.resolve(%{
+    owner =
+      case workspace["owner_user_id"] do
+        id when is_binary(id) and id != "" -> SalixAgent.Principal.encode!({:comma_user, id})
+        _ -> nil
+      end
+
+    case Salix.Bindings.MCPCredentials.resolve_internal(%{
            "tenant_id" => workspace["salix_tenant_id"],
            "group_id" => workspace["default_group_id"],
+           "owner" => owner,
            "oauth_binding_refs" => %{
              "TOKEN" => %{
                "binding_id" => identity["binding_id"],
@@ -886,14 +948,15 @@ defmodule CommaWeb.RecommendationOAuthSource do
     end)
   end
 
-  defp member_request(provider, http, identity, _source) when provider in ~w(feishu lark) do
+  defp member_request(provider, http, identity, source) when provider in ~w(feishu lark) do
     CommaWeb.RecommendationLarkMemberSource.read(
       provider,
       fn method, path, options ->
         http.(provider, {method, lark_url(provider, path), options})
       end,
       SystemsClock.utc_now(),
-      identity
+      identity,
+      disabled_capabilities: source["disabled_personal_im_capabilities"] || []
     )
   end
 

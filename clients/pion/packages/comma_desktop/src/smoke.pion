@@ -68,26 +68,34 @@ fn stub_get(w : World, url : String, path : String) -> String {
   }
 }
 
-// The server's connections of cnv_2's Tasks' list stream (`GET /__stub/conns`): (its number, the wall ms it closed,
-// 0 open).
-fn stub_conns(w : World, url : String) -> Array[(Int64, Int64)] {
+// The server's connections of cnv_2's Tasks' list stream (`GET /__stub/conns`) with the server's own clock as it
+// answered: (now, [(its number, the server's ms it closed, 0 open)]), both on the server's one monotonic clock, never
+// compared with this process's.
+fn stub_conns_at(w : World, url : String) -> (Int64, Array[(Int64, Int64)]) {
   let out : Array[(Int64, Int64)] = []
+  let mut now = 0L
   match json::parse(stub_get(w, url, "/__stub/conns")) {
-    Ok(v) =>
-    match v.get_array("conns") {
-      Some(xs) => {
-        for x in xs {
-          out.push((x.get_i64("id").unwrap_or(0L), x.get_i64("close_ms").unwrap_or(0L)))
+    Ok(v) => {
+      now = v.get_i64("now_ms").unwrap_or(0L)
+      match v.get_array("conns") {
+        Some(xs) => {
+          for x in xs {
+            out.push((x.get_i64("id").unwrap_or(0L), x.get_i64("close_ms").unwrap_or(0L)))
+          }
         }
+        None => ()
       }
-      None => ()
     }
     Err(_) => ()
   }
-  out
+  (now, out)
 }
 
-// Each of `ids` closed on the server, its close's wall ms less `at`, in the order of `ids`: None while one is open or
+fn stub_conns(w : World, url : String) -> Array[(Int64, Int64)] {
+  stub_conns_at(w, url).1
+}
+
+// Each of `ids` closed on the server, its close's server ms less `at` (the server's), in the order of `ids`: None while one is open or
 // not listed.
 fn reset_closes(conns : Array[(Int64, Int64)], ids : Array[Int64], at : Int64) -> Option[Array[Int64]] {
   let out : Array[Int64] = []
@@ -270,6 +278,7 @@ pub fn smoke(w : World, url : String) -> Int {
   let mut read_conn = -1L
   let mut closed_chat_at = 0L
   let mut cancel_at_wall = 0L
+  let mut cancel_at_stub = 0L
   let mut cancel_ms = -1L
   let mut task_events = 0L
   // (the connections open just before the reset: each must close with the session)
@@ -548,7 +557,8 @@ pub fn smoke(w : World, url : String) -> Int {
           // (the app reset: a window beside the main one open, the session signed out and revoked, the cache let go;
           // the closed Task's connection still open on the server just before, timed from the reset itself)
           let _ = book.show("document:" + NOTES, "notes.md")
-          let conns = stub_conns(w, url)
+          let (stub_now, conns) = stub_conns_at(w, url)
+          cancel_at_stub = stub_now
           held_before_reset = conn_open(conns, read_conn)
           for c in conns {
             if c.1 == 0L {
@@ -575,7 +585,7 @@ pub fn smoke(w : World, url : String) -> Int {
         // (every connection open before the reset closed on the server, each one's close timed from the reset; polled
         // for a second while one is still open or not listed)
         while clock_now_ms(w) - cancel_at_wall < 1000L {
-          match reset_closes(stub_conns(w, url), reset_conns, cancel_at_wall) {
+          match reset_closes(stub_conns(w, url), reset_conns, cancel_at_stub) {
             Some(ds) => {
               reset_ends = ds
               break

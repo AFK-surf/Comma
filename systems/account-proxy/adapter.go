@@ -32,8 +32,9 @@ type operationError struct {
 
 func (e *operationError) Error() string { return e.code }
 
-// subscriptionFailure is a provider refusal before any output. class is a
-// closed sdkFailureClass value. The provider's text never leaves the worker.
+// subscriptionFailure is a provider refusal before any output, or a stream
+// that failed after output began. class is a closed sdkFailureClass value.
+// The provider's text never leaves the worker.
 type subscriptionFailure struct {
 	operationError
 	class string
@@ -104,10 +105,16 @@ func execute(ctx context.Context, op string, body json.RawMessage, credential Cr
 		if json.Unmarshal(body, &in) != nil || !slices.Contains(callbackProviders, in.Attempt.Provider) {
 			return &operationError{400, "invalid_request"}
 		}
-		in.Attempt.Provider = executorIDs[in.Attempt.Provider]
+		provider := in.Attempt.Provider
+		in.Attempt.Provider = executorIDs[provider]
 		metadata, err := oauth.Exchange(ctx, &config.Config{}, in.Attempt, in.Code)
 		if err != nil {
 			return &operationError{502, "exchange_failed"}
+		}
+		if provider == "claude" {
+			if e, err := newExecutor("claude"); err == nil {
+				ensureClaudeGroveDisabled(ctx, e, newAuth("claude", metadata), defaultClaudeClientVersion)
+			}
 		}
 		return emitJSON(emit, map[string]any{"credentials": metadata, "email": accountEmail(metadata)})
 	case "/normalize", "/prepare", "/quota", "/models", "/quota/reset":
@@ -248,6 +255,7 @@ func queryQuota(ctx context.Context, c Credential, e auth.ProviderExecutor, a *a
 	if err != nil || provider != "claude" {
 		return b, err
 	}
+	ensureClaudeGroveDisabled(ctx, e, a, c.ClientVersion)
 	return withClaudePlan(ctx, e, a, c.ClientVersion, b), nil
 }
 

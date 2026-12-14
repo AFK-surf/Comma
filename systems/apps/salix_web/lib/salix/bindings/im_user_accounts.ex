@@ -30,14 +30,20 @@ defmodule Salix.Bindings.IMUserAccounts do
 
   Under the CFT organization's strict Swarm governance (the Group's
   `strict_governance`, `SalixAgent.SwarmGovernance`) only a current lead's
-  sign-in exists, for every read (`SwarmGovernance.lead_binding?/2`: who owns
-  or connected it, never its open_id, which belongs to the OAuth app), and it
-  serves every read the Swarm takes, whoever asks: the lead's people read
-  with the lead's account. A member's own sign-in still needs its owner. The
-  list reads the Group on each call, and a token is checked again by
-  `SalixAgent.OAuthCredentials`, so a sign-in of a person who is no longer the
-  lead stops working once the CFT sync writes the new lead, without its token
-  being revoked. A Group that cannot be read lists nothing.
+  sign-in exists, for every non-personal-IM read (`SwarmGovernance.lead_binding?/2`:
+  who owns or connected it, never its open_id, which belongs to the OAuth app),
+  and it serves every non-personal-IM read the Swarm takes (including the 4
+  legacy CFT IM reads on bot connects), whoever asks: the lead's people read
+  with the lead's account. A member's own sign-in still needs its owner.
+  Personal IM reads (`"personal_im" => true`, used on `<provider>-member`
+  connects and for the 9 newly opened personal IM user reads) unconditionally
+  require an owned binding matching the acting person inside a sole-owner
+  Workspace (`sole_owner_user_id`), forbidding multi-member Swarms, shared
+  accounts, `member_calendar`, and cross-person borrowing even under strict
+  Swarm governance. The list reads the Group on each call, and a token is
+  checked again by `SalixAgent.OAuthCredentials`, so a sign-in of a person who
+  is no longer the lead stops working once the CFT sync writes the new lead,
+  without its token being revoked. A Group that cannot be read lists nothing.
 
   A token resolves only for an account `list/3` gives the same read
   (`access_token/5`), so naming another person's alias does not get past it.
@@ -62,10 +68,24 @@ defmodule Salix.Bindings.IMUserAccounts do
         with {:ok, binding} <- privacy_binding(provider, group_id, acting),
              do: {:ok, binding |> List.wrap() |> Enum.map(&account/1)}
       else
+        sole_owner_principal =
+          if field(acting, "personal_im") == true,
+            do: lookup_sole_workspace_owner_principal(group_id),
+            else: nil
+
+        require_dir_email? = require_directory_email_match?(group_id)
+
         {
           :ok,
           for %{"provider" => ^provider} = binding <- OAuthBindings.list(group_id),
-              visible?(provider, binding, acting, governed? != :any),
+              visible?(
+                provider,
+                binding,
+                acting,
+                governed? != :any,
+                sole_owner_principal,
+                require_dir_email?
+              ),
               governed? == :any or governed?.(binding) do
             account(binding)
           end
@@ -117,10 +137,21 @@ defmodule Salix.Bindings.IMUserAccounts do
   """
   @spec acts_for_owner?(map(), map()) :: boolean()
   def acts_for_owner?(binding, acting) do
-    person = OAuthCredentials.origin_person(field(acting, "trusted_origin"))
+    person = acting_person(acting)
 
     present?(binding["owner"]) and is_binary(person) and
       (OAuthCredentials.usable_by?(binding, person) or own_bot_user?(person, binding, acting))
+  end
+
+  defp acting_person(acting) do
+    case field(acting, "tool_context") do
+      ctx when is_map(ctx) ->
+        OAuthCredentials.acting_for(ctx) ||
+          OAuthCredentials.origin_person(field(acting, "trusted_origin"))
+
+      _ ->
+        OAuthCredentials.origin_person(field(acting, "trusted_origin"))
+    end
   end
 
   defp own_bot_user?(person, binding, acting) do
@@ -144,22 +175,32 @@ defmodule Salix.Bindings.IMUserAccounts do
   @spec member_connect?(String.t(), String.t()) :: boolean()
   def member_connect?(provider, group_id) do
     alias_name = member_alias(provider)
+    require_dir_email? = require_directory_email_match?(group_id)
 
     privacy?(group_id) == false and
       Enum.any?(OAuthBindings.list(group_id), fn binding ->
         binding["provider"] == provider and binding["alias"] == alias_name and
-          binding["enabled"] != false and organization_app_grant?(binding["connection_id"])
+          binding["enabled"] != false and
+          organization_app_grant?(binding["connection_id"], require_dir_email?)
       end)
   end
 
-  defp organization_app_grant?(connection_id) when is_binary(connection_id) do
-    match?(
-      {:ok, %{"app_source" => %{"kind" => "tenant_oauth_app"}}},
-      SalixStore.OAuth.get(connection_id)
-    )
+  defp organization_app_grant?(connection_id, require_dir_email?) when is_binary(connection_id) do
+    case SalixStore.OAuth.get(connection_id) do
+      {:ok,
+       %{
+         "app_source" => %{"kind" => "tenant_oauth_app"},
+         "comma_member" => %{"user_id" => uid, "workspace_id" => wid}
+       } = conn}
+      when is_binary(uid) and uid != "" and is_binary(wid) and wid != "" ->
+        not require_dir_email? or conn["verification_method"] == "device_directory_email"
+
+      _ ->
+        false
+    end
   end
 
-  defp organization_app_grant?(_connection_id), do: false
+  defp organization_app_grant?(_connection_id, _require_dir_email?), do: false
 
   # The options the token resolves with: none for an account `list/3` gives
   # the read; in a `privacy` Group, the one binding read for the person,
@@ -222,18 +263,86 @@ defmodule Salix.Bindings.IMUserAccounts do
   end
 
   # Whose reads may see `binding`, before strict governance keeps only a
-  # lead's: a member's own sign-in only its owner's; another person's own
-  # sign-in only its owner's and a members' calendar read's (never the team
-  # calendar's), unless the Group is governed, where a lead's serves everyone;
-  # a sign-in with no owner every read's.
-  defp visible?(provider, binding, acting, governed?) do
-    cond do
-      binding["alias"] == member_alias(provider) -> acts_for_owner?(binding, acting)
-      not present?(binding["owner"]) -> true
-      governed? -> true
-      true -> acts_for_owner?(binding, acting) or field(acting, "member_calendar") == true
+  # lead's: personal IM reads (`personal_im: true`) unconditionally require an
+  # owned binding whose owner is the acting person AND a sole-owner Workspace
+  # matching that owner (multi-member Swarms/Collab, shared bindings,
+  # cross-person borrowing even under strict Swarm governance, and
+  # `member_calendar` are all refused); a member's own sign-in only its
+  # owner's; another person's own sign-in only its owner's and a members'
+  # calendar read's (never the team calendar's), unless the Group is governed,
+  # where a lead's serves everyone for non-personal-IM reads; a sign-in with no
+  # owner every non-personal-IM read's.
+  defp visible?(provider, binding, acting, governed?, sole_owner_principal, require_dir_email?) do
+    dir_email_ok? =
+      if require_dir_email? and binding["alias"] == member_alias(provider),
+        do: directory_email_verified?(binding["connection_id"]),
+        else: true
+
+    dir_email_ok? and
+      cond do
+        field(acting, "personal_im") == true ->
+          present?(binding["owner"]) and acts_for_owner?(binding, acting) and
+            is_binary(sole_owner_principal) and binding["owner"] == sole_owner_principal
+
+        binding["alias"] == member_alias(provider) ->
+          acts_for_owner?(binding, acting)
+
+        not present?(binding["owner"]) ->
+          true
+
+        governed? ->
+          true
+
+        true ->
+          acts_for_owner?(binding, acting) or field(acting, "member_calendar") == true
+      end
+  end
+
+  defp directory_email_verified?(connection_id) when is_binary(connection_id) do
+    case SalixStore.OAuth.get(connection_id) do
+      {:ok, %{"verification_method" => "device_directory_email"}} -> true
+      _ -> false
     end
   end
+
+  defp directory_email_verified?(_connection_id), do: false
+
+  # Checks once per `list/3` or `member_connect?/2` whether `group_id` belongs
+  # to a Team Workspace whose organization enforces `require_directory_email_match`.
+  # Fails closed (returns `true`) if the organization policy lookup fails.
+  @doc false
+  def require_directory_email_match?(group_id) when is_binary(group_id) and group_id != "" do
+    case SalixStore.OAuth.LarkSuite.OrgPolicy.for_group(group_id) do
+      {:ok, :not_team} -> false
+      {:ok, {:team, %{require_directory_email_match: true}}} -> true
+      {:ok, {:team, %{require_directory_email_match: false}}} -> false
+      {:error, :org_policy_unavailable} -> true
+    end
+  end
+
+  def require_directory_email_match?(_group_id), do: false
+
+  defp lookup_sole_workspace_owner_principal(group_id) when is_binary(group_id) do
+    workspaces = SystemsRuntime.get_env(:salix_agent, :workspaces_mod, :"Elixir.Comma.Workspaces")
+
+    if Code.ensure_loaded?(workspaces) and function_exported?(workspaces, :sole_owner_user_id, 1) do
+      case apply(workspaces, :sole_owner_user_id, [group_id]) do
+        {:ok, owner_user_id} when is_binary(owner_user_id) and owner_user_id != "" ->
+          SalixAgent.Principal.encode!({:comma_user, owner_user_id})
+
+        _ ->
+          nil
+      end
+    else
+      nil
+    end
+  rescue
+    _ -> nil
+  catch
+    _, _ -> nil
+  end
+
+  defp lookup_sole_workspace_owner_principal(_group_id), do: nil
 
   defp member_alias(provider), do: provider <> "-member"
 

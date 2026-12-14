@@ -1,7 +1,7 @@
-import { formatDate, formatList, formatNumber } from "@comma/i18n";
+import { formatDate } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { PROACTIVITY_MAX_AUTHORIZED_DOC_ROOTS } from "@comma/native-bridge";
-import { Dialog } from "@comma/ui/components/dialog";
+import { Button } from "@comma/ui/components/Button";
 import { HelpCircleIcon } from "@comma/ui/components/icons";
 import {
   LocalCliRuntimeIcon,
@@ -16,16 +16,15 @@ import {
 } from "@comma/ui/components/settings";
 import {
   SettingsAddButton,
+  settingsCompactButtonClassName,
   type SettingsPanelItem,
   type SettingsPanelSection,
 } from "@comma/ui/components/settings-panel";
 import { useCallback, useInsertionEffect, useRef, useState } from "react";
 import {
   mutedAppsByReturn,
-  verifiedPasteApps,
   withDocFolder,
   withExcludedApp,
-  withExcludedWindow,
   withoutExcludedApp,
   withoutExcludedWindow,
   withSensor,
@@ -59,7 +58,6 @@ export interface ProactivitySettingsCategoryParams {
   onUnmuteApp?: (bundleId: string) => void | Promise<void>;
   /** Asks macOS for Accessibility, as Comma Computer Use does. */
   onRequestAccessibility?: () => void;
-  onOpenFilesSettings?: () => void;
   /**
    * Shows the sample suggestion once on the desktop, over the preview's own
    * message box (`anchor`, in screen points). Without it the preview has no such button.
@@ -121,9 +119,7 @@ export function useProactivitySettingsCategory(
   const [picking, setPicking] = useState(false);
   // An app picked here shows its name before Main's names include it.
   const [pickedNames, setPickedNames] = useState<Readonly<Record<string, string>>>({});
-  // The Add window dialog's text while the dialog is open.
-  const [windowDraft, setWindowDraft] = useState<string>();
-  // A pause or resume on its way to Main.
+  // A resume on its way to Main.
   const [pausing, setPausing] = useState(false);
 
   const { value, runtime, supported, pending = false, failure, appNames = {} } = params;
@@ -156,14 +152,6 @@ export function useProactivitySettingsCategory(
       .catch(() => undefined)
       .finally(() => setPicking(false));
   }, [change, latest]);
-
-  const openWindowDialog = useCallback(() => setWindowDraft(""), []);
-  const closeWindowDialog = () => setWindowDraft(undefined);
-  const addWindow = () => {
-    if (!windowDraft?.trim()) return;
-    change((current) => withExcludedWindow(current, windowDraft));
-    setWindowDraft(undefined);
-  };
 
   const tryOnDesktop = useCallback(
     (kind: ProactiveFileCardPreviewKind, anchor?: ProactiveFileCardPreviewAnchor) =>
@@ -221,21 +209,9 @@ export function useProactivitySettingsCategory(
         : statusOf(runtime.sensorStatus)
       : undefined;
 
-  const figure = (count: number) => formatNumber(count, locale);
-  const pasteApps = verifiedPasteApps(runtime);
-
   const filesSection: SettingsPanelSection = {
     id: "proactivity.files",
     title: m.settings_proactivity_files(),
-    // Under the card: today's share of the daily suggestions.
-    ...(supported && runtime
-      ? {
-          description: m.settings_proactivity_today({
-            limit: figure(runtime.todayStats.dailyShowLimit),
-            shown: figure(runtime.todayStats.shownCount),
-          }),
-        }
-      : {}),
     items: [
       {
         id: "proactivity.files.sensor",
@@ -253,8 +229,13 @@ export function useProactivitySettingsCategory(
           type: "toggle",
           checked: sensorOn,
           disabled: locked,
-          onChange: (event) =>
-            change((current) => withSensor(current, event.target.checked)),
+          onChange: (event) => {
+            const checked = event.target.checked;
+            change((current) => withSensor(current, checked));
+            if (checked && latest.current.runtime?.pausedByUser) {
+              setPaused(false);
+            }
+          },
         },
         content: (
           <ProactiveFileCardPreview
@@ -280,128 +261,47 @@ export function useProactivitySettingsCategory(
           />
         ),
       },
-      // One press stops every suggestion, and the next brings them back,
-      // with every setting as it was. Only while suggestions are on.
-      ...(sensorOn && supported && params.onSetPaused
+      // Legacy paused state: offer Resume so the user is never stuck paused.
+      ...(sensorOn && supported && paused && params.onSetPaused
         ? [
             {
               id: "proactivity.files.pause",
-              title: paused
-                ? m.settings_proactivity_paused()
-                : m.settings_proactivity_pause(),
-              description: paused
-                ? m.settings_proactivity_paused_description()
-                : m.settings_proactivity_pause_description(),
+              title: m.settings_proactivity_paused(),
+              description: m.settings_proactivity_paused_description(),
               control: {
                 type: "button",
-                label: paused
-                  ? m.settings_proactivity_resume()
-                  : m.settings_proactivity_pause_button(),
+                label: m.settings_proactivity_resume(),
                 disabled: locked || pausing || !runtime,
-                onPress: () => setPaused(!paused),
+                onPress: () => setPaused(false),
               },
             } satisfies SettingsPanelItem,
           ]
         : []),
-      {
-        id: "proactivity.files.local",
-        title: m.settings_proactivity_local(),
-        description: m.settings_proactivity_local_description(),
-        control: {
-          type: "toggle",
-          checked: value?.fileLocalMatchEnabled ?? false,
-          disabled: locked || !sensorOn,
-          onChange: (event) =>
-            change((current) => ({
-              ...current,
-              fileLocalMatchEnabled: event.target.checked,
-            })),
-        },
-      },
-      {
-        id: "proactivity.files.cloud",
-        title: m.settings_proactivity_cloud(),
-        description: m.settings_proactivity_cloud_description(),
-        control: {
-          type: "toggle",
-          checked: value?.fileCloudRankEnabled ?? false,
-          disabled: locked || !sensorOn,
-          onChange: (event) =>
-            change((current) => ({
-              ...current,
-              fileCloudRankEnabled: event.target.checked,
-            })),
-        },
-      },
-      {
-        id: "proactivity.files.attach",
-        title: m.settings_proactivity_attach(),
-        description: pasteApps.length
-          ? m.settings_proactivity_attach_apps({
-              apps: formatList(pasteApps, locale, { type: "conjunction" }),
-            })
-          : m.settings_proactivity_attach_none(),
-      },
-      {
-        id: "proactivity.files.screen-sharing",
-        title: m.settings_proactivity_screen_sharing(),
-        description: m.settings_proactivity_screen_sharing_description(),
-      },
-    ],
-  };
-
-  // As on Settings › Permissions, a granted row shows a badge and a missing
-  // grant shows the button that asks for it; only without that button does
-  // the row say the grant is missing.
-  const accessibility: Partial<SettingsPanelItem> = !runtime
-    ? {}
-    : runtime.accessibilityGranted
-      ? { status: { label: m.settings_permission_granted(), color: "success" } }
-      : params.onRequestAccessibility
-        ? {
-            control: {
-              type: "button",
-              label: m.settings_proactivity_allow(),
-              disabled: locked,
-              onPress: () => latest.current.onRequestAccessibility?.(),
-            },
-          }
-        : { status: { label: m.settings_proactivity_not_allowed(), color: "warning" } };
-
-  const permissionsSection: SettingsPanelSection = {
-    id: "proactivity.permissions",
-    title: m.settings_proactivity_permissions(),
-    items: [
-      {
-        id: "proactivity.permissions.accessibility",
-        title: m.settings_proactivity_accessibility(),
-        description: m.settings_proactivity_accessibility_description(),
-        ...accessibility,
-      },
-      {
-        id: "proactivity.permissions.files",
-        title: m.settings_proactivity_files_folders(),
-        description: m.settings_proactivity_files_folders_description(),
-        ...(params.onOpenFilesSettings && {
-          control: {
-            type: "button" as const,
-            label: m.settings_permission_open_settings(),
-            onPress: () => latest.current.onOpenFilesSettings?.(),
-          },
-        }),
-      },
-      {
-        id: "proactivity.permissions.recent-files",
-        title: m.settings_proactivity_recent_files(),
-        description: m.settings_proactivity_recent_files_description(),
-        status: { label: m.settings_proactivity_not_needed(), color: "gray" },
-      },
-      {
-        id: "proactivity.permissions.screen",
-        title: m.settings_proactivity_screen(),
-        description: m.settings_proactivity_screen_description(),
-        status: { label: m.settings_proactivity_not_needed(), color: "gray" },
-      },
+      // Only surface Accessibility inline when it is missing.
+      ...(supported && runtime && !runtime.accessibilityGranted
+        ? [
+            {
+              id: "proactivity.permissions.accessibility",
+              title: m.settings_proactivity_accessibility(),
+              description: m.settings_proactivity_accessibility_description(),
+              ...(params.onRequestAccessibility
+                ? {
+                    control: {
+                      type: "button" as const,
+                      label: m.settings_proactivity_allow(),
+                      disabled: locked,
+                      onPress: () => latest.current.onRequestAccessibility?.(),
+                    },
+                  }
+                : {
+                    status: {
+                      label: m.settings_proactivity_not_allowed(),
+                      color: "warning" as const,
+                    },
+                  }),
+            } satisfies SettingsPanelItem,
+          ]
+        : []),
     ],
   };
 
@@ -509,73 +409,57 @@ export function useProactivitySettingsCategory(
     value?.blockedWindowPatterns ?? [],
     (pattern) => pattern
   );
-  const windowsSection: SettingsPanelSection = {
-    id: "proactivity.excluded-windows",
-    title: m.settings_proactivity_excluded_windows(),
-    description: m.settings_proactivity_excluded_windows_always(),
-    titleAction: (
-      <SettingsAddButton
-        disabled={locked}
-        label={m.settings_proactivity_add_window()}
-        onPress={openWindowDialog}
-      />
-    ),
-    items: excludedWindows.length
-      ? excludedWindows.map((pattern) =>
-          removable(`proactivity.excluded-windows.${pattern}`, pattern, (current) =>
-            withoutExcludedWindow(current, pattern)
-          )
-        )
-      : [
-          {
-            id: "proactivity.excluded-windows.none",
-            density: "compact",
-            title: m.settings_proactivity_excluded_windows_none(),
-          },
-        ],
-  };
+  const windowsSection: SettingsPanelSection[] = excludedWindows.length
+    ? [
+        {
+          id: "proactivity.excluded-windows",
+          title: m.settings_proactivity_excluded_windows(),
+          items: excludedWindows.map((pattern) =>
+            removable(`proactivity.excluded-windows.${pattern}`, pattern, (current) =>
+              withoutExcludedWindow(current, pattern)
+            )
+          ),
+        },
+      ]
+    : [];
 
   const muted = unique(mutedAppsByReturn(runtime), (app) => app.bundleId);
-  const mutedSection: SettingsPanelSection = {
-    id: "proactivity.muted-apps",
-    title: m.settings_proactivity_muted_apps(),
-    description: m.settings_proactivity_muted_apps_rule(),
-    items: muted.length
-      ? muted.map(
-          (app): SettingsPanelItem => ({
-            id: `proactivity.muted-apps.${app.bundleId}`,
-            title: app.appName,
-            description: m.settings_proactivity_muted_until({
-              date: formatDate(app.mutedUntilMs, locale, {
-                month: "short",
-                day: "numeric",
+  const mutedSection: SettingsPanelSection[] = muted.length
+    ? [
+        {
+          id: "proactivity.muted-apps",
+          title: m.settings_proactivity_muted_apps(),
+          description: m.settings_proactivity_muted_apps_rule(),
+          items: muted.map(
+            (app): SettingsPanelItem => ({
+              id: `proactivity.muted-apps.${app.bundleId}`,
+              title: app.appName,
+              description: m.settings_proactivity_muted_until({
+                date: formatDate(app.mutedUntilMs, locale, {
+                  month: "short",
+                  day: "numeric",
+                }),
               }),
-            }),
-            density: "compact",
-            ...(params.onUnmuteApp
-              ? {
-                  control: {
-                    type: "button",
-                    tone: "quiet",
-                    label: m.settings_proactivity_unmute(),
-                    ariaLabel: m.settings_proactivity_unmute_named({
-                      name: app.appName,
-                    }),
-                    disabled: locked,
-                    onPress: () => void latest.current.onUnmuteApp?.(app.bundleId),
-                  },
-                }
-              : {}),
-          })
-        )
-      : [
-          {
-            id: "proactivity.muted-apps.none",
-            density: "compact",
-            title: m.settings_proactivity_muted_apps_none(),
-          },
-        ],
-  };
+              density: "compact",
+              ...(params.onUnmuteApp
+                ? {
+                    control: {
+                      type: "button",
+                      tone: "quiet",
+                      label: m.settings_proactivity_unmute(),
+                      ariaLabel: m.settings_proactivity_unmute_named({
+                        name: app.appName,
+                      }),
+                      disabled: locked,
+                      onPress: () => void latest.current.onUnmuteApp?.(app.bundleId),
+                    },
+                  }
+                : {}),
+            })
+          ),
+        },
+      ]
+    : [];
 
   // Default tool and working folder for Tasks run on this Mac. Individual tool switches
   // live under Settings → Devices → This Mac (`DeviceLocalCliSection`).
@@ -625,68 +509,72 @@ export function useProactivitySettingsCategory(
             runtime: localCliRuntimeName(choice.runtime),
           })
         : m.settings_proactivity_local_cli_choice_none();
+  const localCliEmpty = choiceLoaded && offered.length === 0 && !choice;
   const choiceItems: SettingsPanelItem[] =
     supported && localCli
-      ? [
-          {
-            id: "proactivity.local-cli.choice",
-            title: m.settings_proactivity_local_cli_default(),
-            ...(choiceDescription ? { description: choiceDescription } : {}),
-            ...(localCli.forgetFailed
-              ? { errorMessage: m.settings_proactivity_local_cli_save_failed() }
-              : {}),
-            control: {
-              type: "dropdown",
-              ariaLabel: m.settings_proactivity_local_cli_default(),
-              items: dropdownItems,
-              value: selectedTool,
-              placeholder: dropdownPlaceholder,
-              disabled: dropdownDisabled,
-              onChange: (id) => {
-                if (id === ASK_NEXT_RUN) {
-                  localCli.onClearChoice?.();
-                } else if (id !== current) {
-                  localCli.onChooseTool?.(id);
-                }
+      ? localCliEmpty
+        ? [
+            {
+              id: "proactivity.local-cli.manage",
+              title: m.settings_proactivity_local_cli_manage_title(),
+              description: m.settings_proactivity_local_cli_manage_description(),
+              ...(params.onOpenDevices
+                ? {
+                    control: {
+                      type: "button",
+                      tone: "quiet",
+                      label: m.settings_proactivity_local_cli_manage_action(),
+                      onPress: params.onOpenDevices,
+                    },
+                  }
+                : {}),
+            } satisfies SettingsPanelItem,
+          ]
+        : [
+            {
+              id: "proactivity.local-cli.choice",
+              title: m.settings_proactivity_local_cli_default(),
+              ...(choiceDescription ? { description: choiceDescription } : {}),
+              ...(localCli.forgetFailed
+                ? { errorMessage: m.settings_proactivity_local_cli_save_failed() }
+                : {}),
+              control: {
+                type: "dropdown",
+                ariaLabel: m.settings_proactivity_local_cli_default(),
+                items: dropdownItems,
+                value: selectedTool,
+                placeholder: dropdownPlaceholder,
+                disabled: dropdownDisabled,
+                onChange: (id) => {
+                  if (id === ASK_NEXT_RUN) {
+                    localCli.onClearChoice?.();
+                  } else if (id !== current) {
+                    localCli.onChooseTool?.(id);
+                  }
+                },
               },
-            },
-          } satisfies SettingsPanelItem,
-          ...(current && choice
-            ? [
-                {
-                  id: "proactivity.local-cli.folder",
-                  title: m.settings_proactivity_local_cli_folder(),
-                  description: shortFolder(choice.targetDir),
-                  ...(localCli.onChangeChoice
-                    ? {
-                        control: {
-                          type: "button",
-                          tone: "quiet",
-                          label: m.settings_proactivity_local_cli_choice_change(),
-                          ariaLabel: m.settings_proactivity_local_cli_folder_change(),
-                          onPress: localCli.onChangeChoice,
-                        },
-                      }
-                    : {}),
-                } satisfies SettingsPanelItem,
-              ]
-            : []),
-          {
-            id: "proactivity.local-cli.manage",
-            title: m.settings_proactivity_local_cli_manage_title(),
-            description: m.settings_proactivity_local_cli_manage_description(),
-            ...(params.onOpenDevices
-              ? {
-                  control: {
-                    type: "button",
-                    tone: "quiet",
-                    label: m.settings_proactivity_local_cli_manage_action(),
-                    onPress: params.onOpenDevices,
-                  },
-                }
-              : {}),
-          } satisfies SettingsPanelItem,
-        ]
+            } satisfies SettingsPanelItem,
+            ...(current && choice
+              ? [
+                  {
+                    id: "proactivity.local-cli.folder",
+                    title: m.settings_proactivity_local_cli_folder(),
+                    description: shortFolder(choice.targetDir),
+                    ...(localCli.onChangeChoice
+                      ? {
+                          control: {
+                            type: "button",
+                            tone: "quiet",
+                            label: m.settings_proactivity_local_cli_choice_change(),
+                            ariaLabel: m.settings_proactivity_local_cli_folder_change(),
+                            onPress: localCli.onChangeChoice,
+                          },
+                        }
+                      : {}),
+                  } satisfies SettingsPanelItem,
+                ]
+              : []),
+          ]
       : [];
 
   const localCliSection: SettingsPanelSection[] =
@@ -695,6 +583,20 @@ export function useProactivitySettingsCategory(
           {
             id: "proactivity.local-cli",
             title: m.settings_proactivity_local_cli(),
+            ...(!localCliEmpty && params.onOpenDevices
+              ? {
+                  titleAction: (
+                    <Button
+                      className={`${settingsCompactButtonClassName} -my-xxs`}
+                      hierarchy="secondary-gray"
+                      onPress={params.onOpenDevices}
+                      size="sm"
+                    >
+                      {m.settings_proactivity_local_cli_manage_action()}
+                    </Button>
+                  ),
+                }
+              : {}),
             items: choiceItems,
           },
         ]
@@ -732,39 +634,6 @@ export function useProactivitySettingsCategory(
           },
         ]
       : [];
-
-  const overlay =
-    windowDraft === undefined ? undefined : (
-      <Dialog
-        actions={[
-          {
-            label: m.settings_profile_cancel(),
-            hierarchy: "secondary-gray",
-            onPress: closeWindowDialog,
-          },
-          {
-            label: m.settings_proactivity_window_add(),
-            hierarchy: "primary",
-            disabled: locked || !windowDraft.trim(),
-            onPress: addWindow,
-          },
-        ]}
-        input={{
-          autoFocus: true,
-          label: m.settings_proactivity_window_field(),
-          onChange: (event) => setWindowDraft(event.target.value),
-          placeholder: m.settings_proactivity_window_placeholder(),
-          value: windowDraft,
-        }}
-        isDismissable
-        isOpen
-        onOpenChange={(open) => {
-          if (!open) closeWindowDialog();
-        }}
-        title={m.settings_proactivity_window_title()}
-        variant="input"
-      />
-    );
 
   return {
     id: "proactivity",
@@ -804,15 +673,13 @@ export function useProactivitySettingsCategory(
       ...draftsSection,
       filesSection,
       ...localCliSection,
-      permissionsSection,
       ...(supported ? [docFolders] : []),
       appsSection,
-      windowsSection,
-      mutedSection,
+      ...windowsSection,
+      ...mutedSection,
     ].map((section) => ({
       ...section,
       items: section.items.map((item) => ({ ...item, wholeDescription: true })),
     })),
-    ...(overlay ? { overlay } : {}),
   };
 }

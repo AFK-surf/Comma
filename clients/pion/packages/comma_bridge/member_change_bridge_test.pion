@@ -1,0 +1,48 @@
+// A Task together's line for its people through the bridge (conversationChannel.ts `memberChangeOf`): the server's
+// `collaboration.member_changed` app event becomes the thread's member line (joined, left or removed, by user id);
+// another status, or another app event, draws none.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+fn member_event(id : String, status : String, user : String, event~ : String = "collaboration.member_changed") -> comma_protocol::SalixMessage {
+  let raw = "{\"message_id\":\"" + id + "\",\"seq\":5,\"kind\":\"app_event\",\"actor_type\":\"system\",\"created_at\":1720000300,\"content\":[],\"metadata\":{\"event_type\":\"" + event + "\",\"member\":{\"user_id\":\"" + user + "\",\"status\":\"" + status + "\"}}}"
+  match json::parse(raw) {
+    Ok(v) =>
+      match comma_protocol::decode_message(v, "$") {
+        Ok(m) => m
+        Err(e) => abort("decode: " + e.to_string())
+      }
+    Err(_) => abort("json")
+  }
+}
+
+test "P1 member change: `collaboration.member_changed` left/joined/removed reach the thread as its member line; another status none" {
+  let rows = [
+    comma_core::ChatRow::Message(member_event("m-left", "left", "u-kai")),
+    comma_core::ChatRow::Message(member_event("m-joined", "joined", "u-mia")),
+    comma_core::ChatRow::Message(member_event("m-removed", "removed", "u-ben")),
+    comma_core::ChatRow::Message(member_event("m-invited", "invited", "u-ada")),
+    comma_core::ChatRow::Message(member_event("m-other", "left", "u-kai", event="collaboration.renamed")),
+  ]
+  let view = comma_core::ChatView::{
+    conversation_id: "t-1", group_id: "g-1", title: "Launch", rows, composer: "", has_older: false, loading: false, loading_older: false,
+    live: true, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None,
+    reply_wait: comma_core::ReplyWait::NotAwaited,
+  }
+  let msgs = thread_of(Some(view))
+  let lines : Array[String] = []
+  for m in msgs {
+    for p in m.parts {
+      match p {
+        comma_app_state::Part::MemberChange(status, user) => lines.push(m.id + ":" + status + ":" + user)
+        _ => ()
+      }
+    }
+  }
+  debug_assert(lines == ["m-left:left:u-kai", "m-joined:joined:u-mia", "m-removed:removed:u-ben"], "the three lines, nothing else (old behavior: none): " + lines.join(","))
+  debug_assert(msgs.length() == 3, "an unknown status or another app event draws no row: \{msgs.length()}")
+  debug_assert(msgs[0].at_ms == 1720000300000L, "at its time")
+}

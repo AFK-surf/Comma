@@ -79,7 +79,7 @@ pub fn platform_now() -> comma_app_state::Platform {
   if client_platform_now() == "macos" { comma_app_state::Platform::MacOS } else { comma_app_state::Platform::Linux }
 }
 
-// A rail place, no Settings tab over it. (A named function, not a closure: with pionc 8831d5dd9b a closure's
+// A rail place, no Settings tab over it. (A named function, not a closure: with an earlier pionc a closure's
 // `Some((route, None))` comes back with the `None` read as `Some` of no tab.)
 fn place(n : comma_app_state::Nav) -> Option[(comma_app_state::Route, Option[comma_app_state::SettingsTab])] {
   let no_tab : Option[comma_app_state::SettingsTab] = None
@@ -168,6 +168,10 @@ pub fn resolve_web_route(pathname : String, hash : String, query_route~ : String
     Some(t) => return Some("/s/" + t)
     None => ()
   }
+  match comma_app_state::collab_guest_token(pathname, hash) {
+    Some(t) => return Some("/c/" + t)
+    None => ()
+  }
   let h = if hash.starts_with("#") { hash.slice(1, hash.length()) } else { hash }
   if h != "" {
     match comma_app_state::parse_web_route(h) {
@@ -202,6 +206,10 @@ pub enum ShellHash {
   DriveLocate(String, String)
   Plugins
   Apps
+  // `#/apps/:workspaceId/:appId` (switches to the workspace's Apps gallery for the named app)
+  AppSettings(String, String)
+  // `#/apps/:workspaceId/:appId/run[?version=N]` (runs the app in-app, optionally pinned to version)
+  AppRun(String, String, Option[Int64])
   People
   Settings(comma_app_state::SettingsTab)
 }
@@ -315,13 +323,36 @@ pub fn parse_shell_hash(hash : String) -> Option[ShellHash] {
   if head == "drive" && segs.length() == 1 {
     let space = web_query_param(query, "space")
     let file = web_query_param(query, "path")
-    return Some(if space != "" && file != "" { ShellHash::DriveLocate(space, file) } else { ShellHash::Drive })
+    // Match React `useDriveFileReveal`: locate requires explicit `space` and `path` (an optional `reveal` flag never overwrites `path`).
+    if space != "" && file != "" {
+      return Some(ShellHash::DriveLocate(space, file))
+    }
+    return Some(ShellHash::Drive)
   }
   if head == "plugins" && segs.length() == 1 {
     return Some(ShellHash::Plugins)
   }
-  if head == "apps" && segs.length() == 1 {
-    return Some(ShellHash::Apps)
+  if head == "apps" {
+    if segs.length() == 1 {
+      return Some(ShellHash::Apps)
+    }
+    if segs.length() == 3 && web_seg_ok(segs[1]) && web_seg_ok(segs[2]) {
+      return Some(ShellHash::AppSettings(segs[1], segs[2]))
+    }
+    if segs.length() == 4 && segs[3] == "run" && web_seg_ok(segs[1]) && web_seg_ok(segs[2]) {
+      let v_raw = web_query_param(query, "version")
+      let ver : Option[Int64] = if is_ascii_digits(v_raw) && v_raw.length() <= 9 {
+        let mut n = 0L
+        for i in 0..<v_raw.length() {
+          n = n * 10L + (v_raw.code_unit_at(i) - 48).to_int64()
+        }
+        if n > 0L { Some(n) } else { None }
+      } else {
+        None
+      }
+      return Some(ShellHash::AppRun(segs[1], segs[2], ver))
+    }
+    return None
   }
   if head == "people" && segs.length() == 1 {
     return Some(ShellHash::People)
@@ -343,6 +374,27 @@ fn format_web_route_hash(r : comma_app_state::WebRoute) -> String {
     comma_app_state::WebRoute::DocumentWindow(w, g, c, n) =>
       "#/documents/window?w=" + comma_protocol::enc(w) + "&g=" + comma_protocol::enc(g) + "&c=" + comma_protocol::enc(c) + "&n=" + comma_protocol::enc(n)
     comma_app_state::WebRoute::PublicShare(t) => "#/s/" + comma_protocol::enc(t)
+    comma_app_state::WebRoute::CollabGuest(t) => "#/c/" + comma_protocol::enc(t)
+    comma_app_state::WebRoute::TaskPanel(g, c, w, a) => {
+      let parts : Array[String] = []
+      if g != "" {
+        parts.push("group_id=" + comma_protocol::enc(g))
+      }
+      if c != "" {
+        parts.push("conversation_id=" + comma_protocol::enc(c))
+      }
+      if w != "" {
+        parts.push("workspace_id=" + comma_protocol::enc(w))
+      }
+      if a != "" {
+        parts.push("app_id=" + comma_protocol::enc(a))
+      }
+      if parts.length() == 0 {
+        "#/task-panel"
+      } else {
+        "#/task-panel?" + parts.join("&")
+      }
+    }
   }
 }
 
@@ -526,6 +578,24 @@ fn apply_shell_hash(b : comma_bridge::Bridge, target : ShellHash) -> Unit {
     ShellHash::Apps => {
       b.act(comma_app_state::AppAction::CloseSettings)
       b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+    }
+    ShellHash::AppSettings(ws, _app_id) => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      if ws != "" {
+        b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(ws)))
+      }
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+    }
+    ShellHash::AppRun(ws, app_id, ver) => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      if ws != "" {
+        b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(ws)))
+      }
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+      match ver {
+        Some(v) => b.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMiniAppCard(app_id, v, "", "", "")))
+        None => b.act(comma_app_state::AppAction::RunApp(Some(app_id)))
+      }
     }
     ShellHash::People => {
       b.act(comma_app_state::AppAction::CloseSettings)

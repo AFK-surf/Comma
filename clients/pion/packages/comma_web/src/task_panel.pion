@@ -1,0 +1,1330 @@
+// Standalone Telegram Mini App / embedded Task Panel (`/task-panel.html?...`), 1:1 aligned with React Web
+// (`clients/apps/web/src/task-panel.tsx`, `task-panel-view.tsx`, `TaskPanelApp.tsx`, `TaskPanelReport.tsx`).
+//
+// Runs inside the single `comma_web.wasm` bundle (zero duplicate Wasm size) when launched from `task-panel.html`
+// (or `#/task-panel?...`). Authenticates Telegram launches via `comma_core` `CoreCmd::LoginTelegram`
+// (`POST /v1/comma/auth/telegram-miniapp`), supports Mini App mode (`WebSlot::MiniAppSlot(app_id)`), and renders
+// the read-only Group Task list and Task detail/report views.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Parsed query parameters for `/task-panel.html?...`.
+#derive(Eq)
+pub struct TaskPanelTarget {
+  pub group_id : String
+  pub conversation_id : String
+  pub workspace_id : String
+  pub app_id : String
+  pub source : String
+}
+
+///|
+/// Parses `?group_id=&conversation_id=&workspace_id=&app_id=&source=` into a `TaskPanelTarget`.
+pub fn parse_task_panel_query(search : String) -> TaskPanelTarget {
+  let raw = search.trim(" ").to_string()
+  let q = if raw.starts_with("?") { raw.slice(1, raw.length()) } else { raw }
+  TaskPanelTarget::{
+    group_id: web_query_param(q, "group_id"),
+    conversation_id: web_query_param(q, "conversation_id"),
+    workspace_id: web_query_param(q, "workspace_id"),
+    app_id: web_query_param(q, "app_id"),
+    source: web_query_param(q, "source"),
+  }
+}
+
+///|
+/// Builds the full Comma Web URL for a Task (`/#/tasks/<ws>/<group>/<conv>`).
+pub fn comma_web_task_url(origin : String, workspace_id : String, group_id : String, conversation_id : String) -> String {
+  let mut base = origin.trim(" ").to_string()
+  while base.ends_with("/") {
+    base = base.slice(0, base.length() - 1)
+  }
+  let path = "/#/tasks/" + comma_protocol::enc(workspace_id) + "/" + comma_protocol::enc(group_id) + "/" + comma_protocol::enc(conversation_id)
+  if base == "" { path } else { base + path }
+}
+
+///|
+/// Authentication outcome for `/task-panel.html`, matching `task-panel.tsx` & `task-panel-view.tsx`.
+#derive(Eq)
+pub enum TaskPanelAuthOutcome {
+  TpAuthPending
+  TpAuthSignedIn
+  TpAuthBrowser
+  TpAuthAccountMismatch
+  TpAuthFailed
+}
+
+///|
+/// Maps Telegram `initData` presence and `comma_core::TelegramAuthStatus` to a `TaskPanelAuthOutcome`.
+pub fn resolve_telegram_auth_outcome(has_init_data : Bool, status : comma_core::TelegramAuthStatus) -> TaskPanelAuthOutcome {
+  if !has_init_data {
+    return TaskPanelAuthOutcome::TpAuthBrowser
+  }
+  match status {
+    comma_core::TelegramAuthStatus::TelegramNone | comma_core::TelegramAuthStatus::TelegramPending =>
+      TaskPanelAuthOutcome::TpAuthPending
+    comma_core::TelegramAuthStatus::TelegramSignedIn =>
+      TaskPanelAuthOutcome::TpAuthSignedIn
+    comma_core::TelegramAuthStatus::TelegramAccountMismatch =>
+      TaskPanelAuthOutcome::TpAuthAccountMismatch
+    comma_core::TelegramAuthStatus::TelegramFailed =>
+      TaskPanelAuthOutcome::TpAuthFailed
+  }
+}
+
+///|
+/// Filter buckets for the Task Panel list (`all`, `in_progress`, `needs_review`, `done`, `cancelled`, `loops`).
+#derive(Eq)
+pub enum TaskPanelFilter {
+  FilterAll
+  FilterInProgress
+  FilterNeedsReview
+  FilterDone
+  FilterCancelled
+  FilterLoops
+}
+
+pub let task_panel_filters : Array[TaskPanelFilter] = [
+  TaskPanelFilter::FilterAll,
+  TaskPanelFilter::FilterInProgress,
+  TaskPanelFilter::FilterNeedsReview,
+  TaskPanelFilter::FilterDone,
+  TaskPanelFilter::FilterCancelled,
+  TaskPanelFilter::FilterLoops,
+]
+
+///|
+/// Maps a conversation's status and optional loop state to its Task Panel filter bucket.
+pub fn task_panel_bucket(status : String, loop_state : String) -> TaskPanelFilter {
+  let ls = comma_protocol::ascii_lower(loop_state.trim(" ").to_string())
+  if ls == "active" || ls == "running" || ls == "paused" || ls == "scheduled" || ls == "stopped" {
+    return TaskPanelFilter::FilterLoops
+  }
+  let s = comma_protocol::ascii_lower(status.trim(" ").to_string())
+  if s == "needs_review" || s == "review" || s == "waiting_for_review" {
+    TaskPanelFilter::FilterNeedsReview
+  } else if s == "done" || s == "completed" || s == "closed" {
+    TaskPanelFilter::FilterDone
+  } else if s == "cancelled" || s == "canceled" || s == "failed" {
+    TaskPanelFilter::FilterCancelled
+  } else {
+    TaskPanelFilter::FilterInProgress
+  }
+}
+
+fn tp_strip_tok(s : String, tok : String, rep : String) -> String {
+  let parts : Array[String] = []
+  for p in s.split(tok) {
+    parts.push(p.to_string())
+  }
+  parts.join(rep)
+}
+
+///|
+/// Strips inline Markdown markers (`**`, `` ` ``, `#`) for a clean single-line progress summary.
+pub fn tp_plain_line(text : String) -> String {
+  let mut s = tp_strip_tok(text, "**", "")
+  s = tp_strip_tok(s, "`", "")
+  s = tp_strip_tok(s, "\n", " ")
+  s = s.trim(" ").to_string()
+  while s.starts_with("#") {
+    s = s.slice(1, s.length()).trim(" ").to_string()
+  }
+  s
+}
+
+///|
+/// Returns the localized status label for a Task status / loop state (never exposing raw enum strings).
+pub fn tp_status_label(status : String, loop_state : String) -> String {
+  match task_panel_bucket(status, loop_state) {
+    TaskPanelFilter::FilterInProgress => comma_app::msg("tasks_in_progress")
+    TaskPanelFilter::FilterNeedsReview => comma_app::msg("tasks_needs_review")
+    TaskPanelFilter::FilterDone => comma_app::msg("tasks_done")
+    TaskPanelFilter::FilterCancelled => comma_app::msg("tasks_cancelled")
+    TaskPanelFilter::FilterLoops => comma_app::msg("tasks_status_loops")
+    TaskPanelFilter::FilterAll => comma_app::msg("tasks_in_progress")
+  }
+}
+///|
+/// Splits a bold lead sentence (`**Conclusion** ...`) from the rest of a worker reply (`TaskPanelReport.tsx`).
+pub fn split_reply_lead(text : String) -> (Option[String], String) {
+  let trimmed = text.trim(" ").to_string()
+  if !trimmed.starts_with("**") {
+    return (None, trimmed)
+  }
+  let rest = trimmed.slice(2, trimmed.length())
+  let end_idx = rest.index_of("**")
+  if end_idx <= 0 {
+    return (None, trimmed)
+  }
+  let lead = rest.slice(0, end_idx).trim(" ").to_string()
+  if lead == "" || lead.contains("\n") {
+    return (None, trimmed)
+  }
+  let mut tail = rest.slice(end_idx + 2, rest.length()).trim(" ").to_string()
+  if tail.starts_with(".") {
+    tail = tail.slice(1, tail.length()).trim(" ").to_string()
+  }
+  (Some(lead), tail)
+}
+
+#derive(Eq)
+pub struct TaskPanelListItem {
+  pub id : String
+  pub title : String
+  pub status : String
+  pub updated_at : Int64
+  pub activity_status : String
+  pub loop_state : String
+}
+
+#derive(Eq)
+pub struct TaskPanelWorkerSession {
+  pub participant_id : String
+  pub label : String
+  pub model : String
+  pub state : String
+  pub status : String
+  pub is_primary : Bool
+}
+
+#derive(Eq)
+pub struct TaskPanelPreview {
+  pub id : String
+  pub group_id : String
+  pub title : String
+  pub status : String
+  pub updated_at : Int64
+  pub bound_worker_name : String
+  pub worker_sessions : Array[TaskPanelWorkerSession]
+  pub loop_state : String
+}
+
+#derive(Eq)
+pub struct TaskPanelMessage {
+  pub id : String
+  pub role : String
+  pub actor_role : String
+  pub participant_id : String
+  pub text : String
+  pub created_at : Int64
+}
+
+#derive(Eq)
+pub enum TaskPanelListState {
+  TpListLoading
+  TpListReady(Array[TaskPanelListItem], Bool, String, Bool, Bool)
+  TpListFailed
+}
+
+#derive(Eq)
+pub enum TaskPanelDetailState {
+  TpDetailLoading
+  TpDetailReady(TaskPanelPreview, Array[TaskPanelMessage])
+  TpDetailFailed
+}
+
+// --- JSON decoders ---
+
+fn tp_obj(v : json::Json) -> Option[json::Json] {
+  match v {
+    json::Json::Object(_) => Some(v)
+    _ => None
+  }
+}
+
+fn tp_str(o : json::Json, key : String) -> String {
+  match o.get(key) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn tp_bool(o : json::Json, key : String) -> Bool {
+  match o.get(key) {
+    Some(json::Json::Bool(b)) => b
+    _ => false
+  }
+}
+
+fn tp_int64(o : json::Json, key : String) -> Int64 {
+  match o.get(key) {
+    Some(json::Json::Int(n)) => n
+    Some(json::Json::Float(n)) => n.to_int64()
+    _ => 0L
+  }
+}
+
+fn tp_loop_state(o : json::Json) -> String {
+  match o.get("loop") {
+    Some(j) =>
+      match tp_obj(j) {
+        Some(lo) => tp_str(lo, "state")
+        None => ""
+      }
+    None => ""
+  }
+}
+
+///|
+/// Decodes `GET /v1/comma/groups/:group/conversations?limit=20[&cursor=...]`, filtering to `kind == "agent_task"`.
+pub fn decode_group_tasks_page(body : String) -> Option[(Array[TaskPanelListItem], Bool, String)] {
+  let v = match json::parse(body) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  let o = match tp_obj(v) {
+    Some(m) => m
+    None => return None
+  }
+  let items : Array[TaskPanelListItem] = []
+  match o.get("data") {
+    Some(json::Json::Array(arr)) => {
+      for item in arr {
+        match tp_obj(item) {
+          Some(co) => {
+            let kind = tp_str(co, "kind")
+            if kind == "" || kind == "agent_task" {
+              let id = tp_str(co, "id")
+              if id != "" {
+                items.push(TaskPanelListItem::{
+                  id,
+                  title: tp_str(co, "title"),
+                  status: tp_str(co, "status"),
+                  updated_at: tp_int64(co, "updated_at"),
+                  activity_status: {
+                    let a = tp_str(co, "activity_status")
+                    if a != "" { a } else { "idle" }
+                  },
+                  loop_state: tp_loop_state(co),
+                })
+              }
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    _ => return None
+  }
+  let has_more = tp_bool(o, "has_more")
+  let next_cursor = tp_str(o, "next_cursor")
+  Some((items, has_more && next_cursor != "", next_cursor))
+}
+
+///|
+/// Decodes `GET /v1/comma/groups/:group/conversations/:conv/preview?include_worker=true`.
+pub fn decode_task_preview(body : String) -> Option[TaskPanelPreview] {
+  let v = match json::parse(body) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  let root = match tp_obj(v) {
+    Some(m) => m
+    None => return None
+  }
+  let o = match root.get("conversation") {
+    Some(j) => tp_obj(j).unwrap_or(root)
+    None => root
+  }
+  let id = tp_str(o, "id")
+  if id == "" {
+    return None
+  }
+  let bound_worker_name = match o.get("bound_worker") {
+    Some(j) =>
+      match tp_obj(j) {
+        Some(bo) => tp_str(bo, "name")
+        None => ""
+      }
+    None => ""
+  }
+  let sessions : Array[TaskPanelWorkerSession] = []
+  match o.get("worker_sessions") {
+    Some(json::Json::Array(arr)) => {
+      for item in arr {
+        match tp_obj(item) {
+          Some(so) =>
+            sessions.push(TaskPanelWorkerSession::{
+              participant_id: tp_str(so, "participant_id"),
+              label: tp_str(so, "label"),
+              model: tp_str(so, "model"),
+              state: tp_str(so, "state"),
+              status: tp_str(so, "status"),
+              is_primary: tp_bool(so, "is_primary"),
+            })
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  Some(TaskPanelPreview::{
+    id,
+    group_id: tp_str(o, "group_id"),
+    title: tp_str(o, "title"),
+    status: tp_str(o, "status"),
+    updated_at: tp_int64(o, "updated_at"),
+    bound_worker_name,
+    worker_sessions: sessions,
+    loop_state: tp_loop_state(o),
+  })
+}
+
+///|
+/// Decodes `GET /v1/comma/groups/:group/conversations/:conv/messages?limit=20`.
+pub fn decode_task_messages(body : String) -> Array[TaskPanelMessage] {
+  let out : Array[TaskPanelMessage] = []
+  let v = match json::parse(body) {
+    Ok(j) => j
+    Err(_) => return out
+  }
+  let o = match tp_obj(v) {
+    Some(m) => m
+    None => return out
+  }
+  let arr_opt = match o.get("data") {
+    Some(json::Json::Array(a)) => Some(a)
+    _ =>
+      match o.get("messages") {
+        Some(json::Json::Array(a)) => Some(a)
+        _ => None
+      }
+  }
+  match arr_opt {
+    Some(arr) => {
+      let mut idx = 0
+      for item in arr {
+        match tp_obj(item) {
+          Some(mo) => {
+            let id_a = tp_str(mo, "id")
+            let id = if id_a != "" { id_a } else { "tp-msg-" + idx.to_string() }
+            let role = tp_str(mo, "role")
+            let actor_role = tp_str(mo, "actor_role")
+            let mut text = tp_str(mo, "text")
+            if text == "" {
+              match mo.get("content") {
+                Some(json::Json::Str(s)) => text = s
+                Some(json::Json::Array(parts)) => {
+                  let segs : Array[String] = []
+                  for p in parts {
+                    match tp_obj(p) {
+                      Some(po) => {
+                        let t = tp_str(po, "text")
+                        if t != "" {
+                          segs.push(t)
+                        }
+                      }
+                      None => ()
+                    }
+                  }
+                  text = segs.join("\n")
+                }
+                _ => ()
+              }
+            }
+            out.push(TaskPanelMessage::{
+              id,
+              role: if role != "" { role } else { "user" },
+              actor_role,
+              participant_id: tp_str(mo, "participant_id"),
+              text,
+              created_at: tp_int64(mo, "created_at"),
+            })
+          }
+          None => ()
+        }
+        idx = idx + 1
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+// --- Pluggable Host for Telegram Mini App & Task Panel ---
+
+pub struct TaskPanelHost {
+  pub has_telegram : Bool
+  pub init_data : String
+  pub color_scheme : String
+  pub supports_back : Bool
+  pub supports_haptic : Bool
+  pub supports_close : Bool
+  pub origin : String
+  pub fetch : (Int, String, String, Array[(String, String)]) -> Unit
+  pub back_show : () -> Unit
+  pub back_hide : () -> Unit
+  pub haptic_selection : () -> Unit
+  pub close : () -> Unit
+  pub set_colors : (String) -> Unit
+  pub navigate : (String) -> Unit
+  pub open_external : (String) -> Unit
+}
+
+enum TpReqKind {
+  TpReqList(Bool)
+  TpReqPreview(String)
+  TpReqMessages(String)
+}
+
+pub struct TaskPanelApp {
+  pub target : TaskPanelTarget
+  pub api_base : String
+  pub page_origin : String
+  pub web_app : WebApp
+  pub bridge : comma_bridge::Bridge
+  pub host : TaskPanelHost
+  pub auth_outcome : signals::Signal[TaskPanelAuthOutcome]
+  pub telegram_session : signals::Signal[Bool]
+  pub comma_sign_in : signals::Signal[Bool]
+  pub screen : signals::Signal[String]
+  pub active_conv : signals::Signal[String]
+  pub filter : signals::Signal[TaskPanelFilter]
+  pub list_state : signals::Signal[TaskPanelListState]
+  pub detail_state : signals::Signal[TaskPanelDetailState]
+  pub reply_expanded : signals::Signal[Bool]
+  pub expanded_msg : signals::Signal[String]
+  mut next_req_id : Int
+  reqs : Map[Int, TpReqKind]
+  mut pending_preview : Option[TaskPanelPreview]
+  mut pending_messages : Option[Array[TaskPanelMessage]]
+  mut pending_conv : String
+  mut loaded_signed_in : Bool
+}
+
+pub fn TaskPanelApp::new(target : TaskPanelTarget, api_base : String, web_app : WebApp, bridge : comma_bridge::Bridge, host : TaskPanelHost, page_origin~ : String = "") -> TaskPanelApp {
+  let has_init = host.init_data != ""
+  let init_screen = if target.conversation_id != "" { "details" } else { "tasks" }
+  let resolved_page = if page_origin != "" { page_origin } else { host.origin }
+  TaskPanelApp::{
+    target,
+    api_base,
+    page_origin: resolved_page,
+    web_app,
+    bridge,
+    host,
+    auth_outcome: signals::signal(if has_init { TaskPanelAuthOutcome::TpAuthPending } else { TaskPanelAuthOutcome::TpAuthBrowser }),
+    telegram_session: signals::signal(false),
+    comma_sign_in: signals::signal(false),
+    screen: signals::signal(init_screen),
+    active_conv: signals::signal(target.conversation_id),
+    filter: signals::signal(TaskPanelFilter::FilterAll),
+    list_state: signals::signal(TaskPanelListState::TpListLoading),
+    detail_state: signals::signal(TaskPanelDetailState::TpDetailLoading),
+    reply_expanded: signals::signal(false),
+    expanded_msg: signals::signal(""),
+    next_req_id: 1,
+    reqs: Map::new(),
+    pending_preview: None,
+    pending_messages: None,
+    pending_conv: "",
+    loaded_signed_in: false,
+  }
+}
+
+fn TaskPanelApp::is_trusted_api(self : TaskPanelApp) -> Bool {
+  let eff = if self.api_base.trim(" ").to_string() != "" { self.api_base } else { self.web_app.core.config().api_base_url }
+  is_trusted_cookie_api_origin(eff, page_origin=self.page_origin)
+}
+
+fn tp_cookie_headers() -> Array[(String, String)] {
+  [
+    ("accept", "application/json"),
+    (comma_protocol::SESSION_TRANSPORT_HEADER, comma_protocol::SESSION_TRANSPORT_COOKIE),
+    ("x-comma-client", "web"),
+  ]
+}
+
+fn TaskPanelApp::alloc_id(self : TaskPanelApp) -> Int {
+  let id = self.next_req_id
+  self.next_req_id = id + 1
+  id
+}
+
+fn TaskPanelApp::api_url(self : TaskPanelApp, path : String) -> String {
+  let mut base = self.api_base.trim(" ").to_string()
+  if base == "" {
+    base = self.web_app.core.config().api_base_url
+  }
+  while base.ends_with("/") {
+    base = base.slice(0, base.length() - 1)
+  }
+  base + path
+}
+
+fn TaskPanelApp::sync_back_button(self : TaskPanelApp) -> Unit {
+  if !self.host.supports_back {
+    return
+  }
+  if signals::untracked(fn() { self.screen.get() }) == "details" {
+    (self.host.back_show)()
+  } else {
+    (self.host.back_hide)()
+  }
+}
+
+///|
+/// Starts the Telegram Mini App auth (if `init_data` is present) and applies initial theme colors.
+/// Fails closed with zero network requests if `api_base` is not a trusted origin.
+pub fn TaskPanelApp::start(self : TaskPanelApp) -> Unit {
+  if self.host.color_scheme == "dark" {
+    self.web_app.dispatch(comma_core::CoreCmd::SetTheme(comma_core::Theme::Dark))
+    (self.host.set_colors)("#141414")
+  } else if self.host.color_scheme == "light" {
+    self.web_app.dispatch(comma_core::CoreCmd::SetTheme(comma_core::Theme::Light))
+    (self.host.set_colors)("#ffffff")
+  }
+  if !self.is_trusted_api() {
+    self.list_state.set(TaskPanelListState::TpListFailed)
+    self.detail_state.set(TaskPanelDetailState::TpDetailFailed)
+    if self.host.init_data != "" {
+      self.auth_outcome.set(TaskPanelAuthOutcome::TpAuthFailed)
+    }
+    return
+  }
+  if self.host.init_data != "" {
+    self.auth_outcome.set(TaskPanelAuthOutcome::TpAuthPending)
+    self.web_app.dispatch(comma_core::CoreCmd::LoginTelegram(self.host.init_data, self.target.group_id))
+  } else {
+    self.auth_outcome.set(TaskPanelAuthOutcome::TpAuthBrowser)
+  }
+  self.sync_from_core()
+}
+
+///|
+/// Synchronizes `auth_outcome` and initial data fetch (or Mini App launch) from `comma_core` state.
+pub fn TaskPanelApp::sync_from_core(self : TaskPanelApp) -> Unit {
+  let has_init = self.host.init_data != ""
+  let cur_outcome = signals::untracked(fn() { self.auth_outcome.get() })
+  if has_init && !signals::untracked(fn() { self.comma_sign_in.get() }) && self.is_trusted_api() {
+    let next = resolve_telegram_auth_outcome(true, self.web_app.core.telegram_auth_status())
+    if next != cur_outcome {
+      self.auth_outcome.set(next)
+      if next == TaskPanelAuthOutcome::TpAuthSignedIn {
+        self.telegram_session.set(true)
+      }
+    }
+  }
+  let signed_in = signals::untracked(fn() { self.bridge.model.route.get() }) != comma_app_state::Route::Login
+  if signed_in && !self.loaded_signed_in {
+    self.loaded_signed_in = true
+    if self.target.app_id != "" && self.target.workspace_id != "" {
+      // Launch the requested Mini App in its target workspace so `comma_bridge` fetches manifest & ticket.
+      self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace(self.target.workspace_id)))
+      self.bridge.act(comma_app_state::AppAction::RunApp(Some(self.target.app_id)))
+    } else {
+      let sc = signals::untracked(fn() { self.screen.get() })
+      let cid = signals::untracked(fn() { self.active_conv.get() })
+      if sc == "details" && cid != "" {
+        self.load_detail(cid)
+      } else {
+        self.load_list("")
+      }
+      self.sync_back_button()
+    }
+  } else if !signed_in && self.loaded_signed_in {
+    self.loaded_signed_in = false
+    if self.host.supports_back {
+      (self.host.back_hide)()
+    }
+  }
+}
+
+///|
+/// Falls back from Telegram failure or expired session to standard Comma sign-in.
+pub fn TaskPanelApp::fallback_to_comma_sign_in(self : TaskPanelApp) -> Unit {
+  self.telegram_session.set(false)
+  self.comma_sign_in.set(true)
+  self.auth_outcome.set(TaskPanelAuthOutcome::TpAuthBrowser)
+  self.web_app.dispatch(comma_core::CoreCmd::CancelSignIn)
+}
+
+///|
+/// Applies a Telegram `themeChanged` event.
+pub fn TaskPanelApp::on_theme_changed(self : TaskPanelApp, scheme : String) -> Unit {
+  if scheme == "dark" {
+    self.web_app.dispatch(comma_core::CoreCmd::SetTheme(comma_core::Theme::Dark))
+    (self.host.set_colors)("#141414")
+  } else if scheme == "light" {
+    self.web_app.dispatch(comma_core::CoreCmd::SetTheme(comma_core::Theme::Light))
+    (self.host.set_colors)("#ffffff")
+  }
+}
+
+///|
+/// Navigates from task detail back to the task list.
+pub fn TaskPanelApp::go_back_to_list(self : TaskPanelApp) -> Unit {
+  self.screen.set("tasks")
+  self.sync_back_button()
+  match signals::untracked(fn() { self.list_state.get() }) {
+    TaskPanelListState::TpListLoading => self.load_list("")
+    _ => ()
+  }
+}
+
+///|
+/// Opens a task detail screen from the list.
+pub fn TaskPanelApp::open_task(self : TaskPanelApp, conv_id : String) -> Unit {
+  self.active_conv.set(conv_id)
+  self.screen.set("details")
+  self.reply_expanded.set(false)
+  self.expanded_msg.set("")
+  self.sync_back_button()
+  self.load_detail(conv_id)
+}
+
+///|
+/// Changes the active task list filter, triggering Telegram selection haptic feedback when available.
+pub fn TaskPanelApp::select_filter(self : TaskPanelApp, next : TaskPanelFilter) -> Unit {
+  if signals::untracked(fn() { self.filter.get() }) == next {
+    return
+  }
+  self.filter.set(next)
+  if self.host.supports_haptic {
+    (self.host.haptic_selection)()
+  }
+}
+
+///|
+/// Fetches the Group's agent Tasks (`GET /v1/comma/groups/:group/conversations?limit=20[&cursor=...]`).
+pub fn TaskPanelApp::load_list(self : TaskPanelApp, cursor : String) -> Unit {
+  if !self.is_trusted_api() || self.target.group_id == "" {
+    self.list_state.set(TaskPanelListState::TpListFailed)
+    return
+  }
+  let is_more = cursor != ""
+  if is_more {
+    match signals::untracked(fn() { self.list_state.get() }) {
+      TaskPanelListState::TpListReady(items, has_more, cur, _, _) =>
+        self.list_state.set(TaskPanelListState::TpListReady(items, has_more, cur, true, false))
+      _ => return
+    }
+  } else {
+    self.list_state.set(TaskPanelListState::TpListLoading)
+  }
+  let q = if is_more { "cursor=" + comma_protocol::enc(cursor) + "&limit=20" } else { "limit=20" }
+  let path = "/v1/comma/groups/" + comma_protocol::enc(self.target.group_id) + "/conversations?" + q
+  let id = self.alloc_id()
+  self.reqs.set(id, TpReqKind::TpReqList(is_more))
+  (self.host.fetch)(id, "GET", self.api_url(path), tp_cookie_headers())
+}
+
+///|
+/// Fetches a Task's preview (`include_worker=true`) and recent messages (`limit=20`).
+pub fn TaskPanelApp::load_detail(self : TaskPanelApp, conv_id : String) -> Unit {
+  if !self.is_trusted_api() || self.target.group_id == "" || conv_id == "" {
+    self.detail_state.set(TaskPanelDetailState::TpDetailFailed)
+    return
+  }
+  self.pending_conv = conv_id
+  self.pending_preview = None
+  self.pending_messages = None
+  self.detail_state.set(TaskPanelDetailState::TpDetailLoading)
+
+  let prev_path = "/v1/comma/groups/" + comma_protocol::enc(self.target.group_id) + "/conversations/" + comma_protocol::enc(conv_id) + "/preview?include_worker=true"
+  let prev_id = self.alloc_id()
+  self.reqs.set(prev_id, TpReqKind::TpReqPreview(conv_id))
+  (self.host.fetch)(prev_id, "GET", self.api_url(prev_path), tp_cookie_headers())
+
+  let msg_path = "/v1/comma/groups/" + comma_protocol::enc(self.target.group_id) + "/conversations/" + comma_protocol::enc(conv_id) + "/messages?limit=20"
+  let msg_id = self.alloc_id()
+  self.reqs.set(msg_id, TpReqKind::TpReqMessages(conv_id))
+  (self.host.fetch)(msg_id, "GET", self.api_url(msg_path), tp_cookie_headers())
+}
+
+fn TaskPanelApp::try_finish_detail(self : TaskPanelApp, conv_id : String) -> Unit {
+  if self.pending_conv != conv_id {
+    return
+  }
+  match (self.pending_preview, self.pending_messages) {
+    (Some(preview), Some(msgs)) => {
+      self.pending_preview = None
+      self.pending_messages = None
+      self.detail_state.set(TaskPanelDetailState::TpDetailReady(preview, msgs))
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Delivers an HTTP response for the Task Panel's list/preview/messages requests.
+pub fn TaskPanelApp::on_http_response(self : TaskPanelApp, req_id : Int, status : Int, body : String, network_error~ : Bool = false) -> Unit {
+  let kind = match self.reqs.get(req_id) {
+    Some(k) => k
+    None => return
+  }
+  self.reqs.remove(req_id)
+  if !network_error && status == 401 {
+    // Session expired: trigger core session revalidation so Telegram launches transition to TaskPanelReopen.
+    self.web_app.dispatch(comma_core::CoreCmd::RetrySession)
+  }
+  let ok = !network_error && status >= 200 && status < 300
+  match kind {
+    TpReqKind::TpReqList(is_more) =>
+      if ok {
+        match decode_group_tasks_page(body) {
+          Some((items, has_more, next_cursor)) =>
+            if is_more {
+              match signals::untracked(fn() { self.list_state.get() }) {
+                TaskPanelListState::TpListReady(existing, _, _, _, _) => {
+                  let merged : Array[TaskPanelListItem] = []
+                  for e in existing {
+                    merged.push(e)
+                  }
+                  for n in items {
+                    merged.push(n)
+                  }
+                  self.list_state.set(TaskPanelListState::TpListReady(merged, has_more, next_cursor, false, false))
+                }
+                _ => self.list_state.set(TaskPanelListState::TpListReady(items, has_more, next_cursor, false, false))
+              }
+            } else {
+              self.list_state.set(TaskPanelListState::TpListReady(items, has_more, next_cursor, false, false))
+            }
+          None =>
+            if is_more {
+              match signals::untracked(fn() { self.list_state.get() }) {
+                TaskPanelListState::TpListReady(existing, has_more, cur, _, _) =>
+                  self.list_state.set(TaskPanelListState::TpListReady(existing, has_more, cur, false, true))
+                _ => self.list_state.set(TaskPanelListState::TpListFailed)
+              }
+            } else {
+              self.list_state.set(TaskPanelListState::TpListFailed)
+            }
+        }
+      } else {
+        if is_more {
+          match signals::untracked(fn() { self.list_state.get() }) {
+            TaskPanelListState::TpListReady(existing, has_more, cur, _, _) =>
+              self.list_state.set(TaskPanelListState::TpListReady(existing, has_more, cur, false, true))
+            _ => self.list_state.set(TaskPanelListState::TpListFailed)
+          }
+        } else {
+          self.list_state.set(TaskPanelListState::TpListFailed)
+        }
+      }
+    TpReqKind::TpReqPreview(conv_id) =>
+      if ok {
+        match decode_task_preview(body) {
+          Some(p) => {
+            self.pending_preview = Some(p)
+            self.try_finish_detail(conv_id)
+          }
+          None => self.detail_state.set(TaskPanelDetailState::TpDetailFailed)
+        }
+      } else {
+        self.detail_state.set(TaskPanelDetailState::TpDetailFailed)
+      }
+    TpReqKind::TpReqMessages(conv_id) => {
+      let msgs = if ok { decode_task_messages(body) } else { [] }
+      self.pending_messages = Some(msgs)
+      self.try_finish_detail(conv_id)
+    }
+  }
+}
+
+///|
+/// Starts a browser-backed `TaskPanelApp` wired to `telegram-panel.mjs` (`window.__mbhost`).
+pub fn start_task_panel_browser(api : String, dark : Option[Bool], channel~ : String = "") -> TaskPanelApp {
+  let target = parse_task_panel_query(ui::env("__search"))
+  let tg_scheme = ui::env("__tg_color_scheme")
+  let eff_dark = if tg_scheme == "dark" {
+    Some(true)
+  } else if tg_scheme == "light" {
+    Some(false)
+  } else {
+    dark
+  }
+  let page_origin = ui::env("__origin")
+  let resolved_api = resolve_standalone_api_base(api, channel, page_origin)
+  let app = WebApp::new(resolved_api, web_random_seed(), comma_bridge::apply_settings, channel=Some(channel_for_api(resolved_api, explicit=channel)), google=Some(false), page_origin~)
+  let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now()))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
+  let host = TaskPanelHost::{
+    has_telegram: ui::env("__tg_present") == "1",
+    init_data: ui::env("__tg_init_data"),
+    color_scheme: tg_scheme,
+    supports_back: ui::env("__tg_supports_back") == "1",
+    supports_haptic: ui::env("__tg_supports_haptic") == "1",
+    supports_close: ui::env("__tg_supports_close") == "1",
+    origin: ui::env("__origin"),
+    fetch: fn(id : Int, method : String, url : String, headers : Array[(String, String)]) {
+      let hs : Array[(String, json::Json)] = []
+      for h in headers {
+        hs.push((h.0, json::Json::Str(h.1)))
+      }
+      let payload = comma_protocol::encode(json::Json::obj([
+        ("id", json::Json::Int(id.to_int64())),
+        ("method", json::Json::Str(method)),
+        ("url", json::Json::Str(url)),
+        ("headers", json::Json::obj(hs)),
+      ]))
+      let _ = ui::env("__tp_fetch:" + payload)
+    },
+    back_show: fn() { let _ = ui::env("__tg_back_show") },
+    back_hide: fn() { let _ = ui::env("__tg_back_hide") },
+    haptic_selection: fn() { let _ = ui::env("__tg_haptic_selection") },
+    close: fn() { let _ = ui::env("__tg_close") },
+    set_colors: fn(hex : String) { let _ = ui::env("__tg_set_colors:" + hex) },
+    navigate: fn(href : String) { let _ = ui::env("__tp_nav:" + href) },
+    open_external: fn(href : String) { let _ = ui::env("__tp_open_ext:" + href) },
+  }
+  let panel = TaskPanelApp::new(target, resolved_api, app, b, host, page_origin~)
+  let _ = install_web_views(b)
+  app.on_step(fn() {
+    b.sync()
+    notify_web_views_step()
+    panel.sync_from_core()
+  })
+  app.start()
+  match eff_dark {
+    Some(d) => app.dispatch(comma_core::CoreCmd::SetTheme(if d { comma_core::Theme::Dark } else { comma_core::Theme::Light }))
+    None => ()
+  }
+  ui::on_message("telegram", fn(j : String, _b : Option[Bytes]) {
+    match json::parse(j) {
+      Ok(v) =>
+        match tp_obj(v) {
+          Some(o) => {
+            let kind = tp_str(o, "t")
+            if kind == "themeChanged" {
+              panel.on_theme_changed(tp_str(o, "colorScheme"))
+            } else if kind == "backClicked" {
+              panel.go_back_to_list()
+            } else if kind == "http" {
+              let id = tp_int64(o, "id").to_int()
+              let status = tp_int64(o, "status").to_int()
+              panel.on_http_response(id, status, tp_str(o, "body"), network_error=tp_bool(o, "error"))
+            }
+          }
+          None => ()
+        }
+      Err(_) => ()
+    }
+  })
+  panel.start()
+  panel
+}
+
+// --- Pure Pion UI (`comma_ui` + `comma_i18n`, zero DOM widgets) ---
+
+fn tp_filter_label(f : TaskPanelFilter) -> String {
+  match f {
+    TaskPanelFilter::FilterAll => comma_app::msg("tasks_all")
+    TaskPanelFilter::FilterInProgress => comma_app::msg("tasks_in_progress")
+    TaskPanelFilter::FilterNeedsReview => comma_app::msg("tasks_needs_review")
+    TaskPanelFilter::FilterDone => comma_app::msg("tasks_done")
+    TaskPanelFilter::FilterCancelled => comma_app::msg("tasks_cancelled")
+    TaskPanelFilter::FilterLoops => comma_app::msg("tasks_status_loops")
+  }
+}
+
+fn tp_render_telegram_failure(parent : view::View, panel : TaskPanelApp, account_mismatch : Bool) -> Unit {
+  let title = if account_mismatch {
+    comma_app::msg("task_panel_telegram_account_mismatch_title")
+  } else {
+    comma_app::msg("task_panel_telegram_failed_title")
+  }
+  let body = if account_mismatch {
+    comma_app::msg("task_panel_telegram_account_mismatch_body")
+  } else {
+    comma_app::msg("task_panel_telegram_failed_body")
+  }
+  let _ = parent.box(fn(m : view::View) -> Unit {
+    let _ = m.fill().lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl))).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    let _ = m.box(fn(t : view::View) -> Unit {
+      let _ = t.words(view::Live::Is(title), look=comma_ui::words_in(comma_tokens::type_scale_text_xl, weight=comma_tokens::weight_semibold, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+    })
+    let _ = m.box(fn(b : view::View) -> Unit {
+      let _ = b.words(view::Live::Is(body), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+    })
+    if account_mismatch {
+      let _ = comma_ui::button_node(m, fn() { comma_app::msg("im_claim_open_comma") }, fn() { (panel.host.navigate)("/") }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Sm)
+    } else {
+      let _ = comma_ui::button_node(m, fn() { comma_app::msg("task_panel_sign_in_with_comma") }, fn() { panel.fallback_to_comma_sign_in() }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Sm)
+    }
+  })
+}
+
+fn tp_render_reopen(parent : view::View, panel : TaskPanelApp) -> Unit {
+  let _ = parent.box(fn(m : view::View) -> Unit {
+    let _ = m.fill().lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl))).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    let _ = m.box(fn(t : view::View) -> Unit {
+      let _ = t.words(view::Live::Is(comma_app::msg("task_panel_reopen_title")), look=comma_ui::words_in(comma_tokens::type_scale_text_xl, weight=comma_tokens::weight_semibold, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+    })
+    let _ = m.box(fn(b : view::View) -> Unit {
+      let _ = b.words(view::Live::Is(comma_app::msg("task_panel_reopen_body")), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+    })
+    let _ = comma_ui::button_node(m, fn() { comma_app::msg("task_panel_reopen_action") }, fn() { (panel.host.close)() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Md, full_width=true)
+    let _ = comma_ui::button_node(m, fn() { comma_app::msg("task_panel_sign_in_with_comma") }, fn() { panel.fallback_to_comma_sign_in() }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, full_width=true)
+  })
+}
+
+fn tp_render_list(parent : view::View, panel : TaskPanelApp) -> Unit {
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.fill()
+    // Filter tabs bar (horizontally scrollable, reactively highlighted on filter change)
+    let _ = col.box(fn(bar_wrap : view::View) -> Unit {
+      let _ = bar_wrap.height(view::Live::Is(Some(comma_ui::tw(11.0)))).shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = ui::scroll_row(bar_wrap, fn(bar : view::View) -> Unit {
+        let _ = bar.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm)))
+        bar.switch_by(fn() { panel.filter.get() }, fn(tabs : view::View, active_f : TaskPanelFilter) -> Unit {
+          let _ = tabs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+          for f in task_panel_filters {
+            let bucket = f
+            let _ = comma_ui::button_node(
+              tabs,
+              fn() { tp_filter_label(bucket) },
+              fn() { panel.select_filter(bucket) },
+              hierarchy=if active_f == bucket { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::TertiaryGray },
+              size=comma_ui::Size::Xs,
+            )
+          }
+        })
+      })
+    })
+    let _ = ui::scroll_box(col, fn(sv : view::View) -> Unit {
+      let _ = sv.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_xl)))
+      sv.switch_by(fn() { (panel.list_state.get(), panel.filter.get()) }, fn(v : view::View, kf : (TaskPanelListState, TaskPanelFilter)) -> Unit {
+        let _ = v.gap(view::Live::Is(comma_tokens::space_sm))
+        match kf.0 {
+          TaskPanelListState::TpListLoading => {
+            let _ = v.box(fn(ld : view::View) -> Unit {
+              let _ = ld.words(view::Live::Is(comma_app::msg("common_loading")), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+            })
+          }
+          TaskPanelListState::TpListFailed => {
+            let _ = v.box(fn(e : view::View) -> Unit {
+              let _ = e.gap(view::Live::Is(comma_tokens::space_md))
+              let _ = e.box(fn(t : view::View) -> Unit {
+                let _ = t.words(view::Live::Is(comma_app::msg("tasks_unavailable")), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+              })
+              let _ = comma_ui::button_node(e, fn() { comma_app::msg("common_retry") }, fn() { panel.load_list("") }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+            })
+          }
+          TaskPanelListState::TpListReady(items, has_more, next_cursor, loading_more, more_error) => {
+            let active_filter = kf.1
+            let visible : Array[TaskPanelListItem] = []
+            for item in items {
+              if active_filter == TaskPanelFilter::FilterAll || task_panel_bucket(item.status, item.loop_state) == active_filter {
+                visible.push(item)
+              }
+            }
+            if visible.length() == 0 {
+              let empty_key = if items.length() == 0 { "tasks_empty" } else { "tasks_filter_no_matches" }
+              let _ = v.box(fn(em : view::View) -> Unit {
+                let _ = em.words(view::Live::Is(comma_app::msg(empty_key)), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+              })
+            } else {
+              for item in visible {
+                let cid = item.id
+                let title = if item.title != "" { item.title } else { item.id }
+                let status_text = tp_status_label(item.status, item.loop_state)
+                let _ = v.box(fn(row : view::View) -> Unit {
+                  let _ = row
+                    .lines_up(view::Live::Is(Some(view::Along::Start)))
+                    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+                    .gap(view::Live::Is(comma_tokens::space_xs))
+                    .cursor(view::Live::Is(comma_ui::interactive_cursor()))
+                    .says(view::Live::Is(Some(view::said(view::Role::Button, label=title))))
+                    .on_press(fn() { panel.open_task(cid) })
+                  comma_ui::face(row, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+                  let _ = row.box(fn(tv : view::View) -> Unit {
+                    let _ = tv.words(view::Live::Is(title), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+                  })
+                  let _ = row.box(fn(meta : view::View) -> Unit {
+                    let _ = meta.words(view::Live::Is(status_text), look=comma_ui::words_in(comma_tokens::type_scale_text_xs)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                  })
+                })
+              }
+            }
+            if has_more {
+              if more_error {
+                let _ = v.box(fn(me : view::View) -> Unit {
+                  let _ = me.words(view::Live::Is(comma_app::msg("tasks_load_failed")), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_error_primary }))
+                })
+              }
+              let cur = next_cursor
+              let _ = comma_ui::button_node(
+                v,
+                fn() { if loading_more { comma_app::msg("common_loading_more") } else { comma_app::msg("common_load_more") } },
+                fn() { panel.load_list(cur) },
+                hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                size=comma_ui::Size::Md,
+                full_width=true,
+                disabled=fn() { loading_more },
+              )
+            }
+          }
+        }
+      })
+    })
+  })
+}
+
+fn tp_render_details(parent : view::View, panel : TaskPanelApp) -> Unit {
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.fill()
+    let _ = ui::scroll_box(col, fn(sv : view::View) -> Unit {
+      let _ = sv.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_xl)))
+      sv.switch_by(fn() { (panel.detail_state.get(), panel.reply_expanded.get(), panel.expanded_msg.get()) }, fn(v : view::View, st : (TaskPanelDetailState, Bool, String)) -> Unit {
+        let _ = v.gap(view::Live::Is(comma_tokens::space_lg))
+        match st.0 {
+          TaskPanelDetailState::TpDetailLoading => {
+            let _ = v.box(fn(ld : view::View) -> Unit {
+              let _ = ld.words(view::Live::Is(comma_app::msg("common_loading")), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+            })
+          }
+          TaskPanelDetailState::TpDetailFailed => {
+            let _ = v.box(fn(e : view::View) -> Unit {
+              let _ = e.gap(view::Live::Is(comma_tokens::space_md))
+              let _ = e.box(fn(t : view::View) -> Unit {
+                let _ = t.words(view::Live::Is(comma_app::msg("chat_ref_task_unavailable")), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+              })
+              let _ = comma_ui::button_node(e, fn() { comma_app::msg("common_retry") }, fn() { panel.load_detail(signals::untracked(fn() { panel.active_conv.get() })) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+            })
+          }
+          TaskPanelDetailState::TpDetailReady(preview, msgs) => {
+            // Task title + status
+            let _ = v.box(fn(hdr : view::View) -> Unit {
+              let _ = hdr.lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xs))
+              let _ = hdr.box(fn(t : view::View) -> Unit {
+                let _ = t.words(view::Live::Is(preview.title), look=comma_ui::words_in(comma_tokens::type_scale_text_xl, weight=comma_tokens::weight_semibold, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+              })
+              if preview.status != "" || preview.loop_state != "" {
+                let status_lbl = tp_status_label(preview.status, preview.loop_state)
+                let _ = comma_ui::badge_node(hdr, fn() { status_lbl }, tone=comma_ui::Tone::Gray, size=comma_ui::BadgeSize::BadgeSm)
+              }
+            })
+            // Latest Worker Reply
+            let worker_name = if preview.bound_worker_name != "" { preview.bound_worker_name } else { comma_app::msg("chat_actor_worker") }
+            let mut latest : Option[TaskPanelMessage] = None
+            for m in msgs {
+              if m.role == "assistant" && (m.actor_role == "worker" || m.actor_role == "") {
+                latest = Some(m)
+              }
+            }
+            let _ = v.box(fn(rep : view::View) -> Unit {
+              let _ = rep.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+              comma_ui::face(rep, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+              let _ = rep.box(fn(ey : view::View) -> Unit {
+                let _ = ey.words(view::Live::Is(comma_app::msg("task_panel_latest_reply", args=[("name", worker_name)])), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, weight=comma_tokens::weight_semibold)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+              })
+              match latest {
+                None => {
+                  let _ = rep.box(fn(nr : view::View) -> Unit {
+                    let _ = nr.words(view::Live::Is(comma_app::msg("task_panel_no_reply")), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                  })
+                }
+                Some(lm) => {
+                  let (lead, body) = split_reply_lead(lm.text)
+                  match lead {
+                    Some(l) => {
+                      let _ = rep.box(fn(lv : view::View) -> Unit {
+                        let _ = lv.words(view::Live::Is(l), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+                      })
+                    }
+                    None => ()
+                  }
+                  let foldable = body.length() > 280
+                  let shown_body = if foldable && !st.1 { body.slice(0, 280) + "…" } else { body }
+                  if shown_body != "" {
+                    let _ = rep.box(fn(bv : view::View) -> Unit {
+                      let _ = bv.words(view::Live::Is(shown_body), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+                    })
+                  }
+                  if foldable {
+                    let _ = comma_ui::button_node(
+                      rep,
+                      fn() { if st.1 { comma_app::msg("task_panel_show_less") } else { comma_app::msg("task_panel_show_more") } },
+                      fn() { panel.reply_expanded.set(!signals::untracked(fn() { panel.reply_expanded.get() })) },
+                      hierarchy=comma_ui::Hierarchy::LinkGray,
+                      size=comma_ui::Size::Xs,
+                    )
+                  }
+                }
+              }
+            })
+            // Progress section
+            if msgs.length() > 0 {
+              let _ = v.box(fn(prog : view::View) -> Unit {
+                let _ = prog.gap(view::Live::Is(comma_tokens::space_sm))
+                let _ = prog.box(fn(ey : view::View) -> Unit {
+                  let _ = ey.words(view::Live::Is(comma_app::msg("task_panel_progress")), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, weight=comma_tokens::weight_semibold)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                })
+                for m in msgs {
+                  let mid = m.id
+                  let actor = if m.role != "assistant" {
+                    comma_app::msg("task_you")
+                  } else if m.actor_role == "router" {
+                    comma_app::msg("chat_actor_router")
+                  } else {
+                    worker_name
+                  }
+                  let plain = tp_plain_line(m.text)
+                  let summary = if plain.length() > 100 { plain.slice(0, 100) + "…" } else { plain }
+                  let is_open = st.2 == mid
+                  let _ = prog.box(fn(step : view::View) -> Unit {
+                    let _ = step
+                      .lines_up(view::Live::Is(Some(view::Along::Start)))
+                      .gap(view::Live::Is(comma_tokens::space_xs))
+                      .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+                      .cursor(view::Live::Is(comma_ui::interactive_cursor()))
+                      .says(view::Live::Is(Some(view::said(view::Role::Button, label=actor + " · " + summary))))
+                      .on_press(fn() {
+                        let cur = signals::untracked(fn() { panel.expanded_msg.get() })
+                        panel.expanded_msg.set(if cur == mid { "" } else { mid })
+                      })
+                    comma_ui::face(step, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_secondary })
+                    let _ = step.box(fn(meta : view::View) -> Unit {
+                      let _ = meta.words(view::Live::Is(actor), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                    })
+                    let _ = step.box(fn(sum : view::View) -> Unit {
+                      let _ = sum.words(view::Live::Is(summary), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+                    })
+                    if is_open {
+                      let _ = step.box(fn(full : view::View) -> Unit {
+                        let _ = full.words(view::Live::Is(m.text), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+                      })
+                    }
+                  })
+                }
+              })
+            }
+            // Worker sessions summary
+            if preview.worker_sessions.length() > 0 {
+              let _ = v.box(fn(ws_box : view::View) -> Unit {
+                let _ = ws_box.gap(view::Live::Is(comma_tokens::space_xs))
+                for ws in preview.worker_sessions {
+                  let line = (if ws.label != "" { ws.label } else { worker_name }) + (if ws.status != "" { " · " + ws.status } else if ws.state != "" { " · " + ws.state } else { "" })
+                  let _ = ws_box.box(fn(r : view::View) -> Unit {
+                    let _ = r.words(view::Live::Is(line), look=comma_ui::words_in(comma_tokens::type_scale_text_xs)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                  })
+                }
+              })
+            }
+          }
+        }
+      })
+    })
+    // Footer actions (Back to Telegram + Open in Comma Web)
+    col.show(fn() {
+      match panel.detail_state.get() {
+        TaskPanelDetailState::TpDetailReady(_, _) => true
+        _ => false
+      }
+    }, fn(ft : view::View) -> Unit {
+      let _ = ft.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_lg)))
+      comma_ui::face(ft, fn() { 0.0 }, fn() { comma_ui::colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+      if panel.host.supports_close {
+        let _ = comma_ui::button_node(ft, fn() { comma_app::msg("task_panel_back_to_telegram") }, fn() { (panel.host.close)() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Md, full_width=true)
+      }
+      if panel.target.workspace_id != "" {
+        let _ = comma_ui::button_node(
+          ft,
+          fn() { comma_app::msg("task_panel_open_in_comma_web") },
+          fn() {
+            let cid = signals::untracked(fn() { panel.active_conv.get() })
+            let href = comma_web_task_url(panel.host.origin, panel.target.workspace_id, panel.target.group_id, cid)
+            (panel.host.open_external)(href)
+          },
+          hierarchy=comma_ui::Hierarchy::LinkGray,
+          size=comma_ui::Size::Sm,
+          full_width=true,
+        )
+      }
+    })
+  })
+}
+
+///|
+/// Renders the standalone `/task-panel.html` Telegram Mini App / Task Panel into `root`.
+pub fn render_task_panel(root : view::View, panel : TaskPanelApp) -> Unit {
+  let m = panel.bridge.model
+  panel.bridge.sync()
+  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+  comma_app::follow_device_prefs(root, m)
+  panel.bridge.follow_model(root)
+  let layer = comma_app::own_layer(root, None)
+
+  root.switch_by(fn() { (panel.auth_outcome.get(), m.route.get() == comma_app_state::Route::Login, panel.telegram_session.get(), panel.comma_sign_in.get()) }, fn(v : view::View, st : (TaskPanelAuthOutcome, Bool, Bool, Bool)) -> Unit {
+    let _ = v.fill()
+    match st.0 {
+      TaskPanelAuthOutcome::TpAuthPending => {
+        let _ = v.box(fn(ld : view::View) -> Unit {
+          let _ = ld.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = ld.words(view::Live::Is(comma_app::msg("common_loading")), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+        })
+      }
+      TaskPanelAuthOutcome::TpAuthAccountMismatch => tp_render_telegram_failure(v, panel, true)
+      TaskPanelAuthOutcome::TpAuthFailed => tp_render_telegram_failure(v, panel, false)
+      TaskPanelAuthOutcome::TpAuthSignedIn | TaskPanelAuthOutcome::TpAuthBrowser =>
+        if st.1 {
+          // Signed out: Telegram-launched sessions show Reopen before Comma sign-in.
+          if st.2 && !st.3 && panel.host.supports_close {
+            tp_render_reopen(v, panel)
+          } else {
+            comma_app::login_page(v, m, layer~)
+          }
+        } else if panel.target.app_id != "" && panel.target.workspace_id != "" {
+          // Mini App mode (seamless integration with Wave 2 `WebSlot::MiniAppSlot`).
+          let app_id = panel.target.app_id
+          comma_app::web_slot(v, comma_app::WebSlot::MiniAppSlot(app_id), fn(ph : view::View) {
+            let _ = ph.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            let _ = ph.words(view::Live::Is(comma_app::msg("common_loading")), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+          })
+        } else {
+          // Read-only Task Panel (header + tasks list / details).
+          let _ = v.box(fn(shell : view::View) -> Unit {
+            let _ = shell.fill()
+            // Top header bar
+            let _ = shell.box(fn(hdr : view::View) -> Unit {
+              let _ = hdr.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_ui::tw(12.0)))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+              comma_ui::face(hdr, fn() { 0.0 }, fn() { comma_ui::colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+              hdr.switch_by(fn() { panel.screen.get() }, fn(hb : view::View, sc : String) -> Unit {
+                let _ = hb.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+                if sc == "tasks" || panel.host.supports_back {
+                  let title_key = if sc == "tasks" { "tasks_title" } else { "task_panel_region" }
+                  let _ = hb.box(fn(ti : view::View) -> Unit {
+                    let _ = ti.grow(view::Live::Is(1.0)).words(view::Live::Is(comma_app::msg(title_key)), look=comma_ui::words_in(comma_tokens::type_scale_text_md, weight=comma_tokens::weight_semibold)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+                  })
+                } else {
+                  let _ = comma_ui::button_node(hb, fn() { comma_app::msg("tasks_all") }, fn() { panel.go_back_to_list() }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+                  let _ = hb.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+                }
+                if sc == "details" {
+                  let _ = comma_ui::button_node(hb, fn() { comma_app::msg("common_refresh") }, fn() { panel.load_detail(signals::untracked(fn() { panel.active_conv.get() })) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+                }
+              })
+            })
+            // Stage
+            let _ = shell.box(fn(stage : view::View) -> Unit {
+              let _ = stage.fill()
+              stage.switch_by(fn() { panel.screen.get() }, fn(sv : view::View, sc : String) -> Unit {
+                let _ = sv.fill()
+                if sc == "tasks" {
+                  tp_render_list(sv, panel)
+                } else {
+                  tp_render_details(sv, panel)
+                }
+              })
+            })
+          })
+        }
+    }
+  })
+}

@@ -15,6 +15,7 @@ defmodule SalixStore.Application do
     # Owned by the application master: no separately crashable state holder
     # (the in-flight gauges must survive any worker's crash loop).
     _ = SalixStore.Inflight.create_table()
+    _ = SalixStore.OAuth.LarkSuite.AppScopes.create_cache()
 
     children =
       repo_children() ++

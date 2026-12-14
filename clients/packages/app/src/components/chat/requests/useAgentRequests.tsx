@@ -9,6 +9,7 @@ import { groupAgentRequestsByAnchor } from "./agentRequestAnchor";
 type AgentRequestCards = {
   groupId: string;
   conversationId: string;
+  workspaceId?: string | undefined;
   byReply: ReadonlyMap<string, readonly AgentRequest[]>;
 };
 
@@ -28,11 +29,13 @@ export function useAgentRequests({
   live,
   groupId,
   conversationId,
+  workspaceId,
   messages,
 }: {
   live: boolean;
   groupId: string;
   conversationId: string | undefined;
+  workspaceId?: string | undefined;
   messages: readonly { messageId: string; role: string }[];
 }): {
   cards: AgentRequestCards | undefined;
@@ -66,12 +69,17 @@ export function useAgentRequests({
             conversationId={conversationId}
             groupId={groupId}
             requests={group.requests}
+            workspaceId={workspaceId}
           />
         ),
       });
     }
-    return { cards: { groupId, conversationId, byReply }, requests, tails };
-  }, [requests, messages, conversationId, groupId]);
+    return {
+      cards: { groupId, conversationId, workspaceId, byReply },
+      requests,
+      tails,
+    };
+  }, [requests, messages, conversationId, groupId, workspaceId]);
 }
 
 /** The request cards a reply owns, after its text. */
@@ -88,6 +96,7 @@ export const MessageAgentRequestCards = memo(function MessageAgentRequestCards({
       conversationId={cards.conversationId}
       groupId={cards.groupId}
       requests={requests}
+      workspaceId={cards.workspaceId}
     />
   );
 });
@@ -96,10 +105,12 @@ function AgentRequestList({
   requests,
   groupId,
   conversationId,
+  workspaceId,
 }: {
   requests: readonly AgentRequest[];
   groupId: string;
   conversationId: string;
+  workspaceId?: string | undefined;
 }) {
   return (
     <>
@@ -109,6 +120,7 @@ function AgentRequestList({
           groupId={groupId}
           key={request.id}
           request={request}
+          workspaceId={workspaceId}
         />
       ))}
     </>

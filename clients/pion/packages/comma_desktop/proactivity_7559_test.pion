@@ -1,0 +1,296 @@
+// #7559 (`1526bfbc07`) on this host: the probes' new timeouts, the screenshot tools' names and the one 150 ms retry of
+// an empty or missing screenshot, the thumbnail bounded by what is left of T1's budget (an on-time T1 is never
+// dropped for its thumbnail), a moment judged again on fresh evidence, and the hard refusal said in the diagnostics.
+// Wave 4.3A's Settings side of the host too: the page's report, the sample card and the ready drafts.
+
+// (a timer port that keeps what is due, run by hand)
+struct FakeTimers {
+  due : Array[(Int, () -> Unit)]
+  mut next : Int
+  mut cancelled : Int
+}
+
+fn FakeTimers::set(self : FakeTimers, _ms : Int64, run : () -> Unit) -> (() -> Unit) {
+  self.next += 1
+  let id = self.next
+  self.due.push((id, run))
+  fn() {
+    for i in 0..<self.due.length() {
+      if self.due[i].0 == id {
+        let _ = self.due.remove(i)
+        self.cancelled += 1
+        break
+      }
+    }
+  }
+}
+
+fn FakeTimers::fire(self : FakeTimers) -> Unit {
+  let now = self.due.copy()
+  self.due.clear()
+  for d in now {
+    (d.1)()
+  }
+}
+
+test "#7559: probe timeouts, ThumbnailProbe's deadline and the screenshot tools' names" {
+  debug_assert(STAT_PROBE_TIMEOUT_MS == 100L && THUMBNAIL_TIMEOUT_MS == 200L, "STAT 30->100, THUMBNAIL 30->200")
+  debug_assert(thumbnail_deadline_ms(None) == 200L && thumbnail_deadline_ms(Some(80L)) == 80L && thumbnail_deadline_ms(Some(999L)) == 200L && thumbnail_deadline_ms(Some(-5L)) == 0L, "min(200, max(0, timeout))")
+  for n in ["iShot_2026-12-13.png", "PixPin_2026-12-13_10-00.png", "QQ截图20261213.png", "飞书截图 2026.jpg", "Snip 01.png", "Snipaste_1.png", "CleanShot 2026.png"] {
+    debug_assert(is_screenshot_file_name(n), "a screenshot: " + n)
+  }
+  for n in ["Snipe.png", "ishotter.png", "QQ截图.pdf", "飞书截图 notes.txt", "pixpinned.png"] {
+    debug_assert(!is_screenshot_file_name(n), "not a screenshot: " + n)
+  }
+}
+
+test "#7559: an empty or missing screenshot is looked at once more after 150 ms, never after stop" {
+  debug_assert(SCREENSHOT_RETRY_MS == 150L, "150 ms")
+  let timers = FakeTimers::{ due: [], next: 0, cancelled: 0 }
+  let w = ScreenshotIntentWatch::new(fn(ms : Int64, run : () -> Unit) { timers.set(ms, run) })
+  let size = signals::ref_new(0L)
+  let present = signals::ref_new(true)
+  let stat = fn(_p : String) -> Option[HotFileStat] { if present.v { Some(HotFileStat::{ inode_key: "1:7", mtime_ms: 1L, size_bytes: size.v }) } else { None } }
+  let got : Array[String] = []
+  // (a file with bytes: at once)
+  size.v = 2048L
+  w.on_event("/Users/lin/Desktop", "Screenshot 1.png", None, stat, fn(p : String) { got.push(p) })
+  debug_assert(got == ["/Users/lin/Desktop/Screenshot 1.png"] && w.waiting() == 0, "ready at once")
+  // (0 bytes, then written: admitted at the retry)
+  size.v = 0L
+  w.on_event("/Users/lin/Desktop", "PixPin_2.png", None, stat, fn(p : String) { got.push(p) })
+  debug_assert(got.length() == 1 && w.waiting() == 1, "empty: one retry waits")
+  size.v = 4096L
+  timers.fire()
+  debug_assert(got == ["/Users/lin/Desktop/Screenshot 1.png", "/Users/lin/Desktop/PixPin_2.png"] && w.waiting() == 0, "admitted at the retry")
+  // (missing at both looks: left)
+  present.v = false
+  w.on_event("/Users/lin/Desktop", "QQ截图3.png", None, stat, fn(p : String) { got.push(p) })
+  timers.fire()
+  debug_assert(got.length() == 2 && timers.due.length() == 0, "one retry only")
+  // (stop cancels a retry still waiting)
+  present.v = true
+  size.v = 0L
+  w.on_event("/Users/lin/Desktop", "iShot_4.png", None, stat, fn(p : String) { got.push(p) })
+  w.stop()
+  size.v = 10L
+  timers.fire()
+  debug_assert(got.length() == 2 && timers.cancelled == 1 && w.waiting() == 0, "stop cancelled the retry")
+  w.on_event("/Users/lin/Desktop", "Screenshot 5.png", None, stat, fn(p : String) { got.push(p) })
+  debug_assert(got.length() == 2, "nothing after stop")
+}
+
+// (a host whose sensor is up in Slack, as the PR-E test starts it; `thumb` its thumbnail probe)
+fn h7559(now_ms : signals::Ref[Int64], thumb~ : (String, Int64) -> Option[String] = fn(_p, _ms) { None }) -> (ProactivityHost, ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv], Array[String]) {
+  let (fc_w, fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let (sw, sctx) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
+  let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let stat = fn(_p : String) { Some(HotFileStat::{ inode_key: "1:99", mtime_ms: 123456L, size_bytes: 1024L }) }
+  let h = ProactivityHost::new(Some(fc_w), Some(sw), api_worker=Some(api_w), supported=true, now_ms=fn() { now_ms.v }, home_directory="/Users/lin", stat_probe=stat, thumbnail_probe=thumb)
+  let diags : Array[String] = []
+  h.set_on_log_diag(fn(d : ProactivityDiag) {
+    if d.event == "evaluate" {
+      diags.push((if d.eligible { "show:" } else { "abstain:" }) + d.reason.unwrap_or(""))
+    }
+  })
+  h.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  h.apply_config(ProactivityConfig::{
+    ..default_proactivity_config(),
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    file_local_match_enabled: true,
+    file_cloud_rank_enabled: true,
+    workspace_id: "ws-1",
+    session_id: "sess-1",
+    device_id: "dev-1",
+  })
+  let token = match sctx.recv() {
+    Some(SensorWorkerCmd::Start(1, _, tok, _)) => tok
+    _ => ""
+  }
+  debug_assert(h.sensor_status() == "starting", "starting until hello")
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"hello\",\"token\":\"" + token + "\",\"protocol\":2,\"pid\":88,\"accessibilityGranted\":true}"))
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"environment\",\"locked\":false,\"sessionActive\":true,\"screenSharing\":false,\"accessibilityGranted\":true,\"computerUseActive\":false}"))
+  h.drain()
+  (h, sctx, api_ctx, fc_ctx, diags)
+}
+
+// (the next command sent to the API worker: only asked when one is known to be there, `recv` waits)
+fn h7559_next_decide(api_ctx : ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) -> Option[ProactivityApiCmd] {
+  while true {
+    match api_ctx.recv() {
+      Some(ProactivityApiCmd::FileDecide(a, b, c)) => return Some(ProactivityApiCmd::FileDecide(a, b, c))
+      Some(_) => ()
+      None => return None
+    }
+  }
+  None
+}
+
+test "#7559: a moment judged with nothing to offer is judged again when a T0 file arrives within 15 s, once" {
+  let now_ms = signals::ref_new(10_000L)
+  let (h, sctx, api_ctx, _fc, diags) = h7559(now_ms)
+  debug_assert(h.sensor_status() == "running", "running after hello")
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line()))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  debug_assert(h.lane_f.t1_in_flight() == 0 && diags.length() == 1 && diags[0].starts_with("abstain:"), "nothing in the pool: abstained, no T1")
+  // (a copied file: T0 evidence; the moment is judged again after the stable delay, and asks the ranker)
+  now_ms.v += 2_000L
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\"]}"))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  debug_assert(h.lane_f.t1_in_flight() == 1, "judged again on fresh evidence: T1 asked")
+  let judged = diags.length()
+  // (no third look for more evidence while that decision is in flight)
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":11,\"filePaths\":[\"/Users/lin/Desktop/b.png\"]}"))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  debug_assert(h.lane_f.t1_in_flight() == 1 && diags.length() == judged, "in flight: not judged again")
+  let _ = api_ctx
+}
+
+test "#7559: evidence after 15 s of no typing does not judge the moment again; a refusal is said as hard_refusal" {
+  let now_ms = signals::ref_new(10_000L)
+  let (h, sctx, api_ctx, _fc, diags) = h7559(now_ms)
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line()))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  debug_assert(h.lane_f.t1_in_flight() == 0, "abstained")
+  let _ = api_ctx
+  let before = diags.length()
+  now_ms.v += 15_001L
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\"]}"))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  debug_assert(h.lane_f.t1_in_flight() == 0 && diags.length() == before, "stale moment: not judged again")
+  // (a typed refusal stops on the Mac and is said in the diagnostics)
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line(value="don't attach the file")))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  debug_assert(diags[diags.length() - 1] == "abstain:hard_refusal", "hard_refusal said")
+}
+
+test "#7559: t1_late is judged before the thumbnail, which gets only what is left and never drops an on-time T1" {
+  let now_ms = signals::ref_new(10_000L)
+  let asked : Array[Int64] = []
+  // (the thumbnail takes 300 ms: longer than the 100 ms left)
+  let thumb = fn(_p : String, ms : Int64) -> Option[String] {
+    asked.push(ms)
+    now_ms.v += 300L
+    Some("iVBORw0KGgo=")
+  }
+  let (h, sctx, api_ctx, _fc, diags) = h7559(now_ms, thumb~)
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\"]}"))
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line()))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  if h.lane_f.t1_in_flight() != 1 {
+    debug_assert(false, "T1 asked")
+    return
+  }
+  let cmd = match h7559_next_decide(api_ctx) {
+    Some(c) => c
+    None => return
+  }
+  // (the answer 4400 ms after the moment settled: 100 ms of the budget left)
+  match interpret_proactivity_api_response(cmd, 200, "{\"need_bp\":8200,\"pick\":\"c0\",\"top1_bp\":9100,\"margin_bp\":3400}") {
+    Some(ev) => api_ctx.emit(ev)
+    None => ()
+  }
+  now_ms.v += 4_400L
+  h.drain()
+  debug_assert(asked == [100L], "the thumbnail asked with what is left")
+  match h.visible_card() {
+    Some(c) => debug_assert(c.via == LaneFVia::T1 && !c.preview, "the on-time T1 card is shown, its thumbnail dropped")
+    None => debug_assert(false, "an on-time T1 is never dropped for its thumbnail")
+  }
+}
+
+test "proactivity timing: already-arrived T1 past budget shows card without thumbnail" {
+  let now_ms = signals::ref_new(10_000L)
+  let asked : Array[Int64] = []
+  let thumb = fn(_p : String, ms : Int64) -> Option[String] {
+    asked.push(ms)
+    Some("iVBORw0KGgo=")
+  }
+  let (h, sctx, api_ctx, _fc, _diags) = h7559(now_ms, thumb~)
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\"]}"))
+  sctx.emit(SensorWorkerEv::Line(1, pe_focus_line()))
+  h.drain()
+  now_ms.v += 250L
+  h.drain()
+  if h.lane_f.t1_in_flight() != 1 {
+    debug_assert(false, "T1 asked")
+    return
+  }
+  let cmd = match h7559_next_decide(api_ctx) {
+    Some(c) => c
+    None => return
+  }
+  match interpret_proactivity_api_response(cmd, 200, "{\"need_bp\":8200,\"pick\":\"c0\",\"top1_bp\":9100,\"margin_bp\":3400}") {
+    Some(ev) => api_ctx.emit(ev)
+    None => ()
+  }
+  now_ms.v += LANE_F_T1_BUDGET_MS
+  h.drain()
+  debug_assert(asked.length() == 0, "thumbnail skipped when remaining <= 0")
+  match h.visible_card() {
+    Some(c) => debug_assert(c.via == LaneFVia::T1 && !c.preview, "card shown without thumbnail")
+    None => debug_assert(false, "already-arrived T1 card must not be dropped")
+  }
+}
+
+test "Wave 4.3A host: the sample card, the page's report, an app unmuted and the ready drafts" {
+  let now_ms = signals::ref_new(10_000L)
+  let (h, _sctx, api_ctx, fc_ctx, _diags) = h7559(now_ms)
+  // (Try on desktop: a sample card, no file, no budget)
+  debug_assert(h.preview_file_card("image", None), "shown")
+  let card = match h.visible_card() {
+    Some(c) => c
+    None => {
+      debug_assert(false, "sample card")
+      return
+    }
+  }
+  debug_assert(card.preview && card.binding.file_name == "Screenshot 2026-12-10 at 14.32.png" && card.binding.path == "", "the sample screenshot")
+  let _ = fc_ctx.recv()
+  fc_ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"ready\"}"))
+  fc_ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"shown\",\"cardId\":\"" + card.binding.card_id + "\"}"))
+  h.drain()
+  debug_assert(card.shown, "its receipt came")
+  let (shown, limit) = h.service.governance.shown_stats(now_ms.v)
+  debug_assert(shown == 0 && limit == DAILY_SHOW_LIMIT, "a sample charges nothing")
+  // (the page's report)
+  let r = h.settings_runtime()
+  debug_assert(r.reported && r.sensor_status == "running" && r.accessibility_granted && r.daily_show_limit == DAILY_SHOW_LIMIT, "reported")
+  // (a mute ended from the page)
+  let key = DismissKey::{ auth_epoch: h.service.governance.auth_epoch, app_bundle_id: "com.apple.mail", peer_hash: "", canonical_path: "/a", window_id: None }
+  for _ in 0..<3 {
+    let _ = h.service.governance.record_rejected(key, "Mail", true, now_ms.v)
+  }
+  debug_assert(h.settings_runtime().muted.length() == 1, "muted after three dismissals")
+  h.unmute_app("com.apple.mail")
+  debug_assert(h.settings_runtime().muted.length() == 0, "unmuted")
+  // (the ready drafts: asked for the workspace, kept while it is still the one asked)
+  h.list_drafts("ws-1")
+  debug_assert(api_ctx.recv() == Some(ProactivityApiCmd::ListDrafts("ws-1")), "listDrafts asked")
+  let (method, path, _) = encode_proactivity_api_request(ProactivityApiCmd::ListDrafts("ws 1"))
+  debug_assert(method == "GET" && path == "/v1/comma/proactive/drafts?workspace_id=ws%201", "its request")
+  match interpret_proactivity_api_response(ProactivityApiCmd::ListDrafts("ws-1"), 200, "{\"drafts\":[{\"draft_id\":\"d1\",\"draft_rev\":2,\"root_key\":\"r\",\"mail_key\":\"m\",\"title\":\"Q4 review\",\"expires_at_ms\":99}]}") {
+    Some(ev) => api_ctx.emit(ev)
+    None => ()
+  }
+  h.drain()
+  debug_assert(h.settings_runtime().drafts.length() == 1 && h.settings_runtime().drafts[0].title == "Q4 review", "ready draft")
+  debug_assert(parse_ready_drafts(200, "{\"drafts\":[{\"draft_id\":\"\",\"draft_rev\":2,\"root_key\":\"r\",\"mail_key\":\"m\",\"title\":\"x\",\"expires_at_ms\":1}]}") is None, "a malformed answer is none")
+  h.list_drafts("")
+  debug_assert(h.settings_runtime().drafts.length() == 0, "forgotten as the page closes")
+}

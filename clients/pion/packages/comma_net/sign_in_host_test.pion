@@ -1,0 +1,44 @@
+// The loopback sign-ins' pages (subscription-authorization-page.ts) and where a provider's request may go.
+
+import "base64"
+import "crypto"
+
+test "loopback pages: received and denied link back and close themselves; invalid and not found do neither" {
+  let received = authorization_response("received", "subscription", "comma")
+  debug_assert(received.starts_with("HTTP/1.1 200 OK") && received.contains("<title>Authorization received</title>"), "received")
+  debug_assert(received.contains("Comma is saving the account to Model & API.") || received.contains("Comma is saving the account to "), "a plan's words")
+  debug_assert(received.contains("<a id=\"comma-return\" class=\"action\" href=\"comma://authorization/return\">Return to Comma</a>") && received.contains("data-auto-close=\"true\""), "Return to Comma, closing")
+  let byok = authorization_response("received", "byok", "comma-staging")
+  debug_assert(byok.contains("Comma is saving the TokenDance key. Then choose a model.") && byok.contains("comma-staging://authorization/return"), "TokenDance's words")
+  let denied = authorization_response("denied", "byok", "comma")
+  debug_assert(denied.starts_with("HTTP/1.1 400") && denied.contains("Authorization not completed") && denied.contains("comma-return") && denied.contains("data-auto-close=\"true\""), "denied")
+  let invalid = authorization_response("invalid", "subscription", "comma")
+  debug_assert(invalid.starts_with("HTTP/1.1 400") && invalid.contains("This link is no longer valid") && !invalid.contains("id=\"comma-return\"") && invalid.contains("data-auto-close=\"false\""), "invalid: no way back, stays")
+  let stray = authorization_response("notFound", "subscription", "comma")
+  debug_assert(stray.starts_with("HTTP/1.1 404") && stray.contains("Page not found") && !stray.contains("id=\"comma-return\""), "not found")
+  // (only its one script runs: the policy names its hash, nothing loads)
+  let script_hash = base64::encode(crypto::sha256("\nconst returnLink = document.getElementById(\"comma-return\");\nconst closeLater = () => window.setTimeout(() => window.close(), 1500);\nreturnLink?.addEventListener(\"click\", closeLater);\nif (document.body.dataset.autoClose === \"true\") closeLater();\n".to_bytes()))
+  debug_assert(received.contains("content-security-policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-" + script_hash + "'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"), "the strict policy")
+  let head_end = received.index_of("\r\n\r\n")
+  let body = received.slice(head_end + 4, received.length())
+  debug_assert(received.contains("content-length: " + body.to_bytes().length().to_string() + "\r\n"), "content-length in bytes")
+}
+
+test "loopback provider requests: https to a public host only" {
+  match provider_target("https://tokendance.space/portal/api/v1/auth/keys") {
+    Ok((o, path)) => debug_assert(o.scheme == "https" && o.host == "tokendance.space" && o.port == 443 && path == "/portal/api/v1/auth/keys", "TokenDance's exchange")
+    Err(e) => debug_assert(false, e)
+  }
+  for u in ["http://tokendance.space/x", "https://127.0.0.1/x", "https://localhost:8443/x", "https://10.0.0.2/x", "https://u:p@tokendance.space/x"] {
+    debug_assert(provider_target(u) is Err(_), "refused: " + u)
+  }
+}
+
+test "loopback requests: a head with two Hosts is no return; a fragment is never a provider's address" {
+  debug_assert(parse_loopback_request("GET /callback?state=s HTTP/1.1\r\nHost: localhost:9\r\nHost: evil.example\r\n\r\n") is None, "two Hosts")
+  match parse_loopback_request("GET /callback?state=s HTTP/1.1\r\nHost: localhost:9\r\n\r\n") {
+    Some(r) => debug_assert(is_return(r, 9, "/callback"), "one Host")
+    None => debug_assert(false, "parsed")
+  }
+  debug_assert(provider_target("https://tokendance.space/portal/api/v1/auth/keys#x") is Err(_), "fragment")
+}

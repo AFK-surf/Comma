@@ -428,12 +428,23 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   }
   app.on_step(fn() { bridge.sync() })
   let quit = QuitFlow::new()
+  // (a sign-in's browser came back: the window to the front, unless the app is quitting)
+  app.on_return_to_app(fn() { if !quit.quitting() { window_to_front() } })
   // The worker's results reach the core before each frame, all of one frame's in one batch.
   let _ = ui::on_before_frame(fn() {
     // (whether a Router reply in Home reaches the person, as it stands when a presence reading comes in: presence.pion)
     app.core.set_home_replies_shown(desktop_home_replies_shown(bridge.model, os=desktop_os(), quitting=quit.quitting()))
     let _ = queue.drain(fn(ev : comma_net::NetEvent) { app.receive(ev) })
   })
+  // A Comma device's Bluetooth setup where this computer has it (macOS: device_setup_host.pion), its records on a thread
+  // of their own; its answers reach the core before each frame.
+  let (ds_store, ds_store_ctx) : (ui::Worker[DeviceStoreCmd, DeviceStoreEv], ui::WorkerCtx[DeviceStoreCmd, DeviceStoreEv]) = ui::Worker::pair()
+  let device_setup = DeviceSetupHost::new(app.core, ds_store)
+  if device_setup.supported() {
+    app.on_device_setup(fn(id : Int, op : String, input : String) { device_setup.call(id, op, input) })
+    bridge.set_device_setup_supported(true)
+    let _ = ui::on_before_frame(fn() { device_setup.drain(fn(id : Int, r : Result[String, String]) { app.device_setup_done(id, r) }) })
+  }
   // The shell (links, the tray, the global shortcut, notifications, login items, updates: shell.pion), its update
   // checks on a thread of their own.
   let (updates, update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
@@ -458,6 +469,9 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   // touch the disk, which a synced or scanned folder can hold up)
   let (download_worker, download_ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
   let shell = install_shell(bridge, opts.channel, feed, updates, mini, prefs~, wall_ms=Some(fn() { clock_now_ms(w) }), update_clock~, browser_downloads=download_worker)
+  // (Drive's Download all kept as one folder in Downloads: its folders and files written on a thread of their own)
+  let (drive_folder_worker, drive_folder_ctx) : (ui::Worker[DriveFolderCmd, DriveFolderEv], ui::WorkerCtx[DriveFolderCmd, DriveFolderEv]) = ui::Worker::pair()
+  install_drive_folders(bridge, drive_folder_worker)
   shell.use_velopack(role.velo, role.kind == UpdateKind::VelopackLibraryMissing)
   // The desktop's own parts (desk.pion, audio_host.pion, quick_chat.pion; comma_host's windows, clipboard and drops),
   // their files and programs on two threads of their own.
@@ -475,6 +489,8 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let audio = AudioHost::new(bridge, audio_worker, dir, scripted~, util_worker=audio_util_worker, probe_worker=audio_probe_worker)
   let connector_dirs = electron_user_data_dirs(w, opts.channel, dir)
   let desk = DeskHost::new(bridge, desk_worker, dir, book, wipe=fn() { app.wipe_store() }, audio~, prefs~, connector_dirs~, drive_held=drive_hold != "")
+  // (this Mac's compute node: Settings › Devices' sandbox, its service on a thread of its own: compute_node_host.pion)
+  let compute_thread = compute_node_host(desktop_os() == DesktopOs::MacOS, account=fn() { bridge.model.user_id() })
   let (station_worker, station_ctx) : (ui::Worker[StationCmd, StationEv], ui::WorkerCtx[StationCmd, StationEv]) = ui::Worker::pair()
   let (station_aux_worker, station_aux_ctx) : (ui::Worker[StationAuxCmd, StationEv], ui::WorkerCtx[StationAuxCmd, StationEv]) = ui::Worker::pair()
   // (the workspaces that may use this computer's Drive: published on this thread, each station write's snapshot taken
@@ -500,6 +516,14 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let mac_reset_gen = AtomicInt::new(0)
   let mac_apps = MacAppsHost::new(bridge, mac_worker, dir, desktop_os() == DesktopOs::MacOS, reset_gen=mac_reset_gen)
   desk.on_probed(fn(helpers : String) { mac_apps.probed(helpers) })
+  // (Blender for Agents on macOS and Windows, as the Electron app serves it: a thread of its own, the client control's
+  // port listened on here so each connection file names it; only where the package carries the bridge script)
+  let bl_asks : Channel[BlenderAsk] = Channel::new(0)
+  let bl_said : ui::EventQueue[BlenderSaid] = ui::EventQueue::new()
+  let bl_scripts = resources_dir(w) + "/blender"
+  let bl_control = if role.main && desktop_os() != DesktopOs::Linux && fs_exists(w, bl_scripts + "/comma_bridge.py") { blender_control_listen(w) } else { None }
+  let bl_token = os_random_hex(32)
+  let blender = match bl_control { Some(_) => Some(BlenderHost::new(bridge, bl_asks, bl_said)); None => None }
   // (this computer's productivity clues for the task-first onboarding: scanned on a thread of their own, put for the
   // workspace open at most every 30 minutes: onboarding_discovery.pion)
   let (discovery_worker, discovery_ctx) : (ui::Worker[DiscoveryCmd, DiscoveryEv], ui::WorkerCtx[DiscoveryCmd, DiscoveryEv]) = ui::Worker::pair()
@@ -552,6 +576,8 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   shell.proactivity = Some(ProactivityHost::new(if mac { Some(proactivity_fc_worker) } else { None }, if mac { Some(proactivity_sensor_worker) } else { None }, api_worker=if mac { Some(proactivity_api_worker) } else { None }, supported=mac, home_directory=user_home(w), stat_probe=fn(p : String) { proactivity_stat(w, p) }, preview_ports=PreviewWindowPorts::{ ..preview_window_ports(), wake_at: fn(at : Int64) { preview_wake.wake_at(at) } }))
   follow_site_permissions(desk.sites)
   let clip = comma_host::install_clipboard(bridge)
+  // (a computer's screen in the sidebar, viewed on a two-way stream the core holds with its station)
+  install_remote_screen(Some(core_screen_way(app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) })))
   let res = resources_dir(w)
   // (an inheriting Windows build keeps the station release and Cua Driver where the Electron app did, and looks for them
   // there alone: `packaged_station_dir`, `inherited_computer_use_path`)
@@ -559,7 +585,14 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   if inherited_layout && !fs_exists(w, inherited_computer_use_path(res)) {
     io_eprintln("comma_desktop: Computer Use (Cua Driver) is not in this inheriting build's place: " + inherited_computer_use_path(res))
   }
-  shell.attach(desk~, quick~, audio~, mac=mac_apps, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" })
+  // (Settings › Voice's samples on this Mac: a player and its stopper, each a thread of its own (voice_sample_host.pion))
+  let (sample_worker, sample_ctx) : (ui::Worker[SampleCmd, SampleEv], ui::WorkerCtx[SampleCmd, SampleEv]) = ui::Worker::pair()
+  let (sample_stop_worker, sample_stop_ctx) : (ui::Worker[SampleStopCmd, SampleEv], ui::WorkerCtx[SampleStopCmd, SampleEv]) = ui::Worker::pair()
+  let voice_sample = if mac { Some(VoiceSampleHost::new(bridge, sample_worker, sample_stop_worker, dir)) } else { None }
+  match voice_sample {
+    Some(vs) => shell.attach(desk~, quick~, audio~, mac=mac_apps, voice_sample=vs, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" })
+    None => shell.attach(desk~, quick~, audio~, mac=mac_apps, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" })
+  }
   let voice_audio_core = shell.voice_call.core
   let voice_audio_ch = shell.voice_call.audio_ch
   // The quit, a state entered once (QUIT_LIMIT_MS from it to the process's end): what a person uses stops first
@@ -629,12 +662,15 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   shell.point_ask = Some(point_ask)
   shell.point_ask_env_override = pa_env != "" && pa_env != "off"
   let _ = ui::on_before_frame(fn() { point_ask.sync_from_core() })
-  bridge.on_shell(fn(e : comma_app_state::Effect) { if !os_sys.effect(e) { shell.effect(e) } })
+  bridge.on_shell(fn(e : comma_app_state::Effect) { if !os_sys.effect(e) && !(match blender { Some(b) => b.effect(e); None => false }) { shell.effect(e) } })
   let (sound_worker, sound_ctx) : (ui::Worker[SoundCmd, SoundEv], ui::WorkerCtx[SoundCmd, SoundEv]) = ui::Worker::pair()
   let player = SoundPlayer::new(sound_worker, if res == "" { "" } else { res + "/sounds" })
   comma_app::set_onboarding_sound(Some(player.port()))
   let (browser_import_worker, browser_import_ctx) : (ui::Worker[BrowserImportCmd, BrowserImportEv], ui::WorkerCtx[BrowserImportCmd, BrowserImportEv]) = ui::Worker::pair()
   let _browser_import = install_browser_import(bridge, browser_import_worker)
+  // (a page's passkey from a phone: its dialog, and its tunnels on a thread of their own: passkey_host.pion)
+  let (passkey_worker, passkey_ctx) : (ui::Worker[PasskeyTunnelCmd, PasskeyTunnelEv], ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) = ui::Worker::pair()
+  let passkeys = install_browser_passkeys(bridge, passkey_worker)
   // (no Drive node while the Electron app's data is not settled here: `drive_hold` says why, and nothing is run)
   let synch_bin = if drive_hold != "" { "" } else { window_synch_bin(w, res) }
   let synch_host = install_synch_host(bridge, synch_link, dir + "/synchronicity", "", synch_bin, held=drive_hold)
@@ -702,12 +738,23 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
       update_clock_run(update_clock, fn() { clock_monotonic_us() / 1000L }, fn() { ls_clock_now_ms() }, fn(ms : Int) { ls_sleep_ms(ms) }, fn() { ui::wake_now() })
     })
     spawn(s, fn() -> Unit { desk_ctx.run_loop(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { desk_step(w, cmd, emit) }) })
+    match compute_thread {
+      Some(t) => spawn(s, fn() -> Unit { compute_node_worker_run(w, t, place, opts.api()) })
+      None => ()
+    }
+    if device_setup.supported() {
+      spawn(s, fn() -> Unit { run_device_store(ds_store_ctx, place) })
+    }
     // (no station worker while it is held for good: nothing is queued for one, `LocalStationHost::to_worker`; one held
     // while the handoff is tried again waits, given nothing, until it is let go)
     if station_hold == "" || handoff_retrying {
       spawn(s, fn() -> Unit {
         let st_state = StationWorkerState::new(if res != "" { packaged_station_dir(res, desktop_os(), inherited_layout) } else { exe_dir(w) }, dir, user_home(w), desktop_os(), resources=res, inherit=inherited_layout, synch_bin~, drive_grants~)
         st_state.station.log = fn(line : String) { hostapi::log(line) }
+        match bl_control {
+          Some((_, port)) => st_state.connector.client_control = ("http://127.0.0.1:" + port.to_string(), bl_token)
+          None => ()
+        }
         st_state.station.quit_asked = fn() { station_quit.load() == 1 }
         let emit = fn(ev : StationEv) { station_ctx.emit(ev) }
         station_serve(fn(ms : Int64) -> StationIn {
@@ -761,6 +808,10 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     }
     spawn(s, fn() -> Unit { files_ctx.run_loop(fn(cmd : comma_host::FilesCmd, emit : (comma_host::FilesEv) -> Unit) { comma_host::files_step_io(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { mac_ctx.run_loop(fn(cmd : MacCmd, emit : (MacEv) -> Unit) { mac_step(w, cmd, mac_reset_gen, emit) }) })
+    match bl_control {
+      Some((fd, _)) => spawn(s, fn() -> Unit { blender_serve(w, BlenderServe::new(dir + "/blender", blender_place_of(w, desktop_os(), user_home(w)), bl_scripts, fd, bl_token, fn(ev : BlenderSaid) { bl_said.emit(ev) }), bl_asks) })
+      None => ()
+    }
     spawn(s, fn() -> Unit { discovery_ctx.run_loop(fn(cmd : DiscoveryCmd, emit : (DiscoveryEv) -> Unit) { discovery_step(w, cmd, emit) }) })
     nearby_run(w, s, nearby_ctxs)
     if mac {
@@ -776,8 +827,18 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     spawn(s, fn() -> Unit { qc_dict_ctx.run_loop(fn(cmd : QcDictCmd, emit : (QcDictEv) -> Unit) { qc_dict_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { qc_ws_ctx.run_loop(fn(cmd : QcWsCmd, emit : (QcDictEv) -> Unit) { qc_ws_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { sound_ctx.run_loop(fn(cmd : SoundCmd, emit : (SoundEv) -> Unit) { sound_step(w, cmd, emit) }) })
+    if mac {
+      spawn(s, fn() -> Unit { sample_ctx.run_loop(fn(cmd : SampleCmd, emit : (SampleEv) -> Unit) { sample_step(w, cmd, emit) }) })
+      spawn(s, fn() -> Unit { sample_stop_ctx.run_loop(fn(cmd : SampleStopCmd, emit : (SampleEv) -> Unit) { sample_stop_step(w, cmd, emit) }) })
+    }
     spawn(s, fn() -> Unit { loc_ctx.run_loop(fn(cmd : LocCmd, emit : (LocEv) -> Unit) { loc_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { passkey_tunnels_run(w, passkey_ctx) })
     spawn(s, fn() -> Unit { download_ctx.run_loop(fn(cmd : BrowserDownloadCmd, emit : (BrowserDownloadEv) -> Unit) { browser_download_step(cmd, emit) }) })
+    spawn(s, fn() -> Unit {
+      let roots : Map[Int, String] = Map::new()
+      let order : Array[Int] = []
+      drive_folder_ctx.run_loop(fn(cmd : DriveFolderCmd, emit : (DriveFolderEv) -> Unit) { drive_folder_step(w, cmd, emit, roots, order) })
+    })
     spawn(s, fn() -> Unit { run_point_worker(point_ctx, point_hover_gen) })
     spawn(s, fn() -> Unit {
       let env = real_browser_import_env(w, desktop_os())
@@ -894,7 +955,11 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     station_worker.close()
     station_aux_worker.close()
     desk_worker.close()
+    compute_node_close()
+    device_setup.close()
+    ds_store.close()
     mac_worker.close()
+    let _ = bl_asks.send(BlenderAsk::BlStop)
     cal_worker.close()
     match shell.notch {
       Some(nh) => nh.dispose()
@@ -914,10 +979,21 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     audio_probe_worker.close()
     player.stop()
     sound_worker.close()
+    // (a voice sample playing ended before its player's thread is let go)
+    match voice_sample {
+      Some(vs) => vs.stop()
+      None => ()
+    }
+    sample_stop_worker.close()
+    sample_worker.close()
     point_worker.close()
     loc_worker.close()
     browser_import_worker.close()
+    // (every phone passkey request ends, its keys wiped, before its tunnels' thread is let go)
+    passkeys.close_all()
+    passkey_worker.close()
     download_worker.close()
+    drive_folder_worker.close()
     update_clock.stop()
     updates.close()
     quit_go.close()
@@ -1001,6 +1077,7 @@ fn demo(w : World, run_app : String) -> Int {
   comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
     match what {
       comma_app::WebSlot::MiniAppSlot(id) => mini.mount(slot, id)
+      comma_app::WebSlot::HtmlPreviewSlot(id, bytes) => comma_host::mount_html_preview(slot, id, bytes)
       _ => false
     }
   }))
@@ -1190,7 +1267,7 @@ pub fn main(world : World) -> Int {
     Mode::Demo => {
       host::install()
       // (the system's language, before the first page: the sign-in page speaks it while the choice is "Follow system")
-      comma_app::set_system_locale(comma_app::system_locale_of(system_languages(world)))
+      comma_app::set_system_locale(comma_app::system_locale_of(hostapi::preferred_languages()))
       let _ = use_fonts(world)
       demo(world, env_get(world, "COMMA_DEMO_APP").unwrap_or(""))
     }
@@ -1213,7 +1290,7 @@ pub fn main(world : World) -> Int {
       }
       host::install()
       // (the system's language, before the first page: the sign-in page speaks it while the choice is "Follow system")
-      comma_app::set_system_locale(comma_app::system_locale_of(system_languages(world)))
+      comma_app::set_system_locale(comma_app::system_locale_of(hostapi::preferred_languages()))
       let _ = use_fonts(world)
       window(world, opts, info, role)
     }

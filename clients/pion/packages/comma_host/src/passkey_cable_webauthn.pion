@@ -1,0 +1,635 @@
+// The WebAuthn client steps Chromium runs for a phone's (hybrid) request, as the Electron app's
+// `browser-sidebar/hybrid/webauthn.ts` (#7555): the page's options read with bounds as wide as Chromium's (a site
+// Chromium serves is never refused here, unusable entries dropped later), the relying party checked against the page's
+// origin, the client data, and the one CTAP command the phone gets, with only the credentials a phone can use. Options
+// refused are told by path and code, never by value; a buffer that is not one is left to the native call.
+
+import "base64"
+import "comma_protocol"
+import "crypto"
+import "json"
+import "psl"
+
+///|
+/// A credential of the page's list: its id (base64url) and transports.
+#derive(Eq)
+pub struct CableCredential {
+  pub id : String
+  pub transports : Array[String]
+}
+
+///|
+/// The page's options, read (`pageCredentialRequestSchema`): a new passkey (`create`) or a sign-in. `creds` is the
+/// exclude list of a create, the allow list of a get.
+pub struct CableRequest {
+  pub create : Bool
+  pub challenge : String
+  pub rp_id : String
+  pub rp_name : String
+  pub user_id : String
+  pub user_name : String
+  pub user_display : String
+  pub algs : Array[(Int64, String)]
+  pub creds : Array[CableCredential]
+  pub resident_key : String
+  pub require_resident_key : Bool
+  pub user_verification : String
+  pub attestation : String
+  pub cred_props : Bool
+}
+
+///|
+/// The page's request read: asked, refused (where, as `path:code` pairs, at most five), or left to the browser's own
+/// call (a buffer that is no `BufferSource`: the native call reports the TypeError).
+pub enum CableAsk {
+  Ask(CableRequest)
+  Invalid(String)
+  Native
+}
+
+// (the reader of one request: where it failed, and whether a buffer was not one)
+struct Reading {
+  issues : Array[String]
+  mut native : Bool
+}
+
+fn Reading::fail(self : Reading, path : String, code : String) -> Unit {
+  self.issues.push((if path == "" { "(root)" } else { path }) + ":" + code)
+}
+
+// (base64url of at most `max` bytes, at least `min`)
+fn Reading::b64(self : Reading, o : json::JsonObject, key : String, path : String, max : Int, min~ : Int = 0, optional~ : Bool = false) -> String {
+  match o.get(key) {
+    None => {
+      if !optional {
+        self.fail(path, "invalid_type")
+      }
+      ""
+    }
+    Some(json::Json::Str(s)) => {
+      if !b64_chars(s) {
+        self.fail(path, "invalid_string")
+      } else if s.length() > (max * 4 + 2) / 3 {
+        self.fail(path, "too_big")
+      } else if s.length() < (min * 4 + 2) / 3 {
+        self.fail(path, "too_small")
+      }
+      s
+    }
+    Some(_) => {
+      self.native = true
+      ""
+    }
+  }
+}
+
+fn Reading::text(self : Reading, o : json::JsonObject, key : String, path : String, max : Int, optional~ : Bool = true) -> String {
+  match o.get(key) {
+    None => {
+      if !optional {
+        self.fail(path, "invalid_type")
+      }
+      ""
+    }
+    Some(json::Json::Str(s)) => {
+      if s.length() > max {
+        self.fail(path, "too_big")
+      }
+      s
+    }
+    Some(_) => {
+      self.fail(path, "invalid_type")
+      ""
+    }
+  }
+}
+
+fn Reading::object(self : Reading, o : json::JsonObject, key : String, path : String, optional~ : Bool = false) -> json::JsonObject {
+  match o.get(key) {
+    Some(json::Json::Object(x)) => x
+    None if optional => json::JsonObject::empty()
+    _ => {
+      self.fail(path, "invalid_type")
+      json::JsonObject::empty()
+    }
+  }
+}
+
+fn Reading::list(self : Reading, o : json::JsonObject, key : String, path : String, max : Int) -> Array[json::Json] {
+  match o.get(key) {
+    None => []
+    Some(json::Json::Array(xs)) => {
+      if xs.length() > max {
+        self.fail(path, "too_big")
+        return []
+      }
+      xs
+    }
+    Some(_) => {
+      self.fail(path, "invalid_type")
+      []
+    }
+  }
+}
+
+fn Reading::creds(self : Reading, o : json::JsonObject, key : String, path : String) -> Array[CableCredential] {
+  let out : Array[CableCredential] = []
+  let xs = self.list(o, key, path, 256)
+  for i in 0..<xs.length() {
+    let at = path + "." + i.to_string()
+    match xs[i] {
+      json::Json::Object(c) => {
+        let id = self.b64(c, "id", at + ".id", 4096)
+        let ts : Array[String] = []
+        let raw = self.list(c, "transports", at + ".transports", 16)
+        for j in 0..<raw.length() {
+          match raw[j] {
+            json::Json::Str(t) => if t.length() > 64 { self.fail(at + ".transports." + j.to_string(), "too_big") } else { ts.push(t) }
+            _ => self.fail(at + ".transports." + j.to_string(), "invalid_type")
+          }
+        }
+        out.push(CableCredential::{ id, transports: ts })
+      }
+      _ => self.fail(at, "invalid_type")
+    }
+  }
+  out
+}
+
+fn b64_chars(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if !((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2D || c == 0x5F) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The page's request (`{"kind": "create" | "get", "options": …}`, every buffer base64url) read.
+pub fn cable_request(raw : String) -> CableAsk {
+  let top = match json::parse(raw) {
+    Ok(json::Json::Object(o)) => o
+    _ => return CableAsk::Invalid("(root):invalid_type")
+  }
+  let r = Reading::{ issues: [], native: false }
+  let create = match top.get("kind") {
+    Some(json::Json::Str("create")) => true
+    Some(json::Json::Str("get")) => false
+    _ => return CableAsk::Invalid("kind:invalid_union_discriminator")
+  }
+  let o = r.object(top, "options", "options")
+  let challenge = r.b64(o, "challenge", "options.challenge", 16384)
+  let mut req = CableRequest::{
+    create,
+    challenge,
+    rp_id: "",
+    rp_name: "",
+    user_id: "",
+    user_name: "",
+    user_display: "",
+    algs: [],
+    creds: [],
+    resident_key: "",
+    require_resident_key: false,
+    user_verification: "",
+    attestation: "",
+    cred_props: false,
+  }
+  if create {
+    let rp = r.object(o, "rp", "options.rp")
+    let user = r.object(o, "user", "options.user")
+    let sel = r.object(o, "authenticatorSelection", "options.authenticatorSelection", optional=true)
+    let ext = r.object(o, "extensions", "options.extensions", optional=true)
+    let algs : Array[(Int64, String)] = []
+    let params = r.list(o, "pubKeyCredParams", "options.pubKeyCredParams", 64)
+    if o.get("pubKeyCredParams") is None {
+      r.fail("options.pubKeyCredParams", "invalid_type")
+    }
+    for i in 0..<params.length() {
+      let at = "options.pubKeyCredParams." + i.to_string()
+      match params[i] {
+        json::Json::Object(p) => {
+          let alg = match p.get("alg") {
+            Some(json::Json::Int(n)) => n
+            _ => {
+              r.fail(at + ".alg", "invalid_type")
+              0L
+            }
+          }
+          algs.push((alg, r.text(p, "type", at + ".type", 32, optional=false)))
+        }
+        _ => r.fail(at, "invalid_type")
+      }
+    }
+    req = CableRequest::{
+      ..req,
+      rp_id: r.text(rp, "id", "options.rp.id", 253),
+      rp_name: r.text(rp, "name", "options.rp.name", 1024, optional=false),
+      user_id: r.b64(user, "id", "options.user.id", 64, min=1),
+      user_name: r.text(user, "name", "options.user.name", 1024, optional=false),
+      user_display: r.text(user, "displayName", "options.user.displayName", 1024),
+      algs,
+      creds: r.creds(o, "excludeCredentials", "options.excludeCredentials"),
+      resident_key: r.text(sel, "residentKey", "options.authenticatorSelection.residentKey", 32),
+      require_resident_key: sel.get("requireResidentKey") is Some(json::Json::Bool(true)),
+      user_verification: r.text(sel, "userVerification", "options.authenticatorSelection.userVerification", 32),
+      attestation: r.text(o, "attestation", "options.attestation", 32),
+      cred_props: ext.get("credProps") is Some(json::Json::Bool(true)),
+    }
+  } else {
+    req = CableRequest::{
+      ..req,
+      rp_id: r.text(o, "rpId", "options.rpId", 253),
+      creds: r.creds(o, "allowCredentials", "options.allowCredentials"),
+      user_verification: r.text(o, "userVerification", "options.userVerification", 32),
+    }
+  }
+  if r.native {
+    return CableAsk::Native
+  }
+  if r.issues.length() > 0 {
+    let shown : Array[String] = []
+    for i in 0..<(if r.issues.length() < 5 { r.issues.length() } else { 5 }) {
+      shown.push(r.issues[i])
+    }
+    return CableAsk::Invalid(shown.join(", "))
+  }
+  CableAsk::Ask(req)
+}
+
+///|
+/// The log line of a refused request: where its options failed, never their values.
+pub fn cable_refused_line(fields : String) -> String {
+  "[browser-passkeys] refused a request: invalid options (" + fields + ")"
+}
+
+///|
+/// The relying party a request of the page at `origin` uses (`requested`: "" the page's host), after Chromium's checks:
+/// a secure page (HTTPS, or HTTP on localhost), and the id its host or a domain above it that is no public suffix.
+/// Err: the DOMException's name ("SecurityError").
+pub fn cable_rp_id(origin : String, requested : String) -> Result[String, String] {
+  let lower = ascii_lower(origin)
+  let rest = if lower.starts_with("https://") {
+    lower.slice(8, lower.length())
+  } else if lower.starts_with("http://localhost") {
+    lower.slice(7, lower.length())
+  } else {
+    return Err("SecurityError")
+  }
+  let mut host = rest
+  // (no userinfo: `https://evil@example.com`'s authority is never a host)
+  let path_at = host.index_of("/")
+  if (if path_at >= 0 { host.slice(0, path_at) } else { host }).contains("@") {
+    return Err("SecurityError")
+  }
+  for stop in ["/", "?", "#", ":"] {
+    let at = host.index_of(stop)
+    if at >= 0 {
+      host = host.slice(0, at)
+    }
+  }
+  if host == "" || (lower.starts_with("http://") && host != "localhost") {
+    return Err("SecurityError")
+  }
+  let rp = if requested == "" { host } else { ascii_lower(requested) }
+  if rp == host {
+    return Ok(rp)
+  }
+  match psl::registrable_domain(host) {
+    Some(site) if host.ends_with("." + rp) && (rp == site || rp.ends_with("." + site)) => Ok(rp)
+    _ => Err("SecurityError")
+  }
+}
+
+///|
+/// The client data a request signs, in Chromium's member order (`client_data_json.cc`), its challenge re-encoded.
+pub fn cable_client_data(create : Bool, challenge : String, origin : String) -> Bytes {
+  let c = match base64::url_decode_no_pad(challenge) {
+    Ok(b) => base64::url_encode_no_pad(b)
+    Err(_) => challenge
+  }
+  comma_protocol::encode(comma_protocol::jobj([("type", comma_protocol::jstr(if create { "webauthn.create" } else { "webauthn.get" })), ("challenge", comma_protocol::jstr(c)), ("origin", comma_protocol::jstr(origin)), ("crossOrigin", json::Json::Bool(false))])).to_bytes()
+}
+
+fn positive(v : Option[Cbor]) -> Option[Int] {
+  match v {
+    Some(Cbor::UInt(n)) if n > 0L && n < 1000000L => Some(n.to_int())
+    _ => None
+  }
+}
+
+fn id_bytes(id : String) -> Bytes {
+  match base64::url_decode_no_pad(id) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+///|
+/// The entries of a credential list the phone can take (`phoneCredentials`): no empty id, none longer than its getInfo's
+/// `maxCredentialIdLength` (8) and, with `hybrid_only`, only those whose transports let a phone ("hybrid", or its older
+/// name "cable", or none said); at most its `maxCredentialCountInList` (7).
+pub fn phone_credentials(list : Array[CableCredential], info : Cbor, hybrid_only : Bool) -> Array[CableCredential] {
+  let max_count = positive(cbor_get(info, 7L))
+  let max_len = positive(cbor_get(info, 8L))
+  let out : Array[CableCredential] = []
+  for c in list {
+    let n = id_bytes(c.id).length()
+    let fits = match max_len {
+      Some(m) => n <= m
+      None => true
+    }
+    let phone = !hybrid_only || c.transports.length() == 0 || c.transports.contains("hybrid") || c.transports.contains("cable")
+    if n > 0 && fits && phone && (match max_count { Some(m) => out.length() < m; None => true }) {
+      out.push(c)
+    }
+  }
+  out
+}
+
+fn supports(info : Cbor, option : String) -> Bool {
+  match cbor_get(info, 4L) {
+    Some(o) => cbor_is(cbor_field(o, option), Cbor::Flag(true))
+    None => false
+  }
+}
+
+fn descriptors(list : Array[CableCredential]) -> Cbor {
+  let out : Array[Cbor] = []
+  for c in list {
+    out.push(Cbor::Dict([(Cbor::Text("id"), Cbor::Bin(id_bytes(c.id))), (Cbor::Text("type"), Cbor::Text("public-key"))]))
+  }
+  Cbor::List(out)
+}
+
+///|
+/// The one CTAP command a phone gets (`cmd ‖ CBOR`), whether it makes a discoverable passkey, and the credentials it
+/// was sent (a sign-in's).
+pub struct CableCommand {
+  pub command : Bytes
+  pub rk : Bool
+  pub allow : Array[CableCredential]
+}
+
+///|
+/// authenticatorMakeCredential or authenticatorGetAssertion for `req` at `rp_id` over `client_data`, as the phone's
+/// getInfo `info` allows. Err: the DOMException's name, "NotAllowedError" where the page lists credentials and none
+/// can be used with a phone (an empty list would let the phone use any of its passkeys for the site).
+pub fn cable_command(req : CableRequest, rp_id : String, client_data : Bytes, info : Cbor) -> Result[CableCommand, String] {
+  let hash = crypto::sha256(client_data)
+  let uv = supports(info, "uv")
+  if req.create {
+    let resident = if req.resident_key != "" { req.resident_key } else if req.require_resident_key { "required" } else { "discouraged" }
+    let rk = resident == "required" || resident == "preferred" && supports(info, "rk")
+    let exclude = phone_credentials(req.creds, info, false)
+    // (an empty list means ES256 and RS256: WebAuthn §5.1.3, step 10)
+    let algs = if req.algs.length() > 0 { req.algs } else { [(-7L, "public-key"), (-257L, "public-key")] }
+    let params : Array[Cbor] = []
+    for a in algs {
+      params.push(Cbor::Dict([(Cbor::Text("alg"), cbor_int(a.0)), (Cbor::Text("type"), Cbor::Text(a.1))]))
+    }
+    let opts : Array[(Cbor, Cbor)] = []
+    if rk {
+      opts.push((Cbor::Text("rk"), Cbor::Flag(true)))
+    }
+    if uv {
+      opts.push((Cbor::Text("uv"), Cbor::Flag(true)))
+    }
+    let body : Array[(Cbor, Cbor)] = [
+      (Cbor::UInt(1L), Cbor::Bin(hash)),
+      (Cbor::UInt(2L), Cbor::Dict([(Cbor::Text("id"), Cbor::Text(rp_id)), (Cbor::Text("name"), Cbor::Text(req.rp_name))])),
+      // (iPhones refuse a hybrid passkey without a display name, even "")
+      (Cbor::UInt(3L), Cbor::Dict([(Cbor::Text("id"), Cbor::Bin(id_bytes(req.user_id))), (Cbor::Text("name"), Cbor::Text(req.user_name)), (Cbor::Text("displayName"), Cbor::Text(req.user_display))])),
+      (Cbor::UInt(4L), Cbor::List(params)),
+    ]
+    if exclude.length() > 0 {
+      body.push((Cbor::UInt(5L), descriptors(exclude)))
+    }
+    body.push((Cbor::UInt(7L), Cbor::Dict(opts)))
+    return Ok(CableCommand::{ command: prefixed(1, cbor_encode(Cbor::Dict(body))), rk, allow: [] })
+  }
+  let allow = phone_credentials(req.creds, info, true)
+  if req.creds.length() > 0 && allow.length() == 0 {
+    return Err("NotAllowedError")
+  }
+  let need_uv = allow.length() == 0 || req.user_verification != "discouraged"
+  let body : Array[(Cbor, Cbor)] = [(Cbor::UInt(1L), Cbor::Text(rp_id)), (Cbor::UInt(2L), Cbor::Bin(hash))]
+  if allow.length() > 0 {
+    body.push((Cbor::UInt(3L), descriptors(allow)))
+  }
+  body.push((Cbor::UInt(5L), Cbor::Dict(if uv && need_uv { [(Cbor::Text("uv"), Cbor::Flag(true))] } else { [] })))
+  Ok(CableCommand::{ command: prefixed(2, cbor_encode(Cbor::Dict(body))), rk: false, allow })
+}
+
+fn prefixed(cmd : Int, b : Bytes) -> Bytes {
+  let out = Bytes::new(b.length() + 1)
+  out[0] = cmd.to_byte()
+  b.blit_to(out, 0, 1, b.length())
+  out
+}
+
+///|
+/// A request that ended without a credential: the DOMException's name and message the page gets.
+#derive(Eq)
+pub struct CableRefusal {
+  pub name : String
+  pub message : String
+}
+
+fn cable_refused(message : String) -> CableRefusal {
+  CableRefusal::{ name: "NotAllowedError", message }
+}
+
+fn b64u(b : Bytes) -> json::Json {
+  comma_protocol::jstr(base64::url_encode_no_pad(b))
+}
+
+fn hex2(n : Int) -> String {
+  let d = "0123456789abcdef"
+  if n < 16 { d.slice(n, n + 1) } else { d.slice(n / 16, n / 16 + 1) + d.slice(n % 16, n % 16 + 1) }
+}
+
+// (a DER length and a DER item)
+fn der(tag : Int, body : Bytes) -> Bytes {
+  let n = body.length()
+  let head = if n < 128 { [tag, n] } else if n < 256 { [tag, 0x81, n] } else { [tag, 0x82, n / 256, n % 256] }
+  let out = Bytes::new(head.length() + n)
+  for i in 0..<head.length() {
+    out[i] = head[i].to_byte()
+  }
+  body.blit_to(out, 0, head.length(), n)
+  out
+}
+
+// (an unsigned big-endian number as a DER INTEGER: leading zeros dropped, one put back where the top bit is set)
+fn der_uint(b : Bytes) -> Bytes {
+  let mut at = 0
+  while at < b.length() - 1 && b[at].to_int() == 0 {
+    at = at + 1
+  }
+  let lead = b[at].to_int() >= 128
+  let out = Bytes::new(b.length() - at + (if lead { 1 } else { 0 }))
+  b.blit_to(out, at, if lead { 1 } else { 0 }, b.length() - at)
+  der(0x02, out)
+}
+
+fn cat(parts : Array[Bytes]) -> Bytes {
+  let mut n = 0
+  for p in parts {
+    n = n + p.length()
+  }
+  let out = Bytes::new(n)
+  let mut at = 0
+  for p in parts {
+    p.blit_to(out, 0, at, p.length())
+    at = at + p.length()
+  }
+  out
+}
+
+///|
+/// The SubjectPublicKeyInfo `getPublicKey()` returns for a COSE key: an EC2 P-256 key or an RSA key; None for another
+/// kind or a key that is not one.
+pub fn cose_spki(key : Cbor) -> Option[Bytes] {
+  let bin = fn(k : Int64) -> Option[Bytes] { match cbor_get(key, k) { Some(Cbor::Bin(b)) if b.length() > 0 => Some(b); _ => None } }
+  if cbor_is(cbor_get(key, 1L), Cbor::UInt(2L)) && cbor_is(cbor_get(key, -1L), Cbor::UInt(1L)) {
+    let x = bin(-2L)?
+    let y = bin(-3L)?
+    if x.length() != 32 || y.length() != 32 {
+      return None
+    }
+    let point = cat([cable_bytes([4]), x, y])
+    if !crypto::p256_validate_pubkey(point) {
+      return None
+    }
+    // (SEQUENCE { SEQUENCE { id-ecPublicKey, prime256v1 }, BIT STRING 04 || X || Y })
+    return Some(cat([base64::hex_decode("3059301306072a8648ce3d020106082a8648ce3d030107034200").unwrap_or(Bytes::new(0)), point]))
+  }
+  if cbor_is(cbor_get(key, 1L), Cbor::UInt(3L)) {
+    let n = bin(-1L)?
+    let e = bin(-2L)?
+    let inner = der(0x30, cat([der_uint(n), der_uint(e)]))
+    let alg = base64::hex_decode("300d06092a864886f70d0101010500").unwrap_or(Bytes::new(0))
+    return Some(der(0x30, cat([alg, der(0x03, cat([cable_bytes([0]), inner]))])))
+  }
+  None
+}
+
+///|
+/// The phone's CTAP reply (`status`, then its CBOR `body`) as the credential the page receives (`pageCredential`): the
+/// JSON of a `PublicKeyCredential` without its `type` and `rawId`, or the error a browser gives. `sent` is the command
+/// the phone got, `info` its getInfo.
+pub fn cable_credential(req : CableRequest, rp_id : String, client_data : Bytes, status : Int, body : Bytes, sent : CableCommand, info : Cbor) -> Result[String, CableRefusal] {
+  if status == 0x19 {
+    return Err(CableRefusal::{ name: "InvalidStateError", message: "The phone already has a passkey for this site." })
+  }
+  if status != 0 {
+    return Err(cable_refused("The phone ended the request (0x" + hex2(status) + ")."))
+  }
+  let reply = match cbor_decode(body) {
+    Some(Cbor::Dict(es)) => Cbor::Dict(es)
+    _ => return Err(cable_refused("The phone sent an invalid reply."))
+  }
+  let auth = match cbor_get(reply, 2L) {
+    Some(Cbor::Bin(b)) => b
+    _ => Bytes::new(0)
+  }
+  if auth.length() < 37 || !crypto::constant_time_eq(sub(auth, 0, 32), crypto::sha256(rp_id.to_bytes())) {
+    return Err(cable_refused("The phone answered for another site."))
+  }
+  // (the attested credential: its id after the AAGUID, its COSE key the first CBOR item after the id)
+  let attested = auth[32].to_int() / 64 % 2 == 1
+  let mut cred_id : Option[Bytes] = None
+  let mut cose : Option[Cbor] = None
+  if attested {
+    if auth.length() < 55 {
+      return Err(cable_refused("The phone sent an invalid public key."))
+    }
+    let n = auth[53].to_int() * 256 + auth[54].to_int()
+    let end = if 55 + n < auth.length() { 55 + n } else { auth.length() }
+    cred_id = Some(sub(auth, 55, end))
+    cose = match cbor_decode_at(auth, end) {
+      Some((Cbor::Dict(es), _)) => Some(Cbor::Dict(es))
+      _ => return Err(cable_refused("The phone sent an invalid public key."))
+    }
+  }
+  let client = ("clientDataJSON", b64u(client_data))
+  if req.create {
+    let (id, fmt, att) = match (cred_id, cbor_get(reply, 1L), cbor_get(reply, 3L)) {
+      (Some(i), Some(Cbor::Text(f)), Some(Cbor::Dict(es))) => (i, f, Cbor::Dict(es))
+      _ => return Err(cable_refused("The phone sent an invalid passkey."))
+    }
+    // (as Chromium: "none" takes the statement away but keeps the AAGUID)
+    let keep = req.attestation != "" && req.attestation != "none"
+    let object = cbor_encode(Cbor::Dict([(Cbor::Text("fmt"), Cbor::Text(if keep { fmt } else { "none" })), (Cbor::Text("attStmt"), if keep { att } else { Cbor::Dict([]) }), (Cbor::Text("authData"), Cbor::Bin(auth))]))
+    let transports : Array[String] = ["hybrid"]
+    match cbor_get(info, 9L) {
+      Some(Cbor::List(ts)) => {
+        for t in ts {
+          match t {
+            Cbor::Text(s) if (s == "internal" || s == "usb") && !transports.contains(s) => transports.push(s)
+            _ => ()
+          }
+        }
+      }
+      _ => transports.push("internal")
+    }
+    // (sorted: "hybrid", "internal", "usb" are in that order already when present)
+    let sorted : Array[json::Json] = []
+    for t in ["hybrid", "internal", "usb"] {
+      if transports.contains(t) {
+        sorted.push(comma_protocol::jstr(t))
+      }
+    }
+    let response : Array[(String, json::Json)] = [client, ("attestationObject", b64u(object)), ("authenticatorData", b64u(auth)), ("transports", json::Json::Array(sorted))]
+    let key = cose.unwrap_or(Cbor::Nil)
+    match cose_spki(key) {
+      Some(spki) => response.push(("publicKey", b64u(spki)))
+      None => ()
+    }
+    match cbor_get(key, 3L) {
+      Some(Cbor::UInt(a)) => response.push(("publicKeyAlgorithm", json::Json::Int(a)))
+      Some(Cbor::Neg(a)) => response.push(("publicKeyAlgorithm", json::Json::Int(-1L - a)))
+      _ => ()
+    }
+    let ext = if req.cred_props { comma_protocol::jobj([("credProps", comma_protocol::jobj([("rk", json::Json::Bool(sent.rk))]))]) } else { comma_protocol::jobj([]) }
+    return Ok(comma_protocol::encode(comma_protocol::jobj([("id", b64u(id)), ("authenticatorAttachment", comma_protocol::jstr("cross-platform")), ("response", comma_protocol::jobj(response)), ("clientExtensionResults", ext)])))
+  }
+  let allowed = sent.allow
+  let id = match cbor_get(reply, 1L) {
+    Some(c) =>
+    match cbor_field(c, "id") {
+      Some(Cbor::Bin(b)) => Some(b)
+      _ => if allowed.length() == 1 { Some(id_bytes(allowed[0].id)) } else { None }
+    }
+    None => if allowed.length() == 1 { Some(id_bytes(allowed[0].id)) } else { None }
+  }
+  let id = match id {
+    Some(i) if allowed.length() == 0 || lists_id(allowed, i) => i
+    _ => return Err(cable_refused("The phone used an unexpected passkey."))
+  }
+  let user = match cbor_get(reply, 4L) {
+    Some(u) => match cbor_field(u, "id") { Some(Cbor::Bin(b)) => Some(b); _ => None }
+    None => None
+  }
+  let signature = match cbor_get(reply, 3L) {
+    Some(Cbor::Bin(s)) if allowed.length() > 0 || user is Some(_) => s
+    _ => return Err(cable_refused("The phone sent an invalid assertion."))
+  }
+  let handle = match user {
+    Some(u) if u.length() > 0 => b64u(u)
+    _ => json::Json::Null
+  }
+  Ok(comma_protocol::encode(comma_protocol::jobj([("id", b64u(id)), ("authenticatorAttachment", comma_protocol::jstr("cross-platform")), ("response", comma_protocol::jobj([client, ("authenticatorData", b64u(auth)), ("signature", b64u(signature)), ("userHandle", handle)])), ("clientExtensionResults", comma_protocol::jobj([]))])))
+}
+
+fn lists_id(list : Array[CableCredential], id : Bytes) -> Bool {
+  for c in list {
+    if id_bytes(c.id) == id {
+      return true
+    }
+  }
+  false
+}

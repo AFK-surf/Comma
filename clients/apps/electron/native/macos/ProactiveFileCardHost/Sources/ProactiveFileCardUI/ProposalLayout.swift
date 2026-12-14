@@ -24,11 +24,11 @@ enum ProposalMetrics {
 
     static var textX: CGFloat { slot + CardMetrics.visualGap }
 
-    /// Everything in a row but its words: the slot, the gaps, the action, and
-    /// the ×'s column (kept by the undo row too, so the actions line up).
-    static func fixed(actionLabel: String) -> CGFloat {
-        slot + CardMetrics.visualGap + CardMetrics.textGap + CardMetrics.buttonWidth(actionLabel)
-            + CardMetrics.dismissGap + CardMetrics.dismissSize
+    /// Everything in a row but its words: the slot, the gaps, the optional action (omitted
+    /// when `actionLabel` is nil), and the ×'s column (kept by the undo row too, so the actions line up).
+    static func fixed(actionLabel: String?) -> CGFloat {
+        let action = actionLabel.map { CardMetrics.buttonWidth($0) + CardMetrics.dismissGap } ?? 0
+        return slot + CardMetrics.visualGap + CardMetrics.textGap + action + CardMetrics.dismissSize
     }
 
     static func height(rows: Int) -> CGFloat {
@@ -64,9 +64,9 @@ enum ProposalRow: Equatable, Identifiable {
         }
     }
 
-    var actionLabel: String {
+    var actionLabel: String? {
         switch self {
-        case let .item(item): item.primaryActionLabel
+        case let .item(item): item.primaryActionLabel.isEmpty ? nil : item.primaryActionLabel
         case let .undo(undo): undo.undoLabel
         }
     }

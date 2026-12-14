@@ -3199,3 +3199,27 @@ msgstr "只能复用 Agent Swarm 自身接入的 Monoid 工作区。"
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
 msgid "This Monoid workspace is already connected to this Agent Swarm."
 msgstr "此 Monoid 工作区已连接到当前 Agent Swarm。"
+
+msgid "That document cannot be edited."
+msgstr "这份内容不能在这里修改。"
+
+msgid "The text is too long. Keep it under 64 KB."
+msgstr "内容太长，请控制在 64 KB 以内。"
+
+msgid "is too long"
+msgstr "太长了"
+
+msgid "It changed since you opened it. Close, reopen and make your change again."
+msgstr "打开之后它又被改过了。请关闭后重新打开，再改一次。"
+
+msgid "Skill saved."
+msgstr "已保存技能。"
+
+msgid "Give the skill a name."
+msgstr "请给技能起个名字。"
+
+msgid "Write the steps."
+msgstr "请写出做法。"
+
+msgid "Reload the skill and try again."
+msgstr "请重新打开这项技能后再试。"

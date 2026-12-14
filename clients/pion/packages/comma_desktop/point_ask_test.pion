@@ -294,7 +294,7 @@ test "point_ask: send once, waiting, restore on failure and scroll a capped repl
   debug_assert(t.focused().is_some(),"initial input focus")
   debug_assert(start == 48.0 && start == comma_app::point_input_height() && !point_words(t,"Revenue"),"first frame is the standalone pill")
   for height in heights { debug_assert(height == start,"opening never jumps") }
-  let label = comma_app::en_zh("Send","发送")
+  let label = comma_app::msg("common_send")
   debug_assert(t.get(.Button,label~).disabled,"empty")
   t.type_text("why"); t.run_for(32.0)
   debug_assert(!t.get(.Button,label~).disabled && heights[heights.length()-1] == start,"typing activates Send without expanding")
@@ -315,8 +315,8 @@ test "point_ask: send once, waiting, restore on failure and scroll a capped repl
   for mixed in [true,false] {
     state.set(comma_app::PointAskUiState::{ ..state.untracked(),answer: "",notice: Some(mixed) })
     t.run_for(80.0); t.key(ui::key_enter)
-    debug_assert(t.query(.Button,label~).is_none() && t.query(.TextField,label=comma_app::en_zh("Question","问题")).is_none(),"terminal reply retires the composer")
-    debug_assert(t.query(.Button,label=comma_app::en_zh("Open in main window","在主窗口打开")).is_some() && asks.length() == 2,"only Home can continue")
+    debug_assert(t.query(.Button,label~).is_none() && t.query(.TextField,label=comma_app::msg("point_to_ask_question")).is_none(),"terminal reply retires the composer")
+    debug_assert(t.query(.Button,label=comma_app::msg("point_to_ask_open")).is_some() && asks.length() == 2,"only Home can continue")
   }
   t.dispose()
 }
@@ -544,6 +544,59 @@ test "point_ask: one-click fill-back anchors editable target, guards re-entrancy
     raw: "{\"ok\":true,\"clipboard_restored\":true}" })
   clock_ms.v += 5000L; h.sync_from_core()
   debug_assert(h.panel > 0 && h.state.untracked().editable_mode == "insert" && h.state.untracked().fill_back_status == "", "follow-up cancels auto-close and keeps editable mode")
+
+  h.shutdown()
+  t.dispose()
+}
+
+test "point_ask: safe window-only focus crop uploads without fill-back; protected or crop-less window-only picks never upload (#7585)" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(cmd, _) { queue.push(cmd) })
+  let hosts : Array[PointAskHost] = []
+  let prepared : Array[Int] = []
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default)
+    h.locked = fn() { false }; h.revoked = fn() { false }; h.cursor = fn() { Some((120.0, 80.0)) }; h.full = fn() { (0.0, 0.0, 800.0, 600.0) }
+    h.prepare_screenshot = fn(_, png, _) { prepared.push(png.length()) }
+    hosts.push(h)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let h = hosts[0]
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT", "/v1/comma/me/desktop-flags", 200, "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "enable flag")
+  app.settle(); h.sync_from_core()
+  app.dispatch(.OpenHomeChat); app.settle()
+  let hover = "{\"pid\":42,\"window_id\":77,\"bundle_id\":\"com.figma.Desktop\",\"app_name\":\"Figma\",\"summary\":\"Canvas\",\"protected\":false,\"window_only\":true,\"bounds\":{\"x\":0,\"y\":0,\"w\":800,\"h\":600}}"
+  let pick = fn(raw : String) {
+    h.enter_selection()
+    h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "", raw: hover })
+    h.read(true)
+    debug_assert(queue[queue.length() - 1].mode == 2, "window-only pick reads in mode 2")
+    h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "", raw })
+  }
+  let ctx = "\"app\":{\"bundle_id\":\"com.figma.Desktop\",\"name\":\"Figma\"},\"window\":{\"title\":\"Canvas\"},\"siblings\":[]"
+
+  // 1. Safe window-only snapshot with a focus crop and focused selection: uploads the crop, never anchors fill-back.
+  pick("{\"editable\":true,\"has_selection\":true," + ctx + ",\"target\":{\"selected_text\":\"hello\",\"bounds\":{\"x\":0,\"y\":0,\"w\":800,\"h\":600}},\"screenshot_png_base64\":\"AQID\"}")
+  debug_assert(h.panel > 0 && h.state.untracked().editable_mode == "" && h.fill_target.is_none(), "window-only stays non-editable")
+  debug_assert(prepared.length() == 1 && prepared[0] == 3 && h.region_preparing && !h.region_required, "focus crop uploaded, optional")
+  let sel = match h.context { Some(sc) => sc.target_selected_text.unwrap_or(""); None => "" }
+  debug_assert(sel == "hello", "focused selection carried in the window-only context")
+  h.cancel()
+
+  // 2. Protected window-only snapshot (the native read returns nothing): closes, never uploads.
+  prepared.clear()
+  pick("")
+  debug_assert(h.panel == 0 && h.context.is_none() && prepared.length() == 0, "protected window-only pick never uploads")
+
+  // 3. Safe window-only snapshot without a screenshot: text-only, never uploads.
+  pick("{\"editable\":false,\"has_selection\":false," + ctx + ",\"target\":{\"bounds\":{\"x\":0,\"y\":0,\"w\":800,\"h\":600}}}")
+  debug_assert(h.panel > 0 && h.context.is_some() && h.region_png.is_none() && prepared.length() == 0, "no screenshot, no upload")
 
   h.shutdown()
   t.dispose()

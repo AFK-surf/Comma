@@ -1,0 +1,410 @@
+// This Mac's compute environment in Settings: the card's state, reason and one action for each node and maintenance
+// state (computeNodeCard.test.ts's cases), the byte counts, and the page as drawn: not set up, ready, maintenance
+// failed, a reader's view and a computer that cannot host one.
+
+import "comma_i18n"
+import "signals"
+import "ui"
+import "view"
+
+fn node(status : String, problem~ : String = "", action~ : String = "", kind~ : String = "configure", bound~ : String = "ws-1") -> ComputeNodeState {
+  ComputeNodeState::{ revision: 1, status, eligible: true, problem, problem_detail: "", primary_action: action, request_kind: kind, deadline_at: 0L, binding_workspace_id: bound, binding_registration_id: if bound == "" { "" } else { "reg-1" }, binding_revision: 7, confirmation_id: "g1", observed_at: 0L, facets: "connected, accepting, ready, work: idle", disk_required_bytes: 0L }
+}
+
+fn op(outcome : String, action~ : String = "update", policy~ : String = "preserve", failed_phase~ : String = "installing", code~ : String = "", resume~ : Bool = true) -> ComputeOperation {
+  ComputeOperation::{ request_id: "m1", action, data_policy: policy, phase: if outcome == "failed" { "failed" } else { "installing" }, outcome, failed_phase, failure_code: code, can_resume: resume, problem: "" }
+}
+
+fn host(installation~ : String = "installed", operation~ : Option[ComputeOperation] = None, force~ : Bool = false) -> HostMaintenanceState {
+  HostMaintenanceState::{ installation, installed_release_id: "2026.12.1", selected_release_id: "2026.12.1", update_available: false, operation, record_unreadable: false, force_recovery_recommended: force, preparation_phase: "" }
+}
+
+fn card(s : Option[ComputeNodeState], h : Option[HostMaintenanceState], can_manage~ : Bool = true, read_only~ : Bool = false) -> ComputeCard {
+  compute_node_card(s, h, maintenance_title(h, false, false), "Lin's team", can_manage~, read_only~, force_available=true)
+}
+
+fn ids(c : ComputeCard) -> String { let out : Array[String] = []; for a in c.actions { out.push(a.0) }; out.join(",") }
+
+test "card: not set, preparing, ready, and each attention with its one action" {
+  set_locale(comma_i18n::Locale::En)
+  let off = card(Some(node("not_set", bound="")), Some(host()))
+  debug_assert(off.kind == "not_enabled" && ids(off) == "enable" && off.reason == msg("compute_not_enabled_note", args=[("workspace", "Lin's team")]), "not enabled")
+  debug_assert(card(None, None).reason == msg("compute_loading"), "loading")
+  debug_assert(card(Some(node("processing", kind="remove")), Some(host())).reason == msg("compute_removing"), "removing")
+  debug_assert(card(Some(node("ready")), Some(host())).kind == "available", "available")
+  let paused = card(Some(node("action_required", problem="continuation_paused", action="continue")), Some(host()))
+  debug_assert(paused.kind == "attention" && ids(paused) == "retry" && paused.actions[0].1 == msg("compute_continue_enable"), "continue enabling")
+  let drain = card(Some(node("action_required", problem="stop_failed", action="continue", kind="drain")), Some(host()))
+  debug_assert(drain.actions[0].1 == msg("compute_continue_stop"), "continue stopping")
+  let revoked = card(Some(node("action_required", problem="registration_revoked", action="remove")), Some(host()))
+  debug_assert(ids(revoked) == "remove" && revoked.reason == msg("compute_problem_registration_invalid"), "revoked")
+  // (the person uninstalled the Host: not an error, its reinstall brings the setup back)
+  let gone = card(Some(node("action_required", problem="host_uninstalled", action="update_host")), Some(host(installation="not_installed")))
+  debug_assert(gone.kind == "not_enabled" && gone.show_reason && gone.actions[0].1 == msg("compute_maintenance_action_reinstall"), "uninstalled")
+  let wiped = card(Some(node("action_required", problem="host_uninstalled", action="update_host")), Some(host(installation="not_installed", operation=Some(op("succeeded", action="uninstall", policy="reset")))))
+  debug_assert(wiped.actions[0].1 == msg("compute_maintenance_action_install"), "nothing kept: Install")
+}
+
+test "card: maintenance comes first: failed with Continue, a reset only, Force recovery with its notice, under way" {
+  set_locale(comma_i18n::Locale::En)
+  let ready = Some(node("ready"))
+  let failed = card(ready, Some(host(operation=Some(op("failed")))))
+  debug_assert(ids(failed) == "resume_maintenance" && failed.reason == msg("compute_maintenance_retry_hint", args=[("reason", msg("compute_maintenance_failed_installing"))]), "continue maintenance: " + failed.reason)
+  let reset = card(ready, Some(host(operation=Some(op("failed", code="host_start_failed")))))
+  debug_assert(ids(reset) == "reinstall_reset" && reset.reason == msg("compute_reason_host_start_failed"), "only a reset helps")
+  let stuck = card(ready, Some(host(operation=Some(op("failed", action="uninstall", policy="reset")), force=true)))
+  debug_assert(ids(stuck) == "force_recovery" && stuck.reason == msg("compute_maintenance_force_uninstall_blocked") && stuck.notice != "", "force recovery")
+  let busy = card(ready, Some(host(operation=Some(op("pending")))))
+  debug_assert(busy.kind == "preparing" && busy.reason == msg("compute_sandbox_updating"), "under way: " + busy.reason)
+}
+
+test "card: a reader keeps only local actions, and is told the workspace is read only" {
+  set_locale(comma_i18n::Locale::En)
+  let off = card(Some(node("not_set", bound="")), Some(host()), can_manage=false, read_only=true)
+  debug_assert(off.actions.length() == 0 && off.reason == msg("compute_ui_readonly"), "no enable for a reader")
+  let failed = card(Some(node("ready")), Some(host(operation=Some(op("failed")))), can_manage=false)
+  debug_assert(ids(failed) == "resume_maintenance", "local maintenance stays")
+}
+
+fn port(s : Option[ComputeNodeState], h : Option[HostMaintenanceState], asked : Array[ComputeAction], desktop~ : Bool = true, available~ : Bool = true, can_manage~ : Bool = true) -> ComputePort {
+  ComputePort::{
+    node: signals::signal(s), maintenance: signals::signal(h),
+    disk: signals::signal(Some(ComputeDisk::{ used_bytes: "13207024640", capacity_bytes: "68719476736", collected_at: 1797256920000L, fresh: true })),
+    node_pending: signals::signal(false), maintenance_pending: signals::signal(false),
+    maintenance_unread: signals::signal(false), error: signals::signal(""), hidden: signals::signal(false), loading: signals::signal(false), desktop, available, force_available: true,
+    workspace: "Lin's team", workspace_id: "ws-1", can_manage, read_only: !can_manage, run: fn(a) { asked.push(a) }, refresh: fn() { () },
+  }
+}
+
+fn asked_ids(asked : Array[ComputeAction]) -> String { let out : Array[String] = []; for a in asked { out.push(a.id) }; out.join(",") }
+
+// (the page over Settings' layer, with its confirmations, the port installed as the desktop host installs it)
+fn panel(p : ComputePort) -> ui::Tester {
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  compute_dismissed()
+  set_compute_port(Some(p))
+  ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(page : view::View) -> Unit {
+      let _ = page.fill()
+      compute_settings_panel(page, p)
+    })
+    compute_dialogs(layer)
+  }, w=720.0, h=1100.0, theme=comma_ui::ui_theme, platform=0)
+}
+
+fn waiting_title() -> String { match signals::untracked(compute_waiting) { Some((c, _)) => c.title; None => "" } }
+
+test "bytes: binary units, one decimal at most, any canonical unsigned 64-bit count" {
+  debug_assert(format_compute_bytes("0") == "0 B" && format_compute_bytes("512") == "512 B" && format_compute_bytes("1536") == "1.5 KiB", "small")
+  debug_assert(format_compute_bytes("68719476736") == "64 GiB" && format_compute_bytes("13207024640") == "12.3 GiB", "GiB")
+  debug_assert(format_compute_bytes("18446744073709551615") == "16383.9 PiB" && format_compute_bytes("1152921504606846976") == "1024 PiB", "past Int64's range, without overflow")
+  for bad in ["", "-1", "012", "1e3", "18446744073709551616", "123456789012345678901"] {
+    debug_assert(format_compute_bytes(bad) == "—", "not a count: " + bad)
+  }
+}
+
+test "page: not set up says what enabling does; Enable asks the host; Disconnect carries the binding it was shown" {
+  set_locale(comma_i18n::Locale::En)
+  let asked : Array[ComputeAction] = []
+  let p = port(Some(node("not_set", bound="")), Some(host()), asked)
+  let t = panel(p)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("compute_capability_title")) && shows(t, msg("compute_sandbox_storage_title")), "the sandbox and its storage")
+  t.click(view::Role::Button, label=msg("compute_enable"))
+  debug_assert(asked_ids(asked) == "enable" && asked[0].expected.is_none(), "enable asked, nothing bound yet")
+  p.node.set(Some(node("ready")))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("compute_sandbox_ready_used", args=[("used", "12.3 GiB")])) && shows(t, msg("compute_ui_disconnect")), "ready, its use, Disconnect")
+  t.click(view::Role::Button, label=msg("compute_ui_disconnect"))
+  t.run_for(300.0)
+  // (Disconnect waits on its confirmation, which names the workspace it acts on)
+  debug_assert(asked_ids(asked) == "enable" && shows(t, msg("settings_compute_node_remove")), "Disconnect confirms first")
+  debug_assert(shows(t, msg("compute_target", args=[("workspace", "Lin's team")]) + " " + msg("compute_remove_confirm")), "it names the workspace")
+  t.click(view::Role::Button, label=msg("settings_compute_node_remove"))
+  t.run_for(300.0)
+  let shown = ComputeExpectedBinding::{ workspace_id: "ws-1", registration_id: "reg-1", binding_revision: 7, confirmation_id: "g1" }
+  debug_assert(asked_ids(asked) == "enable,remove" && asked[1].expected == Some(shown) && asked[1].workspace_id == "ws-1", "the disconnect names the binding shown")
+  debug_assert(!shows(t, msg("compute_remove_confirm")), "and the confirmation is put away")
+  // (a second press finds nothing waiting)
+  compute_confirmed()
+  debug_assert(asked.length() == 2, "sent once")
+  t.dispose()
+  set_compute_port(None)
+}
+
+test "page: a failed maintenance shows why; Sandbox settings offers Continue, reset, uninstall, Force recovery and diagnostics" {
+  set_locale(comma_i18n::Locale::En)
+  let asked : Array[ComputeAction] = []
+  let p = port(Some(node("ready")), Some(host(operation=Some(op("failed", action="uninstall", policy="reset")), force=true)), asked)
+  let t = panel(p)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("compute_maintenance_force_uninstall_blocked")), "why it is stuck")
+  t.click(view::Role::Button, label=msg("compute_sandbox_settings_title"))
+  t.run_for(300.0)
+  for w in [msg("compute_sandbox_maintenance_title"), msg("compute_maintenance_failed"), msg("compute_sandbox_reset_title"), msg("compute_sandbox_uninstall_title"), msg("compute_maintenance_force_title"), msg("compute_diagnostics")] {
+    debug_assert(shows(t, w), "settings shows " + w)
+  }
+  t.click(view::Role::Button, label=msg("compute_maintenance_continue"))
+  t.click(view::Role::Button, label=msg("compute_maintenance_force_action"))
+  t.run_for(300.0)
+  debug_assert(asked_ids(asked) == "resume_maintenance" && waiting_title() == msg("compute_maintenance_confirm_force_title") && shows(t, msg("compute_maintenance_confirm_force_detail")), "Force recovery confirms what it wipes")
+  compute_confirmed()
+  debug_assert(asked_ids(asked) == "resume_maintenance,force_recovery" && asked[0].maintenance_request == "m1", "asked on the request shown: " + asked_ids(asked))
+  // (the maintenance state could not be read: Continue only reads it again)
+  p.maintenance_unread.set(true)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_maintenance_continue"))
+  debug_assert(asked[2].id == "refresh_maintenance", "read again: " + asked[2].id)
+  t.click(view::Role::Button, label=msg("compute_back"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("compute_capability_title")), "back home")
+  t.dispose()
+  set_compute_port(None)
+}
+
+test "page: a reset that only a reinstall on empty data helps goes on in Sandbox settings" {
+  set_locale(comma_i18n::Locale::En)
+  let asked : Array[ComputeAction] = []
+  let t = panel(port(Some(node("ready")), Some(host(operation=Some(op("failed", code="host_start_failed")))), asked))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_maintenance_action_reinstall_reset"))
+  t.run_for(300.0)
+  debug_assert(asked_ids(asked) == "" && waiting_title() == msg("compute_maintenance_confirm_reset_title") && shows(t, msg("compute_sandbox_maintenance_title")), "Sandbox settings open, the reset waits on its confirmation")
+  t.click(view::Role::Button, label=msg("compute_maintenance_confirm_reset_action"))
+  t.run_for(300.0)
+  debug_assert(asked_ids(asked) == "reinstall_reset", "confirmed, asked")
+  t.dispose()
+  set_compute_port(None)
+}
+
+test "page: a computer that cannot host one: nothing in the desktop app, the desktop's way in the browser" {
+  set_locale(comma_i18n::Locale::En)
+  let no = { ..node("not_set", bound=""), eligible: false }
+  let t = panel(port(Some(no), None, []))
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("compute_capability_title")), "nothing in the desktop app")
+  t.dispose()
+  // (the browser has no compute node at all: it says where it runs and asks for the desktop app)
+  let asked : Array[ComputeAction] = []
+  let w = panel(port(None, None, asked, desktop=false, available=false))
+  w.run_for(300.0)
+  debug_assert(shows(w, msg("compute_ui_desktop_help")), "the browser says where it runs")
+  w.click(view::Role::Button, label=msg("compute_ui_desktop"))
+  debug_assert(asked_ids(asked) == "desktop_app", "and asks for the desktop app")
+  w.dispose()
+  set_compute_port(None)
+}
+
+test "confirm: what each action confirms first, and what goes at once" {
+  set_locale(comma_i18n::Locale::En)
+  let named = fn(id : String, bound : Bool) { match compute_confirm_of(id, bound, "Lin's team") { Some(c) => c.title; None => "" } }
+  debug_assert(named("remove", true) == msg("settings_compute_node_remove") && named("recover", true) == msg("compute_recovery_title"), "Disconnect and a bound Recover")
+  debug_assert(named("repair", false) == msg("compute_sandbox_repair_title") && named("reinstall_reset", false) == msg("compute_maintenance_confirm_reset_title"), "repair and reset")
+  debug_assert(named("uninstall_reset", false) == msg("compute_maintenance_confirm_uninstall_reset_title") && named("force_recovery", false) == msg("compute_maintenance_confirm_force_title"), "uninstall and force")
+  for id in ["enable", "retry", "recover", "update_host", "resume_maintenance", "check_status", "refresh_maintenance", "desktop_app"] {
+    debug_assert(named(id, false) == "", id + " goes at once")
+  }
+  let reset = match compute_confirm_of("reinstall_reset", true, "x") { Some(c) => c.destructive; None => false }
+  let remove = match compute_confirm_of("remove", true, "x") { Some(c) => c.destructive; None => true }
+  debug_assert(reset && !remove, "only what deletes data is destructive")
+}
+
+test "confirm: Cancel sends nothing; a changed binding puts it away; a request under way holds the action" {
+  set_locale(comma_i18n::Locale::En)
+  let asked : Array[ComputeAction] = []
+  let p = port(Some(node("ready")), Some(host()), asked)
+  let t = panel(p)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_ui_disconnect"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(300.0)
+  debug_assert(asked.length() == 0 && signals::untracked(compute_waiting).is_none(), "cancelled: nothing sent")
+  // (the binding changed under the open confirmation: it is put away, never sent for the old one)
+  t.click(view::Role::Button, label=msg("compute_ui_disconnect"))
+  t.run_for(300.0)
+  p.node.set(Some({ ..node("ready"), binding_revision: 8 }))
+  t.run_for(300.0)
+  debug_assert(signals::untracked(compute_waiting).is_none() && !shows(t, msg("compute_remove_confirm")), "put away")
+  compute_confirmed()
+  debug_assert(asked.length() == 0, "nothing sent")
+  // (a request of this computer's under way: the confirmation's action is held)
+  t.click(view::Role::Button, label=msg("compute_ui_disconnect"))
+  t.run_for(300.0)
+  p.node_pending.set(true)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_compute_node_remove"))
+  debug_assert(asked.length() == 0 && signals::untracked(compute_waiting).is_some(), "held while under way")
+  t.dispose()
+  compute_dismissed()
+  set_compute_port(None)
+}
+
+test "Settings › Devices: this Mac's page shows its sandbox while the host has one; Sandbox settings open over it; Disconnect confirms there" {
+  set_locale(comma_i18n::Locale::En)
+  let asked : Array[ComputeAction] = []
+  let reads : Array[Int] = []
+  let p = { ..port(Some(node("ready", bound="ws-1")), Some(host()), asked), refresh: fn() { reads.push(1) } }
+  set_compute_port(None)
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Devices)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(devices_fixture())))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Lin Mac")]))
+  t.run_for(400.0)
+  debug_assert(!shows(t, msg("compute_capability_title")), "no host port: no sandbox")
+  // (the host installs its port: this Mac's page shows the sandbox, ready, with its storage)
+  set_compute_port(Some(p))
+  t.run_for(400.0)
+  // (opening this Mac's page reads the sandbox again)
+  let _ = settings_pop_subpage()
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Lin Mac")]))
+  t.run_for(400.0)
+  debug_assert(reads.length() == 1, "read again as its page opens: " + reads.length().to_string())
+  debug_assert(shows(t, msg("compute_capability_title")) && shows(t, msg("compute_sandbox_ready_used", args=[("used", "12.3 GiB")])), "the sandbox on this Mac's page")
+  // (Disconnect confirms over Settings, naming the workspace the app works in; nothing goes until it is confirmed)
+  t.click(view::Role::Button, label=msg("compute_ui_disconnect"))
+  t.run_for(600.0)
+  debug_assert(waiting_title() == msg("settings_compute_node_remove") && shows(t, msg("compute_target", args=[("workspace", "ws-1")]) + " " + msg("compute_remove_confirm")), "its confirmation, naming the workspace")
+  debug_assert(asked.length() == 0, "nothing sent yet")
+  t.click(view::Role::Button, label=msg("settings_compute_node_remove"))
+  t.run_for(600.0)
+  debug_assert(asked_ids(asked) == "remove" && asked[0].expected.is_some(), "sent on the binding shown")
+  // (Sandbox settings open over the page, with the way back to it)
+  t.click(view::Role::Button, label=msg("compute_sandbox_settings_title"))
+  t.run_for(600.0)
+  debug_assert(shows(t, msg("compute_sandbox_maintenance_title")) && !shows(t, msg("settings_devices_rename")), "Sandbox settings")
+  t.click(view::Role::Button, label=msg("compute_back"))
+  t.run_for(600.0)
+  debug_assert(shows(t, msg("settings_devices_rename")) && shows(t, msg("compute_capability_title")), "back on this Mac's page")
+  // (another computer's page: no sandbox)
+  let _ = settings_pop_subpage()
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Studio")]))
+  t.run_for(400.0)
+  debug_assert(!shows(t, msg("compute_capability_title")), "not on another computer's page")
+  t.dispose()
+  set_compute_port(None)
+}
+
+test "Devices: the workspace the sandbox acts on and names is the bound one, else the one worked in; none holds Enable" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Devices)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Beta", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_b")))
+  t.run_for(100.0)
+  // (bound to A, stopped there, while the app works in B: Enable and its words are A's)
+  let stopped = { ..node("stopped", bound="ws_alpha1234"), primary_action: "" }
+  let a = compute_port_here(m, port(Some(stopped), Some(host()), []))
+  debug_assert(a.workspace_id == "ws_alpha1234" && a.workspace == "lpha1234", "A: " + a.workspace_id + " " + a.workspace)
+  // (nothing bound: B, by its name)
+  let b = compute_port_here(m, port(Some(node("not_set", bound="")), Some(host()), []))
+  debug_assert(b.workspace_id == "ws_b" && b.workspace == "Beta", "B: " + b.workspace)
+  t.dispose()
+  // (no workspace at all: Enable is held)
+  let asked : Array[ComputeAction] = []
+  let p = { ..port(Some(node("not_set", bound="")), Some(host()), asked), workspace_id: "" }
+  let u = panel(p)
+  u.run_for(300.0)
+  u.click(view::Role::Button, label=msg("compute_enable"))
+  debug_assert(asked.length() == 0, "Enable held without a workspace")
+  u.dispose()
+  set_compute_port(None)
+}
+
+test "page: the last action's failure is said on this Mac's page and in Sandbox settings, beside a maintenance problem" {
+  set_locale(comma_i18n::Locale::En)
+  let p = port(Some(node("ready")), Some(host(operation=Some({ ..op("failed"), problem: "helper said no" }))), [])
+  p.error.set(msg("compute_action_failed"))
+  let t = panel(p)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("compute_action_failed")), "on the page")
+  t.click(view::Role::Button, label=msg("compute_sandbox_settings_title"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("compute_action_failed")), "in Sandbox settings, beside the request's problem")
+  t.dispose()
+  set_compute_port(None)
+}
+
+test "confirm: a maintenance request that started or changed under the confirmation puts it away; nothing is sent" {
+  set_locale(comma_i18n::Locale::En)
+  let asked : Array[ComputeAction] = []
+  let p = port(Some(node("ready")), Some(host(operation=Some(op("failed")))), asked)
+  let t = panel(p)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_sandbox_settings_title"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_sandbox_uninstall_action"))
+  t.run_for(300.0)
+  debug_assert(waiting_title() == msg("compute_maintenance_confirm_uninstall_reset_title"), "uninstall confirms")
+  p.maintenance.set(Some(host(operation=Some({ ..op("failed"), request_id: "m2" }))))
+  t.run_for(300.0)
+  debug_assert(signals::untracked(compute_waiting).is_none(), "put away")
+  compute_confirmed()
+  debug_assert(asked.length() == 0, "nothing sent")
+  t.dispose()
+  set_compute_port(None)
+}
+
+test "confirm: the same maintenance request going from failed to under way puts the confirmation away" {
+  set_locale(comma_i18n::Locale::En)
+  let asked : Array[ComputeAction] = []
+  let p = port(Some(node("ready")), Some(host(operation=Some(op("failed")))), asked)
+  let t = panel(p)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_sandbox_settings_title"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_sandbox_uninstall_action"))
+  t.run_for(300.0)
+  debug_assert(signals::untracked(compute_waiting).is_some(), "waiting")
+  p.maintenance.set(Some(host(operation=Some(op("pending")))))
+  t.run_for(300.0)
+  debug_assert(signals::untracked(compute_waiting).is_none(), "put away as the same request went on")
+  compute_confirmed()
+  debug_assert(asked.length() == 0, "nothing sent")
+  t.dispose()
+  set_compute_port(None)
+}
+
+test "Devices: a host with nothing to show (signed out, or a computer that cannot host one) shows no sandbox and closes its settings" {
+  set_locale(comma_i18n::Locale::En)
+  let p = port(Some(node("ready", bound="ws-1")), Some(host()), [])
+  set_compute_port(Some(p))
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Devices)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(devices_fixture())))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Lin Mac")]))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("compute_sandbox_settings_title"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("compute_sandbox_maintenance_title")), "Sandbox settings open")
+  p.hidden.set(true)
+  p.node.set(None)
+  t.run_for(600.0)
+  debug_assert(!shows(t, msg("compute_sandbox_maintenance_title")) && !shows(t, msg("compute_capability_title")) && !shows(t, msg("compute_loading")), "closed, no sandbox, no endless loading")
+  debug_assert(shows(t, msg("settings_devices_rename")), "this Mac's page stays")
+  t.dispose()
+  set_compute_port(None)
+}
+
+test "page: while this account's state is not read yet, what the page offers is held and nothing is asked" {
+  set_locale(comma_i18n::Locale::En)
+  let asked : Array[ComputeAction] = []
+  let p = port(Some(node("ready")), Some(host()), asked)
+  p.loading.set(true)
+  let t = panel(p)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_ui_disconnect"))
+  t.run_for(300.0)
+  debug_assert(asked.length() == 0 && signals::untracked(compute_waiting).is_none(), "held while loading")
+  p.loading.set(false)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_ui_disconnect"))
+  t.run_for(300.0)
+  debug_assert(signals::untracked(compute_waiting).is_some(), "asks once read")
+  t.dispose()
+  compute_dismissed()
+  set_compute_port(None)
+}

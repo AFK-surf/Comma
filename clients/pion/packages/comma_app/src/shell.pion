@@ -10,7 +10,9 @@ import "comma_i18n"
 import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "comma_workspace"
 import "hostapi"
+import "motion"
 import "signals"
 import "ui"
 import "view"
@@ -217,7 +219,7 @@ pub fn workspace_face(parent : view::View, m : comma_app_state::AppModel, ws : (
   // before kept while the new one is read)
   parent.switch_by(fn() {
     match ws() {
-      Some(w) if w.kind != "standard" && w.kind != "" => Some((w.id, w.kind))
+      Some(w) if !comma_workspace::is_own(w.kind) => Some((w.id, w.kind))
       _ => None
     }
   }, fn(slot : view::View, team : Option[(String, String)]) -> Unit {
@@ -242,7 +244,7 @@ pub fn workspace_face(parent : view::View, m : comma_app_state::AppModel, ws : (
           }
           last.v
         }, fn(a, b) { a == b })
-        let team_kind = kind == "team"
+        let team_kind = comma_workspace::is_team(kind)
         let icon = face_picture(slot, m, fn() { let hash = now().1; if team_kind && hash != "" { org_icon_key(id, hash) } else { "" } })
         let _ = comma_ui::avatar_node(slot, fn() { now().0 }, size~, square=true, src=icon, tint=fn() { if team_kind { Some(comma_ui::workspace_tint(now().0)) } else { None } })
       }
@@ -263,15 +265,8 @@ fn current_workspace(m : comma_app_state::AppModel) -> Option[comma_app_state::W
 
 // (a workspace's name in the account menu (contract.ts `workspaceLabel`): a team's its organization's (else its own),
 // a guest's its own, the person's own "Personal")
-fn workspace_label(w : comma_app_state::WorkspaceRef) -> String {
-  let personal = msg("workspace_personal_label")
-  if w.kind == "team" {
-    if w.org_name != "" { w.org_name } else if w.name != "" { w.name } else { personal }
-  } else if w.kind == "guest" {
-    if w.name != "" { w.name } else { personal }
-  } else {
-    personal
-  }
+pub fn workspace_label(w : comma_app_state::WorkspaceRef) -> String {
+  comma_workspace::workspace_label(w.kind, w.name, w.org_name, msg("workspace_personal_label"))
 }
 
 // (Settings' own shortcut in the account menu, as the person bound it (`appKeybindingKeycaps`): a chord's keys as one
@@ -620,9 +615,33 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
     let _ = win.box(fn(body : view::View) -> Unit {
       // (AppLayout `.comma-content`: the window's `--comma-window-inset` (space-xs) on its right and foot, and on its
       // left once the rail is gone, so the panel never meets the window's edge)
-      let _ = body.fill().row(view::Live::Is(true)).padding(view::Live::By(fn() { (if rail_shown.get() { 0.0 } else { comma_tokens::space_xs }, 0.0, comma_tokens::space_xs, comma_tokens::space_xs) }))
-      body.show(fn() { rail_shown.get() }, fn(rail : view::View) -> Unit {
+      let _ = body.fill().row(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_xs, comma_tokens::space_xs)))
+      // (SidebarPanel.tsx + sidebar.css `.comma-sidebar-slot`: the rail's slot goes between the rail's width and the
+      // window's gutter (`--comma-window-gutter`, space-xs) on railFoldSpring.ts's motionRailFold spring, the panel's left
+      // edge with it, while the rail keeps its own width and slides under the panel (`.comma-sidebar-body`: `-lg` along
+      // with the fold, faded out over its first 40%); hidden, and out of reach, only once the fold rests shut. A fold the
+      // reader makes (⌘B, the menu) springs, keeping its speed when turned back mid-way; one the layout makes on its own
+      // (a narrower window, the Chat Sidebar taking the room) and Reduce motion land at once.)
+      let rail_fold = motion::NodeWay::new(if signals::untracked(fn() { rail_shown.get() }) { 0.0 } else { 1.0 })
+      let rail_open_before : signals::Ref[Bool] = signals::ref_new(signals::untracked(fn() { m.left_rail_open.get() }))
+      body.reacts(fn() { (rail_shown.get(), m.left_rail_open.get()) }, fn(st : (Bool, Bool)) -> Unit {
+        let (shown, open) = st
+        let toggled = rail_open_before.v != open
+        rail_open_before.v = open
+        let target = if shown { 0.0 } else { 1.0 }
+        if !toggled || signals::untracked(fn() { ui::reduced_motion() }) {
+          rail_fold.put(target)
+        } else {
+          rail_fold.go(body, target, home_rail_fold_spec(rail_fold_span), marks_turn=true)
+        }
+      }, at_start=false)
+      let _ = body.box(fn(slot : view::View) -> Unit {
+        let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(rail_slot_width(rail_fold.shown(slot))) }))
+        slot.show(fn() { rail_shown.get() || rail_fold.goes(slot) || rail_fold.target() < 0.999 }, at_once=true, fn(rail : view::View) -> Unit {
         let _ = rail.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+        .alpha(view::Live::By(fn() { home_rail_fold_alpha(rail_fold.shown(rail)) }))
+        .offset(view::Live::By(fn() { (-comma_tokens::space_lg * home_rail_fold_clamp(rail_fold.shown(rail)), 0.0) }))
+        .points(view::Live::By(fn() { rail_shown.get() }))
         // (made again only as the places move; a new unread or another language redraws just the pip or the names, so
         // the account menu open at its foot stays open)
         rail.switch_by(order, fn(rail : view::View, places : Array[comma_app_state::Nav]) -> Unit {
@@ -650,6 +669,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
         )
         rail_drag(r, m, items.length(), dragging)
         })
+        })
       })
       let _ = body.box(fn(panel : view::View) -> Unit {
         // (`.comma-content.comma-content-split`: no ground, corner, shadow or clip of its own; the route outlet and the
@@ -659,10 +679,11 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
         let _ = panel.box(fn(card : view::View) -> Unit {
           // (`.comma-route-outlet`: `flex-1 overflow-clip bg-main-panel-bg`; its width steps at once as the sidebar
           // takes its room or gives it back, the gap with it, all it holds laid out anew in that frame)
+          // (and with the rail's slot as it folds, frame by frame, as the content panel's flex-1 follows it)
           let _ = card.fill().lays_anew(view::Live::By(fn() {
             let (w, _) = m.window.get()
             let side = if m.right_sidebar_open.get() { m.clamped_sidebar_width() + comma_app_state::split_panel_gap } else { 0.0 }
-            comma_app_state::route_width_for(w, rail_shown.get(), comma_tokens::space_xs) - side
+            w - rail_slot_width(rail_fold.shown(card)) - comma_tokens::space_xs - side
           }))
           panel_card(card, fn(inner : view::View) {
             let _ = inner.box(fn(outlet : view::View) -> Unit {
@@ -708,6 +729,16 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
   lost_workspace_dialog(frame)
   onboarding_node(frame)
   notices_node(frame, owner=Some(root))
+}
+
+// (the rail fold's travel: the rail's width down to the window's gutter, SidebarPanel.tsx `span`)
+let rail_fold_span : Double = comma_app_state::left_rail_width - comma_tokens::space_xs
+
+///|
+/// The rail's slot `progress` of the way shut (0 open, 1 shut): from the rail's width to the window's gutter
+/// (SidebarPanel.tsx `write`: `railWidth + (collapsedWidth - railWidth) * progress`).
+pub fn rail_slot_width(progress : Double) -> Double {
+  comma_app_state::left_rail_width - rail_fold_span * home_rail_fold_clamp(progress)
 }
 
 ///|
@@ -842,7 +873,7 @@ pub fn notices_node(f : Frame, owner~ : Option[view::View] = None) -> Unit {
           actions.push((msg(words), fn() { m.act(act) }))
         }
         let stays = if x.stays { Some(comma_ui::toast_stays_on) } else { None }
-        toaster.show(title, description=x.detail, intent=match x.tone { comma_app_state::NoticeTone::NoticeDone => comma_ui::Intent::Success; comma_app_state::NoticeTone::NoticeFailed => comma_ui::Intent::Error; comma_app_state::NoticeTone::NoticeWarning => comma_ui::Intent::Warning; _ => comma_ui::Intent::Info }, stays?=stays, actions~, tertiary=x.tertiary, key=x.key)
+        toaster.show(title, description=if x.said_detail != "" { msg(x.said_detail) } else { x.detail }, intent=match x.tone { comma_app_state::NoticeTone::NoticeDone => comma_ui::Intent::Success; comma_app_state::NoticeTone::NoticeFailed => comma_ui::Intent::Error; comma_app_state::NoticeTone::NoticeWarning => comma_ui::Intent::Warning; _ => comma_ui::Intent::Info }, stays?=stays, actions~, tertiary=x.tertiary, key=x.key, file_name=x.file_name, progress?=x.progress)
       }
     }
     if last != signals::untracked(fn() { seen.get() }) {
@@ -941,6 +972,7 @@ pub fn route_page(inner : view::View, f : Frame) -> Unit {
   let _ = inner.box(fn(d : view::View) -> Unit {
     let _ = d.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
     send_to_dialog(f.layer, m)
+    share_image_dialog(f.layer, m)
     share_dialog(f.layer, m)
   })
   // (derive route slot once; keep shell routes inactive/unmounted behind full-screen web routes)

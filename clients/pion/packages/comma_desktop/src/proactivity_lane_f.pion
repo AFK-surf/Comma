@@ -291,6 +291,7 @@ pub fn lane_f_chat_apps() -> Array[String] {
     "com.larksuite.macos.lark",
     "com.tencent.xinWeChat",
     "ru.keepcoder.Telegram",
+    "org.telegram.desktop",
     "com.apple.MobileSMS",
     "com.hnc.Discord",
     "com.microsoft.teams2",
@@ -1992,9 +1993,6 @@ fn LaneFEngine::rank_remotely(
         }
         return LaneFDecision::Abstain("t1_no_answer", false)
       }
-    }
-    if self.elapsed_ms(started_mono) > LANE_F_T1_BUDGET_MS {
-      return LaneFDecision::Abstain("t1_late", false)
     }
     if !(input.is_guard_current)(input.decision_guard) {
       refund_scope_call(false)

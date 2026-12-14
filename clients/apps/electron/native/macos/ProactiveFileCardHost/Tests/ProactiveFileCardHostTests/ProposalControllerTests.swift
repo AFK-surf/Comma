@@ -170,6 +170,39 @@ extension Rows {
     rows.controller.closeNow()
 }
 
+@Test @MainActor func failedRowDisablesPrimaryActionWhenLabelEmptyAndAllowsRetryWhenLabelPresent() throws {
+    let rows = Rows()
+    let offered = Rows.task()
+    // Terminal failure (Main clears primaryActionLabel): primary button disabled, omitted from targets/width, × still dismisses.
+    var terminalFailed = offered
+    terminalFailed.state = .failed
+    terminalFailed.statusText = "Access revoked"
+    terminalFailed.primaryActionLabel = ""
+    rows.show([terminalFailed])
+    #expect(!rows.controller.model.isEnabled(.primary("t1")))
+    #expect(!rows.controller.model.targets.contains(.primary("t1")))
+    #expect(ProposalLayout.natural([.item(terminalFailed)]) < ProposalLayout.natural([.item(offered)]))
+    rows.controller.activate(.primary("t1"), now: 100)
+    #expect(rows.lines.isEmpty)
+    #expect(rows.controller.model.isEnabled(.dismiss("t1")))
+    rows.controller.activate(.dismiss("t1"), now: 100)
+    #expect(rows.lines == [#"{"action":"dismiss","itemId":"t1","mailKey":"mail:t1","type":"proposalAction"}"#])
+    #expect(!rows.controller.isShowing)
+    rows.controller.closeNow()
+
+    // Transient failure (Main keeps primaryActionLabel): primary button stays enabled and retries apply.
+    let retryRows = Rows()
+    var transientFailed = offered
+    transientFailed.state = .failed
+    transientFailed.statusText = "Network error"
+    retryRows.show([transientFailed])
+    #expect(retryRows.controller.model.isEnabled(.primary("t1")))
+    #expect(retryRows.controller.model.targets.contains(.primary("t1")))
+    retryRows.controller.activate(.primary("t1"), now: 100)
+    #expect(retryRows.lines == [#"{"action":"apply","itemId":"t1","mailKey":"mail:t1","type":"proposalAction"}"#])
+    retryRows.controller.closeNow()
+}
+
 @Test @MainActor func closesARowAtOnceAndItsRoomOnceItHasFaded() throws {
     let rows = Rows()
     rows.show([Rows.result(), Rows.task()])

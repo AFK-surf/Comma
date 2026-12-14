@@ -1,0 +1,249 @@
+// Wave 4.4B in the app: Settings › Meeting's cloud meeting bot (usePersonalMeetingSettings.tsx), the recorder's failed
+// sync and summary branches (MeetingRecordingBlock.tsx, MeetingRecorderHost.tsx, useRecordingFileActions.ts), a guest's
+// Settings (AppSettingsRoute.tsx `guestSettingsCategoryIds`, `guestAccountItems`), Debug's computer mesh and a Team
+// Workspace member's Usage & billing (useUsageBillingCategory.tsx `managed_by_org`).
+
+import "comma_app_state"
+import "comma_i18n"
+import "signals"
+import "ui"
+import "view"
+
+let w4b_bot : comma_app_state::MeetingBotView = comma_app_state::MeetingBotView::{
+  bot_name: None,
+  effective_name: "Comma Notetaker",
+  language: "ja-JP",
+  autojoin: "external_only",
+  prefer_local: true,
+  retain_audio: false,
+}
+
+fn w4b_signed_in(m : comma_app_state::AppModel) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u1"))
+}
+
+fn w4b_sync(id : String, ws : String, err : String) -> comma_app_state::MeetingPendingSync {
+  comma_app_state::MeetingPendingSync::{
+    id,
+    title: "Weekly sync",
+    file_name: "weekly.wav",
+    local_path: "/tmp/weekly.wav",
+    cloud_path: "",
+    workspace_id: ws,
+    workspace_name: "Lin's lab",
+    workspace_kind: "team",
+    status: "error",
+    archive: "",
+    error: err,
+    uploaded_parts: 0,
+    total_parts: 0,
+    task_id: "",
+  }
+}
+
+test "cloud meeting bot: hidden until turned on in Debug; its rows show what was read and each change is saved" {
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, meeting_bot: Some(w4b_bot) }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Meeting, feed~)
+  debug_assert(!shows(t, msg("settings_meeting_cloud_bot_section")), "off in Debug: no section")
+  w4b_signed_in(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_meeting_cloud_bot_section")) && shows(t, msg("settings_meeting_cloud_bot_description")), "the section and its note: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "Comma Notetaker") && shows(t, "日本語") && shows(t, msg("settings_meeting_cloud_bot_autojoin_external")), "name, language and autojoin as read")
+  debug_assert(shows(t, msg("settings_meeting_cloud_bot_retain_audio")) && shows(t, msg("settings_meeting_cloud_bot_prefer_local")), "both switches")
+  // (autojoin chosen: saved under its wire name)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_meeting_cloud_bot_autojoin") + ": " + msg("settings_meeting_cloud_bot_autojoin_external"))
+  t.run_for(300.0)
+  t.tap_text(msg("settings_meeting_cloud_bot_autojoin_host"))
+  t.run_for(300.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::SaveMeetingBot("calendar_autojoin_mode", "organized_by_me")), "autojoin saved")
+  // (the name opens its dialog: the default the placeholder, Save sends it)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_meeting_cloud_bot_name_edit") + ": Comma Notetaker")
+  t.run_for(400.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::MeetingBotName && shows(t, msg("settings_meeting_cloud_bot_name_dialog_title")), "the name's dialog")
+  t.dispose()
+}
+
+test "cloud meeting bot: controls wait until read; a read refused says so; a change refused is a toast" {
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Meeting)
+  w4b_signed_in(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, meeting_bot_failed: true })))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_meeting_cloud_bot_load_failed")), "the read refused")
+  match t.query(view::Role::Button, label=msg("settings_meeting_cloud_bot_invite")) {
+    Some(b) => debug_assert(b.disabled, "Invite waits for the settings")
+    None => debug_assert(false, "Invite at the section's title")
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, meeting_bot: Some(w4b_bot), failed: Some(("meeting:bot", "conflict")) })))
+  t.run_for(300.0)
+  let said = match m.ui.notice.get() { Some(n) => n.said; None => "" }
+  debug_assert(said == "settings_meeting_cloud_bot_save_failed", "the refusal toasted: \{said}")
+  t.dispose()
+}
+
+test "cloud meeting bot: a team workspace or a guest never shows it" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  w4b_signed_in(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
+  debug_assert(meeting_bot_shown(m), "personal, signed in, on")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, true, false))))
+  debug_assert(!meeting_bot_shown(m), "a guest's session")
+}
+
+test "Invite: a Meet link or bare code is the canonical link; anything else is refused" {
+  debug_assert(normalize_google_meet("abc-defg-hij") == "https://meet.google.com/abc-defg-hij", "a code")
+  debug_assert(normalize_google_meet(" https://meet.google.com/ABC-DEFG-HIJ?authuser=1 ") == "https://meet.google.com/abc-defg-hij", "a link with its query")
+  debug_assert(normalize_google_meet("meet.google.com/abc-defg-hij/") == "https://meet.google.com/abc-defg-hij", "no scheme")
+  debug_assert(normalize_google_meet("https://zoom.us/j/1") == "" && normalize_google_meet("abc-defg-hijk") == "" && normalize_google_meet("") == "", "not Meet")
+}
+
+test "#6783 failed sync: shown while nothing records here, the other workspace named, put away by its key" {
+  let a = w4b_sync("occ1", "ws_other", "Upload failed.")
+  let up = comma_app_state::MeetingPendingSync::{ ..a, id: "occ2", status: "uploading" }
+  debug_assert(failed_sync_shown([a], "") == Some(a), "the failed one")
+  debug_assert(failed_sync_shown([a, up], "") is None, "one uploading: the saving block instead")
+  debug_assert(failed_sync_shown([a], "occ1:Upload failed.") is None, "put away")
+  debug_assert(failed_sync_shown([comma_app_state::MeetingPendingSync::{ ..a, archive: "missing" }], "") is None, "an archive's outcome is Settings' alone")
+  let (issue, mismatch) = failed_sync_issue(a, "ws_here")
+  debug_assert(issue == "[Lin's lab] Upload failed." && mismatch, "another workspace's: \{issue}")
+  let (same, here) = failed_sync_issue(a, "ws_other")
+  debug_assert(same == "Upload failed." && !here, "this workspace's")
+}
+
+test "#6783 failed sync block: Open folder, Retry, and Retry in this workspace for another workspace's recording" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  w4b_signed_in(m)
+  m.ui.workspace_id.set("ws_here")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs([w4b_sync("occ1", "ws_other", "Upload failed.")]))))
+  let t = page(m)
+  t.run_for(600.0)
+  debug_assert(shows(t, msg("ui_meeting_recorder_block_sync_error")) && shows(t, "[Lin's lab] Upload failed."), "the sync error and its issue: \{joined(drawn_words(t))}")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("ui_meeting_recorder_block_open_folder"))
+  t.act(view::Role::Button, view::Action::Activate, label=msg("ui_meeting_recorder_block_retry_in_workspace"))
+  t.act(view::Role::Button, view::Action::Activate, label=msg("common_retry"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::OpenRecordingsFolder)), "the recordings folder opened")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::RetryPendingSync("occ1", true))), "sent again into this workspace")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::RetryPendingSync("occ1", false))), "sent again where it was")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("ui_meeting_recorder_block_dismiss"))
+  t.run_for(600.0)
+  debug_assert(!shows(t, msg("ui_meeting_recorder_block_sync_error")), "put away")
+  t.dispose()
+}
+
+test "#6783 summary failed: a recording whose Task failed says so with its error, Open folder and Retry" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  w4b_signed_in(m)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(16000L))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath("/tmp/weekly.wav"))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("The summary service is unavailable."))))
+  let t = page(m)
+  t.run_for(600.0)
+  debug_assert(shows(t, msg("recording_summary_failed")) && shows(t, "The summary service is unavailable."), "summary failed and why: \{joined(drawn_words(t))}")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("ui_meeting_recorder_block_open_folder"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::OpenRecordingsFolder)), "the recordings folder")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("common_retry"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::RetryMeeting)), "the Task sent again")
+  t.dispose()
+}
+
+test "guest settings: only this device's categories; Sign up and Discard, Discard confirmed signs out" {
+  let groups = comma_app_state::settings_groups(guest=true, platform=comma_app_state::Platform::MacOS)
+  let ids : Array[String] = []
+  for g in groups {
+    for tab in g.1 {
+      ids.push(tab.id())
+    }
+  }
+  debug_assert(ids.length() == 7 && !ids.contains(comma_app_state::SettingsTab::UsageBilling.id()) && !ids.contains(comma_app_state::SettingsTab::Debug.id()), "seven categories: \{ids.join(",")}")
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Profile)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, true, false))))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_guest_sign_up_description")) && shows(t, msg("settings_guest_discard_description")), "the guest's rows: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("settings_danger_zone")) && !shows(t, msg("settings_change_email")), "no profile to edit, no danger zone")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("guest_banner_sign_up"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::BeginGuestSignUp)), "sign up hands the session over")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_guest_discard"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_guest_discard_confirm_title")) && shows(t, msg("settings_guest_discard_confirm_description")), "asked first")
+  debug_assert(!fx.contains(comma_app_state::Effect::SignOut), "not before it is confirmed")
+  match t.query(view::Role::Dialog) {
+    Some(d) => t.act(view::Role::Button, view::Action::Activate, label=msg("settings_guest_discard"), within=d)
+    None => debug_assert(false, "the confirmation")
+  }
+  t.run_for(400.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SignOut), "discarded")
+  t.dispose()
+}
+
+test "Debug › computer mesh: the desktop's alone; a choice other than the launch's asks for a restart" {
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, mesh_at_launch: "on" }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Debug, feed~)
+  debug_assert(!shows(t, msg("settings_debug_computer_mesh_title")), "not outside the desktop app")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_debug_computer_mesh_title")) && shows(t, msg("settings_debug_computer_mesh_description")) && shows(t, msg("settings_debug_computer_mesh_on")), "the mode as running: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("settings_debug_computer_mesh_restart")), "no restart while it is the launch's")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_debug_computer_mesh") + ": " + msg("settings_debug_computer_mesh_on"))
+  t.run_for(300.0)
+  t.tap_text(msg("settings_debug_computer_mesh_salix"))
+  t.run_for(300.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::SetPref("computerMesh", "salix")), "saved as this device's preference")
+  debug_assert(shows(t, msg("settings_debug_computer_mesh_description_restart")) && shows(t, msg("settings_debug_computer_mesh_restart")), "waits for a restart")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("settings_debug_computer_mesh_restart"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Relaunch)), "the app run again")
+  t.dispose()
+}
+
+fn w4b_team(t : comma_app_state::TeamBillingView) -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, billing: Some(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, team: Some(t) }) }
+}
+
+let w4b_pool : comma_app_state::TeamBillingView = comma_app_state::TeamBillingView::{
+  org_name: "Acme",
+  has_pool: true,
+  period_start_ms: 0L,
+  period_end_ms: 0L,
+  member_cap: 20000000L,
+  member_used: 25000000L,
+  member_remaining: 0L,
+  pool_total: 100000000L,
+  pool_used: 40000000L,
+  pool_remaining: 60000000L,
+  pool_prepaid: 10000000L,
+  purchased_seats: 5L,
+  pool_shared: false,
+}
+
+test "team billing: the organization's plan, the member's soft cap past by how much, and the shared pool's facts" {
+  let (_m, t, _fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=w4b_team(w4b_pool))
+  debug_assert(shows(t, msg("billing_team_managed_title", args=[("orgName", "Acme")])) && shows(t, msg("billing_team_managed_detail")) && shows(t, msg("workspace_team_badge")), "managed by Acme: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("billing_team_your_usage")) && shows(t, "$25 / $20") && shows(t, msg("billing_team_over_cap", args=[("amount", "$5")])), "the member over their cap")
+  debug_assert(shows(t, msg("billing_team_shared_pool")) && shows(t, "$40 / $100") && shows(t, msg("billing_team_purchased_seats", args=[("count", "5")])), "the pool and its seats")
+  debug_assert(shows(t, msg("billing_team_pool_remaining", args=[("amount", "$60")])) && shows(t, msg("billing_team_pool_prepaid", args=[("amount", "$10")])) && shows(t, msg("billing_team_pool_note")), "remaining, prepaid, billed apart")
+  debug_assert(!shows(t, msg("settings_credits_balance")), "no personal credits")
+  t.dispose()
+}
+
+test "team billing: no cap says what is left; a pool with nothing this period says so; Comma for Teams on the same pool" {
+  let no_cap = comma_app_state::TeamBillingView::{ ..w4b_pool, member_cap: 0L, member_remaining: 7500000L, pool_total: 0L }
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=w4b_team(no_cap))
+  debug_assert(shows(t, msg("billing_team_remaining", args=[("amount", "$7.50")])) && shows(t, msg("billing_team_allowance_unavailable")), "what is left, no period: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("billing_team_pool_empty_title")) && shows(t, msg("billing_team_pool_empty_detail")), "the empty pool")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(w4b_team(comma_app_state::TeamBillingView::{ ..w4b_pool, org_name: "", pool_shared: true }))))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("billing_team_managed_title", args=[("orgName", msg("billing_team_org_fallback"))])) && shows(t, msg("billing_team_pool_shared_note")), "the fallback name, one pool for both")
+  t.dispose()
+}

@@ -1,0 +1,161 @@
+// Wave 4.2's chat and Home details as the Electron app has them: the dock's eight kinds of card
+// (useChatAttentionCards.ts), label proposals placed by the reply that filed them (labelProposalAnchor.ts) and offered
+// under it (ChatLabelProposals.tsx), the chat Task panel's dismissals (useChatCreatedTasks.ts), the failed turn's
+// one-press Claude Code update (TaskTurnFailedCard.tsx) and Home's resolution notices (RouteScreens.tsx).
+
+fn w42_ask(id : String, kind : comma_app_state::AskKind, account : comma_app_state::AskAccount, title : String, expires : Option[Int64]) -> comma_app_state::Part {
+  comma_app_state::Part::Card(comma_app_state::Card::Agent(comma_app_state::AgentAsk::{ ..comma_app_state::agent_ask(id, kind, title), account, expires_at: expires }))
+}
+
+fn w42_blues(names : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for _n in names {
+    out.push("blue")
+  }
+  out
+}
+
+fn w42_proposal(id : String, status : String, conv : String, at : Int64, names : Array[String]) -> comma_app_state::LabelProposalRow {
+  comma_app_state::LabelProposalRow::{ id, op: "create", names, task_title: "", summary: "", status, application_status: "", application_error: "", colors: w42_blues(names), label_id: "", color: "", label_ids: [], task_id: "", conversation: conv, created_ms: at }
+}
+
+test "attention: every kind of request is its own card, a deadline first, then questions and requests newest first, labels last" {
+  set_locale(comma_i18n::Locale::En)
+  let now = comma_app_state::fixture_now_ms
+  let q = comma_app_state::Card::Question("q1", "Which branch?", [], comma_app_state::question_plain)
+  let msgs = [
+    comma_app_state::Message::{ id: "m1", from: "Comma", at_ms: now - 50000L, parts: [comma_app_state::Part::Card(q)] },
+    comma_app_state::Message::{ id: "m2", from: "Comma", at_ms: now - 40000L, parts: [
+      w42_ask("rq:s", comma_app_state::AskKind::AskFill([], comma_app_state::AskFill::FillSecret), comma_app_state::AskAccount::AccountSecret, "OpenAI key", None),
+      w42_ask("rq:l", comma_app_state::AskKind::AskPage(false, ""), comma_app_state::AskAccount::AccountCli, "GitHub CLI", None),
+      w42_ask("rq:o", comma_app_state::AskKind::AskPage(false, ""), comma_app_state::AskAccount::AccountProvider, "Google", Some(now + 90000L)),
+      w42_ask("rq:loc", comma_app_state::AskKind::AskLocation, comma_app_state::AskAccount::AccountProvider, "Your location", None),
+      w42_ask("rq:ph", comma_app_state::AskKind::AskPhone(false), comma_app_state::AskAccount::AccountProvider, "iPhone", None),
+      w42_ask("rq:pl", comma_app_state::AskKind::AskPlugin("linear", "ws_1"), comma_app_state::AskAccount::AccountProvider, "Linear", None),
+      w42_ask("rq:gone", comma_app_state::AskKind::AskLocation, comma_app_state::AskAccount::AccountProvider, "Expired", Some(now - 1000L)),
+    ] },
+  ]
+  let props = [w42_proposal("p1", "pending", "c", now - 39000L, ["Bug", "Ops"]), w42_proposal("p2", "approved", "c", now - 39000L, ["Old"])]
+  let cards = chat_attention_cards(msgs, fn(_c) { comma_app_state::card_state_blank() }, now, props, [])
+  let kinds : Array[String] = []
+  for c in cards {
+    kinds.push(c.kind)
+  }
+  debug_assert(kinds == ["oauth", "plugin", "phone", "location", "login", "secret", "question", "labels"], "order: " + kinds.join(","))
+  debug_assert(cards[0].expires_at == Some(now + 90000L) && cards[0].message == "m2", "the deadline first, at its message")
+  debug_assert(cards[7].title == "2 label changes: Bug, Ops" || cards[7].title.contains("Bug, Ops"), "the labels' summary: \{cards[7].title}")
+  debug_assert(attention_action_label("secret") == msg("chat_dock_action_fill") && attention_kind_label("phone") == msg("chat_dock_card_phone"), "kind and action words")
+  debug_assert(attention_next_expiry(cards, now) == Some(now + 90000L), "one wake-up, at the soonest deadline")
+}
+
+test "label proposals: each card belongs to the reply nearest when it was filed; one filed before the history held waits on the tail" {
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "u1", from: "", at_ms: now - 60000L, parts: [comma_app_state::Part::Said("label these")] },
+    comma_app_state::Message::{ id: "a1", from: "Comma", at_ms: now - 50000L, parts: [comma_app_state::Part::Markdown("Done.")] },
+    comma_app_state::Message::{ id: "u2", from: "", at_ms: now - 20000L, parts: [comma_app_state::Part::Said("more")] },
+    comma_app_state::Message::{ id: "a2", from: "Comma", at_ms: now - 10000L, parts: [comma_app_state::Part::Markdown("Here.")] },
+  ]
+  let groups = label_proposal_groups([
+    w42_proposal("late", "pending", "c", now - 11000L, ["B"]),
+    w42_proposal("early", "pending", "c", now - 49000L, ["A"]),
+    w42_proposal("old", "pending", "c", now - 600000L, ["Z"]),
+    w42_proposal("old-done", "approved", "c", now - 600000L, ["Y"]),
+  ], msgs)
+  debug_assert(groups.length() == 3, "three cards: \{groups.length()}")
+  debug_assert(groups[0].0 == "a1" && groups[0].1[0].id == "early" && groups[1].0 == "a2" && groups[1].1[0].id == "late", "by reply, oldest first")
+  debug_assert(groups[2].0 == "" && groups[2].1.length() == 1 && groups[2].1[0].id == "old", "the pending one filed before the history at the tail; the settled one nowhere")
+}
+
+test "label proposals: Home's reply carries its card, Approve decides its proposals, Auto approve is said with it" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let now = comma_app_state::fixture_now_ms
+  m.home_conversation_said("c_home")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([]), chat_label_proposals: [w42_proposal("p1", "pending", "c_home", now - 1000L, ["Bug"])] })))
+  let t = page(m)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [comma_app_state::Message::{ id: "h1", from: "Comma", at_ms: now, parts: [comma_app_state::Part::Markdown("I suggest a label.")] }]))
+  t.run_for(800.0)
+  debug_assert(shows(t, msg("chat_label_proposal_create")) && shows(t, "Bug"), "the card under the reply")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "1")])) is None, "one card, no +N")
+  debug_assert(shows(t, msg("chat_dock_card_labels")), "the dock names it a label card")
+  let fx = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ResolveLabelProposals(["p1"], true, true))))
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ResolveLabelProposals(["p1"], true, true))), "the decision goes to the host")
+  t.click(view::Role::Button, label=msg("settings_labels_proposal_approve"))
+  t.run_for(200.0)
+  t.dispose()
+}
+
+test "dismissals: a settled Task cleared out at the run it shows stays cleared until it runs again" {
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskRuns([("t1", 100L)]))))
+  debug_assert(!m.panel_task_dismissed("t1"), "not dismissed")
+  let fx = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DismissPanelTask("t1", 100L))))
+  debug_assert(m.panel_task_dismissed("t1"), "hidden at once")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::DismissPanelTask("t1", 100L))), "sent to the host")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskRuns([("t1", 200L)]))))
+  debug_assert(!m.panel_task_dismissed("t1"), "it ran again: docked again")
+}
+
+test "dismissals: Dismiss all on the focus bar and in the expanded attention popover clears all review tasks and keeps running tasks" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let t1 = comma_app_state::TaskItem::{ id: "t1", title: "Review PR #1", state: comma_app_state::TaskState::NeedsReview, assignee: "", priority: 1, updated_ms: 100L, report: "" }
+  let t2 = comma_app_state::TaskItem::{ id: "t2", title: "Review PR #2", state: comma_app_state::TaskState::NeedsReview, assignee: "", priority: 1, updated_ms: 200L, report: "" }
+  let t3 = comma_app_state::TaskItem::{ id: "t3", title: "Active build", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: 300L, report: "" }
+  m.tasks.set([t1, t2, t3])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskRuns([("t1", 100L), ("t2", 200L), ("t3", 300L)]))))
+  let t = page(m)
+  t.run_for(400.0)
+  // Collapsed focus bar offers one-click Dismiss all beside +1.
+  let dismiss_all_label = msg("chat_task_dismiss_all_aria", args=[("formattedCount", "2")])
+  debug_assert(t.query(view::Role::Button, label=dismiss_all_label) is Some(_), "Dismiss all on collapsed focus bar")
+  t.click(view::Role::Button, label=dismiss_all_label)
+  t.run_for(400.0)
+  debug_assert(m.panel_task_dismissed("t1") && m.panel_task_dismissed("t2"), "collapsed focus bar dismissed both review tasks")
+  debug_assert(!m.panel_task_dismissed("t3"), "running task untouched")
+
+  // Re-run both tasks so they dock again, then expand the attention popover and click Dismiss all there.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskRuns([("t1", 400L), ("t2", 500L), ("t3", 300L)]))))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")]))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_dock_close")) is Some(_), "attention popover opened")
+  // Popover is open: click Dismiss all and verify the popover closes (Close button gone) and both tasks are dismissed.
+  t.click(view::Role::Button, label=dismiss_all_label)
+  t.run_for(400.0)
+  debug_assert(m.panel_task_dismissed("t1") && m.panel_task_dismissed("t2"), "both review tasks dismissed from popover")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_dock_close")) is None, "popover closed after dismissing all")
+  t.dispose()
+}
+
+test "home resolution: no workspace and a refused read are said, each in the other's place" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  m.act(comma_app_state::AppAction::HomeChatSaid("hidden"))
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "home_no_workspace" && n.actions.length() == 1, "no workspace with Retry")
+    None => debug_assert(false, "nothing said")
+  }
+  m.act(comma_app_state::AppAction::HomeChatSaid("unauthorized"))
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "chat_unauthorized" && n.stays && n.actions.length() == 0, "unauthorized stays, no Retry")
+    None => debug_assert(false, "nothing said")
+  }
+  m.act(comma_app_state::AppAction::HomeChatSaid("provisioning"))
+  debug_assert(m.home_chat.get() == "provisioning", "the composer's placeholder follows it (compact_composer `placeholder_by`)")
+}
+
+test "briefing: wanting credits says the out-of-credits notice once a workspace" {
+  let m = comma_app_state::AppModel::new()
+  let f = comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "ws_1", state: "error", last_error: "insufficient_credits" }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(f))
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.key == "out-of-credits" && n.said == "recommendations_out_of_credits_title" && n.said_detail == "recommendations_out_of_credits_detail", "the briefing's words")
+    None => debug_assert(false, "nothing said")
+  }
+  let serial = match m.ui.notice.get() { Some(n) => n.serial; None => -1 }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..f, summary: "again" }))
+  debug_assert((match m.ui.notice.get() { Some(n) => n.serial; None => -2 }) == serial, "said once")
+}

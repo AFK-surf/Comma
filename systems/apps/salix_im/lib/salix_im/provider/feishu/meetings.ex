@@ -32,7 +32,8 @@ defmodule SalixIM.Provider.Feishu.Meetings do
   The connect acting as the signed-in account `alias_name` of its Group.
   Other Feishu operations use it when the request names an `account`.
   """
-  @spec as_account(String.t(), map(), String.t()) :: {:ok, map()} | {:error, String.t()}
-  def as_account(agent_id, connect, alias_name),
-    do: Meetings.as_account(agent_id, connect, alias_name, @region)
+  @spec as_account(String.t(), map(), String.t(), keyword()) ::
+          {:ok, map()} | {:error, String.t()}
+  def as_account(agent_id, connect, alias_name, opts \\ []),
+    do: Meetings.as_account(agent_id, connect, alias_name, @region, opts)
 end

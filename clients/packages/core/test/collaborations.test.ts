@@ -523,4 +523,54 @@ describe("People › adding people to a Task together after it starts", () => {
     client.close();
     await core.close();
   });
+
+  it("parses optional task_status on collaboration entries", async () => {
+    const host = new FakeHost();
+    host.api.on("GET", "/v1/comma/workspaces", {
+      data: [{ id: "ws_1", group_id: "g_1", name: "Personal", kind: "standard" }],
+    });
+    host.api.on("GET", "/v1/comma/collaborations", {
+      data: [
+        {
+          id: "tcb_closed",
+          status: "active",
+          title: "Closed Collab",
+          task: { id: "t_closed", group_id: "g_closed", workspace_id: "ws_host" },
+          host: { id: "u9", name: "Host", email: null },
+          members: [],
+          invited_at: 1,
+          task_status: "cancelled",
+        },
+        {
+          id: "tcb_legacy",
+          status: "active",
+          title: "Legacy Collab",
+          task: { id: "t_legacy", group_id: "g_legacy", workspace_id: "ws_host" },
+          host: { id: "u9", name: "Host", email: null },
+          members: [],
+          invited_at: 2,
+        },
+      ],
+    });
+    const core = startTestCore(host);
+    const client = new CoreClient(inProcessOpener(core, host), {
+      schedule: () => undefined,
+    });
+    let value: CollaborationsValue | undefined;
+    client.subscribe(
+      { topic: "collaborations" },
+      (v) => (value = v as CollaborationsValue),
+      () => undefined
+    );
+    core.observeSession(signedIn());
+    await host.time!.pass(100);
+    expect(value?.items).toEqual([
+      expect.objectContaining({ id: "tcb_closed", task_status: "cancelled" }),
+      expect.objectContaining({ id: "tcb_legacy" }),
+    ]);
+    expect(value?.items?.[1]?.task_status).toBeUndefined();
+
+    client.close();
+    await core.close();
+  });
 });

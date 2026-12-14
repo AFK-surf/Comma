@@ -60,6 +60,14 @@ pub fn system_open_with(path : String, app : String) -> Bool {
 }
 
 ///|
+/// The saved file at `path` opened by the system's default application for it (fileDownloads.ts `openDownload`): where
+/// the system lists none, its `file:` address handed to the system. Whether the system took it.
+pub fn system_open_default(path : String) -> Bool {
+  let apps = system_open_with_apps(path, saved=true)
+  if apps.length() > 0 && system_open_with(path, apps[0].id) { true } else { hostapi::open_url(file_url(path)) }
+}
+
+///|
 /// comma_app's Open with over the system's applications: those listed for a file's name, and a chosen one asked of
 /// `open` (the Drive file, the application's id).
 pub fn open_with_port(open : (String, String) -> Unit, apps~ : (String) -> Array[OpenWithApp] = fn(name : String) { system_open_with_apps(name) }) -> comma_app::OpenWith {

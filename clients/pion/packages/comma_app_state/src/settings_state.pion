@@ -66,6 +66,45 @@ pub struct BillingView {
   plan_usage_ends_ms : Int64
   plan_usage_ends_kind : String
   read_ms : Int64
+  // What an organization pays for (useUsageBillingCategory.tsx `managed_by_org`; None: the person's own billing).
+  team : Option[TeamBillingView]
+}
+
+///|
+/// A Team Workspace member's Usage & billing (useUsageBillingCategory.tsx `managed_by_org`): the organization's name
+/// ("" none said: Settings names it), whether the summary had a pool, the period the cap and the pool count in (ms, 0
+/// unknown), the member's cap (0 none), used and remaining credits (the balance where the pool says none), the pool's
+/// total (0 none), used, remaining and prepaid credits, the seats bought (0 none), and whether Comma for Teams draws on
+/// the same pool (`cft_billed_separately === false`).
+#derive(Eq)
+pub struct TeamBillingView {
+  org_name : String
+  has_pool : Bool
+  period_start_ms : Int64
+  period_end_ms : Int64
+  member_cap : Int64
+  member_used : Int64
+  member_remaining : Int64
+  pool_total : Int64
+  pool_used : Int64
+  pool_remaining : Int64
+  pool_prepaid : Int64
+  purchased_seats : Int64
+  pool_shared : Bool
+}
+
+///|
+/// The cloud meeting bot's settings as Settings › Meeting shows them (usePersonalMeetingSettings.tsx): its own name
+/// (None: unnamed), the name it joins with, the captions' language (`auto`), the calendar autojoin mode, whether it
+/// leaves a meeting this desktop records, whether the audio is kept.
+#derive(Eq)
+pub struct MeetingBotView {
+  bot_name : Option[String]
+  effective_name : String
+  language : String
+  autojoin : String
+  prefer_local : Bool
+  retain_audio : Bool
 }
 
 ///|
@@ -93,6 +132,7 @@ pub let billing_view_none : BillingView = BillingView::{
   plan_usage_ends_ms: 0L,
   plan_usage_ends_kind: "",
   read_ms: 0L,
+  team: None,
 }
 
 ///|
@@ -129,6 +169,20 @@ pub struct LabelProposalRow {
   pub names : Array[String]
   pub task_title : String
   pub summary : String
+  // Where it stands (pending | approved) and how its Task took it (`application_status`: pending | applied | conflict,
+  // "" none; `application_error`); each named label's colour ("" none, as `names`); the label it targets
+  // (`label_id`), an update's colour, the labels an `apply` puts on its Task (`label_ids`); its Task (`task_id`, ""
+  // none); the chat it came from ("" none) and when it was filed (Unix ms, 0 not said).
+  pub status : String
+  pub application_status : String
+  pub application_error : String
+  pub colors : Array[String]
+  pub label_id : String
+  pub color : String
+  pub label_ids : Array[String]
+  pub task_id : String
+  pub conversation : String
+  pub created_ms : Int64
 }
 
 ///|
@@ -305,6 +359,68 @@ pub struct QuotaRow {
 }
 
 ///|
+/// One kind of reset a plan holds (`QuotaResetOffer`): its kind (session, weekly, model, full, credit), the model a
+/// model reset is of ("" none), how many are left, when each expires (ISO) and whether one may be used now.
+#derive(Eq)
+pub struct ResetOffer {
+  pub kind : String
+  pub model : String
+  pub left : Int
+  pub expiries : Array[String]
+  pub usable : Bool
+}
+
+///|
+/// A model a profile can serve (`ShownProfile.servable`, shown on its page): its id, name, family ("" its name), maker,
+/// the id its requests name it by, and whether the profile has it turned off.
+#derive(Eq)
+pub struct ServableModel {
+  pub id : String
+  pub name : String
+  pub family : String
+  pub vendor : String
+  pub request : String
+  pub off : Bool
+}
+
+///|
+/// A plan's quota reset as it stands (the core's `ResetOutcome`): its profile, the kind asked, the outcome ("" in
+/// flight), whether its quota was read again and whether nothing is left to retry.
+#derive(Eq)
+pub struct ResetView {
+  pub id : String
+  pub kind : String
+  pub outcome : String
+  pub refreshed : Bool
+  pub settled : Bool
+}
+
+///|
+/// A tile of the Add profile page (model-view.ts `ProviderPreset`): id, group, brand mark, name ("" its source's), the
+/// source its key is added as and its plan ("" none), whether it asks for an address, whether its key may be left out,
+/// whether its key uses the plan, whether its address lists its models first (with its one protocol, "" any, and
+/// placeholder), whether its plan signs in with a device code, and the protocols its source speaks.
+#derive(Eq)
+pub struct PresetRow {
+  pub id : String
+  pub group : String
+  pub brand : String
+  pub name : String
+  pub key_source : String
+  pub subscription_source : String
+  pub base_url : Bool
+  pub key_optional : Bool
+  pub key_uses_plan : Bool
+  pub discover : Bool
+  pub discover_protocol : String
+  pub discover_placeholder : String
+  pub device_sign_in : Bool
+  pub protocols : Array[String]
+  // The name of the plan it signs in to, as the catalog names it ("" none).
+  pub plan : String
+}
+
+///|
 /// A provider profile: its id, name, source and the source's name, the models it lists (none while it is off),
 /// whether it is a signed-in plan, off, how it stands (`active`, `checking`, a refusal), its key's last characters,
 /// its plan and windows.
@@ -322,6 +438,17 @@ pub struct ProfileRow {
   plan : String
   observed_at : String
   windows : Array[QuotaRow]
+  // The tile it was added from ("" none), whether it is TokenDance's, whether a ChatGPT plan goes on with its credits,
+  // its credits (has_credits, unlimited, balance ("" none); None not reported), its resets, its reset credits (-1
+  // unknown), its last reset's outcome ("" none; `pending` not known yet), and the models it can serve.
+  preset : String
+  token_dance : Bool
+  use_credits : Bool
+  credits : Option[(Bool, Bool, String)]
+  resets : Array[ResetOffer]
+  reset_credits : Int
+  reset_attempt : String
+  servable : Array[ServableModel]
 }
 
 ///|
@@ -334,6 +461,8 @@ pub struct PickModel {
   vendor : String
   efforts : Array[String]
   serving : Array[String]
+  // Whether the catalog still offers it (`listed`): an unlisted one shows only where it is chosen.
+  listed : Bool
 }
 
 ///|
@@ -352,6 +481,9 @@ pub struct ModelsView {
   models : Array[PickModel]
   listed : Bool
   more_profiles : Bool
+  // The Router's name and the Add profile page's tiles.
+  router_name : String
+  presets : Array[PresetRow]
 }
 
 ///|
@@ -367,11 +499,11 @@ pub struct CatalogRow {
 
 ///|
 /// A profile with nothing of its own yet (for building one field by field).
-pub let profile_row_empty : ProfileRow = ProfileRow::{ id: "", name: "", source: "", provider: "", models: [], subscription: false, disabled: false, status: "active", key_hint: "", plan: "", observed_at: "", windows: [] }
+pub let profile_row_empty : ProfileRow = ProfileRow::{ id: "", name: "", source: "", provider: "", models: [], subscription: false, disabled: false, status: "active", key_hint: "", plan: "", observed_at: "", windows: [], preset: "", token_dance: false, use_credits: false, credits: None, resets: [], reset_credits: -1, reset_attempt: "", servable: [] }
 
 ///|
 /// Model & API with nothing read: Comma's built-in for both Agents, Tasks in Salix, no profiles, not listed yet.
-pub let models_view_empty : ModelsView = ModelsView::{ router: ("", "", "", false), task: ("", "", "", false), place: "salix", sandboxes: false, reply_style: "chat", profiles: [], models: [], listed: false, more_profiles: false }
+pub let models_view_empty : ModelsView = ModelsView::{ router: ("", "", "", false), task: ("", "", "", false), place: "salix", sandboxes: false, reply_style: "chat", profiles: [], models: [], listed: false, more_profiles: false, router_name: "", presets: [] }
 
 ///|
 /// One person of People: the grant they hold from this workspace and whether it auto-accepts, the grant of theirs the
@@ -523,6 +655,7 @@ pub struct CollabRow {
   pub members : Array[String]
   pub member_people : Array[(String, String, String)]
   pub at_ms : Int64
+  pub task_status : String
 }
 
 ///|
@@ -584,6 +717,12 @@ pub struct SettingsFeed {
   plans : Array[BillingPlanRow]
   billing_failed : String
   billing_loading : Bool
+  // Settings › Meeting's cloud meeting bot (None: not read) and whether its read failed.
+  meeting_bot : Option[MeetingBotView]
+  meeting_bot_failed : Bool
+  // This device's `computerMesh` when the app started ("" not read): Settings › Debug asks for a restart while the
+  // choice differs.
+  mesh_at_launch : String
   profiles_loading : Bool
   redeemed : Bool
   quote : Option[PlanQuote]
@@ -596,6 +735,10 @@ pub struct SettingsFeed {
   catalog : Option[Array[CatalogRow]]
   sign_in : Option[SubscriptionSignInView]
   sign_in_error : String
+  // TokenDance's one-click connect (useTokenDanceConnect.ts): "" idle, `pending`, else why it failed.
+  token_dance : String
+  // The quota reset asked last since the reset dialog opened (None none).
+  reset : Option[ResetView]
   instructions : Option[String]
   instructions_failed : Bool
   labels : Option[Array[LabelRow]]
@@ -640,6 +783,8 @@ pub struct SettingsFeed {
   // never said), the link pasted, the linked chat accounts, whether the person's own requests become Tasks at once,
   // and the linked Comma for Teams organizations (id, name); None not read.
   label_proposals : Array[LabelProposalRow]
+  // The proposals a chat shows under the reply that filed them (ChatLabelProposals.tsx), every one not rejected.
+  chat_label_proposals : Array[LabelProposalRow]
   invite : Option[(String, Int64)]
   entered : Option[EnteredLink]
   // An invite someone nearby sent, as the connect card reads it (None: none asked).
@@ -699,6 +844,9 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   plans: [],
   billing_failed: "",
   billing_loading: false,
+  meeting_bot: None,
+  meeting_bot_failed: false,
+  mesh_at_launch: "",
   profiles_loading: false,
   redeemed: false,
   quote: None,
@@ -708,6 +856,8 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   catalog: None,
   sign_in: None,
   sign_in_error: "",
+  token_dance: "",
+  reset: None,
   instructions: None,
   instructions_failed: false,
   labels: None,
@@ -742,6 +892,7 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   incoming_page_gen: 0,
   sent_requests: None,
   label_proposals: [],
+  chat_label_proposals: [],
   invite: None,
   entered: None,
   nearby_invite: None,
@@ -763,8 +914,10 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
 pub enum SettingsCmd {
   // A Requests change asked from one view (its name, the change): its `busy` and its result are that view's.
   RequestFrom(String, SettingsCmd)
-  // An area shown: privacy, profile, usage, models, general, labels, briefing, voice, archived, shared, people.
+  // An area shown: privacy, profile, usage, models, general, labels, briefing, voice, archived, shared, people, meeting.
   OpenArea(String)
+  // One of the cloud meeting bot's settings changed (its wire field and value), under the key `meeting:bot`.
+  SaveMeetingBot(String, String)
   RevokeSession(String)
   RevokeOtherSessions
   RequestDeletionCode
@@ -803,6 +956,9 @@ pub enum SettingsCmd {
   SetDesktopFlag(String, Bool)
   // A label proposal approved (true) or rejected.
   ResolveLabelProposal(String, Bool)
+  // A chat's label proposal card decided (ChatLabelProposals.tsx `decide`): its proposals, approved (true) or
+  // rejected, and whether later ones are approved without asking (`autoApprove`).
+  ResolveLabelProposals(Array[String], Bool, Bool)
   Unarchive(String)
   // A Task archived (the phone's Task menu).
   ArchiveTask(String)
@@ -824,6 +980,10 @@ pub enum SettingsCmd {
   VoiceSetPreferences(Option[(String, String)], Option[Bool])
   VoiceCreateCustom(String, String)
   VoicePreview(String, String, String)
+  // (for the host: a call voice's sample to play (its media type, its audio in base64), and the one playing stopped;
+  // the host says how it goes (`MoreFeed::VoiceSample`) and offers it where it can (`voice_preview_audio`))
+  VoiceSamplePlay(String, String)
+  VoiceSampleStop
   VoiceCreateKey(String)
   VoiceSetKeyActive(String, Bool)
   ClearVoiceCreatedKey
@@ -833,7 +993,16 @@ pub enum SettingsCmd {
   SetTaskPlace(String)
   SetReplyStyle(String)
   AddProfile(String, String, String)
-  // A profile's one change (id, disabled | name | api_key, its value), removal, and its quota read again.
+  // A key on an endpoint of the reader's own: (source, key, name, base_url, protocol, whether it lists its models first).
+  AddEndpointProfile(String, String, String, String, String, Bool)
+  // A profile's models turned on (true) or off (useModelsCategory.tsx `offerModels`).
+  OfferModels(String, Array[String], Bool)
+  // A plan's quota reset (profile, kind ("" its one kind)), and the reset dialog's outcome put away.
+  ResetQuota(String, String)
+  ClearReset
+  // The Router renamed (useModelsCategory.tsx `saveRename`, an Agent's).
+  RenameAgent(String)
+  // A profile's one change (id, disabled | use_credits | name | api_key, its value), removal, and its quota read again.
   ChangeProfile(String, String, String)
   DeleteProfile(String)
   CheckProfile(String)
@@ -841,6 +1010,11 @@ pub enum SettingsCmd {
   SignInBegin(String, String, String)
   SignInComplete(String, String)
   SignInClear
+  // The desktop's sign-ins a browser finishes by coming back to it (useSubscriptionSignIn.ts's native one,
+  // useTokenDanceConnect.ts): TokenDance's key as a profile, and one of either kind ended (`subscription` |
+  // `tokenDance`: the explicit reset; leaving the page only stops showing it).
+  TokenDanceConnect
+  LoopbackCancel(String)
   SaveInstructions(String)
   SetRequestMode(String, Bool)
   RevokeGrant(String)
@@ -864,6 +1038,9 @@ pub enum SettingsCmd {
   // app's notifications opened (Settings › Notifications).
   PlaySound(String)
   OpenNotificationSettings
+  // Settings › General › Notch's Preview on notch: the width (points past each side) shown once on the real Notch with
+  // the preview's title, never kept (`notch.preview`).
+  PreviewNotch(Int, String)
   // Settings › Task requests: an invite made; a pasted link previewed, accepted, or put away (the made invite with it);
   // a chat account unlinked; the own requests' mode; a Comma for Teams organization unlinked.
   CreateInvite
@@ -920,12 +1097,16 @@ pub enum SettingsCmd {
   RenameDevice(String, String)
   RemoveDevice(String)
   ClearDeviceError
+  // Add device's Bluetooth setup of a Comma device (device_setup.pion): (kind, a, b).
+  DeviceSetup(String, String, String)
   // Settings › Models › Local model servers (useLocalModelServers.ts / localStation IPC).
   RefreshLocalModels
   // (runtime, base_url, api_key)
   SetLocalModelEndpoint(String, String, String)
   DisableLocalModel(String)
   ClearLocalModelError
+  // Settings › Proactive suggestions: what only this Mac's host can do (proactivity_settings.pion).
+  Proactivity(ProactivityCmd)
 }
 
 ///|
@@ -1053,12 +1234,18 @@ pub enum SettingsDialog {
   AddProvider
   // A profile's page: its quota, turning it on or off, its name, its key, removing it.
   ManageProfile(String)
+  // A plan's quota reset over its page (useModelsCategory.tsx `resetting`): its kind chosen, confirmed, its outcome said.
+  ResetQuota(String)
+  // The Router's rename (useModelsCategory.tsx `rename`, an Agent's).
+  RenameAgent
   // Settings › Models › Local model servers: connect/edit endpoint or view detail for a runtime ("codex"|"claude_code").
   LocalModelConnect(String)
   LocalModelDetail(String)
   NewLabel
   EditLabel(String)
   AddDevice
+  // Add device › Comma device: its Bluetooth setup (device_setup.pion).
+  SetUpCommaDevice
   CondensedStatement(String)
   VoiceCustom
   VoiceAddNumber(String)
@@ -1075,6 +1262,11 @@ pub enum SettingsDialog {
   // the keys last pressed for it refused (`conflict`: another command has them).
   Recording(String)
   ShortcutError(String, String)
+  // Settings › Meeting's cloud meeting bot: its name, and a meeting it is sent to (PersonalMeetingJoinDialog.tsx).
+  MeetingBotName
+  MeetingBotJoin
+  // A guest's session discarded, once confirmed (AppSettingsRoute.tsx `guestDiscardOpen`).
+  GuestDiscard
 }
 
 ///|
@@ -1101,10 +1293,14 @@ pub enum SettingsAction {
   Refocused
   // Settings › Devices as the core read it (whole).
   DevicesLoaded(DevicesFeed)
+  // Add device's Bluetooth setup as the core says it (whole).
+  DeviceSetupLoaded(DeviceSetupFeed)
   // Result of an offline local computer Connector setScope call: (device_id, access ("read"|"full"|""), error ("" ok)).
   LocalDeviceAccessResult(String, String, String)
   // Settings › Models › Local model servers as local Station IPC read them.
   LocalModelsLoaded(LocalModelsFeed)
+  // Settings › Proactive suggestions as this Mac's host reports them (whole).
+  ProactivityLoaded(ProactivityRuntime)
   // This computer's data not yet this app's this launch: the station's code and Drive's (local_hold.pion), "" each that
   // runs, and when the host said it.
   LocalHold(String, String, String)
@@ -1485,6 +1681,10 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       self.settings_query.set(q)
       none
     }
+    SettingsAction::DeviceSetupLoaded(fed) => {
+      self.device_setup.set(fed)
+      none
+    }
     SettingsAction::DevicesLoaded(fed) => {
       self.devices_loaded(fed)
       none
@@ -1495,6 +1695,10 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
     }
     SettingsAction::LocalModelsLoaded(fed) => {
       self.local_models.set(fed)
+      none
+    }
+    SettingsAction::ProactivityLoaded(fed) => {
+      self.proactivity.set(fed)
       none
     }
     SettingsAction::LocalHold(station, drive, at) => {
@@ -1520,9 +1724,25 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
           }
           none
         }
+        // (a reset dialog opens on no outcome yet: `resetting` starts over; a rename's last refusal is not said again)
+        SettingsDialog::ResetQuota(_) => [Effect::Settings(SettingsCmd::ClearReset)]
+        SettingsDialog::ManageProfile(_) =>
+          match prev {
+            SettingsDialog::ResetQuota(_) => [Effect::Settings(SettingsCmd::ClearReset)]
+            _ => none
+          }
+        SettingsDialog::RenameAgent => {
+          let fd = signals::untracked(fn() { self.settings_feed.get() })
+          match fd.failed {
+            Some(("model:rename", _)) => self.settings_feed.set(SettingsFeed::{ ..fd, failed: None })
+            _ => ()
+          }
+          none
+        }
         SettingsDialog::NoDialog =>
           match prev {
             SettingsDialog::ManageProfile(_) | SettingsDialog::AddProvider => [Effect::Settings(SettingsCmd::SignInClear)]
+            SettingsDialog::ResetQuota(_) => [Effect::Settings(SettingsCmd::ClearReset)]
             _ => none
           }
         _ => none
@@ -1669,7 +1889,7 @@ pub fn settings_keywords(t : SettingsTab) -> Array[String] {
     SettingsTab::UsageBilling => ["billing", "credits", "subscription", "invoice", "plan", "账单", "额度", "订阅", "发票"]
     SettingsTab::Meeting => ["meeting", "recording", "transcript", "summary", "会议", "录音", "纪要"]
     SettingsTab::Briefing => ["briefing", "recommendation", "schedule", "简报", "推荐"]
-    SettingsTab::Proactivity => ["proactive", "suggestions", "files", "drafts", "sensor", "excluded", "muted", "coding", "主动推荐", "主动建议", "文件建议", "草稿"]
+    SettingsTab::Proactivity => ["proactive", "suggestion", "file", "attach", "drag", "screenshot", "download", "privacy", "pause", "主动", "建议", "文件", "附件", "截图", "隐私", "暂停", "claude", "codex", "cursor", "deepseek", "antigravity", "agy", "cli", "本机", "编码工具"]
     SettingsTab::Channels => ["slack", "feishu", "telegram", "wechat", "signal", "channel", "频道", "微信", "飞书"]
     SettingsTab::Browser => ["browser", "cookie", "web", "浏览器"]
     SettingsTab::Labels => ["label", "tag", "标签"]
@@ -1717,9 +1937,9 @@ pub fn settings_matches(t : SettingsTab, label : String, query : String) -> Bool
 
 ///|
 /// The categories the sidebar shows for `query`, by group (a group with none is left out); `label` names each.
-pub fn settings_groups_for(query : String, label : (SettingsTab) -> String, team~ : Bool = false, platform~ : Platform = Platform::MacOS, web~ : Bool = false, condensed~ : Bool = false, proactivity~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
+pub fn settings_groups_for(query : String, label : (SettingsTab) -> String, team~ : Bool = false, guest~ : Bool = false, platform~ : Platform = Platform::MacOS, web~ : Bool = false, condensed~ : Bool = false, proactivity~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
   let out : Array[(String, Array[SettingsTab])] = []
-  for g in settings_groups(team~, platform~, web~, condensed~, proactivity~) {
+  for g in settings_groups(team~, guest~, platform~, web~, condensed~, proactivity~) {
     let kept : Array[SettingsTab] = []
     for t in g.1 {
       if settings_matches(t, label(t), query) {
@@ -1741,6 +1961,7 @@ pub fn SettingsTab::area(self : SettingsTab) -> String {
     SettingsTab::Privacy => "privacy"
     SettingsTab::Profile => "profile"
     SettingsTab::UsageBilling => "usage"
+    SettingsTab::Meeting => "meeting"
     SettingsTab::Models => "models"
     SettingsTab::Labels => "labels"
     SettingsTab::CondensedWorkspace => "condensed"
@@ -2353,4 +2574,24 @@ pub fn AppModel::clear_shortcut(self : AppModel, target : String) -> Array[Effec
 /// requests' Link an organization goes from the desktop (useTaskRequestsCategory.tsx, Electron).
 pub fn web_base_of(channel : String) -> String {
   if channel == "staging" { "https://app-staging.comma.surf" } else if channel == "development" { "http://127.0.0.1:5173" } else { "https://app.comma.surf" }
+}
+
+///|
+/// The Notch's compact width, in points past each side of the physical notch (capability-leaves.ts
+/// `notchSideWidthRange`: least, default, most), kept as the `notchSideWidth` preference.
+pub let notch_side_width_least : Int = 32
+
+///|
+pub let notch_side_width_default : Int = 156
+
+///|
+pub let notch_side_width_most : Int = 240
+
+///|
+/// The `notchSideWidth` preference as a width in its range: unset or unreadable, the default; past an end, that end.
+pub fn notch_side_width_of(raw : String) -> Int {
+  match raw.trim().to_int() {
+    Some(n) => if n < notch_side_width_least { notch_side_width_least } else if n > notch_side_width_most { notch_side_width_most } else { n }
+    None => notch_side_width_default
+  }
 }

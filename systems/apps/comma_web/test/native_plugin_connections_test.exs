@@ -865,18 +865,23 @@ defmodule CommaWeb.NativePluginConnectionsTest do
     {:ok, grant} = SalixStore.OAuth.get(binding["connection_id"])
     :ok = SalixStore.OAuth.put(binding["connection_id"], %{grant | "expires_at" => 1})
 
+    member_ref = %{
+      "tenant_id" => w["salix_tenant_id"],
+      "group_id" => w["default_group_id"],
+      "oauth_binding_refs" => %{
+        "TOKEN" => %{
+          "binding_id" => binding["binding_id"],
+          "provider" => "lark",
+          "credential" => "access_token"
+        }
+      }
+    }
+
+    assert {:error, {:missing_oauth, mcp_err}} = Salix.Bindings.MCPCredentials.resolve(member_ref)
+    assert mcp_err =~ "IM send scopes cannot be injected into MCP servers"
+
     assert {:ok, %{"TOKEN" => "member-token-2"}} =
-             Salix.Bindings.MCPCredentials.resolve(%{
-               "tenant_id" => w["salix_tenant_id"],
-               "group_id" => w["default_group_id"],
-               "oauth_binding_refs" => %{
-                 "TOKEN" => %{
-                   "binding_id" => binding["binding_id"],
-                   "provider" => "lark",
-                   "credential" => "access_token"
-                 }
-               }
-             })
+             Salix.Bindings.MCPCredentials.resolve_internal(member_ref)
 
     assert {:ok, [connect]} =
              SalixIM.ProviderConnects.list_group_im_connects(w["default_group_id"], "lark")
@@ -1620,7 +1625,21 @@ defmodule CommaWeb.NativePluginConnectionsTest do
     end
   end
 
+  defmodule DefaultMemberImPolicyBridge do
+    def member_im_policy(_org_id),
+      do: {:ok, %{require_directory_email_match: false, personal_im_attribution_suffix: false}}
+  end
+
   defp team_workspace!(w) do
+    prev_bridge = SystemsRuntime.get_env(:comma_core, :cft_bridge_mod)
+    SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, DefaultMemberImPolicyBridge)
+
+    on_exit(fn ->
+      if prev_bridge,
+        do: SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, prev_bridge),
+        else: SystemsRuntime.delete_env(:comma_core, :cft_bridge_mod)
+    end)
+
     {1, _} =
       Comma.Data.Workspace
       |> where([workspace], workspace.id == ^w["id"])

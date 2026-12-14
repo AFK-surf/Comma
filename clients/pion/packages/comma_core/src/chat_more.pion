@@ -16,6 +16,7 @@
 // mention list read per Group, kept a minute, at most 128 Groups; a forward's targets read two lists per Team Workspace.
 
 import "comma_protocol"
+import "comma_workspace"
 import "json"
 
 pub let MEDIA_CACHE_ENTRIES : Int = 64
@@ -27,7 +28,7 @@ pub let PERSISTED_ICON_MAX_TOTAL_BYTES : Int = 4194304
 ///|
 /// What the chat asks of the core beyond sending.
 pub enum ChatMoreCmd {
-  // A file whole (kept), a span of it (offset, length), its media link; the cache emptied.
+  // A file whole (kept), a span of it (offset, length), drop a consumed span, its media link; the cache emptied.
   LoadMedia(comma_protocol::FileSource)
   LoadMediaRange(comma_protocol::FileSource, Int64, Int64)
   // A span read let go of once its asker took it (the source, its offset).
@@ -51,6 +52,10 @@ pub enum ChatMoreCmd {
   OpenSkillFile(String)
   // The Tasks a message in Group `group` can mention.
   MentionTasks(String)
+  // The `@` menu shows workspace `ws`'s Slack channels and people (first, or again as it is used: read where what is
+  // kept ran out); the list of one channel open, who is in it read (workspace, channel; "" none open).
+  SlackDirectory(String)
+  SlackMembers(String, String)
   // Tasks together: the Tasks a Message of workspace `source` can go to; the Message sent (group, task, source group,
   // conversation, message, key, the attachments that go: None all, an empty list none).
   ForwardTargets(String)
@@ -103,6 +108,9 @@ enum ChatXReq {
   SkillDetail(String, String)
   SkillFile(String, String, String)
   Mentions(String)
+  // (workspace, the channels' list or the people's, the read's number); (workspace, channel)
+  SlackPage(String, Bool, Int)
+  SlackMembers(String, String)
   // (epoch, workspace, memberships | hosted)
   Targets(Int, String, Bool)
   Forward(String)
@@ -265,13 +273,17 @@ struct ChatXState {
   // The HTTP status a media read was refused with, by key, while it stands failed so (its code alone may be the
   // server's own, `404 {"error":"missing_icon"}`).
   failed_status : Map[String, Int]
-  spans : Map[String, comma_protocol::FileSpan]
+  // Bounded ranged spans (`key@offset`, least recently used first), sharing `MEDIA_CACHE_BYTES` with `cache`.
+  spans : Array[(String, comma_protocol::FileSpan)]
+  mut spans_bytes : Int
   // The spans being read (`key@offset`).
   spans_loading : Array[String]
   links : Map[String, comma_protocol::MediaLink]
   // Downloads by the asker's key, and those under way by request id (the lease they went under, the key).
   downloads : Map[String, MediaDownload]
   download_ids : Map[Int, (Int, String)]
+  // How far each download under way got, by its key (its bytes so far, all it has: -1 not said).
+  download_progress : Map[String, (Int64, Int64)]
   searches : Map[String, ConversationSearch]
   mut palette : Option[PaletteSearch]
   // (the palette's wait: its timer, and which query it waits for)
@@ -291,6 +303,14 @@ struct ChatXState {
   mut skill_path : String
   skill_files : Array[(String, SkillFileRead)]
   mut skill_files_chars : Int
+  // Slack's directories by workspace and who is in a channel by `<workspace> <channel>` (slack_directory.pion), each
+  // order least recently shown first, and the workspace and channel shown now.
+  slack : Map[String, SlackKept]
+  mut slack_order : Array[String]
+  mut slack_shown : String
+  slack_members : Map[String, SlackMembersKept]
+  mut slack_members_order : Array[String]
+  mut slack_channel : String
   // Mention lists by Group, least recently shown first: group, until, tasks.
   mentions : Array[(String, Int64, Array[comma_protocol::MentionTask])]
   mentions_reading : Array[String]
@@ -345,11 +365,13 @@ fn new_chatx_state() -> ChatXState {
     loading: [],
     failed: Map::new(),
     failed_status: Map::new(),
-    spans: Map::new(),
+    spans: [],
+    spans_bytes: 0,
     spans_loading: [],
     links: Map::new(),
     downloads: Map::new(),
     download_ids: Map::new(),
+    download_progress: Map::new(),
     searches: Map::new(),
     palette: None,
     palette_timer: None,
@@ -368,6 +390,12 @@ fn new_chatx_state() -> ChatXState {
     skill_files_chars: 0,
     mentions: [],
     mentions_reading: [],
+    slack: Map::new(),
+    slack_order: [],
+    slack_shown: "",
+    slack_members: Map::new(),
+    slack_members_order: [],
+    slack_channel: "",
     targets: None,
     targets_epoch: 0,
     targets_waiting: 0,
@@ -535,6 +563,19 @@ fn Core::close_chat_more(self : Core) -> Unit {
   x.web_waiting.clear()
   x.web_since.clear()
   x.mentions_reading.clear()
+  // (a Slack read under way stops: read again as the menu is used)
+  for ws in x.slack_order {
+    match x.slack.get(ws) {
+      Some(k) => k.reading = false
+      None => ()
+    }
+  }
+  for key in x.slack_members_order {
+    match x.slack_members.get(key) {
+      Some(k) => k.reading = false
+      None => ()
+    }
+  }
   x.skills_loading = false
   // (a skill page whose read stopped says it could not be read; its files under way are read again when chosen)
   if x.skill_reading {
@@ -554,6 +595,7 @@ fn Core::close_chat_more(self : Core) -> Unit {
     }
   }
   x.download_ids.clear()
+  x.download_progress.clear()
   self.bump_chatx()
 }
 
@@ -595,9 +637,22 @@ pub fn Core::media_download(self : Core, key : String) -> Option[MediaDownload] 
 }
 
 ///|
+/// How far the download under way under `key` got: its bytes so far, and all it has (-1: not said). None before its
+/// first bytes and once it ends.
+pub fn Core::media_download_progress(self : Core, key : String) -> Option[(Int64, Int64)] {
+  self.chatx.download_progress.get(key)
+}
+
+///|
 /// The last span read of a source at `offset`.
 pub fn Core::media_span(self : Core, src : comma_protocol::FileSource, offset : Int64) -> Option[comma_protocol::FileSpan] {
-  self.chatx.spans.get(comma_protocol::file_source_key(src) + "@" + offset.to_string())
+  let k = comma_protocol::file_source_key(src) + "@" + offset.to_string()
+  for e in self.chatx.spans {
+    if e.0 == k {
+      return Some(e.1)
+    }
+  }
+  None
 }
 
 ///|
@@ -606,9 +661,10 @@ pub fn Core::media_span(self : Core, src : comma_protocol::FileSource, offset : 
 pub fn Core::media_span_read(self : Core, src : comma_protocol::FileSource, offset : Int64) -> MediaRead {
   let k = comma_protocol::file_source_key(src) + "@" + offset.to_string()
   let x = self.chatx
-  match x.spans.get(k) {
-    Some(s) => return MediaRead::MediaReady(s)
-    None => ()
+  for e in x.spans {
+    if e.0 == k {
+      return MediaRead::MediaReady(e.1)
+    }
   }
   if x.spans_loading.contains(k) {
     return MediaRead::MediaLoading
@@ -627,6 +683,12 @@ pub fn Core::media_link(self : Core, src : comma_protocol::FileSource) -> Option
 /// The files kept: how many and their bytes.
 pub fn Core::media_cache_size(self : Core) -> (Int, Int) {
   (self.chatx.cache.length(), self.chatx.cache_bytes)
+}
+
+///|
+/// The ranged spans kept: how many and their bytes.
+pub fn Core::media_span_cache_size(self : Core) -> (Int, Int) {
+  (self.chatx.spans.length(), self.chatx.spans_bytes)
 }
 
 fn Core::own_group(self : Core, group : String) -> Bool {
@@ -720,7 +782,100 @@ fn Core::cache_touch(self : Core, key : String) -> Option[comma_protocol::FileSp
   found
 }
 
-// Kept as the most recently used; the least recently used go past 64 files or 48 MB.
+// Evicts least-recently-used spans, then whole-file cache entries, until `cache_bytes + spans_bytes <= MEDIA_CACHE_BYTES`
+// (preserving the newest inserted entry in whichever store just grew).
+fn Core::evict_media_budget(self : Core, keep_last_cache : Bool, keep_last_span : Bool) -> Unit {
+  let x = self.chatx
+  if x.spans.length() > MEDIA_CACHE_ENTRIES {
+    let drop = x.spans.length() - MEDIA_CACHE_ENTRIES
+    let keep : Array[(String, comma_protocol::FileSpan)] = []
+    let mut sb = 0
+    for i in drop..<x.spans.length() {
+      keep.push(x.spans[i])
+      sb = sb + x.spans[i].1.bytes.length()
+    }
+    x.spans.clear()
+    for e in keep {
+      x.spans.push(e)
+    }
+    x.spans_bytes = sb
+  }
+  // Evict oldest spans first when combined bytes exceed MEDIA_CACHE_BYTES.
+  let min_spans = if keep_last_span && x.spans.length() > 0 { 1 } else { 0 }
+  if x.cache_bytes + x.spans_bytes > MEDIA_CACHE_BYTES && x.spans.length() > min_spans {
+    let mut drop = 0
+    let mut sb = x.spans_bytes
+    while x.spans.length() - drop > min_spans && x.cache_bytes + sb > MEDIA_CACHE_BYTES {
+      sb = sb - x.spans[drop].1.bytes.length()
+      drop = drop + 1
+    }
+    if drop > 0 {
+      let keep : Array[(String, comma_protocol::FileSpan)] = []
+      for i in drop..<x.spans.length() {
+        keep.push(x.spans[i])
+      }
+      x.spans.clear()
+      for e in keep {
+        x.spans.push(e)
+      }
+      x.spans_bytes = sb
+    }
+  }
+  // If still over budget, evict oldest whole-file cache entries too.
+  let min_cache = if keep_last_cache && x.cache.length() > 0 { 1 } else { 0 }
+  if x.cache_bytes + x.spans_bytes > MEDIA_CACHE_BYTES && x.cache.length() > min_cache {
+    let mut drop = 0
+    let mut cb = x.cache_bytes
+    while x.cache.length() - drop > min_cache && cb + x.spans_bytes > MEDIA_CACHE_BYTES {
+      cb = cb - x.cache[drop].1.bytes.length()
+      drop = drop + 1
+    }
+    if drop > 0 {
+      let keep : Array[(String, comma_protocol::FileSpan)] = []
+      for i in drop..<x.cache.length() {
+        keep.push(x.cache[i])
+      }
+      x.cache.clear()
+      for e in keep {
+        x.cache.push(e)
+      }
+      x.cache_bytes = cb
+    }
+  }
+}
+
+fn Core::span_remove_key(self : Core, sk : String) -> Bool {
+  let x = self.chatx
+  let mut removed = false
+  let keep : Array[(String, comma_protocol::FileSpan)] = []
+  let mut sb = 0
+  for e in x.spans {
+    if e.0 == sk {
+      removed = true
+    } else {
+      keep.push(e)
+      sb = sb + e.1.bytes.length()
+    }
+  }
+  if removed {
+    x.spans.clear()
+    for e in keep {
+      x.spans.push(e)
+    }
+    x.spans_bytes = sb
+  }
+  removed
+}
+
+fn Core::span_put(self : Core, key : String, s : comma_protocol::FileSpan) -> Unit {
+  let x = self.chatx
+  let _ = self.span_remove_key(key)
+  x.spans.push((key, s))
+  x.spans_bytes = x.spans_bytes + s.bytes.length()
+  self.evict_media_budget(false, true)
+}
+
+// Kept as the most recently used; the least recently used go past 64 files or 48 MB (shared with ranged spans).
 fn Core::cache_put(self : Core, key : String, s : comma_protocol::FileSpan) -> Unit {
   let x = self.chatx
   let _ = self.cache_touch(key)
@@ -745,6 +900,7 @@ fn Core::cache_put(self : Core, key : String, s : comma_protocol::FileSpan) -> U
     x.cache.push(keep[i])
   }
   x.cache_bytes = total
+  self.evict_media_budget(true, false)
 }
 
 // Safe, `\u{0}`-free persisted store key spec `(owner_prefix, rel_key)` under `acct:<user>:` for small, immutable
@@ -1089,6 +1245,7 @@ fn Core::download_media(self : Core, key : String, src : comma_protocol::FileSou
       let headers = self.base_headers()
       x.download_ids.set(id, (lease.generation, key))
       x.downloads.set(key, MediaDownload::Downloading)
+      x.download_progress.remove(key)
       self.emit(Effect::Download(id, HttpRequest::{ method: "GET", path, headers, body: None, lease: Some(lease), credential: None }, name))
     }
   }
@@ -1103,6 +1260,7 @@ fn Core::on_download_done(self : Core, id : Int, r : Result[(String, Int64), Str
     None => return
   }
   x.download_ids.remove(id)
+  x.download_progress.remove(key)
   if gen != self.lease_gen() {
     return
   }
@@ -1120,6 +1278,19 @@ fn Core::on_download_done(self : Core, id : Int, r : Result[(String, Int64), Str
   self.bump_chatx()
 }
 
+// How far a download got; one under a lease since closed (or another account's), or ended, is dropped.
+fn Core::on_download_progress(self : Core, id : Int, got : Int64, total : Int64) -> Unit {
+  let x = self.chatx
+  match x.download_ids.get(id) {
+    Some((gen, key)) =>
+      if gen == self.lease_gen() && x.downloads.get(key) == Some(MediaDownload::Downloading) {
+        x.download_progress.set(key, (got, total))
+        self.bump_chatx()
+      }
+    None => ()
+  }
+}
+
 fn Core::load_span(self : Core, src : comma_protocol::FileSource, offset : Int64, length : Int64) -> Unit {
   let key = comma_protocol::file_source_key(src)
   let k = key + "@" + offset.to_string()
@@ -1128,7 +1299,7 @@ fn Core::load_span(self : Core, src : comma_protocol::FileSource, offset : Int64
   if x.spans_loading.contains(k) {
     return
   }
-  x.spans.remove(k)
+  let _ = self.span_remove_key(k)
   x.failed.remove(k)
   if offset < 0L || length <= 0L || length > comma_protocol::FILE_READ_MAX.to_int64() {
     x.failed.set(k, "invalid")
@@ -1560,15 +1731,15 @@ fn Core::team_destinations(self : Core, source : String) -> Array[comma_protocol
     None => return []
   }
   let kind = self.workspace_kind(source)
-  if kind == "guest" {
+  if comma_workspace::is_guest(kind) {
     return []
   }
-  if kind == "team" {
+  if comma_workspace::is_team(kind) {
     return [from]
   }
   let out : Array[comma_protocol::Workspace] = []
   for w in self.workspaces {
-    if self.workspace_kind(w.id) == "team" {
+    if comma_workspace::is_team(self.workspace_kind(w.id)) {
       out.push(w)
     }
   }
@@ -1606,7 +1777,7 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
     ChatMoreCmd::LoadMediaRange(src, offset, length) => self.load_span(src, offset, length)
     ChatMoreCmd::ForgetMediaRange(src, offset) => {
       let k = comma_protocol::file_source_key(src) + "@" + offset.to_string()
-      x.spans.remove(k)
+      let _ = self.span_remove_key(k)
       x.failed.remove(k)
     }
     ChatMoreCmd::MediaLink(src) => self.media_link_ask(src)
@@ -1614,6 +1785,7 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
       x.cache.clear()
       x.cache_bytes = 0
       x.spans.clear()
+      x.spans_bytes = 0
       self.bump_chatx()
     }
     ChatMoreCmd::Search(group, conv, query) => self.search_conversation(group, conv, query)
@@ -1628,6 +1800,8 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
     ChatMoreCmd::OpenSkill(id) => self.open_skill(id)
     ChatMoreCmd::OpenSkillFile(path) => self.open_skill_file(path)
     ChatMoreCmd::MentionTasks(group) => self.ask_mention_tasks(group)
+    ChatMoreCmd::SlackDirectory(ws) => self.slack_directory_shown(ws)
+    ChatMoreCmd::SlackMembers(ws, channel) => self.slack_members_shown(ws, channel)
     ChatMoreCmd::ForwardTargets(source) => self.ask_forward_targets(source)
     ChatMoreCmd::Forward(group, task, sg, sc, sm, key, attachments) => {
       let picked = match attachments {
@@ -1893,7 +2067,7 @@ fn Core::on_chatx_raw(self : Core, req : ChatXReq, r : HttpResult, timed_out : B
       let k = key + "@" + offset.to_string()
       drop_from(x.spans_loading, k)
       match result {
-        Ok(s) => x.spans.set(k, s)
+        Ok(s) => self.span_put(k, s)
         Err(e) => x.failed.set(k, e)
       }
     }
@@ -2027,6 +2201,8 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
       }
       self.trim_skill_files()
     }
+    ChatXReq::SlackPage(ws, channels, epoch) => self.on_slack_page(ws, channels, epoch, r)
+    ChatXReq::SlackMembers(ws, channel) => self.on_slack_members(ws, channel, r)
     ChatXReq::Mentions(group) => {
       drop_from(x.mentions_reading, group)
       let tasks = match r {

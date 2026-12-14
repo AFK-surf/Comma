@@ -48,6 +48,7 @@ export class HybridPasskeys {
   readonly #clock: MainClock;
   readonly #scanner: CableScanner;
   readonly #tunnelOrigin: string | undefined;
+  readonly #resolveProxy: ((url: string) => Promise<string>) | undefined;
   /** Steps and failures of each request, without keys or QR contents. */
   readonly logger: Pick<Console, "info" | "warn"> | undefined;
 
@@ -56,17 +57,21 @@ export class HybridPasskeys {
     logger,
     scanner,
     tunnelOrigin,
+    resolveProxy,
   }: {
     clock?: MainClock | undefined;
     logger?: Pick<Console, "info" | "warn"> | undefined;
     scanner: CableScanner;
     /** Replaces the tunnel server origin for tests. */
     tunnelOrigin?: string | undefined;
+    /** The system's proxy for a URL (`session.resolveProxy`); see `runCableTransaction`. */
+    resolveProxy?: ((url: string) => Promise<string>) | undefined;
   }) {
     this.#clock = clock;
     this.logger = logger;
     this.#scanner = scanner;
     this.#tunnelOrigin = tunnelOrigin;
+    this.#resolveProxy = resolveProxy;
   }
 
   async run({
@@ -117,6 +122,8 @@ export class HybridPasskeys {
         advert,
         signal,
         tunnelOrigin: this.#tunnelOrigin,
+        resolveProxy: this.#resolveProxy,
+        logger: this.logger,
         onConnected: () => {
           connected = true;
           this.logger?.info("[browser-passkeys] connected; waiting for the phone");
@@ -150,6 +157,7 @@ export class HybridPasskeys {
       body: reply.body,
       rk: built?.rk ?? false,
       getInfo,
+      allowCredentials: built?.allowCredentials,
     });
   }
 

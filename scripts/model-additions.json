@@ -880,6 +880,12 @@
         "protocol": "chat_completions"
       }
     },
+    "deepseek-v4.1-flash-1214": {
+      "huggingface": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "protocol": "chat_completions"
+      }
+    },
     "deepseek-r1": {
       "openrouter": {
         "model": "deepseek/deepseek-r1",

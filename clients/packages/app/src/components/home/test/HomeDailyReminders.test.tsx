@@ -1621,4 +1621,97 @@ describe("HomeDailyReminders", () => {
       },
     ]);
   });
+
+  it("omits member collaborations whose task_status is closed from Home Collaborations", () => {
+    const openCollab: Collaboration = {
+      host: { email: "lin@example.com", id: "u-lin", name: "Alex Lin" },
+      id: "c-open",
+      invited_at: 800,
+      members: [],
+      status: "active",
+      task: { group_id: "g-lin", id: "t-open", workspace_id: "w-lin" },
+      task_status: "active",
+      title: "Open collaboration",
+    };
+    const closedCollab: Collaboration = {
+      host: { email: "lin@example.com", id: "u-lin", name: "Alex Lin" },
+      id: "c-closed",
+      invited_at: 900,
+      members: [],
+      status: "active",
+      task: { group_id: "g-lin", id: "t-closed", workspace_id: "w-lin" },
+      task_status: "cancelled",
+      title: "Closed collaboration",
+    };
+    const model = buildHomeDailyReminders({
+      collaborations: [openCollab, closedCollab],
+      currentUserId: "u-me",
+      items: [],
+      locale: "en",
+      people: [],
+      tasks: [],
+    });
+    expect(model.collaborations.map((c) => c.title)).toEqual(["Open collaboration"]);
+  });
+
+  it("closes an open hosted collaboration via ... menu after confirmation and restores on failure", async () => {
+    const user = userEvent.setup();
+    let resolveClose!: (ok: boolean) => void;
+    const onCloseCollaboration = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveClose = resolve;
+        })
+    );
+    const hostedOpen = makeTask({
+      archiveVersion: 42,
+      conversationId: "t-host-open",
+      groupId: "g-collab-1",
+      id: "t-host-open",
+      statusBucket: "in_progress",
+      title: "Hosted collaboration",
+      together: ["u-me", "u-lin"],
+      updatedAt: 900,
+    });
+
+    render(
+      <CommaI18nProvider locale="zh-CN">
+        <HomeDailyReminders
+          collaborations={[]}
+          currentUserId="u-me"
+          items={[]}
+          onCloseCollaboration={onCloseCollaboration}
+          onOpenCollaboration={vi.fn()}
+          onOpenTask={vi.fn()}
+          peopleEnabled
+          tasks={[hostedOpen]}
+        />
+      </CommaI18nProvider>
+    );
+
+    const section = screen.getByTestId("fp-daily-collabs");
+    const actionButtons = within(section).getAllByTestId("fp-daily-collab-actions");
+    expect(actionButtons).toHaveLength(1);
+
+    await user.click(actionButtons[0]!);
+    await user.click(screen.getByRole("menuitem", { name: "关闭协作" }));
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent("关闭这个协作？");
+
+    await user.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(onCloseCollaboration).not.toHaveBeenCalled();
+
+    await user.click(actionButtons[0]!);
+    await user.click(screen.getByRole("menuitem", { name: "关闭协作" }));
+    const confirmDialog = screen.getByRole("dialog");
+    await user.click(within(confirmDialog).getByRole("button", { name: "关闭协作" }));
+
+    expect(onCloseCollaboration).toHaveBeenCalledTimes(1);
+    expect(onCloseCollaboration).toHaveBeenCalledWith(hostedOpen);
+    expect(within(section).queryByText("Hosted collaboration")).not.toBeInTheDocument();
+
+    resolveClose(false);
+    expect(await screen.findByText("Hosted collaboration")).toBeInTheDocument();
+  });
 });

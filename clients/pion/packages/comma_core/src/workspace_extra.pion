@@ -24,6 +24,7 @@
 // sessions. All of it belongs to the signed-in account: another account starts from nothing (`forget_extra`).
 
 import "comma_protocol"
+import "comma_workspace"
 import "json"
 
 ///|
@@ -91,6 +92,8 @@ pub enum ExtraCmd {
   SetLabelPolicy(Bool)
   // An Agent's label proposal approved (true) or rejected (`taskLabels.resolve`).
   ResolveLabelProposal(String, Bool)
+  // A proposal decided from a chat's card (`taskLabels.resolve` with `autoApprove`: later ones approved too).
+  ResolveLabelProposalWith(String, Bool, Bool)
   Unarchive(String)
   // A Task of the list archived (tasks-archive.ts `tasks.archive`): it leaves the list once the server took it.
   Archive(String)
@@ -102,6 +105,9 @@ pub enum ExtraCmd {
   JoinPersonalMeeting(String, String)
   // Ask the personal meeting bot to leave an active meeting (`personalMeetings.leave`: meeting_id).
   LeavePersonalMeeting(String)
+  // One of the cloud meeting bot's settings changed (`personalMeetings.updateSettings`: its wire field and value, as
+  // `comma_protocol::personal_meetings_patch_body` takes them), under the key `meeting:bot`.
+  SaveMeetingBot(String, String)
   // The failed meeting the recorder shows put away (`personalMeetings.dismissFailed`: meeting_id): not shown again
   // for this account.
   DismissFailedMeeting(String)
@@ -133,6 +139,20 @@ pub enum ExtraCmd {
   SetReplyStyle(String)
   // (source, API key, name)
   AddProfile(String, String, String)
+  // A key on an endpoint of the reader's own (models.ts `models.createProfile` with `base_url`): (source, API key ("" none),
+  // name ("" the endpoint's host), base_url, protocol ("" the source's), whether the endpoint lists its models first
+  // (`POST /model-discovery`, `discover`), the profile then serving the ids it listed).
+  AddEndpointProfile(String, String, String, String, String, Bool)
+  // A profile's models turned on (true) or off (models.ts `models.offer`): shown at once, saved one change at a time.
+  OfferModels(String, ImmArray[String], Bool)
+  // (the save `OfferModels` waits on: the profile's turned-off models as shown)
+  SaveDisabledModels(String)
+  // A plan's quota reset (models.ts `models.resetQuota`): (profile, kind ("" its one kind)); its outcome in `reset`.
+  ResetQuota(String, String)
+  // The reset dialog closed: its outcome put away.
+  ClearReset
+  // The Router renamed (models.ts `models.renameAgent`), under `model:rename`.
+  RenameAgent(String)
   // A profile's one change at the version read (id, disabled | name | api_key, its value), its removal, and its quota
   // read again (a plan's from its provider; a key's with the list); each under `account:<id>`.
   ChangeProfile(String, String, String)
@@ -142,6 +162,12 @@ pub enum ExtraCmd {
   SignInBegin(String, String, String)
   SignInComplete(String, String)
   SignInClear
+  // The desktop's own sign-ins a browser finishes by coming back to it (sign_in_loopback.pion): a Codex or Claude
+  // plan's (provider, account_id, version), TokenDance's key as a profile (its name), and one of either kind ended
+  // (`subscription` | `tokenDance`).
+  LoopbackSignIn(String, String, String)
+  TokenDanceConnect(String)
+  LoopbackCancel(String)
   SaveInstructions(String)
   // People: a grant's mode (auto), a grant revoked, a person blocked or unblocked, a request sent (grant, key, words).
   SetRequestMode(String, Bool)
@@ -178,6 +204,7 @@ pub enum ExtraCmd {
   Unlink(String)
   SetOwnAuto(Bool)
   UnlinkCft(String)
+  CompleteCftLink(String, String)
   // A preference of this device's (`comma.client-prefs`).
   SetPref(String, String)
   // Condensed Workspace (`condensed.ts`).
@@ -248,9 +275,18 @@ enum ExtraReq {
   ProfileSaved(String, Int, String)
   ProfileRemoved(String, Int, String)
   ProfileQuotaChecked(String, Int, String)
-  SignInBegin(String, Int, String)
+  // (workspace, epoch)
+  ModelDiscovered(String, Int)
+  // (workspace, epoch, profile, kind)
+  QuotaReset(String, Int, String, String)
+  // (workspace, epoch, agent, name)
+  AgentRenamed(String, Int, String, String)
+  // (workspace, epoch, provider, the sign-in's turn: a later one, or one put away, leaves its answer unshown)
+  SignInBegin(String, Int, String, Int)
   SignInComplete(String, Int, String)
   SignInPoll(String, Int, String, Int)
+  // A loopback sign-in's request (sign_in_loopback.pion): its flow and step.
+  Loop(Int, String)
   Instructions(String)
   SaveInstructions(String)
   // (the read it belongs to, its list): one list of a Requests page's read (task_requests.pion)
@@ -283,6 +319,7 @@ enum ExtraReq {
   LinkRemoved(String)
   OwnChange(String)
   CftUnlinked(String)
+  CftLinked
   // (workspace) the Tasks together others host.
   Collabs(String, Int)
   Condensed(String)
@@ -292,6 +329,9 @@ enum ExtraReq {
   RefreshPersonalMeetingThenJoin(String, String, String, String)
   JoinPersonalMeeting(String, String, String)
   LeavePersonalMeeting(String)
+  // Settings › Meeting's cloud bot settings read, and one changed (the group).
+  MeetingBotSettings(String)
+  MeetingBotSave(String)
 }
 
 ///|
@@ -311,6 +351,22 @@ pub struct PersonalMeetingSession {
   pub ended_ms : Int64
   pub reason_code : String
   pub error_reason : String
+}
+
+///|
+/// A plan's quota reset as it stands (useModelsCategory.tsx `resetting`): the profile, the kind asked, its outcome.
+#derive(Eq)
+pub struct ResetOutcome {
+  pub id : String
+  pub kind : String
+  // In flight: "" ; else reset | already_redeemed | nothing_to_reset | no_credit | unavailable (answered), or
+  // reset_in_progress | conflict (409: try again), reset_refused (another 4xx: nothing ran), reset_pending (no answer: a
+  // retry reuses the request).
+  pub outcome : String
+  // Whether the quota was read again after it (`quota_refreshed`).
+  pub refreshed : Bool
+  // The provider answered or refused: nothing is left to retry.
+  pub settled : Bool
 }
 
 ///|
@@ -374,6 +430,11 @@ pub struct ExtraView {
   pub plans : Array[comma_protocol::BillingPlan]
   pub billing_error : Option[String]
   pub billing_read_ms : Int64
+  // The cloud meeting bot's settings as Settings › Meeting read them (None: not read), and whether their read failed.
+  pub meeting_bot : Option[comma_protocol::PersonalMeetingSettings]
+  pub meeting_bot_error : Bool
+  // This device's `computerMesh` when the app started ("" not read yet).
+  pub mesh_at_launch : String
   pub billing_loading : Bool
   pub profiles_loading : Bool
   pub credit_warning : Option[comma_protocol::CreditWarning]
@@ -398,6 +459,10 @@ pub struct ExtraView {
   pub sign_in : Option[comma_protocol::SubscriptionSignIn]
   pub sign_in_provider : String
   pub sign_in_error : String
+  // TokenDance's one-click connect (useTokenDanceConnect.ts): "" idle, `pending`, else why it failed.
+  pub token_dance : String
+  // The quota reset asked last (models.ts `models.resetQuota`): None while none was asked since the dialog opened.
+  pub reset : Option[ResetOutcome]
   pub instructions : Option[String]
   // Whether the Router's instructions were refused as last read (`failure: "load"`).
   pub instructions_error : Bool
@@ -421,6 +486,8 @@ pub struct ExtraView {
   pub voice_verify_sent : String
   pub voice_created_key : Option[comma_protocol::VoiceKeyCreated]
   pub voice_preview : Option[comma_protocol::VoicePreview]
+  // (how many samples have come: each new one counted, so a reader tells a new sample from the one before)
+  pub voice_preview_seq : Int
   pub contacts : Option[Array[comma_protocol::Contact]]
   // Every Requests page shown now, by its `prefer` (task_requests.pion): what a view of another workspace reads.
   pub requests_pages : Array[(String, RequestsPage)]
@@ -509,6 +576,8 @@ struct ExtraState {
   mut name_failures : Int
   mut avatar_pending : Option[(Int, Bytes)]
   mut avatar_turn : Int
+  mut pending_cft_grant : Option[(String, String)]
+  mut cft_link_outcome : Option[(Int, Bool, String)]
   mut summary : Option[comma_protocol::BillingSummary]
   mut plans : Array[comma_protocol::BillingPlan]
   mut billing_error : Option[String]
@@ -547,6 +616,12 @@ struct ExtraState {
   mut sign_in : Option[comma_protocol::SubscriptionSignIn]
   mut sign_in_provider : String
   mut sign_in_error : String
+  mut reset : Option[ResetOutcome]
+  // A reset's request id by its slot (workspace, profile, version, kind): asked again with the same id while its outcome
+  // is not known (models.ts `resetKey`).
+  reset_requests : Map[String, String]
+  // An endpoint's profile waiting on its model list: (source, key, name, base_url, protocol).
+  mut discover_pending : Option[(String, String, String, String, String)]
   mut sign_in_gen : Int
   mut sign_in_timer : Option[Int]
   mut instructions : Option[(String, Option[String])]
@@ -572,6 +647,7 @@ struct ExtraState {
   mut voice_verify_gen : Int
   mut voice_created_key : Option[comma_protocol::VoiceKeyCreated]
   mut voice_preview : Option[comma_protocol::VoicePreview]
+  mut voice_preview_seq : Int
   mut collabs : Option[Array[comma_protocol::PersonCollab]]
   mut collabs_epoch : Int
   mut condensed : Option[comma_protocol::CondensedWorkspace]
@@ -598,6 +674,9 @@ struct ExtraState {
   quota_results : Map[String, ProfileResult]
   mut pages : Int
   mut page : Option[(Int, String)]
+  // The loopback sign-ins under way, one of each kind (sign_in_loopback.pion), and TokenDance's as shown.
+  loops : Map[String, LoopFlow]
+  mut token_dance : String
   // The plan of the checkout the page is ("" another page: the portal's).
   mut page_plan : String
   prefs : Map[String, String]
@@ -619,6 +698,11 @@ struct ExtraState {
   mut personal_meeting_bot_name : String
   mut personal_meeting_joined : Option[(Int, String, String, String, String, String)]
   mut personal_meeting_joined_seq : Int
+  mut meeting_bot : Option[comma_protocol::PersonalMeetingSettings]
+  mut meeting_bot_error : Bool
+  // This device's `computerMesh` as it was when the app started ("" not read yet): a choice other than it waits for a
+  // restart (AppSettingsRoute.tsx `computerMeshRestartRequired`, `computerMeshAtLaunch`).
+  mut mesh_at_launch : String
   mut ver : Int
 }
 
@@ -640,6 +724,8 @@ fn new_extra_state() -> ExtraState {
     name_failures: 0,
     avatar_pending: None,
     avatar_turn: 0,
+    pending_cft_grant: None,
+    cft_link_outcome: None,
     summary: None,
     plans: [],
     billing_error: None,
@@ -672,6 +758,9 @@ fn new_extra_state() -> ExtraState {
     sign_in: None,
     sign_in_provider: "",
     sign_in_error: "",
+    reset: None,
+    reset_requests: Map::new(),
+    discover_pending: None,
     sign_in_gen: 0,
     sign_in_timer: None,
     instructions: None,
@@ -695,6 +784,7 @@ fn new_extra_state() -> ExtraState {
     voice_verify_gen: 0,
     voice_created_key: None,
     voice_preview: None,
+    voice_preview_seq: 0,
     collabs: None,
     collabs_epoch: 0,
     condensed: None,
@@ -718,6 +808,8 @@ fn new_extra_state() -> ExtraState {
     quota_results: Map::new(),
     pages: 0,
     page: None,
+    loops: Map::new(),
+    token_dance: "",
     page_plan: "",
     prefs: Map::new(),
     prefs_kept_rows: [],
@@ -733,6 +825,9 @@ fn new_extra_state() -> ExtraState {
     personal_meeting_bot_name: "",
     personal_meeting_joined: None,
     personal_meeting_joined_seq: 0,
+    meeting_bot: None,
+    meeting_bot_error: false,
+    mesh_at_launch: "",
     ver: 0,
   }
 }
@@ -871,6 +966,33 @@ fn Core::on_credit_warning_poll(self : Core, gen : Int, ws : String) -> Unit {
   self.schedule_credit_poll(ws)
 }
 
+fn Core::submit_cft_link(self : Core, grant : String, verifier : String) -> Unit {
+  let body = comma_protocol::jobj([
+    ("grant", comma_protocol::jstr(grant)),
+    ("code_verifier", comma_protocol::jstr(verifier)),
+  ])
+  self.requests_call("", "cft:link", "POST", "/v1/comma/me/cft-personal-links", Some(body), ExtraReq::CftLinked)
+}
+
+fn Core::flush_pending_cft_link(self : Core) -> Unit {
+  if self.lease().is_none() {
+    return
+  }
+  match self.extra.pending_cft_grant {
+    Some((grant, verifier)) => {
+      self.extra.pending_cft_grant = None
+      self.submit_cft_link(grant, verifier)
+    }
+    None => ()
+  }
+}
+
+///|
+/// Latest CFT personal-link completion outcome `(seq, ok, err_code)` for host toast feedback.
+pub fn Core::cft_link_outcome(self : Core) -> Option[(Int, Bool, String)] {
+  self.extra.cft_link_outcome
+}
+
 ///|
 /// Active credit warning for the current workspace (`billing.ts` `creditWarning` + dismissal check).
 pub fn Core::credit_warning(self : Core) -> Option[comma_protocol::CreditWarning] {
@@ -924,6 +1046,9 @@ pub fn Core::extra(self : Core) -> ExtraView {
     plans: x.plans,
     billing_error: x.billing_error,
     billing_read_ms: x.billing_read_ms,
+    meeting_bot: x.meeting_bot,
+    meeting_bot_error: x.meeting_bot_error,
+    mesh_at_launch: x.mesh_at_launch,
     billing_loading: x.reading.get("summary").unwrap_or(false),
     profiles_loading: x.reading.get("profiles").unwrap_or(false),
     credit_warning: self.credit_warning(),
@@ -947,6 +1072,8 @@ pub fn Core::extra(self : Core) -> ExtraView {
     sign_in: x.sign_in,
     sign_in_provider: x.sign_in_provider,
     sign_in_error: x.sign_in_error,
+    token_dance: x.token_dance,
+    reset: x.reset,
     instructions: match x.instructions { Some((c, _)) => Some(c); None => None },
     instructions_error: x.instructions_error,
     labels: x.labels,
@@ -967,6 +1094,7 @@ pub fn Core::extra(self : Core) -> ExtraView {
     voice_verify_sent: x.voice_verify_sent,
     voice_created_key: x.voice_created_key,
     voice_preview: x.voice_preview,
+    voice_preview_seq: x.voice_preview_seq,
     contacts: rp.people,
     requests_pages: {
       let out : Array[(String, RequestsPage)] = []
@@ -1135,6 +1263,7 @@ fn Core::extra_start(self : Core, entries : Array[(String, String)]) -> Unit {
 
 // Another account (or none): nothing of the one before is kept; this device's preferences stay.
 fn Core::forget_extra(self : Core) -> Unit {
+  self.loop_end_all()
   match self.extra.credit_poll_timer {
     Some(id) => self.cancel_timer(id)
     None => ()
@@ -1143,7 +1272,11 @@ fn Core::forget_extra(self : Core) -> Unit {
   let dismissed = self.extra.credit_dismissed
   let ver = self.extra.ver
   let ws_epoch = self.extra.workspace_epoch
+  let mesh_at_launch = self.extra.mesh_at_launch
+  let pending_cft = self.extra.pending_cft_grant
   self.extra = new_extra_state()
+  self.extra.pending_cft_grant = pending_cft
+  self.extra.mesh_at_launch = mesh_at_launch
   for k in prefs.keys() {
     match prefs.get(k) {
       Some(v) => self.extra.prefs.set(k, v)
@@ -1164,6 +1297,7 @@ fn Core::forget_extra(self : Core) -> Unit {
 
 // The lease closed: nothing is read or changed any more (an answer under it is dropped).
 fn Core::close_extra(self : Core) -> Unit {
+  self.loop_end_all()
   self.extra.reading.clear()
   self.extra.profiles_reread = false
   self.extra.models_reread = false
@@ -1174,6 +1308,7 @@ fn Core::close_extra(self : Core) -> Unit {
   self.extra.sessions_reading = false
   self.bump_extra()
   self.close_settings_devices()
+  self.device_setup_cancel()
 }
 
 fn Core::extra_request(self : Core, method : String, path : String, body : Option[json::Json], req : ExtraReq) -> Bool {
@@ -1189,6 +1324,34 @@ fn Core::extra_read(self : Core, area : String, path : String, req : ExtraReq) -
   if self.extra_request("GET", path, None, req) {
     self.extra.reading.set(area, true)
   }
+}
+
+// A profile's turned-off models shown at once (models.ts `models.offer`).
+fn Core::show_disabled_models(self : Core, id : String, disabled : Array[String]) -> Unit {
+  let kept : Array[comma_protocol::ModelProfile] = []
+  for p in self.extra.profiles {
+    kept.push(if p.id == id { comma_protocol::ModelProfile::{ ..p, disabled_models: disabled } } else { p })
+  }
+  self.extra.profiles = kept
+  self.extra.profiles_gen = self.extra.profiles_gen + 1
+  self.bump_extra()
+}
+
+// The host of an endpoint's address (models.ts `endpointHost`): what a Custom profile is named for.
+fn endpoint_host(url : String) -> String {
+  let scheme = url.index_of("://")
+  let rest = if scheme >= 0 { url.slice(scheme + 3, url.length()).to_string() } else { url }
+  let mut end = rest.length()
+  for sep in ["/", "?", "#"] {
+    let at = rest.index_of(sep)
+    if at >= 0 && at < end {
+      end = at
+    }
+  }
+  let host = rest.slice(0, end).to_string()
+  let at = host.index_of("@")
+  let h = if at >= 0 { host.slice(at + 1, host.length()).to_string() } else { host }
+  if h == "" { url } else { comma_protocol::ascii_lower(h) }
 }
 
 // A profile of the list, by id.
@@ -1387,7 +1550,14 @@ fn Core::extra_ws(self : Core) -> Option[(String, String)] {
         let link_preview = self.extra.link_preview
         let link_read = self.extra.entered_read
         match self.extra.credit_poll_timer { Some(id) => self.cancel_timer(id); None => () }
+        let mesh_at_launch = self.extra.mesh_at_launch
+        let pending_cft = self.extra.pending_cft_grant
+        // (the loopback sign-ins are the account's, not the workspace's: they go on, shown nowhere)
+        let loops = self.extra.loops
         self.extra = new_extra_state()
+        self.loop_keep(loops)
+        self.extra.pending_cft_grant = pending_cft
+        self.extra.mesh_at_launch = mesh_at_launch
         self.extra.entered = entered
         match entered {
           Some(("invite", t, _)) => {
@@ -1468,6 +1638,16 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       return
     }
     ExtraCmd::AddAccount => return self.add_account()
+    ExtraCmd::CompleteCftLink(grant, verifier) => {
+      if grant != "" && verifier != "" {
+        if self.lease().is_some() {
+          self.submit_cft_link(grant, verifier)
+        } else {
+          self.extra.pending_cft_grant = Some((grant, verifier))
+        }
+      }
+      return
+    }
     ExtraCmd::SwitchAccount(u) => return self.switch_account(u)
     ExtraCmd::SignOutAccount(u) => return self.sign_out_account(u)
     ExtraCmd::Devices(d) => return self.on_devices_cmd(d)
@@ -1616,6 +1796,7 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         self.bump_extra()
       }
     }
+    ExtraCmd::LoopbackCancel(kind) => self.loop_end(kind, "")
     _ => self.on_ws_extra_cmd(cmd)
   }
 }
@@ -1753,6 +1934,8 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     }
     ExtraCmd::ResolveLabelProposal(id, approve) =>
       self.extra_change("proposal:" + id, "POST", comma_protocol::label_proposal_resolve_path(group, id), Some(comma_protocol::label_proposal_resolve_body(approve)), ExtraReq::LabelChange(group, "proposal:" + id))
+    ExtraCmd::ResolveLabelProposalWith(id, approve, auto) =>
+      self.extra_change("proposal:" + id, "POST", comma_protocol::label_proposal_resolve_path(group, id), Some(comma_protocol::label_proposal_resolve_body(approve, auto_approve=auto)), ExtraReq::LabelChange(group, "proposal:" + id))
     ExtraCmd::Unarchive(id) =>
       match self.extra.archived {
         Some(rows) => {
@@ -1804,7 +1987,7 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     }
     ExtraCmd::JoinPersonalMeeting(meet_url, title) => {
       // Personal meeting bot is only supported on personal (non-team) workspaces (`usePersonalMeetings.ts:45`, `personal_meetings.ex:262`).
-      let is_team = match self.current_ws() { Some(w) => self.workspace_kind(w.id) == "team"; None => false }
+      let is_team = match self.current_ws() { Some(w) => comma_workspace::is_team(self.workspace_kind(w.id)); None => false }
       let clean_url = meet_url.trim(" ").to_string()
       if !is_team && clean_url != "" {
         if self.extra.personal_meeting_enabled {
@@ -1827,6 +2010,20 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       }
     }
     ExtraCmd::DismissFailedMeeting(meeting_id) => self.dismiss_failed_meeting(meeting_id)
+    ExtraCmd::SaveMeetingBot(field, value) => {
+      let kind = match self.current_ws() { Some(w) => self.workspace_kind(w.id); None => "" }
+      if comma_workspace::workspace_grants(kind).personal_meeting_bot {
+        // (the revision the settings were read at, as `savePatch` sends it)
+        let revision = match self.extra.meeting_bot { Some(st) => st.revision; None => self.extra.personal_meeting_revision }
+        self.extra_change(
+          "meeting:bot",
+          "PUT",
+          comma_protocol::personal_meetings_settings_path(group),
+          Some(comma_protocol::personal_meetings_patch_body(field, value, revision)),
+          ExtraReq::MeetingBotSave(group),
+        )
+      }
+    }
     ExtraCmd::LeavePersonalMeeting(meeting_id) => {
       let clean_id = meeting_id.trim(" ").to_string()
       if clean_id != "" && !self.extra.personal_meeting_leaving_ids.contains(clean_id) {
@@ -2023,10 +2220,93 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     }
     ExtraCmd::AddProfile(source, key, name) =>
       self.extra_change("model:profile", "POST", comma_protocol::model_profiles_path(ws), Some(comma_protocol::create_profile_body(source, key.trim(" ").to_string(), name.trim(" ").to_string())), ExtraReq::ModelChange(ws, self.extra.workspace_epoch, "model:profile"))
+    ExtraCmd::AddEndpointProfile(source, key, name, base_url, protocol, discover) => {
+      let k = key.trim(" \t\r\n").to_string()
+      let url = base_url.trim(" \t\r\n").to_string()
+      // (a key is named for its provider, a Custom endpoint for its host: models.ts `endpointHost`)
+      let n = if name.trim(" ").to_string() != "" { name.trim(" ").to_string() } else if url != "" { endpoint_host(url) } else { "" }
+      if discover && url != "" && protocol != "" {
+        if !self.extra.busy.contains("model:profile") {
+          self.extra.discover_pending = Some((source, k, n, url, protocol))
+          self.extra_change("model:profile", "POST", comma_protocol::model_discovery_path(ws), Some(comma_protocol::model_discovery_body(url, protocol, k)), ExtraReq::ModelDiscovered(ws, self.extra.workspace_epoch))
+        }
+      } else {
+        self.extra_change("model:profile", "POST", comma_protocol::model_profiles_path(ws), Some(comma_protocol::create_profile_body(source, k, n, base_url=url, protocol~)), ExtraReq::ModelChange(ws, self.extra.workspace_epoch, "model:profile"))
+      }
+    }
+    ExtraCmd::OfferModels(id, shown_ids, on) =>
+      match self.extra_profile(id) {
+        Some(p) => {
+          let ids = shown_ids.to_array()
+          // (from what shows now, choices still on their way included)
+          let disabled : Array[String] = []
+          for m in p.disabled_models {
+            if !on || !ids.contains(m) {
+              disabled.push(m)
+            }
+          }
+          if !on {
+            for m in ids {
+              if !disabled.contains(m) {
+                disabled.push(m)
+              }
+            }
+          }
+          self.show_disabled_models(id, disabled)
+          self.on_ws_extra_cmd(ExtraCmd::SaveDisabledModels(id))
+        }
+        None => ()
+      }
+    ExtraCmd::SaveDisabledModels(id) =>
+      match self.extra_profile(id) {
+        Some(p) => {
+          let key = "account:" + id
+          if self.extra.busy.contains(key) {
+            self.extra.waiting.set(key, cmd)
+            self.bump_extra()
+          } else {
+            let ids : Array[json::Json] = []
+            for m in p.disabled_models {
+              ids.push(comma_protocol::jstr(m))
+            }
+            self.extra_change(key, "PATCH", comma_protocol::model_profile_path(ws, id), Some(comma_protocol::profile_change_body(p.version, "disabled_models", json::Json::Array(ids))), ExtraReq::ProfileSaved(ws, self.extra.workspace_epoch, id))
+          }
+        }
+        None => ()
+      }
+    ExtraCmd::ResetQuota(id, kind) =>
+      match self.extra_profile(id) {
+        Some(p) =>
+          if !self.extra.busy.contains("reset:" + id) && (kind == "" || comma_protocol::QUOTA_RESET_KINDS.contains(kind)) {
+            let slot = ws + "\t" + id + "\t" + p.version + "\t" + kind
+            // (a reset whose outcome is not known yet is asked again with the same id: the provider redeems one credit at most)
+            let request_id = match p.reset_attempt {
+              Some((rid, "pending")) => rid
+              _ => match self.extra.reset_requests.get(slot) { Some(rid) => rid; None => self.random_id("reset") }
+            }
+            self.extra.reset_requests.set(slot, request_id)
+            self.extra.reset = Some(ResetOutcome::{ id, kind, outcome: "", refreshed: false, settled: false })
+            self.extra_change("reset:" + id, "POST", comma_protocol::quota_reset_path(ws, id), Some(comma_protocol::quota_reset_body(p.version, request_id, kind)), ExtraReq::QuotaReset(ws, self.extra.workspace_epoch, id, kind))
+          }
+        None => ()
+      }
+    ExtraCmd::ClearReset =>
+      if self.extra.reset.is_some() {
+        self.extra.reset = None
+        self.bump_extra()
+      }
+    ExtraCmd::RenameAgent(name) => {
+      let n = name.trim(" \t\r\n").to_string()
+      match self.extra.models {
+        Some(mm) if n != "" && mm.router_agent != "" =>
+          self.extra_change("model:rename", "PATCH", comma_protocol::agent_path(ws, mm.router_agent), Some(comma_protocol::jobj([("name", comma_protocol::jstr(n))])), ExtraReq::AgentRenamed(ws, self.extra.workspace_epoch, mm.router_agent, n))
+        _ => ()
+      }
+    }
     ExtraCmd::ChangeProfile(id, field, value) =>
       match self.extra_profile(id) {
         Some(p) => {
-          let v = if field == "disabled" { json::Json::Bool(value == "true") } else { comma_protocol::jstr(value.trim(" ").to_string()) }
+          let v = if field == "disabled" || field == "use_credits" { json::Json::Bool(value == "true") } else { comma_protocol::jstr(value.trim(" ").to_string()) }
           self.extra_change("account:" + id, "PATCH", comma_protocol::model_profile_path(ws, id), Some(comma_protocol::profile_change_body(p.version, field, v)), ExtraReq::ProfileSaved(ws, self.extra.workspace_epoch, id))
         }
         None => ()
@@ -2053,26 +2333,24 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     ExtraCmd::SignInBegin(provider, account_id, version) => {
       let prov = provider.trim(" ").to_string()
       if prov != "" {
+        // (one sign-in of a plan at a time: a desktop one under way gives way)
+        self.loop_end("subscription", "cancelled")
         self.stop_sign_in_poll()
         self.extra.sign_in_gen = self.extra.sign_in_gen + 1
         self.extra.sign_in = None
         self.extra.sign_in_provider = prov
         self.extra.sign_in_error = ""
         let acc = account_id.trim(" ").to_string()
-        let ver = if version.trim(" ").to_string() != "" {
-          version.trim(" ").to_string()
-        } else if acc != "" {
-          match self.extra_profile(acc) {
-            Some(p) => p.version
-            None => ""
-          }
-        } else {
-          ""
-        }
+        let ver = self.renew_version(acc, version)
         let mode = if comma_protocol::is_device_sign_in(prov) { "device" } else { "" }
-        self.extra_change("model:signin", "POST", comma_protocol::model_profiles_oauth_path(ws), Some(comma_protocol::subscription_sign_in_begin_body(prov, mode, acc, ver)), ExtraReq::SignInBegin(ws, self.extra.workspace_epoch, prov))
+        self.extra_change("model:signin", "POST", comma_protocol::model_profiles_oauth_path(ws), Some(comma_protocol::subscription_sign_in_begin_body(prov, mode, acc, ver)), ExtraReq::SignInBegin(ws, self.extra.workspace_epoch, prov, self.extra.sign_in_gen))
       }
     }
+    ExtraCmd::LoopbackSignIn(provider, account_id, version) => {
+      let acc = account_id.trim(" ").to_string()
+      self.loop_start("subscription", ws, provider, (acc, self.renew_version(acc, version)))
+    }
+    ExtraCmd::TokenDanceConnect(name) => self.loop_start("tokenDance", ws, name.trim(" ").to_string(), ("", ""))
     ExtraCmd::SignInComplete(attempt_id, code) => {
       let c = code.trim(" \t\r\n").to_string()
       if attempt_id != "" && c != "" {
@@ -2081,6 +2359,7 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       }
     }
     ExtraCmd::SignInClear => {
+      self.loop_unshown()
       self.stop_sign_in_poll()
       self.extra.sign_in_gen = self.extra.sign_in_gen + 1
       if self.extra.sign_in.is_some() || self.extra.sign_in_provider != "" || self.extra.sign_in_error != "" {
@@ -2166,7 +2445,7 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     ExtraCmd::AcceptTaskRequestOn(req_id, place) =>
       if req_id != "" {
         // (`personalBilling`, workspace-capabilities.ts: a workspace that is not a team's bills the person)
-        let body = comma_protocol::accept_task_request_body_on(place, self.workspace_kind(ws) != "team")
+        let body = comma_protocol::accept_task_request_body_on(place, comma_workspace::workspace_grants(self.workspace_kind(ws)).personal_billing)
         self.requests_call(ws, "task_request:" + req_id, "POST", comma_protocol::incoming_task_request_accept_path(ws, req_id), Some(body), ExtraReq::TaskRequestAccepted(ws, "task_request:" + req_id, req_id))
       }
     ExtraCmd::MoreTaskRequests => {
@@ -2370,6 +2649,14 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
   if area == "usage" {
     self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
     self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
+  } else if area == "meeting" {
+    // (usePersonalMeetingSettings.tsx: a personal workspace's, while the cloud meeting bot is turned on in Debug; a
+    // Team Workspace or a guest reads nothing)
+    if comma_workspace::workspace_grants(self.workspace_kind(ws)).personal_meeting_bot && self.extra.prefs.get("personalMeetingBotEnabled") == Some("true") {
+      self.extra.meeting_bot_error = false
+      self.extra_read("meeting_bot", comma_protocol::personal_meetings_settings_path(group), ExtraReq::MeetingBotSettings(group))
+      self.bump_extra()
+    }
   } else if area == "models" {
     // (each read again; a refusal before is said again only if one is refused again)
     self.extra.models_read_error = None
@@ -2533,6 +2820,8 @@ fn Core::on_extra_http(self : Core, gen : Int, req : ExtraReq, r : HttpResult, t
     // (a Requests change's request and its refusal's lookup: the call's own, taken by its id)
     ExtraReq::ReqCall(id) => return self.requests_call_answered(id, r, timed_out)
     ExtraReq::RequestLookup(ws, _, _, refusal, id) => return self.requests_lookup_answered(ws, id, refusal, r, timed_out)
+    ExtraReq::Loop(n, step) =>
+      return self.on_product(gen, r, timed_out, fn(v : json::Json) { self.loop_answered(n, step, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.loop_answered(n, step, Err(e.code)) })
     _ => ()
   }
   let done = fn(v : Result[json::Json, String]) { self.on_extra_answer(req, v) }
@@ -2554,7 +2843,14 @@ fn Core::on_extra_http(self : Core, gen : Int, req : ExtraReq, r : HttpResult, t
     // 429 on personal meeting join reports personal_meeting_concurrency_limit)
     match (req, e.status) {
       (ExtraReq::RevokeSession(_), Some(404)) => done(Ok(json::Json::Null))
-      (ExtraReq::ModelChange(_, _, "model:profile"), Some(422)) | (ExtraReq::ProfileSaved(_, _, _), Some(422)) =>
+      // (an endpoint that cannot list its models (models.ts `#createProfile`): `discover_error`)
+      (ExtraReq::ModelDiscovered(_, _), Some(400)) | (ExtraReq::ModelDiscovered(_, _), Some(422)) => done(Err("discover_error"))
+      // (a reset refused (models.ts `#resetQuota`): 409 another reset holds it or the profile changed; another 4xx ran
+      // nothing; no answer may have run it)
+      (ExtraReq::QuotaReset(_, _, _, _), Some(409)) => done(Err(if e.code == "reset_in_progress" { "reset_in_progress" } else { "conflict" }))
+      (ExtraReq::QuotaReset(_, _, _, _), Some(st)) if st >= 400 && st < 500 => done(Err("reset_refused"))
+      (ExtraReq::QuotaReset(_, _, _, _), _) => done(Err("reset_pending"))
+      (ExtraReq::ModelChange(_, _, "model:profile"), Some(400)) | (ExtraReq::ModelChange(_, _, "model:profile"), Some(422)) | (ExtraReq::ProfileSaved(_, _, _), Some(422)) =>
         done(Err(if e.code == "" || e.code == "http_422" || e.code == "unprocessable_entity" { if e.message != "" { e.message } else { "key_rejected" } } else { e.code }))
       // (recommendations.ts `#readProactive`: a 403 is another person's workspace, the owner's alone)
       (ExtraReq::Proactive(_, _), Some(403)) => done(Err("owner_only"))
@@ -2715,6 +3011,40 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         Err(_) => ()
       }
       self.profile_written()
+    }
+    ExtraReq::MeetingBotSettings(group) => {
+      self.extra_done("meeting_bot")
+      if group != x.group {
+        return
+      }
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_personal_meeting_settings(v, "$") {
+            Ok(st) => {
+              // (an answer older than a change already taken is not shown over it)
+              if self.accept_cloud_bot_settings(group, v) {
+                x.meeting_bot = Some(st)
+              }
+              x.meeting_bot_error = false
+            }
+            Err(_) => x.meeting_bot_error = true
+          }
+        Err(_) => x.meeting_bot_error = true
+      }
+    }
+    ExtraReq::MeetingBotSave(group) => {
+      match r {
+        Ok(v) => {
+          if group == x.group {
+            match comma_protocol::decode_personal_meeting_settings(v, "$") {
+              Ok(st) => if self.accept_cloud_bot_settings(group, v) { x.meeting_bot = Some(st); x.meeting_bot_error = false }
+              Err(_) => ()
+            }
+          }
+          self.extra_settled("meeting:bot", None)
+        }
+        Err(e) => self.extra_settled("meeting:bot", Some(e))
+      }
     }
     ExtraReq::Summary(ws) => {
       self.extra_done("summary")
@@ -3175,6 +3505,7 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         Ok(p) => {
           if ws == x.workspace {
             x.voice_preview = Some(p)
+            x.voice_preview_seq = x.voice_preview_seq + 1
           }
           self.extra_settled("voice:preview", None)
         }
@@ -3350,6 +3681,11 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
                     plan: p.plan,
                     observed_at: p.observed_at,
                     windows: p.windows,
+                    credits: p.credits,
+                    resets: p.resets,
+                    reset_credits: p.reset_credits,
+                    // (models turned on or off meanwhile stay as shown till their own save is answered)
+                    disabled_models: if x.waiting.contains("account:" + id) { p.disabled_models } else { n.disabled_models },
                   })
                 None => ()
               }
@@ -3358,11 +3694,21 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           x.profiles = kept
           x.profiles_gen = x.profiles_gen + 1
         }
-        // (changed elsewhere: what holds is read again)
-        Err(e) => if e == "conflict" { self.read_profiles(ws) }
+        // (changed elsewhere: what holds is read again; a refused save of models too, so the page shows what holds)
+        Err(e) => if e == "conflict" || x.waiting.contains("account:" + id) { self.read_profiles(ws) }
       }
       let err_opt = match answer { Err(e) => Some(e); Ok(_) => None }
       self.extra_settled("account:" + id, err_opt)
+      // (models turned on or off while this save was out: saved now, from what shows)
+      match x.waiting.get("account:" + id) {
+        Some(next) => {
+          x.waiting.remove("account:" + id)
+          if err_opt.is_none() {
+            self.on_ws_extra_cmd(next)
+          }
+        }
+        None => ()
+      }
     }
     ExtraReq::ProfileQuotaChecked(ws, ws_epoch, id) => {
       if ws != x.workspace || ws_epoch != x.workspace_epoch {
@@ -3386,6 +3732,9 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
                 plan: n.plan,
                 observed_at: n.observed_at,
                 windows: n.windows,
+                credits: n.credits,
+                resets: n.resets,
+                reset_credits: n.reset_credits,
               }
             } else {
               p
@@ -3416,9 +3765,79 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
       })
       self.bump_extra()
     }
-    ExtraReq::SignInBegin(ws, ws_epoch, provider) => {
+    ExtraReq::ModelDiscovered(ws, ws_epoch) => {
+      let pending = x.discover_pending
+      x.discover_pending = None
       if ws != x.workspace || ws_epoch != x.workspace_epoch {
         return
+      }
+      match (then(r, comma_protocol::decode_discovered_models), pending) {
+        (Ok(ids), Some((source, key, name, url, protocol))) =>
+          if ids.length() == 0 {
+            self.extra_settled("model:profile", Some("no_models"))
+          } else if !self.extra_request("POST", comma_protocol::model_profiles_path(ws), Some(comma_protocol::create_profile_body(source, key, name, base_url=url, protocol~, models=ids)), ExtraReq::ModelChange(ws, ws_epoch, "model:profile")) {
+            self.extra_settled("model:profile", Some("network"))
+          }
+        (Err(e), _) => self.extra_settled("model:profile", Some(e))
+        (Ok(_), None) => self.extra_settled("model:profile", None)
+      }
+    }
+    ExtraReq::QuotaReset(ws, ws_epoch, id, kind) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch {
+        return
+      }
+      let slot_of = fn(version : String) { ws + "\t" + id + "\t" + version + "\t" + kind }
+      let version = match self.extra_profile(id) { Some(p) => p.version; None => "" }
+      match then(r, comma_protocol::decode_quota_reset) {
+        Ok((outcome, account, refreshed)) => {
+          x.reset_requests.remove(slot_of(version))
+          let kept : Array[comma_protocol::ModelProfile] = []
+          for p in x.profiles {
+            kept.push(if p.id == id { account } else { p })
+          }
+          x.profiles = kept
+          x.profiles_gen = x.profiles_gen + 1
+          x.reset = Some(ResetOutcome::{ id, kind, outcome, refreshed, settled: true })
+          self.extra_settled("reset:" + id, None)
+        }
+        Err(e) => {
+          // (an answered refusal ran nothing: the next reset is a new one; the profile changed, or another reset holds
+          // it: what holds is read again)
+          if e == "reset_refused" || e == "reset_in_progress" || e == "conflict" {
+            x.reset_requests.remove(slot_of(version))
+          }
+          if e == "reset_in_progress" || e == "conflict" {
+            self.read_profiles(ws)
+          }
+          let outcome = if e == "reset_refused" || e == "reset_in_progress" || e == "conflict" { e } else { "reset_pending" }
+          x.reset = Some(ResetOutcome::{ id, kind, outcome, refreshed: false, settled: outcome == "reset_refused" })
+          self.extra_settled("reset:" + id, Some(outcome))
+        }
+      }
+    }
+    ExtraReq::AgentRenamed(ws, ws_epoch, agent, name) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch {
+        return
+      }
+      let err = err_of(r)
+      if err.is_none() {
+        match x.models {
+          Some(mm) if mm.router_agent == agent => {
+            x.models = Some(comma_protocol::AgentModels::{ ..mm, router_name: name })
+            x.models_gen = x.models_gen + 1
+          }
+          _ => ()
+        }
+      }
+      self.extra_settled("model:rename", err)
+    }
+    ExtraReq::SignInBegin(ws, ws_epoch, provider, gen) => {
+      if ws != x.workspace || ws_epoch != x.workspace_epoch {
+        return
+      }
+      // (put away or replaced since: its answer is no one's, its key free again)
+      if gen != x.sign_in_gen {
+        return self.extra_settled("model:signin", None)
       }
       match then(r, comma_protocol::decode_subscription_sign_in) {
         Ok(attempt) => {
@@ -3592,8 +4011,8 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           }
         }
       }
-    // (answered in `on_extra_http`, task_requests.pion)
-    ExtraReq::ReqPart(_, _) => ()
+    // (answered in `on_extra_http`, task_requests.pion and sign_in_loopback.pion)
+    ExtraReq::ReqPart(_, _) | ExtraReq::Loop(_, _) => ()
     // (a Requests change's: answered in task_requests.pion `requests_call_result`)
     ExtraReq::ReqCall(_) | ExtraReq::RequestLookup(_, _, _, _, _) | ExtraReq::MoreIncomingRequests(_, _) |
     ExtraReq::TaskRequestAccepted(_, _, _) | ExtraReq::TaskRequestAction(_, _) | ExtraReq::TaskRequestAnswered(_, _, _) |
@@ -3645,7 +4064,7 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           })
         _ => ()
       }
-    ExtraReq::NearbyAccepted(_, _) | ExtraReq::LinkAccepted(_, _) | ExtraReq::LinkRemoved(_) | ExtraReq::OwnChange(_) | ExtraReq::CftUnlinked(_) => ()
+    ExtraReq::NearbyAccepted(_, _) | ExtraReq::LinkAccepted(_, _) | ExtraReq::LinkRemoved(_) | ExtraReq::OwnChange(_) | ExtraReq::CftUnlinked(_) | ExtraReq::CftLinked => ()
     ExtraReq::Condensed(group) => {
       self.extra_done("condensed")
       if group != x.group {

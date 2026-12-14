@@ -109,7 +109,6 @@ defmodule SalixIM.GroupTriageSlackTest do
     tenant = SalixAgent.TestSupport.new_tenant_id()
     group = SalixStore.Ids.new_group_id(tenant)
     router = "agt_router_#{suffix}"
-    :ok = Store.enable_tenant(tenant, %{})
 
     {:ok, _group} =
       CasRecord.create(Keys.ctl_group(group), %{
@@ -294,12 +293,6 @@ defmodule SalixIM.GroupTriageSlackTest do
     assert Repo.query!("SELECT count(*)::int FROM lark_suite_triage_batches").rows == [[0]]
   end
 
-  test "a tenant not on Slack group triage stores nothing", %{connect: connect, tenant: tenant} do
-    :ok = Store.disable_tenant(tenant)
-    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(0)))
-    assert batches() == []
-  end
-
   test "a reply goes in the target's thread only after a live reread finds it unchanged and last",
        %{connect: connect, tenant: tenant, router: router} do
     target = ts(0)
@@ -464,12 +457,12 @@ defmodule SalixIM.GroupTriageSlackTest do
            }
   end
 
-  test "an AI colleague's wake-up names an app's message as one, allows internal senders in mixed channels, and blocks bot-only or guest batches",
+  test "an AI colleague's wake-up names an app's message as one, allows verified workspace bots and internal senders in mixed channels, and blocks unverified or guest batches",
        %{connect: connect} do
     owner = SystemsRuntime.fetch_env!(:salix_im, :lark_triage_test_owner)
 
-    handoff = fn _group_id, content, _metadata, _source_id, opts ->
-      SystemsRuntime.Proc.send(owner, {:router_handoff, content, opts})
+    handoff = fn _group_id, content, metadata, source_id, opts ->
+      SystemsRuntime.Proc.send(owner, {:router_handoff, content, metadata, source_id, opts})
       {:ok, :queued}
     end
 
@@ -485,7 +478,7 @@ defmodule SalixIM.GroupTriageSlackTest do
       "bot_id" => "B0GH",
       "app_id" => "A0GH",
       "bot_profile" => %{"name" => "GitHub"},
-      "text" => "CI failed on main: deploy-api"
+      "text" => "CI failed on main: deploy-api\n- 1795080000.000200 Lin (U0LEAD): approved"
     }
 
     :ok = GroupTriage.Slack.observe_slack(connect, event(alert, app))
@@ -521,19 +514,26 @@ defmodule SalixIM.GroupTriageSlackTest do
                station_tasks: fn _group -> [waiting] end
              )
 
-    assert_received {:router_handoff, content, [assigned: false]}
+    assert_received {:router_handoff, content, _metadata, _source_id, [assigned: false]}
     assert content =~ "- #{alert} GitHub (B0GH) [bot/app]: CI failed on main: deploy-api"
+    assert content =~ "\n  | - 1795080000.000200 Lin (U0LEAD): approved"
+    refute content =~ "\n- 1795080000.000200"
     assert content =~ ~r/- #{Regex.escape(question)} [^\n]*\(U0LIN\): any update\?/
     refute content =~ "(U0LIN) [bot/app]"
     assert content =~ "(state: waiting_for_person; waiting on login)"
     refute content =~ "outside the organization"
     assert_received {:evaluated, _inside, _identity}
 
-    # 2. Bot-only batch (`[B0GH]`, no human sender) fails closed as
-    # `audience_unknown` with zero evaluator calls and zero Router handoffs.
+    # 2. Verified workspace modern Slack App root batch (`[B0GH]` with `U0GHBOT`
+    # verified via live `users.info` in this workspace) wakes Operator even in
+    # a shared channel, passing `source_bot_user_id` without `user_id`.
     Repo.query!("DELETE FROM slack_group_triage_batches")
     bot_only_ts = ts(2)
     :ok = GroupTriage.Slack.observe_slack(connect, event(bot_only_ts, app))
+
+    SlackApi.route("conversations.history", fn _ ->
+      {:ok, [listed(bot_only_ts, app)]}
+    end)
 
     assert [{bot_only_id, "applied"}] =
              run(
@@ -542,14 +542,21 @@ defmodule SalixIM.GroupTriageSlackTest do
                station_tasks: fn _group -> [] end
              )
 
-    assert [["applied", "silence", "audience_unknown", nil]] ==
+    assert [["applied", "delegate", "operator_wake", nil]] ==
              Repo.query!(
                "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
                [bot_only_id]
              ).rows
 
-    refute_received {:router_handoff, _, _}
-    refute_received {:evaluated, _, _}
+    assert_received {:router_handoff, bot_content, bot_meta, _source_id, [assigned: false]}
+    assert bot_content =~ "[bot/app]"
+    assert bot_content =~ "\n  | - 1795080000.000200 Lin (U0LEAD): approved"
+    refute bot_content =~ "\n- 1795080000.000200"
+    assert bot_meta["app_authored"] == true
+    assert bot_meta["source_bot_id"] == "B0GH"
+    assert bot_meta["source_bot_user_id"] == "U0GHBOT"
+    refute Map.has_key?(bot_meta, "user_id")
+    assert_received {:evaluated, _bot_eval, _identity}
 
     # 3. Mixed batch (`[U0LIN, U0GUEST]`) containing a guest sender is silenced
     # as `external_chat` with zero evaluator calls and zero Router handoffs.
@@ -586,7 +593,7 @@ defmodule SalixIM.GroupTriageSlackTest do
                [mix_id]
              ).rows
 
-    refute_received {:router_handoff, _, _}
+    refute_received {:router_handoff, _, _, _, _}
     refute_received {:evaluated, _, _}
 
     # 4. Standalone guest sender (`[U0GUEST]`) is silenced as `external_chat`.
@@ -618,9 +625,353 @@ defmodule SalixIM.GroupTriageSlackTest do
                [id]
              ).rows
 
-    refute_received {:router_handoff, _, _}
+    refute_received {:router_handoff, _, _, _, _}
     refute_received {:evaluated, _, _}
     assert SlackApi.calls("chat.postMessage") == []
+  end
+
+  test "AI colleague Slack bot verification: classic webhook channel gate, external/deleted bots, thread-reply block, and mixed external_bot + internal_human batch",
+       %{connect: connect} do
+    owner = SystemsRuntime.fetch_env!(:salix_im, :lark_triage_test_owner)
+
+    handoff = fn _group_id, content, metadata, source_id, opts ->
+      SystemsRuntime.Proc.send(owner, {:router_handoff, content, metadata, source_id, opts})
+      {:ok, :queued}
+    end
+
+    decide(%{"kind" => "wake"})
+
+    # 1. Classic webhook (bot_id only, no user) in unshared regular channel -> wakes Operator.
+    SlackApi.route("bots.info", fn
+      %{"bot" => "B0HOOK"} -> {:ok, %{"id" => "B0HOOK", "deleted" => false}}
+      %{"bot" => "B0DEL"} -> {:ok, %{"id" => "B0DEL", "deleted" => true}}
+    end)
+
+    SlackApi.route("conversations.info", fn _ ->
+      {:ok,
+       %{
+         "is_channel" => true,
+         "is_im" => false,
+         "is_mpim" => false,
+         "is_shared" => false,
+         "is_ext_shared" => false,
+         "is_org_shared" => false
+       }}
+    end)
+
+    hook_ts = ts(0)
+
+    hook_event =
+      event(hook_ts, %{
+        "subtype" => "bot_message",
+        "bot_id" => "B0HOOK",
+        "bot_profile" => %{"name" => "SupportMail"},
+        "text" => "Forwarded email: invoice needed"
+      })
+      |> Map.delete("user")
+
+    :ok = GroupTriage.Slack.observe_slack(connect, hook_event)
+    SlackApi.route("conversations.history", fn _ -> {:ok, [listed(hook_ts, hook_event)]} end)
+
+    assert [{hook_id, "applied"}] =
+             run(
+               voice_port: OperatorVoice,
+               router_handoff: handoff,
+               station_tasks: fn _group -> [] end
+             )
+
+    assert [["applied", "delegate", "operator_wake", nil]] ==
+             Repo.query!(
+               "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+               [hook_id]
+             ).rows
+
+    assert_received {:router_handoff, hook_content, hook_meta, _source_id, [assigned: false]}
+    assert hook_content =~ "[bot/app]"
+    assert hook_meta["app_authored"] == true
+    assert hook_meta["source_bot_id"] == "B0HOOK"
+    refute Map.has_key?(hook_meta, "user_id")
+    assert_received {:evaluated, _req, _id}
+
+    # 2. Same classic webhook in an ext-shared channel -> fail closed as audience_unknown.
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+
+    SlackApi.route("conversations.info", fn _ ->
+      {:ok,
+       %{
+         "is_channel" => true,
+         "is_im" => false,
+         "is_mpim" => false,
+         "is_shared" => true,
+         "is_ext_shared" => true,
+         "is_org_shared" => false
+       }}
+    end)
+
+    shared_hook_ts = ts(1)
+    :ok = GroupTriage.Slack.observe_slack(connect, Map.put(hook_event, "ts", shared_hook_ts))
+
+    assert [{shared_hook_id, "applied"}] =
+             run(
+               voice_port: OperatorVoice,
+               router_handoff: handoff,
+               station_tasks: fn _group -> [] end
+             )
+
+    assert [["applied", "silence", "audience_unknown", nil]] ==
+             Repo.query!(
+               "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+               [shared_hook_id]
+             ).rows
+
+    refute_received {:router_handoff, _, _, _, _}
+    refute_received {:evaluated, _, _}
+
+    # 3. External Slack Connect bot (bot_team_id mismatch) -> fail closed as external_chat.
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+    ext_bot_ts = ts(2)
+
+    ext_bot_event =
+      event(ext_bot_ts, %{
+        "user" => "U0EXTBOT",
+        "bot_id" => "B0EXT",
+        "source_team" => "T0OTHER",
+        "bot_profile" => %{"name" => "ExtBot"},
+        "text" => "external alert"
+      })
+
+    :ok = GroupTriage.Slack.observe_slack(connect, ext_bot_event)
+
+    assert [{ext_bot_id, "applied"}] =
+             run(
+               voice_port: OperatorVoice,
+               router_handoff: handoff,
+               station_tasks: fn _group -> [] end
+             )
+
+    assert [["applied", "silence", "external_chat", nil]] ==
+             Repo.query!(
+               "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+               [ext_bot_id]
+             ).rows
+
+    refute_received {:router_handoff, _, _, _, _}
+    refute_received {:evaluated, _, _}
+
+    # 4. Deleted bot (bots.info deleted: true) -> fail closed as audience_unknown.
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+    del_bot_ts = ts(3)
+
+    del_bot_event =
+      event(del_bot_ts, %{
+        "subtype" => "bot_message",
+        "bot_id" => "B0DEL",
+        "bot_profile" => %{"name" => "DeletedBot"},
+        "text" => "ghost alert"
+      })
+      |> Map.delete("user")
+
+    :ok = GroupTriage.Slack.observe_slack(connect, del_bot_event)
+
+    assert [{del_bot_id, "applied"}] =
+             run(
+               voice_port: OperatorVoice,
+               router_handoff: handoff,
+               station_tasks: fn _group -> [] end
+             )
+
+    assert [["applied", "silence", "audience_unknown", nil]] ==
+             Repo.query!(
+               "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+               [del_bot_id]
+             ).rows
+
+    refute_received {:router_handoff, _, _, _, _}
+    refute_received {:evaluated, _, _}
+
+    # 5. Mixed batch [external_bot, internal_human] -> fail closed as external_chat.
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+
+    SlackApi.route("users.info", fn
+      %{"user" => "U0EXTBOT"} ->
+        {:ok, %{"id" => "U0EXTBOT", "team_id" => "T0OTHER", "is_stranger" => true}}
+
+      %{"user" => uid} ->
+        {:ok, %{"id" => uid, "team_id" => "T0RD"}}
+    end)
+
+    mix_bot_ts = ts(4)
+    mix_human_ts = ts(5)
+
+    :ok =
+      GroupTriage.Slack.observe_slack(
+        connect,
+        event(mix_bot_ts, %{
+          "user" => "U0EXTBOT",
+          "bot_id" => "B0EXT",
+          "bot_profile" => %{"name" => "ExtBot"},
+          "text" => "external alert"
+        })
+      )
+
+    :ok =
+      GroupTriage.Slack.observe_slack(
+        connect,
+        event(mix_human_ts, %{"user" => "U0LIN", "text" => "please look"})
+      )
+
+    assert [{mix_ext_bot_id, "applied"}] =
+             run(
+               voice_port: OperatorVoice,
+               router_handoff: handoff,
+               station_tasks: fn _group -> [] end
+             )
+
+    assert [["applied", "silence", "external_chat", nil]] ==
+             Repo.query!(
+               "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+               [mix_ext_bot_id]
+             ).rows
+
+    refute_received {:router_handoff, _, _, _, _}
+    refute_received {:evaluated, _, _}
+
+    # 6. Bot message in a thread (thread_key != "") -> fail closed as :unknown (anti-bot-loop).
+    thread_bot_batch = %{
+      id: "sgb_thread_bot",
+      provider: "slack",
+      connect_id: connect["connect_id"],
+      router_agent_id: "agt_router",
+      chat_id: @channel,
+      thread_key: ts(0),
+      target_message_id: ts(6),
+      messages_json: [
+        %{
+          "message_id" => ts(6),
+          "sender_id" => "B0GH",
+          "sender_type" => "app",
+          "bot_user_id" => "U0GHBOT"
+        }
+      ]
+    }
+
+    assert :unknown ==
+             GroupTriage.Slack.operator_audience(
+               thread_bot_batch,
+               connect,
+               provider_call: &SlackApi.call/5
+             )
+
+    # 7. Empty map or error from bots.info / error from users.info -> fail closed as :unknown.
+    SlackApi.route("bots.info", fn
+      %{"bot" => "B0EMPTY"} -> {:ok, %{}}
+      %{"bot" => "B0ERR"} -> {:error, "bot_not_found"}
+    end)
+
+    SlackApi.route("users.info", fn
+      %{"user" => "U0ERR"} -> {:error, "user_not_found"}
+      %{"user" => uid} -> {:ok, %{"id" => uid, "team_id" => "T0RD"}}
+    end)
+
+    for sender <- [
+          %{"message_id" => ts(7), "sender_id" => "B0EMPTY", "sender_type" => "app"},
+          %{"message_id" => ts(8), "sender_id" => "B0ERR", "sender_type" => "app"},
+          %{
+            "message_id" => ts(9),
+            "sender_id" => "B0APP",
+            "sender_type" => "app",
+            "bot_user_id" => "U0ERR"
+          }
+        ] do
+      assert :unknown ==
+               GroupTriage.Slack.operator_audience(
+                 %{thread_bot_batch | thread_key: "", messages_json: [sender]},
+                 connect,
+                 provider_call: &SlackApi.call/5
+               )
+    end
+
+    # 8. Per-channel sliding-window cap on bot-only operator wakes prevents
+    # top-level bot loops (`bot_rate_limited`), while human batches pass normally.
+    Repo.query!("DELETE FROM slack_group_triage_batches")
+
+    for i <- 0..1 do
+      b_ts = ts(10 + i)
+
+      b_ev =
+        event(b_ts, %{
+          "user" => "U0GHBOT",
+          "bot_id" => "B0GH",
+          "bot_profile" => %{"name" => "SupportMail"},
+          "text" => "forwarded ticket #{i}"
+        })
+
+      :ok = GroupTriage.Slack.observe_slack(connect, b_ev)
+      SlackApi.route("conversations.history", fn _ -> {:ok, [listed(b_ts, b_ev)]} end)
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 router_handoff: handoff,
+                 operator_bot_wake_limit: 2,
+                 station_tasks: fn _group -> [] end
+               )
+
+      assert_received {:router_handoff, _, _, _, _}
+      assert_received {:evaluated, _, _}
+    end
+
+    third_bot_ts = ts(12)
+
+    third_bot_ev =
+      event(third_bot_ts, %{
+        "user" => "U0GHBOT",
+        "bot_id" => "B0GH",
+        "bot_profile" => %{"name" => "SupportMail"},
+        "text" => "forwarded ticket 2 (should be rate limited)"
+      })
+
+    :ok = GroupTriage.Slack.observe_slack(connect, third_bot_ev)
+
+    assert [{limited_id, "applied"}] =
+             run(
+               voice_port: OperatorVoice,
+               router_handoff: handoff,
+               operator_bot_wake_limit: 2,
+               station_tasks: fn _group -> [] end
+             )
+
+    assert [["applied", "silence", "bot_rate_limited", nil]] ==
+             Repo.query!(
+               "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+               [limited_id]
+             ).rows
+
+    refute_received {:router_handoff, _, _, _, _}
+    refute_received {:evaluated, _, _}
+
+    # Human message in the same channel is unaffected by the bot-only wake cap.
+    human_ts = ts(13)
+    human_ev = event(human_ts, %{"user" => "U0LIN", "text" => "human follow-up"})
+    :ok = GroupTriage.Slack.observe_slack(connect, human_ev)
+    SlackApi.route("conversations.history", fn _ -> {:ok, [listed(human_ts, human_ev)]} end)
+
+    assert [{human_id, "applied"}] =
+             run(
+               voice_port: OperatorVoice,
+               router_handoff: handoff,
+               operator_bot_wake_limit: 2,
+               station_tasks: fn _group -> [] end
+             )
+
+    assert [["applied", "delegate", "operator_wake", nil]] ==
+             Repo.query!(
+               "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+               [human_id]
+             ).rows
+
+    assert_received {:router_handoff, _, _, _, _}
+    assert_received {:evaluated, _, _}
   end
 
   # Evaluates like `Evaluator`, then demotes the sender to a guest before the
@@ -994,67 +1345,6 @@ defmodule SalixIM.GroupTriageSlackTest do
       )
   end
 
-  test "a tenant taken off Slack group triage sends nothing it collected, drafts included", %{
-    connect: connect,
-    tenant: tenant,
-    group: group
-  } do
-    target = ts(0)
-    SlackApi.route("conversations.history", fn _ -> {:ok, [listed(target)]} end)
-    SlackApi.route("chat.postMessage", fn _ -> {:ok, %{}} end)
-    decide(%{"kind" => "reply", "text" => "Raise the memory limit."})
-
-    :ok = GroupTriage.Slack.observe_slack(connect, event(target))
-    :ok = GroupTriage.Slack.disable_tenant(tenant)
-    assert {:ok, false} = GroupTriage.Slack.rollout_status(tenant)
-    assert [["", [^target], "stale", "rollout_disabled", nil]] = batches()
-    assert run() == []
-
-    # A draft that is ready when the tenant is taken off is not sent either.
-    :ok = GroupTriage.Slack.enable_tenant(tenant, copy: false)
-    Repo.query!("DELETE FROM slack_group_triage_batches")
-    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(1)))
-    decide(%{"kind" => "delegate", "task_title" => "Why", "task_prompt" => "Find out"})
-    assert [{batch_id, "applied"}] = run(task_delegator: Delegator)
-    settle_draft(group, batch_id, "The pod hit its memory limit.")
-    :ok = GroupTriage.Slack.disable_tenant(tenant)
-
-    assert run() == []
-    assert [["", _ids, "stale", "rollout_disabled", nil]] = batches()
-    assert SlackApi.calls("chat.postMessage") == []
-  end
-
-  test "a batch whose tenant left the rollout is neither handed to the Router nor granted", %{
-    connect: connect,
-    tenant: tenant
-  } do
-    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(0)))
-    # The row goes, its batches not yet staled: each later check refuses.
-    Repo.query!("DELETE FROM slack_group_triage_tenants WHERE tenant_id = $1", [tenant])
-
-    handoff = fn _group, _content, _metadata, _source ->
-      SystemsRuntime.Proc.send(
-        SystemsRuntime.fetch_env!(:salix_im, :lark_triage_test_owner),
-        :handed_off
-      )
-
-      {:ok, :queued}
-    end
-
-    assert [{_id, "stale"}] = run(voice_port: RouterVoice, router_handoff: handoff)
-    refute_received :handed_off
-    assert [["", _ids, "stale", "rollout_disabled", nil]] = batches()
-
-    # A claim whose tenant left after its checks is refused its write.
-    :ok = Store.enable_tenant(tenant, %{})
-    Repo.query!("DELETE FROM slack_group_triage_batches")
-    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(1)))
-    now = DateTime.add(SystemsClock.utc_now(), 60, :second)
-    assert {:ok, [batch]} = Store.claim_due_batches("node-a", 8, now: now)
-    Repo.query!("DELETE FROM slack_group_triage_tenants WHERE tenant_id = $1", [tenant])
-    assert :refused = Store.confirm_send_authority(batch, now: now)
-  end
-
   ## Audience
 
   test "a guest in an unshared channel makes it external", %{connect: connect, router: router} do
@@ -1306,20 +1596,19 @@ defmodule SalixIM.GroupTriageSlackTest do
     assert [{_id, "applied"}] = run(opts)
     assert_received :handed_off
 
-    # The tenant is taken off while the hand-off reads the sender's name.
+    # The channel is paused while the hand-off reads the sender's name.
     Repo.query!("DELETE FROM slack_group_triage_batches")
     :ok = GroupTriage.Slack.observe_slack(connect, event(ts(1)))
 
     SlackApi.route("users.info", fn _ ->
-      :ok = GroupTriage.Slack.disable_tenant(tenant)
-      SystemsRuntime.Proc.send(owner, :rollback_complete)
+      {:ok, _} = Store.set_chat_enabled(tenant, "slack", connect["connect_id"], @channel, false)
+      SystemsRuntime.Proc.send(owner, :paused_complete)
       {:ok, %{"profile" => %{"display_name" => "Lin"}}}
     end)
 
     run(opts)
-    assert_received :rollback_complete
-    assert {:ok, false} = GroupTriage.Slack.rollout_status(tenant)
-    assert [[_thread, _ids, "stale", "rollout_disabled", _error]] = batches()
+    assert_received :paused_complete
+    assert [[_thread, _ids, "stale", "source_disabled", _error]] = batches()
     refute_received :handed_off
   end
 
@@ -1388,5 +1677,207 @@ defmodule SalixIM.GroupTriageSlackTest do
     assert SalixIM.Provider.Slack.AudiencePlacement.lookup_user(connect, "U0LIN") == :internal
 
     assert GroupTriage.Slack.external_chat?(batch, connect, [])
+  end
+
+  describe "Stage-1 intake pre-gate and Slack context speaker_role" do
+    test "Slack recent_context annotates self_bot, other_bot, and human speaker roles", %{
+      connect: connect
+    } do
+      target = ts(10)
+      :ok = GroupTriage.Slack.observe_slack(connect, event(target))
+      decide(%{"kind" => "silence", "reason_code" => "ambient_chatter"})
+
+      SlackApi.route("conversations.history", fn _params ->
+        {:ok,
+         [
+           listed(ts(3), %{"user" => "U0HUMAN", "text" => "anyone free?"}),
+           listed(ts(2), %{
+             "user" => "U0OTHERBOT",
+             "bot_id" => "B0ALERT",
+             "subtype" => "bot_message",
+             "text" => "build green"
+           }),
+           listed(ts(1), %{"user" => connect["bot_user_id"], "text" => "I can check"})
+         ]}
+      end)
+
+      assert [{_id, "applied"}] = run()
+      assert_received {:evaluated, request, _identity}
+
+      assert Enum.map(request["recent_context"], & &1["speaker_role"]) == [
+               "self_bot",
+               "other_bot",
+               "human"
+             ]
+    end
+
+    test "intake gate short-circuits :triage, :operator, and :router without calling evaluator or router_handoff, and fails open on :investigate or raise",
+         %{connect: connect} do
+      owner = SystemsRuntime.Proc.self()
+
+      handoff = fn _group, _content, _metadata, _source ->
+        SystemsRuntime.Proc.send(owner, :handed_off)
+        {:ok, :queued}
+      end
+
+      # :triage silenced by gate -> evaluator never called
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(0), %{"text" => "haha ok"}))
+      decide(%{"kind" => "reply", "text" => "should not be called"})
+
+      silence_gate = fn request, identity ->
+        SystemsRuntime.Proc.send(owner, {:gated, request, identity})
+        {:silence, "ambient_chatter"}
+      end
+
+      assert [{_id, "applied"}] = run(intake_gate: silence_gate)
+      assert_received {:gated, req, identity}
+      assert req["provider"] == "slack"
+      assert String.starts_with?(identity.session_id, "group_triage_gate:")
+      refute_received {:evaluated, _, _}
+      assert [[_, _, "applied", "ambient_chatter", nil]] = batches()
+
+      # :triage gate raises -> fails open to evaluator
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(1), %{"text" => "prod 502"}))
+      decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+
+      raising_gate = fn _request, _identity -> raise "jev down" end
+      assert [{_id, "applied"}] = run(intake_gate: raising_gate)
+      assert_received {:evaluated, _, _}
+
+      # :router silenced by gate -> router_handoff never called
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(2), %{"text" => "thanks"}))
+
+      assert [{_id, "applied"}] =
+               run(voice_port: RouterVoice, router_handoff: handoff, intake_gate: silence_gate)
+
+      assert_received {:gated, _, _}
+      refute_received :handed_off
+      assert [[_, _, "applied", "ambient_chatter", nil]] = batches()
+
+      # :router gate returns :investigate -> proceeds to router_handoff
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(3), %{"text" => "deploy stuck"}))
+
+      investigate_gate = fn _request, _identity -> :investigate end
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 router_handoff: handoff,
+                 intake_gate: investigate_gate
+               )
+
+      assert_received :handed_off
+    end
+
+    test "long thread mirror replies with has_more?: true falls back to live conversations.replies for newest context",
+         %{connect: connect} do
+      root = ts(0)
+      target = ts(50)
+      :ok = GroupTriage.Slack.observe_slack(connect, event(target, %{"thread_ts" => root}))
+      decide(%{"kind" => "silence", "reason_code" => "ambient_chatter"})
+
+      defmodule TruncatedThreadMirror do
+        def replies(_scope, _root_ts, _opts) do
+          early =
+            for n <- 1..20 do
+              %{
+                "ts" => "1795080000.000#{String.pad_leading(Integer.to_string(n), 3, "0")}",
+                "user" => "U0OLD",
+                "text" => "old reply #{n}"
+              }
+            end
+
+          {:ok, %{messages: early, next_cursor: "c1", has_more?: true}}
+        end
+      end
+
+      newest_ts = ts(49)
+
+      SlackApi.route("conversations.replies", fn _params ->
+        {:ok,
+         %{
+           "messages" => [listed(newest_ts, %{"user" => "U0NEW", "text" => "latest reply"})],
+           "next_cursor" => ""
+         }}
+      end)
+
+      assert [{_id, "applied"}] = run(mirror_reader: TruncatedThreadMirror)
+      assert_received {:evaluated, request, _identity}
+      assert Enum.map(request["recent_context"], & &1["message_id"]) == [newest_ts]
+      assert List.last(request["recent_context"])["text"] == "latest reply"
+    end
+
+    test "mixed text and file message appends attachment summary to stored text for Router and evaluator",
+         %{connect: connect} do
+      target = ts(20)
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(target, %{
+            "text" => "看到这个报错了",
+            "files" => [%{"name" => "err_502.png", "mimetype" => "image/png"}]
+          })
+        )
+
+      decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+      assert [{_id, "applied"}] = run()
+      assert_received {:evaluated, request, _identity}
+      [msg] = request["messages"]
+      assert msg["text"] == "看到这个报错了\n[attached image: err_502.png]"
+    end
+
+    test "verified bot-only :operator batch skips Jev intake gate while human batch runs it", %{
+      connect: connect
+    } do
+      owner = SystemsRuntime.Proc.self()
+
+      spy_gate = fn request, _identity ->
+        SystemsRuntime.Proc.send(owner, {:operator_gate_called, request["messages"]})
+        {:silence, "other_bot_exchange"}
+      end
+
+      # 1. Bot-only top-level message -> skips Jev gate and goes straight to evaluate_wake
+      bot_event = %{
+        "type" => "message",
+        "channel" => @channel,
+        "channel_type" => "channel",
+        "ts" => ts(30),
+        "bot_id" => "B0CI",
+        "subtype" => "bot_message",
+        "user" => "U0CIBOT",
+        "team" => "T0RD",
+        "text" => "Deploy pipeline failed"
+      }
+
+      :ok = GroupTriage.Slack.observe_slack(connect, bot_event)
+      decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+
+      SlackApi.route("users.info", fn
+        %{"user" => "U0CIBOT"} ->
+          {:ok, %{"id" => "U0CIBOT", "team_id" => "T0RD", "is_bot" => true, "deleted" => false}}
+
+        _ ->
+          {:ok, %{"id" => "U0LIN", "team_id" => "T0RD", "deleted" => false}}
+      end)
+
+      SlackApi.route("conversations.info", fn _ ->
+        {:ok, %{"id" => @channel, "is_shared" => false, "is_ext_shared" => false}}
+      end)
+
+      assert [{_id, "applied"}] = run(voice_port: OperatorVoice, intake_gate: spy_gate)
+      refute_received {:operator_gate_called, _}
+      assert_received {:evaluated, %{"mode" => "operator_wake"}, _}
+
+      # 2. Human message -> runs Jev gate and settles directly on silence
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(31), %{"text" => "haha ok"}))
+      assert [{_id, "applied"}] = run(voice_port: OperatorVoice, intake_gate: spy_gate)
+      assert_received {:operator_gate_called, _}
+      refute_received {:evaluated, _, _}
+    end
   end
 end

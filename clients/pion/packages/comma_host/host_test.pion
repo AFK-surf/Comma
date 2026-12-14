@@ -1719,3 +1719,51 @@ test "P1-301 R16: single multi-select preserves exact original order across loca
   debug_assert(r16_mixed_provider_order(false, false) == "/uploads/remote.pdf then /uploads/local.pdf", "remote->local ready")
   debug_assert(r16_mixed_provider_order(true, false, separate=true) == "/uploads/local.pdf then /uploads/remote.pdf", "separate picks")
 }
+
+test "HTML preview host: fixed script-free shell framing sandboxed /document with strict offline CSP" {
+  let get_h = fn(headers : Array[(String, String)], k : String) -> String {
+    for h in headers {
+      if h.0 == k {
+        return h.1
+      }
+    }
+    ""
+  }
+  let shell_headers = html_preview_shell_headers()
+  let shell_csp = get_h(shell_headers, "content-security-policy")
+  debug_assert(get_h(shell_headers, "content-type") == "text/html; charset=utf-8", "shell html content type")
+  debug_assert(shell_csp.contains("default-src 'none'") && shell_csp.contains("frame-src 'self'") && !shell_csp.contains("script-src"), "shell CSP forbids scripts and only frames self")
+  debug_assert(HTML_PREVIEW_SHELL_HTML.contains("<iframe sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\" src=\"/document\"></iframe>"), "shell nests /document in sandboxed iframe")
+  debug_assert(!HTML_PREVIEW_SHELL_HTML.contains("allow-same-origin") && !HTML_PREVIEW_SHELL_HTML.contains("<script"), "shell has no allow-same-origin and no scripts")
+
+  let headers = html_preview_headers()
+  debug_assert(get_h(headers, "content-type") == "text/html; charset=utf-8", "html content type")
+  debug_assert(get_h(headers, "cache-control") == "no-store", "no-store")
+  debug_assert(get_h(headers, "x-content-type-options") == "nosniff", "nosniff")
+  debug_assert(get_h(headers, "referrer-policy") == "no-referrer", "no-referrer")
+  let csp = get_h(headers, "content-security-policy")
+  debug_assert(csp.contains("sandbox allow-scripts;") && !csp.contains("allow-same-origin"), "opaque sandbox without allow-same-origin")
+  debug_assert(csp.contains("default-src 'none'") && csp.contains("connect-src 'none'") && csp.contains("frame-src blob:") && csp.contains("object-src 'none'") && csp.contains("base-uri 'none'") && csp.contains("form-action 'none'"), "strict offline CSP directives")
+  debug_assert(html_preview_route("/") == "shell" && html_preview_route("") == "shell" && html_preview_route("/?v=1") == "shell", "root routes to shell")
+  debug_assert(html_preview_route("/document") == "document" && html_preview_route("/document?v=1") == "document", "/document routes to document")
+  debug_assert(html_preview_route("/chapter.css") == "" && html_preview_route("/favicon.ico") == "" && html_preview_route("/../secret") == "", "non-shell/non-document paths blocked")
+
+  // (P2-4: only GET and HEAD are answered, HEAD with its head alone; any other method 405, any other path 404)
+  debug_assert(html_preview_answer("GET", "/") == (200, "shell", true) && html_preview_answer("GET", "/document") == (200, "document", true), "GET serves the shell and the document")
+  debug_assert(html_preview_answer("HEAD", "/document") == (200, "document", false), "HEAD: the head, no body")
+  for verb in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE", ""] {
+    debug_assert(html_preview_answer(verb, "/document") == (405, "", false) && html_preview_answer(verb, "/") == (405, "", false), "\{verb}: 405")
+  }
+  debug_assert(html_preview_answer("GET", "/x.js") == (404, "", false) && html_preview_answer("HEAD", "/x.js") == (404, "", false), "other paths 404")
+
+  // Mounting through NativeView::site must pass bridged=false so native hosts inject zero mbuiHost bridge.
+  let mounted = [false]
+  let t = ui::Tester::tree(fn(root : view::View) {
+    mounted[0] = mount_html_preview(root, "att:1", "<h1>hi</h1>".to_bytes())
+  }, w=800.0, h=600.0)
+  t.frame()
+  debug_assert(mounted[0], "HTML preview mounted")
+  debug_assert(!t.site_bridged(1), "HTML preview opens NativeView::site with bridged=false")
+  debug_assert(!t.site_media_ask_enabled(1), "HTML preview keeps media_ask disabled")
+  t.dispose()
+}

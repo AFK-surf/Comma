@@ -156,37 +156,6 @@ defmodule SalixIM.SlackMessageMirrorOutboxDrainerTest do
     assert pending() == 0
   end
 
-  test "drain_once notifies patrol for live webhook messages and skips backfill rows" do
-    parent = SystemsRuntime.Proc.self()
-    :ok = SlackMirrorOutbox.append(row(1))
-    :ok = SlackMirrorOutbox.append(Map.put(row(2), "ingest_source", "backfill"))
-
-    assert :idle =
-             OutboxDrainer.drain_once(
-               writer: ScriptedWriter,
-               batch_size: 10,
-               patrol_notifier: fn channels ->
-                 SystemsRuntime.Proc.send(parent, {:patrol_notified, channels})
-               end
-             )
-
-    assert_received {:patrol_notified, [{"ten1_drain", "C_DRAIN"}]}
-
-    # A backfill-only batch must not wake Triage patrol.
-    :ok = SlackMirrorOutbox.append(Map.put(row(3), "ingest_source", "backfill"))
-
-    assert :idle =
-             OutboxDrainer.drain_once(
-               writer: ScriptedWriter,
-               batch_size: 10,
-               patrol_notifier: fn channels ->
-                 SystemsRuntime.Proc.send(parent, {:patrol_notified, channels})
-               end
-             )
-
-    refute_received {:patrol_notified, _}
-  end
-
   test "notify wakes an idle drainer immediately without waiting for drain_ms" do
     sup = start_supervised!({SystemsRuntime.TaskSupervisor, name: nil})
 

@@ -1,5 +1,4 @@
-import { Button } from "@comma/ui/components/Button";
-import { XIcon } from "@comma/ui/components/icons";
+import { CloseButton } from "@comma/ui/components/Button";
 import { useSyncExternalStore } from "react";
 import { messages } from "./messages";
 
@@ -96,13 +95,10 @@ function FlashItems({
         >
           <p>{item.text}</p>
           <span className="bft-flash-dismiss">
-            <Button
+            <CloseButton
               aria-label={messages.common.dismiss}
-              hierarchy="tertiary-gray"
-              iconLeading={<XIcon />}
-              iconOnly
               onPress={() => setItems(flash.items.filter((other) => other !== item))}
-              size="xs"
+              size="md"
             />
           </span>
         </div>

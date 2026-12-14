@@ -61,9 +61,9 @@ fn wx_body(h : FakeHost, method : String, prefix : String) -> String {
   }
 }
 
-let WX_NO_CATALOG : comma_protocol::LabelCatalog = comma_protocol::LabelCatalog::{ auto: false, labels: [], colors: [], pending: -1, updated_at: None, proposals: [] }
+let WX_NO_CATALOG : comma_protocol::LabelCatalog = comma_protocol::LabelCatalog::{ auto: false, labels: [], colors: [], pending: -1, updated_at: None, proposals: [], chat_proposals: [] }
 
-let WX_NO_SUMMARY : comma_protocol::BillingSummary = comma_protocol::BillingSummary::{ billing_account_id: "", current_credits: -1L, non_llm_credits: 0L, non_llm_expires_at: "", workspace_kind: None, org_name: None, managed_by_org: false, team_pool_status: "", team_pool_remaining: None, team_member_remaining: None, subscription: None, grants: [] }
+let WX_NO_SUMMARY : comma_protocol::BillingSummary = comma_protocol::BillingSummary::{ billing_account_id: "", current_credits: -1L, non_llm_credits: 0L, non_llm_expires_at: "", workspace_kind: None, org_name: None, managed_by_org: false, team_pool_status: "", team_pool_remaining: None, team_member_remaining: None, team_pool: None, subscription: None, grants: [] }
 
 let WX_NO_BRIEFING : comma_protocol::BriefingSettings = comma_protocol::BriefingSettings::{ member_mode: false, auto_sources: false, schedule_on: false, hour: -1, minute: -1, timezone: "", sources: [] }
 

@@ -609,6 +609,51 @@ defmodule SalixAgent.AgentActor do
     end
   end
 
+  @doc """
+  As `commit_workspace_operation/5`, for events whose commit checks a
+  precondition an older release does not know (`"if_match_hash"`). Its own
+  owner RPC (`call_bound_owner/4`, the local node included): an owner of an
+  older release has no such function and answers
+  `{:error, :session_owner_outdated}`, so the write is refused rather than
+  committed without its check. `owner_fun` is the owner's entry point.
+  """
+  @spec commit_conditional_workspace_operation(
+          String.t(),
+          String.t(),
+          term(),
+          [map()],
+          keyword(),
+          atom()
+        ) :: {:ok, term()} | {:error, term()}
+  def commit_conditional_workspace_operation(
+        agent_id,
+        operation_id,
+        result,
+        events,
+        opts,
+        owner_fun \\ :commit_conditional_workspace_operation_local
+      )
+      when is_binary(agent_id) and is_binary(operation_id) and is_list(events) and
+             is_list(opts) do
+    timeout = Keyword.get(opts, :timeout, :infinity)
+
+    with :ok <- authorize_workspace_commit(agent_id, operation_id, events, opts),
+         {:ok, _agent} <- SalixAgent.Control.get_record(agent_id),
+         :ok <- SalixAgent.Control.ensure_not_stopped(agent_id),
+         {:ok, pid} <- SalixAgent.Placement.ensure_started(agent_id, owner_start_opts(opts)) do
+      call_bound_owner(
+        SystemsRuntime.Proc.node(pid),
+        owner_fun,
+        [agent_id, operation_id, result, events, opts],
+        timeout
+      )
+    end
+  end
+
+  @doc false
+  def commit_conditional_workspace_operation_local(agent_id, operation_id, result, events, opts),
+    do: commit_workspace_operation_local(agent_id, operation_id, result, events, opts)
+
   defp authorize_workspace_commit(agent_id, operation_id, events, opts) do
     if Keyword.get(opts, :storage_authorized, false) do
       :ok

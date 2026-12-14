@@ -600,7 +600,7 @@ test "tray R8 probe 2 (P2 #3): quota retry 200 clears ManageProfile dialog error
   refresh_screen()
   let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ManageProfile("p1"))))
   let t = ui::Tester::tree(fn(root : view::View) { comma_app::app_root(root, screen) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
-  // 1. Trigger 503 on p2 first, then 502 on p1; p1 dialog must show http_502
+  // 1. Trigger 503 on p2 first, then 502 on p1; p1 dialog must show its failure (Electron's words: no internal code)
   h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile("p2")))
   debug_assert(h.respond("POST", path2, 503, "{}"), "p2 quota failed 503")
   app.settle()
@@ -613,7 +613,7 @@ test "tray R8 probe 2 (P2 #3): quota retry 200 clears ManageProfile dialog error
     let mut err = ""
     let mut figure = ""
     for word in t.drawn() {
-      if word.alpha > 0.5 && word.words.contains("http_502") { err = word.words }
+      if word.alpha > 0.5 && word.words == comma_app::msg("settings_providers_error") { err = word.words }
       if word.alpha > 0.5 && word.words.contains("87%") { figure = word.words }
     }
     if status == 502 { debug_assert(err != "", "control: initial 502 is visible in ManageProfile dialog") }
@@ -627,7 +627,7 @@ test "tray R8 probe 2 (P2 #3): quota retry 200 clears ManageProfile dialog error
   t.run_shown(400.0)
   let mut p2_err = ""
   for word in t.drawn() {
-    if word.alpha > 0.5 && word.words.contains("http_503") { p2_err = word.words }
+    if word.alpha > 0.5 && word.words == comma_app::msg("settings_providers_error") { p2_err = word.words }
   }
   debug_assert(p2_err != "", "p1 retry 200 must NOT clear p2's independent http_503 error")
   t.dispose()
@@ -675,7 +675,7 @@ fn tray_r9_edit_and_quota_slots(patch_first : Bool) -> Unit {
   let mut has_503 = false
   for word in t.drawn() {
     if word.alpha > 0.5 && word.words.contains("87%") { has_87 = true }
-    if word.alpha > 0.5 && word.words.contains("http_503") { has_503 = true }
+    if word.alpha > 0.5 && word.words == comma_app::msg("settings_providers_error") { has_503 = true }
   }
   debug_assert(has_87 && has_503, "patch_first=\{patch_first}: ManageProfile must show BOTH 87% quota and http_503 edit error (has_87=\{has_87}, has_503=\{has_503})")
   // Subsequent POST /quota 502 then retry 200 must clear http_502 while STILL preserving http_503 edit error
@@ -684,27 +684,24 @@ fn tray_r9_edit_and_quota_slots(patch_first : Bool) -> Unit {
   app.settle()
   refresh_screen()
   t.run_shown(400.0)
-  let mut saw_502 = false
-  let mut saw_503_with_502 = false
+  // (each failure in its own line, in Electron's words without the code: the edit's and the quota's, two lines)
+  let mut errors_with_502 = 0
   for word in t.drawn() {
-    if word.alpha > 0.5 && word.words.contains("http_502") { saw_502 = true }
-    if word.alpha > 0.5 && word.words.contains("http_503") { saw_503_with_502 = true }
+    if word.alpha > 0.5 && word.words == comma_app::msg("settings_providers_error") { errors_with_502 += 1 }
   }
-  debug_assert(saw_502 && saw_503_with_502, "both http_503 edit error and http_502 quota error visible simultaneously")
+  debug_assert(errors_with_502 == 2, "both the 503 edit error and the 502 quota error visible simultaneously (\{errors_with_502})")
   h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile("p1")))
   debug_assert(h.respond("POST", path + "/quota", 200, tray_r8_profile_payload("Review", "v1", 91)), "quota retry 200")
   app.settle()
   refresh_screen()
   t.run_shown(400.0)
-  let mut err_502_after = false
-  let mut err_503_after = false
+  let mut errors_after = 0
   let mut has_91 = false
   for word in t.drawn() {
-    if word.alpha > 0.5 && word.words.contains("http_502") { err_502_after = true }
-    if word.alpha > 0.5 && word.words.contains("http_503") { err_503_after = true }
+    if word.alpha > 0.5 && word.words == comma_app::msg("settings_providers_error") { errors_after += 1 }
     if word.alpha > 0.5 && word.words.contains("91%") { has_91 = true }
   }
-  debug_assert(has_91 && !err_502_after && err_503_after, "quota retry 200 clears http_502 while keeping http_503 edit error intact")
+  debug_assert(has_91 && errors_after == 1, "quota retry 200 clears the 502 while keeping the 503 edit error intact (\{errors_after})")
   t.dispose()
 }
 

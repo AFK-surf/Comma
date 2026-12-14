@@ -837,7 +837,8 @@ defmodule CommaWeb.ProactiveNotebook do
             "budgets" => "今天的提醒额度暂满",
             "in_meeting" => "正在开会",
             "quiet_hours" => "夜间免打扰",
-            "prep_budget" => "会前简报额度暂满"
+            "prep_budget" => "会前简报额度暂满",
+            "screen_cap" => "排队稍后再看"
           }[&1] || "暂缓"),
       separator: "；",
       colon: "："
@@ -922,7 +923,8 @@ defmodule CommaWeb.ProactiveNotebook do
             "budgets" => "no automatic messages left for now",
             "in_meeting" => "in a meeting",
             "quiet_hours" => "during quiet hours",
-            "prep_budget" => "pre-meeting brief limit reached"
+            "prep_budget" => "pre-meeting brief limit reached",
+            "screen_cap" => "queued for the next check"
           }[&1] || "waiting"),
       separator: "; ",
       colon: ": "

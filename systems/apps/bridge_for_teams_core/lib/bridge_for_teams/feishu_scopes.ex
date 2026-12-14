@@ -77,7 +77,7 @@ defmodule BridgeForTeams.FeishuScopes do
   # Cloud documents read and edited, Base and spreadsheets read, and Minutes
   # read, as the bot by Routers and Workers. The names follow the official Lark CLI.
   @bot_document_scopes BridgeForTeams.LarkSuiteScopes.documents() ++
-                       ~w(
+                         ~w(
                          vc:note:read
                          vc:record:readonly
                        )
@@ -88,7 +88,7 @@ defmodule BridgeForTeams.FeishuScopes do
   # checked against the platform's scope catalog for the app identity; no
   # administration (roles, resignations, group moderation).
   @bot_work_scopes BridgeForTeams.LarkSuiteScopes.work() ++
-                   ~w(
+                     ~w(
                      im:chat.members:write_only
                      im:chat:create
                      im:chat:readonly
@@ -109,11 +109,9 @@ defmodule BridgeForTeams.FeishuScopes do
   @bot_tenant_scopes @bot_messaging_scopes ++
                        @bot_document_scopes ++ @bot_work_scopes ++ @bot_station_scopes
 
-  @known_invalid_scopes ~w(
-    im:message.history:readonly
-    im:chat.member:readonly
-    im:resource:upload
-  )
+  alias SalixStore.OAuth.LarkSuite.ScopeCatalog
+
+  @known_invalid_scopes ScopeCatalog.retired_scopes()
 
   @type flow :: :sso | :bot | :combined
 
@@ -170,8 +168,9 @@ defmodule BridgeForTeams.FeishuScopes do
           Enum.uniq(
             @sso_user_scopes ++
               @default_user_scopes ++
-              sign_in_user_scopes() ++
-              on_demand_user_scopes() ++ SalixStore.OAuth.LarkDevice.member_scopes("feishu")
+              ScopeCatalog.desired_default_user_scopes() ++
+              on_demand_user_scopes() ++
+              ScopeCatalog.desired_member_scopes()
           )
       }
     }
@@ -198,11 +197,7 @@ defmodule BridgeForTeams.FeishuScopes do
   """
   @spec on_demand_user_scopes() :: [String.t()]
   def on_demand_user_scopes,
-    do:
-      SalixStore.OAuth.Adapters.Feishu.on_demand_scopes()
-      |> Map.values()
-      |> List.flatten()
-      |> Enum.uniq()
+    do: ScopeCatalog.on_demand_scope_names() -- ScopeCatalog.baseline_user_scopes()
 
   @spec document_scope_ids() :: [String.t()]
   def document_scope_ids, do: @bot_document_scopes

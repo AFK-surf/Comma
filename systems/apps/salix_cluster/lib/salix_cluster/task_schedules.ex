@@ -604,8 +604,28 @@ defmodule SalixCluster.TaskSchedules do
   end
 
   # The person who asked writes the first Message when the words are theirs
-  # (`"initial_author" => "owner"`, a model mention in Home); otherwise the
-  # delegating Agent does.
+  # (`"initial_author" => "owner"`, a model mention in Home; or
+  # `"initial_author" => "task_requester"`, an accepted external Task Request);
+  # otherwise the delegating Agent does.
+  defp initial_author(
+         _delegator_agent_id,
+         %{"initial_author" => "task_requester", "initial_author_user_id" => user} = attrs
+       )
+       when is_binary(user) and user != "" do
+    base = %{"actor_type" => "user", "user_id" => user}
+
+    case attrs["initial_author_user_name"] do
+      name when is_binary(name) ->
+        case String.trim(name) do
+          "" -> base
+          trimmed -> Map.put(base, "user_name", trimmed)
+        end
+
+      _ ->
+        base
+    end
+  end
+
   defp initial_author(
          _delegator_agent_id,
          %{"initial_author" => "owner", "owner_user_id" => user} = attrs

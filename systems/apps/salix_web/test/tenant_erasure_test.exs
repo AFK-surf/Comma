@@ -493,7 +493,14 @@ defmodule SalixWeb.TenantErasureTest do
             %{message_id: "1795080000.000100", text: "hi", sent_at_ms: 1_795_080_000_000}
           )
 
-        :ok = SalixStore.SlackGroupTriage.enable_tenant(tid, %{}, now: now)
+        Repo.query!(
+          """
+          INSERT INTO slack_group_triage_tenants (tenant_id, updated_by, inserted_at, updated_at)
+          VALUES ($1, 'erasure_test', $2, $2)
+          """,
+          [tid, now]
+        )
+
         {tid, gid}
       end
 

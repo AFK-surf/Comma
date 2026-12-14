@@ -1,7 +1,6 @@
 /*
  * AI colleagues ("Operators"): the server shapes, and the hire form's rules
- * that do not depend on rendering (template defaults, probation choices,
- * the request body).
+ * that do not depend on rendering (template defaults, the request body).
  */
 import { z } from "zod";
 import { messages } from "./messages";
@@ -21,11 +20,6 @@ export const presetTemplates = operatorTemplates.filter(
   (template) => template !== "custom"
 );
 
-export const defaultProbationDays = 7;
-export const maxProbationDays = 90;
-/** The quick choices; any other whole number of days up to 90 is typed. */
-export const probationPresets = [3, 7, 14, 0] as const;
-
 export const hireOptionsSchema = z.object({
   can_create: z.boolean(),
   can_assign_department: z.boolean(),
@@ -43,10 +37,14 @@ export const hireOptionsSchema = z.object({
     })
   ),
   plugins_status: z.enum(["ok", "unavailable"]).catch("unavailable"),
+  /**
+   * By role template: the plugins of `plugins` where that role's real data
+   * lives, in the order to offer them. Missing from an older server: none.
+   */
+  recommended_plugins: z.record(z.string(), z.array(z.string())).catch({}),
   /** Colleagues who left that the caller may hand over to a new hire. */
   handover_sources: z.array(z.object({ id: z.string(), name: z.string() })).catch([]),
   defaults: z.object({
-    probation_days: z.number().int(),
     timezone: z.string(),
     work_beat_cron: z.string(),
   }),
@@ -59,16 +57,35 @@ export const hireReplySchema = z.object({
   href: z.string(),
 });
 
-const scheduleKinds = ["beat", "digest", "probation", "day1", "day1_report"] as const;
+const scheduleKinds = ["beat", "digest", "day1", "day1_report"] as const;
 export type OperatorScheduleKind = (typeof scheduleKinds)[number];
 
+/**
+ * One of its documents. `revision` names the version a correction is made
+ * from (null: the document does not exist yet); missing where it cannot be
+ * corrected (a colleague who left, an older server).
+ */
 const docSchema = z
   .object({
     status: z.enum(["ready", "pending", "unavailable"]).catch("unavailable"),
     content: z.string().optional(),
     truncated: z.boolean().optional(),
+    revision: z.string().nullable().optional().catch(undefined),
   })
   .catch({ status: "unavailable" });
+
+const skillsBlockSchema = z.object({
+  status: z.enum(["ok", "unavailable"]).catch("unavailable"),
+  /** How many there are; `items` lists the newest 50. */
+  total: z.number().int().optional().catch(undefined),
+  items: z.array(
+    z.object({
+      skill_id: z.string(),
+      name: z.string(),
+      description: z.string().catch(""),
+    })
+  ),
+});
 
 const personSchema = z.object({
   id: z.string(),
@@ -99,23 +116,19 @@ export const operatorSchema = z.object({
   operator: z.object({
     role_template: z.enum(operatorTemplates).catch("custom"),
     charter: z.string(),
-    probation_days: z.number().int(),
-    probation_ends_at: z.string().nullable(),
-    probation_days_left: z.number().int().nullable(),
-    /** Day 1 started: the probation counts from it, until then it is provisional. */
+    /** Day 1 started: it has a chat app and works from then on. */
     day1_started: z.boolean().catch(true),
     // A state this client does not know reads as unknown, never as active.
-    status: z.enum(["probation", "active", "paused", "unknown"]).catch("unknown"),
+    // `probation` comes from a server of an earlier release during a rollout:
+    // the colleague works as any other.
+    status: z.enum(["active", "probation", "paused", "unknown"]).catch("unknown"),
   }),
   lead: personSchema.nullable(),
   /** Missing from a server that predates mentors: then nothing is shown. */
   mentor: mentorSchema.optional().catch(undefined),
   router_agent_id: z.string().nullable(),
-  plan: z.object({
-    status: z.enum(["ready", "pending", "unavailable"]).catch("unavailable"),
-    content: z.string().optional(),
-    truncated: z.boolean().optional(),
-  }),
+  /** `pending`: not written yet; its starting text may come with it. */
+  plan: docSchema,
   /** The newest weekly reports, from the start of the Router's `/REPORTS.md`. */
   report: z
     .object({
@@ -131,18 +144,20 @@ export const operatorSchema = z.object({
       status: z.enum(["ok", "forbidden"]).catch("forbidden"),
       memory: docSchema.optional(),
       people: docSchema.optional(),
-      skills: z
-        .object({
-          status: z.enum(["ok", "unavailable"]).catch("unavailable"),
-          items: z.array(
-            z.object({
-              skill_id: z.string(),
-              name: z.string(),
-              description: z.string().catch(""),
-            })
-          ),
-        })
-        .optional(),
+      skills: skillsBlockSchema.optional(),
+    })
+    .optional()
+    .catch(undefined),
+  /**
+   * What a colleague at work learned: the same block as `handover`, for an
+   * owner or the Swarm's admin. Missing from an older server: not shown.
+   */
+  brain: z
+    .object({
+      status: z.enum(["ok", "forbidden"]).catch("forbidden"),
+      memory: docSchema.optional(),
+      people: docSchema.optional(),
+      skills: skillsBlockSchema.optional(),
     })
     .optional()
     .catch(undefined),
@@ -154,46 +169,97 @@ export const operatorSchema = z.object({
     day1_ready: z.boolean().catch(false),
     day1_started: z.boolean().catch(false),
     missing_group_messages: z.boolean().catch(false),
-    /** With a Slack chat: whether the organization is on Slack group triage; null unread. */
-    slack_group_triage: z.boolean().nullable().catch(null),
   }),
+  /**
+   * The group chats group triage watches for it: a chat listens while both its
+   * app's triage and the chat itself are on. `chats` names at most 20,
+   * listening ones first; the counts cover all of them. Unavailable (or
+   * missing, from an older server): it could not be read now, never "none".
+   */
+  listening: z
+    .object({
+      status: z.enum(["ok", "unavailable"]).catch("unavailable"),
+      chats: z
+        .array(
+          z.object({
+            provider: z.string(),
+            name: z.string().nullable().catch(null),
+            listening: z.boolean().catch(false),
+          })
+        )
+        .catch([]),
+      listening_count: z.number().int().catch(0),
+      total: z.number().int().catch(0),
+    })
+    .catch({ status: "unavailable", chats: [], listening_count: 0, total: 0 }),
   plugins: z.object({
     status: z.enum(["ok", "unavailable"]).catch("unavailable"),
     enabled: z.array(z.object({ plugin_id: z.string(), name: z.string().nullable() })),
+    /** Where its role's real data lives, and whether each is on. */
+    recommended: z
+      .array(
+        z.object({
+          plugin_id: z.string(),
+          name: z.string().nullable().catch(null),
+          description: z.string().nullable().catch(null),
+          enabled: z.boolean().catch(false),
+          /**
+           * Whether it gives its data now: `needs_setup` is enabled with an
+           * account still to connect; `external` is kept by Composio. Missing
+           * from an older server, which says only `enabled`.
+           */
+          state: z
+            .enum(["connected", "needs_setup", "external", "off"])
+            .optional()
+            .catch(undefined),
+        })
+      )
+      .catch([]),
   }),
   schedules: z.object({
     status: z.enum(["ok", "unavailable"]).catch("unavailable"),
-    items: z.array(
-      z.object({
-        kind: z.enum(scheduleKinds),
-        id: z.string(),
-        paused: z.boolean(),
-        cron: z.string().nullable().optional(),
-        timezone: z.string().nullable().optional(),
-        run_at: z.number().nullable().optional(),
-        next_fire_at: z.number().nullable().optional(),
-        last_run: z.number().nullable().optional(),
-      })
+    // A node of an earlier release may still list its one-shot probation
+    // review during a rollout: dropped here. Any other kind is still refused.
+    items: z.preprocess(
+      (items) =>
+        Array.isArray(items)
+          ? items.filter(
+              (item) => (item as { kind?: unknown } | null)?.kind !== "probation"
+            )
+          : items,
+      z.array(
+        z.object({
+          kind: z.enum(scheduleKinds),
+          id: z.string(),
+          paused: z.boolean(),
+          cron: z.string().nullable().optional(),
+          timezone: z.string().nullable().optional(),
+          run_at: z.number().nullable().optional(),
+          next_fire_at: z.number().nullable().optional(),
+          last_run: z.number().nullable().optional(),
+        })
+      )
     ),
   }),
 });
 
 export type OperatorBadgeData = z.infer<typeof operatorSchema>;
 export type OperatorDoc = z.infer<typeof docSchema>;
+export type OperatorSkills = z.infer<typeof skillsBlockSchema>;
+/** The documents a Swarm admin corrects from the badge. */
+export type OperatorDocName = "plan" | "memory" | "people";
+export const operatorDocReplySchema = z.object({ doc: docSchema });
 export const operatorReplySchema = z.object({ operator: operatorSchema });
 export const pauseReplySchema = z.object({ paused: z.boolean() });
 
 /** What a Swarm admin may change after the hire. */
 export type OperatorChange =
   | { charter: string }
-  | { probation_days: number }
-  | { graduate: true }
   /** A member of the organization, or null for no colleague mentor. */
   | { mentor_user_id: string | null }
   | {
       role_template: OperatorTemplate;
       charter: string;
-      probation_days: number;
       lead_user_id?: string;
     };
 
@@ -204,7 +270,6 @@ export interface HireForm {
   leadUserId: string;
   /** The optional colleague mentor; null for none. */
   mentorUserId: string | null;
-  probationDays: number;
   pluginIds: string[];
   departmentId: string | null;
   timezone: string;
@@ -249,7 +314,6 @@ export function initialHireForm(
       charter: "",
       leadUserId,
       mentorUserId: null,
-      probationDays: defaultProbationDays,
       pluginIds: [],
       departmentId: null,
       timezone,
@@ -268,22 +332,13 @@ export function browserTimezone(): string {
   }
 }
 
-/** A typed probation length, or null when it is not a whole number in range. */
-export function parseProbationDays(text: string): number | null {
-  if (!/^\d{1,2}$/.test(text.trim())) return null;
-  const days = Number(text.trim());
-  return days <= maxProbationDays ? days : null;
-}
-
-export type HireFormError = "name" | "charter" | "lead" | "probation";
+export type HireFormError = "name" | "charter" | "lead";
 
 /** The first field the server would refuse, so the form says it before sending. */
 export function hireFormError(form: HireForm): HireFormError | null {
   if (!form.name.trim()) return "name";
   if (!form.charter.trim()) return "charter";
   if (!form.leadUserId) return "lead";
-  // A typed length that `parseProbationDays` refused is kept as -1.
-  if (form.probationDays < 0) return "probation";
   return null;
 }
 
@@ -294,7 +349,6 @@ export function hireRequest(form: HireForm) {
     charter: form.charter.trim(),
     lead_user_id: form.leadUserId,
     ...(form.mentorUserId ? { mentor_user_id: form.mentorUserId } : {}),
-    probation_days: form.probationDays,
     plugin_ids: form.pluginIds,
     timezone: form.timezone,
     work_beat_cron: `0 ${form.beatHour} * * 1-5`,
@@ -303,19 +357,20 @@ export function hireRequest(form: HireForm) {
   };
 }
 
-/** How the badge names the Operator's state. */
-export function statusLabel(
+export type OperatorState = "left" | "paused" | "unknown" | "waiting" | "working";
+
+/**
+ * Whether it can work now: it left, its lead paused it, it waits for Day 1
+ * (no chat app yet), or it works. The same rules apply on every working day.
+ */
+export function operatorState(
   operator: OperatorBadgeData["operator"],
   hasLeft = false
-): string {
-  const labels = t().status;
-  if (hasLeft) return labels.left;
-  if (operator.status === "paused") return labels.paused;
-  if (operator.status === "active") return labels.active;
-  if (operator.status === "unknown") return labels.unknown;
-  if (!operator.day1_started) return labels.probationFromDay1(operator.probation_days);
-  const left = operator.probation_days_left ?? 0;
-  return left > 0 ? labels.probation(left) : labels.probationDue;
+): OperatorState {
+  if (hasLeft) return "left";
+  if (operator.status === "paused") return "paused";
+  if (operator.status === "unknown") return "unknown";
+  return operator.day1_started ? "working" : "waiting";
 }
 
 /** A person as the dashboard shows people: name and email. */
@@ -347,4 +402,47 @@ export function latestReport(content: string): { text: string; whole: boolean } 
   const end = headings[1];
   if (end === undefined) return { text: content.trim(), whole: true };
   return { text: lines.slice(0, end).join("\n").trim(), whole: false };
+}
+
+/**
+ * A memory document in one line: how many entries it holds (its list items,
+ * or else its lines of text) and the newest, the last one written.
+ */
+export function docSummary(content: string | undefined): {
+  count: number;
+  latest: string | null;
+} {
+  const lines = (content ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !line.startsWith("#"));
+  const items = lines.filter((line) => /^([-*+]|\d+[.)])\s+/.test(line));
+  const entries = (items.length > 0 ? items : lines).map((line) =>
+    line.replace(/^([-*+]|\d+[.)])\s+/, "")
+  );
+  return { count: entries.length, latest: entries.at(-1) ?? null };
+}
+
+/** A playbook's steps: its `SKILL.md` without the frontmatter. */
+export function skillBody(content: string): string {
+  const text = content.replace(/\r\n/g, "\n");
+  const match = /^---\n[\s\S]*?\n---\n?/.exec(text);
+  return (match ? text.slice(match[0].length) : text).trim();
+}
+
+/**
+ * The hire form's tools: the role's recommended ones first, in their order,
+ * then every other one the organization offers.
+ */
+export function pluginGroups<T extends { plugin_id: string }>(
+  plugins: T[],
+  recommended: string[]
+): { recommended: T[]; others: T[] } {
+  const byId = new Map(plugins.map((plugin) => [plugin.plugin_id, plugin]));
+  const picked = recommended.flatMap((id) => {
+    const plugin = byId.get(id);
+    return plugin ? [plugin] : [];
+  });
+  const ids = new Set(picked.map((plugin) => plugin.plugin_id));
+  return { recommended: picked, others: plugins.filter((p) => !ids.has(p.plugin_id)) };
 }

@@ -8,7 +8,7 @@
 // written whole or not at all (temp file, fsync, rename). A file that does not open (another key, a bit changed, a
 // truncated write) reads as an error, never as empty. A file from before the Keystore (the plain JSON document, which
 // starts with `{`) is read once and sealed in its place. The Keystore is Java's: through JNI, on the process's Java VM
-// from Invar's Android host (`invar_android_vm`), as comma_tls's tls_android.c.
+// from Invar's Android host (`invar_android_vm`), as std/tls's tls_android.c.
 //
 // Built with COMMA_SECRET_JDK_TEST (test/secret_android_jdk.c, on a desktop JDK), the key is an AES-256 key of the
 // JDK's own made for the run instead: the same Cipher calls and the same file format are checked there.

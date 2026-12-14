@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { PersonalMeetingItem } from "@comma/core/contract";
 import { useCommaMessages } from "@comma/i18n/react";
 import { uiClock } from "@comma/ui/clock";
-import { Button } from "@comma/ui/components/Button";
+import { Button, CloseButton } from "@comma/ui/components/Button";
 import { CommaMark } from "@comma/ui/components/login/BrandMarks";
 import {
   ArrowUpRightIcon,
@@ -10,7 +10,6 @@ import {
   MicrophoneIcon,
   ReloadIcon,
   StopIcon,
-  XIcon,
 } from "@comma/ui/components/icons";
 import { GoogleMeetAppTileLogo } from "@comma/ui/components/provider-brand-logos";
 import { toast } from "@comma/ui/components/toast";
@@ -186,14 +185,10 @@ export function PersonalMeetingBotBar({
             {label}
           </span>
           {onDismiss && (
-            <Button
-              size="xs"
-              hierarchy="tertiary-gray"
-              iconOnly
-              iconLeading={<XIcon />}
-              className="size-6 shrink-0 rounded-sm [&_.comma-icon-slot]:size-3.5"
+            <CloseButton
               aria-label={m.personal_meeting_bot_dismiss_action()}
               onPress={onDismiss}
+              size="md"
             />
           )}
         </div>

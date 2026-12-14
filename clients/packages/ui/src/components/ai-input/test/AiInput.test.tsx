@@ -51,6 +51,11 @@ const VoiceFocusFallbackFixture = () => {
   );
 };
 
+const ControlledOrderedListTextareaFixture = () => {
+  const [val, setVal] = useState("  9. item");
+  return <AiInput value={val} onValueChange={setVal} />;
+};
+
 const TokenTooltipPortalFixture = ({
   onRichValueChange,
   onValueChange,
@@ -3172,5 +3177,110 @@ describe("AiInput token deletion and caret placement", () => {
     fireEvent.keyDown(editor, { key: "ArrowLeft" });
     expect(window.getSelection()?.anchorNode).toBe(editor);
     expect(window.getSelection()?.anchorOffset).toBe(beforeToken);
+  });
+
+  it("continues and exits plain-text ordered lists on Shift+Enter in richText mode", () => {
+    const onRichValueChange = vi.fn();
+    render(
+      <AiInput menuRegistrations={richMenus} onRichValueChange={onRichValueChange} />
+    );
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+
+    typeIntoRichEditor(editor, "1. first");
+    fireEvent.keyDown(editor, { key: "Enter", shiftKey: true });
+    expect(onRichValueChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ plainText: "1. first\n2. " })
+    );
+
+    // Pressing Shift+Enter on the empty "2. " exits the list and keeps the newline.
+    fireEvent.keyDown(editor, { key: "Enter", shiftKey: true });
+    expect(onRichValueChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ plainText: "1. first\n" })
+    );
+    expect(editor.dataset.empty).toBe("false");
+  });
+
+  it("exits a single empty ordered-list line to an empty editor in richText mode", () => {
+    const onRichValueChange = vi.fn();
+    render(
+      <AiInput menuRegistrations={richMenus} onRichValueChange={onRichValueChange} />
+    );
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+
+    typeIntoRichEditor(editor, "1. ");
+    fireEvent.keyDown(editor, { key: "Enter", shiftKey: true });
+    expect(onRichValueChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ plainText: "" })
+    );
+    expect(editor.dataset.empty).toBe("true");
+  });
+
+  it("preserves mention tokens when continuing an ordered list in richText mode", () => {
+    const onRichValueChange = vi.fn();
+    render(
+      <AiInput menuRegistrations={richMenus} onRichValueChange={onRichValueChange} />
+    );
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+
+    typeIntoRichEditor(editor, "1. @cod");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    fireEvent.keyDown(editor, { key: "Enter", shiftKey: true });
+
+    const lastRichValue = onRichValueChange.mock.calls.at(-1)?.[0] as AiInputRichValue;
+    expect(lastRichValue.plainText).toBe("1. @codex \n2. ");
+    expect(lastRichValue.tokens).toHaveLength(1);
+    expect(lastRichValue.tokens[0]?.plainText).toBe("@codex");
+  });
+
+  it("falls back to a plain newline when ordered-list continuation would exceed maxLength in richText mode", () => {
+    const onRichValueChange = vi.fn();
+    render(
+      <AiInput
+        maxLength={10}
+        menuRegistrations={richMenus}
+        onRichValueChange={onRichValueChange}
+      />
+    );
+    const editor = screen.getByRole("textbox", { name: "AI prompt" });
+
+    typeIntoRichEditor(editor, "1. first");
+    fireEvent.keyDown(editor, { key: "Enter", shiftKey: true });
+    expect(onRichValueChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ plainText: "1. first\n" })
+    );
+  });
+
+  it("continues and exits ordered lists on Shift+Enter in plain textarea mode (uncontrolled and controlled)", () => {
+    const onValueChange = vi.fn();
+    const { unmount } = render(<AiInput onValueChange={onValueChange} />);
+    const textarea = screen.getByLabelText("AI prompt") as HTMLTextAreaElement;
+
+    fireEvent.change(textarea, { target: { value: "1. first" } });
+    textarea.setSelectionRange(8, 8);
+    fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
+    expect(textarea.value).toBe("1. first\n2. ");
+    expect(textarea.selectionStart).toBe(12);
+    expect(textarea.selectionEnd).toBe(12);
+    expect(onValueChange).toHaveBeenLastCalledWith("1. first\n2. ");
+
+    fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
+    expect(textarea.value).toBe("1. first\n");
+    expect(textarea.selectionStart).toBe(9);
+    expect(textarea.selectionEnd).toBe(9);
+    expect(onValueChange).toHaveBeenLastCalledWith("1. first\n");
+    unmount();
+
+    render(<ControlledOrderedListTextareaFixture />);
+    const controlled = screen.getByLabelText("AI prompt") as HTMLTextAreaElement;
+    controlled.setSelectionRange(9, 9);
+    fireEvent.keyDown(controlled, { key: "Enter", shiftKey: true });
+    expect(controlled.value).toBe("  9. item\n  10. ");
+    expect(controlled.selectionStart).toBe(16);
+    expect(controlled.selectionEnd).toBe(16);
+
+    fireEvent.keyDown(controlled, { key: "Enter", shiftKey: true });
+    expect(controlled.value).toBe("  9. item\n");
+    expect(controlled.selectionStart).toBe(10);
+    expect(controlled.selectionEnd).toBe(10);
   });
 });

@@ -1,0 +1,292 @@
+// What a person does to a computer's screen while the view drives it, as the station takes it
+// (`clients/packages/app/src/components/remote-screen/screenStreamInput.ts`; the station's `helperInput`,
+// `systems/station/src/mesh/screens.ts`): one event a frame, its place as fractions of the picture. The latest move and
+// the wheel summed wait for the next frame (`InputFrame`); a press, a key or text sends what waits first, so it lands
+// where the last move left the pointer. A device of the computer (`android:…`, `simulator:…`) takes another form of
+// it (the station's `deviceInput`, each event's kind in `t`): one finger, its moves only while it is down, keys with
+// their modifiers as bits, text as `t: "text"`. A paste of text goes onto the computer's clipboard and is pasted
+// there where its listing carries text (`screenClipboard.ts`); else it is typed.
+
+import "comma_mesh"
+import "json"
+import "ui"
+
+///|
+/// Where a point of a box (`x`, `y` in its own terms, `w` × `h`) is in the picture it shows fitted whole
+/// (`pictureFraction`): fractions of the picture inside its letterbox, held to its edges; (0, 0) while either has no size.
+pub fn picture_fraction(x : Double, y : Double, w : Double, h : Double, pw : Int, ph : Int) -> (Double, Double) {
+  if !(pw > 0 && ph > 0 && w > 0.0 && h > 0.0) {
+    return (0.0, 0.0)
+  }
+  let pw = pw.to_double()
+  let ph = ph.to_double()
+  let scale = if w / pw < h / ph { w / pw } else { h / ph }
+  let sw = pw * scale
+  let sh = ph * scale
+  (clamp01((x - (w - sw) / 2.0) / sw), clamp01((y - (h - sh) / 2.0) / sh))
+}
+
+fn clamp01(v : Double) -> Double {
+  if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+///|
+/// Whether a screen is a device of the computer (`isDeviceTarget`), driven by the station's `deviceInput`.
+pub fn screen_is_device(screen : String) -> Bool {
+  screen.starts_with("android:") || screen.starts_with("simulator:")
+}
+
+///|
+/// The held modifiers of a key catcher's key (ui's `key_in_*` bits) as the wire names them (`modifiers`).
+pub fn screen_mods(mods : Int) -> json::Json {
+  let out : Array[json::Json] = []
+  if (mods & ui::key_in_shift) != 0 {
+    out.push(json::Json::Str("shift"))
+  }
+  if (mods & ui::key_in_ctrl) != 0 {
+    out.push(json::Json::Str("ctrl"))
+  }
+  if (mods & ui::key_in_alt) != 0 {
+    out.push(json::Json::Str("alt"))
+  }
+  if (mods & ui::key_in_meta) != 0 {
+    out.push(json::Json::Str("meta"))
+  }
+  json::Json::Array(out)
+}
+
+///|
+/// The modifiers held with the pointer or the wheel (ui's `mods_held`, a Wheel's `mods`: shift 1, ctrl 2, alt 4, cmd
+/// 8) as the wire names them.
+pub fn pointer_mods(mods : Int) -> json::Json {
+  screen_mods((if (mods & ui::mod_shift_key) != 0 { ui::key_in_shift } else { 0 }) | (if (mods & ui::mod_ctrl) != 0 { ui::key_in_ctrl } else { 0 }) | (if (mods & ui::mod_alt) != 0 { ui::key_in_alt } else { 0 }) | (if (mods & ui::mod_cmd) != 0 { ui::key_in_meta } else { 0 }))
+}
+
+///|
+/// The held modifiers of a key catcher's key as a device's `mods` (`deviceMods`): bit 0 alt, 1 ctrl, 2 meta, 3 shift.
+pub fn device_mods(mods : Int) -> Int {
+  (if (mods & ui::key_in_alt) != 0 { 1 } else { 0 }) | (if (mods & ui::key_in_ctrl) != 0 { 2 } else { 0 }) | (if (mods & ui::key_in_meta) != 0 { 4 } else { 0 }) | (if (mods & ui::key_in_shift) != 0 { 8 } else { 0 })
+}
+
+///|
+/// A device's finger went `kind` (`down`, `move`, `up`) at `at` (`useScreenTouchInput`): `buttons` 1 while it is down.
+pub fn device_pointer(kind : String, at : (Double, Double)) -> json::Json {
+  json::Json::obj([("t", json::Json::Str("pointer")), ("kind", json::Json::Str(kind)), ("x", json::Json::Float(at.0)), ("y", json::Json::Float(at.1)), ("buttons", json::Json::Int(if kind == "up" { 0L } else { 1L }))])
+}
+
+///|
+/// A device's wheel turned at `at`, by `dx`, `dy` pixels.
+pub fn device_wheel(at : (Double, Double), dx : Double, dy : Double) -> json::Json {
+  json::Json::obj([("t", json::Json::Str("wheel")), ("x", json::Json::Float(at.0)), ("y", json::Json::Float(at.1)), ("dx", json::Json::Float(dx)), ("dy", json::Json::Float(dy))])
+}
+
+///|
+/// A device's key went down or up: its place (`code`), what it types (`key`), its modifiers as `device_mods` bits.
+pub fn device_key(down : Bool, key : String, code : String, mods : Int) -> json::Json {
+  json::Json::obj([("t", json::Json::Str("key")), ("kind", json::Json::Str(if down { "down" } else { "up" })), ("key", json::Json::Str(key)), ("code", json::Json::Str(code)), ("mods", json::Json::Int(device_mods(mods).to_int64()))])
+}
+
+fn at_json(kind : String, at : (Double, Double), more : Array[(String, json::Json)], mods : Int) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("type", json::Json::Str(kind)), ("x", json::Json::Float(at.0)), ("y", json::Json::Float(at.1))]
+  for p in more {
+    pairs.push(p)
+  }
+  pairs.push(("mods", pointer_mods(mods)))
+  json::Json::obj(pairs)
+}
+
+///|
+/// The pointer moved to `at`, `mods` held.
+pub fn screen_move(at : (Double, Double), mods~ : Int = 0) -> json::Json {
+  at_json("move", at, [], mods)
+}
+
+///|
+/// A button went down or up at `at`: the wire's button, 0 primary, 1 secondary, 2 middle (`wireButton`). Its
+/// `clicks` is 1: Invar's drag and buttons say no count of presses.
+pub fn screen_button(down : Bool, at : (Double, Double), button : Int, mods~ : Int = 0) -> json::Json {
+  at_json(if down { "down" } else { "up" }, at, [("button", json::Json::Int(button.to_int64())), ("clicks", json::Json::Int(1L))], mods)
+}
+
+///|
+/// The wheel turned at `at`, by `dx`, `dy` pixels.
+pub fn screen_scroll(at : (Double, Double), dx : Double, dy : Double, mods~ : Int = 0) -> json::Json {
+  at_json("scroll", at, [("dx", json::Json::Float(dx)), ("dy", json::Json::Float(dy))], mods)
+}
+
+///|
+/// A key went down or up: its place (`code`, the DOM's), what it types (`key`), the modifiers held.
+pub fn screen_key(down : Bool, key : String, code : String, mods : Int) -> json::Json {
+  json::Json::obj([("type", json::Json::Str(if down { "keydown" } else { "keyup" })), ("code", json::Json::Str(code)), ("key", json::Json::Str(key)), ("mods", screen_mods(mods))])
+}
+
+/// Room for text in one input event: the station takes at most 4096 bytes of JSON an event (`MAX_INPUT_BYTES`), less
+/// the event round it.
+let text_bytes : Int = 4000
+
+///|
+/// Text an input method composed or a paste carried, in events that each fit (`textPieces`): a character never split;
+/// a device's as `t: "text"`.
+pub fn screen_texts(text : String, device~ : Bool = false) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  let b = text.to_bytes()
+  let mut from = 0
+  while from < b.length() {
+    let mut to = if b.length() - from > text_bytes { from + text_bytes } else { b.length() }
+    // (back to a character's first byte: not 10xxxxxx)
+    while to < b.length() && to > from && (b[to].to_int() & 0xC0) == 0x80 {
+      to -= 1
+    }
+    out.push(json::Json::obj([(if device { "t" } else { "type" }, json::Json::Str("text")), ("text", json::Json::Str(b.slice(from, to).to_string()))]))
+    from = to
+  }
+  out
+}
+
+// The client's clipboard frame (`setClipboard`, kind 21): its flags (bit 0: paste it), its type (1 text), the bytes.
+let screen_set_clipboard : Int = 21
+/// The most a clipboard carries each way (`CLIP_TEXT_MAX`: text's UTF-8 bytes; `CLIP_PNG_MAX`: a picture's).
+pub let clip_text_max : Int = 1048576
+pub let clip_png_max : Int = 8388608
+
+///|
+/// The clip types a screen's listing says it carries both ways while driven (`clipboard`: `text`, `png`); none where
+/// it says none (a station from before, a device).
+pub fn listed_clip_types(listed : json::Json) -> Array[String] {
+  let out : Array[String] = []
+  match listed.get("clipboard") {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          json::Json::Str(t) if t == "text" || t == "png" => out.push(t)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// What a paste of text does (`takesPaste`, `clipFits`): onto the screen's clipboard, pasted there (its frame); typed,
+/// where the screen carries no text; or nothing, where it does and the text is over its bound (the station would refuse
+/// it, and typing a megabyte is no paste).
+#derive(Eq)
+pub enum ClipPaste {
+  ClipFrame(Bytes)
+  ClipTyped
+  ClipRefused
+}
+
+///|
+/// A paste of `text` onto a screen whose listing carries `types` (`clipboardFrame`, flags 1, type 1, its bytes).
+pub fn screen_clip_paste(text : String, types : Array[String]) -> ClipPaste {
+  let b = text.to_bytes()
+  if !types.contains("text") || b.length() == 0 {
+    return ClipPaste::ClipTyped
+  }
+  if b.length() > clip_text_max {
+    return ClipPaste::ClipRefused
+  }
+  let p = Bytes::new(2 + b.length())
+  p[0] = 1.to_byte()
+  p[1] = 1.to_byte()
+  for i in 0..<b.length() {
+    p[2 + i] = b[i]
+  }
+  ClipPaste::ClipFrame(comma_mesh::screen_frame(screen_set_clipboard, p))
+}
+
+///|
+/// What a station's clipboard frame (kind 4: its type, 1 text or 2 PNG, then the bytes) carries: (true, the text's
+/// bytes) or (false, the PNG's); None where it is none, empty, or over its type's bound (`parseStationClip`, `clipFits`:
+/// text 1 MiB, a PNG 8 MiB).
+pub fn station_clip(payload : Bytes) -> Option[(Bool, Bytes)] {
+  if payload.length() < 2 {
+    return None
+  }
+  let t = payload[0].to_int()
+  if t != 1 && t != 2 {
+    return None
+  }
+  if payload.length() - 1 > (if t == 1 { clip_text_max } else { clip_png_max }) {
+    return None
+  }
+  Some((t == 1, payload.slice(1, payload.length())))
+}
+
+///|
+/// Frames and bits a second over `ms` (`streamRate`): `frames` and `bytes` counted between two readings; None where no
+/// time went.
+pub fn screen_rate(frames : Int, bytes : Int64, ms : Double) -> Option[(Double, Double)] {
+  if !(ms > 0.0) {
+    return None
+  }
+  let s = ms / 1000.0
+  Some((frames.to_double() / s, bytes.to_double() * 8.0 / s))
+}
+
+///|
+/// What waits for the next frame (`InputFrame`): the latest move, and the wheel summed. `later(f)` runs `f` with the
+/// next frame (ui::after_frame in the app). A device's go as its finger's move (only while it is down: its caller's
+/// say) and its wheel.
+pub struct InputFrame {
+  send : (json::Json) -> Unit
+  later : (() -> Unit) -> Unit
+  device : Bool
+  mut move_at : Option[(Double, Double, Int)]
+  mut wheel : Option[((Double, Double), Double, Double, Int)]
+  mut waits : Bool
+}
+
+pub fn InputFrame::new(send : (json::Json) -> Unit, later~ : (() -> Unit) -> Unit = ui::after_frame, device~ : Bool = false) -> InputFrame {
+  InputFrame::{ send, later, device, move_at: None, wheel: None, waits: false }
+}
+
+fn InputFrame::soon(self : InputFrame) -> Unit {
+  if !self.waits {
+    self.waits = true
+    (self.later)(fn() { self.now() })
+  }
+}
+
+///|
+/// The pointer moved: this goes with the next frame, over any move before it.
+pub fn InputFrame::moved(self : InputFrame, at : (Double, Double), mods~ : Int = 0) -> Unit {
+  self.move_at = Some((at.0, at.1, mods))
+  self.soon()
+}
+
+///|
+/// The wheel turned: its travel added to what waits, at this point.
+pub fn InputFrame::wheeled(self : InputFrame, at : (Double, Double), dx : Double, dy : Double, mods~ : Int = 0) -> Unit {
+  self.wheel = match self.wheel {
+    Some((_, x0, y0, _)) => Some((at, x0 + dx, y0 + dy, mods))
+    None => Some((at, dx, dy, mods))
+  }
+  self.soon()
+}
+
+///|
+/// Sends what waits now: before a press, a key or text, and as the frame it waited for comes.
+pub fn InputFrame::now(self : InputFrame) -> Unit {
+  self.waits = false
+  match self.move_at {
+    Some((x, y, mods)) => (self.send)(if self.device { device_pointer("move", (x, y)) } else { screen_move((x, y), mods~) })
+    None => ()
+  }
+  self.move_at = None
+  match self.wheel {
+    Some((at, dx, dy, mods)) if dx != 0.0 || dy != 0.0 => (self.send)(if self.device { device_wheel(at, dx, dy) } else { screen_scroll(at, dx, dy, mods~) })
+    _ => ()
+  }
+  self.wheel = None
+}
+
+///|
+/// Drops what waits (the view it was for ended, or it watches now).
+pub fn InputFrame::drop(self : InputFrame) -> Unit {
+  self.move_at = None
+  self.wheel = None
+}

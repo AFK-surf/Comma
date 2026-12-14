@@ -1,0 +1,411 @@
+// The phone passkey requests of the app's browser tabs, as the Electron app's `browser-sidebar/passkeys.ts`
+// (`BrowserTabPasskeys`, #7555) answers them: one request at a time in a tab, checked against the tab's own origin
+// and refused while the tab cannot show a dialog; the dialog's prompt kept per tab; the outcome handed back only to the
+// document that asked. Closing the dialog, a new document, the tab closing, and the app letting go of every tab (sign
+// out, another workspace, the window closing: `close_all`) each end the tab's request at once, its tunnel closed and its
+// keys wiped. Without IO: the host carries `take`'s steps (one Bluetooth scan for every tab, each tab's tunnel) and
+// hands back what happened, the clock through `tick`.
+
+import "comma_app"
+import "comma_protocol"
+import "json"
+
+///|
+/// What a page's request ends with (passkeys.ts `Outcome`): the credential's JSON, or the DOMException's name and
+/// message; `Native`: options a browser leaves to its own call (a buffer that is no `BufferSource`).
+#derive(Eq)
+pub enum PasskeyOutcome {
+  Credential(String)
+  Error(String, String)
+  Native
+}
+
+///|
+/// The outcome as the page's broker takes it: `{"credential": …}`, `{"error": {"message", "name"}}`, `{"native": true}`.
+pub fn passkey_outcome_json(o : PasskeyOutcome) -> String {
+  match o {
+    PasskeyOutcome::Credential(c) => "{\"credential\":" + c + "}"
+    PasskeyOutcome::Error(name, message) => comma_protocol::encode(comma_protocol::jobj([("error", comma_protocol::jobj([("message", comma_protocol::jstr(message)), ("name", comma_protocol::jstr(name))]))]))
+    PasskeyOutcome::Native => "{\"native\":true}"
+  }
+}
+
+///|
+/// An outcome to hand to the page of `tab`: the document and the request id it asked with.
+#derive(Eq)
+pub struct PasskeySettled {
+  pub tab : Int
+  pub document : String
+  pub id : Int
+  pub outcome : PasskeyOutcome
+}
+
+struct TabAsk {
+  document : String
+  id : Int
+  security_key : Bool
+  run : CableRun
+}
+
+struct TabPasskeys {
+  tab : Int
+  mut ask : Option[TabAsk]
+  mut prompt : Option[comma_app::BrowserPasskeyPrompt]
+}
+
+///|
+/// Every tab's requests.
+pub struct BrowserPasskeys {
+  tabs : Array[TabPasskeys]
+  keys : () -> CableKeys
+  can_look_up : Bool
+  tunnel_origin : String
+  mut now : Int64
+  mut scanning : Bool
+  mut rev : Int
+  out : Array[(Int, CableDo)]
+  settled : Array[PasskeySettled]
+  log : Array[String]
+}
+
+///|
+/// No request yet. `keys` makes a request's keys (random on a device); `can_look_up` whether the host can ask the
+/// system's proxy; `tunnel_origin` replaces the tunnel server (tests).
+pub fn BrowserPasskeys::new(keys : () -> CableKeys, can_look_up~ : Bool = true, tunnel_origin~ : String = "") -> BrowserPasskeys {
+  BrowserPasskeys::{ tabs: [], keys, can_look_up, tunnel_origin, now: 0L, scanning: false, rev: 0, out: [], settled: [], log: [] }
+}
+
+fn BrowserPasskeys::tab(self : BrowserPasskeys, tab : Int) -> TabPasskeys {
+  for t in self.tabs {
+    if t.tab == tab {
+      return t
+    }
+  }
+  let t = TabPasskeys::{ tab, ask: None, prompt: None }
+  self.tabs.push(t)
+  t
+}
+
+fn BrowserPasskeys::run_of(self : BrowserPasskeys, tab : Int) -> Option[CableRun] {
+  for t in self.tabs {
+    if t.tab == tab {
+      return match t.ask {
+        Some(a) => Some(a.run)
+        None => None
+      }
+    }
+  }
+  None
+}
+
+///|
+/// A page's request: the document that asked (`document`, its request `id`), the origin it said (`asked_origin`) and
+/// the tab's top document's origin now (`page_origin`), its options (`raw`: `{"kind", "options"}`), whether the page
+/// also takes a security key, and whether the tab can show a dialog now (`can_prompt`: shown, not closing).
+pub fn BrowserPasskeys::ask(self : BrowserPasskeys, tab : Int, document : String, id : Int, asked_origin : String, page_origin : String, raw : String, security_key : Bool, can_prompt : Bool) -> Unit {
+  let t = self.tab(tab)
+  let settle = fn(o : PasskeyOutcome) { self.settled.push(PasskeySettled::{ tab, document, id, outcome: o }) }
+  if t.ask is Some(_) {
+    return settle(PasskeyOutcome::Error("NotAllowedError", "A request is already pending."))
+  }
+  let parsed = cable_request(raw)
+  let why = match parsed {
+    CableAsk::Invalid(fields) => "invalid options (" + fields + ")"
+    _ if page_origin == "" || page_origin != asked_origin => "the page changed"
+    _ if !can_prompt => "the tab is in the background"
+    _ => ""
+  }
+  if why != "" {
+    self.log.push("[browser-passkeys] refused a request: " + why)
+    return settle(PasskeyOutcome::Error("NotAllowedError", "The request was not allowed."))
+  }
+  let req = match parsed {
+    CableAsk::Ask(r) => r
+    _ => return settle(PasskeyOutcome::Native)
+  }
+  match CableRun::new(page_origin, req, (self.keys)(), self.now, can_look_up=self.can_look_up, tunnel_origin=self.tunnel_origin) {
+    Ok(run) => {
+      t.ask = Some(TabAsk::{ document, id, security_key, run })
+      self.pump()
+    }
+    Err(r) => settle(PasskeyOutcome::Error(r.name, r.message))
+  }
+}
+
+///|
+/// The page cancelled its request (`AbortSignal`).
+pub fn BrowserPasskeys::page_cancelled(self : BrowserPasskeys, tab : Int, document : String, id : Int) -> Unit {
+  match self.tab(tab).ask {
+    Some(a) if a.document == document && a.id == id => {
+      a.run.cancel("The page cancelled the request.")
+      self.pump()
+    }
+    _ => ()
+  }
+}
+
+///|
+/// The person closed the dialog: the request ends as a browser ends it (or a failure's dialog goes).
+pub fn BrowserPasskeys::dismiss(self : BrowserPasskeys, tab : Int) -> Unit {
+  let t = self.tab(tab)
+  match t.ask {
+    Some(a) => a.run.cancel("The user cancelled the request.")
+    None => {
+      t.prompt = None
+      self.rev = self.rev + 1
+    }
+  }
+  self.pump()
+}
+
+///|
+/// A new top-level document committed in the tab: the old one's request ends, and its outcome is never handed over.
+pub fn BrowserPasskeys::document_changed(self : BrowserPasskeys, tab : Int) -> Unit {
+  self.drop_tab(tab, "The page changed.", false)
+}
+
+///|
+/// The tab closed.
+pub fn BrowserPasskeys::close_tab(self : BrowserPasskeys, tab : Int) -> Unit {
+  self.drop_tab(tab, "The tab closed.", true)
+}
+
+///|
+/// Every tab let go of (sign out, another workspace, the window closing): every request ends, none handed over.
+pub fn BrowserPasskeys::close_all(self : BrowserPasskeys) -> Unit {
+  let ids = self.tabs.copy()
+  for t in ids {
+    self.drop_tab(t.tab, "The tab closed.", true)
+  }
+}
+
+fn BrowserPasskeys::drop_tab(self : BrowserPasskeys, tab : Int, why : String, forget : Bool) -> Unit {
+  let t = self.tab(tab)
+  match t.ask {
+    Some(a) => {
+      a.run.cancel(why)
+      self.carry(tab, a.run)
+    }
+    None => ()
+  }
+  t.ask = None
+  t.prompt = None
+  if forget {
+    for i in 0..<self.tabs.length() {
+      if self.tabs[i].tab == tab {
+        let _ = self.tabs.remove(i)
+        break
+      }
+    }
+  }
+  self.rev = self.rev + 1
+  self.pump()
+}
+
+///|
+/// An advert heard by the scan: every scanning request tries it.
+pub fn BrowserPasskeys::advert(self : BrowserPasskeys, data : Bytes) -> Unit {
+  for t in self.tabs {
+    match t.ask {
+      Some(a) => a.run.advert(data)
+      None => ()
+    }
+  }
+  self.pump()
+}
+
+///|
+/// Bluetooth's state.
+pub fn BrowserPasskeys::bluetooth(self : BrowserPasskeys, state : comma_app::BrowserPasskeyBluetooth) -> Unit {
+  for t in self.tabs {
+    match t.ask {
+      Some(a) => a.run.bluetooth(state)
+      None => ()
+    }
+  }
+  self.pump()
+}
+
+///|
+/// What the host saw of `tab`'s tunnel (as `CableRun`'s methods of the same names say).
+pub fn BrowserPasskeys::looked_up(self : BrowserPasskeys, tab : Int, answer : Option[String]) -> Unit {
+  self.on(tab, fn(r) { r.looked_up(answer) })
+}
+
+///|
+pub fn BrowserPasskeys::proxy_failed(self : BrowserPasskeys, tab : Int, answered : Bool, reason : String) -> Unit {
+  self.on(tab, fn(r) { r.proxy_failed(answered, reason) })
+}
+
+///|
+pub fn BrowserPasskeys::open_failed(self : BrowserPasskeys, tab : Int, reason : String) -> Unit {
+  self.on(tab, fn(r) { r.open_failed(reason) })
+}
+
+///|
+pub fn BrowserPasskeys::opened(self : BrowserPasskeys, tab : Int, protocol : String) -> Unit {
+  self.on(tab, fn(r) { r.opened(protocol) })
+}
+
+///|
+pub fn BrowserPasskeys::message(self : BrowserPasskeys, tab : Int, data : Bytes) -> Unit {
+  self.on(tab, fn(r) { r.message(data) })
+}
+
+///|
+pub fn BrowserPasskeys::text(self : BrowserPasskeys, tab : Int) -> Unit {
+  self.on(tab, fn(r) { r.text() })
+}
+
+///|
+pub fn BrowserPasskeys::broke(self : BrowserPasskeys, tab : Int, reason : String) -> Unit {
+  self.on(tab, fn(r) { r.broke(reason) })
+}
+
+///|
+pub fn BrowserPasskeys::closed(self : BrowserPasskeys, tab : Int) -> Unit {
+  self.on(tab, fn(r) { r.closed() })
+}
+
+fn BrowserPasskeys::on(self : BrowserPasskeys, tab : Int, f : (CableRun) -> Unit) -> Unit {
+  match self.run_of(tab) {
+    Some(r) => {
+      f(r)
+      self.pump()
+    }
+    None => ()
+  }
+}
+
+///|
+/// The clock (milliseconds).
+pub fn BrowserPasskeys::tick(self : BrowserPasskeys, now_ms : Int64) -> Unit {
+  self.now = now_ms
+  for t in self.tabs {
+    match t.ask {
+      Some(a) => a.run.tick(now_ms)
+      None => ()
+    }
+  }
+  self.pump()
+}
+
+// (a run's steps carried out: its tunnel's for its tab; the scan is one for every tab)
+fn BrowserPasskeys::carry(self : BrowserPasskeys, tab : Int, run : CableRun) -> Unit {
+  for d in run.take() {
+    match d {
+      CableDo::Scan(_) => ()
+      _ => self.out.push((tab, d))
+    }
+  }
+  for l in run.take_log() {
+    self.log.push(l)
+  }
+}
+
+fn BrowserPasskeys::pump(self : BrowserPasskeys) -> Unit {
+  let mut scan = false
+  for t in self.tabs {
+    let a = match t.ask {
+      Some(a) => a
+      None => continue
+    }
+    self.carry(t.tab, a.run)
+    let (phase, qr, bluetooth) = a.run.phase()
+    match a.run.end() {
+      None => {
+        if phase == comma_app::BrowserPasskeyPhase::Scan {
+          scan = true
+        }
+        let p = Some(comma_app::BrowserPasskeyPrompt::{ site: a.run.site(), create: a.run.req.create, phase, qr, bluetooth, security_key: a.security_key })
+        if p != t.prompt {
+          t.prompt = p
+          self.rev = self.rev + 1
+        }
+      }
+      Some(end) => {
+        t.ask = None
+        let (outcome, failed) = match end {
+          CableEnd::Credential(c) => (PasskeyOutcome::Credential(c), false)
+          CableEnd::Refused(r, f) => (PasskeyOutcome::Error(r.name, r.message), f)
+        }
+        // (a failed connection's dialog stays, saying so, until the person closes it)
+        t.prompt = if failed { Some(comma_app::BrowserPasskeyPrompt::{ site: a.run.site(), create: a.run.req.create, phase: comma_app::BrowserPasskeyPhase::Failed, qr: "", bluetooth, security_key: a.security_key }) } else { None }
+        self.rev = self.rev + 1
+        self.settled.push(PasskeySettled::{ tab: t.tab, document: a.document, id: a.id, outcome })
+      }
+    }
+  }
+  if scan != self.scanning {
+    self.scanning = scan
+    self.out.push((-1, CableDo::Scan(scan)))
+  }
+}
+
+///|
+/// What the host is to do now, taken: `(tab, step)`; the scan's steps are tab -1.
+pub fn BrowserPasskeys::take(self : BrowserPasskeys) -> Array[(Int, CableDo)] {
+  let out = self.out.copy()
+  self.out.clear()
+  out
+}
+
+///|
+/// The outcomes to hand to pages, taken.
+pub fn BrowserPasskeys::take_settled(self : BrowserPasskeys) -> Array[PasskeySettled] {
+  let out = self.settled.copy()
+  self.settled.clear()
+  out
+}
+
+///|
+/// The log lines so far, taken.
+pub fn BrowserPasskeys::take_log(self : BrowserPasskeys) -> Array[String] {
+  let out = self.log.copy()
+  self.log.clear()
+  out
+}
+
+///|
+/// The dialog `tab` shows; None none.
+pub fn BrowserPasskeys::prompt(self : BrowserPasskeys, tab : Int) -> Option[comma_app::BrowserPasskeyPrompt] {
+  for t in self.tabs {
+    if t.tab == tab {
+      return t.prompt
+    }
+  }
+  None
+}
+
+///|
+/// Changes each time a prompt does.
+pub fn BrowserPasskeys::rev(self : BrowserPasskeys) -> Int {
+  self.rev
+}
+
+///|
+/// The tabs with a request or a dialog.
+pub fn BrowserPasskeys::tabs_asking(self : BrowserPasskeys) -> Array[Int] {
+  let out : Array[Int] = []
+  for t in self.tabs {
+    out.push(t.tab)
+  }
+  out
+}
+
+///|
+/// `s` as a JSON string, for a script.
+pub fn json_quote(s : String) -> String {
+  comma_protocol::encode(comma_protocol::jstr(s))
+}
+
+///|
+/// Whether a request runs (its clock wants ticks while nothing else wakes the window).
+pub fn BrowserPasskeys::busy(self : BrowserPasskeys) -> Bool {
+  for t in self.tabs {
+    if t.ask is Some(_) {
+      return true
+    }
+  }
+  false
+}

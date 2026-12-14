@@ -1,41 +1,59 @@
 import { Dropdown } from "@comma/ui/components/dropdown";
-import { useState, type ReactNode } from "react";
+import { useContext, useState, type ReactNode } from "react";
 import { formatRelative, humanize } from "./format";
 import { messages } from "./messages";
 import { MentorSelect } from "./MentorSelect";
-import { larkTriagePaths, orgHref, projectHref } from "./navSpec";
+import { orgHref, projectHref, triagePaths } from "./navSpec";
 import {
-  defaultProbationDays,
+  docSummary,
   latestReport,
+  operatorState,
   operatorTemplates,
-  parseProbationDays,
   personLabel,
-  statusLabel,
   type OperatorBadgeData,
   type OperatorChange,
   type OperatorDoc,
+  type OperatorDocName,
   type OperatorMentor,
+  type OperatorSkills,
   type OperatorTemplate,
+  skillBody,
 } from "./operatorModel";
-import { useApi, useResource } from "./resource";
+import { ResourceCacheContext, useApi, useResource } from "./resource";
 import { spaLinkClick } from "./router";
-import { FormDialog, TextAreaField, TextField, useWrite } from "./settingsForm";
+import {
+  FieldError,
+  FormDialog,
+  TextAreaField,
+  TextField,
+  useConfirm,
+  useWrite,
+} from "./settingsForm";
 import { ErrorState, Skeleton } from "./states";
 
 const t = messages.operators;
 
-const triageProviders = new Set(["feishu", "lark", "telegram"]);
+const triageProviders = new Set(["feishu", "lark", "telegram", "slack"]);
 
 const providerLabel = (value: string) =>
   messages.project.providers[value.toLowerCase()] ?? humanize(value);
 
-type Editing = "charter" | "probation" | "graduate" | "mentor" | null;
+type Editing =
+  | "charter"
+  | "mentor"
+  | { doc: OperatorDocName }
+  | { playbook: Playbook | null }
+  | null;
+
+type Playbook = OperatorSkills["items"][number];
 
 /**
  * An AI colleague's badge on its Swarm's Overview: the head (state, the
- * lead's actions, and who looks after it: its lead, its mentor and its
- * technical mentor) and four quiet panels: role and red lines, the
- * first-month plan, chats and tools, and the work rhythm.
+ * lead's actions, who looks after it: its lead, its mentor and its technical
+ * mentor, and where it works: its chat apps, the group chats it listens in
+ * and how to ask it directly) and quiet panels: role and red lines, the
+ * first-month plan, what it remembers (for its admins), company tools with
+ * where its role's data lives, and the work rhythm.
  */
 export function OperatorBadge({
   org,
@@ -106,6 +124,7 @@ export function OperatorBadgeView({
   const paused = operator.status === "paused";
   // A colleague who left: nothing to change, its handover to read.
   const left = data.handover !== undefined;
+  const state = operatorState(operator, left);
   const channels = data.channels;
   // The chat block, unless it could not be read now: then no hint or link.
   const chats = !left && channels.status === "ok" ? channels : null;
@@ -114,20 +133,29 @@ export function OperatorBadgeView({
   const needsChat = chats !== null && !chats.day1_started && !chats.day1_ready;
   // After Day 1, with every chat connect gone or disabled.
   const chatsLost = chats !== null && chats.day1_started && chatProviders.length === 0;
-  const onSlack = chatProviders.some((p) => p.toLowerCase() === "slack");
+  const triageChat = chatProviders.some((provider) =>
+    triageProviders.has(provider.toLowerCase())
+  );
   // Group triage, with this Swarm picked: for a viewer who may open it, once
-  // a Feishu, Lark or Telegram chat is connected, or a Slack one in an
-  // organization on Slack group triage (its channels are picked there).
+  // any Slack, Feishu, Lark or Telegram chat is connected.
   const pickChatsHref =
-    canTriage &&
-    data.router_agent_id &&
-    (chatProviders.some((provider) => triageProviders.has(provider.toLowerCase())) ||
-      (onSlack && chats?.slack_group_triage === true))
-      ? `${orgHref(org, larkTriagePaths.overview)}?agent=${encodeURIComponent(data.router_agent_id)}`
+    canTriage && data.router_agent_id && triageChat
+      ? `${orgHref(org, triagePaths.overview)}?agent=${encodeURIComponent(data.router_agent_id)}`
       : null;
-  // What Slack does, only when the organization is known not to be on Slack
-  // group triage yet; unread says nothing.
-  const slackNotYet = onSlack && chats?.slack_group_triage === false;
+  // The one step that gets it working, shown as the page's primary action:
+  // connect a chat app, then choose the group chats it listens in.
+  const nextStep: "connect" | "listen" | null =
+    chats === null
+      ? null
+      : (needsChat && chatProviders.length === 0) || chatsLost
+        ? admin
+          ? "connect"
+          : null
+        : pickChatsHref &&
+            data.listening.status === "ok" &&
+            data.listening.listening_count === 0
+          ? "listen"
+          : null;
 
   return (
     <div className="bft-operator">
@@ -135,28 +163,15 @@ export function OperatorBadgeView({
         <div className="bft-operator-head-row">
           <div className="bft-operator-head-main">
             <span className="bft-tag">{t.badgeLabel}</span>
-            <span className="bft-status" data-tone={paused || left ? "warn" : "ok"}>
-              {statusLabel(operator, left)}
+            <span
+              className="bft-status"
+              data-tone={state === "working" ? "ok" : "warn"}
+            >
+              {t.status[state]}
             </span>
           </div>
           {admin && !left ? (
             <div className="bft-page-actions">
-              {operator.probation_ends_at !== null ? (
-                <button
-                  className="bft-btn bft-btn-primary"
-                  onClick={() => setEditing("graduate")}
-                  type="button"
-                >
-                  {t.graduate}
-                </button>
-              ) : null}
-              <button
-                className="bft-btn"
-                onClick={() => setEditing("probation")}
-                type="button"
-              >
-                {t.adjustProbation}
-              </button>
               <button
                 className="bft-btn"
                 disabled={pauseWrite.busy}
@@ -186,17 +201,19 @@ export function OperatorBadgeView({
           onEditMentor={() => setEditing("mentor")}
           stillfailHref={href("/stillfail")}
         />
+        {left ? null : (
+          <OperatorWork
+            admin={admin}
+            channels={channels}
+            connectionsHref={href("/connections")}
+            listening={data.listening}
+            nextStep={nextStep}
+            paused={paused}
+            pickChatsHref={pickChatsHref}
+            triageChat={triageChat}
+          />
+        )}
       </section>
-      {needsChat || chatsLost ? (
-        <output className="bft-notice">
-          <span>
-            {needsChat ? t.imNotice : t.chatsLostNotice}{" "}
-            <a className="bft-link" href={href("/connections")} onClick={spaLinkClick}>
-              {t.imNoticeLink}
-            </a>
-          </span>
-        </output>
-      ) : null}
       {chats?.missing_group_messages ? (
         <output className="bft-notice">
           <span>
@@ -229,15 +246,26 @@ export function OperatorBadgeView({
         <section aria-labelledby="bft-operator-plan" className="bft-panel">
           <div className="bft-panel-header">
             <h2 id="bft-operator-plan">{t.planTitle}</h2>
-            {data.router_agent_id ? (
-              <a
-                className="bft-link bft-panel-link"
-                href={href(`/agents/${encodeURIComponent(data.router_agent_id)}`)}
-                onClick={spaLinkClick}
-              >
-                {t.planOpen}
-              </a>
-            ) : null}
+            <span className="bft-panel-links">
+              {admin && !left && editable(data.plan) ? (
+                <button
+                  className="bft-link bft-panel-link"
+                  onClick={() => setEditing({ doc: "plan" })}
+                  type="button"
+                >
+                  {t.planEdit}
+                </button>
+              ) : null}
+              {data.router_agent_id ? (
+                <a
+                  className="bft-link bft-panel-link"
+                  href={href(`/agents/${encodeURIComponent(data.router_agent_id)}`)}
+                  onClick={spaLinkClick}
+                >
+                  {t.planOpen}
+                </a>
+              ) : null}
+            </span>
           </div>
           <div className="bft-panel-body">
             {data.plan.status === "ready" ? (
@@ -254,61 +282,15 @@ export function OperatorBadgeView({
             )}
           </div>
         </section>
-        <section aria-labelledby="bft-operator-access" className="bft-panel">
-          <div className="bft-panel-header">
-            <h2 id="bft-operator-access">{t.accessTitle}</h2>
-            <a
-              className="bft-link bft-panel-link"
-              href={href("/connections")}
-              onClick={spaLinkClick}
-            >
-              {t.manageConnections}
-            </a>
-            <a
-              className="bft-link bft-panel-link"
-              href={href("/plugins")}
-              onClick={spaLinkClick}
-            >
-              {t.managePlugins}
-            </a>
-            {pickChatsHref ? (
-              <a
-                className="bft-link bft-panel-link"
-                href={pickChatsHref}
-                onClick={spaLinkClick}
-              >
-                {t.pickListenedChats}
-              </a>
-            ) : null}
-          </div>
-          {slackNotYet ? (
-            <p className="bft-quiet bft-panel-body">{t.slackListening}</p>
-          ) : null}
-          <dl className="bft-kv bft-panel-body">
-            <div>
-              <dt>{t.accessChannels}</dt>
-              <dd>
-                {channels.status === "unavailable"
-                  ? t.accessUnavailable
-                  : channels.chat_providers.length === 0
-                    ? t.accessNoChannels
-                    : channels.chat_providers.map(providerLabel).join(", ")}
-              </dd>
-            </div>
-            <div>
-              <dt>{t.accessPlugins}</dt>
-              <dd>
-                {data.plugins.status === "unavailable"
-                  ? t.accessUnavailable
-                  : data.plugins.enabled.length === 0
-                    ? t.accessNoPlugins
-                    : data.plugins.enabled
-                        .map((plugin) => plugin.name ?? plugin.plugin_id)
-                        .join(", ")}
-              </dd>
-            </div>
-          </dl>
-        </section>
+        {!left && data.brain ? (
+          <BrainPanel
+            brain={data.brain}
+            canEdit={admin}
+            onEditDoc={(doc) => setEditing({ doc })}
+            onPlaybook={(playbook) => setEditing({ playbook })}
+          />
+        ) : null}
+        <OperatorTools admin={admin && !left} href={href} plugins={data.plugins} />
         <section aria-labelledby="bft-operator-rhythm" className="bft-panel">
           <div className="bft-panel-header">
             <h2 id="bft-operator-rhythm">{t.rhythmTitle}</h2>
@@ -365,25 +347,6 @@ export function OperatorBadgeView({
           org={org}
           project={project}
         />
-      ) : editing === "probation" ? (
-        <ProbationDialog
-          days={operator.probation_days}
-          onClose={() => setEditing(null)}
-          onSaved={onChanged}
-          org={org}
-          project={project}
-        />
-      ) : editing === "graduate" ? (
-        <ChangeDialog
-          change={{ graduate: true }}
-          description={t.graduateBody}
-          onClose={() => setEditing(null)}
-          onSaved={onChanged}
-          org={org}
-          project={project}
-          submitLabel={t.graduate}
-          title={t.graduateTitle}
-        />
       ) : editing === "mentor" ? (
         <MentorDialog
           current={data.mentor?.person ?? null}
@@ -393,8 +356,713 @@ export function OperatorBadgeView({
           org={org}
           project={project}
         />
+      ) : editing !== null && "doc" in editing ? (
+        <DocDialog
+          doc={editing.doc}
+          initial={
+            editing.doc === "plan"
+              ? data.plan
+              : (data.brain?.[editing.doc] ?? { status: "unavailable" })
+          }
+          onClose={() => setEditing(null)}
+          onSaved={onChanged}
+          org={org}
+          project={project}
+        />
+      ) : editing !== null && "playbook" in editing ? (
+        <PlaybookDialog
+          onClose={() => setEditing(null)}
+          onSaved={onChanged}
+          org={org}
+          playbook={editing.playbook}
+          project={project}
+        />
       ) : null}
     </div>
+  );
+}
+
+/**
+ * A document an admin may correct: read whole and naming the version it is
+ * (a revision; for one not written yet, none or its starting text's).
+ */
+const editable = (doc: OperatorDoc | undefined): boolean =>
+  doc !== undefined &&
+  !doc.truncated &&
+  ((doc.status === "ready" &&
+    typeof doc.revision === "string" &&
+    doc.revision !== "") ||
+    (doc.status === "pending" && doc.revision !== undefined));
+
+const docTitle = (doc: OperatorDocName) =>
+  doc === "plan"
+    ? t.planEditTitle
+    : doc === "memory"
+      ? t.handoverMemory
+      : t.handoverPeople;
+
+const docBody = (doc: OperatorDocName) =>
+  doc === "plan"
+    ? t.planEditBody
+    : doc === "memory"
+      ? t.memoryEditBody
+      : t.peopleEditBody;
+
+/**
+ * The company tools: where its role's real data lives, each connected or
+ * not (an admin goes to that plugin's page to connect it), then the other
+ * tools it has on. A read that failed says so, never "none".
+ */
+function OperatorTools({
+  plugins,
+  admin,
+  href,
+}: {
+  plugins: OperatorBadgeData["plugins"];
+  admin: boolean;
+  href: (path?: string) => string;
+}) {
+  const recommended = plugins.status === "ok" ? plugins.recommended : [];
+  const ids = new Set(recommended.map((plugin) => plugin.plugin_id));
+  const others = plugins.enabled.filter((plugin) => !ids.has(plugin.plugin_id));
+  const missing = recommended.filter(
+    (plugin) => sourceState(plugin) === "needs_setup"
+  ).length;
+  return (
+    <section aria-labelledby="bft-operator-tools" className="bft-panel">
+      <div className="bft-panel-header">
+        <h2 id="bft-operator-tools">{t.toolsTitle}</h2>
+        <a
+          className="bft-link bft-panel-link"
+          href={href("/plugins")}
+          onClick={spaLinkClick}
+        >
+          {t.managePlugins}
+        </a>
+      </div>
+      <div className="bft-panel-body bft-operator-tools-body">
+        {plugins.status === "unavailable" ? (
+          <p className="bft-quiet bft-quiet-inline">{t.accessUnavailable}</p>
+        ) : recommended.length === 0 ? (
+          plugins.enabled.length === 0 ? (
+            <p className="bft-quiet bft-quiet-inline">{t.accessNoPlugins}</p>
+          ) : (
+            <p className="bft-operator-text">
+              {plugins.enabled
+                .map((plugin) => plugin.name ?? plugin.plugin_id)
+                .join(", ")}
+            </p>
+          )
+        ) : (
+          <>
+            <h3 className="bft-field-label">{t.toolsRecommendedTitle}</h3>
+            <p className="bft-quiet bft-quiet-inline">
+              {missing > 0 ? t.toolsMissing(missing) : t.toolsHint}
+            </p>
+            <ul className="bft-list bft-operator-tools">
+              {recommended.map((plugin) => (
+                <SourceRow
+                  admin={admin}
+                  href={href(`/plugins/${encodeURIComponent(plugin.plugin_id)}`)}
+                  key={plugin.plugin_id}
+                  plugin={plugin}
+                />
+              ))}
+            </ul>
+            {others.length > 0 ? (
+              <p className="bft-quiet bft-quiet-inline">
+                {t.toolsAlso}
+                {t.sentenceGap}
+                {others
+                  .map((plugin) => plugin.name ?? plugin.plugin_id)
+                  .join(t.listSeparator)}
+              </p>
+            ) : null}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
+type Source = OperatorBadgeData["plugins"]["recommended"][number];
+
+/**
+ * An older server says only whether it is enabled: that is no proof of a
+ * connected account, so it shows as enabled, never as connected.
+ */
+const sourceState = (plugin: Source) =>
+  plugin.state ?? (plugin.enabled ? "enabled" : "off");
+
+/**
+ * One data source: connected (a green dot), enabled but its account still
+ * to connect, kept by Composio (enabled, checked on its plugin page), or
+ * off. An admin goes to its plugin page for anything but connected.
+ */
+function SourceRow({
+  plugin,
+  admin,
+  href,
+}: {
+  plugin: Source;
+  admin: boolean;
+  href: string;
+}) {
+  const state = sourceState(plugin);
+  const note =
+    state === "needs_setup"
+      ? t.toolNeedsSetup
+      : state === "external"
+        ? t.toolExternal
+        : state === "enabled"
+          ? t.toolEnabled
+          : state === "off"
+            ? t.toolOff
+            : null;
+  return (
+    <li className="bft-setting-row">
+      <span className="bft-setting-row-main">
+        <span className="bft-truncate" title={plugin.description ?? undefined}>
+          {plugin.name ?? plugin.plugin_id}
+        </span>
+        {note ? <span className="bft-setting-row-sub">{note}</span> : null}
+      </span>
+      {state === "connected" ? (
+        <span className="bft-status" data-tone="ok">
+          {t.toolOn}
+        </span>
+      ) : admin ? (
+        <a className="bft-btn bft-btn-sm" href={href} onClick={spaLinkClick}>
+          {state === "needs_setup"
+            ? t.toolConnect
+            : state === "off"
+              ? t.toolEnable
+              : t.toolManage}
+        </a>
+      ) : null}
+    </li>
+  );
+}
+
+/**
+ * What a colleague at work remembers, for its admins, in three hairline
+ * columns: its corrections and team habits, who owns what, and its
+ * playbooks. Each says how much it holds and its newest entry; the text
+ * opens in a dialog, never on the page.
+ */
+function BrainPanel({
+  brain,
+  canEdit,
+  onEditDoc,
+  onPlaybook,
+}: {
+  brain: NonNullable<OperatorBadgeData["brain"]>;
+  canEdit: boolean;
+  onEditDoc: (doc: "memory" | "people") => void;
+  onPlaybook: (playbook: Playbook | null) => void;
+}) {
+  return (
+    <section
+      aria-labelledby="bft-operator-brain"
+      className="bft-panel bft-operator-brain"
+    >
+      <div className="bft-panel-header">
+        <h2 id="bft-operator-brain">{t.brainTitle}</h2>
+      </div>
+      {brain.status === "forbidden" ? (
+        <p className="bft-quiet bft-panel-body">{t.brainForbidden}</p>
+      ) : (
+        <>
+          <p className="bft-quiet bft-operator-brain-intro">{t.brainBody}</p>
+          <dl className="bft-operator-people bft-operator-brain-cols">
+            <BrainDoc
+              canEdit={canEdit}
+              doc={brain.memory}
+              emptyNote={t.memoryEmptyNote}
+              label={t.handoverMemory}
+              onOpen={() => onEditDoc("memory")}
+            />
+            <BrainDoc
+              canEdit={canEdit}
+              doc={brain.people}
+              emptyNote={t.peopleEmptyNote}
+              label={t.handoverPeople}
+              onOpen={() => onEditDoc("people")}
+            />
+            <Playbooks
+              canEdit={canEdit}
+              onPlaybook={onPlaybook}
+              skills={brain.skills}
+            />
+          </dl>
+        </>
+      )}
+    </section>
+  );
+}
+
+function BrainDoc({
+  label,
+  doc,
+  emptyNote,
+  canEdit,
+  onOpen,
+}: {
+  label: string;
+  doc: OperatorDoc | undefined;
+  emptyNote: string;
+  canEdit: boolean;
+  onOpen: () => void;
+}) {
+  const read = doc !== undefined && doc.status !== "unavailable";
+  const summary = docSummary(doc?.status === "ready" ? doc.content : undefined);
+  const action =
+    canEdit && editable(doc) ? (
+      <button
+        aria-label={t.docOpenLabel(label)}
+        className="bft-link bft-operator-person-action"
+        onClick={onOpen}
+        type="button"
+      >
+        {t.docOpen}
+      </button>
+    ) : null;
+  return (
+    <HeadColumn
+      action={action}
+      empty={!read || summary.count === 0}
+      label={label}
+      note={
+        !read ? (
+          t.workspaceUnavailableNote
+        ) : doc.truncated ? (
+          t.docTooLong
+        ) : summary.latest ? (
+          <span className="bft-operator-brain-latest">
+            {t.docLatest(summary.latest)}
+          </span>
+        ) : (
+          emptyNote
+        )
+      }
+      value={
+        <span className="bft-truncate">
+          {!read
+            ? t.readUnavailable
+            : summary.count === 0
+              ? t.docEmpty
+              : t.docCount(summary.count)}
+        </span>
+      }
+    />
+  );
+}
+
+function Playbooks({
+  skills,
+  canEdit,
+  onPlaybook,
+}: {
+  skills: OperatorSkills | undefined;
+  canEdit: boolean;
+  onPlaybook: (playbook: Playbook | null) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const read = skills?.status === "ok";
+  const items = read ? skills.items : [];
+  const total = read ? Math.max(skills.total ?? items.length, items.length) : 0;
+  const shown = expanded ? items : items.slice(0, playbookLimit);
+  return (
+    <HeadColumn
+      action={
+        canEdit && read ? (
+          <button
+            aria-label={t.playbookAddLabel}
+            className="bft-link bft-operator-person-action"
+            onClick={() => onPlaybook(null)}
+            type="button"
+          >
+            {t.playbookAdd}
+          </button>
+        ) : null
+      }
+      empty={!read || items.length === 0}
+      label={t.playbooksLabel}
+      note={
+        !read ? (
+          t.workspaceUnavailableNote
+        ) : items.length === 0 ? (
+          t.playbooksEmptyNote
+        ) : (
+          <ul className="bft-operator-playbooks">
+            {shown.map((playbook) => (
+              <li key={playbook.skill_id}>
+                {canEdit ? (
+                  <button
+                    className="bft-link bft-truncate"
+                    onClick={() => onPlaybook(playbook)}
+                    title={playbook.description || undefined}
+                    type="button"
+                  >
+                    {playbook.name}
+                  </button>
+                ) : (
+                  <span className="bft-truncate">{playbook.name}</span>
+                )}
+              </li>
+            ))}
+            {items.length > playbookLimit ? (
+              <li>
+                <button
+                  aria-expanded={expanded}
+                  className="bft-link"
+                  onClick={() => setExpanded(!expanded)}
+                  type="button"
+                >
+                  {expanded
+                    ? t.playbooksShowLess
+                    : total > items.length
+                      ? t.playbooksShowLatest(items.length)
+                      : t.playbooksShowAll(items.length)}
+                </button>
+              </li>
+            ) : null}
+            {expanded && total > items.length ? (
+              <li className="bft-quiet">{t.playbooksListed(items.length)}</li>
+            ) : null}
+          </ul>
+        )
+      }
+      value={
+        <span className="bft-truncate">
+          {!read
+            ? t.readUnavailable
+            : total === 0
+              ? t.docEmpty
+              : t.playbookCount(total)}
+        </span>
+      }
+    />
+  );
+}
+
+const playbookLimit = 4;
+
+/**
+ * Keeps what an editor opened: a newer version of `latest` replaces it only
+ * while nothing was typed (`edited` false), so a change is always made from,
+ * and names the version of, the text the person saw.
+ */
+function useOpened<T>(latest: T, edited: boolean): T {
+  const [opened, setOpened] = useState(latest);
+  if (!edited && latest !== opened) setOpened(latest);
+  return edited ? opened : latest;
+}
+
+/**
+ * Corrects one of its documents: the whole text, saved over the version it
+ * opened from. A version that changed meanwhile is refused and says so; the
+ * draft stays to copy, and closing reads the badge again.
+ */
+function DocDialog({
+  org,
+  project,
+  doc,
+  initial,
+  onClose,
+  onSaved,
+}: {
+  org: string;
+  project: string;
+  doc: OperatorDocName;
+  initial: OperatorDoc;
+  onClose: () => void;
+  onSaved: () => unknown;
+}) {
+  const api = useApi();
+  const write = useWrite();
+  const [draft, setDraft] = useState<string | null>(null);
+  const opened = useOpened(initial, draft !== null);
+  const start = opened.content ?? "";
+  const text = draft ?? start;
+  // A version cut short, or one that could not be read, is no base to save
+  // from: the rest of the file would be lost.
+  const locked = !editable(opened);
+  return (
+    <FormDialog
+      description={docBody(doc)}
+      onClose={() => {
+        if (write.busy) return;
+        onClose();
+        // Changed since it opened: the badge reads the newer version, so the
+        // next edit starts from it.
+        if (write.code === "operator_doc_changed") void onSaved();
+      }}
+      onSubmit={() =>
+        write.run(
+          () => api.updateOperatorDoc(org, project, doc, text, opened.revision ?? null),
+          () => {
+            onClose();
+            return onSaved();
+          }
+        )
+      }
+      submitDisabled={locked || text === start}
+      title={docTitle(doc)}
+      wide
+      write={write}
+    >
+      {locked ? (
+        <p className="bft-quiet bft-quiet-inline" role="alert">
+          {opened.truncated ? t.docTooLong : t.readUnavailable}
+        </p>
+      ) : null}
+      <TextAreaField
+        disabled={write.busy || locked}
+        label={t.docLabel}
+        onChange={setDraft}
+        rows={14}
+        value={text}
+      />
+    </FormDialog>
+  );
+}
+
+/** A new playbook, or one to change or delete once its steps are read. */
+function PlaybookDialog({
+  org,
+  project,
+  playbook,
+  onClose,
+  onSaved,
+}: {
+  org: string;
+  project: string;
+  playbook: Playbook | null;
+  onClose: () => void;
+  onSaved: () => unknown;
+}) {
+  if (playbook === null) {
+    return (
+      <PlaybookForm
+        latest={newPlaybook}
+        onClose={onClose}
+        onSaved={onSaved}
+        org={org}
+        project={project}
+      />
+    );
+  }
+  return (
+    <ExistingPlaybook
+      onClose={onClose}
+      onSaved={onSaved}
+      org={org}
+      playbook={playbook}
+      project={project}
+    />
+  );
+}
+
+function ExistingPlaybook({
+  org,
+  project,
+  playbook,
+  onClose,
+  onSaved,
+}: {
+  org: string;
+  project: string;
+  playbook: Playbook;
+  onClose: () => void;
+  onSaved: () => unknown;
+}) {
+  const api = useApi();
+  const cache = useContext(ResourceCacheContext);
+  const key = `operator-playbook:${org}:${project}:${playbook.skill_id}`;
+  const [detail, retry] = useResource(key, (signal) =>
+    api.swarmSkill(org, project, playbook.skill_id, signal)
+  );
+  if (detail.state === "ready") {
+    // A cached read shows first; the form keeps what it opened once edited
+    // (`useOpened`). A write drops the cached read, so the next open reads
+    // anew.
+    return (
+      <PlaybookForm
+        id={playbook.skill_id}
+        latest={detail.data.skill}
+        onClose={onClose}
+        onSaved={() => {
+          cache?.delete(key);
+          return onSaved();
+        }}
+        org={org}
+        project={project}
+      />
+    );
+  }
+  return (
+    <FormDialog
+      description={t.playbookBody}
+      onClose={onClose}
+      onSubmit={() => undefined}
+      submitDisabled
+      title={t.playbookEditTitle}
+      wide
+      write={{
+        busy: false,
+        error: undefined,
+        code: undefined,
+        fields: {},
+        saved: false,
+      }}
+    >
+      {detail.state === "error" ? (
+        <ErrorState onRetry={retry} />
+      ) : (
+        <Skeleton height={160} />
+      )}
+    </FormDialog>
+  );
+}
+
+type PlaybookSource = {
+  name: string;
+  description: string | null;
+  content: string;
+  revision?: string | undefined;
+};
+
+const newPlaybook: PlaybookSource = { name: "", description: "", content: "" };
+
+type PlaybookFields = { name: string; description: string; steps: string };
+
+const playbookFields = (source: PlaybookSource): PlaybookFields => ({
+  name: source.name,
+  description: source.description ?? "",
+  steps: source.content ? skillBody(source.content) : "",
+});
+
+function PlaybookForm({
+  org,
+  project,
+  id,
+  latest,
+  onClose,
+  onSaved,
+}: {
+  org: string;
+  project: string;
+  /** The playbook changed; none for a new one. */
+  id?: string;
+  /** The playbook as last read; `newPlaybook` for a new one. */
+  latest: PlaybookSource;
+  onClose: () => void;
+  onSaved: () => unknown;
+}) {
+  const api = useApi();
+  const write = useWrite();
+  const confirm = useConfirm();
+  const [draft, setDraft] = useState<PlaybookFields | null>(null);
+  const opened = useOpened(latest, draft !== null);
+  const initial = playbookFields(opened);
+  const form = draft ?? initial;
+  const set = (change: Partial<PlaybookFields>) => setDraft({ ...form, ...change });
+  const [missing, setMissing] = useState<"name" | "steps" | null>(null);
+  const done = () => {
+    onClose();
+    return onSaved();
+  };
+  const changed =
+    form.name !== initial.name ||
+    form.description !== initial.description ||
+    form.steps !== initial.steps;
+  return (
+    <>
+      <FormDialog
+        description={t.playbookBody}
+        onClose={() => {
+          if (write.busy) return;
+          onClose();
+          // Changed since it opened: read it anew for the next edit.
+          if (write.code === "skill_changed") void onSaved();
+        }}
+        onSubmit={() => {
+          const blank = !form.name.trim()
+            ? "name"
+            : !form.steps.trim()
+              ? "steps"
+              : null;
+          setMissing(blank);
+          if (blank) return;
+          const text = {
+            name: form.name.trim(),
+            description: form.description.trim(),
+            instructions: form.steps.trim(),
+          };
+          write.run(
+            () =>
+              id
+                ? api.updateSkill(org, project, id, {
+                    ...text,
+                    base_revision: opened.revision ?? "",
+                  })
+                : api.createSkill(org, project, { ...text, activation: "regular" }),
+            done
+          );
+        }}
+        submitDisabled={!changed}
+        title={id ? t.playbookEditTitle : t.playbookNewTitle}
+        wide
+        write={write}
+      >
+        <TextField
+          disabled={write.busy}
+          error={missing === "name" ? t.playbookNameRequired : write.fields.name}
+          label={t.playbookName}
+          onChange={(name) => set({ name })}
+          value={form.name}
+        />
+        <TextField
+          disabled={write.busy}
+          hint={t.playbookWhenHint}
+          label={t.playbookWhen}
+          onChange={(description) => set({ description })}
+          value={form.description}
+        />
+        <TextAreaField
+          disabled={write.busy}
+          hint={t.playbookStepsHint}
+          label={t.playbookSteps}
+          onChange={(steps) => set({ steps })}
+          rows={10}
+          value={form.steps}
+        />
+        <FieldError
+          message={
+            missing === "steps" ? t.playbookStepsRequired : write.fields.instructions
+          }
+        />
+        {id ? (
+          <button
+            className="bft-link bft-link-danger bft-operator-playbook-delete"
+            disabled={write.busy}
+            onClick={() =>
+              confirm.ask({
+                title: t.playbookDeleteTitle,
+                description: t.playbookDeleteBody,
+                confirmLabel: t.playbookDelete,
+                action: () => api.deleteSkill(org, project, id).then(done),
+              })
+            }
+            type="button"
+          >
+            {t.playbookDelete}
+          </button>
+        ) : null}
+      </FormDialog>
+      {confirm.dialog}
+    </>
   );
 }
 
@@ -522,6 +1190,230 @@ function WorkspaceMentor({
       </dd>
       <dd className="bft-operator-person-note">{note}</dd>
     </div>
+  );
+}
+
+/** One column of the head's hairline rows: a label, a value and a note. */
+function HeadColumn({
+  label,
+  action,
+  value,
+  title,
+  empty = false,
+  note,
+}: {
+  label: string;
+  action?: ReactNode;
+  value: ReactNode;
+  title?: string | undefined;
+  empty?: boolean;
+  note: ReactNode;
+}) {
+  return (
+    <div className="bft-operator-person">
+      <dt>
+        {label}
+        {action}
+      </dt>
+      <dd
+        className="bft-operator-person-value"
+        {...(empty ? { "data-empty": "" } : title ? { title } : {})}
+      >
+        {value}
+      </dd>
+      <dd className="bft-operator-person-note">{note}</dd>
+    </div>
+  );
+}
+
+const chatName = (chat: OperatorBadgeData["listening"]["chats"][number]) => {
+  if (!chat.name) return t.unnamedChat;
+  return chat.provider === "slack" && !chat.name.startsWith("#")
+    ? `#${chat.name}`
+    : chat.name;
+};
+
+/**
+ * Where it works, under who looks after it, one column each: its chat apps
+ * (and Day 1, which the first one starts), the group chats it listens in, and
+ * how to ask it directly. The step still missing carries the page's primary
+ * action. A part that could not be read says so, never "none".
+ */
+function OperatorWork({
+  admin,
+  channels,
+  listening,
+  triageChat,
+  paused,
+  nextStep,
+  connectionsHref,
+  pickChatsHref,
+}: {
+  admin: boolean;
+  channels: OperatorBadgeData["channels"];
+  listening: OperatorBadgeData["listening"];
+  triageChat: boolean;
+  paused: boolean;
+  nextStep: "connect" | "listen" | null;
+  connectionsHref: string;
+  pickChatsHref: string | null;
+}) {
+  const read = channels.status === "ok";
+  const providers = read ? channels.chat_providers : [];
+  const lost = read && channels.day1_started && providers.length === 0;
+  const chatsNote = !read
+    ? t.workspaceUnavailableNote
+    : lost
+      ? t.chatsLostNote
+      : channels.day1_started
+        ? t.chatsDay1Started
+        : channels.day1_ready
+          ? t.chatsDay1Starting
+          : t.chatsDay1Waiting;
+  const primary = (step: "connect" | "listen") =>
+    nextStep === step ? "bft-btn bft-btn-sm bft-btn-primary" : "bft-btn bft-btn-sm";
+
+  const listened = listening.chats.filter((chat) => chat.listening);
+  const names = listened.map(chatName).join(t.listSeparator);
+  const providerNames = providers.map(providerLabel).join(t.listSeparator);
+  const more = listening.listening_count - listened.length;
+  const off = listening.total - listening.listening_count;
+
+  return (
+    <dl aria-label={t.workLabel} className="bft-operator-people bft-operator-work">
+      <HeadColumn
+        action={
+          admin && read && providers.length > 0 ? (
+            <a
+              className="bft-link bft-operator-person-action"
+              href={connectionsHref}
+              onClick={spaLinkClick}
+            >
+              {channels.day1_started || channels.day1_ready
+                ? t.chatsManage
+                : t.imNoticeLink}
+            </a>
+          ) : null
+        }
+        empty={providers.length === 0}
+        label={t.chatsLabel}
+        note={chatsNote}
+        title={providerNames}
+        value={
+          !read ? (
+            <span className="bft-truncate">{t.readUnavailable}</span>
+          ) : providers.length > 0 ? (
+            <span className="bft-truncate">{providerNames}</span>
+          ) : admin ? (
+            <a
+              className={primary("connect")}
+              href={connectionsHref}
+              onClick={spaLinkClick}
+            >
+              {t.chatsConnect}
+            </a>
+          ) : (
+            <span className="bft-truncate">{lost ? t.chatsLost : t.chatsNone}</span>
+          )
+        }
+      />
+      <HeadColumn
+        action={
+          pickChatsHref &&
+          listening.status === "ok" &&
+          listening.listening_count > 0 ? (
+            <a
+              className="bft-link bft-operator-person-action"
+              href={pickChatsHref}
+              onClick={spaLinkClick}
+            >
+              {t.listeningChange}
+            </a>
+          ) : null
+        }
+        empty={
+          !read || !triageChat || listening.status !== "ok" || listened.length === 0
+        }
+        label={t.listeningLabel}
+        note={
+          !read ? (
+            t.workspaceUnavailableNote
+          ) : !triageChat ? (
+            t.listeningNeedsChatNote
+          ) : listening.status !== "ok" ? (
+            t.workspaceUnavailableNote
+          ) : listening.listening_count === 0 ? (
+            <>
+              {pickChatsHref ? t.listeningNoneNote : t.listeningNoneMember}
+              {off > 0 ? `${t.sentenceGap}${t.listeningOff(off)}` : null}
+            </>
+          ) : (
+            <>
+              {paused ? t.listeningPaused : t.listeningNote}
+              {off > 0 ? `${t.sentenceGap}${t.listeningOff(off)}` : null}
+            </>
+          )
+        }
+        title={names}
+        value={
+          !read ? (
+            <span className="bft-truncate">{t.readUnavailable}</span>
+          ) : !triageChat ? (
+            <span className="bft-truncate">{t.listeningNeedsChat}</span>
+          ) : listening.status !== "ok" ? (
+            <span className="bft-truncate">{t.readUnavailable}</span>
+          ) : listening.listening_count === 0 ? (
+            pickChatsHref ? (
+              <a
+                className={primary("listen")}
+                href={pickChatsHref}
+                onClick={spaLinkClick}
+              >
+                {t.listeningChoose}
+              </a>
+            ) : (
+              <span className="bft-truncate">{t.listeningNone}</span>
+            )
+          ) : (
+            <>
+              <span className="bft-truncate">{names}</span>
+              {more > 0 ? (
+                <span className="bft-operator-person-count">
+                  {t.listeningMore(more)}
+                </span>
+              ) : null}
+              {paused ? (
+                <span className="bft-status" data-tone="warn">
+                  {t.pausedSchedule}
+                </span>
+              ) : null}
+            </>
+          )
+        }
+      />
+      <HeadColumn
+        empty={providers.length === 0}
+        label={t.askLabel}
+        note={
+          !read
+            ? t.workspaceUnavailableNote
+            : providers.length === 0
+              ? t.askNeedsChatNote
+              : providers.some((provider) => provider.toLowerCase() === "slack")
+                ? t.askSlack
+                : t.askOther
+        }
+        value={
+          <span className="bft-truncate">
+            {!read
+              ? t.readUnavailable
+              : providers.length === 0
+                ? t.listeningNeedsChat
+                : t.askValue}
+          </span>
+        }
+      />
+    </dl>
   );
 }
 
@@ -725,7 +1617,7 @@ function nextRun(ms: number | null): string {
   return t.nextRun(formatRelative(new Date(ms).toISOString()) ?? "—");
 }
 
-/** A change with no fields of its own, such as confirming the colleague. */
+/** A dialog that saves one change to the colleague's profile. */
 function ChangeDialog({
   org,
   project,
@@ -806,46 +1698,9 @@ function CharterDialog({
   );
 }
 
-function ProbationDialog({
-  org,
-  project,
-  days,
-  onClose,
-  onSaved,
-}: {
-  org: string;
-  project: string;
-  days: number;
-  onClose: () => void;
-  onSaved: () => unknown;
-}) {
-  const [text, setText] = useState(String(days));
-  const parsed = parseProbationDays(text);
-  return (
-    <ChangeDialog
-      change={{ probation_days: parsed ?? 0 }}
-      description={t.adjustProbationBody}
-      invalid={parsed === null}
-      onClose={onClose}
-      onSaved={onSaved}
-      org={org}
-      project={project}
-      title={t.adjustProbation}
-    >
-      <TextField
-        error={parsed === null ? t.errors.probation : undefined}
-        inputMode="numeric"
-        label={t.daysLabel}
-        onChange={setText}
-        value={text}
-      />
-    </ChangeDialog>
-  );
-}
-
 /**
- * Makes an existing Swarm an AI colleague: a role and its charter, with the
- * default probation. Its current lead stays its lead.
+ * Makes an existing Swarm an AI colleague: a role and its charter. Its
+ * current lead stays its lead.
  */
 export function EnableOperatorDialog({
   org,
@@ -862,11 +1717,7 @@ export function EnableOperatorDialog({
   const [charter, setCharter] = useState(t.templates.customer_support.charter);
   return (
     <ChangeDialog
-      change={{
-        role_template: template,
-        charter,
-        probation_days: defaultProbationDays,
-      }}
+      change={{ role_template: template, charter }}
       description={t.enableBody}
       invalid={!charter.trim()}
       onClose={onClose}

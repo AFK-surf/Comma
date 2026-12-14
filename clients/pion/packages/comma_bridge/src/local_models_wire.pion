@@ -149,7 +149,7 @@ fn Bridge::flush_mixed_local_sends(self : Bridge) -> Unit {
       self.analytics_local_failed(ms.req_id)
       self.restore_local_items(ms.thread, ms.local_items)
       self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-        comma_app::en_zh("Could not upload all attachments. Your local files were kept — try sending again.", "部分云端附件上传失败，已保留本地文件附件，请重试。"),
+        comma_app::msg("chat_attach_upload_partial_failed"),
         "chat_upload_failed",
         comma_app_state::NoticeTone::NoticeFailed,
       )))
@@ -269,7 +269,7 @@ pub fn Bridge::local_files_failed(self : Bridge, req_id : Int, _conv : String, r
   }
   let detail = if reason != "" { reason } else { "local_file_snapshot_failed" }
   self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-    comma_app::en_zh("Could not attach local files. Your files were kept — try sending again.", "本地文件附件发送失败，已保留附件，请重试。"),
+    comma_app::msg("chat_attach_local_failed"),
     detail,
     comma_app_state::NoticeTone::NoticeFailed,
   )))

@@ -28,6 +28,11 @@ pub struct NetApp {
   start_extra : Array[(String, String)]
   // After each step, once the signals caught up (the bridge to comma_app's model).
   mut after_step : () -> Unit
+  // A sign-in's browser came back (received, denied): the app's window to the front (`desktop.returnToApp`).
+  mut return_to_app : () -> Unit
+  // A Comma device's Bluetooth setup, where this app has a port for it on the render thread (the desktop's: comma_desktop
+  // device_setup_host.pion): true when it took the call. Else the call goes to the worker, which refuses it.
+  mut device_setup : (Int, String, String) -> Bool
 }
 
 pub fn NetApp::new(
@@ -50,6 +55,8 @@ pub fn NetApp::new(
     steps: 0,
     seen_settings: -1,
     after_step: fn() { () },
+    return_to_app: fn() { () },
+    device_setup: fn(_id : Int, _op : String, _input : String) { false },
     start_extra: [],
   }
 }
@@ -59,6 +66,23 @@ pub fn NetApp::new(
 /// import, `comma_core::LEGACY_SETTINGS_ENTRY`); given before the worker's kept entries come.
 pub fn NetApp::add_start_entry(self : NetApp, key : String, value : String) -> Unit {
   self.start_extra.push((key, value))
+}
+
+pub fn NetApp::on_return_to_app(self : NetApp, f : () -> Unit) -> Unit {
+  self.return_to_app = f
+}
+
+///|
+/// The port the core's Bluetooth setup calls (`Effect::DeviceSetup`) go to instead of the worker; each answer comes back
+/// through `device_setup_done`, never from within the call.
+pub fn NetApp::on_device_setup(self : NetApp, f : (Int, String, String) -> Bool) -> Unit {
+  self.device_setup = f
+}
+
+///|
+/// A Bluetooth setup call's answer, for the core.
+pub fn NetApp::device_setup_done(self : NetApp, id : Int, r : Result[String, String]) -> Unit {
+  self.step(comma_core::Input::DeviceSetupDone(id, r))
 }
 
 pub fn NetApp::on_step(self : NetApp, f : () -> Unit) -> Unit {
@@ -76,6 +100,7 @@ pub fn NetApp::now(self : NetApp) -> Int64 {
 pub fn NetApp::receive(self : NetApp, ev : comma_net::NetEvent) -> Unit {
   match ev {
     comma_net::NetEvent::OpenBrowser(u) => (self.open_url)(u)
+    comma_net::NetEvent::ReturnToApp => (self.return_to_app)()
     comma_net::NetEvent::Kept(entries, wall, mono) => {
       self.wall0 = wall
       self.mono0 = mono
@@ -103,7 +128,13 @@ fn NetApp::step(self : NetApp, input : comma_core::Input) -> Unit {
   self.steps = self.steps + 1
   let base = self.core.config().api_base_url
   for e in effects {
-    self.calls.send(comma_net::NetEvent::Call(comma_net::host_call(base, e)))
+    let held = match e {
+      comma_core::Effect::DeviceSetup(id, op, input) => (self.device_setup)(id, op, input)
+      _ => false
+    }
+    if !held {
+      self.calls.send(comma_net::NetEvent::Call(comma_net::host_call(base, e)))
+    }
   }
   let _ = self.signals.apply(self.core)
   if self.core.version_settings() != self.seen_settings {

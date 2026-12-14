@@ -1,0 +1,61 @@
+// A downloaded file's name as written (`download_file_name`): one too long is cut between whole characters, its start
+// and extension kept, so the system's UTF-16 name can be made of it (Windows `MultiByteToWideChar` refuses broken UTF-8
+// and the write fails).
+
+// (whether `s` is whole UTF-8: every lead byte followed by as many continuation bytes as it says)
+fn dn_whole_utf8(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    let more = if c < 0x80 { 0 } else if (c & 0xE0) == 0xC0 { 1 } else if (c & 0xF0) == 0xE0 { 2 } else if (c & 0xF8) == 0xF0 { 3 } else { -1 }
+    if more < 0 {
+      return false
+    }
+    for k in 1..<(more + 1) {
+      if i + k >= n || (s.code_unit_at(i + k) & 0xC0) != 0x80 {
+        return false
+      }
+    }
+    i = i + more + 1
+  }
+  true
+}
+
+fn dn_rep(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+test "download name: a long Chinese name is cut between characters, its start and extension kept" {
+  let sb = StringBuilder::new()
+  for _ in 0..<90 {
+    sb.write_string("测试视频")
+  }
+  let long = sb.to_string() + ".mp4"
+  debug_assert(long.length() > 200, "the name is long")
+  let n = download_file_name(long)
+  debug_assert(n.length() <= 200, "at most 200 bytes: \{n.length()}")
+  debug_assert(dn_whole_utf8(n), "whole UTF-8")
+  debug_assert(n.ends_with(".mp4"), "its extension kept")
+  debug_assert(n.starts_with("测试视频"), "its start kept")
+  // (each cut point: a name one byte longer each time never breaks a character)
+  for extra in 0..<4 {
+    let m = download_file_name(dn_rep("a", extra) + long)
+    debug_assert(m.length() <= 200 && dn_whole_utf8(m) && m.ends_with(".mp4"), "cut whole at \{extra}")
+  }
+}
+
+test "download name: short names as they were, never empty, no separators, no dot or space at the ends" {
+  debug_assert(download_file_name("测试 视频.mp4") == "测试 视频.mp4", "as it is")
+  debug_assert(download_file_name("a/b\\c:d.txt") == "a_b_c_d.txt", "separators replaced")
+  debug_assert(download_file_name(" . ") == "download", "never empty")
+  let dots = download_file_name(dn_rep(".", 10) + dn_rep("x", 250) + ".mp4")
+  debug_assert(dots.length() <= 200 && dots.ends_with(".mp4") && !dots.starts_with("."), "no dot at its start")
+  // (an extension too long to be one: the name cut as a whole, still whole UTF-8)
+  let odd = download_file_name(dn_rep("名", 10) + "." + dn_rep("长", 80))
+  debug_assert(odd.length() <= 200 && dn_whole_utf8(odd), "cut whole")
+}

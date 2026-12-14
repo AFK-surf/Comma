@@ -1,0 +1,261 @@
+// Settings › Proactive suggestions on this Mac's host (useProactivitySettingsCategory.tsx's native side:
+// AppSettingsRoute.tsx's `proactivity.*` calls and proactivity-service.ts `#snapshot`). What the page shows of the
+// sensor is said to the model whole (`SettingsAction::ProactivityLoaded`) whenever it changes; what the page asks
+// (`SettingsCmd::Proactivity`) is done here: the folder and app pickers (answers kept in this device's preferences),
+// a mute ended, the system's settings opened, the sample suggestion shown on the desktop, a ready draft opened, and
+// the default coding tool and folder of a Task run here.
+
+import "comma_app_state"
+import "comma_bridge"
+import "hostapi"
+import "signals"
+
+///|
+/// The sensor's state as the page says it (`#status`): `off` while not wanted (turned off, paused, signed out),
+/// `starting` until the sensor says hello, `error` once it ended until it starts again, else `permission_required`
+/// without Accessibility, `paused_screen_share` while the screen is shared, `running`.
+pub fn ProactivityHost::sensor_status(self : ProactivityHost) -> String {
+  let svc = self.service
+  if !svc.want_sensor() {
+    "off"
+  } else if svc.sensor_running {
+    if !self.ax_granted {
+      "permission_required"
+    } else if svc.environment.screen_sharing {
+      "paused_screen_share"
+    } else {
+      "running"
+    }
+  } else if self.sensor_closed_seen {
+    "error"
+  } else {
+    "starting"
+  }
+}
+
+// (the coding tools on this Mac as the local run reads them: none without a run scope, as `useLocalRun`'s `scope`)
+fn ProactivityHost::local_cli_view(self : ProactivityHost) -> Option[comma_app_state::ProactivityLocalCli] {
+  let st = self.local_run.state()
+  if st.run_scope.is_none() {
+    return None
+  }
+  let tools : Array[comma_app_state::ProactivityLocalTool] = []
+  for p in st.preferences {
+    tools.push(comma_app_state::ProactivityLocalTool::{ runtime: p.runtime, enabled: p.enabled, available: p.available })
+  }
+  let loaded = st.status == Some(LocalRunStatus::Ready)
+  Some(comma_app_state::ProactivityLocalCli::{
+    loaded,
+    failed: st.status == Some(LocalRunStatus::Failed),
+    tools: tools.to_imm(),
+    choice: if loaded { match st.choice { Some(c) => Some((c.runtime, c.target_dir)); None => None } } else { None },
+    forget_failed: self.local_forget_failed,
+  })
+}
+
+///|
+/// What the page shows of this Mac's suggestions now (`ProactivityRuntimeSnapshot` and the page's host-only parts).
+pub fn ProactivityHost::settings_runtime(self : ProactivityHost) -> comma_app_state::ProactivityRuntime {
+  if !self.service.supported {
+    return comma_app_state::proactivity_runtime_none
+  }
+  let now = (self.now_ms)()
+  let muted : Array[comma_app_state::ProactivityMutedApp] = []
+  for m in self.service.governance.muted_apps(now) {
+    muted.push(comma_app_state::ProactivityMutedApp::{ bundle_id: m.bundle_id, app_name: m.app_name, muted_until_ms: m.muted_until_ms })
+  }
+  let paste : Array[String] = []
+  for a in self.paste_adapters {
+    if a.verified && !paste.contains(a.app_name) {
+      paste.push(a.app_name)
+    }
+  }
+  let names : Array[(String, String)] = []
+  for a in self.paste_adapters {
+    names.push((a.bundle_id, a.app_name))
+  }
+  for n in self.picked_app_names {
+    names.push(n)
+  }
+  let (shown, limit) = self.service.governance.shown_stats(now)
+  comma_app_state::ProactivityRuntime::{
+    reported: true,
+    sensor_status: self.sensor_status(),
+    accessibility_granted: self.ax_granted,
+    paused_by_user: self.service.cfg.paused,
+    shown_today: shown,
+    daily_show_limit: limit,
+    muted: muted.to_imm(),
+    paste_apps: paste.to_imm(),
+    app_names: names.to_imm(),
+    pausing: false,
+    picking: self.settings_picking,
+    local_cli: self.local_cli_view(),
+    drafts: if self.drafts_ws != "" && self.drafts_ws == self.service.cfg.workspace_id { self.ready_drafts.to_imm() } else { [].to_imm() },
+  }
+}
+
+///|
+/// Says the page's state to `model` when it changed since it was said last.
+pub fn ProactivityHost::publish_settings(self : ProactivityHost, bridge : comma_bridge::Bridge) -> Unit {
+  let now = self.settings_runtime()
+  if self.runtime_said == Some(now) {
+    return
+  }
+  self.runtime_said = Some(now)
+  bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::ProactivityLoaded(now)))
+}
+
+///|
+/// The drafts still in memory for `workspace_id` asked again (`proactivity.listDrafts`, as the page opens); ""
+/// forgets them.
+pub fn ProactivityHost::list_drafts(self : ProactivityHost, workspace_id : String) -> Unit {
+  self.drafts_ws = workspace_id
+  self.ready_drafts = []
+  if workspace_id == "" {
+    return
+  }
+  match self.api_worker {
+    Some(w) => { let _ = w.send(ProactivityApiCmd::ListDrafts(workspace_id)) }
+    None => ()
+  }
+}
+
+///|
+/// The drafts of `workspace_id` read (`ok`): kept while that is still the workspace asked about.
+pub fn ProactivityHost::drafts_listed(self : ProactivityHost, workspace_id : String, ok : Bool, drafts : ImmArray[comma_app_state::ProactivityReadyDraft]) -> Unit {
+  if ok && workspace_id == self.drafts_ws {
+    self.ready_drafts = drafts.to_array()
+  }
+}
+
+// (a list preference changed from its value now, so an answer from a picker never undoes a change made while it was
+// open (`change`); `bridge.act` keeps it)
+fn proactivity_change_list(bridge : comma_bridge::Bridge, key : String, next : (Array[String]) -> Array[String]) -> Unit {
+  let m = bridge.model
+  let cur = comma_app_state::proactivity_list(signals::untracked(fn() { m.pref(key, "") }))
+  let updated = next(cur)
+  if updated != cur {
+    bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(key, comma_app_state::proactivity_list_text(updated)))))
+  }
+}
+
+// (the system's folder panel: `told` hears the folder picked, or nothing; the Add buttons wait meanwhile)
+fn ProactivityHost::settings_pick_folder(self : ProactivityHost, told : (Option[String]) -> Unit) -> Unit {
+  if self.settings_picking {
+    return
+  }
+  match (self.preview_ports.pick_folder)() {
+    Some(look) => {
+      self.settings_picking = true
+      self.folder_waits.push((look, fn(dir : Option[String]) {
+        self.settings_picking = false
+        told(dir)
+      }))
+    }
+    None => told(None)
+  }
+}
+
+fn ProactivityHost::local_origin(self : ProactivityHost) -> Option[LocalRunOrigin] {
+  match self.local_run.state().run_scope {
+    Some(v) => Some(LocalRunOrigin::{ workspace_id: v.run_scope.workspace_id, device_id: v.run_scope.device_id, user_id: v.run_scope.user_id, scope_epoch: v.scope_epoch })
+    None => None
+  }
+}
+
+// (the tool and folder of a Task run here kept (`LocalCliConsentDialog`'s choose): the folder asked when none is
+// known yet)
+fn ProactivityHost::save_local_choice(self : ProactivityHost, runtime : String, dir : Option[String]) -> Unit {
+  let origin = match self.local_origin() {
+    Some(o) => o
+    None => return
+  }
+  let save = fn(target : String) {
+    let rev = self.local_run.state().revision.unwrap_or(0)
+    self.local_run.save_local_cli_choice(origin, runtime, target, rev)
+  }
+  match dir {
+    Some(d) if d != "" => save(d)
+    _ => self.settings_pick_folder(fn(picked : Option[String]) {
+      match picked {
+        Some(d) => save(d)
+        None => ()
+      }
+    })
+  }
+}
+
+///|
+/// An app's mute ended now (`unmuteApp`), kept.
+pub fn ProactivityHost::unmute_app(self : ProactivityHost, bundle_id : String) -> Unit {
+  let now = (self.now_ms)()
+  if self.service.governance.unmute(bundle_id) {
+    self.apply_service_effects([ProactivityEffect::PersistGovernance(self.service.governance.persisted(now))])
+  }
+}
+
+///|
+/// Does what Settings › Proactive suggestions asked of this Mac (`desk` reads an app picked).
+pub fn ProactivityHost::settings_cmd(self : ProactivityHost, cmd : comma_app_state::ProactivityCmd, bridge : comma_bridge::Bridge, desk : Option[DeskHost]) -> Unit {
+  if !self.service.supported {
+    return
+  }
+  match cmd {
+    comma_app_state::ProactivityCmd::PickDocFolder =>
+      // (`pickAuthorizedDocFolder`: a folder Comma may read documents in, never the home folder, a system folder or
+      // one too long; kept only while suggestions still may read)
+      self.settings_pick_folder(fn(dir : Option[String]) {
+        match dir {
+          Some(d) if allowed_doc_root(d, self.home_directory) && (self.preview_ports.path_kind)(d) == "dir" =>
+            proactivity_change_list(bridge, comma_app_state::proactivity_doc_roots_pref, fn(roots : Array[String]) { comma_app_state::proactivity_with_doc_folder(roots, d) })
+          _ => ()
+        }
+      })
+    comma_app_state::ProactivityCmd::PickApp =>
+      // (`pickExcludedApp`: an application picked, its bundle id read off its Info.plist)
+      self.settings_pick_folder(fn(path : Option[String]) {
+        match (path, desk) {
+          (Some(p), Some(d)) if p.ends_with(".app") =>
+            d.read_app_bundle(p, fn(bid : String, name : String) {
+              if bid == "" {
+                return
+              }
+              self.picked_app_names.push((bid, name))
+              proactivity_change_list(bridge, comma_app_state::proactivity_blocked_apps_pref, fn(apps : Array[String]) { comma_app_state::proactivity_with_app(apps, bid) })
+            })
+          _ => ()
+        }
+      })
+    comma_app_state::ProactivityCmd::Unmute(bid) => self.unmute_app(bid)
+    // (trigger the helper's Accessibility prompt off the render thread, falling back to the Accessibility pane)
+    comma_app_state::ProactivityCmd::RequestAccessibility => self.request_accessibility()
+    comma_app_state::ProactivityCmd::TryOnDesktop(kind) => { let _ = self.preview_file_card(if kind == "image" { "image" } else { "file" }, None) }
+    comma_app_state::ProactivityCmd::OpenDraft(id) => {
+      let mut rev : Option[Int] = None
+      for d in self.ready_drafts {
+        if d.draft_id == id {
+          rev = Some(d.draft_rev)
+        }
+      }
+      self.open_draft_preview(id, rev)
+    }
+    comma_app_state::ProactivityCmd::ChooseLocalTool(runtime) => {
+      let dir = match self.local_run.state().choice { Some(c) => Some(c.target_dir); None => None }
+      self.save_local_choice(runtime, dir)
+    }
+    comma_app_state::ProactivityCmd::ChangeLocalFolder =>
+      match self.local_run.state().choice {
+        Some(c) => self.save_local_choice(c.runtime, None)
+        None => ()
+      }
+    comma_app_state::ProactivityCmd::ClearLocalChoice =>
+      match self.local_origin() {
+        Some(o) => {
+          self.local_forget_failed = false
+          self.local_run.clear_local_cli_choice(o, done=fn(a : LocalRunAnswer) { self.local_forget_failed = !a.ok })
+        }
+        None => ()
+      }
+  }
+}

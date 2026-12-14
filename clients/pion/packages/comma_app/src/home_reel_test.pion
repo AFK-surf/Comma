@@ -45,26 +45,11 @@ test "HomeReel: unit geometry and ask_about_card match Electron home-reel.css & 
   debug_assert(zh == "改到周五\n\n（关于待拍板「发版」 https://example.com/q4）", "zh ask=\{zh}")
 }
 
-// Scoped exemption for HomeReel's 1:1 Electron `0.86` scrim (`home-reel.css:17`) on unique `loc="home_reel_086_step"`.
-// Measured trigger frames (both under steady `0.86` scrim `0x08080ADBL`, NOT during reel close):
-// 1) Leaving card on forward step (`key_code_right` +133..137 ms, `g ≈ 0.45`, `holder.alpha ≈ 0.46`) sliding left
-//    across `(318..324, 228..251)` over Home's left greeting subtitle (`words_over_closing_expected`).
-// 2) Entering card on backward step (`key_code_left` +33 ms, `enter_fade ≈ 0.45`, `leaving == false`) sliding in
-//    from the left across `(116..150, 227)` (`Send reply` / `Ask Comma` chips; `words_over_known` bar = 4 on this unique `loc` only).
-// Root cause: Invar `words_over.pion:135-161` checks single-instance alpha >= 0.9 instead of cumulative Porter-Duff
-// occlusion (`1 - (1 - 0.8588) * (1 - 0.45) = 0.922 >= 0.90`). Default `loc=""` Testers are completely unaffected.
-// Remove once Invar supports cumulative alpha / modal scrim occlusion.
-let reel_scrim_leaving_registered : signals::Ref[Bool] = signals::ref_new(false)
 fn reel_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0) -> ui::Tester {
-  if !reel_scrim_leaving_registered.v {
-    reel_scrim_leaving_registered.v = true
-    ui::words_over_closing_expected([("home_reel_086_step", "Connect your calendar and work apps to s…", "")])
-    ui::words_over_known([("home_reel_086_step", 4)])
-  }
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   ui::set_pointing(None)
-  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w~, h~, theme=comma_ui::ui_theme, platform=0, loc="home_reel_086_step")
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w~, h~, theme=comma_ui::ui_theme, platform=0)
   t.run_for(600.0)
   t
 }
@@ -314,9 +299,10 @@ test "HomeReel: Task card D opens Worker sidebar beside Home when workspace cont
 }
 
 test "HomeReel: reduced-motion opens, steps, and closes cleanly" {
-  ui::set_reduced_motion(Some(true))
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = reel_page(m)
+  // (after the page: making it follows the device's preferences)
+  ui::set_reduced_motion(Some(true))
   let items = [
     reel_test_row("r-1", "First item", "Summary 1", "Original 1", "https://example.com/1"),
     reel_test_row("r-2", "Second item", "Summary 2", "Original 2", "https://example.com/2"),
@@ -705,4 +691,131 @@ test "HomeReel (#7408): Close & Refresh show white ring only on keyboard focus, 
     None => ()
   }
   t.dispose()
+}
+
+// (P-41: the side peers are the card at `opacity: 0.4` over the scrim, `home-reel.css` `.comma-ig-reel-peer`)
+fn reel_scrim_alpha(t : ui::Tester) -> Double {
+  for d in t.drawn() {
+    if d.ground == reel_scrim_color && d.w >= 1000.0 {
+      return d.alpha
+    }
+  }
+  0.0
+}
+
+// (the right peer as drawn: its title words' opacity (its card's, the words' ancestor) and ink, and the strongest card
+// shadow right of the center card, whose instances are drawn where the peer slides to)
+fn reel_peer_drawn(t : ui::Tester, title : String) -> (Double, Int64, Int64) {
+  let mut words_alpha = 0.0
+  let mut ink = 0L
+  for d in t.drawn() {
+    if d.words == title {
+      words_alpha = d.alpha
+      ink = d.ink
+    }
+  }
+  let mut shadow = 0L
+  for sh in t.drawn_shadows() {
+    if sh.0 > 1000.0 && (sh.6 & 0xFFL) > shadow {
+      shadow = sh.6 & 0xFFL
+    }
+  }
+  (words_alpha, ink, shadow)
+}
+
+test "HomeReel (P-41): side peers come and go at the card's 0.4 opacity under the scrim, never a solid dark card, and leave no later than the scrim" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = reel_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    reel_test_row("r-1", "Ship Q4 release", "Alice asked if the Q4 cut is ready.", "Can we cut Q4 tonight?", "https://example.com/q4"),
+    reel_test_row("r-2", "Approve staging budget", "Finance needs sign-off.", "Please approve the GPUs.", "https://example.com/gpu"),
+    reel_test_row("r-3", "Review API deprecation", "Partner asked for 2 weeks.", "Can we extend v1?", "https://example.com/api"),
+  ])))
+  t.run_for(400.0)
+  let peer = "Approve staging budget"
+  let ink_primary = comma_ui::colors().text_primary
+  // (the card's shadow `0 32px 80px rgb(0 0 0 / 0.5)` at most at the hovered peer's 0.55)
+  let shadow_most = (0x80L.to_double() * reel_peer_hover_opacity).round().to_int64() + 2L
+  let check = fn(at : String) {
+    let scrim = reel_scrim_alpha(t)
+    let (wa, ink, shadow) = reel_peer_drawn(t, peer)
+    debug_assert(wa <= reel_peer_hover_opacity + 0.01, "\{at}: peer drawn at most 0.55 opaque: \{wa}")
+    debug_assert(wa <= scrim + 0.001, "\{at}: peer never more opaque than the scrim under it: peer=\{wa} scrim=\{scrim}")
+    debug_assert(wa < 0.001 || ink == ink_primary, "\{at}: peer title in text-primary, not mixed toward the scrim: ink=\{ink}")
+    debug_assert(shadow <= shadow_most, "\{at}: peer shadow fades with the card: alpha byte \{shadow}")
+  }
+  // 1. Opening, frame by frame.
+  let (sx, sy, sw, sh) = t.get(view::Role::Button, label=greeting_subtitle(m)).rect
+  t.tap(sx + sw / 2.0, sy + sh / 2.0)
+  for i in 0..<40 {
+    t.run_for(16.0)
+    check("open +\{(i + 1) * 16}ms")
+  }
+  let (open_wa, _, open_shadow) = reel_peer_drawn(t, peer)
+  debug_assert((open_wa - reel_peer_opacity).abs() < 0.02, "open: peer at 0.4: \{open_wa}")
+  debug_assert(open_shadow > 0L, "open: the peer's card shadow is drawn (and so is checked)")
+  // 2. Closing (Escape), frame by frame: always under the scrim, falling, gone once the scrim's 150ms close ends.
+  t.key(ui::key_escape)
+  let mut last = open_wa
+  let mut elapsed = 0.0
+  while elapsed < reel_close_ms + 32.0 {
+    t.run_for(8.0)
+    elapsed = elapsed + 8.0
+    check("close +\{elapsed}ms")
+    let (wa, _, _) = reel_peer_drawn(t, peer)
+    debug_assert(wa <= last + 0.001, "close +\{elapsed}ms: peer only fades: \{wa} after \{last}")
+    last = wa
+    if elapsed >= reel_close_ms {
+      debug_assert(wa < 0.001, "close +\{elapsed}ms: peer gone with the scrim: \{wa}")
+    }
+  }
+  debug_assert(t.query(view::Role::Dialog, label="Decisions") is None, "reel closed")
+  t.dispose()
+}
+
+test "HomeReel (P-38, #7576): on Windows the corner controls sit under the window's own buttons, on the Mac at the corner; a press on the scrim beside the card closes" {
+  for win in [false, true] {
+    let m = comma_app_state::AppModel::new(tasks=[], platform=if win { comma_app_state::Platform::Windows } else { comma_app_state::Platform::MacOS })
+    set_locale(comma_i18n::Locale::En)
+    comma_ui::set_dark(Some(false))
+    ui::set_pointing(None)
+    let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=if win { 3 } else { 0 }, window_inset=win)
+    t.run_for(600.0)
+    let keys : Array[(Double, Double, Double, Double)] = []
+    for k in ["shell_window_minimize", "shell_window_maximize", "shell_window_close"] {
+      match t.query(view::Role::Button, label=msg(k)) {
+        Some(n) => keys.push(n.rect)
+        None => ()
+      }
+    }
+    debug_assert(keys.length() == (if win { 3 } else { 0 }), "window's own buttons drawn on Windows only: \{keys.length()}")
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([reel_test_row("r-1", "Alpha", "Summary", "Original", "https://example.com/a")])))
+    t.run_for(400.0)
+    fr_press(t, greeting_subtitle(m))
+    t.run_for(200.0)
+    let refresh = t.get(view::Role::Button, label=msg("home_review_refresh_briefing")).rect
+    let corner : Array[(Double, Double, Double, Double)] = [refresh]
+    for n in t.all(view::Role::Button, label="Close") {
+      if !keys.contains(n.rect) {
+        corner.push(n.rect)
+      }
+    }
+    debug_assert(corner.length() == 2, "reel Refresh and Close: \{corner.length()}")
+    for r in corner {
+      if win {
+        debug_assert(r.1 >= comma_app_state::window_bar_height, "Windows: reel control under the window bar: y=\{r.1}")
+        for k in keys {
+          let apart = r.0 + r.2 <= k.0 || k.0 + k.2 <= r.0 || r.1 + r.3 <= k.1 || k.1 + k.3 <= r.1
+          debug_assert(apart, "Windows: reel control at (\{r.0}, \{r.1}) clear of the window's button at (\{k.0}, \{k.1})")
+        }
+      } else {
+        debug_assert((r.1 - comma_tokens::space_xl).abs() < 0.5, "Mac: reel control at the corner's space-xl: y=\{r.1}")
+      }
+    }
+    // (#7576: a press on the scrim beside the card closes the reel)
+    t.tap(40.0, 450.0)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Dialog, label="Decisions") is None, "scrim press closes the reel (win=\{win})")
+    t.dispose()
+  }
 }

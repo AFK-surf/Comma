@@ -1,0 +1,47 @@
+// The composer's `/` on a Task's page as the Electron app has it (Composer.tsx:737-811, AiInputMenuPanel.tsx:198-206):
+// always the menu's, Tools then the workspace's skills; nothing to offer says No results, still read says Searching…,
+// never a keystroke silently ignored.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn slash_task() -> (comma_app_state::AppModel, ui::Tester) {
+  let said = fn(id : String, w : String) { comma_app_state::Message::{ id, from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said(w)] } }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), threads=[("t-q4", [said("m-a", "thread A")])])
+  let t = page(m)
+  t.run_for(300.0)
+  (m, t)
+}
+
+test "P0 `/` on a Task's page: Tools (computer and browser use) and the workspace's skills open over the composer" {
+  let (m, t) = slash_task()
+  more_fed(m, comma_app_state::MoreFeed::Skills([
+    comma_app_state::SkillRow::{ id: "computer-use", name: "Computer Use", description: "" },
+    comma_app_state::SkillRow::{ id: "browser-use", name: "Browser Use", description: "" },
+    comma_app_state::SkillRow::{ id: "agent-migration", name: "agent-migration", description: "Move an agent" },
+  ], false))
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("/")
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("chat_tool_commands_group")) && shows(t, "Computer use") && shows(t, "Browser use"), "Tools shown (old behavior: no menu): \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("chat_skill_menu_group")) && shows(t, "agent-migration"), "the skills shown: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("chat_control_commands_group")), "no Agent commands in a Task")
+  t.dispose()
+}
+
+test "P0 `/` on a Task's page with no skills yet: Searching… while read, then No results; never no menu at all" {
+  let (m, t) = slash_task()
+  more_fed(m, comma_app_state::MoreFeed::Skills([], true))
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("/")
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("ui_ai_menu_searching")), "Searching… while the skills are read (old behavior: nothing): \{joined(drawn_words(t))}")
+  more_fed(m, comma_app_state::MoreFeed::Skills([], false))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("ui_ai_menu_no_results")) && !shows(t, msg("ui_ai_menu_searching")), "No results once read empty (old behavior: nothing): \{joined(drawn_words(t))}")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(!shows(t, msg("ui_ai_menu_no_results")), "Escape closes it")
+  t.dispose()
+}

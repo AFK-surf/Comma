@@ -4,8 +4,8 @@
 //   the render thread by `FilesHost`;
 // - Byte-only drops (and Drive folder uploads) fall through to `ui::files_onto` (`hostapi::dropped_pick`), routed through
 //   `take_files_for` with the same 512 MiB chunked upload ceiling, 50-file cap, and background image fitting.
-// Every drop captures its originating `(thread, workspace)` explicitly and discards stale arrivals after workspace
-// switch or sign-out. On Drive (`comma_app::drive_takes_drops`), files still upload into the active Drive folder.
+// Every drop captures its originating thread and place (`comma_app::drop_place`) explicitly and discards stale
+// arrivals after workspace switch or sign-out (`comma_app::take_dropped`, as every drop target does). On Drive (`comma_app::drive_takes_drops`), files still upload into the active Drive folder.
 
 import "comma_app"
 import "comma_app_state"
@@ -19,9 +19,7 @@ struct DropRead {
   pick : ui::Pick
   into_drive : Bool
   thread : String
-  workspace : String
-  account : String
-  mut stale : Bool
+  place : comma_app::DropPlace
 }
 
 ///|
@@ -90,10 +88,9 @@ pub fn install_drops(root : view::View, bridge : comma_bridge::Bridge) -> DropHo
       return None
     }
     let thread = bridge.model.thread_now()
-    let workspace = signals::untracked(fn() { bridge.model.ui.workspace_id.get() })
-    let account = signals::untracked(fn() { bridge.model.account.get().email })
+    let place = if into_drive { comma_app::drop_place_in_drive(bridge.model) } else { comma_app::drop_place(bridge.model) }
     Some(fn(p : ui::Pick) {
-      h.reading.push(DropRead::{ pick: p, into_drive, thread, workspace, account, stale: false })
+      h.reading.push(DropRead::{ pick: p, into_drive, thread, place })
       ui::wake_after(30.0)
     })
   })
@@ -112,24 +109,17 @@ fn DropHost::pump(self : DropHost) -> Unit {
   if self.reading.length() == 0 {
     return
   }
-  let signed_out = !self.composing()
-  let cur_ws = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
-  let cur_acct = signals::untracked(fn() { self.bridge.model.account.get().email })
   let keep : Array[DropRead] = []
   for r in self.reading {
-    if signed_out || (r.workspace != "" && r.workspace != cur_ws) || (r.account != "" && r.account != cur_acct) {
-      r.stale = true
-    }
     match signals::untracked(fn() { r.pick.files() }) {
       None => keep.push(r)
-      Some(files) =>
-        if !r.stale {
-          let got : Array[(String, Bytes)] = []
-          for f in files {
-            got.push((f.name, f.bytes))
-          }
+      Some(files) => {
+        // (its place changed meanwhile: let go; a file the host held let go and said too large, never sent empty)
+        let got = comma_app::take_dropped(self.bridge.model, r.place, files)
+        if got.length() > 0 {
           if r.into_drive { self.take_into_drive(got) } else { self.take_for(r.thread, got) }
         }
+      }
     }
   }
   self.reading.clear()
@@ -232,5 +222,5 @@ pub fn forget_drop(pick : Int) -> Unit {
 ///|
 /// The words of a drop's hint ("" none while nothing is held over the window).
 pub fn drop_hint(holding : Bool) -> String {
-  if holding { comma_app::en_zh("Drop to attach", "松开以添加附件") } else { "" }
+  if holding { comma_app::msg("chat_drop_to_attach") } else { "" }
 }

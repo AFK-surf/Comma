@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace screen_pointer {
@@ -20,6 +21,9 @@ inline bool IsPasswordManagerBundle(std::string_view bid) {
   for (std::string_view p : {"1password", "bitwarden", "keepass", "keychainaccess", "com.apple.passwords"})
     if (std::search(bid.begin(), bid.end(), p.begin(), p.end(), eq) != bid.end()) return true;
   return false;
+}
+inline bool IsEnhancedAXAllowlistedBundle(std::string_view bid) {
+  return bid == "com.tencent.xinWeChat";
 }
 inline bool ClipRegionBounds(CGRect d, CGRect winB, CGRect *out) {
   if (!std::isfinite(d.origin.x) || !std::isfinite(d.origin.y) || !std::isfinite(d.size.width) || !std::isfinite(d.size.height) || d.size.width < 12 || d.size.height < 12 || winB.size.width <= 0 || winB.size.height <= 0) return false;
@@ -80,6 +84,9 @@ inline bool IsEditableTarget(std::string_view role, std::string_view subrole,
   }
   return selectedTextSettable;
 }
+
+inline constexpr std::string_view kInternalClipboardRestoreType = "surf.comma.proactivity.clipboard-restore";
+inline bool IsInternalClipboardRestoreType(std::string_view type) { return type == kInternalClipboardRestoreType; }
 
 inline bool IsSensitivePasteboardType(std::string_view type) {
   if (type == "org.nspasteboard.ConcealedType" ||
@@ -167,5 +174,118 @@ inline bool RefocusedSelectionSafe(bool hadSelection,
   }
   if (!hasExpectedRange) return false;
   return actualLocation == expectedLocation && actualLength == expectedLength;
+}
+
+inline bool IsAtomicLeafRole(std::string_view role) {
+  return role == "AXStaticText" || role == "AXImage" || role == "AXHeading" ||
+         role == "AXCheckBox" || role == "AXRadioButton" || role == "AXSlider" ||
+         role == "AXProgressIndicator" || role == "AXValueIndicator" ||
+         role == "AXIncrementor" || role == "AXSplitter" || role == "AXColorWell" ||
+         role == "AXBusyIndicator" || role == "AXRelevanceIndicator" ||
+         role == "AXLevelIndicator";
+}
+
+inline bool WindowBoundsMatch(CGRect a, CGRect b) {
+  return std::isfinite(a.origin.x) && std::isfinite(a.origin.y) &&
+         std::isfinite(a.size.width) && std::isfinite(a.size.height) &&
+         std::isfinite(b.origin.x) && std::isfinite(b.origin.y) &&
+         std::isfinite(b.size.width) && std::isfinite(b.size.height) &&
+         a.size.width > 1.0 && a.size.height > 1.0 &&
+         std::abs(a.origin.x - b.origin.x) <= 4.0 &&
+         std::abs(a.origin.y - b.origin.y) <= 4.0 &&
+         std::abs(a.size.width - b.size.width) <= 4.0 &&
+         std::abs(a.size.height - b.size.height) <= 4.0;
+}
+
+inline bool ComputePixelCropRect(CGRect winFrame, CGRect regionBounds,
+                                 size_t imgW, size_t imgH, CGRect *out) {
+  if (!out || imgW == 0 || imgH == 0 ||
+      !std::isfinite(winFrame.origin.x) || !std::isfinite(winFrame.origin.y) ||
+      !std::isfinite(winFrame.size.width) || !std::isfinite(winFrame.size.height) ||
+      winFrame.size.width <= 0.0 || winFrame.size.height <= 0.0) {
+    return false;
+  }
+  CGRect local = CGRectIntersection(
+      CGRectMake(regionBounds.origin.x - winFrame.origin.x,
+                 regionBounds.origin.y - winFrame.origin.y,
+                 regionBounds.size.width, regionBounds.size.height),
+      CGRectMake(0.0, 0.0, winFrame.size.width, winFrame.size.height));
+  if (CGRectIsNull(local) || local.size.width < 1.0 || local.size.height < 1.0) {
+    return false;
+  }
+  double sx = static_cast<double>(imgW) / winFrame.size.width;
+  double sy = static_cast<double>(imgH) / winFrame.size.height;
+  double x0 = std::clamp(std::floor(local.origin.x * sx), 0.0, static_cast<double>(imgW));
+  double y0 = std::clamp(std::floor(local.origin.y * sy), 0.0, static_cast<double>(imgH));
+  double x1 = std::clamp(std::ceil((local.origin.x + local.size.width) * sx), 0.0, static_cast<double>(imgW));
+  double y1 = std::clamp(std::ceil((local.origin.y + local.size.height) * sy), 0.0, static_cast<double>(imgH));
+  if (x1 - x0 < 1.0 || y1 - y0 < 1.0) return false;
+  *out = CGRectMake(x0, y0, x1 - x0, y1 - y0);
+  return true;
+}
+
+inline bool ComputeHalfSize(size_t imgW, size_t imgH, size_t *outW, size_t *outH) {
+  if (!outW || !outH || (imgW <= 1 && imgH <= 1)) return false;
+  *outW = std::max<size_t>(1, imgW / 2);
+  *outH = std::max<size_t>(1, imgH / 2);
+  return *outW < imgW || *outH < imgH;
+}
+
+inline bool ClickFocusBounds(CGPoint clickPt, CGRect winB, CGRect *out,
+                             double maxW = 640.0, double maxH = 480.0) {
+  if (!out || !std::isfinite(clickPt.x) || !std::isfinite(clickPt.y) ||
+      !std::isfinite(winB.origin.x) || !std::isfinite(winB.origin.y) ||
+      !std::isfinite(winB.size.width) || !std::isfinite(winB.size.height) ||
+      !std::isfinite(maxW) || !std::isfinite(maxH) ||
+      winB.size.width < 12.0 || winB.size.height < 12.0 ||
+      maxW < 12.0 || maxH < 12.0 || !CGRectContainsPoint(winB, clickPt)) {
+    return false;
+  }
+  const double w = std::min(maxW, winB.size.width);
+  const double h = std::min(maxH, winB.size.height);
+  const double x = std::clamp(clickPt.x - w * 0.5, winB.origin.x, winB.origin.x + winB.size.width - w);
+  const double y = std::clamp(clickPt.y - h * 0.5, winB.origin.y, winB.origin.y + winB.size.height - h);
+  *out = CGRectMake(x, y, w, h);
+  return true;
+}
+
+enum class AxLookupStatus { Found, Absent, Unknown };
+
+inline bool IsBenignAbsentAxError(int32_t err) {
+  // kAXErrorAttributeUnsupported (-25205), kAXErrorNotImplemented (-25208), kAXErrorNoValue (-25212).
+  return err == -25205 || err == -25208 || err == -25212;
+}
+
+inline AxLookupStatus ClassifyAxWindowLookup(bool hasGetWindowSymbol,
+                                             bool appRoleIsApplication,
+                                             int32_t windowsAttrErr,
+                                             bool windowsListValid,
+                                             bool matchedWindow) {
+  if (matchedWindow) return AxLookupStatus::Found;
+  if (!hasGetWindowSymbol || !appRoleIsApplication) return AxLookupStatus::Unknown;
+  if ((windowsAttrErr == 0 && windowsListValid) || IsBenignAbsentAxError(windowsAttrErr)) {
+    return AxLookupStatus::Absent;
+  }
+  return AxLookupStatus::Unknown;
+}
+
+inline bool CanAllowUnbackedSelfDrawnRegion(bool sawAnyElement,
+                                            bool sawAxError,
+                                            AxLookupStatus winLookup,
+                                            bool locked,
+                                            std::string_view bundleId) {
+  return !sawAnyElement && !sawAxError && winLookup == AxLookupStatus::Absent &&
+         !locked && !IsPasswordManagerBundle(bundleId);
+}
+
+inline bool ShouldRetryAxHitInWindow(bool isSelfPid,
+                                     bool hasLeaf,
+                                     bool hasAxWindow,
+                                     uint32_t leafWid,
+                                     uint32_t targetWid,
+                                     bool leafIsNonNormalSelf) {
+  if (!isSelfPid) return false;
+  if (!hasLeaf) return true;
+  return hasAxWindow && leafWid != targetWid && leafIsNonNormalSelf;
 }
 }  // namespace screen_pointer

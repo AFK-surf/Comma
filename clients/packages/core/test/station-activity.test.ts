@@ -441,6 +441,16 @@ describe("Station activity", () => {
     await expect(
       t.client.call("stations.newChat", { workspace: WS, station: "st_a" })
     ).rejects.toMatchObject({ code: "no_runtime" });
+
+    // Uninstalled runtime in overview updates is excluded by newChat.
+    t.a.runtimes = ["codex"];
+    t.a.updates = [
+      { id: "station", installed: true },
+      { id: "codex", installed: false },
+    ];
+    await expect(
+      t.client.call("stations.newChat", { workspace: WS, station: "st_a" })
+    ).rejects.toMatchObject({ code: "no_runtime" });
   });
 
   it("sends a chat that changed and moved as that chat's own change, and keeps the chats once they rest", async () => {

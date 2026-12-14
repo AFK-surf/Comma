@@ -150,7 +150,8 @@ export function appleCiChanged(paths, { pullRequest = false } = {}) {
       ((path.startsWith("clients/apps/apple/") ||
         path.startsWith("clients/packages/apple-core/") ||
         mobileCoreChanged(path, { pullRequest }) ||
-        path.startsWith(".github/actions/setup-apple-build/")) &&
+        path.startsWith(".github/actions/setup-apple-build/") ||
+        path === ".github/scripts/lanes.sh") &&
         !path.endsWith(".md"))
   );
 }
@@ -160,6 +161,7 @@ export function androidCiChanged(paths, { pullRequest = false } = {}) {
     (path) =>
       path === ".github/workflows/client-checks.yml" ||
       path.startsWith(".github/actions/setup-android/") ||
+      path === ".github/scripts/lanes.sh" ||
       path === ".github/workflows/android-release.yml" ||
       path.startsWith(".github/scripts/android") ||
       path === ".github/scripts/public_mirror.py" ||

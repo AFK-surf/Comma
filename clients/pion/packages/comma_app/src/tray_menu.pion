@@ -1,5 +1,5 @@
 // Custom-drawn desktop system tray menu (1:1 port of Electron's StatusMenuController.swift, status-tray.ts and
-// status-tray-usage.ts): 260pt solid popover surface drawn in pure Invar, shared by comma_desktop's floating MBPanel
+// status-tray-usage.ts): 260pt (at least: wider where a row's shortcut or usage figure needs it) solid popover surface drawn in pure Invar, shared by comma_desktop's floating MBPanel
 // and comma_ui_shots' 2x offscreen verification.
 
 import "comma_app_state"
@@ -71,6 +71,9 @@ pub struct TrayMenuExtras {
   pub product_name : String
   pub open_keys : String
   pub point_to_ask_enabled : Bool
+  // (Point to Ask's global shortcut while the system holds it for Comma (status-tray.ts `pointToAskAccelerator`, only
+  // `registered`): its keys as the row shows them, "" none)
+  pub point_to_ask_hint : String
   pub quick_chat_enabled : Bool
   pub quick_chat_hint : String
   pub usage_refreshing : Bool
@@ -84,6 +87,7 @@ pub let tray_menu_extras_default : TrayMenuExtras = TrayMenuExtras::{
   product_name: "Comma",
   open_keys: "",
   point_to_ask_enabled: false,
+  point_to_ask_hint: "",
   quick_chat_enabled: false,
   quick_chat_hint: "",
   usage_refreshing: false,
@@ -615,7 +619,20 @@ pub fn tray_shortcut_display(accel : String, platform : comma_app_state::Platfor
     return msg("quick_chat_trigger_double_tap", args=[("key", caps[0])])
   }
   if mac {
-    caps.join(" ")
+    // (status-tray.ts `menuShortcutText`: the modifiers as macOS draws a key equivalent's, in ⌃⌥⇧⌘ order and run
+    // together, then a space and the key: "⌥⌘ Space", "⌥ ,")
+    let key = caps[caps.length() - 1]
+    let glyphs = StringBuilder::new()
+    for g in ["⌃", "⌥", "⇧", "⌘"] {
+      for i in 0..<(caps.length() - 1) {
+        if caps[i] == g {
+          glyphs.write_string(g)
+          break
+        }
+      }
+    }
+    let mods = glyphs.to_string()
+    if mods == "" { key } else { mods + " " + key }
   } else {
     caps.join("+")
   }
@@ -712,7 +729,7 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
     push_row(rows, row_ids, "action:quick-chat", TrayRowKind::ActionRow(msg("electron_tray_quick_chat"), extras.quick_chat_hint, TrayMenuAction::QuickChat, false, false, false, false, "", false))
   }
   if mac && signed_in && extras.point_to_ask_enabled {
-    push_row(rows, row_ids, "action:point-ask", TrayRowKind::ActionRow(en_zh("Point to Ask", "点选问答"), "", TrayMenuAction::PointAsk, false, false, false, false, "", false))
+    push_row(rows, row_ids, "action:point-ask", TrayRowKind::ActionRow(msg("electron_tray_point_to_ask"), extras.point_to_ask_hint, TrayMenuAction::PointAsk, false, false, false, false, "", false))
   }
 
 
@@ -877,6 +894,35 @@ pub fn tray_menu_estimated_height(snap : TrayMenuSnapshot, platform~ : comma_app
   h
 }
 
+///|
+/// The popover card's width for `snap` (StatusMenuController.swift `rebuild`: `statusMenuWidth` at least, and wider
+/// where a row's right-hand text would otherwise be cut: an item's shortcut after its title, a usage row's figure after
+/// its title, each measured as it is drawn; a Task title is cut at the edge instead, as the helper cuts it).
+pub fn tray_menu_content_width(snap : TrayMenuSnapshot, platform~ : comma_app_state::Platform = comma_app_state::Platform::MacOS) -> Double {
+  let s = signals::untracked(fn() { tray_menu_skin(platform, false) })
+  let words = fn(t : String, l : view::WordsLook) { let (w, _) = ui::host_words_measure(t, l, -1.0, 1.0); w }
+  let title_look = comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_regular, max_lines=1)
+  let hint_look = comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_regular, max_lines=1)
+  let meter_look = comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_regular, max_lines=1)
+  let detail_look = tray_tabular_look(comma_tokens::type_micro, weight=comma_tokens::weight_regular)
+  let inset = if s.windows { s.row_pad_x } else { TRAY_INSET }
+  let mut need = s.width
+  for r in snap.rows {
+    let w = match r {
+      // (an item with its shortcut: the row's gutters and padding, its title, the gap, the shortcut)
+      TrayRowKind::ActionRow(t, h, _, _, checked, _, rec, cap, _) if h != "" && !checked && !rec && cap == "" =>
+        2.0 * (s.row_gutter_x + s.row_pad_x) + words(t, title_look) + comma_tokens::space_md + words(h, hint_look)
+      // (a usage row: its insets, its title, the gap, its figure)
+      TrayRowKind::MeterRow(t, d, _, _) => 2.0 * inset + words(t, meter_look) + comma_tokens::space_sm + words(d, detail_look)
+      _ => 0.0
+    }
+    if w > need {
+      need = w
+    }
+  }
+  need.ceil()
+}
+
 // --- Pure Invar UI rendering ---------------------------------------------------------------------------------------
 
 fn tray_tabular_look(role : comma_tokens::TypeRole, weight~ : Int = comma_tokens::weight_regular) -> view::WordsLook {
@@ -985,9 +1031,11 @@ struct TrayMenuShape {
   row_ids : Array[String]
   slots : Array[TrayRowSlot]
   fixed_bars : Array[Bool]
+  // (the card's width as the menu opened: `tray_menu_content_width`)
+  width : Double
 }
 
-fn tray_menu_shape(snap : TrayMenuSnapshot) -> TrayMenuShape {
+fn tray_menu_shape(snap : TrayMenuSnapshot, platform : comma_app_state::Platform) -> TrayMenuShape {
   let n = snap.rows.length()
   let slots : Array[TrayRowSlot] = Array::with_capacity(n)
   let fixed_bars : Array[Bool] = Array::with_capacity(n)
@@ -998,13 +1046,13 @@ fn tray_menu_shape(snap : TrayMenuSnapshot) -> TrayMenuShape {
       _ => false
     })
   }
-  TrayMenuShape::{ row_ids: snap.row_ids, slots, fixed_bars }
+  TrayMenuShape::{ row_ids: snap.row_ids, slots, fixed_bars, width: tray_menu_content_width(snap, platform~) }
 }
 
-fn tray_meter_row_view(parent : view::View, row_at : () -> TrayRowKind, skin : () -> TraySkin, fixed_bar~ : Bool = true) -> Unit {
+fn tray_meter_row_view(parent : view::View, row_at : () -> TrayRowKind, skin : () -> TraySkin, fixed_bar~ : Bool = true, card_w~ : Double = 0.0) -> Unit {
   let s0 = signals::untracked(skin)
   let inset = if s0.windows { s0.row_pad_x } else { TRAY_INSET }
-  let track_w = s0.width - inset * 2.0
+  let track_w = (if card_w > 0.0 { card_w } else { s0.width }) - inset * 2.0
   let get_title = fn() { match row_at() { TrayRowKind::MeterRow(t, _, _, _) => t; _ => "" } }
   let get_detail = fn() { match row_at() { TrayRowKind::MeterRow(_, d, _, _) => d; _ => "" } }
   let get_frac = fn() { match row_at() { TrayRowKind::MeterRow(_, _, f, _) => f; _ => -1.0 } }
@@ -1176,6 +1224,7 @@ fn tray_mount_slot(
   on_action : (TrayMenuAction) -> Unit,
   skin : () -> TraySkin,
   fixed_bar~ : Bool = true,
+  card_w~ : Double = 0.0,
 ) -> Unit {
   let s0 = signals::untracked(skin)
   match slot {
@@ -1221,7 +1270,7 @@ fn tray_mount_slot(
       tray_action_row_view(parent, menu, act, row_at, on_action, skin)
     }
     TrayRowSlot::MeterSlot => {
-      tray_meter_row_view(parent, row_at, skin, fixed_bar~)
+      tray_meter_row_view(parent, row_at, skin, fixed_bar~, card_w~)
     }
   }
 }
@@ -1268,21 +1317,22 @@ pub fn tray_menu_tree(
   let shape_sig = signals::computed(
     fn(_was : Option[TrayMenuShape]) {
       let _ = open_rev()
-      tray_menu_shape(signals::untracked(fn() { snap_sig.get() }))
+      tray_menu_shape(signals::untracked(fn() { snap_sig.get() }), m.platform)
     },
     loc="tray_menu.pion:shape",
   )
   let skin = fn() -> TraySkin {
     tray_menu_skin(m.platform, tray_menu_is_dark(m.platform))
   }
-  let card_w = tray_menu_width(m.platform)
+  // (as wide as the rows ask as the menu opens: `tray_menu_content_width`, held while it is open)
+  let card_w = fn() { shape_sig.get().width }
   let _ = root.box(fn(frame : view::View) -> Unit {
     if shadow_pad > 0.0 {
       let _ = frame.padding(view::Live::Is((shadow_pad, shadow_pad, shadow_pad, shadow_pad)))
     }
     let _ = frame.box(fn(card : view::View) -> Unit {
       let _ = card
-      .width(view::Live::Is(Some(card_w)))
+      .width(view::Live::By(fn() { Some(card_w()) }))
       .padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
       .max_height(view::Live::By(fn() { let mh = max_height(); if mh > 0.0 { Some(mh) } else { None } }))
       comma_ui::face(
@@ -1294,13 +1344,13 @@ pub fn tray_menu_tree(
       )
       let _ = card.box(fn(inner : view::View) -> Unit {
         let _ = inner
-        .width(view::Live::Is(Some(card_w)))
+        .width(view::Live::By(fn() { Some(card_w()) }))
         .clips(view::Live::Is(true))
         .min_height(view::Live::Is(Some(0.0)))
         .shrink(view::Live::Is(1.0))
         let _ = inner.scrolls(view::Scroll::new(), fn(sc : view::View) -> Unit {
           sc.switch_by(fn() { shape_sig.get() }, fn(body : view::View, shape : TrayMenuShape) -> Unit {
-            let _ = body.width(view::Live::Is(Some(card_w)))
+            let _ = body.width(view::Live::Is(Some(shape.width)))
             let init_snap = signals::untracked(fn() { snap_sig.get() })
             let init_rows = init_snap.rows
             let init_ids = shape.row_ids
@@ -1346,7 +1396,7 @@ pub fn tray_menu_tree(
                   let rsig = row_sigs[idx]
                   let row_at = fn() { rsig.get() }
                   let fixed_bar = if idx < fixed_bars.length() { fixed_bars[idx] } else { false }
-                  tray_mount_slot(mv, menu, slot, row_at, on_action, skin, fixed_bar~)
+                  tray_mount_slot(mv, menu, slot, row_at, on_action, skin, fixed_bar~, card_w=shape.width)
                 }
                 // Place non-visible keyboard focus on the menu container so Down + Enter works immediately from a fresh
                 // open, including warm reopens that reuse the existing view tree.

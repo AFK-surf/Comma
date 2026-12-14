@@ -1,0 +1,169 @@
+// The browser window's own drops (install_web_drops: Invar's `mbui.drop`, the page's one drop listener), as the host
+// says them (Tester::hold_files, drop_files, its reading answered by hand): Home's go on its composer's message, a
+// folder's own entry left out; a file the host held (over the page's 25 MiB, or past the 256 MiB a drop reads whole) is
+// let go and said too large, never sent empty; a drop read while the workspace changes is let go unsent; Drive takes
+// them only where its space takes files, a read-only one letting them go unread.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn wd_page(b : comma_bridge::Bridge) -> (ui::Tester, Array[WebDropHost]) {
+  let hosts : Array[WebDropHost] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_bridge::render_app(root, b)
+    hosts.push(install_web_drops(root, b))
+  }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(400.0)
+  (t, hosts)
+}
+
+fn wd_attached(b : comma_bridge::Bridge) -> Array[String] {
+  let out : Array[String] = []
+  for a in signals::untracked(fn() { b.model.ui.attachments.get() }) {
+    out.push(a.name)
+  }
+  out
+}
+
+fn wd_failed(b : comma_bridge::Bridge) -> Bool {
+  match signals::untracked(fn() { b.model.ui.notice.get() }) {
+    Some(n) => n.tone == comma_app_state::NoticeTone::NoticeFailed
+    None => false
+  }
+}
+
+test "web drops: files let go on Home light it while held, then go on its message once read, a folder's entry left out" {
+  let b = start_app("home", Some(false), false)
+  let (t, _) = wd_page(b)
+  t.picks_by_hand()
+  t.hold_files(Some((640.0, 400.0)))
+  t.run_for(100.0)
+  debug_assert(signals::untracked(fn() { b.model.files_held.get() }) == Some((640.0, 400.0)), "held over the window")
+  t.drop_files(640.0, 400.0, [("notes.txt", "hello".to_bytes()), ("dir/", "".to_bytes())])
+  t.run_for(100.0)
+  debug_assert(signals::untracked(fn() { b.model.files_held.get() }).is_none(), "let go: no longer held")
+  debug_assert(wd_attached(b).length() == 0, "nothing before it is read")
+  t.pick_answer(t.pick_asks().length())
+  t.run_for(200.0)
+  debug_assert(wd_attached(b) == ["notes.txt"], "the file, once")
+  debug_assert(!wd_failed(b), "nothing said failed")
+  t.dispose()
+}
+
+test "web drops: a file the host held is let go and said too large, never sent empty" {
+  let b = start_app("home", Some(false), false)
+  let (t, _) = wd_page(b)
+  t.picks_by_hand()
+  t.drop_files(640.0, 400.0, [("big.bin", "".to_bytes())])
+  t.picks_held([("big.bin", "0123456789".to_bytes(), "")])
+  t.run_for(100.0)
+  t.pick_answer(t.pick_asks().length())
+  t.run_for(200.0)
+  debug_assert(wd_attached(b).length() == 0, "no empty attachment")
+  debug_assert(t.picked_release_calls() == [1], "the held file let go")
+  debug_assert(wd_failed(b), "said too large")
+  t.dispose()
+}
+
+test "web drops: a drop read while the workspace changes is let go unsent" {
+  let b = start_app("home", Some(false), false)
+  b.model.ui.workspace_id.set("ws-1")
+  let (t, _) = wd_page(b)
+  t.picks_by_hand()
+  t.drop_files(640.0, 400.0, [("a.txt", "a".to_bytes())])
+  t.run_for(100.0)
+  b.model.ui.workspace_id.set("ws-2")
+  t.picks_held([("big.bin", "0123456789".to_bytes(), "")])
+  t.pick_answer(t.pick_asks().length())
+  t.run_for(200.0)
+  debug_assert(wd_attached(b).length() == 0, "nothing sent")
+  debug_assert(t.picked_release_calls() == [1], "the held file let go")
+  debug_assert(!wd_failed(b), "nothing said")
+  t.dispose()
+}
+
+test "web drops: Drive takes files where its space takes them, a read-only space lets them go unread" {
+  let b = start_app("home", Some(false), false)
+  let (t, hosts) = wd_page(b)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_for(400.0)
+  let space = signals::untracked(fn() { b.model.drive.get().space })
+  b.model.drive_spaces.set([comma_app_state::DriveSpace::{ id: space, name: "Drive", remote: false, synced: false, writable: false }])
+  debug_assert(!comma_app::drive_takes_drops(b.model) && hosts[0].take() is None, "read-only: let go unread")
+  b.model.drive_spaces.set([comma_app_state::DriveSpace::{ id: space, name: "Drive", remote: false, synced: false, writable: true }])
+  debug_assert(comma_app::drive_takes_drops(b.model) && hosts[0].take() is Some(_), "writable: taken")
+  t.dispose()
+}
+
+// (a drop let go with its reading answered by hand: what the host held of it handed back as `held`)
+fn wd_drop_held(t : ui::Tester) -> Unit {
+  t.picks_by_hand()
+  t.drop_files(640.0, 400.0, [("big.bin", "".to_bytes())])
+  t.run_for(100.0)
+}
+
+fn wd_answer_held(t : ui::Tester) -> Unit {
+  t.picks_held([("big.bin", "0123456789".to_bytes(), "")])
+  t.pick_answer(t.pick_asks().length())
+  t.run_for(200.0)
+}
+
+test "web drops: a drop read while the workspace is switched away and back is let go unsent (the workspace's generation)" {
+  let b = start_app("home", Some(false), false)
+  b.model.ui.workspace_id.set("ws-1")
+  let (t, _) = wd_page(b)
+  wd_drop_held(t)
+  b.act(comma_app_state::AppAction::WorkspaceSwitched)
+  b.model.ui.workspace_id.set("ws-2")
+  b.act(comma_app_state::AppAction::WorkspaceSwitched)
+  b.model.ui.workspace_id.set("ws-1")
+  t.run_for(100.0)
+  wd_answer_held(t)
+  debug_assert(wd_attached(b).length() == 0, "nothing sent")
+  debug_assert(t.picked_release_calls() == [1], "the held file let go once")
+  debug_assert(!wd_failed(b), "no too-large notice")
+  t.dispose()
+}
+
+test "web drops: a drop read while the person signs out and back in is let go unsent" {
+  let b = start_app("home", Some(false), false)
+  let (t, _) = wd_page(b)
+  let route = signals::untracked(fn() { b.model.route.get() })
+  wd_drop_held(t)
+  b.act(comma_app_state::AppAction::SignedOut)
+  t.run_for(100.0)
+  b.act(comma_app_state::AppAction::Navigate(route))
+  t.run_for(100.0)
+  wd_answer_held(t)
+  debug_assert(wd_attached(b).length() == 0, "nothing sent")
+  debug_assert(t.picked_release_calls() == [1], "the held file let go once")
+  debug_assert(!wd_failed(b), "no too-large notice")
+  t.dispose()
+}
+
+test "web drops: a Drive drop read while Drive moves to another folder is not uploaded there" {
+  let b = start_app("home", Some(false), false)
+  let (t, _) = wd_page(b)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_for(400.0)
+  let at = signals::untracked(fn() { b.model.drive.get() })
+  b.model.drive_spaces.set([comma_app_state::DriveSpace::{ id: at.space, name: "Drive", remote: false, synced: false, writable: true }])
+  b.model.drive.set(comma_app_state::DriveAt::{ ..at, path: ["A"] })
+  t.run_for(100.0)
+  let uploads = signals::untracked(fn() { b.model.ui.transfers.get() }).length()
+  t.picks_by_hand()
+  t.drop_files(640.0, 400.0, [("a.txt", "a".to_bytes())])
+  t.run_for(100.0)
+  b.model.drive.set(comma_app_state::DriveAt::{ ..at, path: ["B"] })
+  t.run_for(100.0)
+  wd_answer_held(t)
+  debug_assert(signals::untracked(fn() { b.model.ui.transfers.get() }).length() == uploads, "nothing uploaded")
+  debug_assert(t.picked_release_calls() == [1], "the held file let go once")
+  debug_assert(!wd_failed(b), "no too-large notice")
+  t.dispose()
+}

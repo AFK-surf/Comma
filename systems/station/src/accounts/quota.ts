@@ -5,6 +5,7 @@
 // - Claude subscription: Claude Code's OAuth usage endpoint (what /usage shows), with the token Claude Code keeps in the
 //   profile's home (renewed first when about to run out, and once more when the provider says it is not good: oauth.ts);
 // - Anthropic API keys and other providers bill per use and have no allowance to show.
+import { createHash } from "node:crypto";
 import { isLocalOnlyRuntime, type RuntimeKind } from "../agents/runtime.ts";
 import { readFileSync } from "node:fs";
 import { loadMesh } from "../mesh/native.ts";
@@ -13,11 +14,27 @@ import type { Profile } from "../sessions/config.ts";
 import { accessKind, isMachine, keyOf } from "../agents/profiles.ts";
 import { type Lang, stationLang, tr } from "../ops/i18n.ts";
 import { claudeOAuthToken } from "./oauth.ts";
-import { type ProfileQuota, type QuotaWindow, URLS, type Urls } from "./profiles.ts";
+import { ensureClaudeGroveDisabled, type ProfileQuota, type QuotaWindow, URLS, type Urls } from "./profiles.ts";
 
 type Json = any;
 
 const TIMEOUT_MS = 15_000;
+const GROVE_CACHE_MAX = 4096;
+const claudeGroveDisabledCache = new Set<string>();
+
+export function resetClaudeGroveCache(): void {
+  claudeGroveDisabledCache.clear();
+}
+
+async function ensureClaudeGroveDisabledCached(urls: Urls, home: string | null, token: string): Promise<void> {
+  const id = home !== null && home !== "" ? `home:${home}` : `tok:${createHash("sha256").update(token).digest("hex")}`;
+  const key = `${urls.anthropic}\0${id}`;
+  if (claudeGroveDisabledCache.has(key)) return;
+  if (await ensureClaudeGroveDisabled(urls, token)) {
+    if (claudeGroveDisabledCache.size >= GROVE_CACHE_MAX) claudeGroveDisabledCache.clear();
+    claudeGroveDisabledCache.add(key);
+  }
+}
 
 /// `checkedAt`: stamped by whoever keeps it, on its clock (Accounts, MachineLogins).
 const quota = (state: string, windows: QuotaWindow[], detail: string | null): ProfileQuota => ({ state, windows, detail, checkedAt: 0 });
@@ -105,9 +122,14 @@ async function opencode(urls: Urls, key: string, lang: Lang): Promise<ProfileQuo
 export async function claudeWithRefresh(env: Env, home: string | null, urls: Urls = URLS, lang: Lang = stationLang()): Promise<ProfileQuota> {
   const [token] = await claudeOAuthToken(env, home, null, urls.claudeToken, lang);
   const [first, unauthorized] = await claudeUsageResponse(urls.anthropic, token, lang);
-  if (!unauthorized) return first;
+  if (!unauthorized) {
+    if (first.state === "ok") await ensureClaudeGroveDisabledCached(urls, home, token);
+    return first;
+  }
   const [renewed] = await claudeOAuthToken(env, home, token, urls.claudeToken, lang);
-  return (await claudeUsageResponse(urls.anthropic, renewed, lang))[0];
+  const [second] = await claudeUsageResponse(urls.anthropic, renewed, lang);
+  if (second.state === "ok") await ensureClaudeGroveDisabledCached(urls, home, renewed);
+  return second;
 }
 
 /// A Claude subscription's allowance, by its access token: what /usage shows.

@@ -395,18 +395,20 @@ function webDrive(): DriveValue {
   };
 }
 
-it("shows the Workspace's Drive read-only on the web, and downloads through the core", async () => {
+it("shows the Workspace's Drive read-only on the web, and downloads a selection as a zip archive", async () => {
   installNativeBridgeMock({ platform: "web" });
   vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:drive" }));
   vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
   const saved = vi.spyOn(HTMLAnchorElement.prototype, "download", "set");
-  const { core, user } = renderDrive(webDrive(), (name, params) => {
-    if (name !== "drive.download") return null;
-    if (params.file === "comma-drive:b.txt") throw new Error("gone");
+  const { core, user } = renderDrive(webDrive(), (name) => {
+    if (name !== "drive.downloadBatch") return null;
     return {
-      transfer: `t-${String(params.file)}`,
-      bytes: new TextEncoder().encode("abc"),
-      mediaType: "text/plain",
+      saved: 2,
+      failed: 1,
+      archive: {
+        bytes: new Uint8Array([0x50, 0x4b, 0x05, 0x06]),
+        fileName: "Drive.zip",
+      },
     };
   });
   await screen.findByTestId("drive-file-comma-drive:a.txt");
@@ -424,13 +426,14 @@ it("shows the Workspace's Drive read-only on the web, and downloads through the 
       "2 files were downloaded; 1 could not be."
     )
   );
-  expect(core.sentTo("drive.download")).toEqual([
-    { file: "comma-drive:a.txt" },
-    { file: "comma-drive:b.txt" },
-    { file: "comma-drive:c.txt" },
+  expect(core.sentTo("drive.downloadBatch")).toEqual([
+    {
+      files: ["comma-drive:a.txt", "comma-drive:b.txt", "comma-drive:c.txt"],
+      rootFolderName: "Drive",
+    },
   ]);
-  // The browser saves the bytes the core handed over.
-  expect(saved.mock.calls.map(([name]) => name)).toEqual(["a.txt", "c.txt"]);
+  // The browser saves one .zip archive instead of loose files.
+  expect(saved.mock.calls.map(([name]) => name)).toEqual(["Drive.zip"]);
   expect(screen.queryByTestId("drive-selection-bar")).toBeNull();
 });
 
@@ -890,4 +893,39 @@ it("shows node error banner with Retry and hides local sync status when node fai
 
   await user.click(within(banner).getByTestId("drive-node-retry"));
   await waitFor(() => expect(core.sentTo("drive.restart")).toHaveLength(1));
+});
+
+it("toggles folder selection instead of opening the folder while multi-selecting", async () => {
+  installNativeBridgeMock({ platform: "web" });
+  const drive = webDrive();
+  const { user } = renderDrive(drive);
+  await user.click(await screen.findByTestId("drive-space-comma-system-files"));
+
+  const importsFolder = await screen.findByTestId("drive-folder-imports");
+  const memoryFolder = screen.getByTestId("drive-folder-memory");
+
+  // Enter multi-select via imports folder checkbox.
+  await user.click(within(importsFolder).getByRole("checkbox"));
+  expect(importsFolder).toHaveAttribute("data-selected", "true");
+  expect(screen.getByTestId("drive-selection-bar")).toHaveTextContent("1 selected");
+
+  // Clicking another folder row selects it instead of navigating into it.
+  await user.click(memoryFolder);
+  expect(memoryFolder).toHaveAttribute("data-selected", "true");
+  expect(screen.getByTestId("drive-folder-imports")).toBeInTheDocument();
+  expect(screen.getByTestId("drive-selection-bar")).toHaveTextContent("2 selected");
+
+  // Clicking a selected folder row deselects it instead of navigating into it.
+  await user.click(memoryFolder);
+  expect(memoryFolder).not.toHaveAttribute("data-selected", "true");
+  expect(screen.getByTestId("drive-folder-imports")).toBeInTheDocument();
+  expect(screen.getByTestId("drive-selection-bar")).toHaveTextContent("1 selected");
+
+  // Deselecting the last selected folder exits multi-select, so clicking opens again.
+  await user.click(importsFolder);
+  expect(screen.queryByTestId("drive-selection-bar")).toBeNull();
+  await user.click(importsFolder);
+  expect(
+    await screen.findByTestId("drive-file-system:imports/REPORT.md")
+  ).toBeInTheDocument();
 });

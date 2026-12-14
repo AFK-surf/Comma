@@ -8,8 +8,8 @@ them with chats, read as the server lets a Task be read: its detail (`GET .../co
 Tasks' list stream said for it (`.../conversations/events?wait=..&conversation_id=<id>`; `/events` is a user chat's
 alone: a Task's `/events` is refused with 409 `unsupported_for_kind`, as the server does, and counted). cnv_1's reply
 lands with its detail read again once its stream says it changed; cnv_2's stream is held open forever and only the
-client can end it: each connection is noted (`GET /__stub/conns` answers `{"conns": [{"id", "open_ms", "close_ms"}]}`,
-wall ms, 0 still open) and says its number in a participant snapshot (`conn_<n>`), which only the open conversation
+client can end it: each connection is noted (`GET /__stub/conns` answers `{"now_ms", "conns": [{"id", "open_ms",
+"close_ms"}]}`, this process's monotonic ms, 0 still open) and says its number in a participant snapshot (`conn_<n>`), which only the open conversation
 shows, so the client tells its read from the Worker feed's on the same path. Also Home's Router chat (r_1; its reply
 to "plan my week" streams as a draft that grows, then the message), the hosted Drive (one Markdown file), the Plugins catalog (installing GitHub waits on a
 sign-in page), an Agent's requests stream held open per chat, and one Mini App (Standup Board: its list, its open
@@ -52,6 +52,12 @@ ANY_BEARER = os.environ.get("STUB_ANY_BEARER") == "1"
 TF_PAGES = int(os.environ.get("STUB_TASK_FILES_PAGES") or 0)
 TF_PER_PAGE = int(os.environ.get("STUB_TASK_FILES_PER_PAGE") or 0)
 TF_DELAY_S = int(os.environ.get("STUB_TASK_FILES_DELAY_MS") or 0) / 1000
+def mono_ms():
+    """This process's monotonic ms, at least 1 (0 is a connection still open): connections' times and `now_ms` are
+    read on it alone, never against the client's clock."""
+    return max(1, time.monotonic_ns() // 1_000_000)
+
+
 STATE = {"sent": 0, "said": False, "reread": False, "conns": [], "task_events": 0, "home_replied": False,
          "requests": [], "logout": False, "activity_posts": 0,
          "home_message": "", "next_page": False, "file_read": False, "installed": False,
@@ -188,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
             print(f"{method} {t} {body[:200]}", file=sys.stderr, flush=True)
         if t == "/__stub/conns":
             with LOCK:
-                return self.json(200, {"conns": list(STATE["conns"])})
+                return self.json(200, {"now_ms": mono_ms(), "conns": list(STATE["conns"])})
         if t in ("/__stub/feed.json", "/__stub/bad-feed.json"):
             return self.json(200, {"version": "2.4.0", "versionCode": 240,
                                    "file": "releases/comma-fixture.zip", "size": 1024,
@@ -389,7 +395,7 @@ class Handler(BaseHTTPRequestHandler):
         # (`conn_<n>`), so the client's open conversation, which alone shows it, tells which connection it reads.
         if t.startswith("/v1/comma/groups/g_1/conversations/events") and "conversation_id=cnv_2" in t:
             with LOCK:
-                conn = {"id": len(STATE["conns"]) + 1, "open_ms": int(time.time() * 1000), "close_ms": 0}
+                conn = {"id": len(STATE["conns"]) + 1, "open_ms": mono_ms(), "close_ms": 0}
                 STATE["conns"].append(conn)
             # (its close noted however it went: the client gone while the stub still writes is a close too)
             try:
@@ -404,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             finally:
                 with LOCK:
-                    conn["close_ms"] = int(time.time() * 1000)
+                    conn["close_ms"] = mono_ms()
             self.close_connection = True
             return None
         if t.startswith("/v1/comma/groups/g_1/conversations/events") and "conversation_id=cnv_1" in t:

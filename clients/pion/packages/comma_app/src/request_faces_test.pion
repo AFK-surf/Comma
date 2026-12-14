@@ -90,6 +90,7 @@ test "request faces: an invitation's host by People's picture; Decline and Join 
     members: [],
     member_people: [],
     at_ms: comma_app_state::fixture_now_ms - 60000L,
+    task_status: "",
   }
   let maya = comma_app_state::PersonRow::{ id: "u-host", name: "Maya Lin", email: "", sends: None, receives: "", blocked: false, avatar: host_key }
   let sf = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, collabs: Some([inv]), people: Some([maya]) }
@@ -131,7 +132,7 @@ test "request faces: a station's Task says where it runs, as its host chip does"
 
 test "request faces: an invitation open in the Inbox takes its host's People photo that comes after it opened" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), clock=comma_app_state::fixture_now_ms)
-  let inv = comma_app_state::CollabRow::{ id: "col-9", invited: true, title: "Plan the offsite", task: "t-o", group: "g-o", workspace: "ws-h", host: "u-host", host_name: "Maya Lin", host_avatar: "", members: [], member_people: [], at_ms: comma_app_state::fixture_now_ms - 60000L }
+  let inv = comma_app_state::CollabRow::{ id: "col-9", invited: true, title: "Plan the offsite", task: "t-o", group: "g-o", workspace: "ws-h", host: "u-host", host_name: "Maya Lin", host_avatar: "", members: [], member_people: [], at_ms: comma_app_state::fixture_now_ms - 60000L, task_status: "" }
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, collabs: Some([inv]), people: Some([]) })))
   let t = page(m)
   t.set_a11y(true)

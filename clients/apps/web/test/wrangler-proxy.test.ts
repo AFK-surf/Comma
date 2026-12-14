@@ -239,4 +239,85 @@ describe("Comma web static worker", () => {
     expect(staging.headers.get("x-robots-tag")).toBe("noindex");
     expect(production.headers.get("x-robots-tag")).toBeNull();
   });
+
+  it("routes /s/, /c/, /a/, /im-claim/, /task-panel.html, runtimes, and AASA under PION_SPA=1", async () => {
+    const requestedPaths: string[] = [];
+    const assetsFetch = vi.fn(async (request: Request) => {
+      const p = new URL(request.url).pathname;
+      requestedPaths.push(p);
+      if (p === "/") {
+        return new Response("pion-spa-root", {
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (p === "/task-panel.html") {
+        return new Response("pion-task-panel", {
+          headers: { "content-type": "text/html" },
+        });
+      }
+      return new Response("not-found", { status: 404 });
+    });
+    const env = { ASSETS: { fetch: assetsFetch }, PION_SPA: "1" };
+
+    for (const tokenPath of [
+      `/s/${"a".repeat(43)}`,
+      `/c/${"g".repeat(24)}`,
+      `/a/${"b".repeat(32)}`,
+      `/im-claim/cimc_${"c".repeat(32)}`,
+    ]) {
+      const res = await worker.fetch(
+        new Request(`https://app-staging.comma.surf${tokenPath}`),
+        env
+      );
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("pion-spa-root");
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+      expect(res.headers.get("x-robots-tag")).toBe("noindex");
+    }
+
+    const tp = await worker.fetch(
+      new Request("https://app-staging.comma.surf/task-panel.html?source=telegram"),
+      env
+    );
+    expect(tp.status).toBe(200);
+    expect(await tp.text()).toBe("pion-task-panel");
+    expect(tp.headers.get("x-robots-tag")).toBe("noindex");
+
+    const appRt = await worker.fetch(
+      new Request("https://app-staging.comma.surf/app-runtime/"),
+      env
+    );
+    expect(appRt.status).toBe(200);
+    expect(appRt.headers.get("content-security-policy")).toBeTruthy();
+    expect(appRt.headers.get("x-robots-tag")).toBe("noindex");
+
+    const htmlRt = await worker.fetch(
+      new Request("https://app-staging.comma.surf/html-preview-runtime/"),
+      env
+    );
+    expect(htmlRt.status).toBe(200);
+    expect(htmlRt.headers.get("content-security-policy")).toBeTruthy();
+    expect(htmlRt.headers.get("x-robots-tag")).toBe("noindex");
+
+    const aasa = await worker.fetch(
+      new Request(
+        "https://app-staging.comma.surf/.well-known/apple-app-site-association"
+      ),
+      env
+    );
+    expect(aasa.status).toBe(200);
+    expect(aasa.headers.get("content-type")).toBe("application/json");
+    expect(aasa.headers.get("x-robots-tag")).toBe("noindex");
+
+    const api404 = await worker.fetch(
+      new Request("https://app-staging.comma.surf/v1/comma/auth/session"),
+      env
+    );
+    expect(api404.status).toBe(404);
+    expect(await api404.json()).toEqual({ error: "direct_api_origin_required" });
+
+    expect(requestedPaths).not.toContain("/share.html");
+    expect(requestedPaths).not.toContain("/collab.html");
+  });
 });

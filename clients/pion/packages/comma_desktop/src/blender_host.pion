@@ -1,0 +1,105 @@
+// Blender on the render thread (the Electron app's `blender.*` capability): the pages' asks (`Effect::Blender`) carried
+// to the Blender thread (blender_serve.pion), what it says told to the model. Choose Blender… is the system's file
+// picker; Blender windows open and close behind Comma's back, so the window's focus coming back reads them again.
+//
+// The page has one ask at a time (the switch, a pick), each with its own id: only that id's `BlDone` ends it, so an
+// earlier ask's late answer, or any snapshot, never frees the page while another is under way.
+
+import "comma_app_state"
+import "comma_bridge"
+import "hostapi"
+import "ui"
+
+/// The render thread's side of Blender.
+pub struct BlenderHost {
+  bridge : comma_bridge::Bridge
+  asks : Channel[BlenderAsk]
+  said : ui::EventQueue[BlenderSaid]
+  mut pick : Option[hostapi::Pick]
+  // (the last ask's id, and the one the page waits on: 0 none)
+  mut last : Int
+  mut waiting : Int
+  mut focused : Bool
+}
+
+/// Blender for the bridge's app, asking the Blender thread through `asks` and told through `said`.
+pub fn BlenderHost::new(bridge : comma_bridge::Bridge, asks : Channel[BlenderAsk], said : ui::EventQueue[BlenderSaid]) -> BlenderHost {
+  let h = BlenderHost::{ bridge, asks, said, pick: None, last: 0, waiting: 0, focused: true }
+  // (this computer serves Blender from the start: its page is Blender's own before the first snapshot)
+  h.act(comma_app_state::BlenderAct::BlenderSupported)
+  let _ = ui::on_before_frame(fn() { h.frame() })
+  h.send(BlenderAsk::BlRead)
+  h
+}
+
+fn BlenderHost::send(self : BlenderHost, a : BlenderAsk) -> Unit {
+  let _ = self.asks.send(a)
+}
+
+fn BlenderHost::act(self : BlenderHost, a : comma_app_state::BlenderAct) -> Unit {
+  self.bridge.act(comma_app_state::AppAction::Blender(a))
+}
+
+// (a new ask of the page's, waited on)
+fn BlenderHost::next(self : BlenderHost) -> Int {
+  self.last = self.last + 1
+  self.waiting = self.last
+  self.last
+}
+
+fn BlenderHost::frame(self : BlenderHost) -> Unit {
+  let _ = self.said.drain(fn(ev : BlenderSaid) { self.heard(ev) })
+  match self.pick {
+    Some(p) =>
+      match p.files() {
+        Some(xs) => {
+          self.pick = None
+          self.send(BlenderAsk::BlPicked(if xs.length() > 0 { xs[0].src } else { "" }, self.waiting))
+        }
+        None => ()
+      }
+    None => ()
+  }
+  let f = ui::window_focused_of(0)
+  if f && !self.focused { self.send(BlenderAsk::BlRead) }
+  self.focused = f
+}
+
+/// What the Blender thread said.
+pub fn BlenderHost::heard(self : BlenderHost, ev : BlenderSaid) -> Unit {
+  match ev {
+    BlenderSaid::BlSnapshot(text) =>
+      match blender_snapshot_of(text) {
+        Some(snap) => self.act(comma_app_state::BlenderAct::BlenderSaid(snap))
+        None => ()
+      }
+    BlenderSaid::BlDone(op, ok) =>
+      if op != 0 && op == self.waiting {
+        self.waiting = 0
+        self.act(if ok { comma_app_state::BlenderAct::BlenderDone } else { comma_app_state::BlenderAct::BlenderFailed })
+      }
+    BlenderSaid::BlOpened(why, path) => self.act(if why == "" { comma_app_state::BlenderAct::BlenderDone } else { comma_app_state::BlenderAct::BlenderNotOpened(why, path) })
+  }
+}
+
+/// What Blender asks of the host: true when it was Blender's.
+pub fn BlenderHost::effect(self : BlenderHost, e : comma_app_state::Effect) -> Bool {
+  let fx = match e {
+    comma_app_state::Effect::Blender(fx) => fx
+    _ => return false
+  }
+  match fx {
+    comma_app_state::BlenderFx::BlenderSwitch(on) => self.send(BlenderAsk::BlSwitch(on, self.next()))
+    comma_app_state::BlenderFx::BlenderStart => self.send(BlenderAsk::BlStart)
+    comma_app_state::BlenderFx::BlenderPick =>
+      match hostapi::pick(hostapi::PickKind::Files, by_path=true) {
+        Some(p) => {
+          let _ = self.next()
+          self.pick = Some(p)
+        }
+        None => self.act(comma_app_state::BlenderAct::BlenderFailed)
+      }
+    comma_app_state::BlenderFx::BlenderInstallOn(_) => return false
+  }
+  true
+}

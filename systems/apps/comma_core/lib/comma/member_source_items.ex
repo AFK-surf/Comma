@@ -469,22 +469,23 @@ defmodule Comma.MemberSourceItems do
       when is_binary(profile_id) and is_binary(url) and url != "" do
     now_ms = DateTime.to_unix(now, :millisecond)
 
-    rows =
+    {count, _} =
       from(i in MemberSourceItem,
-        where: i.profile_id == ^profile_id and i.url == ^url and not is_nil(i.attention)
+        where: i.profile_id == ^profile_id and i.url == ^url and not is_nil(i.attention),
+        update: [
+          set: [
+            attention:
+              fragment(
+                "(? - 'due_at' - 'next_at') || ?::jsonb",
+                i.attention,
+                ^%{"outcome" => "resolved", "at" => now_ms}
+              )
+          ]
+        ]
       )
-      |> Repo.all()
+      |> Repo.update_all([])
 
-    Enum.each(rows, fn row ->
-      updated =
-        (row.attention || %{})
-        |> Map.drop(["due_at", "next_at"])
-        |> Map.merge(%{"outcome" => "resolved", "at" => now_ms})
-
-      row |> Ecto.Changeset.change(attention: updated) |> Repo.update!()
-    end)
-
-    length(rows)
+    count
   end
 
   def clear_due_by_url(_profile_id, _url, _now), do: 0
@@ -1069,6 +1070,24 @@ defmodule Comma.MemberSourceItems do
     |> Repo.exists?()
   end
 
+  @doc """
+  Whether the profile has any non-retry pending item ready to process now:
+  either an unscreened current item or a due `deferred`/`waiting`/`quiet`
+  wakeup (`next_at <= now` within `@rechecks`, or `due_at <= now`). Excludes
+  `retry` items so failed screenings obey their backoff instead of spinning.
+  """
+  def ready_followup_pending?(profile_id) when is_binary(profile_id) do
+    from(i in pending_items(profile_id),
+      where:
+        (is_nil(i.attention) or
+           fragment("?->>'outcome' IS NULL", i.attention) or
+           fragment("?->>'outcome'", i.attention) in ["deferred", "waiting", "quiet"]) and
+          (is_nil(i.attention) or fragment("coalesce((?->>'failures')::int, 0)", i.attention) == 0),
+      limit: 1
+    )
+    |> Repo.exists?()
+  end
+
   @doc "Up to `limit` arrived or changed items without an outcome, reserving bounded slots for due wakeups and prioritizing by relationship tier across sources."
   def pending(profile_id, limit) when is_integer(limit) and limit > 0 do
     wakeup_reserve = min(@due_wakeup_reserve, max(div(limit, 4), 1))
@@ -1242,6 +1261,36 @@ defmodule Comma.MemberSourceItems do
       )
       |> Repo.update_all([])
     end)
+  end
+
+  @doc """
+  Atomically patches a deferred item's scheduling fields (`at`, `reason`, `pool`,
+  `next_at`) only while its `fingerprint` matches, `attention->>'outcome'` is
+  still `"deferred"`, and `(attention->>'at')::bigint` matches `expected_at`.
+  Preserves all unrelated keys (`prep_*`, `assessment`, `due_at`, `rechecks`)
+  and never resurrects an item concurrently marked `resolved`.
+  """
+  def redefer_if_unchanged(
+        %MemberSourceItem{id: id, fingerprint: fingerprint},
+        expected_at,
+        patch
+      )
+      when is_integer(expected_at) and is_map(patch) do
+    from(i in MemberSourceItem,
+      where:
+        i.id == ^id and
+          i.fingerprint == ^fingerprint and
+          fragment("?->>'outcome'", i.attention) == "deferred" and
+          fragment("(?->>'at')::bigint", i.attention) == ^expected_at,
+      update: [
+        set: [
+          attention: fragment("? || ?::jsonb", i.attention, ^patch)
+        ]
+      ]
+    )
+    |> Repo.update_all([])
+
+    :ok
   end
 
   @doc """

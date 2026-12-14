@@ -1,0 +1,73 @@
+// Unit tests for Telegram Mini App Web Cookie login & recovery contract in `comma_core`.
+
+import "comma_protocol"
+
+fn tg_web_info() -> HostInfo {
+  HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("0.1.0-pion") },
+    client_kind: comma_protocol::ClientKind::Web,
+    seed: 99L,
+    google: false,
+    timezone: None,
+  }
+}
+
+test "telegram web-cookie login updates expected_session on subsequent protected requests" {
+  let h = FakeHost::new(tg_web_info())
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+
+  h.cmd(CoreCmd::LoginTelegram("tg_valid_init", "g_1"))
+  debug_assert(h.has_request("POST", "/v1/comma/auth/telegram-miniapp"), "dispatched telegram-miniapp")
+  debug_assert(
+    h.respond(
+      "POST",
+      "/v1/comma/auth/telegram-miniapp",
+      200,
+      "{\"expires_at\":2000000000,\"session_id\":\"s_tg_new\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}",
+    ),
+    "200 signed in",
+  )
+  debug_assert(h.core.telegram_auth_status() == TelegramAuthStatus::TelegramSignedIn, "TelegramSignedIn")
+  // Subsequent protected request (workspaces/profile) must carry the new session id in x-comma-expected-session.
+  let mut saw_expected = false
+  for r in h.sent {
+    if r.req.path.starts_with("/v1/comma/workspaces") || r.req.path.starts_with("/v1/comma/profile") {
+      if comma_protocol::header_value(r.req.headers, comma_protocol::EXPECTED_AUTH_SESSION_HEADER) == Some("s_tg_new") {
+        saw_expected = true
+      }
+    }
+  }
+  debug_assert(saw_expected, "subsequent protected request carries expected_session=s_tg_new")
+}
+
+test "telegram web-cookie login network failure reconciles and RetrySession converges" {
+  let h = FakeHost::new(tg_web_info())
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}")
+
+  h.cmd(CoreCmd::LoginTelegram("tg_drop_init", "g_1"))
+  debug_assert(h.fail("POST", "/v1/comma/auth/telegram-miniapp", "network dropped"), "network failed")
+  debug_assert(h.core.telegram_auth_status() == TelegramAuthStatus::TelegramFailed, "TelegramFailed")
+  // Web-cookie reconcile automatically probes /v1/comma/auth/session with expected=unknown.
+  debug_assert(h.has_request("GET", "/v1/comma/auth/session"), "auto-reconcile probes auth/session")
+  // Fail the first auto-probe so the session remains indeterminate, then verify RetrySession converges.
+  debug_assert(h.fail("GET", "/v1/comma/auth/session", "still offline"), "reconcile probe failed")
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(h.has_request("GET", "/v1/comma/auth/session"), "RetrySession probes auth/session")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/auth/session",
+      200,
+      "{\"expires_at\":2000000000,\"session_id\":\"s_tg_recovered\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}",
+    ),
+    "RetrySession converged to signed in",
+  )
+  let is_signed_in = match h.core.session().phase {
+    comma_protocol::SessionPhase::SignedIn(_, _) => true
+    _ => false
+  }
+  debug_assert(is_signed_in, "session converged to SignedIn")
+}

@@ -1,6 +1,5 @@
-import { Button } from "@comma/ui/components/Button";
+import { Button, CloseButton } from "@comma/ui/components/Button";
 import { ButtonGroup } from "@comma/ui/components/Button/ButtonGroup";
-import { XIcon } from "@comma/ui/components/icons";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
 import { useState } from "react";
 import { BftApiError } from "./api";
@@ -218,14 +217,7 @@ function Pick({ label, onClear }: { label: string; onClear: () => void }) {
   return (
     <span className="bft-usage-pick">
       <span className="bft-truncate">{label}</span>
-      <Button
-        aria-label={t.clear(label)}
-        hierarchy="tertiary-gray"
-        iconLeading={<XIcon />}
-        iconOnly
-        onPress={onClear}
-        size="xs"
-      />
+      <CloseButton aria-label={t.clear(label)} onPress={onClear} size="sm" />
     </span>
   );
 }

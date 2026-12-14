@@ -168,6 +168,7 @@ pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model 
         comma_app_state::Part::Quote(q) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { q }, md_role(), ink_tertiary, wrap=true) }) }
         comma_app_state::Part::AttachedText(_src, txt) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { txt }, md_role(), ink_primary, wrap=true) }) }
         comma_app_state::Part::Card(c) => chat_card(col, model, c)
+        comma_app_state::Part::MemberChange(status, user) => comma_app::member_change_line(col, model, "", status, user)
         comma_app_state::Part::TurnFailed(tf) => {
           let _ = col.box(fn(c : view::View) -> Unit {
             let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
@@ -424,11 +425,39 @@ pub fn composer(parent : view::View, m : comma_app_state::AppModel, placeholder 
           max_lines=6,
           enter_sends=true,
           submitted=fn(s : String) { typed.set(s); go() },
-          edited=fn(s : String) { typed.set(s) },
+          edited=fn(s : String) {
+            let prev = signals::untracked(fn() { typed.get() })
+            let (sa, sb) = field.selection()
+            let caret = if sa == sb { sa } else { -1 }
+            match comma_app::ordered_list_after_single_newline(prev, s, caret~) {
+              Some((next, next_caret)) => {
+                field.set(next, caret=next_caret)
+                typed.set(next)
+              }
+              None => typed.set(s)
+            }
+          },
           size_by=fn() { type_body.size },
           line=type_body.line,
           colors_by=fn() { (ink_primary(), ink_placeholder(), brand()) },
         )
+        let _ = t.on_key_first(fn(k : view::Key) -> Bool {
+          if field.focused() && !field.composing() && k.code == ui::key_enter && k.mods == ui::mod_shift_key {
+            let text = field.text()
+            let (a, b) = field.selection()
+            let start = if a < b { a } else { b }
+            let end = if a < b { b } else { a }
+            match comma_app::ordered_list_newline(text, start, end) {
+              Some((next, caret)) => {
+                field.set(next, caret~)
+                typed.set(next)
+                return true
+              }
+              None => ()
+            }
+          }
+          false
+        })
         let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
         made = Some(t)
       })

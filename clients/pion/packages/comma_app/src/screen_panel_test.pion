@@ -1,0 +1,299 @@
+// A computer's screen in the Chat Sidebar (DeviceScreenPanel, ScreenStreamPanel.tsx's toolbar) over a port scripted
+// here: why it failed in a person's words (`screenFailure.ts`), its toolbar as it connects, plays and fails, Watch or
+// Control, and Try again only where trying again can help.
+
+import "comma_app_state"
+import "comma_i18n"
+import "hostapi"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+test "screen failure: codes and words sort as screenFailure.ts sorts them; only unreachable and other are tried again" {
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(screen_failure_kind("disconnected") == ScreenFailureKind::FailureUnreachable, "unreachable")
+  debug_assert(screen_failure_kind("screen_refused") == ScreenFailureKind::FailureRefused && screen_failure_kind("forbidden") == ScreenFailureKind::FailureRefused, "refused")
+  debug_assert(screen_failure_kind("App was not found: Notes") == ScreenFailureKind::FailureAppGone, "app gone")
+  debug_assert(screen_failure_kind(screen_decoder_unsupported) == ScreenFailureKind::FailureUnsupported, "unsupported")
+  debug_assert(screen_failure_kind("timeout") == ScreenFailureKind::FailureOther, "other")
+  debug_assert(screen_failure_retries("unreachable") && screen_failure_retries("bad_response"), "tried again")
+  debug_assert(!screen_failure_retries("unauthorized") && !screen_failure_retries("app was not found") && !screen_failure_retries(screen_decoder_unsupported), "not tried again")
+  debug_assert(screen_failure_words("unavailable") == msg("remote_screen_failure_unreachable"), "unreachable's words")
+  debug_assert(screen_failure_words("bad_response") == "" && screen_failure_words("The station broke.") == "The station broke.", "a bare code says nothing; words are said")
+  debug_assert(screen_control_refusal("Only members who may drive this computer can control it") == msg("remote_screen_control_refused_read_only"), "read-only")
+  debug_assert(screen_control_refusal("The workspace's access is not Full") == msg("remote_screen_control_refused_access"), "access")
+  debug_assert(screen_control_refusal("no") == msg("remote_screen_control_refused"), "any other")
+}
+
+// What the scripted port was asked, and how it says the screen stands.
+struct ScriptedScreen {
+  now : signals::Signal[ScreenNow]
+  control : signals::Signal[Bool]
+  refused : signals::Signal[String]
+  chosen : Array[Bool]
+  mut retries : Int
+  stats : signals::Signal[Option[ScreenStats]]
+  copied : signals::Signal[(Int, Bool)]
+  // (the picture the host draws, 1600 × 1000 in a 400 × 300 box of the stage, once `shows`)
+  pic : signals::Ref[Option[view::View]]
+  shows : signals::Ref[Bool]
+}
+
+fn scripted_screen() -> ScriptedScreen {
+  ScriptedScreen::{ now: signals::signal(ScreenNow::ScreenConnecting), control: signals::signal(false), refused: signals::signal(""), chosen: [], retries: 0, stats: signals::signal(None), copied: signals::signal((0, false)), pic: signals::ref_new(None), shows: signals::ref_new(false) }
+}
+
+fn ScriptedScreen::port(self : ScriptedScreen) -> ScreenPort {
+  ScreenPort::{
+    mount: fn(slot : view::View, _device : String, _task : String, _screen : String) {
+      let _ = slot.box(fn(b : view::View) {
+        let _ = b.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0))).shrink(view::Live::Is(0.0))
+        self.pic.v = Some(b)
+      })
+      true
+    },
+    now: fn(_d : String) { self.now.get() },
+    retry: fn(_d : String) { self.retries += 1 },
+    control: fn(_d : String) { self.control.get() },
+    choose: fn(_d : String, on : Bool) {
+      self.chosen.push(on)
+      self.control.set(on)
+    },
+    refused: fn(_d : String) { self.refused.get() },
+    again: fn(_d : String) { false },
+    stats: fn(_d : String) { self.stats.get() },
+    picture: fn(_d : String) { match self.pic.v { Some(n) if self.shows.v => Some((n, 1600, 1000)); _ => None } },
+    copied: fn(_d : String) { self.copied.get() },
+  }
+}
+
+fn screen_rig(sc : ScriptedScreen, task : String, screen~ : String = "display", m~ : comma_app_state::AppModel = comma_app_state::AppModel::new(tasks=[])) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  set_screen_view(Some(sc.port()))
+  ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    follow_device_prefs(root, m)
+    let layer = own_layer(root, None)
+    side_screen_panel(root, Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task, screen })
+  }, w=480.0, h=360.0)
+}
+
+test "screen panel: connecting, then live with Watch and Control; Control chosen is said to the host, a refusal is shown" {
+  let sc = scripted_screen()
+  let t = screen_rig(sc, "")
+  debug_assert(t.find(msg("remote_screen_connecting")).is_some(), "connecting, on the stage and in the toolbar")
+  debug_assert(t.find(msg("remote_screen_watch")).is_some() && t.find(msg("remote_screen_control")).is_some(), "Watch and Control")
+  debug_assert(t.find(msg("remote_screen_retry")).is_none(), "nothing to try again")
+  sc.now.set(ScreenNow::ScreenLive)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_live")).is_some() && t.find(msg("remote_screen_connecting")).is_none(), "live: the stage is the host's picture")
+  t.tap_text(msg("remote_screen_control"))
+  debug_assert(sc.chosen == [true], "Control said to the host: \{sc.chosen.length()}")
+  sc.refused.set("Only members who may drive this computer can control it")
+  sc.control.set(false)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_control_refused_read_only")).is_some(), "why it was not let drive")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen panel: failed says why and offers Try again; a Task's sandbox has no Control; no host says it cannot here" {
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenFailed("unreachable"))
+  let t = screen_rig(sc, "task_1")
+  debug_assert(t.find(msg("remote_screen_failed")).is_some() && t.find(msg("remote_screen_failure_unreachable")).is_some(), "failed, and why")
+  debug_assert(t.find(msg("remote_screen_not_connected")).is_some(), "the toolbar's line")
+  debug_assert(t.find(msg("remote_screen_control")).is_none(), "a sandbox is only looked at")
+  t.tap_text(msg("remote_screen_retry"))
+  debug_assert(sc.retries == 1, "Try again asked the host")
+  t.dispose()
+  set_screen_view(None)
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let layer = own_layer(root, None)
+    side_screen_panel(root, Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "display" })
+  }, w=480.0, h=360.0)
+  debug_assert(t2.find(msg("remote_screen_unsupported_build")).is_some() && t2.find(msg("remote_screen_retry")).is_none(), "no stream here: said, nothing to try")
+  t2.dispose()
+}
+
+test "screen links: comma:screen/<device>/<screen> parses as screenLinks.ts does, and opens the computer's screen beside the chat" {
+  debug_assert(parse_screen_link("comma:screen/dev_1/display") == Some(("dev_1", "display")), "the display")
+  debug_assert(parse_screen_link("comma:screen/dev%201/android%3Aemu-5554") == Some(("dev 1", "android:emu-5554")), "escaped parts, a device's screen")
+  debug_assert(parse_screen_link("comma:screen/dev_1/app") is None && parse_screen_link("comma:screen/dev_1") is None && parse_screen_link("comma:screen/a/b/c") is None, "no other screen, nothing missing or more")
+  debug_assert(parse_screen_link("comma:screen/dev_1/simulator%3A..%2Fx") is None && parse_screen_link("https://x.io") is None, "a device id with a path in it, another scheme")
+  let m = comma_app_state::AppModel::new(tasks=[])
+  open_link_url(Some(m), "comma:screen/dev_1/display")
+  let tabs = m.sidebar.tabs.get()
+  debug_assert(tabs.length() == 1 && tabs[0] == comma_app_state::SideTab::Screen(comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "display" }), "a computer's own screen: Watch or Control")
+  open_link_url(Some(m), "comma:screen/dev_1/display")
+  debug_assert(m.sidebar.tabs.get().length() == 1, "one tab for it")
+}
+
+test "screen panel: a device of the computer (android, simulator) offers Watch and Control too; Control is said to the host" {
+  for screen in ["android:emu-5554", "simulator:A1B2"] {
+    let sc = scripted_screen()
+    sc.now.set(ScreenNow::ScreenLive)
+    let t = screen_rig(sc, "", screen~)
+    debug_assert(t.find(msg("remote_screen_control")).is_some() && t.find(msg("remote_screen_watch")).is_some(), "Watch and Control: \{screen}")
+    t.tap_text(msg("remote_screen_control"))
+    debug_assert(sc.chosen == [true], "Control asked: \{screen}")
+    t.dispose()
+  }
+  set_screen_view(None)
+}
+
+fn sp_stats() -> ScreenStats {
+  ScreenStats::{ ..screen_stats_none(), codec: "h265", width: 1600, height: 1000, frames: 60, bytes: 125000L, rtt: Some(1200.0), loss: Some(0.0), latency: Some((31.0, 12.0)), capture: "ScreenCaptureKit", hardware: Some(true) }
+}
+
+test "screen figures: rows as ScreenStatsPanel.tsx groups them, tones and words" {
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(screen_bitrate_text(850000.0) == "850 kbps" && screen_bitrate_text(4200000.0) == "4.2 Mbps" && screen_bitrate_text(33000000.0) == "33 Mbps", "bitrates")
+  debug_assert(screen_loss_text(0.0) == "0%" && screen_loss_text(2.54) == "2.5%" && screen_loss_text(28.6) == "28.6%", "loss")
+  debug_assert(screen_codec_text("h264") == "H.264" && screen_codec_text("av1") == "AV1", "codecs")
+  debug_assert(screen_rtt_tone(Some(299.0)) == 0 && screen_rtt_tone(Some(300.0)) == 1 && screen_rtt_tone(Some(1000.0)) == 2 && screen_loss_tone(Some(1.0)) == 1 && screen_loss_tone(Some(10.0)) == 2, "tones")
+  debug_assert(screen_link_tone(sp_stats()) == 2, "the worse of the two")
+  let rows = screen_stat_rows(ScreenStats::{ ..sp_stats(), rate: Some((60.0, 1000000.0)) })
+  debug_assert(rows.length() == 2, "the link's and the picture's")
+  debug_assert(rows[0][0] == (msg("remote_screen_stat_rtt"), "1200 ms", 2) && rows[0].length() == 6, "round trip, latency, before sent, fps, bitrate, loss")
+  debug_assert(rows[1] == [(msg("remote_screen_stat_picture"), "1600×1000", 0), (msg("remote_screen_stat_codec"), "H.265", 0), (msg("remote_screen_stat_capture"), "ScreenCaptureKit", 0), (msg("remote_screen_stat_encoder"), msg("remote_screen_stat_hardware"), 0)], "the picture's rows")
+  debug_assert(screen_stat_rows(screen_stats_none()).length() == 0, "nothing had: no rows, no groups")
+}
+
+test "screen to chat: the conversation beside it, else Home's chat, opened from another page; a frame cut out of its letterbox" {
+  debug_assert(screen_chat_thread("c-42") == ("c-42", false) && screen_chat_thread("home") == ("home", false) && screen_chat_thread("place:drive") == ("home", true), "where it goes")
+  debug_assert(screen_fitted(400.0, 300.0, 1600, 1000) == (0.0, 25.0, 400.0, 250.0), "letterboxed top and bottom")
+  debug_assert(screen_fitted(400.0, 300.0, 0, 0) == (0.0, 0.0, 0.0, 0.0), "no picture")
+  // (a 3 × 2 premultiplied picture: its middle column, one half-covered pixel straightened)
+  let px = FixedArray::make(3 * 2 * 4, 0.to_byte())
+  for i in 0..<6 {
+    px[i * 4] = 200.to_byte()
+    px[i * 4 + 3] = 255.to_byte()
+  }
+  px[1 * 4] = 64.to_byte()
+  px[1 * 4 + 3] = 128.to_byte()
+  match screen_crop(3, 2, px, 1, 0, 1, 5) {
+    Some((w, h, out)) => debug_assert(w == 1 && h == 2 && out[0].to_int() == 128 && out[3].to_int() == 128 && out[4].to_int() == 200, "held to the picture, straight colours: \{out[0].to_int()}")
+    None => abort("a column")
+  }
+  debug_assert(screen_crop(3, 2, px, 5, 0, 1, 1) is None, "nothing of it inside")
+  debug_assert(screen_crop(3, 2, px, 0, 0, 0, 2) is None && screen_crop(3, 2, px, 0, 0, 2, 0) is None, "no width or no height")
+  match screen_crop(3, 2, px, -2, -1, 3, 2) {
+    Some((w, h, out)) => debug_assert(w == 1 && h == 1 && out[3].to_int() == 255, "a start before it: held to its corner")
+    None => abort("its corner")
+  }
+  debug_assert(screen_crop(3, 2, FixedArray::make(8, 0.to_byte()), 0, 0, 3, 2) is None, "pixels short of their size: none")
+}
+
+test "screen panel: Ask Comma waits for a picture and says when it has none; the bars open the figures; a copy there is said" {
+  let sc = scripted_screen()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = screen_rig(sc, "", m~)
+  debug_assert(t.find(msg("remote_screen_stats")).is_none(), "its figures closed")
+  t.tap_by_name(msg("remote_screen_ask_comma"))
+  debug_assert(m.ui.notice_queue.get().length() == 0, "not live: Ask Comma does nothing")
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.stats.set(Some(sp_stats()))
+  t.draw()
+  t.tap_by_name(msg("remote_screen_ask_comma"))
+  let q = m.ui.notice_queue.get()
+  debug_assert(q.length() == 1 && q[0].said == "remote_screen_ask_comma_no_picture", "no picture to send: said")
+  t.tap_by_name(msg("remote_screen_stats"))
+  t.advance(400.0)
+  t.draw()
+  debug_assert(t.find("1600×1000").is_some() && t.find("H.265").is_some() && t.find("1200 ms").is_some(), "its figures, read")
+  sc.stats.set(None)
+  t.draw()
+  t.advance(400.0)
+  t.draw()
+  debug_assert(t.find("1600×1000").is_none(), "nothing shows: closed")
+  sc.copied.set((1, true))
+  t.draw()
+  let q2 = m.ui.notice_queue.get()
+  debug_assert(q2.length() >= 1 && q2[q2.length() - 1].said == "remote_screen_copied", "a copy there said")
+  t.dispose()
+  set_screen_view(None)
+}
+
+// (what the renderer reads back of a snapshot `w` px wide: the picture's rows (from `top`, `rows` of them) a colour,
+// what is round it nothing)
+fn sp_read_hook(w : Int, top : Int, rows : Int) -> Unit {
+  hostapi::set_layer_read_hook(fn(_id : Int, out : FixedArray[Byte], max_len : Int) -> Int {
+    let h = max_len / (w * 4)
+    for y in 0..<h {
+      for x in 0..<w {
+        let i = (y * w + x) * 4
+        let on = y >= top && y < top + rows
+        out[i] = (if on { 200 } else { 0 }).to_byte()
+        out[i + 1] = (if on { 30 } else { 0 }).to_byte()
+        out[i + 2] = (if on { 60 } else { 0 }).to_byte()
+        out[i + 3] = (if on { 255 } else { 0 }).to_byte()
+      }
+    }
+    w * h * 4
+  })
+}
+
+fn sp_attached(fx : Array[comma_app_state::Effect]) -> Array[(String, String, Bytes)] {
+  let out : Array[(String, String, Bytes)] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Attach(th, files, true)) => {
+        for f in files {
+          out.push((th, f.1, f.2))
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+test "screen panel: Ask Comma puts the frame, cut out of its letterbox at its own size, into the chat beside it; from a page, Home's" {
+  // (1600 × 1000 fitted in 400 × 300: 400 × 250 from y 25; read back at 4 times, 1600 × 1200, the picture rows 100..1100)
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.shows.v = true
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("c-42")))
+  m.sidebar.host.set("c-42")
+  let t = screen_rig(sc, "", m~)
+  // (a host that draws off the screen, as the desktop's does)
+  let ext = hostapi::host_ext()
+  let was_supported = ext.layer_supported
+  let was_render = ext.layer_render
+  ext.layer_supported = fn() -> Bool { true }
+  ext.layer_render = fn(_id, _pw, _ph, _sc, _inst, _cnt) { true }
+  sp_read_hook(1600, 100, 1000)
+  t.tap_by_name(msg("remote_screen_ask_comma"))
+  let got = sp_attached(fx)
+  debug_assert(got.length() == 1 && got[0].0 == "c-42" && got[0].1 == "screen.png", "into the conversation beside it: \{got.length()}")
+  match pixels::decode_png(got[0].2) {
+    Some((w, h, px)) => {
+      debug_assert(w == 1600 && h == 1000, "at its own size, its letterbox cut: \{w}×\{h}")
+      debug_assert(px[0].to_int() == 200 && px[1].to_int() == 30 && px[3].to_int() == 255, "its first pixel the picture's")
+      let last = (w * h - 1) * 4
+      debug_assert(px[last].to_int() == 200 && px[last + 3].to_int() == 255, "its last too: nothing of the letterbox")
+    }
+    None => abort("a PNG")
+  }
+  debug_assert(m.route.get() == comma_app_state::Route::Chat("c-42") && m.ui.notice_queue.get().length() == 0, "the chat stays where it is, nothing said")
+  // From a page beside no conversation: Home's chat, opened.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  m.sidebar.host.set("place:drive")
+  t.draw()
+  t.tap_by_name(msg("remote_screen_ask_comma"))
+  let got2 = sp_attached(fx)
+  debug_assert(got2.length() == 2 && got2[1].0 == "home", "Home's chat")
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "and Home opened")
+  t.dispose()
+  set_screen_view(None)
+  hostapi::set_layer_read_hook(fn(_id : Int, _out : FixedArray[Byte], _n : Int) -> Int { 0 })
+  ext.layer_supported = was_supported
+  ext.layer_render = was_render
+}

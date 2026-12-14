@@ -1,0 +1,167 @@
+// Web PostHog analytics wiring for `comma_web` over `comma_bridge::Bridge::set_analytics`.
+// Strictly honors `usageAnalyticsEnabled` consent; emits RFC 4122 v4 UUIDs; installs no sink when unconfigured.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "ui"
+
+fn hex_nibble(n : Int) -> String {
+  let d = n & 15
+  "0123456789abcdef".slice(d, d + 1)
+}
+
+///|
+/// Produces a standard RFC 4122 v4 UUID (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`), using `crypto.randomUUID()`
+/// in the browser (`ui::env("__random_uuid")`) with a deterministic-format xorshift64* fallback for native tests.
+pub fn web_uuid_v4(seed : Int64) -> String {
+  let env_id = ui::env("__random_uuid")
+  if env_id.length() == 36 {
+    return env_id
+  }
+  let mut s1 = seed ^ 0x9E3779B97F4A7C15L
+  if s1 == 0L {
+    s1 = 0x243F6A8885A308D3L
+  }
+  let next64 = fn() -> Int64 {
+    s1 = s1 ^ (s1 >> 12)
+    s1 = s1 ^ (s1 << 25)
+    s1 = s1 ^ (s1 >> 27)
+    s1 * 2685821657736338717L
+  }
+  let hi = next64()
+  let lo = next64()
+  let sb = StringBuilder::new()
+  for i in 0..<32 {
+    if i == 8 || i == 12 || i == 16 || i == 20 {
+      sb.write_string("-")
+    }
+    let word = if i < 16 { hi } else { lo }
+    let shift = ((15 - (i % 16)) * 4)
+    let mut nib = ((word >> shift) & 15L).to_int()
+    if i == 12 {
+      nib = 4
+    } else if i == 16 {
+      nib = (nib & 3) | 8
+    }
+    sb.write_string(hex_nibble(nib))
+  }
+  sb.to_string()
+}
+
+pub struct WebAnalyticsHost {
+  key : String
+  host : String
+  anon_ids : Map[Int, String]
+  mut stopped_gen : Int
+  mut seq : Int64
+  now_ms : () -> Int64
+  send : (String, String) -> Unit
+}
+
+pub fn WebAnalyticsHost::new(
+  key : String,
+  host : String,
+  now_ms : () -> Int64,
+  send : (String, String) -> Unit,
+) -> WebAnalyticsHost {
+  WebAnalyticsHost::{ key, host, anon_ids: Map::new(), stopped_gen: -1, seq: 0L, now_ms, send }
+}
+
+fn WebAnalyticsHost::anon(self : WebAnalyticsHost, n : Int) -> String {
+  match self.anon_ids.get(n) {
+    Some(id) => id
+    None => {
+      self.seq = self.seq + 1L
+      let id = web_uuid_v4((self.now_ms)() ^ (n.to_int64() << 20) ^ self.seq)
+      self.anon_ids.set(n, id)
+      id
+    }
+  }
+}
+
+pub fn WebAnalyticsHost::sink(self : WebAnalyticsHost, r : comma_app_state::AnalyticsRecord) -> Unit {
+  if self.key == "" || r.generation <= self.stopped_gen {
+    return
+  }
+  let (distinct, identified) = match r.who {
+    comma_app_state::AnalyticsWho::Identified(u) => (u, true)
+    comma_app_state::AnalyticsWho::Anonymous(n) => (self.anon(n), false)
+  }
+  let props : Array[(String, json::Json)] = []
+  for p in r.event.props {
+    props.push(p)
+  }
+  props.push(("$lib", json::Json::Str("web")))
+  props.push(("runtime", json::Json::Str("web")))
+  props.push(("$process_person_profile", json::Json::Bool(identified)))
+  if r.event.name == "$identify" {
+    props.push(("$anon_distinct_id", json::Json::Str(self.anon(r.anon))))
+  }
+  let ev = match comma_app_state::analytics_sanitize(comma_app_state::AnalyticsEvent::{ name: r.event.name, props }) {
+    Some(e) => e
+    None => return
+  }
+  let now = (self.now_ms)()
+  self.seq = self.seq + 1L
+  let event_uuid = web_uuid_v4(now ^ (self.seq * 0x517CC1B727220A95L))
+  let body = comma_protocol::encode(json::Json::obj([
+    ("api_key", json::Json::Str(self.key)),
+    ("event", json::Json::Str(ev.name)),
+    ("distinct_id", json::Json::Str(distinct)),
+    ("properties", json::Json::obj(ev.props)),
+    ("timestamp", json::Json::Str(comma_protocol::format_utc_iso_ms(now))),
+    ("uuid", json::Json::Str(event_uuid)),
+  ]))
+  (self.send)(self.host, body)
+}
+
+pub fn WebAnalyticsHost::stopped(self : WebAnalyticsHost, generation : Int) -> Unit {
+  if generation > self.stopped_gen {
+    self.stopped_gen = generation
+  }
+}
+
+///|
+/// Wires `bridge` to browser PostHog capture when `key` (or `ui::env("__posthog_key")`) is non-empty.
+/// Returns `None` with zero side effects when unconfigured.
+pub fn install_web_analytics(
+  bridge : comma_bridge::Bridge,
+  key~ : String = "",
+  host~ : String = "",
+  channel~ : String = "",
+  send? : (String, String) -> Unit,
+) -> Option[WebAnalyticsHost] {
+  let k = if key != "" { key } else { ui::env("__posthog_key") }
+  if k == "" {
+    return None
+  }
+  let h_raw = if host != "" { host } else { ui::env("__posthog_host") }
+  let h_url = if h_raw != "" { h_raw } else { "https://us.i.posthog.com" }
+  let ch = if channel != "" { channel } else { bridge.model.app_channel() }
+  let t0 = hostapi::wall_ms().to_int64()
+  let sender = match send {
+    Some(f) => f
+    None =>
+      fn(target_host : String, body : String) {
+        let payload = comma_protocol::encode(json::Json::obj([
+          ("host", json::Json::Str(target_host)),
+          ("body", json::Json::Str(body)),
+        ]))
+        let _ = ui::env("__analytics_send:" + payload)
+      }
+  }
+  let ah = WebAnalyticsHost::new(k, h_url, fn() { hostapi::wall_ms().to_int64() }, sender)
+  bridge.set_analytics(
+    comma_app_state::AnalyticsCommon::{ channel: ch, app_version: "0.1.0-web", build_sha: "web" },
+    fn() {
+      let dt = hostapi::wall_ms().to_int64() - t0
+      if dt > 0L { dt } else { 0L }
+    },
+    fn(r : comma_app_state::AnalyticsRecord) { ah.sink(r) },
+    fn(g : Int) { ah.stopped(g) },
+  )
+  Some(ah)
+}

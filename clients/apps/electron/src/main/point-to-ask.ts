@@ -408,7 +408,7 @@ export class PointToAskController implements PointToAskProvider {
         view.editableTarget = undefined;
       }
       publish();
-      if (!snap.windowOnly && snap.screenshotPngBase64)
+      if (!snap.protected && snap.screenshotPngBase64)
         file = await d.prepareScreenshotRef(workspace, snap.screenshotPngBase64, check);
       check();
     };

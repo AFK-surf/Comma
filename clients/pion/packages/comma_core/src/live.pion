@@ -87,6 +87,11 @@ enum LiveReq {
   PluginSourcesCancel
   // (workspace, plugin, number): an install or a reconnect with the credential the person typed
   PluginCredentials(String, String, Int)
+  // (workspace, load): the owner's personal IM settings and send log read; (workspace, change): a change of them
+  // (personal_im.pion)
+  PersonalImSettings(String, Int)
+  PersonalImAudits(String, Int)
+  PersonalImSave(String, Int)
   // (group, conversation, workspace_gen, request_seq)
   TaskPreview(String, String, Int, Int)
   // (conversation): a Task's status ended by hand, its run switched
@@ -322,6 +327,8 @@ struct PluginsState {
   sources_pending : Map[String, (String, String)]
   // The credential an install waits for (a `configure` notice, plugins.ts:1031), one at a time.
   mut credentials : Option[PluginCredentialsAsk]
+  // The sole owner's personal IM settings and send log (personal_im.pion).
+  mut personal_im : PersonalImState
 }
 
 // An install or a reconnect that waits for the person in the browser (`Authorization`, plugins.ts:95): its workspace
@@ -527,6 +534,7 @@ fn new_plugins() -> PluginsState {
     sources_confirmation: Map::new(),
     sources_pending: Map::new(),
     credentials: None,
+    personal_im: new_personal_im(),
   }
 }
 
@@ -817,6 +825,14 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::DeclineRequest(group, conv, req) => self.request_action(group, conv, req, "decline", comma_protocol::jobj([]))
     CoreCmd::DecideRequest(group, conv, req, approved) =>
     self.request_action(group, conv, req, "decision", comma_protocol::agent_decision_body(approved))
+    CoreCmd::CompleteTaskCreate(group, conv, req, kind, parts) =>
+    self.request_action(group, conv, req, "task-create", comma_protocol::agent_task_create_body(kind, parts.to_array()))
+    CoreCmd::DecidePersonalImSend(group, conv, req, approved, trust, sha) =>
+    // (approving needs the digest the person saw: agentRequests.ts:555)
+    if !approved || comma_protocol::js_trim(sha) != "" {
+      self.request_action(group, conv, req, "personal-im-send", comma_protocol::personal_im_send_body(approved, trust, sha))
+    }
+    CoreCmd::PersonalIm(cmd) => self.personal_im_cmd(cmd)
     CoreCmd::ShareRequestLocation(group, conv, req, latitude, longitude, accuracy) =>
     self.request_action(group, conv, req, "location", comma_protocol::agent_location_body(latitude, longitude, accuracy))
     CoreCmd::AutoShareRequestLocation(request, position) => self.auto_share_location(request, position)
@@ -907,6 +923,17 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::StartTaskAt(key, ws, text, place) => self.start_task_at(key, ws, text, place)
     CoreCmd::StartStationTask(key, ws, text, station, runtime, profile, model, effort, title) => self.start_station_task_cmd(key, ws, text, station, runtime, profile, model, effort, title~)
     CoreCmd::ReadStationProfiles(ws, station) => self.read_station_profiles(if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, station)
+    CoreCmd::PanelDismissalsRead => self.panel_read()
+    CoreCmd::PanelDismissalsRefresh => self.panel_refresh()
+    CoreCmd::PanelDismiss(id, rev) => self.panel_dismissed([(id, rev)])
+    CoreCmd::PanelDismissMany(entries) => self.panel_dismissed(entries.to_array())
+    CoreCmd::UpdateRuntime(key, ws, target, runtime, lang) => self.update_runtime(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, target, runtime, lang)
+    CoreCmd::OpenScreenView(key, ws, device, screen, headers) => self.open_screen_view(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, device, screen, headers.to_array())
+    CoreCmd::DuplexWrite(key, bytes) => self.duplex_write(key, bytes.to_bytes())
+    CoreCmd::DuplexCloseWrite(key) => self.duplex_close_write(key)
+    CoreCmd::DuplexClose(key) => self.duplex_close(key)
+    CoreCmd::KeepSandboxScreen(key, task) => self.keep_sandbox_screen(key, task)
+    CoreCmd::ReadRuntimeUpdate(key, ws, station, runtime, lang) => self.read_runtime_update(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, station, runtime, lang)
     CoreCmd::ListTaskDevices(plugin) => self.list_task_devices(plugin)
     CoreCmd::ReadTaskModels => self.read_task_models()
     CoreCmd::SendTaskRequest(key, grant, text) => self.send_task_request(key, grant, text)
@@ -1013,6 +1040,9 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::PluginSourcesConfirm(ws, plugin) => self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.on_plugin_source_confirmed(ws, plugin, None) }, fn(e : comma_protocol::ApiError) { self.on_plugin_source_confirmed(ws, plugin, Some(e.code)) })
     LiveReq::PluginSourcesRemove(ws, plugin) => self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.on_plugin_source_removed(ws, plugin, None) }, fn(e : comma_protocol::ApiError) { self.on_plugin_source_removed(ws, plugin, Some(e.code)) })
     LiveReq::PluginSourcesCancel => self.on_product(gen, r, timed_out, fn(_v : json::Json) { () }, fn(_e : comma_protocol::ApiError) { () })
+    LiveReq::PersonalImSettings(ws, load) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_personal_im_settings(ws, load, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_personal_im_settings(ws, load, Err(e)) })
+    LiveReq::PersonalImAudits(ws, load) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_personal_im_audits(ws, load, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_personal_im_audits(ws, load, Err(e)) })
+    LiveReq::PersonalImSave(ws, seq) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_personal_im_saved(ws, seq, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_personal_im_saved(ws, seq, Err(e)) })
     LiveReq::PluginCredentials(ws, plugin, number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_started(ws, plugin, number, true, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_started(ws, plugin, number, true, Err(e)) })
     LiveReq::TaskPreview(group, conv, ws_gen, seq) => self.on_task_preview(gen, group, conv, ws_gen, seq, r, timed_out)
     LiveReq::TaskStatusSet(conv, inst) => self.on_task_status_set(gen, conv, inst, r, timed_out)

@@ -2301,8 +2301,9 @@ describe("ProactivityService", () => {
     ).toHaveLength(2);
   });
 
-  it("drops a T1 card silently when monotonic time passes T1_BUDGET_MS before T1 settles", async () => {
+  it("shows an already-arrived T1 card without thumbnail when monotonic time passes T1_BUDGET_MS and focus is unchanged", async () => {
     let mono = 1_000;
+    let thumbCalled = 0;
     const t = setup({
       monotonic: () => mono,
       fileDecide: async () => {
@@ -2314,14 +2315,18 @@ describe("ProactivityService", () => {
           margin_bp: 4_000,
         };
       },
-      thumbnail: async () => "iVBORw0KGgo=",
+      thumbnail: async () => {
+        thumbCalled++;
+        return "iVBORw0KGgo=";
+      },
     });
     await t.enable({ ...t.on, fileCloudRankEnabled: true });
     await copied(t, SHOT);
     await type(t, focus("发你刚才的截图"));
     expect(t.decideCalls).toHaveLength(1);
-    expect(t.shown).toHaveLength(0);
-    expect(t.host.filter((entry) => entry.startsWith("show:"))).toHaveLength(0);
+    expect(thumbCalled).toBe(0);
+    expect(t.shown).toHaveLength(1);
+    expect(t.shown[0]!.thumbnailPngBase64).toBeNull();
   });
 
   it("hides an on-screen T1 card immediately when punctuation removal turns text into a hard refusal, and blocks 严禁发送", async () => {
@@ -2622,6 +2627,7 @@ describe("ProactivityService", () => {
       },
     });
 
+    // Fullscreen Apple Notes is allowed and still forwards localWriting.
     t.events().focus({
       ...focus("想做一个新需求 PRD 方案，先梳理核心流程", {
         bundleId: "com.apple.Notes",
@@ -2633,6 +2639,22 @@ describe("ProactivityService", () => {
         fullscreen: true,
       },
     });
+    expect(vetoes).toBe(0);
+    expect(seen.at(-1)).toMatchObject({
+      localWriting: {
+        bundleId: "com.apple.Notes",
+        title: "Product Notes",
+      },
+    });
+
+    // Privacy veto (e.g. private window) still withholds localWriting.
+    t.events().focus(
+      focus("想做一个新需求 PRD 方案，先梳理核心流程", {
+        bundleId: "com.apple.Notes",
+        role: "AXWebArea",
+        title: "Private Window",
+      })
+    );
     expect(vetoes).toBe(1);
   });
 
@@ -2913,6 +2935,70 @@ describe("ProactivityService", () => {
     );
   });
 
+  it("syncs clipboard changeCount on empty internal-restore events without admitting files or re-evaluating", async () => {
+    let pasteboardCount = 7;
+    let decideCalls = 0;
+    const pasteExpectedCounts: number[] = [];
+    const currentFocus = focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”");
+    const t = setup({
+      fileDecide: async () => {
+        decideCalls += 1;
+        return { need_bp: 2_000, pick: "", top1_bp: 2_000, margin_bp: 0 };
+      },
+      onRequest: (message) => {
+        if (message.type === "sample") return currentFocus;
+        if (message.type === "paste_file") {
+          pasteExpectedCounts.push(message.expectedChangeCount);
+          if (message.expectedChangeCount !== pasteboardCount) {
+            return {
+              type: "paste_result",
+              requestId: message.requestId,
+              status: "rejected",
+              reason: "clipboard_changed",
+              snapshotId: null,
+              writtenChangeCount: null,
+              changeCount: pasteboardCount,
+            };
+          }
+          pasteboardCount += 1;
+          return {
+            type: "paste_result",
+            requestId: message.requestId,
+            status: "posted",
+            reason: null,
+            snapshotId: `s-${pasteboardCount}`,
+            writtenChangeCount: pasteboardCount,
+            changeCount: pasteboardCount,
+          };
+        }
+        return null;
+      },
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, SHOT, 5);
+    await type(t, focus("发你看看"), STABLE_TEXT_CJK_MS);
+    const admitsBefore = t.diagLogs.filter((l) => l.event === "admit").length;
+    const decidesBefore = decideCalls;
+
+    // Sensor reports internal fill-back clipboard restore via count-sync-only event (empty filePaths).
+    t.events().clipboard({ type: "clipboard", changeCount: 7, filePaths: [] });
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(t.diagLogs.filter((l) => l.event === "admit")).toHaveLength(admitsBefore);
+    expect(decideCalls).toBe(decidesBefore);
+
+    // Subsequent Apply uses synced changeCount 7 and succeeds without degrading to copy_or_drag.
+    await type(t, currentFocus);
+    const card = t.shown.at(-1)!;
+    expect(card.actionMode).toBe("attach");
+    t.act(card.cardId, "attach");
+    await t.clock.advanceTo(t.clock.now());
+    expect(pasteExpectedCounts).toEqual([7]);
+    expect(t.host).toContain(`hide:${card.cardId}`);
+    expect(t.host.some((entry) => entry.startsWith(`update:${card.cardId}`))).toBe(
+      false
+    );
+  });
+
   it("re-evaluates on fresh T0 screenshot within 15 s of typing", async () => {
     let decideCalls = 0;
     const t = setup({
@@ -3002,6 +3088,46 @@ describe("ProactivityService", () => {
     expect(t.shown).toHaveLength(1);
   });
 
+  it("re-evaluates on fresh T0 evidence after a card is skipped or misses its shown receipt", async () => {
+    let decideCalls = 0;
+    const t = setup({
+      autoShown: false,
+      fileDecide: async () => {
+        decideCalls++;
+        return SURE;
+      },
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, SHOT, 1);
+    await type(t, focus("看看我刚截的图"), STABLE_TEXT_CJK_MS);
+    expect(t.shown).toHaveLength(1);
+    expect(decideCalls).toBe(1);
+
+    // CardHost skips the card (occluded) before any shown receipt -> moment was not shown.
+    t.hostSays({ type: "skipped", cardId: t.shown[0]!.cardId, reason: "occluded" });
+    await t.clock.advanceTo(t.clock.now() + 200);
+    await copied(t, `${HOME}/Desktop/Screenshot 2026-01-15 at 12.05.00.png`, 2);
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(decideCalls).toBe(2);
+    expect(t.shown).toHaveLength(2);
+
+    // Second card misses its shown receipt (no_receipt timeout) -> still allowed to re-evaluate.
+    await t.clock.advanceTo(t.clock.now() + SHOWN_RECEIPT_TIMEOUT_MS + 1);
+    await copied(t, `${HOME}/Desktop/Screenshot 2026-01-15 at 12.06.00.png`, 3);
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(decideCalls).toBe(3);
+    expect(t.shown).toHaveLength(3);
+
+    // Once a shown receipt arrives and the card closes, fresh T0 for the same moment must not re-show.
+    t.hostSays({ type: "shown", cardId: t.shown[2]!.cardId });
+    t.hostSays({ type: "closed", cardId: t.shown[2]!.cardId, reason: "timeout" });
+    await t.clock.advanceTo(t.clock.now() + 200);
+    await copied(t, `${HOME}/Desktop/Screenshot 2026-01-15 at 12.07.00.png`, 4);
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(decideCalls).toBe(3);
+    expect(t.shown).toHaveLength(3);
+  });
+
   it("re-evaluates when late Vision OCR context arrives for a recent draft", async () => {
     const t = setup({
       fileDecide: async (request) => {
@@ -3037,6 +3163,141 @@ describe("ProactivityService", () => {
     await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
     expect(t.shown).toHaveLength(1);
     expect(t.shown[0]!.fileName).toBe("clip-1.png");
+  });
+
+  it("rescues OCR arriving during an in-flight T1 evaluation and skips re-eval if first round showed or draft changed", async () => {
+    // Case 1: OCR arrives while first T1 eval (without OCR context) is in flight -> first eval abstains -> re-evaluates once with OCR context and shows card.
+    let resolveFirst!: (v: typeof SURE) => void;
+    let calls = 0;
+    const t = setup({
+      fileDecide: (req) => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise((r) => {
+            resolveFirst = r;
+          });
+        }
+        return Promise.resolve(
+          req.candidates.some((c) => c.context?.includes("季度营收"))
+            ? SURE
+            : { need_bp: 2_000, pick: "", top1_bp: 2_000, margin_bp: 0 }
+        );
+      },
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    t.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: "/var/folders/xx/comma-clip-shots-77/clip-2.png",
+      changeCount: 1,
+      bundleId: "com.apple.Terminal",
+      appName: "Terminal",
+      windowTitle: "report",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await type(t, focus("发你刚截的营收表"), STABLE_TEXT_CJK_MS);
+    expect(calls).toBe(1);
+    expect(t.shown).toHaveLength(0);
+
+    // OCR lands while first T1 evaluation is still in flight.
+    const ocrReq = t.ocrCalls[0]!;
+    expect(ocrReq).toBeDefined();
+    t.hostSays({
+      type: "ocrResult",
+      requestId: ocrReq.requestId,
+      text: "季度营收 Q4 报表",
+    });
+    // First T1 finishes with abstain -> should schedule one re-evaluation with OCR context.
+    resolveFirst({ need_bp: 2_000, pick: "", top1_bp: 2_000, margin_bp: 0 });
+    await t.clock.advanceTo(t.clock.now());
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    await t.clock.advanceTo(t.clock.now());
+    expect(calls).toBe(2);
+    expect(t.shown).toHaveLength(1);
+    expect(t.shown[0]!.fileName).toBe("clip-2.png");
+
+    // Case 2: First eval already showed a card -> no extra re-evaluation.
+    let resolveShown!: (v: typeof SURE) => void;
+    let calls2 = 0;
+    const t2 = setup({
+      fileDecide: () => {
+        calls2 += 1;
+        return new Promise((r) => {
+          resolveShown = r;
+        });
+      },
+    });
+    await t2.enable({ ...t2.on, fileCloudRankEnabled: true });
+    t2.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: "/var/folders/xx/comma-clip-shots-77/clip-3.png",
+      changeCount: 1,
+      bundleId: "com.apple.Terminal",
+      appName: "Terminal",
+      windowTitle: "report",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await type(t2, focus("发你刚截的营收表"), STABLE_TEXT_CJK_MS);
+    t2.hostSays({
+      type: "ocrResult",
+      requestId: t2.ocrCalls[0]!.requestId,
+      text: "季度营收 Q4 报表",
+    });
+    resolveShown(SURE);
+    await t2.clock.advanceTo(t2.clock.now());
+    await t2.clock.advanceTo(t2.clock.now() + STABLE_TEXT_CJK_MS);
+    await t2.clock.advanceTo(t2.clock.now());
+    expect(calls2).toBe(1);
+    expect(t2.shown).toHaveLength(1);
+
+    // Case 3: Draft changes before first eval finishes -> pending OCR re-eval is dropped for the old draft.
+    let resolveDraftChanged!: (v: typeof SURE) => void;
+    let calls3 = 0;
+    const t3 = setup({
+      fileDecide: () => {
+        calls3 += 1;
+        if (calls3 === 1) {
+          return new Promise((r) => {
+            resolveDraftChanged = r;
+          });
+        }
+        return Promise.resolve({
+          need_bp: 2_000,
+          pick: "",
+          top1_bp: 2_000,
+          margin_bp: 0,
+        });
+      },
+    });
+    await t3.enable({ ...t3.on, fileCloudRankEnabled: true });
+    t3.events().clipboardScreenshot?.({
+      type: "clipboard_screenshot",
+      path: "/var/folders/xx/comma-clip-shots-77/clip-4.png",
+      changeCount: 1,
+      bundleId: "com.apple.Terminal",
+      appName: "Terminal",
+      windowTitle: "report",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await type(t3, focus("发你刚截的营收表"), STABLE_TEXT_CJK_MS);
+    t3.hostSays({
+      type: "ocrResult",
+      requestId: t3.ocrCalls[0]!.requestId,
+      text: "季度营收 Q4 报表",
+    });
+    // User clears the draft before first eval resolves -> pending OCR re-eval is dropped for the old draft.
+    t3.events().focus(focus(""));
+    resolveDraftChanged({ need_bp: 2_000, pick: "", top1_bp: 2_000, margin_bp: 0 });
+    await t3.clock.advanceTo(t3.clock.now());
+    await t3.clock.advanceTo(t3.clock.now() + STABLE_TEXT_CJK_MS);
+    await t3.clock.advanceTo(t3.clock.now());
+    expect(calls3).toBe(1);
+    expect(t3.shown).toHaveLength(0);
   });
 
   it("caps thumbnail wait at remaining T1 budget (falling back to null) and keeps thumbnail when budget permits", async () => {

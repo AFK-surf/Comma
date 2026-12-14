@@ -80,6 +80,11 @@ defmodule SalixAgent.LLM.Error do
     "insufficient_balance"
   ]
 
+  # A 403 or 429 quota refusal whose limit is zero (for example a Google AI
+  # Studio free tier model that the tier does not include) refuses every
+  # request. A nonzero limit is a rate limit that recovers.
+  @zero_quota_limit ~r/\blimit:\s*0\b(?!\.\d)/
+
   @doc """
   Whether a structured HTTP failure says the provider account itself has run
   out of balance or quota, rather than being briefly rate limited.
@@ -90,10 +95,17 @@ defmodule SalixAgent.LLM.Error do
     body = (meta["body"] || meta[:body] || "") |> to_string() |> String.downcase()
 
     status == 402 or
-      (is_integer(status) and Enum.any?(@provider_quota_markers, &String.contains?(body, &1)))
+      (is_integer(status) and
+         (Enum.any?(@provider_quota_markers, &String.contains?(body, &1)) or
+            (status in [403, 429] and zero_quota_limit?(body))))
   end
 
   def provider_quota_exhausted?(_), do: false
+
+  defp zero_quota_limit?(body) do
+    (String.contains?(body, "quota") or String.contains?(body, "resource_exhausted")) and
+      Regex.match?(@zero_quota_limit, body)
+  end
 
   @doc """
   The failure of a model call paid by the member's own key or subscription

@@ -82,12 +82,16 @@ export const AiInputPrompt = ({
 }: AiInputPromptProps) => {
   const messages = useCommaMessages();
   const keyboard = usePromptKeyboard({
+    disabled,
     editMenuEnabled: textareaEdit.isEnabled,
+    maxLength,
+    onChange: promptValue.handleChange,
     onCompositionEnd,
     onCompositionStart,
     onKeyDown,
     onSubmit: promptValue.handleSubmit,
     openEditMenu: textareaEdit.openTextareaEditContextMenu,
+    readOnly,
     voice,
   });
   const promptPlaceholder =

@@ -91,4 +91,3 @@ Tasks without it cannot infer a source from the current turn.
 
 Existing Task execution grants retain their exact destination and installation.
 The runtime maps historical Slack operation names in grants to reply or channel operations. New grants use current names.
-Product-owned triage Tasks retain read-only investigation sources, retry identity, and delivery policy.

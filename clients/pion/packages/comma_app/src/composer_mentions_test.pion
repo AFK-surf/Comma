@@ -11,7 +11,7 @@ fn mention_home() -> comma_app_state::AppModel {
   let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")], tasks=[])
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
-    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", listed: true, profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4"] }], models: [comma_app_state::PickModel::{ id: "claude-opus-4", name: "Claude Opus 4", family: "Claude", vendor: "anthropic", efforts: [], serving: ["p1"] }] }),
+    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", listed: true, profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4"] }], models: [comma_app_state::PickModel::{ listed: true, id: "claude-opus-4", name: "Claude Opus 4", family: "Claude", vendor: "anthropic", efforts: [], serving: ["p1"] }] }),
     people: Some([comma_app_state::PersonRow::{ id: "u-mia", name: "Mia Chen", email: "mia@example.com", sends: None, receives: "", blocked: false, avatar: "" }]),
   })))
   let rows : Array[comma_app_state::MentionRow] = []

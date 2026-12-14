@@ -272,6 +272,8 @@ defmodule SalixAgent.Tools do
       requiring_workspace(SalixAgent.Tools.TeamWorkspaceAdmin.defs(), :team_admin) ++
       SalixAgent.Tools.ChannelLink.defs() ++
       SalixAgent.Tools.PluginInstall.defs() ++
+      SalixAgent.Tools.TaskCreate.defs() ++
+      SalixAgent.Tools.PersonalIMSend.defs() ++
       SalixAgent.Tools.Meeting.defs() ++
       SalixAgent.Tools.History.entries() ++
       SalixAgent.Tools.PrivacySignIn.defs() ++
@@ -289,7 +291,7 @@ defmodule SalixAgent.Tools do
       SalixAgent.Tools.Tailnet.defs() ++
       SalixAgent.Tools.GroupSearch.defs() ++
       SalixAgent.Tools.CrossSwarmAsk.defs() ++
-      SalixAgent.Tools.OperatorProbation.defs() ++
+      SalixAgent.Tools.OperatorLeadBriefing.defs() ++
       SalixAgent.Tools.CxoTaskSearch.defs() ++
       SalixAgent.Tools.CxoDreaming.defs() ++
       SalixAgent.Tools.LiveActivity.defs() ++

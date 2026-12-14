@@ -126,12 +126,25 @@ describe("hardVeto", () => {
         noBlocks
       )
     ).toBe(true);
-    for (const bundleId of ["com.tinyspeck.slackmacgap", "com.tencent.xinWeChat"]) {
+    for (const bundleId of [
+      "com.tinyspeck.slackmacgap",
+      "com.tencent.xinWeChat",
+      "org.telegram.desktop",
+      "com.microsoft.teams2",
+      "org.whispersystems.signal-desktop",
+      "com.tencent.qq",
+      "com.alibaba.DingTalkMac",
+      "com.apple.Notes",
+      "notion.id",
+      "md.obsidian",
+    ]) {
       expect(
-        hardVeto(focus("x", { bundleId, fullscreen: true }), calm, noBlocks)
+        hardVeto(focus("x", { bundleId, fullscreen: true }), calm, noBlocks),
+        bundleId
       ).toBeNull();
       expect(
-        anchorVetoed(focus("x", { bundleId, fullscreen: true }), calm, noBlocks)
+        anchorVetoed(focus("x", { bundleId, fullscreen: true }), calm, noBlocks),
+        bundleId
       ).toBe(false);
     }
     expect(hardVeto(focus("jie tu", { markedTextLength: 6 }), calm, noBlocks)).toBe(
@@ -229,6 +242,34 @@ describe("hardVeto", () => {
       frame: { x: 0, y: 38, width: 1000, height: 800 },
     };
     expect(hardVeto(shortTopArea, calm, noBlocks)).toBe("chrome_or_tiny_field");
+
+    // Tall allowlisted AXWebArea near top of window (e.g. Apple Notes / Mail below 52pt toolbar) is allowed;
+    // short AXWebArea (< 100pt) at top is still vetoed as chrome.
+    for (const bundleId of ["com.apple.Notes", "com.apple.mail"]) {
+      const tallWebArea = focus("请把 Q4 Review.pdf 发你", {
+        bundleId,
+        role: "AXWebArea",
+        frame: { x: 260, y: 90, width: 700, height: 680 },
+      });
+      tallWebArea.window = {
+        ...tallWebArea.window!,
+        frame: { x: 0, y: 38, width: 1000, height: 800 },
+      };
+      expect(hardVeto(tallWebArea, calm, noBlocks), bundleId).toBeNull();
+
+      const shortWebArea = focus("x", {
+        bundleId,
+        role: "AXWebArea",
+        frame: { x: 260, y: 90, width: 320, height: 48 },
+      });
+      shortWebArea.window = {
+        ...shortWebArea.window!,
+        frame: { x: 0, y: 38, width: 1000, height: 800 },
+      };
+      expect(hardVeto(shortWebArea, calm, noBlocks), bundleId).toBe(
+        "chrome_or_tiny_field"
+      );
+    }
 
     // AXComboBox is rejected outright.
     expect(hardVeto(focus("report.pdf", { role: "AXComboBox" }), calm, noBlocks)).toBe(

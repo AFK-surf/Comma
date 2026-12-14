@@ -26,6 +26,7 @@
 
 import "comma_i18n"
 import "comma_protocol"
+import "comma_workspace"
 import "json"
 
 ///|
@@ -484,7 +485,7 @@ fn Core::requests_read_ended(self : Core, r : ReqRead) -> Unit {
 // (`getWorkspaceCapabilities(...).has("cftSwarmRequests")`: a person's own and a Team's, not a guest's nor one the
 // server named no kind for)
 fn swarm_kind(kind : String) -> Bool {
-  kind == "standard" || kind == "team"
+  comma_workspace::workspace_grants(kind).cft_swarm_requests
 }
 
 // Every list of the page asked at once (`#read` :1228-1349).
@@ -538,10 +539,10 @@ fn Core::requests_read_lists(self : Core, r : ReqRead) -> Unit {
     }
   }
   // (`resolved?.kind === "standard"`: not one the server named no kind for)
-  if r.target is Some(_) && r.kind == "standard" {
+  if r.target is Some(_) && comma_workspace::workspace_kind(r.kind) == comma_workspace::WorkspaceKind::Standard {
     parts.push(("cft_links", comma_protocol::CFT_PERSONAL_LINKS_PATH))
   }
-  if r.target is Some(_) && r.kind == "team" {
+  if r.target is Some(_) && comma_workspace::is_team(r.kind) {
     parts.push(("blocks", comma_protocol::task_request_blocks_path(ws)))
   }
   for p in parts {
@@ -701,7 +702,7 @@ fn Core::requests_part_came(self : Core, r : ReqRead) -> Unit {
   let shown_grants = if grants is Some(_) { grants } else { was.grants }
   let shown_sent = if sent is Some(_) { sent } else { was.sent }
   let shown_targets = if targets is Some(_) { targets } else { was.targets }
-  let shown_blocked = if r.kind == "team" { if blocks is Some(_) { blocks } else { was.blocked } } else { None }
+  let shown_blocked = if comma_workspace::is_team(r.kind) { if blocks is Some(_) { blocks } else { was.blocked } } else { None }
   let page = RequestsPage::{
     workspace: ws,
     received,
@@ -1047,6 +1048,22 @@ fn request_refusal_code(req : ExtraReq, e : comma_protocol::ApiError, r : HttpRe
 fn Core::requests_call_result(self : Core, c : ReqCall, r : Result[json::Json, String]) -> Unit {
   let id = c.id
   match c.req {
+    ExtraReq::CftLinked => {
+      let next_seq = match self.extra.cft_link_outcome {
+        Some((s, _, _)) => s + 1
+        None => 1
+      }
+      match r {
+        Ok(_) => {
+          self.extra.cft_link_outcome = Some((next_seq, true, ""))
+          self.requests_call_done(id, None, fn() { () })
+        }
+        Err(e) => {
+          self.extra.cft_link_outcome = Some((next_seq, false, e))
+          self.requests_call_done(id, Some(e), fn() { () })
+        }
+      }
+    }
     ExtraReq::TaskRequestAccepted(ws, _key, req_id) =>
       match then(r, fn(v : json::Json, path : String) { comma_protocol::decode_incoming_task_request(v, path) }) {
         Ok(row) =>
@@ -1258,6 +1275,7 @@ fn requests_change_key(cmd : ExtraCmd) -> Option[(Bool, String)] {
     ExtraCmd::Unlink(id) => Some((false, "link:" + id))
     ExtraCmd::SetOwnAuto(_) => Some((true, "own"))
     ExtraCmd::UnlinkCft(org) => Some((false, "cft:" + org))
+    ExtraCmd::CompleteCftLink(_, _) => Some((false, "cft:link"))
     _ => None
   }
 }

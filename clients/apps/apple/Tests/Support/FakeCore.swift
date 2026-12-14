@@ -8,6 +8,7 @@ import Foundation
  */
 final class FakeCore: CoreAPI, @unchecked Sendable {
     typealias Answer = @Sendable (_ params: [String: Any]) throws -> Any?
+    typealias AsyncAnswer = @Sendable (_ params: [String: Any]) async throws -> Any?
     typealias Source = @Sendable (_ topic: [String: Any]) -> Any?
     /// A call that says how it goes (`call(_:_:progress:)`): each value given to `progress`, then its answer.
     typealias Streamed = @Sendable (_ params: [String: Any], _ progress: @escaping @Sendable (Any) -> Void) async throws -> Any?
@@ -19,6 +20,7 @@ final class FakeCore: CoreAPI, @unchecked Sendable {
 
     private let lock = NSLock()
     private var answers: [String: Answer] = [:]
+    private var asyncAnswers: [String: AsyncAnswer] = [:]
     private var streams: [String: Streamed] = [:]
     private var made: [(name: String, params: [String: Any])] = []
     private var sources: [String: Source] = [:]
@@ -26,6 +28,8 @@ final class FakeCore: CoreAPI, @unchecked Sendable {
     private var waiting: [(name: String, matches: @Sendable ([String: Any]) -> Bool, continuation: CheckedContinuation<[String: Any], Never>)] = []
 
     func on(_ name: String, _ answer: @escaping Answer) { lock.withLock { answers[name] = answer } }
+
+    func onAsync(_ name: String, _ answer: @escaping AsyncAnswer) { lock.withLock { asyncAnswers[name] = answer } }
 
     func onStream(_ name: String, _ answer: @escaping Streamed) { lock.withLock { streams[name] = answer } }
 
@@ -90,13 +94,16 @@ final class FakeCore: CoreAPI, @unchecked Sendable {
 
     nonisolated(nonsending) func call(_ name: String, _ params: [String: Any]) async throws -> CoreJSON {
         nonisolated(unsafe) let params = params
-        let (answer, ready) = lock.withLock { () -> (Answer?, [CheckedContinuation<[String: Any], Never>]) in
+        let (answer, asyncAnswer, ready) = lock.withLock { () -> (Answer?, AsyncAnswer?, [CheckedContinuation<[String: Any], Never>]) in
             made.append((name, params))
             let ready = waiting.filter { $0.name == name && $0.matches(params) }
             waiting.removeAll { $0.name == name && $0.matches(params) }
-            return (answers[name], ready.map(\.continuation))
+            return (answers[name], asyncAnswers[name], ready.map(\.continuation))
         }
         for continuation in ready { continuation.resume(returning: params) }
+        if let asyncAnswer {
+            return CoreJSON(value: try await asyncAnswer(params).map(Self.foundation))
+        }
         return CoreJSON(value: try answer?(params).map(Self.foundation))
     }
 

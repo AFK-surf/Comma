@@ -1,0 +1,322 @@
+// Persistent browser store abstraction for `comma_web` (IndexedDB-backed in the browser via `store-bridge.mjs`,
+// in-memory fake for native `pionc test` runs).
+// Uses an explicit allowlist of non-credential keys; bearer/cookie credentials (`VaultBook`) and device private keys
+// (e.g. `stations.endpointKey`) are never persisted to browser storage.
+
+import "comma_core"
+import "comma_protocol"
+import "json"
+import "ui"
+
+pub let store_kept_channel : String = "comma.store.kept"
+pub let lifecycle_channel : String = "comma.lifecycle"
+
+///|
+/// Explicit allowlist of non-credential `comma_core` store keys permitted in browser IndexedDB.
+/// Rejects `stations.endpointKey`, any vault/bearer/cookie/token/secret keys, and unknown keys.
+pub fn is_persistable_web_store_key(k : String) -> Bool {
+  if k == comma_core::SETTINGS_KEY ||
+    k == comma_core::PREFS_KEY ||
+    k == comma_core::LEGACY_SETTINGS_DONE_KEY ||
+    k == comma_core::CREDIT_DISMISSED_KEY {
+    return true
+  }
+  if k.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
+    return true
+  }
+  if k.starts_with("acct:") {
+    let lower = comma_protocol::ascii_lower(k)
+    if lower.contains("vault") ||
+      lower.contains("bearer") ||
+      lower.contains("cookie") ||
+      lower.contains("secret") ||
+      lower.contains("token") ||
+      lower.contains("credential") ||
+      lower.contains("endpointkey") {
+      return false
+    }
+    return true
+  }
+  false
+}
+
+///|
+/// Persistence port used by `WebApp` to hydrate initial entries, write-through mutations, and execute durable
+/// `StoreKeep` batches with asynchronous confirmation on `store_kept_channel`.
+pub struct StorePort {
+  pub load_all : () -> Array[(String, String)]
+  pub put : (String, String) -> Unit
+  pub delete : (String) -> Unit
+  pub delete_prefix : (String) -> Unit
+  pub keep : (Int, ImmArray[comma_core::StoreOp], (Int, Bool) -> Unit) -> Unit
+  pub broadcast_session : () -> Unit
+}
+
+///|
+/// Migrates legacy React Web `localStorage["comma.client-settings"]` JSON into Pion's `SETTINGS_KEY` JSON
+/// and optional `PREFS_KEY` JSON (for `usageAnalyticsEnabled`). Returns `None` if `raw` is not a legacy React object.
+pub fn migrate_legacy_web_settings(raw : String) -> Option[(String, Option[String])] {
+  let trimmed = raw.trim(" ").to_string()
+  if trimmed == "" {
+    return None
+  }
+  let v = match json::parse(trimmed) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  let obj = match v.as_obj() {
+    Some(o) => o
+    None => return None
+  }
+  let has_react_shape = obj.get("appearance").is_some() ||
+    obj.get("localePreference").is_some() ||
+    obj.get("usageAnalyticsEnabled").is_some()
+  if !has_react_shape {
+    return None
+  }
+  let theme = match obj.get("appearance") {
+    Some(a) =>
+      match a.get_str("themeMode") {
+        Some("light") => "light"
+        Some("dark") => "dark"
+        _ => "system"
+      }
+    None => "system"
+  }
+  let locale = match v.get_str("localePreference") {
+    Some("en") => "en"
+    Some("zh") | Some("zh-CN") => "zh"
+    _ => "system"
+  }
+  let settings_json = comma_protocol::encode(
+    comma_protocol::jobj([
+      ("theme", comma_protocol::jstr(theme)),
+      ("hue", json::Json::Float(250.0)),
+      ("locale", comma_protocol::jstr(locale)),
+      ("devApi", comma_protocol::jstr("")),
+    ]),
+  )
+  let prefs_json : Option[String] = match obj.get("usageAnalyticsEnabled") {
+    Some(json::Json::Bool(b)) =>
+      Some(comma_protocol::encode(json::Json::Array([
+        json::Json::Array([comma_protocol::jstr("usageAnalyticsEnabled"), comma_protocol::jstr(if b { "true" } else { "false" })]),
+      ])))
+    _ => None
+  }
+  Some((settings_json, prefs_json))
+}
+
+///|
+/// Merges `devApi` into an existing hydrated `comma.client-settings` JSON string without clobbering theme/hue/locale.
+pub fn merge_dev_api_settings(existing : Option[String], dev_api : String) -> String {
+  let mut theme = "system"
+  let mut hue = 250.0
+  let mut locale = "system"
+  match existing {
+    Some(raw) =>
+      match json::parse(raw) {
+        Ok(v) => {
+          theme = v.get_str("theme").unwrap_or("system")
+          hue = v.get_f64("hue").unwrap_or(250.0)
+          locale = v.get_str("locale").unwrap_or("system")
+        }
+        Err(_) => ()
+      }
+    None => ()
+  }
+  comma_protocol::encode(
+    comma_protocol::jobj([
+      ("theme", comma_protocol::jstr(theme)),
+      ("hue", json::Json::Float(hue)),
+      ("locale", comma_protocol::jstr(locale)),
+      ("devApi", comma_protocol::jstr(dev_api)),
+    ]),
+  )
+}
+
+fn encode_store_ops(id : Int, ops : ImmArray[comma_core::StoreOp]) -> String {
+  let arr : Array[json::Json] = []
+  for op in ops {
+    match op {
+      comma_core::StoreOp::Put(k, v) =>
+        arr.push(comma_protocol::jobj([
+          ("op", comma_protocol::jstr("put")),
+          ("k", comma_protocol::jstr(k)),
+          ("v", comma_protocol::jstr(v)),
+        ]))
+      comma_core::StoreOp::PutIfExists(k, v) =>
+        arr.push(comma_protocol::jobj([
+          ("op", comma_protocol::jstr("put_if_exists")),
+          ("k", comma_protocol::jstr(k)),
+          ("v", comma_protocol::jstr(v)),
+        ]))
+      comma_core::StoreOp::Delete(k) =>
+        arr.push(comma_protocol::jobj([
+          ("op", comma_protocol::jstr("del")),
+          ("k", comma_protocol::jstr(k)),
+        ]))
+      comma_core::StoreOp::DeletePrefix(p) =>
+        arr.push(comma_protocol::jobj([
+          ("op", comma_protocol::jstr("del_prefix")),
+          ("p", comma_protocol::jstr(p)),
+        ]))
+    }
+  }
+  comma_protocol::encode(comma_protocol::jobj([
+    ("id", json::Json::Int(id.to_int64())),
+    ("ops", json::Json::Array(arr)),
+  ]))
+}
+
+///|
+/// Parses `[[key, value], ...]` JSON returned by `store-bridge.mjs`.
+pub fn decode_store_entries(raw : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if raw == "" {
+    return out
+  }
+  match json::parse(raw) {
+    Ok(json::Json::Array(rows)) => {
+      for row in rows {
+        match row {
+          json::Json::Array(pair) if pair.length() == 2 =>
+            match (pair[0], pair[1]) {
+              (json::Json::Str(k), json::Json::Str(v)) =>
+                if is_persistable_web_store_key(k) {
+                  out.push((k, v))
+                }
+              _ => ()
+            }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// Browser IndexedDB-backed `StorePort` wired through `web/index.html` + `web/store-bridge.mjs`.
+pub fn browser_store_port() -> StorePort {
+  StorePort::{
+    load_all: fn() -> Array[(String, String)] {
+      decode_store_entries(ui::env("__store_entries_json"))
+    },
+    put: fn(k : String, v : String) -> Unit {
+      if is_persistable_web_store_key(k) {
+        let _ = ui::env("__store_put:" + k + "\n" + v)
+      }
+    },
+    delete: fn(k : String) -> Unit {
+      let _ = ui::env("__store_del:" + k)
+    },
+    delete_prefix: fn(p : String) -> Unit {
+      let _ = ui::env("__store_del_prefix:" + p)
+    },
+    keep: fn(id : Int, ops : ImmArray[comma_core::StoreOp], on_kept : (Int, Bool) -> Unit) -> Unit {
+      for op in ops {
+        match op {
+          comma_core::StoreOp::Put(k, _) | comma_core::StoreOp::PutIfExists(k, _) =>
+            if !is_persistable_web_store_key(k) {
+              on_kept(id, false)
+              return
+            }
+          _ => ()
+        }
+      }
+      if ui::env("__store_keep:" + encode_store_ops(id, ops)) != "1" {
+        on_kept(id, false)
+      }
+    },
+    broadcast_session: fn() -> Unit {
+      let _ = ui::env("__broadcast_session")
+    },
+  }
+}
+
+///|
+/// In-memory `StorePort` for native unit tests: captures every mutation in exact op order, enforces the same
+/// allowlist as the browser bridge, supports configurable `keep_ok` outcome, and records `session_broadcasts`.
+pub struct MemoryStore {
+  pub entries : Map[String, String]
+  pub mut keep_ok : Bool
+  pub mut keep_calls : Int
+  pub mut session_broadcasts : Int
+}
+
+pub fn MemoryStore::new(keep_ok~ : Bool = true) -> MemoryStore {
+  MemoryStore::{ entries: Map::new(), keep_ok, keep_calls: 0, session_broadcasts: 0 }
+}
+
+pub fn MemoryStore::port(self : MemoryStore) -> StorePort {
+  StorePort::{
+    load_all: fn() -> Array[(String, String)] {
+      let out : Array[(String, String)] = []
+      for k in self.entries.keys() {
+        if is_persistable_web_store_key(k) {
+          match self.entries.get(k) {
+            Some(v) => out.push((k, v))
+            None => ()
+          }
+        }
+      }
+      out
+    },
+    put: fn(k : String, v : String) -> Unit {
+      if is_persistable_web_store_key(k) {
+        self.entries.set(k, v)
+      }
+    },
+    delete: fn(k : String) -> Unit {
+      self.entries.remove(k)
+    },
+    delete_prefix: fn(p : String) -> Unit {
+      let gone : Array[String] = []
+      for k in self.entries.keys() {
+        if k.starts_with(p) {
+          gone.push(k)
+        }
+      }
+      for k in gone {
+        self.entries.remove(k)
+      }
+    },
+    keep: fn(id : Int, ops : ImmArray[comma_core::StoreOp], on_kept : (Int, Bool) -> Unit) -> Unit {
+      self.keep_calls = self.keep_calls + 1
+      let mut all_allowed = true
+      for op in ops {
+        match op {
+          comma_core::StoreOp::Put(k, v) =>
+            if is_persistable_web_store_key(k) {
+              self.entries.set(k, v)
+            } else {
+              all_allowed = false
+            }
+          comma_core::StoreOp::PutIfExists(k, v) =>
+            if !is_persistable_web_store_key(k) {
+              all_allowed = false
+            } else if self.entries.get(k).is_some() {
+              self.entries.set(k, v)
+            }
+          comma_core::StoreOp::Delete(k) => self.entries.remove(k)
+          comma_core::StoreOp::DeletePrefix(p) => {
+            let gone : Array[String] = []
+            for k in self.entries.keys() {
+              if k.starts_with(p) {
+                gone.push(k)
+              }
+            }
+            for k in gone {
+              self.entries.remove(k)
+            }
+          }
+        }
+      }
+      on_kept(id, self.keep_ok && all_allowed)
+    },
+    broadcast_session: fn() -> Unit {
+      self.session_broadcasts = self.session_broadcasts + 1
+    },
+  }
+}

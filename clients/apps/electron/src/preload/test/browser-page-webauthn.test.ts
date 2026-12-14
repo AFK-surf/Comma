@@ -260,6 +260,57 @@ describe("installBrowserPageWebAuthnGuard", () => {
     });
   });
 
+  it("sends Main a credential a phone holds under the older transport name", async () => {
+    const { broker, credentials, nativeGet } = installElectronWebAuthn();
+    const firstPoll = broker!.next();
+    await Promise.resolve();
+
+    const page = new AbortController();
+    const request = credentials.get({
+      publicKey: {
+        allowCredentials: [
+          {
+            id: challenge,
+            transports: ["internal", "cable" as AuthenticatorTransport],
+            type: "public-key",
+          },
+        ],
+        challenge,
+      },
+      signal: page.signal,
+    });
+    await expect(firstPoll).resolves.toMatchObject({
+      type: "request",
+      request: {
+        kind: "get",
+        options: { allowCredentials: [{ transports: ["internal", "cable"] }] },
+      },
+    });
+    expect(nativeGet).not.toHaveBeenCalled();
+    page.abort(new DOMException("The page cancelled.", "AbortError"));
+    await expect(request).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("leaves options with a non-buffer value to the native call's TypeError", async () => {
+    const { broker, credentials, nativeGet } = installElectronWebAuthn();
+    const events: Array<Record<string, unknown>> = [];
+    void (async () => {
+      for (;;) events.push(await broker!.next());
+    })();
+    await Promise.resolve();
+
+    const page = new AbortController();
+    const options = {
+      publicKey: { challenge: "not-a-buffer" as unknown as BufferSource },
+      signal: page.signal,
+    };
+    const request = credentials.get(options);
+    expect(nativeGet).toHaveBeenCalledExactlyOnceWith(options);
+    page.abort(new DOMException("The page cancelled.", "AbortError"));
+    await expect(request).rejects.toMatchObject({ name: "AbortError" });
+    expect(events).toEqual([]);
+  });
+
   it("tells Main when the page cancels or a security key answers first", async () => {
     const { broker, credentials, nativeCreate } = installElectronWebAuthn();
     const events: Array<Record<string, unknown>> = [];

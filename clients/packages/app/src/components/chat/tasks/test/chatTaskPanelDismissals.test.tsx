@@ -4,6 +4,7 @@ import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { describe, expect, it, vi } from "vitest";
 import {
   useDismissedPanelTasks,
+  usePanelTaskBatchDismissal,
   usePanelTaskDismissal,
   useRefreshPanelDismissalsWhenAttended,
 } from "../chatTaskPanelDismissals";
@@ -28,6 +29,7 @@ function dismissals() {
       return {
         dismissed: useDismissedPanelTasks(["cnv-1", "cnv-2"]),
         dismiss: usePanelTaskDismissal(),
+        dismissAll: usePanelTaskBatchDismissal(),
       };
     },
     { wrapper: ({ children }) => core.wrap(children) }
@@ -55,6 +57,27 @@ describe("chatTaskPanelDismissals", () => {
     say({ "cnv-1": 42 });
     await flush();
     expect(view.result.current.dismissed.get("cnv-1")).toBe(42);
+  });
+
+  it("acknowledges multiple tasks in one batched marks.mark call", async () => {
+    const { view, core } = dismissals();
+    await flush();
+    act(() =>
+      view.result.current.dismissAll([
+        ["cnv-1", 42],
+        ["cnv-2", 0],
+      ])
+    );
+    await flush();
+    expect(core.sentTo("marks.mark")).toEqual([
+      {
+        kind: "chatTaskDismissed",
+        entries: [
+          ["cnv-1", 42],
+          ["cnv-2", 0],
+        ],
+      },
+    ]);
   });
 
   it("keeps the map while nothing changes", async () => {

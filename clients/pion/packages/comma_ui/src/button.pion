@@ -239,6 +239,7 @@ pub fn button_node(
   words_shown? : () -> String,
   corner? : Double,
   spins~ : Bool = false,
+  rest_ink? : () -> Int64,
 ) -> view::View {
   let is_disabled = match disabled {
     Some(d) => d
@@ -314,6 +315,12 @@ pub fn button_node(
           Some(hg) => ((alpha(hg(), 0.0), rest0.1, rest0.2), (hg(), on0.1, on0.2))
           None => (rest0, on0)
         }
+        // (a caller's own words colour at rest, its hierarchy's under the hand: a `text-quaternary` className beside
+        // the hierarchy's `hover:text-…`)
+        let rest = match rest_ink {
+          Some(ri) => (rest.0, rest.1, ri())
+          None => rest
+        }
         let h = hand_shown()
         let o = off_shown()
         if o <= 0.001 {
@@ -354,7 +361,7 @@ pub fn button_node(
           }
         }
         if icon_only {
-          let _ = v.width(view::Live::Is(Some(size.height())))
+          let _ = v.width(view::Live::Is(Some(height.unwrap_or(size.height()))))
         }
         let has_edge = match hierarchy {
           Hierarchy::TertiaryColor | Hierarchy::TertiaryGray => false
@@ -468,6 +475,38 @@ pub fn icon_button_node(
   } else {
     button_node(parent, label, press, hierarchy=hierarchy, size=size, leading=icon, icon_only=true, disabled?=disabled)
   }
+}
+
+///|
+/// CloseButton.tsx's tiers: `lg` 28 across with a 20 X (dialogs, drawers, panels), `md` 24 with a 16 X (toasts,
+/// banners, compact cards, inline bars), `sm` 20 with a 16 X (tabs, search clear, filter chips).
+#derive(Eq)
+pub enum CloseSize {
+  CloseLg
+  CloseMd
+  CloseSm
+}
+
+///|
+/// A close tier's box, its X and its corner (closeButtonSizeClasses: `size-7` / `size-6` / `size-5`, `p-0`, `rounded-sm`
+/// (`rounded-xs` sm); closeButtonIconClasses: `size-5` / `size-4` / `size-4`).
+pub fn CloseSize::metrics(self : CloseSize) -> (Double, Double, Double) {
+  match self {
+    CloseSize::CloseLg => (tw(7.0), tw(5.0), comma_tokens::radius_sm)
+    CloseSize::CloseMd => (tw(6.0), tw(4.0), comma_tokens::radius_sm)
+    CloseSize::CloseSm => (tw(5.0), tw(4.0), comma_tokens::radius_xs)
+  }
+}
+
+///|
+/// Comma's close control (CloseButton.tsx): a tertiary-gray X in one of three tiers (`size`, `lg` by default), held at
+/// `--button-press-scale: 0.94`, read out a button named `label`. Lit under the hand on `sidebar-bg-item`, as the
+/// dialogs' and Settings' own (`--comma-button-hover-bg`, `dialogCloseButtonStyle`) and `icon_button_node`'s are;
+/// `hover_ground` another.
+pub fn close_button_node(parent : view::View, label : () -> String, press : () -> Unit, size~ : CloseSize = CloseSize::CloseLg, hover_ground? : () -> Int64, disabled? : () -> Bool) -> view::View {
+  let (side, glyph, corner) = size.metrics()
+  // (`Size::Xs` for its 0.94 press: CloseButton's `[--button-press-scale:0.94]`; `compact` for its `p-0`)
+  button_node(parent, label, press, hierarchy=Hierarchy::TertiaryGray, size=Size::Xs, leading=comma_icons::outlined_cross_small, icon_only=true, disabled?=disabled, compact=(0.0, 0.0), height=side, icon_side=glyph, corner=corner, hover_ground=hover_ground.unwrap_or(fn() { colors().sidebar_bg_item }))
 }
 
 ///|

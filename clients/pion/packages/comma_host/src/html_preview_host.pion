@@ -1,0 +1,133 @@
+// Offline sandboxed HTML file preview in the native app's system web view (`ui::NativeView::site`: WKWebView on
+// macOS/iOS, WebView2 on Windows, WebKitGTK on Linux, WebView on Android), shared by desktop and phone hosts.
+//
+// Security contract (matching Electron/Web `chat-contract/src/html-preview/runtime.ts`):
+// - `/` serves a fixed, script-free outer shell document (`default-src 'none'; style-src 'unsafe-inline';
+//   frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'`) that embeds the untrusted attachment
+//   inside a nested `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" src="/document">` (opaque origin,
+//   no `allow-same-origin`).
+// - `/document` serves the untrusted HTML bytes with a strict offline CSP (`sandbox allow-scripts`, zero network
+//   egress, `connect-src 'none'`, `frame-src blob:`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`).
+// - Every other path returns 404; a method other than GET or HEAD 405 (HEAD gets the head alone).
+// - `NativeView::site(..., bridged=false)` opens the WebView without injecting `window.mbuiHost`, native script
+//   message handlers, or audio hooks on Apple WKWebView, Windows WebView2, Linux WebKitGTK, Android WebView, and Web,
+//   ignores `said`, refuses host `script` execution, and passes a no-op `leave` (never calls `open_url`).
+//   Windows WebView2 also uses `ICoreWebView2_22::AddWebResourceRequestedFilterWithRequestSourceKinds(..., ALL)` so
+//   requests from the opaque-origin sandboxed subframe (`/document`) are intercepted reliably.
+// - Returns `false` when the bytes exceed `comma_app_state::html_preview_max_bytes` or the platform has no web view,
+//   letting `comma_app::html_preview_panel` fall back to highlighted HTML source.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+///|
+/// Strict CSP sent on the fixed, script-free outer shell document at `/`.
+pub let HTML_PREVIEW_SHELL_CSP : String = "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+
+///|
+/// Fixed outer shell HTML served at `/` that frames the untrusted document inside an opaque-origin sandboxed iframe.
+pub let HTML_PREVIEW_SHELL_HTML : String = "<!doctype html><html style=\"height:100%;margin:0;padding:0\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;display:block;overflow:hidden;background:#fff}</style></head><body><iframe sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\" src=\"/document\"></iframe></body></html>"
+
+///|
+/// Strict offline CSP sent on the HTML preview document at `/document` (`htmlPreviewRuntimeCsp` in `chat-contract/html-preview/runtime.ts`).
+pub let HTML_PREVIEW_CSP : String = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline' blob:; img-src blob: data:; font-src blob: data:; media-src blob: data:; worker-src blob:; connect-src 'none'; frame-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'"
+
+///|
+/// Response headers sent with the fixed outer shell document at `/`.
+pub fn html_preview_shell_headers() -> Array[(String, String)] {
+  [
+    ("content-type", "text/html; charset=utf-8"),
+    ("content-security-policy", HTML_PREVIEW_SHELL_CSP),
+    ("cache-control", "no-store"),
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "no-referrer"),
+  ]
+}
+
+///|
+/// Response headers sent with the standalone HTML document at `/document`.
+pub fn html_preview_headers() -> Array[(String, String)] {
+  [
+    ("content-type", "text/html; charset=utf-8"),
+    ("content-security-policy", HTML_PREVIEW_CSP),
+    ("cache-control", "no-store"),
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "no-referrer"),
+  ]
+}
+
+///|
+/// Classifies a request `path` (before any query string) for an HTML preview site:
+/// `"shell"` for `/` or `""`, `"document"` for `/document`, and `""` (404) for everything else.
+pub fn html_preview_route(path : String) -> String {
+  let q = path.index_of("?")
+  let clean = if q >= 0 { path.slice(0, q) } else { path }
+  if clean == "/" || clean == "" {
+    "shell"
+  } else if clean == "/document" {
+    "document"
+  } else {
+    ""
+  }
+}
+
+///|
+/// How the preview's site answers a request (`verb`, `path`): its status, what it serves (`"shell"`, `"document"`, or
+/// `""` nothing) and whether a body goes with it. Only `GET` and `HEAD` are answered (`HEAD` with the head alone); any
+/// other method is 405, any other path 404.
+pub fn html_preview_answer(verb : String, path : String) -> (Int, String, Bool) {
+  let get = verb == "GET" || verb == "get"
+  if !get && verb != "HEAD" && verb != "head" {
+    return (405, "", false)
+  }
+  match html_preview_route(path) {
+    "shell" => (200, "shell", get)
+    "document" => (200, "document", get)
+    _ => (404, "", false)
+  }
+}
+
+fn html_preview_serve(bytes : Bytes, req : ui::SiteRequest, reply : ui::SiteReply) -> Unit {
+  let (status, what, body) = html_preview_answer(req.verb, req.path)
+  match what {
+    "shell" => {
+      reply.head(status, html_preview_shell_headers())
+      if body {
+        reply.chunk(HTML_PREVIEW_SHELL_HTML.to_bytes())
+      }
+      reply.end()
+    }
+    "document" => {
+      reply.head(status, html_preview_headers())
+      if body {
+        reply.chunk(bytes)
+      }
+      reply.end()
+    }
+    _ => {
+      let first = if status == 405 { ("allow", "GET, HEAD") } else { ("content-type", "text/plain") }
+      reply.head(status, [first, ("cache-control", "no-store"), ("x-content-type-options", "nosniff")])
+      reply.end()
+    }
+  }
+}
+
+///|
+/// Mounts an offline sandboxed HTML preview for `bytes` inside `slot` (`WebSlot::HtmlPreviewSlot`).
+/// Returns `false` if the file exceeds `comma_app_state::html_preview_max_bytes` or this system has no web view.
+pub fn mount_html_preview(slot : view::View, _id : String, bytes : Bytes) -> Bool {
+  if bytes.length() > comma_app_state::html_preview_max_bytes {
+    return false
+  }
+  let page = ui::NativeView::site("/", fn(req : ui::SiteRequest, reply : ui::SiteReply) {
+    html_preview_serve(bytes, req, reply)
+  }, leave=fn(_u : String) { () }, bridged=false)
+  if !page.here() {
+    page.close()
+    return false
+  }
+  let _ = slot.owns(fn() { page.close() })
+  let _ = ui::native(slot, page, kept=true).fill().fills_across(view::Live::Is(true))
+  true
+}

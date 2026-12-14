@@ -125,7 +125,8 @@ defmodule SalixIM.LarkRegistrationTest do
         |> Jason.decode!()
         |> Map.fetch!("scopes")
 
-      assert scopes["user"] == Registration.member_scopes(domain)
+      assert scopes["user"] == Registration.desired_member_scopes(domain)
+      assert "im:message" in scopes["user"]
       assert "docx:document:readonly" in scopes["user"]
       assert "docx:document:readonly" in scopes["tenant"]
       assert "im:chat:create" in scopes["tenant"]

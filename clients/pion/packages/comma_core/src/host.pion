@@ -193,6 +193,12 @@ pub enum Effect {
   // A station's event stream (`stations.stream`), its time running until its head: said by `MeshHead`, `MeshChunk`s,
   // then `MeshDone` (answered: it ended); `MeshCancel` ends it.
   MeshStream(Int, MeshAskRequest, Int)
+  // A two-way stream with a station (`stations.duplex`): a stream whose writing side stays open after the request.
+  // Said as `MeshStream` is; `MeshWrite` writes on it in order, `MeshDuplexClose` finishes its writing side (its answer
+  // still said as it comes), `MeshCancel` ends both.
+  MeshDuplex(Int, MeshAskRequest, Int)
+  MeshWrite(Int, Bytes)
+  MeshDuplexClose(Int)
   MeshCancel(Int)
   // The account changed: every station link let go (the endpoint, this device's, stays).
   MeshReset
@@ -203,6 +209,20 @@ pub enum Effect {
   MeshUncarry(Int)
   // The system's idle seconds read (activity.pion), off the render thread: answered by `IdleRead`.
   ReadIdle(Int)
+  // The desktop's listener a browser comes back to after a sign-in (sign_in_loopback.pion): id, port (0: the system
+  // picks), path, its pages' source (`subscription` | `byok`), the app's URL scheme (Return to Comma). Answered by
+  // `LoopbackOpened`, then a `LoopbackVisit` for each return; `LoopbackClose` closes it.
+  LoopbackListen(Int, Int, String, String, String)
+  // A return's page (listener, visit, `received` | `denied` | `invalid`): received and denied bring the app to the front.
+  LoopbackReply(Int, Int, String)
+  LoopbackClose(Int)
+  // A page opened in the system browser.
+  OpenBrowser(String)
+  // A provider's own request (`DesktopPorts.providerFetch`): id, its https address, headers, body, the most bytes its
+  // answer may have. A POST with no credential, no cookie, no redirect; answered by `HttpDone` (`too_large` past it).
+  ProviderFetch(Int, String, Array[(String, String)], String, Int)
+  // A call to the host's Bluetooth setup (device_setup.pion): id, op, its JSON input; answered by `DeviceSetupDone`.
+  DeviceSetup(Int, String, String)
 }
 
 pub enum Input {
@@ -219,6 +239,8 @@ pub enum Input {
   // A `Download` ended: where the file went and its bytes, or why not (the server's error code, the network's,
   // `unsupported` where the host keeps no downloads).
   DownloadDone(Int, Result[(String, Int64), String])
+  // How far a `Download` got before it ends: its bytes so far, and all it has (-1: not said).
+  DownloadProgress(Int, Int64, Int64)
   VaultRead(Int, Result[BearerVault, String])
   VaultChanged(Int, VaultAnswer)
   GoogleGranted(Int, Result[comma_protocol::GoogleGrant, String])
@@ -240,6 +262,13 @@ pub enum Input {
   MeshCarryEnded(Int)
   // The system's idle seconds (`ReadIdle`): -1 where the host cannot tell (hostapi::system_idle_seconds).
   IdleRead(Int, Double)
+  // A `LoopbackListen` open: its port, and a PKCE verifier, its S256 challenge and a state the host made from the
+  // system's randomness; or why not (`authorization_port_in_use`, `unsupported`, ...).
+  LoopbackOpened(Int, Result[(Int, String, String, String), String])
+  // A browser came back to a listener: listener, visit, its request target (path and query).
+  LoopbackVisit(Int, Int, String)
+  // A `DeviceSetup` call's answer: its JSON value, or why not.
+  DeviceSetupDone(Int, Result[String, String])
 }
 
 pub enum Theme {
@@ -254,6 +283,17 @@ pub enum LocalePref {
   SystemLocale
 }
 
+///|
+/// Status of a Telegram Mini App sign-in (`POST /v1/comma/auth/telegram-miniapp`, web-lifecycle.ts `telegram`).
+#derive(Eq)
+pub enum TelegramAuthStatus {
+  TelegramNone
+  TelegramPending
+  TelegramSignedIn
+  TelegramAccountMismatch
+  TelegramFailed
+}
+
 pub enum CoreCmd {
   // A code for this address, or back to the code under way for it (lifecycle.ts `resumable`: no second request).
   RequestEmailCode(String)
@@ -264,9 +304,13 @@ pub enum CoreCmd {
   VerifyEmailCode(String)
   SignInWithGoogle
   VerifyGoogleLink(String)
+  // Telegram Mini App sign-in (`init_data`, `group_id`).
+  LoginTelegram(String, String)
   CancelSignIn
   SignOut
   RetrySession
+  // Non-disruptive Web Cookie session re-probe on focus/online/pageshow or cross-tab session broadcast.
+  ReconcileSession
   SelectWorkspace(String)
   SetDesktopFlag(String, Bool)
   OpenChat(String, String)
@@ -342,6 +386,14 @@ pub enum CoreCmd {
   SubmitRequest(String, String, String, ImmArray[(String, String)])
   DeclineRequest(String, String, String)
   DecideRequest(String, String, String, Bool)
+  // What a New task card made (group, conversation, request, kind, then each of conversation_id, group_id, request_id,
+  // target_label, model_label said): `agentRequests.completeTaskCreate`.
+  CompleteTaskCreate(String, String, String, String, ImmArray[(String, String)])
+  // A personal IM send decided (group, conversation, request, approved, its target trusted from now on, the digest
+  // approved): `agentRequests.decidePersonalImSend`.
+  DecidePersonalImSend(String, String, String, Bool, Bool, String)
+  // The owner's personal IM settings read or changed (personal_im.pion).
+  PersonalIm(PersonalImCmd)
   // This device's position sent once for a location request (group, conversation, request, latitude, longitude, the
   // accuracy in metres when the device gave one).
   ShareRequestLocation(String, String, String, Double, Double, Option[Double])
@@ -447,6 +499,8 @@ pub enum CoreCmd {
   MiniApp(MiniAppCmd)
   // --- Settings' areas and People (workspace_extra.pion) ---
   Extra(ExtraCmd)
+  // A Comma device's Bluetooth setup (device_setup.pion).
+  DeviceSetup(DeviceSetupCmd)
   // --- Follow-up suggestions (suggestions.pion) ---
   // A chat shows the follow-ups of (group, conversation) after a message ("" none) in a locale; no longer shows them.
   ShowSuggestions(String, String, String, String)
@@ -490,6 +544,27 @@ pub enum CoreCmd {
   StartStationTask(String, String, String, String, String, String, String, String, String)
   // The profiles a new Task can run on at a station of a workspace ("" the current), read again (`stations.profiles`).
   ReadStationProfiles(String, String)
+  // A runtime updated on a Task's station (`stations.updateRuntime`, `POST /updates`): the key its answer is kept
+  // under, the workspace ("" the current), the computer (its station id or device id), the runtime and the language.
+  UpdateRuntime(String, String, String, String, String)
+  // A computer's screen over the mesh (station_duplex.pion, `screen-views.ts`): its key, the workspace ("" the
+  // current), the device, the screen (`app`, `display`, `android:…`, `simulator:…`) and the view's headers; then what
+  // is written on it, its writing side finished, and its close.
+  OpenScreenView(String, String, String, String, ImmArray[(String, String)])
+  DuplexWrite(String, ImmBytes)
+  DuplexCloseWrite(String)
+  DuplexClose(String)
+  // View (key) is of a Task's sandbox (task): its screen asked of it first and each minute while it is open.
+  KeepSandboxScreen(String, String)
+  // The chat Task panel's dismissals: read as it first shows, read again as the reader comes back (at most once per
+  // 30 s), and a settled Task dismissed at the run it shows (`marks.mark` `chatTaskDismissed`).
+  PanelDismissalsRead
+  PanelDismissalsRefresh
+  PanelDismiss(String, Int64)
+  PanelDismissMany(ImmArray[(String, Int64)])
+  // Where that update stands (`stations.runtimeUpdateStatus`, `GET /overview`): the key, the workspace ("" the
+  // current), the station it answered from, the runtime and the language.
+  ReadRuntimeUpdate(String, String, String, String, String)
   // The still.fail devices a plugin connected, with their stations.
   ListTaskDevices(String)
   // The models a Task in Comma's cloud can run on, read again for the current workspace (the New task window opened).

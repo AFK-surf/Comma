@@ -2,7 +2,8 @@ defmodule BridgeForTeamsWeb.DashboardOperators do
   @moduledoc """
   AI colleagues (`BridgeForTeams.Operators`) for `DashboardAPIController`:
   the hire form's options, the one-step hire, an Operator's badge, its
-  changes (charter, lead, probation, upgrade of an existing Swarm) and pause.
+  changes (charter, lead, mentor, upgrade of an existing Swarm), pause,
+  and corrections of its plan and memory documents.
   Org membership and Swarm visibility are checked by the controller; the
   hire's create permission and the Swarm `admin` check for changes are read
   here, live, by `Operators`.
@@ -53,6 +54,24 @@ defmodule BridgeForTeamsWeb.DashboardOperators do
 
   def pause(_org, _user, _project, _params), do: error({:invalid, "paused"})
 
+  def update_doc(org, user, project, doc, params) do
+    if Map.has_key?(params, "base_revision") do
+      case Operators.update_doc(
+             org,
+             project,
+             user,
+             doc,
+             params["content"],
+             params["base_revision"]
+           ) do
+        {:ok, block} -> {:ok, %{"doc" => block}}
+        {:error, reason} -> error(reason)
+      end
+    else
+      error({:invalid, "base_revision"})
+    end
+  end
+
   defp error(:forbidden),
     do:
       {:error, 403, "forbidden",
@@ -76,9 +95,21 @@ defmodule BridgeForTeamsWeb.DashboardOperators do
   defp error(:invalid_department),
     do: invalid("department_id")
 
-  defp error({:invalid, field}), do: invalid(field)
+  defp error(:unknown_doc),
+    do: {:error, 404, "operator_doc_not_found", gettext("That document cannot be edited."), %{}}
 
-  defp error(:invalid_graduate), do: invalid("graduate")
+  defp error(:doc_too_large),
+    do:
+      {:error, 422, "operator_doc_too_large",
+       gettext("The text is too long. Keep it under 64 KB."),
+       %{"fields" => %{"content" => [gettext("is too long")]}}}
+
+  defp error(:doc_changed),
+    do:
+      {:error, 409, "operator_doc_changed",
+       gettext("It changed since you opened it. Close, reopen and make your change again."), %{}}
+
+  defp error({:invalid, field}), do: invalid(field)
 
   defp error(:no_changes),
     do: {:error, 422, "no_changes", gettext("Nothing to change."), %{}}

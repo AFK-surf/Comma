@@ -2,11 +2,11 @@ defmodule SalixAgent.SkillCatalog do
   @moduledoc """
   Control-plane skill catalog API — the dashboard's view of the skills an
   agent's sessions see (`SalixAgent.SkillProjection.materialize/1`) plus every
-  group-owned skill, and group-level create/delete performed on behalf of that
-  agent.
+  group-owned skill, and group-level create, update and delete performed on
+  behalf of that agent.
 
-  Creates use the managed agent as creator. Human deletes use an explicit
-  control-plane event after the caller has authenticated and authorized the
+  Creates use the managed agent as creator. Human updates and deletes use an
+  explicit control-plane event after the caller has authenticated and authorized the
   user: any editable group-owned skill can be removed without impersonating
   its creating agent. Agent-facing `skill.delete` remains creator-owned.
   """
@@ -37,6 +37,39 @@ defmodule SalixAgent.SkillCatalog do
            group_skills
            |> merge_projected_skills(projection.skills)
            |> Enum.map(&skill_json(&1, agent_id))
+       }}
+    end
+  end
+
+  @doc """
+  The Group's own editable skills, newest change first, without their files:
+  `{:ok, %{"total" => n, "items" => [..]}}` with at most `limit` items, each
+  its `"skill_id"`, `"name"`, `"description"` and `"updated_at"`. One read of
+  the Group catalog: no skill body is read.
+  """
+  def group_summaries(agent_id, tenant_id, limit) when is_integer(limit) and limit > 0 do
+    with {:ok, _agent} <- Control.get(agent_id, tenant_id),
+         {:ok, ctx} <- AgentRuntimeConfig.complete_context(%{agent_id: agent_id}),
+         {:ok, skills} <- group_skills(ctx) do
+      editable =
+        skills
+        |> Enum.filter(&(&1["editable"] == true))
+        |> Enum.sort_by(&{-(&1["updated_at"] || 0), &1["skill_id"]})
+
+      {:ok,
+       %{
+         "total" => length(editable),
+         "items" =>
+           editable
+           |> Enum.take(limit)
+           |> Enum.map(fn skill ->
+             %{
+               "skill_id" => skill["skill_id"],
+               "name" => skill["name"],
+               "description" => skill["description"] || "",
+               "updated_at" => skill["updated_at"]
+             }
+           end)
        }}
     end
   end
@@ -101,6 +134,39 @@ defmodule SalixAgent.SkillCatalog do
          "deleted" => true,
          "created_by_agent_id" => skill["created_by_agent_id"]
        }}
+    end
+  end
+
+  @doc """
+  Replace an editable group-level skill's `SKILL.md` for an authenticated
+  human control-plane actor, as `delete/4` removes one: the calling control
+  plane enforces human RBAC, and the store checks the explicit actor and the
+  group-owned editable boundary again at commit. A new name that any skill
+  the agent's sessions see already has (built-in, global, tenant or plugin
+  included) is `{:error, :duplicate}`: a Group skill of that name would hide
+  it. `base_hash` is the SHA-256 of the `SKILL.md` the person edited
+  (`"revision"` of `get/3`); one that changed since is
+  `{:error, :skill_changed}`. Returns the updated entry.
+  """
+  def update(agent_id, tenant_id, skill_id, content, actor, base_hash)
+      when is_binary(content) and is_map(actor) do
+    with {:ok, _agent} <- Control.get(agent_id, tenant_id),
+         {:ok, ctx} <- catalog_context(agent_id),
+         {:ok, skill} <- get_group_skill(ctx, skill_id),
+         :ok <- deletable(skill),
+         :ok <- free_name(ctx, skill, content),
+         :ok <- authorize(agent_id, "skill_control_plane_file_write"),
+         {:ok, event} <-
+           SkillStore.prepare_group_control_plane_skill_md_write(
+             ctx,
+             skill,
+             content,
+             actor,
+             base_hash
+           ),
+         {:ok, _result} <- commit("update", skill_id, [event]),
+         {:ok, updated} <- get_group_skill(ctx, skill_id) do
+      {:ok, skill_json(updated, agent_id)}
     end
   end
 
@@ -275,6 +341,16 @@ defmodule SalixAgent.SkillCatalog do
     end
   end
 
+  # A renamed skill takes a name no projected skill has.
+  defp free_name(ctx, skill, content) do
+    name = SalixAgent.SkillFrontmatter.parse(content)["name"] || skill["name"]
+
+    if SkillStore.normalize_name(name) == SkillStore.normalize_name(skill["name"]) or
+         not SkillProjection.duplicate?(ctx, "", name),
+       do: :ok,
+       else: {:error, :duplicate}
+  end
+
   defp catalog_context(agent_id) do
     with {:ok, ctx} <- AgentRuntimeConfig.complete_context(%{agent_id: agent_id}),
          {:ok, projection} <-
@@ -400,12 +476,18 @@ defmodule SalixAgent.SkillCatalog do
     end
   end
 
+  # `""` for a skill without a `SKILL.md`; nil when its body cannot be read
+  # now, never an empty body in its place.
   defp content(skill, agent_id) do
-    with %{} = entry <- get_in(skill, ["files", "SKILL.md"]),
-         {:ok, body} <- SkillStore.read_entry(agent_id, entry) do
-      body
-    else
-      _ -> ""
+    case get_in(skill, ["files", "SKILL.md"]) do
+      %{} = entry ->
+        case SkillStore.read_entry(agent_id, entry) do
+          {:ok, body} -> body
+          _error -> nil
+        end
+
+      _none ->
+        ""
     end
   end
 

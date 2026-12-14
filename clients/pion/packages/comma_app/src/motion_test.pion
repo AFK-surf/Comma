@@ -112,10 +112,12 @@ test "Settings and the palette come and go as dialogs: on their way at 40 ms, th
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
   t.run_shown(40.0)
   let title = msg("nav_settings")
-  let (_, mid) = drawn_of(t, settings_tab_label(comma_app_state::SettingsTab::Appearance))
+  // (the card grows from 0.97 as it fades in as one group (`group_alpha`, the pictures' opacity): its rail's words
+  // drawn off their resting place on the way)
+  let (mid, _) = drawn_of(t, settings_tab_label(comma_app_state::SettingsTab::Appearance))
   t.run_shown(500.0)
-  let (_, rest) = drawn_of(t, settings_tab_label(comma_app_state::SettingsTab::Appearance))
-  debug_assert(mid > 0.0 && mid < rest, "Settings fading in: \{mid} then \{rest} (\{title})")
+  let (rest, _) = drawn_of(t, settings_tab_label(comma_app_state::SettingsTab::Appearance))
+  debug_assert(mid >= 0.0 && rest >= 0.0 && (mid - rest).abs() > 0.5, "Settings growing in: \{mid} then \{rest} (\{title})")
   let _ = t.drive("key esc\nwait 40")
   debug_assert(m.settings.get() == None && drawn_of(t, settings_tab_label(comma_app_state::SettingsTab::Appearance)).1 > 0.0, "still leaving at 40 ms")
   t.run_shown(500.0)
@@ -136,4 +138,64 @@ test "a route's page comes in: Drive from nothing over state-swap-enter" {
   let (_, rest) = drawn_of(t, "greet.ts")
   debug_assert(mid < rest && rest > 0.99, "Drive coming in: \{mid} then \{rest}")
   t.dispose()
+}
+
+// (how many times words `w` are drawn now)
+fn drawn_count(t : ui::Tester, w : String) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.words == w {
+      n += 1
+    }
+  }
+  n
+}
+
+test "Settings' close keeps its title and page in the card as it fades and shrinks as one, then shows the next category opened" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = moving(m)
+  t.run_shown(600.0)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+  t.run_shown(600.0)
+  // (Appearance's name twice: its row in the rail and the page's title; a row of its page: Theme)
+  let heading = page_title(comma_app_state::SettingsTab::Appearance)
+  let row = msg("settings_theme")
+  let open_names = drawn_count(t, heading)
+  debug_assert(open_names >= 2 && drawn_count(t, row) >= 1, "the rail, the title and the page are shown: \{open_names}")
+  // (the card's close button pressed, as a person does: not the scrim's, read out alike)
+  let dlg = match t.query(view::Role::Dialog, label=msg("nav_settings")) { Some(d) => d; None => panic() }
+  let close = match t.query(view::Role::Button, label=msg("settings_close"), within=dlg) { Some(c) => c; None => panic() }
+  let (cx, cy, cw, ch) = close.rect
+  debug_assert(cw == 28.0 && ch == 28.0, "CloseButton lg: 28 across (\{cw}×\{ch})")
+  t.tap(cx + cw / 2.0, cy + ch / 2.0)
+  for at in [1.0, 40.0, 100.0, 160.0] {
+    t.run_shown(if at == 1.0 { 1.0 } else { 60.0 })
+    debug_assert(m.settings.get() == None, "closed at once in the model")
+    debug_assert(drawn_count(t, heading) == open_names, "still titled while it leaves (\{at} ms): never an empty card")
+    debug_assert(drawn_count(t, row) >= 1, "its page stays in the card while it leaves (\{at} ms)")
+  }
+  t.run_shown(400.0)
+  debug_assert(drawn_count(t, heading) == 0 && drawn_count(t, row) == 0, "gone once it has left")
+  // (opened again on another category: that one, not the one it closed on)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_shown(600.0)
+  debug_assert(drawn_count(t, page_title(comma_app_state::SettingsTab::General)) >= 2, "the category opened is shown")
+  debug_assert(drawn_count(t, row) == 0, "not the page it closed on")
+  t.dispose()
+}
+
+test "Settings' card fades as a whole on the eased dialog curve: no part of it whole while the rest is gone" {
+  // (SettingsDialog.tsx `fade-in` / `fade-out` on the Modal: one opacity for the card and all it holds)
+  debug_assert(settings_card_alpha(0.0) == 0.0 && settings_card_alpha(1.0) == 1.0, "ends")
+  let mut last = -1.0
+  for i in 0..<11 {
+    let s = i.to_double() / 10.0
+    let a = settings_card_alpha(s)
+    debug_assert(a > last, "rises with how far it is in: \{s} → \{a}")
+    debug_assert((a - s).abs() < 0.000001, "one opacity for all of it at \{s}")
+    last = a
+  }
+  // (the category kept while it leaves, the one opened otherwise)
+  debug_assert(settings_shown_tab(None, Some(comma_app_state::SettingsTab::Appearance)) == Some(comma_app_state::SettingsTab::Appearance), "held while leaving")
+  debug_assert(settings_shown_tab(Some(comma_app_state::SettingsTab::General), Some(comma_app_state::SettingsTab::Appearance)) == Some(comma_app_state::SettingsTab::General), "the open one wins")
 }

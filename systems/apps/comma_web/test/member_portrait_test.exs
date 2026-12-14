@@ -226,7 +226,8 @@ defmodule CommaWeb.MemberPortraitTest do
 
     assert "Live2D" in terms
 
-    # Without Jev confirmation, router_quiet is gated just like ignored_automatic.
+    # router_quiet is unconditionally dropped at the feedback gate (even with a ctx)
+    # so unseen Router overrides never feed back into permanent portrait exclusions.
     signals = [
       %{"signal" => "explicit_dismiss", "subject" => "Promo"},
       %{"signal" => "router_quiet", "subject" => "Real customer escalation"},
@@ -235,5 +236,115 @@ defmodule CommaWeb.MemberPortraitTest do
 
     filtered = MemberPortrait.filter_feedback_signals_with_jev(signals, nil)
     assert Enum.map(filtered, & &1["signal"]) == ["explicit_dismiss"]
+
+    filtered_with_ctx = MemberPortrait.filter_feedback_signals_with_jev(signals, %{})
+    refute Enum.any?(filtered_with_ctx, &(&1["signal"] == "router_quiet"))
+  end
+
+  test "feedback_signals protects direct work obligation links from Home-silence ignored_automatic muting" do
+    now_ms = 10 * 24 * 60 * 60 * 1000
+    old_ms = now_ms - 72 * 60 * 60 * 1000
+
+    build_three = fn prefix, link ->
+      Map.new(1..3, fn i ->
+        {"#{prefix}-#{i}",
+         %{
+           "automatic" => true,
+           "account_id" => "ca-gh",
+           "state" => "active",
+           "subject" => "Review PR ##{i}",
+           "source_url" => "https://github.com/AFK-surf/#{prefix}/pull/#{i}",
+           "decision" => %{"decision" => "notify"},
+           "assessment" => %{"link" => link, "role" => "act"},
+           "changed_at" => old_ms
+         }}
+      end)
+    end
+
+    interactions =
+      build_three.("cue", "review_requested")
+      |> Map.merge(build_three.("infra", "assigned"))
+      |> Map.merge(build_three.("bot", "conversation"))
+
+    signals = MemberPortrait.feedback_signals(nil, [], interactions, [], now_ms)
+    buckets = Enum.map(signals, & &1["bucket"])
+
+    refute "repo:AFK-surf/cue" in buckets
+    refute "repo:AFK-surf/infra" in buckets
+    assert "repo:AFK-surf/bot" in buckets
+  end
+
+  test "build binds watch targets strictly to each entry's own cited evidence and matching previous entry" do
+    today = ~D[2026-12-14]
+
+    input = %{
+      "activeChannels" => [%{"channel" => "#eng-incidents"}],
+      "ownMessages" => [
+        %{
+          "source" => "slack",
+          "channel" => "eng-incidents",
+          "text" => "Triaging P0 outage in #eng-incidents",
+          "permalink" => "https://acme.slack.com/archives/CINC/p1"
+        }
+      ],
+      "ownWork" => [
+        %{
+          "title" => "Fix gateway timeout",
+          "url" => "https://github.com/AFK-surf/Cue/pull/7621"
+        }
+      ],
+      "feedbackSignals" => [
+        %{
+          "signal" => "ignored_automatic",
+          "bucket" => "#deploy-bot",
+          "channel" => "#deploy-bot",
+          "count" => 4,
+          "samples" => ["Green staging deploy #99"]
+        }
+      ],
+      "previous" => [
+        %{
+          "kind" => "duty",
+          "text" => "Maintains gateway",
+          "seen" => "2026-12-01",
+          "watch" => ["#eng-gateway"]
+        }
+      ]
+    }
+
+    answer = %{
+      "entries" => [
+        # Exclusion citing only feedbackSignals can mute #deploy-bot,
+        # but MUST NOT hijack uncited #eng-incidents or repo:AFK-surf/Cue.
+        %{
+          "kind" => "exclusion",
+          "text" => "Skip automated green deploy pings",
+          "evidence" => ["feedbackSignals"],
+          "watch" => ["#deploy-bot", "#eng-incidents", "repo:AFK-surf/Cue"]
+        },
+        # Duty citing first-party active evidence cannot steal watches from
+        # feedbackSignals or unrelated previous entries.
+        %{
+          "kind" => "duty",
+          "text" => "Handles production incident triage",
+          "evidence" => ["https://acme.slack.com/archives/CINC/p1"],
+          "watch" => ["#eng-incidents", "#deploy-bot", "#eng-gateway"]
+        },
+        # Preserved previous entry keeps its own previous watch target.
+        %{
+          "kind" => "duty",
+          "text" => "Maintains gateway",
+          "evidence" => ["previous"],
+          "watch" => ["#eng-gateway", "#deploy-bot"]
+        }
+      ]
+    }
+
+    assert {:ok, entries} = MemberPortrait.build(answer, input, today)
+    by_text = Map.new(entries, &{&1["text"], &1})
+
+    assert by_text["Skip automated green deploy pings"]["watch"] == ["#deploy-bot"]
+    assert by_text["Handles production incident triage"]["watch"] == ["#eng-incidents"]
+    assert by_text["Maintains gateway"]["watch"] == ["#eng-gateway"]
   end
 end

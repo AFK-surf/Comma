@@ -94,29 +94,44 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
              ~s(comma_product_operations_total{operation="profile_avatar_put_finish",outcome="ok",provider="s3"} 1)
   end
 
-  test "native Triage phase and recovery signals reach the shared scrape" do
-    SalixIM.Triage.Telemetry.emit(
-      :evaluation,
-      :timeout,
-      :callback,
-      :bft,
-      SystemsClock.monotonic_time() - System.convert_time_unit(25, :millisecond, :native)
+  test "unified group triage batch and intake gate metrics expose finite labels with zero content" do
+    SalixIM.GroupTriage.Telemetry.emit_batch(
+      "slack",
+      :router,
+      %{state: "applied", decision_kind: "silence", reason_code: "ambient_chatter"},
+      42
     )
 
-    SalixIM.Triage.Telemetry.emit_recovery_status(:buckets, :error, 1, 2)
+    SalixIM.GroupTriage.Telemetry.emit_batch(
+      "secret-provider-C01234",
+      "tenant-secret-voice",
+      %{state: "applied", decision_kind: "reply", reason_code: "private-reason-token"},
+      15
+    )
+
+    SalixIM.GroupTriage.Telemetry.emit_intake_gate("slack", "silence_chatter", 110)
+    SalixIM.GroupTriage.Telemetry.emit_intake_gate("feishu", "secret-outcome-xyz", 80)
 
     scrape = TelemetryMetricsPrometheus.Core.scrape(@reporter)
 
     assert scrape =~
-             ~s(salix_triage_phases_total{outcome="timeout",phase="evaluation",source_mode="callback",surface="bft"} 1)
-
-    assert scrape =~ "salix_triage_phase_duration_seconds_bucket"
-    assert scrape =~ ~s(salix_triage_recovery_backlog{lane="buckets"} 1)
+             ~s(salix_im_group_triage_batches_total{kind="silence",mode="router",provider="slack",reason="ambient_chatter",state="applied"} 1)
 
     assert scrape =~
-             ~s(salix_triage_recovery_record_errors_total{lane="buckets",outcome="error"} 2)
-  end
+             ~s(salix_im_group_triage_batches_total{kind="reply",mode="other",provider="other",reason="other",state="applied"} 1)
 
+    assert scrape =~ "salix_im_group_triage_batch_duration_ms_bucket"
+
+    assert scrape =~
+             ~s(salix_im_group_triage_intake_gate_total{outcome="silence_chatter",provider="slack"} 1)
+
+    assert scrape =~
+             ~s(salix_im_group_triage_intake_gate_total{outcome="other",provider="feishu"} 1)
+
+    assert scrape =~ "salix_im_group_triage_intake_gate_duration_ms_bucket"
+    refute scrape =~ "secret-"
+    refute scrape =~ "private-reason"
+  end
   test "Router post_message API admission and limiter outcomes are finite" do
     for outcome <- [:queued, :unauthorized, :rate_limited, "group-123?token=secret"] do
       SystemsRuntime.Telemetry.execute(

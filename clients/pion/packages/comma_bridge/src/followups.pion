@@ -24,6 +24,7 @@ import "comma_app"
 import "comma_core"
 import "comma_i18n"
 import "comma_protocol"
+import "comma_workspace"
 import "signals"
 
 // The plugin whose still.fail devices a new Task can run on.
@@ -100,6 +101,7 @@ struct FollowLink {
   mut options_seen : comma_app_state::TaskFacetOptions
   mut loading_seen : Bool
   mut new_task_open : Bool
+  mut new_task_draft_key : String
   // The workspace whose stations the open New task window holds ("" none).
   mut new_task_stations_ws : String
   mut devices_seen : Array[comma_app_state::NewTaskDevice]
@@ -161,6 +163,7 @@ fn FollowLink::new() -> FollowLink {
     options_seen: comma_app_state::task_facet_options_none,
     loading_seen: false,
     new_task_open: false,
+    new_task_draft_key: "",
     new_task_stations_ws: "",
     devices_seen: [],
     computer_asked: "",
@@ -211,6 +214,7 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.options_seen = comma_app_state::task_facet_options_none
   self.loading_seen = false
   self.new_task_open = false
+  self.new_task_draft_key = ""
   self.devices_seen = []
   self.computer_asked = ""
   self.computer_seen = comma_app_state::new_task_computer_none
@@ -509,7 +513,7 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
           listed = true
         }
       }
-      listed && self.ports.core.workspace_kind(ws) == "standard"
+      listed && comma_workspace::is_own(self.ports.core.workspace_kind(ws))
     }
     None => false
   }
@@ -567,24 +571,38 @@ fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
     f.reached_seen = known
     self.model_do(comma_app_state::AppAction::NewTaskPlacesKnown(known.0, known.1))
   }
-  // (the computer the place is ready on: its station's runs are asked only then, `:1443`)
-  let station = match signals::untracked(fn() { self.model.new_task_place_now() }) {
-    comma_app_state::NewTaskPlaceNow::PlaceReady(comma_app_state::NewTaskTarget::TargetComputer(s)) => s
-    _ => ""
-  }
-  // (a Team Workspace's computer runs its Task in the cloud: its station's runs are not asked, #7034)
-  if station == "" || signals::untracked(fn() { self.model.workspace_team.get() }) {
-    f.computer_asked = ""
+  // (the computer the place is ready on: its station's runs are asked only then, `:1443`; if an auto-picked station
+  // has 0 runs, `NewTaskComputerRunsLoaded` may advance to the next online station or `TargetCloud` in-place)
+  let mut steps = 0
+  while steps < 32 {
+    steps = steps + 1
+    let station = match signals::untracked(fn() { self.model.new_task_place_now() }) {
+      comma_app_state::NewTaskPlaceNow::PlaceReady(comma_app_state::NewTaskTarget::TargetComputer(s)) => s
+      _ => ""
+    }
+    // (a Team Workspace's computer runs its Task in the cloud: its station's runs are not asked, #7034)
+    if station == "" || signals::untracked(fn() { self.model.workspace_team.get() }) {
+      f.computer_asked = ""
+      f.computer_seen = comma_app_state::new_task_computer_none
+      return
+    }
+    if station != f.computer_asked {
+      f.computer_asked = station
+      (self.ports.dispatch)(comma_core::CoreCmd::ReadStationProfiles("", station))
+    }
+    let runs = computer_runs(station, core.station_profiles_here(station))
+    if runs != f.computer_seen {
+      f.computer_seen = runs
+      self.model_do(comma_app_state::AppAction::NewTaskComputerRunsLoaded(runs))
+      let after = match signals::untracked(fn() { self.model.new_task_place_now() }) {
+        comma_app_state::NewTaskPlaceNow::PlaceReady(comma_app_state::NewTaskTarget::TargetComputer(s)) => s
+        _ => ""
+      }
+      if after != station {
+        continue
+      }
+    }
     return
-  }
-  if station != f.computer_asked {
-    f.computer_asked = station
-    (self.ports.dispatch)(comma_core::CoreCmd::ReadStationProfiles("", station))
-  }
-  let runs = computer_runs(station, core.station_profiles_here(station))
-  if runs != f.computer_seen {
-    f.computer_seen = runs
-    self.model_do(comma_app_state::AppAction::NewTaskComputerRunsLoaded(runs))
   }
 }
 
@@ -809,6 +827,12 @@ fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -
     f.repos_asked = false
     f.branches_asked = ""
     f.default_pending = true
+  }
+  let draft_key = match draft { Some(d) => d.key; None => "" }
+  if !open || draft_key != f.new_task_draft_key {
+    f.new_task_draft_key = draft_key
+    f.computer_asked = ""
+    f.computer_seen = comma_app_state::new_task_computer_none
   }
   if !open {
     f.default_pending = false

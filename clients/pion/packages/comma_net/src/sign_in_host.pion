@@ -1,0 +1,250 @@
+// The native side of the core's loopback sign-ins (comma_core sign_in_loopback.pion; Electron's hosts/loopback.ts and
+// `providerFetch` of hosts/node.ts):
+// - A listener on 127.0.0.1 (never another address) at the port asked (0: the system's), its thread accepting until
+//   it is closed. Only a GET of its path from `localhost:<port>` or `127.0.0.1:<port>` is a return: held, its target
+//   told to the core, until the core says its page; anything else is answered here (not found, or invalid for an
+//   address too long to be a callback, a head not sent within `LOOP_READ_MS`, or more than `LOOP_MAX_WAITING` being
+//   read or waiting). The accepting thread reads nothing: each connection is read on its own thread under its
+//   deadline. A port another app holds is `authorization_port_in_use`. A PKCE verifier, its challenge and a state come
+//   from the system's randomness.
+// - Closing it wakes its thread (a connection to its own port), which closes the listener; the close waits for that
+//   (at most `LOOP_CLOSE_WAIT_MS`), so a sign-in that replaces another can listen at the same port at once.
+// - A provider's request: HTTPS only (an end-to-end run's stand-in excepted), its host resolved and dialed only where
+//   every address is public, no credential, no cookie, a redirect refused, its answer at most the bytes asked.
+
+let LOOP_MAX_WAITING : Int = 8
+let LOOP_MAX_TARGET : Int = 8192
+let LOOP_CLOSE_WAIT_MS : Int64 = 2000L
+// How long a connection may take to send its request's head.
+let LOOP_READ_MS : Int = 5000
+
+struct LoopListener {
+  port : Int
+  source : String
+  scheme : String
+  cancelled : AtomicInt
+  waiting : AtomicInt
+  // Connections being read, and the returns told so far (each its number).
+  reading : AtomicInt
+  visits : AtomicInt
+  // Said once its thread closed the listener.
+  closed : Channel[Int]
+}
+
+///|
+/// An end-to-end run's provider stand-in (plain HTTP on this machine): every provider request goes there, its path
+/// and body as for the address it names.
+pub fn NetHost::set_provider_fixture(self : NetHost, origin : Origin) -> Unit {
+  self.provider_fixture = Some(origin)
+}
+
+fn NetHost::loop_listen(self : NetHost, w : World, s : Scope, id : Int, port : Int, path : String, source : String, scheme : String) -> Unit {
+  let events = self.events
+  let fd = tcp_listen(w, "127.0.0.1", port)
+  if fd < 0 {
+    events.send(NetEvent::LoopbackRefused(id, if port != 0 { "authorization_port_in_use" } else { "cannot listen on 127.0.0.1" }))
+    return
+  }
+  let l = LoopListener::{ port: tcp_local_port(w, fd), source, scheme, cancelled: AtomicInt::new(0), waiting: AtomicInt::new(0), reading: AtomicInt::new(0), visits: AtomicInt::new(0), closed: Channel::new(1) }
+  self.loops.set(id, l)
+  let verifier = random_token(os_random(32))
+  events.send(NetEvent::LoopbackOpened(id, l.port, verifier, pkce_challenge(verifier), random_token(os_random(32))))
+  spawn(s, fn() -> Unit {
+    // (this thread only accepts: each connection is read on its own, under its deadline, so none holds the next)
+    while true {
+      let c = tcp_accept(w, fd)
+      if c < 0 || l.cancelled.load() != 0 {
+        if c >= 0 {
+          tcp_close(w, c)
+        }
+        break
+      }
+      if l.reading.load() >= LOOP_MAX_WAITING {
+        let _ = tcp_write(w, c, authorization_response("invalid", source, scheme))
+        tcp_close(w, c)
+        continue
+      }
+      let _ = l.reading.fetch_add(1)
+      spawn(s, fn() -> Unit {
+        let dl = comma_tls::SockDeadline::arm(c, LOOP_READ_MS)
+        let req = read_loopback_request(w, c)
+        let late = dl.disarm()
+        let page = match req {
+          Some(r) if !late =>
+            if !is_return(r, l.port, path) {
+              "notFound"
+            } else if r.target.length() > LOOP_MAX_TARGET || l.waiting.load() >= LOOP_MAX_WAITING || l.cancelled.load() != 0 {
+              "invalid"
+            } else {
+              let _ = l.waiting.fetch_add(1)
+              events.send(NetEvent::LoopbackVisit(id, l.visits.fetch_add(1) + 1, r.target, c))
+              ""
+            }
+          _ => "invalid"
+        }
+        if page != "" {
+          if !late {
+            let _ = tcp_write(w, c, authorization_response(page, source, scheme))
+          }
+          tcp_close(w, c)
+        }
+        let _ = l.reading.fetch_add(-1)
+      })
+    }
+    // This thread alone closes the listener, whichever way it ended.
+    tcp_close(w, fd)
+    let _ = l.closed.send(1)
+  })
+}
+
+// (the request line and Host of what a browser sent: its head whole (at most 16 KiB), read or not)
+fn read_loopback_request(w : World, c : Int) -> Option[LoopbackRequest] {
+  let sb = StringBuilder::new()
+  while sb.to_string().length() < 16384 {
+    let chunk = tcp_read(w, c, 4096)
+    if chunk.length() == 0 {
+      return None
+    }
+    sb.write_string(chunk)
+    if sb.to_string().contains("\r\n\r\n") {
+      return parse_loopback_request(sb.to_string())
+    }
+  }
+  None
+}
+
+fn NetHost::loop_reply(self : NetHost, w : World, id : Int, visit : Int, page : String) -> Unit {
+  let key = id.to_string() + ":" + visit.to_string()
+  let (_, conn) = match self.loop_held.get(key) {
+    Some(h) => h
+    None => return
+  }
+  self.loop_held.remove(key)
+  let (source, scheme) = match self.loops.get(id) {
+    Some(l) => {
+      let _ = l.waiting.fetch_add(-1)
+      (l.source, l.scheme)
+    }
+    None => ("subscription", "")
+  }
+  let _ = tcp_write(w, conn, authorization_response(page, source, scheme))
+  tcp_close(w, conn)
+  // (received and denied bring the app to the front: `desktop.returnToApp`)
+  if page == "received" || page == "denied" {
+    self.events.send(NetEvent::ReturnToApp)
+  }
+}
+
+fn NetHost::loop_close(self : NetHost, w : World, id : Int) -> Unit {
+  let l = match self.loops.get(id) {
+    Some(l) => l
+    None => return
+  }
+  // (returns still waiting are shown the invalid page)
+  for key in self.loop_held.keys() {
+    match self.loop_held.get(key) {
+      Some((lid, _)) if lid == id => self.loop_reply(w, id, key.slice(key.index_of(":") + 1, key.length()).to_int().unwrap_or(0), "invalid")
+      _ => ()
+    }
+  }
+  self.loops.remove(id)
+  l.cancelled.store(1)
+  let wake = tcp_connect(w, "127.0.0.1", l.port)
+  if wake >= 0 {
+    tcp_close(w, wake)
+  }
+  let _ = l.closed.recv_timeout(LOOP_CLOSE_WAIT_MS)
+}
+
+///|
+/// A provider's address as it may be asked (`ProviderRequest`): https, no fragment, its host neither this machine nor
+/// a private network's by name (what it resolves to is checked where it is dialed); the origin and target to send it to.
+pub fn provider_target(url : String) -> Result[(Origin, String), String] {
+  if url.contains("#") {
+    return Err("refused")
+  }
+  let (origin, path) = web_target(url)?
+  if web_host_refused(origin) {
+    return Err("refused")
+  }
+  Ok((origin, path))
+}
+
+// A provider's request: its host resolved and every address it has public (web_pin.pion), dialed by number over TLS
+// naming its host; a redirect is refused at its head (`redirect: "error"`), an answer past `max` bytes `too_large`.
+// An end-to-end run's stand-in (`provider_fixture`) is asked over plain HTTP on this machine instead.
+fn NetHost::start_provider_fetch(self : NetHost, w : World, s : Scope, id : Int, url : String, headers : ImmArray[(String, String)], body : String, max : Int) -> Unit {
+  let events = self.events
+  let (named, path) = match provider_target(url) {
+    Ok(t) => t
+    Err(why) => {
+      events.send(NetEvent::HttpFailed(id, why))
+      return
+    }
+  }
+  let fixture = self.provider_fixture
+  let origin = match fixture {
+    Some(o) => o
+    None => named
+  }
+  let encoded = match encode_request(origin, "POST", path, headers.to_array(), None, Some(body), keep_alive=false) {
+    Ok(b) => b.to_string()
+    Err(why) => {
+      events.send(NetEvent::HttpFailed(id, why))
+      return
+    }
+  }
+  let intr = comma_tls::Interrupt::new()
+  self.cancels.set(id, intr)
+  spawn(s, fn() -> Unit {
+    let mut status = 0
+    let hs : Array[(String, String)] = []
+    let answer = StringBuilder::new()
+    let mut size = 0
+    let mut over = false
+    let mut redirected = false
+    let on_event = fn(ev : ResponseEvent) -> Bool {
+      match ev {
+        ResponseEvent::Head(st, h) => {
+          status = st
+          for x in h {
+            hs.push(x)
+          }
+          if st >= 300 && st < 400 {
+            redirected = true
+            return false
+          }
+        }
+        ResponseEvent::Body(b) =>
+          if size + b.length() > max {
+            over = true
+            return false
+          } else {
+            size = size + b.length()
+            answer.write_string(b.to_string())
+          }
+        ResponseEvent::End => ()
+      }
+      !intr.fired()
+    }
+    let r = match fixture {
+      Some(_) => exchange(w, origin, encoded, intr, on_event)
+      None =>
+        match web_pin_target(comma_tls::resolve_all(w, origin.host, WEB_RESOLVE_TIMEOUT_MS)) {
+          Ok(address) => if intr.fired() { Err("cancelled") } else { exchange_pinned(w, origin, address, encoded, intr, WEB_CONNECT_TIMEOUT_MS, on_event) }
+          Err(_) => Err("refused")
+        }
+    }
+    if intr.fired() {
+      return
+    }
+    if over || redirected {
+      events.send(NetEvent::HttpFailed(id, if over { "too_large" } else { "redirected" }))
+      return
+    }
+    match r {
+      Err(why) => events.send(NetEvent::HttpFailed(id, why))
+      Ok(_) => events.send(NetEvent::Http(id, status, hs.to_imm(), answer.to_string()))
+    }
+  })
+}

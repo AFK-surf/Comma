@@ -411,62 +411,8 @@ defmodule SalixIM.ConversationSource do
     end
   end
 
-  # Retirement ends Session input, but an outstanding Triage command still
-  # needs its Task outcome. The owner fences the captured tail and binding.
-  def retire(binding) do
-    if retirement_needs_tail?(binding) do
-      with {:ok, messages} <-
-             Conversations.list_group_conversation_messages(
-               binding.group["group_id"],
-               binding.conversation["conversation_id"],
-               after_seq: max((binding.conversation["message_tail_seq"] || 0) - 1, 0),
-               limit: 1
-             ) do
-        retire(binding, List.first(messages))
-      end
-    else
-      :ok
-    end
-  end
-
-  def retire(binding, captured_tail) do
+  defp settle_failed_command(binding, message, reason) do
     cond do
-      not retirement_needs_tail?(binding) ->
-        :ok
-
-      is_map(captured_tail) ->
-        with {:ok, _} <- settle_failed_command(binding, captured_tail), do: :ok
-
-      true ->
-        {:error, :conversation_source_gap}
-    end
-  end
-
-  defp retirement_needs_tail?(binding) do
-    SalixIM.Triage.Investigation.task?(binding.conversation) and
-      binding.conversation["status"] == "active" and
-      binding.conversation["task_worker_agent_id"] == binding.agent["agent_id"]
-  end
-
-  defp settle_failed_command(binding, message, reason \\ nil) do
-    record =
-      ConversationMessage.delivery_record(
-        binding.conversation,
-        message,
-        binding.participant,
-        SystemsClock.system_time(:millisecond)
-      )
-      |> Map.put("participant_agent_id", binding.agent["agent_id"])
-      |> Map.put("participant_payload", %{"session_id" => binding.session_id})
-
-    cond do
-      SalixIM.Triage.Investigation.worker_assignment?(record) ->
-        SalixIM.ConversationServer.escalate_triage_command_delivery(
-          binding.group["group_id"],
-          binding.conversation["conversation_id"],
-          record
-        )
-
       get_in(message, ["metadata", "message_type"]) == "meeting_recording" and
           binding.conversation["task_worker_agent_id"] == binding.agent["agent_id"] ->
         try do
@@ -562,8 +508,7 @@ defmodule SalixIM.ConversationSource do
 
   defp recover_consumers(candidate, _conversation) do
     with {:ok, %{rows: rows}} <- SalixStore.ConversationLogRecovery.consumers(candidate),
-         {:ok, observed, conversation, tail, consumers} <- decode_consumers(candidate, rows),
-         :ok <- retire_consumers(observed, conversation, tail, consumers) do
+         {:ok, observed, _conversation, _tail, consumers} <- decode_consumers(candidate, rows) do
       unfinished = Enum.filter(consumers, & &1.unfinished)
 
       for consumer <- unfinished do
@@ -642,42 +587,6 @@ defmodule SalixIM.ConversationSource do
       |> Map.merge(%{group_id: candidate.group_id, conversation_id: candidate.conversation_id})
 
     {:ok, observed, conversation, tail_snapshot, consumers}
-  end
-
-  defp retire_consumers(candidate, conversation, tail_snapshot, consumers) do
-    case Enum.filter(consumers, & &1.retired) do
-      [] ->
-        :ok
-
-      retired ->
-        with {:ok, group} <- GroupDirectory.get_group(candidate.group_id) do
-          bindings =
-            Enum.map(retired, fn consumer ->
-              %{
-                agent: consumer.agent,
-                group: group,
-                conversation: conversation,
-                participant: consumer.participant,
-                session_id: consumer.session_id
-              }
-            end)
-
-          with {:ok, tail} <- retirement_tail(bindings, tail_snapshot) do
-            Enum.reduce_while(bindings, :ok, fn binding, :ok ->
-              case retire(binding, tail) do
-                :ok -> {:cont, :ok}
-                error -> {:halt, error}
-              end
-            end)
-          end
-        end
-    end
-  end
-
-  defp retirement_tail(bindings, snapshot) do
-    if Enum.any?(bindings, &retirement_needs_tail?/1),
-      do: SalixIM.ConversationPGStore.message_from_snapshot(snapshot),
-      else: {:ok, nil}
   end
 
   defp expected_sequences(_, 0), do: []

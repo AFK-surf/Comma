@@ -1,0 +1,238 @@
+// A phone's passkey over caBLE (`passkey_cable`, `passkey_cable_webauthn`) against the Electron app's
+// `hybrid/cable.ts`, `tunnel.ts` and `webauthn.ts` (#7555), with the vectors of its `cable.test.ts` (Chromium's
+// v2_handshake_unittest.cc and webauthn-rs, captured from real phones).
+
+import "base64"
+
+fn hex(s : String) -> Bytes {
+  match base64::hex_decode(s) {
+    Ok(b) => b
+    Err(_) => abort("not hex: " + s)
+  }
+}
+
+fn repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+test "caBLE: the QR code's digits are written and read as Chromium's" {
+  debug_assert(qr_digits(cable_bytes([0x61, 0x62, 0xFF])) == "16736865", "7-byte little-endian chunks in decimal")
+  debug_assert(qr_digits_bytes("16736865") == Some(cable_bytes([0x61, 0x62, 0xFF])), "read back")
+  debug_assert(qr_digits_bytes("999") is None && qr_digits_bytes("1") is None && qr_digits_bytes("12a") is None, "a chunk too big, a width no chunk has, not a digit")
+  let safari = "089962132878132862898875319509818655951233947060166026934941652203853844930597225184066237811614893181300344014421205790072080843938838513707157859599106109321447142404"
+  match qr_digits_bytes(safari) {
+    Some(b) => debug_assert(qr_digits(b) == safari, "a Safari QR code, decoded and written again byte for byte")
+    None => abort("Safari's QR code not read")
+  }
+}
+
+test "caBLE: the QR code, tunnel and connection are named the way Chrome names them" {
+  let ones : Array[Int] = []
+  for _i in 0..<32 {
+    ones.push(0x11)
+  }
+  let identity = cable_bytes(ones)
+  let qr = match cable_qr("ga", identity, hex("01fea6f7c4807493dc256f9eacf756c9"), 1767225600L) {
+    Ok(q) => q
+    Err(e) => abort(e)
+  }
+  debug_assert(qr.uri == "FIDO:/064761326369506941132196635817367045715076129656615309261485932746823659474011834762847004127724694996106571000111935910078432531307684700203776486671106107096654083076", "the URI: " + qr.uri)
+  debug_assert(base64::hex_encode_upper(qr.tunnel_id) == "367CBBF5F5085DF4098476AFE4B9B1D2", "the tunnel id")
+  let advert = hex("027d84ed6076b55e247c830f82955e4d126e7f43")
+  match cable_advert(advert, qr.eid_key) {
+    Some(found) => {
+      debug_assert(base64::hex_encode(found.plaintext) == "008bb5c5c9a44d913a5eb20265550000", "the advert decrypted")
+      debug_assert(cable_connect_url(qr, found) == "wss://cable.ua5v.com/cable/connect/026555/367CBBF5F5085DF4098476AFE4B9B1D2", "the tunnel's URL")
+    }
+    None => abort("this request's advert not found")
+  }
+  let tampered = hex("027d84ed6076b55e247c830f82955e4d126e7f43")
+  tampered[0] = (tampered[0].to_int() ^ 1).to_byte()
+  debug_assert(cable_advert(tampered, qr.eid_key) is None, "another advert fails the tag")
+  debug_assert(cable_tunnel_domain(0) == Some("cable.ua5v.com") && cable_tunnel_domain(1) == Some("cable.auth.com") && cable_tunnel_domain(255) is None, "assigned domains")
+  debug_assert(cable_tunnel_domain(-1) is None && cable_tunnel_domain(65536) is None, "no domain outside a 16-bit id")
+  debug_assert(cable_tunnel_domain(266) == Some("cable.wufkweyy3uaxb.com") && cable_tunnel_domain(0xF980) == Some("cable.my4kstlhndi4c.net"), "hashed domains")
+  match cable_qr_read(qr.uri) {
+    Some(r) => debug_assert(r.secret == qr.qr_secret && r.made_s == 1767225600L && r.domains == 2L && r.kind == "ga" && r.identity.length() == 33, "the URI read back")
+    None => abort("the URI not read")
+  }
+  debug_assert(cable_qr_read("FIDO:/1") is None && cable_qr_read("https://x") is None, "not a FIDO URI")
+  debug_assert(cable_qr("mc", identity, cable_bytes([1, 2]), 0L) is Err(_), "a QR secret of 16 bytes only")
+}
+
+test "caBLE: CBOR in CTAP2's canonical order, and read back with bounds" {
+  let v = Cbor::Dict([(Cbor::Text("a"), cbor_int(-1L)), (Cbor::UInt(1L), Cbor::UInt(500L))])
+  debug_assert(base64::hex_encode(cbor_encode(v)) == "a2011901f4616120", "integer keys first, then text: " + base64::hex_encode(cbor_encode(v)))
+  debug_assert(cbor_is(cbor_decode(cbor_encode(v)), Cbor::Dict([(Cbor::UInt(1L), Cbor::UInt(500L)), (Cbor::Text("a"), Cbor::Neg(0L))])), "read back")
+  // (an array claiming four billion items in five bytes, a string past its end, bytes left over)
+  debug_assert(cbor_decode(hex("9affffffff")) is None && cbor_decode(hex("5a00000010ff")) is None && cbor_decode(hex("0101")) is None, "never more than was sent")
+}
+
+test "caBLE: the tunnel goes through the system's proxy first, directly when the proxy fails before CONNECT's 200" {
+  debug_assert(tunnel_proxy("PROXY 10.0.0.1:8080; DIRECT") == Some("http://10.0.0.1:8080") && tunnel_proxy("HTTPS proxy.example:443") == Some("https://proxy.example"), "HTTP and HTTPS proxies")
+  debug_assert(tunnel_proxy("DIRECT") is None && tunnel_proxy("SOCKS5 127.0.0.1:1080") is None && tunnel_proxy("PROXY a@b:1") is None, "no proxy for DIRECT, SOCKS or a bad address")
+  debug_assert(tunnel_proxy("PROXY\t10.0.0.1:08080 ;DIRECT") == Some("http://10.0.0.1:8080") && tunnel_proxy(" PROXY  Proxy.Example:80") == Some("http://proxy.example") && tunnel_proxy("HTTPS [::1]:443") == Some("https://[::1]"), "any whitespace, leading zeros, default ports, host case: a URL's origin")
+  debug_assert(tunnel_proxy("HTTPS [0:0:0:0:0:0:0:1]:443") == Some("https://[::1]") && tunnel_proxy("PROXY [abc]:80") is None, "IPv6 as WHATWG writes it")
+  debug_assert(tunnel_proxy("PROXY\u{0B}p.example:81") == Some("http://p.example:81") && tunnel_proxy("PROXY\u{A0}p.example:81") == Some("http://p.example:81"), "a vertical tab or NBSP between the words")
+  debug_assert(tunnel_proxy("PROXY p.example:0") == Some("http://p.example:0") && tunnel_proxy("PROXY p.example:65536") is None && tunnel_proxy("PROXY p.example:8x") is None, "ports as new URL(...).origin takes them")
+  let url = "wss://cable.ua5v.com/cable/connect/026555/367CBBF5F5085DF4098476AFE4B9B1D2"
+  let r = TunnelRoute::new(url, true)
+  debug_assert(r.step() == TunnelStep::LookUp("https://cable.ua5v.com/cable/connect/026555/367CBBF5F5085DF4098476AFE4B9B1D2"), "the proxy asked for the https: URL")
+  r.looked_up(Some("PROXY 10.0.0.1:8080"))
+  debug_assert(r.step() == TunnelStep::ThroughProxy("http://10.0.0.1:8080"), "through the proxy first")
+  r.proxy_failed(false, "closed before answering CONNECT")
+  debug_assert(r.step() == TunnelStep::Direct, "directly once the proxy failed before its 200")
+  debug_assert(r.log().length() == 1 && r.log()[0].contains("10.0.0.1:8080") && !r.log()[0].contains("367CBBF5"), "the proxy's host and reason, never the tunnel id")
+  r.opened()
+  debug_assert(r.step() == TunnelStep::Connected(false), "connected directly")
+  let after = TunnelRoute::new(url, true)
+  after.looked_up(Some("HTTPS proxy.example:8443"))
+  after.proxy_failed(true, "TLS failed")
+  debug_assert(after.step() is TunnelStep::Failed(_), "a failure after CONNECT's 200 is the tunnel's own")
+  let slow = TunnelRoute::new(url, true)
+  slow.looked_up(Some("PROXY 10.0.0.1:8080"), timed_out=true)
+  debug_assert(slow.step() == TunnelStep::Direct, "a lookup that took too long: directly")
+  let none = TunnelRoute::new(url, true)
+  none.looked_up(None)
+  debug_assert(none.step() == TunnelStep::Direct && TunnelRoute::new(url, false).step() == TunnelStep::Direct, "no lookup or a failed one: directly")
+}
+
+test "WebAuthn: options as large as Chromium takes are read; refusals name only paths and codes" {
+  let big = repeat("A", 16000)
+  let creds = repeat("{\"id\":\"" + repeat("B", 5000) + "\",\"transports\":[\"hybrid\"]},", 199) + "{\"id\":\"QQ\"}"
+  match cable_request("{\"kind\":\"get\",\"options\":{\"challenge\":\"" + big + "\",\"allowCredentials\":[" + creds + "]}}") {
+    CableAsk::Ask(r) => debug_assert(!r.create && r.challenge.length() == 16000 && r.creds.length() == 200, "a 12 KB challenge, 200 credentials of 3.7 KB")
+    _ => abort("wide options refused")
+  }
+  let many = repeat("{\"id\":\"QQ\"},", 256) + "{\"id\":\"QQ\"}"
+  match cable_request("{\"kind\":\"get\",\"options\":{\"challenge\":\"QQ\",\"rpId\":\"" + repeat("secret", 50) + "\",\"allowCredentials\":[" + many + "]}}") {
+    CableAsk::Invalid(f) => {
+      debug_assert(f == "options.rpId:too_big, options.allowCredentials:too_big", "where and why: " + f)
+      debug_assert(!cable_refused_line(f).contains("secret"), "never the values")
+    }
+    _ => abort("257 credentials taken")
+  }
+  debug_assert(cable_request("{\"kind\":\"get\",\"options\":{\"challenge\":{\"0\":1}}}") is CableAsk::Native, "a challenge that is no BufferSource: the native call")
+  debug_assert(cable_request("{\"kind\":\"sign\",\"options\":{}}") is CableAsk::Invalid(_), "an unknown kind")
+  match cable_request("{\"kind\":\"create\",\"options\":{\"challenge\":\"QQ\",\"rp\":{\"name\":\"Example\"},\"user\":{\"id\":\"dQ\",\"name\":\"lin@example.com\"},\"pubKeyCredParams\":[{\"alg\":-7,\"type\":\"public-key\"}],\"authenticatorSelection\":{\"residentKey\":\"preferred\"}}}") {
+    CableAsk::Ask(r) => debug_assert(r.create && r.algs == [(-7L, "public-key")] && r.resident_key == "preferred", "a create")
+    CableAsk::Invalid(f) => abort(f)
+    CableAsk::Native => abort("native")
+  }
+}
+
+test "WebAuthn: the relying party is the page's host or a site above it, never a public suffix" {
+  debug_assert(cable_rp_id("https://login.example.co.uk", "example.co.uk") == Ok("example.co.uk"), "a site above the host")
+  debug_assert(cable_rp_id("https://login.example.co.uk", "co.uk") is Err(_) && cable_rp_id("https://a.github.io", "github.io") is Err(_), "no public suffix (ICANN or private)")
+  debug_assert(cable_rp_id("http://localhost:3000", "") == Ok("localhost") && cable_rp_id("http://example.com", "") == Err("SecurityError"), "HTTP only on localhost")
+  debug_assert(cable_rp_id("https://example.com", "other.com") == Err("SecurityError"), "not another site")
+  debug_assert(cable_rp_id("https://evil@example.com", "") == Err("SecurityError") && cable_rp_id("https://evil@example.com/x", "example.com") == Err("SecurityError"), "no userinfo taken as the host")
+}
+
+test "WebAuthn: the phone gets only the credentials it can use; none usable is NotAllowedError" {
+  let info = Cbor::Dict([(Cbor::UInt(4L), Cbor::Dict([(Cbor::Text("uv"), Cbor::Flag(true))])), (Cbor::UInt(7L), Cbor::UInt(2L)), (Cbor::UInt(8L), Cbor::UInt(4L))])
+  let c = fn(id : String, ts : Array[String]) -> CableCredential { CableCredential::{ id, transports: ts } }
+  let list = [c("AQID", ["usb"]), c("AQIDBAU", []), c("AQ", ["cable"]), c("", []), c("Ag", ["internal", "hybrid"]), c("Aw", [])]
+  let kept = phone_credentials(list, info, true)
+  debug_assert(kept == [c("AQ", ["cable"]), c("Ag", ["internal", "hybrid"])], "hybrid or none said, within maxCredentialIdLength, at most maxCredentialCountInList")
+  debug_assert(phone_credentials(list, Cbor::Dict([]), false).length() == 5, "a create's exclude list keeps every transport; no limits without getInfo")
+  let req = CableRequest::{ create: false, challenge: "QQ", rp_id: "", rp_name: "", user_id: "", user_name: "", user_display: "", algs: [], creds: [c("AQID", ["usb", "nfc"])], resident_key: "", require_resident_key: false, user_verification: "", attestation: "", cred_props: false }
+  let data = cable_client_data(false, "QQ", "https://example.com")
+  debug_assert(data.to_string() == "{\"type\":\"webauthn.get\",\"challenge\":\"QQ\",\"origin\":\"https://example.com\",\"crossOrigin\":false}", "the client data in Chromium's order")
+  debug_assert((match cable_command(req, "example.com", data, info) { Err(e) => e; Ok(_) => "" }) == "NotAllowedError", "a list with no phone credential is refused, never sent empty")
+  match cable_command(CableRequest::{ ..req, creds: [c("AQID", ["usb"]), c("Ag", ["hybrid"])] }, "example.com", data, info) {
+    Ok(cmd) => {
+      debug_assert(cmd.command[0].to_int() == 2 && cmd.allow == [c("Ag", ["hybrid"])], "authenticatorGetAssertion with the phone's credential")
+      let body = cbor_decode(hex(base64::hex_encode(cmd.command).slice(2, cmd.command.length() * 2))).unwrap_or(Cbor::Nil)
+      debug_assert(cbor_is(cbor_get(body, 1L), Cbor::Text("example.com")) && cbor_is(cbor_get(body, 3L), Cbor::List([Cbor::Dict([(Cbor::Text("id"), Cbor::Bin(cable_bytes([2]))), (Cbor::Text("type"), Cbor::Text("public-key"))])])), "the relying party and the one credential")
+      debug_assert(cbor_is(cbor_get(body, 5L), Cbor::Dict([(Cbor::Text("uv"), Cbor::Flag(true))])), "user verification where the phone has it")
+    }
+    Err(e) => abort(e)
+  }
+}
+
+fn fixed_qr() -> CableQr {
+  let ones : Array[Int] = []
+  for _i in 0..<32 {
+    ones.push(0x11)
+  }
+  match cable_qr("ga", cable_bytes(ones), hex("01fea6f7c4807493dc256f9eacf756c9"), 1767225600L) {
+    Ok(q) => q
+    Err(e) => abort(e)
+  }
+}
+
+fn filled(b : Int) -> Bytes {
+  let out = Bytes::new(32)
+  for i in 0..<32 {
+    out[i] = b.to_byte()
+  }
+  out
+}
+
+test "caBLE: the KNpsk0 handshake and the phone's first message, byte for byte as webauthn-rs" {
+  let qr = fixed_qr()
+  let found = match cable_advert(hex("027d84ed6076b55e247c830f82955e4d126e7f43"), qr.eid_key) {
+    Some(a) => a
+    None => abort("advert")
+  }
+  let hs = match cable_handshake(filled(0x11), qr.qr_secret, found.plaintext, filled(0x22)) {
+    Ok(h) => h
+    Err(e) => abort(e)
+  }
+  debug_assert(base64::hex_encode(hs.message) == "04d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf350185e895372df6221ea3a137557e473fddb6755f05bd507c3c533fce9c912858409cd0eb0740bc491b6bf605730e469", "the first message: " + base64::hex_encode(hs.message))
+  let crypter = match hs.finish(hex("0451a7580833898ea1b183cbd7350a4099078c6ef1c1e18e970cd7683035f25e7d0110522712b0b5a7cff081685486984a94e6831edac46e7360fa9d834a7a81a1d51a859f2d69ab2dd7ab770d3f3a8c2c")) {
+    Ok(c) => c
+    Err(e) => abort(e)
+  }
+  let first = match crypter.decrypt(hex("640dbe36395a16c4156c1a1a45f858b19b1faf3e6bc1d2ea9ac830fc932e76145b9498f377ea4a4f7d35138c76b16ec2")) {
+    Ok(p) => p
+    Err(e) => abort(e)
+  }
+  match cable_post_handshake(first) {
+    Ok(p) => debug_assert(p.revision == 1 && cbor_eq(p.info, Cbor::Dict([(Cbor::UInt(1L), Cbor::List([Cbor::Text("FIDO_2_0")]))])), "revision 1, getInfo {1: [FIDO_2_0]}")
+    Err(e) => abort(e)
+  }
+  let again = match cable_handshake(filled(0x11), qr.qr_secret, found.plaintext, filled(0x22)) {
+    Ok(h) => h
+    Err(e) => abort(e)
+  }
+  debug_assert(again.finish(Bytes::new(80)) is Err(_) && again.finish(Bytes::new(81)) is Err(_), "a reply of the wrong length or a bad key")
+}
+
+test "caBLE: transport messages carry Chromium's padding and counter" {
+  let c = CableCrypter::new(hex("e34f1aa3747238c04d3bd25e07ef1b35fef359000d755615cd85be27cfc807d1"), hex("1fba3cce17622c68268d9f75b5a8a3351b517f096fb5e294941af7e3a6a8d6e1"))
+  let sealed = c.encrypt(hex("0101a60158203889285c8c6323950ced074984f9f9463bc1739bb621a9e5f1ee8dd9393ba28002a26269647818776562617574686e2e6669727374796561722e69642e6175646e616d657818776562617574686e2e6669727374796561722e69642e617503a362696450d6d7aa298fe84a06aaded7e49d900a62646e616d6561616b646973706c61794e616d6561610482a263616c672664747970656a7075626c69632d6b6579a263616c6739010064747970656a7075626c69632d6b65790581a2626964440001020364747970656a7075626c69632d6b657907a1627576f5")).unwrap_or(Bytes::new(0))
+  debug_assert(base64::hex_encode(sealed) == "5062cf34571e0827a7c0207f7c00184567d613eab0da080ad042d80664c59df7b01a13db17fd277575ccff53b6a34fdb4fbcf832f3d360f8e5a7daee7f265a9253a904d6ebff2f9370d35536d8bf054830aaadffb996b420b2b3170ac80a83796823ed3c284b177c23400ca0124d6a68263d39783cfef0273fdf3bfcfa0a6c33df319b126f6e8290d22c4cd32a7a978856ba2273d1be1c0a291e5ee197416aa0f7a104e4d0ac582b708482326d5ff0f1768c1416d016b1f89242e70e80312fe6b6d4029a40ada374b31e7d66fac3ba7283944b9b60da4b98f67804095fd39cd1d45d75c93d2d86cbfc21616f9f1a576ccf8c862ee185125fc1ed7ed2486e2c5fbfc39c919597dd86c338e7df553d51e8", "the sealed message")
+  // (the other way: what one side seals the other opens, in order)
+  let a = CableCrypter::new(filled(1), filled(2))
+  let b = CableCrypter::new(filled(2), filled(1))
+  let m1 = a.encrypt(cable_bytes([1, 2, 3])).unwrap_or(Bytes::new(0))
+  let m2 = a.encrypt(Bytes::new(31)).unwrap_or(Bytes::new(0))
+  debug_assert(m1.length() == 48 && m2.length() == 48, "padded to 32 bytes, then the tag")
+  debug_assert(b.decrypt(m2) is Err(_), "out of order: the counter fails it")
+  let c2 = CableCrypter::new(filled(2), filled(1))
+  debug_assert(c2.decrypt(m1) == Ok(cable_bytes([1, 2, 3])) && c2.decrypt(m2) == Ok(Bytes::new(31)), "opened in order")
+  c2.wipe()
+  debug_assert(c2.decrypt(m1) is Err(_), "wiped keys open nothing")
+}
+
+test "caBLE: an iPhone's getInfo without a feature list, and a revision 0 padded message" {
+  match cable_post_handshake(hex("a101583aa40181684649444f5f325f300350f24a8e70d0d3f82c293732523cc4de5a04a262726bf5627576f5098268696e7465726e616c66687962726964")) {
+    Ok(p) => {
+      debug_assert(cbor_is(cbor_get(p.info, 9L), Cbor::List([Cbor::Text("internal"), Cbor::Text("hybrid")])), "transports")
+      debug_assert(cbor_is(cbor_get(p.info, 4L), Cbor::Dict([(Cbor::Text("rk"), Cbor::Flag(true)), (Cbor::Text("uv"), Cbor::Flag(true))])), "options")
+    }
+    Err(e) => abort(e)
+  }
+  // ({1: h'a10181...'} then 3 bytes of padding and their count, little-endian)
+  match cable_post_handshake(hex("a1014ca10181684649444f5f325f300000000300")) {
+    Ok(p) => debug_assert(p.revision == 0, "revision 0")
+    Err(e) => abort(e)
+  }
+  debug_assert(cable_post_handshake(hex("a103816474657374")) is Err(_), "a phone that offers no ctap")
+}

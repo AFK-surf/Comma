@@ -303,4 +303,109 @@ defmodule Comma.Synchronicity.AgentKeyTest do
     assert_received {:revoke, _workspace_id, "key-" <> _}
     assert binding_of(workspace) == nil
   end
+
+  test "status self-heals a legacy active Workspace missing Synchronicity ids" do
+    {workspace, user_id} = workspace()
+
+    Repo.update_all(
+      from(w in Workspace, where: w.id == ^workspace.id),
+      set: [status: "active", sync_org_id: nil, sync_network_id: nil]
+    )
+
+    assert {:ok,
+            %{configured: true, provisioned: false, status: "provisioning", agent_access: false}} =
+             Synchronicity.status(user_id)
+
+    assert %{success: 1} = Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+    assert_received {:mint, workspace_id, %{subject: ^user_id}, "comma-agent"}
+    assert workspace_id == workspace.id
+
+    assert {:ok, %{configured: true, provisioned: true, status: "ready", agent_access: true}} =
+             Synchronicity.status(user_id)
+  end
+
+  test "status self-heals a Workspace with Synchronicity ids but no Drive binding row" do
+    {workspace, user_id} = workspace()
+
+    Repo.update_all(
+      from(w in Workspace, where: w.id == ^workspace.id),
+      set: [status: "active"]
+    )
+
+    assert {:ok, %{configured: true, provisioned: true, status: "ready", agent_access: false}} =
+             Synchronicity.status(user_id)
+
+    assert %{success: 1} = Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+    assert_received {:mint, workspace_id, %{subject: ^user_id}, "comma-agent"}
+    assert workspace_id == workspace.id
+
+    assert {:ok, %{configured: true, provisioned: true, status: "ready", agent_access: true}} =
+             Synchronicity.status(user_id)
+  end
+
+  test "status and group self-heal do not enqueue over a disabled operator binding" do
+    {workspace, user_id} = workspace()
+
+    Repo.update_all(
+      from(w in Workspace, where: w.id == ^workspace.id),
+      set: [status: "active"]
+    )
+
+    SalixStub.seed(workspace.salix_group_id, %{
+      "source" => "manual",
+      "api_key" => "synch_operator",
+      "api_key_id" => "",
+      "enabled" => false
+    })
+
+    assert {:ok, %{provisioned: true, agent_access: false}} = Synchronicity.status(user_id)
+    assert {:ok, :skipped} = Synchronicity.ensure_enqueued_for_group(workspace.salix_group_id)
+
+    assert %{success: 0, failure: 0, cancelled: 0} =
+             Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+
+    refute_received {:mint, _, _, _}
+  end
+
+  test "status cools down after a cancelled Drive job while explicit enqueue still retries" do
+    {workspace, user_id} = workspace()
+
+    Repo.update_all(
+      from(w in Workspace, where: w.id == ^workspace.id),
+      set: [status: "active"]
+    )
+
+    SystemsRuntime.put_env(:comma_core, :agent_key_test_mint, {:error, :auth})
+
+    assert {:ok, %{agent_access: false}} = Synchronicity.status(user_id)
+    assert %{cancelled: 1} = Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+
+    # Repeated status reads within the cooldown window do not enqueue a storm.
+    assert {:ok, %{agent_access: false}} = Synchronicity.status(user_id)
+
+    assert %{success: 0, failure: 0, cancelled: 0} =
+             Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+
+    # Explicit operator retry still runs immediately.
+    SystemsRuntime.put_env(:comma_core, :agent_key_test_mint, :ok)
+    assert {:ok, _job} = Synchronicity.enqueue(workspace.id)
+    assert %{success: 1} = Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+    assert {:ok, %{agent_access: true}} = Synchronicity.status(user_id)
+  end
+
+  test "provision_workspace_by_id also ensures the Salix Drive binding" do
+    {workspace, user_id} = workspace()
+
+    Repo.update_all(
+      from(w in Workspace, where: w.id == ^workspace.id),
+      set: [status: "active", sync_org_id: nil, sync_network_id: nil]
+    )
+
+    assert {:ok, %{sync_org_id: "org-" <> _, sync_network_id: "net-" <> _}} =
+             Synchronicity.provision_workspace_by_id(workspace.id)
+
+    assert_received {:mint, workspace_id, %{subject: ^user_id}, "comma-agent"}
+    assert workspace_id == workspace.id
+    assert binding_of(workspace)["source"] == "comma"
+  end
 end

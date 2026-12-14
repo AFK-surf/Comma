@@ -7,29 +7,6 @@ defmodule SalixWeb.Application do
 
   use Application
 
-  @native_triage_runtime Salix.Bindings.TriageReviewRuntime
-  @native_triage_receipt_recovery Salix.Bindings.TriageReceiptRecovery
-  @native_triage_product_effect_worker SalixIM.Triage.ProductEffectWorker
-  @native_triage_companion_reaction_worker SalixIM.Triage.CompanionReactionEffectWorker
-  # Release builds use the production Conversation/Slack adapter. Development
-  # and test builds are deliberately zero-write rehearsals; this is a build
-  # safety boundary, not a user-facing or environment business switch.
-  @native_triage_product_effect_adapter if(Mix.env() == :prod,
-                                          do: SalixIM.Triage.SlackEffectAdapter,
-                                          else: SalixIM.Triage.AuditSink
-                                        )
-  # BridgeForTeams is a downstream app; naming the module as a literal atom
-  # keeps the composition root free of a compile-time dependency on it.
-  @native_triage_context_port {:"Elixir.BridgeForTeams.TriageContext", []}
-  @native_triage_evaluator_port {
-    Salix.Bindings.TriageEvaluator,
-    [
-      provider: SalixLlm.Provider,
-      provider_config: :agent_template,
-      transport_receipt: :single_attempt
-    ]
-  }
-
   @impl true
   def start(_type, _args) do
     sync_configured_im_public_base_url()
@@ -101,6 +78,7 @@ defmodule SalixWeb.Application do
        url: SystemsRuntime.fetch_env!(:salix_web, :site_rate_limit_redis_url)},
       # Site-API node-local _api.json config cache.
       SalixWeb.SiteAPI.State,
+      SalixWeb.OAuthEgressProxy.Limiter,
       # Admin dashboard Phoenix endpoint. Started in every env (so LiveViewTest
       # can drive it) with `server: false` (config) — it opens NO listener of
       # its own and is invoked as a plug by SalixWeb.Endpoint for `/dash/*`,
@@ -108,7 +86,7 @@ defmodule SalixWeb.Application do
       SalixWeb.DashboardEndpoint
     ]
     |> List.flatten()
-    |> Kernel.++([SalixWeb.MeetingIngressSupervisor] ++ native_triage_children())
+    |> Kernel.++([SalixWeb.MeetingIngressSupervisor])
   end
 
   # A worker that does its work on a timer starts unless its switch is off.
@@ -120,87 +98,6 @@ defmodule SalixWeb.Application do
   defp give_station_tasks do
     if Keyword.get(SystemsRuntime.get_env(:salix_web, :station_tasks, []), :give_at_start, true),
       do: SalixWeb.StationTasks.give_all()
-  end
-
-  @doc false
-  def native_triage_children do
-    namespace = SalixStore.TriageKeys.default_namespace()
-
-    # 30s quiet-window batching with a 2m hard cap and bounded evaluation
-    # concurrency by default; tunable via runtime config for staged rollouts.
-    {debounce_ms, max_wait_ms, max_concurrent_evaluations} = native_triage_runtime_tuning()
-
-    runtime_opts = [
-      id: @native_triage_runtime,
-      name: @native_triage_runtime,
-      mode: :review,
-      namespace: namespace,
-      debounce_ms: debounce_ms,
-      max_wait_ms: max_wait_ms,
-      max_concurrent_evaluations: max_concurrent_evaluations,
-      context_port: @native_triage_context_port,
-      evaluator_port: @native_triage_evaluator_port,
-      review_projection: :slack,
-      draining?: &SalixCluster.NodeLifecycle.draining?/0
-    ]
-
-    recovery_opts = [
-      id: @native_triage_receipt_recovery,
-      name: @native_triage_receipt_recovery,
-      runtime: @native_triage_runtime,
-      lease_key: SalixStore.TriageKeys.ctl_im_triage_receipt_recovery_lease(namespace)
-    ]
-
-    product_effect_opts = [
-      id: @native_triage_product_effect_worker,
-      name: @native_triage_product_effect_worker,
-      adapter: @native_triage_product_effect_adapter
-    ]
-
-    companion_reaction_opts = [
-      id: @native_triage_companion_reaction_worker,
-      name: @native_triage_companion_reaction_worker,
-      adapter: @native_triage_product_effect_adapter,
-      claim_fun: &SalixStore.TriageProductRuntime.claim_companion_reactions/2,
-      settle_fun: &SalixStore.TriageProductRuntime.settle_companion_reaction/2
-    ]
-
-    if SystemsRuntime.get_env(:salix_web, :native_triage, true) do
-      [
-        SalixIM.Triage.Runtime.child_spec(runtime_opts),
-        SalixIM.Triage.ReceiptRecovery.child_spec(recovery_opts),
-        SalixIM.Triage.ProductEffectWorker.child_spec(product_effect_opts),
-        SalixIM.Triage.ProductEffectWorker.child_spec(companion_reaction_opts)
-      ]
-    else
-      []
-    end
-  end
-
-  @default_native_triage_debounce_ms 30_000
-  @default_native_triage_max_wait_ms 120_000
-  @default_native_triage_max_concurrent_evaluations 8
-
-  defp native_triage_runtime_tuning do
-    debounce_ms =
-      case SystemsRuntime.get_env(:salix_web, :native_triage_debounce_ms) do
-        ms when is_integer(ms) and ms >= 0 -> ms
-        _ -> @default_native_triage_debounce_ms
-      end
-
-    max_wait_ms =
-      case SystemsRuntime.get_env(:salix_web, :native_triage_max_wait_ms) do
-        ms when is_integer(ms) and ms >= debounce_ms -> ms
-        _ -> max(@default_native_triage_max_wait_ms, debounce_ms)
-      end
-
-    max_concurrent_evaluations =
-      case SystemsRuntime.get_env(:salix_web, :native_triage_max_concurrent_evaluations) do
-        n when is_integer(n) and n > 0 -> n
-        _ -> @default_native_triage_max_concurrent_evaluations
-      end
-
-    {debounce_ms, max_wait_ms, max_concurrent_evaluations}
   end
 
   @doc "HTTP listen port (app config / 4000)."

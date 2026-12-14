@@ -20,6 +20,7 @@ test "P1-112: collaboration invitation id helpers, filtering, and participant li
     members: ["u-peer"],
     member_people: [("u-peer", "Bo Chen", "av-2"), ("u-me", "Self", ""), ("u-host", "Maya Lin", "av-1")],
     at_ms: 1720000000000L,
+    task_status: "",
   }
   let active = CollabRow::{ ..inv, id: "col-43", invited: false }
   let rows = inbox_collab_rows([inv, active])
@@ -160,7 +161,7 @@ test "the rail's Inbox dot: a waiting request or a listed unread Task, never a T
   let t1 = TaskItem::{ id: "t-1", title: "Ship", state: TaskState::Done, assignee: "Comma", priority: 0, updated_ms: 1720000000000L, report: "" }
   let m = AppModel::new(tasks=[t1])
   m.inbox_unread.set([])
-  let invite = CollabRow::{ id: "col-1", invited: true, title: "Plan", task: "t-9", group: "g-9", workspace: "ws-h", host: "u-h", host_name: "Maya", host_avatar: "", members: [], member_people: [], at_ms: 1720000000000L }
+  let invite = CollabRow::{ id: "col-1", invited: true, title: "Plan", task: "t-9", group: "g-9", workspace: "ws-h", host: "u-h", host_name: "Maya", host_avatar: "", members: [], member_people: [], at_ms: 1720000000000L, task_status: "" }
   let _ = m.dispatch(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, collabs: Some([invite]), incoming_requests: Some([]) })))
   debug_assert(!m.inbox_tab_unread(), "an invitation puts no dot on the rail (SidebarChrome.tsx useInboxTabUnread)")
   // (an unread mark of a row the Inbox no longer lists puts none either)

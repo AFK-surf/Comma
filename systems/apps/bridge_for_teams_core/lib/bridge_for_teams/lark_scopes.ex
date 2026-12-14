@@ -52,7 +52,7 @@ defmodule BridgeForTeams.LarkScopes do
   # (`SalixIM.Provider.Lark.Docs`, `SalixIM.Provider.Lark.Minutes`). Lark
   # lists wiki spaces and nodes with the two `retrieve` scopes.
   @document_scopes BridgeForTeams.LarkSuiteScopes.documents() ++
-                   ~w(
+                     ~w(
                      vc:meeting.meetingevent:read
                      vc:note:read
                      vc:record:readonly
@@ -76,7 +76,7 @@ defmodule BridgeForTeams.LarkScopes do
   # checked against the platform's scope catalog for the app identity; no
   # administration (roles, resignations, group moderation).
   @work_scopes BridgeForTeams.LarkSuiteScopes.work() ++
-               ~w(
+                 ~w(
                  im:chat.members:read
                  im:chat.members:write_only
                  im:chat:create
@@ -119,6 +119,8 @@ defmodule BridgeForTeams.LarkScopes do
     ]
   end
 
+  alias SalixStore.OAuth.LarkSuite.ScopeCatalog
+
   @doc "The batch-import JSON of the Lark Developer Console."
   @spec import_json() :: String.t()
   def import_json, do: Jason.encode!(import_payload(), pretty: true)
@@ -131,8 +133,9 @@ defmodule BridgeForTeams.LarkScopes do
         "user" =>
           Enum.uniq(
             @declared_user_scopes ++
-              user_scope_ids() ++
-              on_demand_user_scopes() ++ SalixStore.OAuth.LarkDevice.member_scopes("lark")
+              ScopeCatalog.desired_default_user_scopes() ++
+              on_demand_user_scopes() ++
+              ScopeCatalog.desired_member_scopes()
           )
       }
     }
@@ -153,11 +156,7 @@ defmodule BridgeForTeams.LarkScopes do
   """
   @spec on_demand_user_scopes() :: [String.t()]
   def on_demand_user_scopes,
-    do:
-      SalixStore.OAuth.Adapters.Lark.on_demand_scopes()
-      |> Map.values()
-      |> List.flatten()
-      |> Enum.uniq()
+    do: ScopeCatalog.on_demand_scope_names() -- ScopeCatalog.baseline_user_scopes()
 
   @spec document_scope_ids() :: [String.t()]
   def document_scope_ids, do: @document_scopes

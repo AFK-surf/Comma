@@ -261,6 +261,16 @@ export const pluginPersonalSourcesSchema = lazySchema(() =>
         mcpIds: z.array(z.string()).optional(),
         /** The scopes a member's own Lark or Feishu bot lacks; Reconnect scans again to update the app. */
         missingScopes: z.array(z.string()).optional(),
+        account: z
+          .object({
+            name: z.string().nullable().optional(),
+            openId: z.string().nullable().optional(),
+            verificationMethod: z.string().nullable().optional(),
+            workspaceName: z.string().nullable().optional(),
+          })
+          .strip()
+          .nullable()
+          .optional(),
         metadata: z
           .object({
             ccuBalance: z.number().nullable().optional(),

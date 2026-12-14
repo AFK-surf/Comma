@@ -1,0 +1,751 @@
+// A Markdown document's page as a block editor (DocumentEditor.tsx, DocumentTableControls.tsx,
+// DocumentColorChoices.tsx over documentEditorModel.ts): each block its own field in the page's type (a heading's size,
+// a list's marker, a task's box, a quote's bar, code in the code face), its handle's menu turning it into another
+// kind, colouring its text or its ground from the document's palette, moving or removing it; `/` in an empty block
+// opens that menu; Enter in a line of text starts the next block. A table's cells are fields, its rows and columns
+// inserted, duplicated, cleared, aligned and removed from each one's options. The format bar sets the focused field's
+// selection bold, italic, struck, as code or as a link (its Markdown written around it) and moves a list item in or
+// out. What it holds is written as the document's Markdown (`comma_app_state::document_markdown`), its front matter
+// as it was; it is saved over the file through the host's `DocumentSaver` with the version it was opened at, so an
+// edit of a file changed meanwhile is refused and said, never written over the newer one.
+//
+// (Invar's field holds plain text with styled spans for its look, not a rich text tree: bold or a link inside a line is
+// edited as its Markdown, drawn in the field as written; TipTap's in-place marks need a rich text field.)
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+// --- The page's palette ------------------------------------------------------------------------------------------
+
+// (CIE LCH (D50) as sRGB, opaque: the document's palette is written in `lch()`)
+fn lch_rgb(l : Double, c : Double, h : Double) -> Int64 {
+  let hr = h * 3.141592653589793 / 180.0
+  let a = c * hr.cos()
+  let b = c * hr.sin()
+  let fy = (l + 16.0) / 116.0
+  let fx = fy + a / 500.0
+  let fz = fy - b / 200.0
+  let e = 216.0 / 24389.0
+  let k = 24389.0 / 27.0
+  let inv = fn(f : Double) -> Double { let f3 = f * f * f; if f3 > e { f3 } else { (116.0 * f - 16.0) / k } }
+  let xr = inv(fx)
+  let yr = if l > k * e { fy * fy * fy } else { l / k }
+  let zr = inv(fz)
+  // (D50 white, then Bradford to D65, then linear sRGB)
+  let x50 = xr * 0.96422
+  let y50 = yr
+  let z50 = zr * 0.82521
+  let x = 0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50
+  let y = -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50
+  let z = 0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50
+  let rl = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z
+  let gl = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z
+  let bl = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z
+  let enc = fn(v : Double) -> Int64 {
+    let c0 = if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }
+    let n = (c0 * 255.0).round()
+    (if n < 0.0 { 0.0 } else if n > 255.0 { 255.0 } else { n }).to_int64()
+  }
+  (enc(rl) << 24) | (enc(gl) << 16) | (enc(bl) << 8) | 0xFFL
+}
+
+// (a colour's hue and its share of the palette's chroma: brown is orange at less chroma, gray none)
+fn palette_hue(name : String) -> (Double, Double) {
+  match name {
+    "gray" => (0.0, 0.0)
+    "brown" => (55.0, 0.45)
+    "orange" => (55.0, 1.0)
+    "yellow" => (85.0, 1.0)
+    "green" => (150.0, 1.0)
+    "blue" => (262.0, 1.0)
+    "purple" => (305.0, 1.0)
+    "pink" => (350.0, 1.0)
+    "red" => (28.0, 1.0)
+    _ => (0.0, -1.0)
+  }
+}
+
+///|
+/// A document colour's text ink (`--comma-document-ink-*`: L 54 C 52 on a light page, L 74 C 44 on a dark one); the
+/// prose's colour for none.
+pub fn document_ink(name : String) -> Int64 {
+  let (h, share) = palette_hue(name)
+  if share < 0.0 {
+    return comma_ui::colors().markdown_text_primary
+  }
+  let dark = comma_ui::is_dark()
+  lch_rgb(if dark { 74.0 } else { 54.0 }, (if dark { 44.0 } else { 52.0 }) * share, h)
+}
+
+///|
+/// A document colour's ground (`--comma-document-wash-*`: L 94 C 8 light, L 30 C 14 dark); none for none.
+pub fn document_wash(name : String) -> Int64 {
+  let (h, share) = palette_hue(name)
+  if share < 0.0 {
+    return 0L
+  }
+  let dark = comma_ui::is_dark()
+  lch_rgb(if dark { 30.0 } else { 94.0 }, (if dark { 14.0 } else { 8.0 }) * share, h)
+}
+
+// --- Editing state -----------------------------------------------------------------------------------------------
+
+///|
+/// A document open for editing: its front matter, its blocks (`shape` told on as blocks come, go or change kind;
+/// `changed` on every edit), the Markdown it read as when opened (`baseline`: the file through the editor, so a page
+/// that reads as the file is no edit), the file's version it was opened at, and whether a save is under way.
+pub struct DocEditing {
+  file : String
+  front : String
+  blocks : signals::Ref[Array[comma_app_state::DocBlock]]
+  shape : signals::Signal[Int]
+  changed : signals::Signal[Int]
+  baseline : String
+  mut etag : String
+  saving : signals::Signal[Bool]
+  // (the block whose field takes the caret once the page is made again; -1 none)
+  focus_at : signals::Ref[Int]
+  // (the field the format bar acts on: its block, its cell (-1 none) and the field)
+  focused : signals::Ref[Option[(Int, Int, Int, ui::Field)]]
+  // (told the document after each edit: a chat's document saves the person's edits as they are made)
+  edited : (String) -> Unit
+}
+
+let doc_editings : signals::Ref[Map[String, DocEditing]] = signals::ref_new(Map::new())
+
+///|
+/// Which files are open for editing (their ids), followed.
+pub let doc_editing_files : signals::Signal[Array[String]] = signals::signal([])
+
+///|
+/// File `id` opened for editing from its Markdown, at its version `etag`.
+pub fn doc_editing_open(id : String, markdown : String, etag : String, edited~ : (String) -> Unit = fn(_m : String) { () }) -> DocEditing {
+  let (front, blocks) = comma_app_state::document_blocks(markdown)
+  let e = DocEditing::{
+    file: id,
+    front,
+    blocks: signals::ref_new(blocks),
+    shape: signals::signal(0),
+    changed: signals::signal(0),
+    baseline: comma_app_state::document_markdown(front, blocks),
+    etag,
+    saving: signals::signal(false),
+    focus_at: signals::ref_new(-1),
+    focused: signals::ref_new(None),
+    edited,
+  }
+  doc_editings.v.set(id, e)
+  let now = signals::untracked(fn() { doc_editing_files.get() }).copy()
+  if !now.contains(id) {
+    now.push(id)
+  }
+  doc_editing_files.set(now)
+  e
+}
+
+///|
+/// The editing of file `id`, while open.
+pub fn doc_editing(id : String) -> Option[DocEditing] {
+  doc_editings.v.get(id)
+}
+
+///|
+/// File `id`'s editing let go (saved or its edits discarded).
+pub fn doc_editing_close(id : String) -> Unit {
+  doc_editings.v.remove(id)
+  let next : Array[String] = []
+  for f in signals::untracked(fn() { doc_editing_files.get() }) {
+    if f != id {
+      next.push(f)
+    }
+  }
+  doc_editing_files.set(next)
+}
+
+///|
+/// The document as it is now.
+pub fn DocEditing::markdown(self : DocEditing) -> String {
+  comma_app_state::document_markdown(self.front, self.blocks.v)
+}
+
+///|
+/// Whether the page differs from the file it was opened from (followed through `changed`).
+pub fn DocEditing::dirty(self : DocEditing) -> Bool {
+  let _ = self.changed.get()
+  self.markdown() != self.baseline
+}
+
+// (the blocks after a change of their structure: the page made again)
+fn DocEditing::reshape(self : DocEditing, blocks : Array[comma_app_state::DocBlock], focus~ : Int = -1) -> Unit {
+  self.blocks.v = blocks
+  self.focus_at.v = focus
+  comma_ui::cause(fn() {
+    self.shape.set(signals::untracked(fn() { self.shape.get() }) + 1)
+    self.changed.set(signals::untracked(fn() { self.changed.get() }) + 1)
+  })
+  (self.edited)(self.markdown())
+}
+
+// (a block's words typed: the page stays as made)
+fn DocEditing::retext(self : DocEditing, at : Int, b : comma_app_state::DocBlock) -> Unit {
+  self.blocks.v = comma_app_state::doc_put(self.blocks.v, at, b)
+  self.changed.set(signals::untracked(fn() { self.changed.get() }) + 1)
+  (self.edited)(self.markdown())
+}
+
+// --- Saving ------------------------------------------------------------------------------------------------------
+
+///|
+/// A save of a document over its file: the file, its path in its space, the text, the version it was opened at, and
+/// what to tell once the host knows: 0 saved (with the file's new version where known), 1 refused for a newer version,
+/// 2 failed (with why).
+pub struct DocSave {
+  file : String
+  space : String
+  path : String
+  text : String
+  etag : String
+  done : (Int, String) -> Unit
+}
+
+///|
+/// How the host saves a document over its file: the spaces it writes (`accepts`), and the save.
+pub struct DocumentSaver {
+  accepts : (String) -> Bool
+  save : (DocSave) -> Unit
+}
+
+let document_saver : signals::Ref[Option[DocumentSaver]] = signals::ref_new(None)
+
+///|
+/// The host's document saver (None: documents are read only).
+pub fn set_document_saver(s : Option[DocumentSaver]) -> Unit {
+  document_saver.v = s
+}
+
+///|
+/// Whether file `fl` may be edited as a document here: Markdown in a space the host writes and the person may write.
+pub fn document_editable(m : comma_app_state::AppModel, fl : comma_app_state::DriveFile) -> Bool {
+  if fl.kind != comma_app_state::FileKind::KindMarkdown {
+    return false
+  }
+  match document_saver.v {
+    Some(s) => s.accepts(fl.space) && comma_app_state::drive_space_writable(signals::untracked(fn() { m.drive_spaces.get() }), fl.space)
+    None => false
+  }
+}
+
+///|
+/// The edits of `fl` saved over it (DrivePreviewPanel.tsx's editor save): saved, said and the editing closed; refused
+/// for a newer version, "… changed since you opened it" said and the edits kept; failed, said and kept.
+pub fn document_save(m : comma_app_state::AppModel, fl : comma_app_state::DriveFile) -> Unit {
+  let e = match doc_editing(fl.id) { Some(x) => x; None => return }
+  let s = match document_saver.v { Some(x) => x; None => return }
+  if signals::untracked(fn() { e.saving.get() }) {
+    return
+  }
+  comma_ui::cause(fn() { e.saving.set(true) })
+  let parts = fl.path.copy()
+  parts.push(fl.name)
+  let name = fl.name
+  s.save(DocSave::{
+    file: fl.id,
+    space: fl.space,
+    path: parts.join("/"),
+    text: e.markdown(),
+    etag: e.etag,
+    done: fn(status : Int, detail : String) {
+      e.saving.set(false)
+      if status == 0 {
+        doc_editing_close(fl.id)
+        m.say("", said="drive_editor_saved_title", detail=msg("drive_editor_saved_description", args=[("name", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-editor")
+      } else {
+        let _ = detail
+        m.say("", said="drive_editor_save_failed_title", detail=if status == 1 { msg("drive_editor_changed_description", args=[("name", name)]) } else { msg("drive_editor_save_failed_description", args=[("name", name)]) }, tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-drive-editor")
+      }
+    },
+  })
+}
+
+///|
+/// A document's editing actions in the panel's toolbar: Edit while it is read (where it may be edited); Cancel and
+/// Save while it is edited (Save on once the page differs from the file, off while saving).
+pub fn document_edit_tools(parent : view::View, m : comma_app_state::AppModel, fl : comma_app_state::DriveFile, markdown : () -> String) -> Unit {
+  if !document_editable(m, fl) {
+    return
+  }
+  let id = fl.id
+  parent.switch_by(fn() { doc_editing_files.get().contains(id) }, fn(slot : view::View, editing : Bool) -> Unit {
+    let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+    if !editing {
+      let _ = comma_ui::shell_icon_button_node(slot, ic("EditBigIcon"), fn() { msg("drive_editor_edit") }, fn() {
+        let _ = doc_editing_open(id, markdown(), drive_etags.v.get(id).unwrap_or(""))
+      })
+      return
+    }
+    match doc_editing(id) {
+      Some(e) => {
+        let _ = comma_ui::button_node(slot, fn() { msg("drive_editor_cancel") }, fn() { doc_editing_close(id) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { e.saving.get() })
+        let _ = comma_ui::button_node(slot, fn() { msg("drive_editor_save") }, fn() { document_save(m, fl) }, size=comma_ui::Size::Xs, disabled=fn() { e.saving.get() || !e.dirty() })
+      }
+      None => ()
+    }
+  })
+}
+
+// --- The page ----------------------------------------------------------------------------------------------------
+
+// (a block kind's words: its size and line, and its weight)
+fn block_type(k : comma_app_state::DocKind) -> (comma_tokens::TypeRole, Int) {
+  match k {
+    comma_app_state::DocKind::DocHeading(1) => (comma_tokens::type_title2, comma_tokens::weight_semibold)
+    comma_app_state::DocKind::DocHeading(2) => (comma_tokens::type_title3, comma_tokens::weight_semibold)
+    comma_app_state::DocKind::DocHeading(3) => (comma_tokens::type_large, comma_tokens::weight_semibold)
+    comma_app_state::DocKind::DocHeading(_) => (comma_tokens::type_regular, comma_tokens::weight_semibold)
+    comma_app_state::DocKind::DocCode(_) | comma_app_state::DocKind::DocRaw => (comma_tokens::type_small, comma_tokens::weight_regular)
+    _ => (comma_tokens::type_regular, comma_tokens::weight_regular)
+  }
+}
+
+// (the space above a block (the page's rhythm, `--comma-document-gap*`): a heading's by its level, an item after an
+// item of its list `gap-item`, a divider `gap-rule`, the first none)
+fn block_gap(prev : Option[comma_app_state::DocKind], k : comma_app_state::DocKind) -> Double {
+  let item = fn(x : comma_app_state::DocKind) -> Bool {
+    match x {
+      comma_app_state::DocKind::DocBullet | comma_app_state::DocKind::DocNumbered | comma_app_state::DocKind::DocTodo(_) => true
+      _ => false
+    }
+  }
+  match prev {
+    None => 0.0
+    Some(p) =>
+      match k {
+        comma_app_state::DocKind::DocHeading(1) => comma_tokens::space_4xl
+        comma_app_state::DocKind::DocHeading(2) => comma_tokens::space_3xl + comma_tokens::space_xs
+        comma_app_state::DocKind::DocHeading(3) => comma_tokens::space_2xl
+        comma_app_state::DocKind::DocHeading(_) => comma_tokens::space_xl
+        comma_app_state::DocKind::DocDivider => comma_tokens::space_2xl
+        _ => if item(k) && item(p) { comma_tokens::space_xs } else { match p { comma_app_state::DocKind::DocHeading(_) => comma_tokens::space_md; _ => comma_tokens::space_lg } }
+      }
+  }
+}
+
+///|
+/// The kinds a block can be turned into (the `/` menu), each with its glyph and name.
+pub fn document_block_kinds() -> Array[(comma_app_state::DocKind, String, String)] {
+  [
+    (comma_app_state::DocKind::DocParagraph, "TextIcon", msg("file_preview_document_block_text")),
+    (comma_app_state::DocKind::DocHeading(1), "HeadingOneIcon", msg("file_preview_document_block_heading", args=[("level", "1")])),
+    (comma_app_state::DocKind::DocHeading(2), "HeadingTwoIcon", msg("file_preview_document_block_heading", args=[("level", "2")])),
+    (comma_app_state::DocKind::DocHeading(3), "HeadingThreeIcon", msg("file_preview_document_block_heading", args=[("level", "3")])),
+    (comma_app_state::DocKind::DocBullet, "ListBulletsIcon", msg("file_preview_document_block_bulleted")),
+    (comma_app_state::DocKind::DocNumbered, "NumberedListIcon", msg("file_preview_document_block_numbered")),
+    (comma_app_state::DocKind::DocTodo(false), "ChecklistIcon", msg("file_preview_document_block_todo")),
+    (comma_app_state::DocKind::DocQuote, "OpenQuoteIcon", msg("file_preview_document_block_quote")),
+    (comma_app_state::DocKind::DocCode(""), "CodeIcon", msg("file_preview_document_block_code")),
+    (comma_app_state::DocKind::DocDivider, "DividerIcon", msg("file_preview_document_block_divider")),
+    (comma_app_state::DocKind::DocTable, "TableIcon", msg("file_preview_document_block_table")),
+  ]
+}
+
+// (a colour's name in the language spoken)
+fn color_name(c : String) -> String {
+  if c == "" { msg("file_preview_document_color_default") } else { msg("file_preview_document_color_" + c) }
+}
+
+// (a block's menu (DocumentEditor's block menu over its handle): turn it into another kind, its text's colour and its
+// ground's (DocumentColorChoices), move it, remove it; a table's Delete table)
+fn block_menu_rows(e : DocEditing, at : Int) -> Array[comma_ui::MenuRow] {
+  let blocks = e.blocks.v
+  if at < 0 || at >= blocks.length() {
+    return []
+  }
+  let b = blocks[at]
+  let rows : Array[comma_ui::MenuRow] = []
+  for k in document_block_kinds() {
+    let (kind, icon, name) = k
+    let same = match (b.kind, kind) {
+      (comma_app_state::DocKind::DocCode(_), comma_app_state::DocKind::DocCode(_)) => true
+      (comma_app_state::DocKind::DocTodo(_), comma_app_state::DocKind::DocTodo(_)) => true
+      _ => b.kind == kind
+    }
+    rows.push(comma_ui::menu_item(name, fn() { e.reshape(comma_app_state::doc_put(signals::untracked(fn() { e.blocks.v }), at, comma_app_state::doc_turn_into(b, kind)), focus=at) }, icon=ic(icon), checked=same, section=if rows.length() == 0 { msg("file_preview_document_blocks") } else { "" }))
+  }
+  let colours = fn(ground : Bool) -> Array[comma_ui::MenuRow] {
+    let out : Array[comma_ui::MenuRow] = []
+    let names = [""]
+    for c in comma_app_state::document_colors {
+      names.push(c)
+    }
+    for c in names {
+      let chosen = if ground { b.ground == c } else { b.color == c }
+      let label = if c == "" { color_name(c) } else { msg(if ground { "file_preview_document_color_ground_item" } else { "file_preview_document_color_text_item" }, args=[("color", color_name(c))]) }
+      out.push(comma_ui::menu_item(label, fn() {
+        let next = if ground { comma_app_state::DocBlock::{ ..b, ground: c } } else { comma_app_state::DocBlock::{ ..b, color: c } }
+        e.reshape(comma_app_state::doc_put(signals::untracked(fn() { e.blocks.v }), at, next), focus=at)
+      }, checked=chosen, leading=fn(v : view::View) { color_swatch(v, if ground { "" } else { c }, if ground { c } else { "" }) }))
+    }
+    out
+  }
+  let takes_words = match b.kind {
+    comma_app_state::DocKind::DocDivider | comma_app_state::DocKind::DocTable | comma_app_state::DocKind::DocCode(_) | comma_app_state::DocKind::DocRaw => false
+    _ => true
+  }
+  if takes_words {
+    rows.push(comma_ui::menu_item(msg("file_preview_document_color_text"), fn() { () }, icon=ic("ColorRollIcon"), divided=true, children=colours(false)))
+    rows.push(comma_ui::menu_item(msg("file_preview_document_color_ground"), fn() { () }, icon=ic("ColorRollIcon"), children=colours(true)))
+  }
+  if b.kind == comma_app_state::DocKind::DocTable {
+    rows.push(comma_ui::menu_item(msg("file_preview_document_table_delete_table"), fn() { e.reshape(comma_app_state::doc_remove(signals::untracked(fn() { e.blocks.v }), at)) }, icon=ic("TrashCanIcon"), danger=true, divided=true))
+  } else {
+    rows.push(comma_ui::menu_item(msg("common_remove"), fn() { e.reshape(comma_app_state::doc_remove(signals::untracked(fn() { e.blocks.v }), at), focus=if at > 0 { at - 1 } else { 0 }) }, icon=ic("TrashCanIcon"), danger=true, divided=true))
+  }
+  rows
+}
+
+// (a colour's tile (`.comma-document-swatch`): an "A" in its ink on its wash, its edge the colour's)
+fn color_swatch(v : view::View, ink : String, wash : String) -> Unit {
+  let _ = v.box(fn(t : view::View) -> Unit {
+    let _ = t.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).shrink(view::Live::Is(0.0))
+    comma_ui::face(t, fn() { comma_tokens::radius_xs }, fn() { if wash != "" { document_wash(wash) } else { 0L } }, edge=fn() { (comma_tokens::border_width_default, if wash != "" { document_wash(wash) } else if ink != "" { document_ink(ink) } else { comma_ui::colors().border_primary }) })
+    let _ = words_node(t, fn() { "A" }, comma_tokens::type_mini, fn() { if ink != "" { document_ink(ink) } else { comma_ui::colors().text_primary } }, weight=comma_tokens::weight_semibold)
+  })
+}
+
+///|
+/// The document `e` as its editor in `parent` (DocumentEditor), over `layer` for its menus: the format bar, then its
+/// blocks in the page's rhythm.
+pub fn document_editor_node(parent : view::View, layer : comma_ui::Layer, e : DocEditing) -> Unit {
+  let _ = parent.box(fn(page : view::View) -> Unit {
+    let _ = page.gap(view::Live::Is(comma_tokens::space_lg)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("file_preview_document_editor")))))
+    format_bar(page, e)
+    page.switch_by(fn() { e.shape.get() }, fn(col : view::View, _s : Int) -> Unit {
+      let blocks = signals::untracked(fn() { e.blocks.v })
+      let mut prev : Option[comma_app_state::DocKind] = None
+      let mut number = 0
+      for i, b in blocks {
+        number = match b.kind { comma_app_state::DocKind::DocNumbered => match prev { Some(comma_app_state::DocKind::DocNumbered) => number + 1; _ => 1 }; _ => 0 }
+        block_node(col, layer, e, i, b, block_gap(prev, b.kind), number)
+        prev = Some(b.kind)
+      }
+    })
+  })
+}
+
+// (the format bar (FormatToolbar's actions, here over the page): Bold, Italic, Strikethrough, Code, Link on the focused
+// field's selection (its Markdown written around it), then Decrease and Increase indent for a list item)
+fn format_bar(parent : view::View, e : DocEditing) -> Unit {
+  let _ = parent.box(fn(bar : view::View) -> Unit {
+    let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_lg)).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Toolbar, label=msg("file_preview_document_format")))))
+    comma_ui::face(bar, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+    let wrap = fn(open : String, close : String) {
+      match e.focused.v {
+        Some((at, cell, _gen, f)) => {
+          let (a, z) = f.selection()
+          let t = f.text()
+          let from = if a < z { a } else { z }
+          let to = if a < z { z } else { a }
+          let next = t.slice(0, from) + open + t.slice(from, to) + close + t.slice(to, t.length())
+          f.set(next, caret=to + open.length() + close.length())
+          field_typed(e, at, cell, next)
+        }
+        None => ()
+      }
+    }
+    let _ = comma_ui::shell_icon_button_node(bar, ic("BoldIcon"), fn() { msg("file_preview_document_format_bold") }, fn() { wrap("**", "**") })
+    let _ = comma_ui::shell_icon_button_node(bar, ic("ItalicIcon"), fn() { msg("file_preview_document_format_italic") }, fn() { wrap("*", "*") })
+    let _ = comma_ui::shell_icon_button_node(bar, ic("StrikeThroughIcon"), fn() { msg("file_preview_document_format_strike") }, fn() { wrap("~~", "~~") })
+    let _ = comma_ui::shell_icon_button_node(bar, ic("CodeIcon"), fn() { msg("file_preview_document_format_code") }, fn() { wrap("`", "`") })
+    let _ = comma_ui::shell_icon_button_node(bar, ic("ChainLinkIcon"), fn() { msg("file_preview_document_format_link") }, fn() { wrap("[", "](https://)") })
+    let indent = fn(by : Int) {
+      match e.focused.v {
+        Some((at, -1, _, _)) => {
+          let blocks = e.blocks.v
+          if at < blocks.length() {
+            let b = blocks[at]
+            match b.kind {
+              comma_app_state::DocKind::DocBullet | comma_app_state::DocKind::DocNumbered | comma_app_state::DocKind::DocTodo(_) => {
+                let d = b.depth + by
+                if d >= 0 && d <= 6 {
+                  e.reshape(comma_app_state::doc_put(blocks, at, comma_app_state::DocBlock::{ ..b, depth: d }), focus=at)
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    let _ = bar.box(fn(sep : view::View) -> Unit {
+      let _ = sep.width(view::Live::Is(Some(comma_tokens::border_width_0_5))).height(view::Live::Is(Some(comma_tokens::space_xl))).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+    })
+    let _ = comma_ui::shell_icon_button_node(bar, ic("TextOutdentIcon"), fn() { msg("file_preview_document_format_outdent") }, fn() { indent(-1) })
+    let _ = comma_ui::shell_icon_button_node(bar, ic("TextIndentIcon"), fn() { msg("file_preview_document_format_indent") }, fn() { indent(1) })
+  })
+}
+
+// (a field's words typed: block `at`'s words, or its table's cell `cell` (row × 1000 + column))
+fn field_typed(e : DocEditing, at : Int, cell : Int, now : String) -> Unit {
+  let blocks = e.blocks.v
+  if at < 0 || at >= blocks.length() {
+    return
+  }
+  let b = blocks[at]
+  if cell >= 0 {
+    e.retext(at, comma_app_state::doc_table_cell(b, cell / 1000, cell % 1000, now))
+  } else {
+    e.retext(at, comma_app_state::DocBlock::{ ..b, text: now })
+  }
+}
+
+// (a field in the page's type for a block: its words in the block's ink, on its wash where it has one)
+fn page_field(parent : view::View, e : DocEditing, at : Int, cell : Int, words : String, role : comma_tokens::TypeRole, weight : Int, ink : () -> Int64, label : String, multiline~ : Bool = false, mono~ : Bool = false, placeholder~ : String = "", submit? : (String) -> Unit, slash? : () -> Unit) -> view::View {
+  let f = ui::Field::new(text=words)
+  let gen = at * 100000 + cell + 1
+  let field = ui::field(
+    parent,
+    f,
+    label~,
+    placeholder_by=fn() { placeholder },
+    min_lines=1,
+    max_lines=if multiline { 400 } else { 40 },
+    enter_sends=submit is Some(_),
+    mono~,
+    size_by=fn() { role.size },
+    line=role.line,
+    colors_by=fn() {
+      let c = comma_ui::colors()
+      (ink(), c.text_placeholder, c.fg_brand_primary)
+    },
+    edited=fn(now : String) {
+      e.focused.v = Some((at, cell, gen, f))
+      // (`/` alone in an empty block opens its menu, as the editor's slash menu does)
+      match slash {
+        Some(open) if now == "/" => {
+          f.set("")
+          field_typed(e, at, cell, "")
+          open()
+        }
+        _ => field_typed(e, at, cell, now)
+      }
+    },
+    submitted=fn(now : String) {
+      match submit {
+        Some(go) => go(now)
+        None => ()
+      }
+    },
+  )
+  let _ = weight
+  let _ = field.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+  field.reacts(fn() { field.focus_within() }, fn(on : Bool) -> Unit {
+    if on {
+      e.focused.v = Some((at, cell, gen, f))
+    }
+  })
+  if e.focus_at.v == at && cell < 0 {
+    e.focus_at.v = -1
+    let _ = ui::after(field, 1.0, fn() { f.focus() })
+  }
+  field
+}
+
+// (a block: its handle (on hover: the block's menu), then what it is)
+fn block_node(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at : Int, b : comma_app_state::DocBlock, gap : Double, number : Int) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((0.0, gap, 0.0, 0.0)))
+    let hov = row_hovered(row)
+    let open = signals::signal(false)
+    let (role, weight) = block_type(b.kind)
+    let _ = row.box(fn(g : view::View) -> Unit {
+      let _ = g.width(view::Live::Is(Some(comma_tokens::space_xl + comma_tokens::space_xs))).height(view::Live::Is(Some(role.line))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      // (seen with the pointer over its block or while its menu is open, pressable always, as `opacity-0` is)
+      let seen = fn() { hov() || open.get() || ui::pointing() != ui::Pointing::Mouse }
+      let handle = headless::button(g, fn() { msg("file_preview_document_blocks") }, fn(_v : view::View) { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(h : view::View, _b : headless::Button) -> Unit {
+        let _ = h.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).cursor(view::Live::Is(Some(view::Cursor::Grab)))
+        let hh = row_hovered(h)
+        let _ = h.ground(view::Live::By(fn() { if hh() || open.get() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
+        let _ = comma_ui::icon_node(h, ic("DragHandleIcon"), comma_tokens::space_lg, fn() { comma_ui::alpha(comma_ui::colors().fg_quaternary, if seen() { 1.0 } else { 0.0 }) })
+        comma_ui::ring_node(h, ink=comma_ui::focus_ink_gray())
+      })
+      comma_ui::menu_node(layer, handle, open, fn() { block_menu_rows(e, at) }, label=msg("file_preview_document_blocks"), width=comma_ui::tw(56.0))
+    })
+    let slash = fn() { comma_ui::cause(fn() { open.set(true) }) }
+    let ink = fn() { if b.color != "" { document_ink(b.color) } else { comma_ui::colors().markdown_text_primary } }
+    // (Enter in a line of text: the next block, a list's next item, a task unchecked)
+    let next_block = fn(_now : String) {
+      let kind = match b.kind {
+        comma_app_state::DocKind::DocBullet | comma_app_state::DocKind::DocNumbered => b.kind
+        comma_app_state::DocKind::DocTodo(_) => comma_app_state::DocKind::DocTodo(false)
+        _ => comma_app_state::DocKind::DocParagraph
+      }
+      let blocks = signals::untracked(fn() { e.blocks.v })
+      e.reshape(comma_app_state::doc_insert_after(blocks, at, comma_app_state::DocBlock::{ ..comma_app_state::doc_block(kind, ""), depth: b.depth }), focus=at + 1)
+    }
+    let _ = row.box(fn(content : view::View) -> Unit {
+      let _ = content.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = content.padding(view::Live::Is((comma_tokens::space_3xl * b.depth.to_double(), 0.0, 0.0, 0.0)))
+      let words_box = fn(parent : view::View, draw : (view::View) -> Unit) {
+        let _ = parent.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true))
+          if b.ground != "" {
+            let _ = w.radius(view::Live::Is(comma_tokens::radius_xxs)).padding(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0))).ground(view::Live::By(fn() { document_wash(b.ground) }))
+          }
+          draw(w)
+        })
+      }
+      match b.kind {
+        comma_app_state::DocKind::DocBullet | comma_app_state::DocKind::DocNumbered | comma_app_state::DocKind::DocTodo(_) => {
+          let _ = content.box(fn(mk : view::View) -> Unit {
+            let _ = mk.height(view::Live::Is(Some(role.line))).min_width(view::Live::Is(Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).shrink(view::Live::Is(0.0))
+            match b.kind {
+              comma_app_state::DocKind::DocTodo(done) => {
+                let _ = comma_ui::check_node(mk, fn() { done }, fn(on : Bool) {
+                  e.reshape(comma_app_state::doc_put(signals::untracked(fn() { e.blocks.v }), at, comma_app_state::DocBlock::{ ..b, kind: comma_app_state::DocKind::DocTodo(on) }))
+                }, fn() { b.text })
+              }
+              comma_app_state::DocKind::DocNumbered => {
+                let _ = words_node(mk, fn() { "\{number}." }, role, fn() { comma_ui::colors().markdown_text_secondary })
+              }
+              _ => {
+                let _ = words_node(mk, fn() { "•" }, role, fn() { comma_ui::colors().markdown_text_secondary })
+              }
+            }
+          })
+          words_box(content, fn(w) { let _ = page_field(w, e, at, -1, b.text, role, weight, ink, b.text, placeholder=msg("file_preview_document_editor_placeholder"), submit=next_block, slash~) })
+        }
+        comma_app_state::DocKind::DocQuote => {
+          let _ = content.box(fn(bar : view::View) -> Unit {
+            let _ = bar.width(view::Live::Is(Some(comma_tokens::space_xxs * 1.5))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().border_primary })).shrink(view::Live::Is(0.0)).min_height(view::Live::Is(Some(role.line)))
+          })
+          words_box(content, fn(w) { let _ = page_field(w, e, at, -1, b.text, role, weight, fn() { if b.color != "" { document_ink(b.color) } else { comma_ui::colors().markdown_text_secondary } }, msg("file_preview_document_block_quote"), multiline=true, slash~) })
+        }
+        comma_app_state::DocKind::DocCode(_) | comma_app_state::DocKind::DocRaw => {
+          let raw = b.kind == comma_app_state::DocKind::DocRaw
+          let _ = content.box(fn(code : view::View) -> Unit {
+            let _ = code.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+            comma_ui::face(code, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+            let _ = page_field(code, e, at, -1, b.text, role, weight, fn() { comma_ui::colors().text_primary }, if raw { msg("file_preview_document_editor_source") } else { msg("file_preview_document_block_code") }, multiline=true, mono=true)
+          })
+        }
+        comma_app_state::DocKind::DocDivider => {
+          let _ = content.box(fn(hr : view::View) -> Unit {
+            let _ = hr.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(role.line))).lines_up(view::Live::Is(Some(view::Along::Middle))).row(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Separator, label=msg("file_preview_document_block_divider")))))
+            let _ = hr.box(fn(l : view::View) -> Unit {
+              let _ = l.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(comma_tokens::border_width_default))).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+            })
+          })
+        }
+        comma_app_state::DocKind::DocTable => table_editor(content, layer, e, at, b)
+        _ => words_box(content, fn(w) { let _ = page_field(w, e, at, -1, b.text, role, weight, ink, b.text, placeholder=msg("file_preview_document_editor_placeholder"), submit=next_block, slash~) })
+      }
+    })
+  })
+}
+
+// (a table being edited (DocumentTableControls): its cells as fields in the table's look (the header row on
+// bg-secondary, `font-medium`), each column's options over it and each row's beside it, Add row under it and Add
+// column at its end)
+fn table_editor(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at : Int, b : comma_app_state::DocBlock) -> Unit {
+  let act = fn(a : comma_app_state::TableAct) {
+    let blocks = signals::untracked(fn() { e.blocks.v })
+    match comma_app_state::doc_table_act(blocks[at], a) {
+      Some(t) => e.reshape(comma_app_state::doc_put(blocks, at, t))
+      None => e.reshape(comma_app_state::doc_remove(blocks, at))
+    }
+  }
+  let cols = if b.cells.length() > 0 { b.cells[0].length() } else { 0 }
+  let _ = parent.box(fn(wrap : view::View) -> Unit {
+    let _ = wrap.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs)).says(view::Live::Is(Some(view::said(view::Role::Table, label=msg("file_preview_document_block_table")))))
+    let _ = wrap.box(fn(grid_row : view::View) -> Unit {
+      let _ = grid_row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+      let _ = grid_row.box(fn(grid : view::View) -> Unit {
+        let _ = grid.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        // (each column's options over it)
+        let _ = grid.box(fn(heads : view::View) -> Unit {
+          let _ = heads.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl + comma_tokens::space_xs, 0.0, 0.0, 0.0)))
+          for c in 0..<cols {
+            let col = c
+            let _ = heads.box(fn(h : view::View) -> Unit {
+              let _ = h.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              table_options(h, layer, msg("file_preview_document_table_column"), fn() {
+                let a = if col < b.aligns.length() { b.aligns[col] } else { "" }
+                [
+                  comma_ui::menu_item(msg("file_preview_document_table_insert_left"), fn() { act(comma_app_state::TableAct::ColumnLeft(col)) }),
+                  comma_ui::menu_item(msg("file_preview_document_table_insert_right"), fn() { act(comma_app_state::TableAct::ColumnRight(col)) }),
+                  comma_ui::menu_item(msg("file_preview_document_table_align_left"), fn() { act(comma_app_state::TableAct::ColumnAlign(col, "left")) }, icon=ic("AlignLeftIcon"), checked=a == "left" || a == "", divided=true),
+                  comma_ui::menu_item(msg("file_preview_document_table_align_center"), fn() { act(comma_app_state::TableAct::ColumnAlign(col, "center")) }, icon=ic("AlignCenterIcon"), checked=a == "center"),
+                  comma_ui::menu_item(msg("file_preview_document_table_align_right"), fn() { act(comma_app_state::TableAct::ColumnAlign(col, "right")) }, icon=ic("AlignRightIcon"), checked=a == "right"),
+                  comma_ui::menu_item(msg("file_preview_document_table_duplicate"), fn() { act(comma_app_state::TableAct::ColumnDuplicate(col)) }, divided=true),
+                  comma_ui::menu_item(msg("file_preview_document_table_clear"), fn() { act(comma_app_state::TableAct::ColumnClear(col)) }),
+                  comma_ui::menu_item(msg("file_preview_document_table_delete_column"), fn() { act(comma_app_state::TableAct::ColumnDelete(col)) }, icon=ic("TrashCanIcon"), danger=true, divided=true),
+                ]
+              }, key="col-\{col}")
+            })
+          }
+        })
+        for r, rowv in b.cells {
+          let rw = r
+          let _ = grid.box(fn(line : view::View) -> Unit {
+            let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+            // (each row's options beside it)
+            let _ = line.box(fn(o : view::View) -> Unit {
+              let _ = o.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0))
+              table_options(o, layer, msg("file_preview_document_table_row"), fn() {
+                [
+                  comma_ui::menu_item(msg("file_preview_document_table_insert_above"), fn() { act(comma_app_state::TableAct::RowAbove(rw)) }),
+                  comma_ui::menu_item(msg("file_preview_document_table_insert_below"), fn() { act(comma_app_state::TableAct::RowBelow(rw)) }),
+                  comma_ui::menu_item(msg("file_preview_document_table_duplicate"), fn() { act(comma_app_state::TableAct::RowDuplicate(rw)) }, divided=true),
+                  comma_ui::menu_item(msg("file_preview_document_table_clear"), fn() { act(comma_app_state::TableAct::RowClear(rw)) }),
+                  comma_ui::menu_item(msg("file_preview_document_table_delete_row"), fn() { act(comma_app_state::TableAct::RowDelete(rw)) }, icon=ic("TrashCanIcon"), danger=true, divided=true),
+                ]
+              }, key="row-\{rw}")
+            })
+            let _ = line.box(fn(cells : view::View) -> Unit {
+              let _ = cells.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true))
+              for c in 0..<cols {
+                let v = if c < rowv.length() { rowv[c] } else { "" }
+                let col = c
+                let _ = cells.box(fn(cell : view::View) -> Unit {
+                  let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+                  let _ = cell.ground(view::Live::By(fn() { if rw == 0 { comma_ui::colors().markdown_bg_table } else { 0L } }))
+                  let _ = cell.box(fn(edge : view::View) -> Unit {
+                    let _ = edge.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+                    comma_ui::face(edge, fn() { 0.0 }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().markdown_border_table) })
+                  })
+                  let label = msg("file_preview_document_table_row") + " \{rw + 1} · " + msg("file_preview_document_table_column") + " \{col + 1}"
+                  let _ = page_field(cell, e, at, rw * 1000 + col, v, comma_tokens::type_small, if rw == 0 { comma_tokens::weight_semibold } else { comma_tokens::weight_regular }, fn() { comma_ui::colors().markdown_text_primary }, label)
+                })
+              }
+            })
+          })
+        }
+      })
+      let _ = comma_ui::shell_icon_button_node(grid_row, ic("PlusSmallIcon"), fn() { msg("file_preview_document_table_add_column") }, fn() { act(comma_app_state::TableAct::AddColumn) })
+    })
+    let _ = wrap.box(fn(foot : view::View) -> Unit {
+      let _ = foot.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl + comma_tokens::space_xs, 0.0, 0.0, 0.0)))
+      let _ = comma_ui::button_node(foot, fn() { msg("file_preview_document_table_add_row") }, fn() { act(comma_app_state::TableAct::AddRow) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+    })
+  })
+}
+
+// (a row's or a column's options: a small handle that opens its menu)
+fn table_options(parent : view::View, layer : comma_ui::Layer, label : String, rows : () -> Array[comma_ui::MenuRow], key~ : String) -> Unit {
+  let _ = key
+  let open = signals::signal(false)
+  let b = headless::button(parent, fn() { label }, fn(_v : view::View) { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(h : view::View, _b : headless::Button) -> Unit {
+    let _ = h.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_lg))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    let hh = row_hovered(h)
+    let _ = h.ground(view::Live::By(fn() { if hh() || open.get() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
+    let _ = comma_ui::icon_node(h, ic("MoreHorizontalIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().fg_quaternary })
+    comma_ui::ring_node(h, ink=comma_ui::focus_ink_gray())
+  })
+  comma_ui::menu_node(layer, b, open, rows, label~, width=comma_ui::tw(52.0))
+}

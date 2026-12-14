@@ -295,6 +295,66 @@ pub fn personal_meetings_join_body(meet_url : String, title : String) -> json::J
   jobj(pairs)
 }
 
+///|
+/// The cloud meeting bot's settings as `GET`/`PUT .../personal-meetings/settings` answer them (personal-meetings.ts
+/// `settingsWireSchema`, `toSettings`): the bot's own name (None: unnamed, then `effective_bot_name`), the captions'
+/// language (`auto` the meeting's own), when the calendar sends it on its own (`off`, `all_non_solo`, `external_only`,
+/// `organized_by_me`; one not known is `off`), whether it leaves a meeting this desktop records, whether the audio is
+/// kept, and the revision a change is made against.
+#derive(Eq)
+pub struct PersonalMeetingSettings {
+  pub enabled : Bool
+  pub bot_name : Option[String]
+  pub effective_bot_name : String
+  pub caption_language : String
+  pub autojoin : String
+  pub prefer_local : Bool
+  pub retain_audio : Bool
+  pub revision : Int
+}
+
+///|
+/// The calendar autojoin modes (`AUTOJOIN_MODES`), in the order Settings lists them.
+pub let personal_meeting_autojoin_modes : Array[String] = ["off", "all_non_solo", "external_only", "organized_by_me"]
+
+pub fn decode_personal_meeting_settings(v : json::Json, path : String) -> Result[PersonalMeetingSettings, DecodeError] {
+  let _ = obj_of(v, path)?
+  let mode = match v.get("calendar_autojoin_mode") {
+    Some(json::Json::Str(s)) if personal_meeting_autojoin_modes.contains(s) => s
+    _ => "off"
+  }
+  let revision = match opt_int(v, "revision", path)? {
+    Some(n) => if n < 0L { return Err(DecodeError::new(path + ".revision", "expected nonnegative")) } else { n.to_int() }
+    None => 0
+  }
+  Ok(PersonalMeetingSettings::{
+    enabled: opt_bool(v, "enabled", path)?.unwrap_or(false),
+    bot_name: nullish_str(v, "bot_name", path)?,
+    effective_bot_name: opt_str(v, "effective_bot_name", path)?.unwrap_or("Comma"),
+    caption_language: opt_str(v, "caption_language", path)?.unwrap_or("auto"),
+    autojoin: mode,
+    prefer_local: opt_bool(v, "prefer_local_when_desktop_active", path)?.unwrap_or(true),
+    retain_audio: opt_bool(v, "retain_audio", path)?.unwrap_or(true),
+    revision,
+  })
+}
+
+///|
+/// One setting changed (`personalMeetings.updateSettings`, `wireBody`): `bot_name` ("" clears it to null),
+/// `caption_language`, `calendar_autojoin_mode`, and the switches `retain_audio` and `prefer_local_when_desktop_active`
+/// ("true" or "false"); with the revision it was read at.
+pub fn personal_meetings_patch_body(field : String, value : String, revision : Int) -> json::Json {
+  let v = if field == "bot_name" {
+    let t = value.trim(" ").to_string()
+    if t == "" { json::Json::Null } else { jstr(t) }
+  } else if field == "retain_audio" || field == "prefer_local_when_desktop_active" {
+    json::Json::Bool(value == "true")
+  } else {
+    jstr(value)
+  }
+  jobj([(field, v), ("revision", json::Json::Int(revision.to_int64()))])
+}
+
 // `ensureGroupChat` (chat/http.ts:254): the workspace's assistant chat.
 pub fn assistant_chat_path(group : String) -> String {
   "/v1/comma/groups/" + enc(group) + "/assistant-chat"

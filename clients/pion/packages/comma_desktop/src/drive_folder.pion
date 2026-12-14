@@ -1,0 +1,166 @@
+// A download of several Drive files kept as one folder where the system keeps downloads (the Electron app's
+// downloads.ts `allocateDownloadDirectory` and `#save` with a `relativeDir`), on a thread of its own: the Downloads
+// folder and the names in it touch the disk (a synced or scanned folder can hold it up).
+//
+// The first file of a download makes its folder: the name planned (comma_app_state `plan_batch_download`), else
+// ` (1)`, ` (2)`… where something (a file, a folder, a link) has it. Each file goes under it in its own folders, made
+// as needed, each of them a folder of its own (never through a link, never out of it: the names come made safe, no
+// `..`), under its name or ` (1)`… where taken, written beside it first and named once whole. What it says is the
+// file's path and the folder's, which Reveal in Finder shows (`revealDriveDownload`).
+
+import "comma_bridge"
+import "comma_net"
+import "ui"
+
+///|
+/// A file to keep: its ticket, its download (`Transfer::batch`), the folder's name, the file's folders in it and its
+/// name (all made safe), its bytes.
+pub enum DriveFolderCmd {
+  Keep(Int, Int, String, ImmArray[String], String, ImmBytes)
+}
+
+///|
+/// What became of it: kept (its ticket, its path, the folder's), or not.
+pub enum DriveFolderEv {
+  KeptIn(Int, String, String)
+  NotKept(Int)
+}
+
+// (the folders made, by their download, at most so many (Main's `MAX_TRACKED_DOWNLOAD_DIRS`))
+let FOLDERS_KEPT : Int = 64
+
+// (something is at `path`, itself (a link is not followed): its kind, `file`, `dir`, `link` or `other`)
+fn kind_at(w : World, path : String) -> Option[String] {
+  match fs_lstat(w, path) {
+    Ok(k) => {
+      let mut i = 0
+      while i < k.length() && k.code_unit_at(i) != 0x7C {
+        i += 1
+      }
+      Some(k.slice(0, i).to_string())
+    }
+    Err(_) => None
+  }
+}
+
+// (a folder of its own made at `path`: none was there, and what is there now is a folder, not a link)
+fn made_dir(w : World, path : String) -> Bool {
+  if kind_at(w, path) is Some(_) {
+    return false
+  }
+  let _ = fs_mkdir_p(w, path)
+  kind_at(w, path) == Some("dir")
+}
+
+///|
+/// The folder named `name` made in `dir`, the first of `name`, `name (1)`… not there: its path; None where none could
+/// be made.
+pub fn drive_folder_make(w : World, dir : String, name : String, sep : String) -> Option[String] {
+  if dir == "" || name == "" {
+    return None
+  }
+  let _ = fs_mkdir_p(w, dir)
+  for n in 0..<1000 {
+    let path = dir + sep + (if n == 0 { name } else { name + " (\{n})" })
+    if made_dir(w, path) {
+      return Some(path)
+    }
+  }
+  None
+}
+
+///|
+/// `data` kept as `name` under `dirs` in the folder `root`: its folders made where they are not (refused where one is
+/// a file or a link), then the first of `name`, `name (1).ext`… not there, written beside it (`.<ticket>.part`) and
+/// named once whole. Its path; None where it could not be.
+pub fn drive_folder_keep(w : World, root : String, dirs : Array[String], name : String, data : ImmBytes, ticket : Int, sep : String) -> Option[String] {
+  let mut at = root
+  for d in dirs {
+    if d == "" || d == "." || d == ".." {
+      return None
+    }
+    at = at + sep + d
+    match kind_at(w, at) {
+      Some(k) => if k != "dir" { return None }
+      None => if !made_dir(w, at) { return None }
+    }
+  }
+  for n in 0..<1000 {
+    let target = at + sep + (if n == 0 { name } else { comma_net::download_other_name(name, n) })
+    if kind_at(w, target) is Some(_) {
+      continue
+    }
+    let part = target + ".\{ticket}.part"
+    if kind_at(w, part) is Some(_) || fs_write_bytes(w, part, data) is Err(_) {
+      return None
+    }
+    if kind_at(w, target) is Some(_) || !fs_rename(w, part, target) {
+      let _ = fs_remove(w, part)
+      continue
+    }
+    return Some(target)
+  }
+  None
+}
+
+///|
+/// The worker's step, on its own thread: `roots` the folders it made, by their download (oldest first in `order`).
+pub fn drive_folder_step(w : World, cmd : DriveFolderCmd, emit : (DriveFolderEv) -> Unit, roots : Map[Int, String], order : Array[Int], dir~ : () -> String = canonical_downloads_dir) -> Unit {
+  let sep = if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
+  match cmd {
+    DriveFolderCmd::Keep(ticket, batch, folder, dirs, name, data) => {
+      let root = match roots.get(batch) {
+        Some(r) => r
+        None =>
+          match drive_folder_make(w, dir(), folder, sep) {
+            Some(r) => {
+              roots.set(batch, r)
+              order.push(batch)
+              while order.length() > FOLDERS_KEPT {
+                roots.remove(order.remove(0))
+              }
+              r
+            }
+            None => {
+              emit(DriveFolderEv::NotKept(ticket))
+              return
+            }
+          }
+      }
+      match drive_folder_keep(w, root, dirs.to_array(), name, data, ticket, sep) {
+        Some(path) => emit(DriveFolderEv::KeptIn(ticket, path, root))
+        None => emit(DriveFolderEv::NotKept(ticket))
+      }
+    }
+  }
+}
+
+///|
+/// The bridge's files of a download of several files kept by `worker` (`Bridge::on_keep_in`), each told where it went
+/// as the worker says it.
+pub fn install_drive_folders(bridge : comma_bridge::Bridge, worker : ui::Worker[DriveFolderCmd, DriveFolderEv]) -> Unit {
+  let waiting : Map[Int, (Result[(String, String), String]) -> Unit] = Map::new()
+  let tickets = [0]
+  worker.bind(fn(ev : DriveFolderEv) {
+    let (ticket, r) = match ev {
+      DriveFolderEv::KeptIn(t, path, root) => (t, Ok((path, root)))
+      DriveFolderEv::NotKept(t) => (t, Err(not_saved_words()))
+    }
+    match waiting.get(ticket) {
+      Some(told) => {
+        waiting.remove(ticket)
+        told(r)
+      }
+      None => ()
+    }
+  })
+  bridge.on_keep_in(fn(batch : Int, folder : String, dirs : Array[String], name : String, data : Bytes, told : (Result[(String, String), String]) -> Unit) {
+    tickets[0] = tickets[0] + 1
+    let ticket = tickets[0]
+    waiting.set(ticket, told)
+    if !worker.send(DriveFolderCmd::Keep(ticket, batch, folder, ImmArray::from_array(dirs), name, data.to_imm())) {
+      waiting.remove(ticket)
+      told(Err(not_saved_words()))
+    }
+  })
+}

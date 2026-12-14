@@ -21,6 +21,8 @@ import "comma_app"
 import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
+import "comma_workspace"
+import "hostapi"
 import "signals"
 import "ui"
 
@@ -47,10 +49,25 @@ pub struct SurfaceLink {
   // How the host keeps a Drive file where downloads go (its name, its bytes, told once the system has it: the file's
   // path, or why not); None: `save`.
   mut keep : Option[(String, Bytes, (Result[String, String]) -> Unit) -> Unit]
+  // How the host keeps a file of a download of several files in the one folder made for it (`Bridge::on_keep_in`);
+  // None: the host has no folders of its own.
+  mut keep_in : Option[(Int, String, Array[String], String, Bytes, (Result[(String, String), String]) -> Unit) -> Unit]
+  // Whether a download of several files is saved as one archive (the browser: `Bridge::on_zip_downloads`).
+  mut zips : Bool
+  // The downloads of several files saved as one folder, by their batch (`Transfer::batch`), the latest
+  // `BATCHES_KEPT` (a retry of a file of one still goes where the rest went).
+  batches : Map[Int, BatchSave]
+  batch_order : Array[Int]
   // Each Drive file's modified time and size as last listed: a change lets go of its text read before.
   drive_stamps : Map[String, (Int64, Int64)]
   // In-flight hosted Drive uploads: (core write key, UI transfer id).
   drive_uploads : Array[(String, Int)]
+  // The bytes of the Drive uploads begun (transfer id, name, bytes), oldest first, kept for a retry within
+  // `BYTE_BUFFER_MAX` (the oldest let go past it): a retry of one let go asks for the file again (#6931).
+  uploads_kept : Array[(Int, String, Bytes)]
+  // Documents being saved over their files: (core write key, what to tell once written or refused).
+  doc_saves : Array[(String, (Int, String) -> Unit)]
+  mut doc_save_serial : Int
   // Desktop local Drive (Synchronicity) host hooks: None on web/mobile.
   mut local_drive : Option[(comma_app_state::SurfaceFx) -> Bool]
   mut local_drive_upload : Option[(String, Array[String], Array[(Int, String, Bytes)]) -> Bool]
@@ -77,8 +94,15 @@ pub fn SurfaceLink::new() -> SurfaceLink {
     save: fn(_n : String, _b : Bytes) { Err("This app cannot save files on this device") },
     streams: false,
     keep: None,
+    keep_in: None,
+    zips: false,
+    batches: Map::new(),
+    batch_order: [],
     drive_stamps: Map::new(),
     drive_uploads: [],
+    uploads_kept: [],
+    doc_saves: [],
+    doc_save_serial: 0,
     local_drive: None,
     local_drive_upload: None,
     local_drive_drop_paths: None,
@@ -91,7 +115,11 @@ fn SurfaceLink::forget(self : SurfaceLink) -> Unit {
   self.waiting.clear()
   self.sent.clear()
   self.drive_uploads.clear()
+  self.uploads_kept.clear()
+  self.doc_saves.clear()
   self.saves.clear()
+  self.batches.clear()
+  self.batch_order.clear()
   self.drive_ver = -1
   self.workspaces_seen = []
   self.workspace_seen = ""
@@ -110,6 +138,22 @@ pub fn Bridge::on_save(self : Bridge, f : (String, Bytes) -> Result[String, Stri
 /// till then.
 pub fn Bridge::on_keep(self : Bridge, f : (String, Bytes, (Result[String, String]) -> Unit) -> Unit) -> Unit {
   self.surf.keep = Some(f)
+}
+
+///|
+/// How the host keeps a file of a download of several files in the one folder made for it where downloads go (the
+/// desktop's, downloads.ts `allocateDownloadDirectory` and `relativeDir`): the batch, the folder's name, the file's
+/// folders under it and its name (all made safe), its bytes; told once the system has it: the file's path and the
+/// folder's, or why not.
+pub fn Bridge::on_keep_in(self : Bridge, f : (Int, String, Array[String], String, Bytes, (Result[(String, String), String]) -> Unit) -> Unit) -> Unit {
+  self.surf.keep_in = Some(f)
+}
+
+///|
+/// Whether a download of several files is saved as one archive of their folder tree (the browser: transfers.ts
+/// `downloadBatch` without a desktop), through `on_save`.
+pub fn Bridge::on_zip_downloads(self : Bridge, on : Bool) -> Unit {
+  self.surf.zips = on
 }
 
 ///|
@@ -285,10 +329,7 @@ pub fn Bridge::picked_for(self : Bridge, thread : String, p : comma_app_state::P
   }
   if skipped_mem > 0 {
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-      comma_app::en_zh(
-        "Skipped " + skipped_mem.to_string() + (if skipped_mem == 1 { " file" } else { " files" }) + " (in-memory attachment budget 128 MB exceeded)",
-        "已跳过 " + skipped_mem.to_string() + " 个文件（超出内存附件 128 MB 预算）",
-      ),
+      comma_app::msg("chat_attach_skipped_memory", args=[("count", skipped_mem.to_string())]),
       "",
       comma_app_state::NoticeTone::NoticeFailed,
     )))
@@ -347,11 +388,75 @@ fn upload_words(code : String) -> String {
   if code == "too_large" {
     comma_app::msg("chat_attachment_too_large", args=[("limit", "512 MB")])
   } else if code == "local_read" {
-    comma_app::en_zh("Could not read file from disk", "无法从磁盘读取文件")
+    comma_app::msg("file_read_from_disk_failed")
   } else if code == "signed_out" || code == "no_workspace" {
     comma_app::msg("chat_attachment_admission_failed")
   } else {
     comma_app::msg("chat_attachment_admission_failed") + " (" + code + ")"
+  }
+}
+
+// (an upload's name and bytes: the `i`th of those just picked, kept for a retry within `BYTE_BUFFER_MAX`; else, a
+// retry, what was kept for transfer `id`)
+fn Bridge::upload_source(self : Bridge, i : Int, id : Int) -> Option[(String, Bytes, String)] {
+  if i < self.surf.waiting.length() {
+    let (name, bytes, ws) = self.surf.waiting[i]
+    self.surf.uploads_kept.push((id, name, bytes))
+    let mut total = 0L
+    for k in self.surf.uploads_kept {
+      total = total + k.2.length().to_int64()
+    }
+    let mut drop = 0
+    while total > BYTE_BUFFER_MAX && drop < self.surf.uploads_kept.length() {
+      total = total - self.surf.uploads_kept[drop].2.length().to_int64()
+      drop += 1
+    }
+    if drop > 0 {
+      let rest : Array[(Int, String, Bytes)] = []
+      for j, k in self.surf.uploads_kept {
+        if j >= drop {
+          rest.push(k)
+        }
+      }
+      self.surf.uploads_kept.clear()
+      for k in rest {
+        self.surf.uploads_kept.push(k)
+      }
+    }
+    return Some((name, bytes, ws))
+  }
+  for k in self.surf.uploads_kept {
+    if k.0 == id {
+      return Some((k.1, k.2, ""))
+    }
+  }
+  None
+}
+
+///|
+/// A retry of an upload whose bytes were let go (#6931): refused and said, Couldn't upload and "Select the file again
+/// to upload …" (driveTransfers.ts `retryDriveTransfer`), never left moving.
+pub fn Bridge::upload_retry_expired(self : Bridge, id : Int) -> Unit {
+  let name = match comma_app_state::find_transfer(signals::untracked(fn() { self.model.ui.transfers.get() }), id) {
+    Some(t) => t.name
+    None => ""
+  }
+  let words = comma_app::msg("drive_upload_retry_expired", args=[("fileName", name)])
+  self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Refused(words))))
+  self.model.say("", said="drive_upload_failed_publish", detail=words, tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-drive-upload-retry-\{id}")
+}
+
+// (an upload written: its bytes let go)
+fn Bridge::upload_done(self : Bridge, id : Int) -> Unit {
+  let next : Array[(Int, String, Bytes)] = []
+  for k in self.surf.uploads_kept {
+    if k.0 != id {
+      next.push(k)
+    }
+  }
+  self.surf.uploads_kept.clear()
+  for k in next {
+    self.surf.uploads_kept.push(k)
   }
 }
 
@@ -384,7 +489,21 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
       }
       send(comma_core::CoreCmd::CancelGroupUpload(key))
     }
-    comma_app_state::SurfaceFx::UploadFiles(space, path, ids) => {
+    comma_app_state::SurfaceFx::UploadFiles(space, path, ids0) => {
+      // (each upload's bytes: the ones just picked, by their place, kept for a retry; a retry's from what was kept, or,
+      // let go, the transfer refused with the words that ask for the file again (driveTransfers.ts
+      // `isRetryExpiredError`))
+      let ids : Array[Int] = []
+      let sources : Array[(String, Bytes, String)] = []
+      for i, id in ids0 {
+        match self.upload_source(i, id) {
+          Some(src) => {
+            ids.push(id)
+            sources.push(src)
+          }
+          None => self.upload_retry_expired(id)
+        }
+      }
       let mut is_local_space = false
       for sp in signals::untracked(fn() { self.model.drive_spaces.get() }) {
         if sp.id == space && !sp.remote && sp.writable {
@@ -398,10 +517,8 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
           Some(upload) => {
             let batch : Array[(Int, String, Bytes)] = []
             for i, id in ids {
-              if i < self.surf.waiting.length() {
-                let (name, bytes, _) = self.surf.waiting[i]
-                batch.push((id, name, bytes))
-              }
+              let (name, bytes, _) = sources[i]
+              batch.push((id, name, bytes))
             }
             if batch.length() > 0 {
               handled = upload(space, path, batch)
@@ -422,17 +539,17 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
         }
         if !hosted_writable {
           for id in ids {
-            self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Refused(comma_app::en_zh("This Drive is read-only here: Agents publish files into it", "这个 Drive 在此只读：文件由 Agent 发布进来")))))
+            self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Refused(comma_app::msg("drive_read_only_agents_publish")))))
           }
         } else {
           let dir = path.join("/")
           for i, id in ids {
-            if i < self.surf.waiting.length() {
-              let (raw_name, bytes, _) = self.surf.waiting[i]
+            if i < sources.length() {
+              let (raw_name, bytes, _) = sources[i]
               let name = raw_name.trim("/").to_string()
               let rel_path = if dir != "" { dir + "/" + name } else { name }
               if bytes.length() > comma_protocol::DRIVE_HOSTED_UPLOAD_MAX {
-                self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Refused(comma_app::en_zh("File exceeds the 50 MB limit", "文件超过 50 MB 限制")))))
+                self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Refused(comma_app::msg("chat_attachment_too_large", args=[("limit", "50 MB")])))))
               } else {
                 let key = "drv-up:" + id.to_string()
                 self.surf.drive_uploads.push((key, id))
@@ -445,6 +562,7 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
       }
     }
     comma_app_state::SurfaceFx::SaveFile(tid, fid, name) => {
+      self.plan_batch(tid)
       self.download_begun(tid, fid, name)
       self.surf.saves.push((tid, fid, name))
       self.saves_from_core()
@@ -489,6 +607,16 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
     comma_app_state::SurfaceFx::SelectWorkspace(id) => send(comma_core::CoreCmd::SelectWorkspace(id))
     comma_app_state::SurfaceFx::OpenUrl(url) => (self.ports.open_url)(url)
     comma_app_state::SurfaceFx::CopyTaskLink(id) => ui::clipboard_set(self.task_link(id))
+    // (a saved file put on the clipboard as itself: said as the system answers the write, a refused one as a failure;
+    // fileClipboard.ts `copyDownloadToClipboard`)
+    comma_app_state::SurfaceFx::CopyFiles(paths, name) =>
+      hostapi::host().clipboard_set_files_then(paths, fn(ok : Bool) {
+        if ok {
+          self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("drive_preview_copied_title"), comma_app::msg("drive_preview_copied_description", args=[("name", name)]), comma_app_state::NoticeTone::NoticeDone)))
+        } else {
+          self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("video_context_file_copy_failed"), "", comma_app_state::NoticeTone::NoticeFailed)))
+        }
+      })
     // (the picker and the microphone are the host's)
     comma_app_state::SurfaceFx::PickFiles(_) | comma_app_state::SurfaceFx::PickFilesFor(_, _) | comma_app_state::SurfaceFx::StartVoice | comma_app_state::SurfaceFx::StopVoice =>
       if self.surf.has_shell {
@@ -527,8 +655,8 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
 // (no host shell (the browser, the phone): what it cannot do here said in a notice, the voice button stood down)
 fn Bridge::no_host(self : Bridge, fx : comma_app_state::SurfaceFx) -> Unit {
   match fx {
-    comma_app_state::SurfaceFx::PickFiles(_) | comma_app_state::SurfaceFx::PickFilesFor(_, _) => self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Adding files isn't available in this app yet", "此应用暂不支持添加文件"), "", comma_app_state::NoticeTone::NoticeFailed)))
-    comma_app_state::SurfaceFx::StartVoice => self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable(comma_app::en_zh("This app takes no microphone input; type the message instead.", "此应用不使用麦克风输入，请直接输入文字。")))))
+    comma_app_state::SurfaceFx::PickFiles(_) | comma_app_state::SurfaceFx::PickFilesFor(_, _) => self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("desktop_add_files_unavailable"), "", comma_app_state::NoticeTone::NoticeFailed)))
+    comma_app_state::SurfaceFx::StartVoice => self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable(comma_app::msg("voice_no_mic_input_app")))))
     _ => ()
   }
 }
@@ -610,6 +738,9 @@ fn Bridge::saves_from_core(self : Bridge, again~ : Bool = true) -> Unit {
         comma_app_state::TransferStage::Refused(if code == "too_large" { comma_app::msg("file_preview_too_large") } else { comma_app::msg("file_preview_failed") + " (" + code + ")" })
       }
       Some(Ok((bytes, _))) =>
+        if self.save_in_batch(tid, name, bytes) {
+          continue
+        } else {
         match self.surf.keep {
           // (the host tells where it landed once the system has it: the row stays under way till then)
           Some(host_keep) => {
@@ -628,6 +759,7 @@ fn Bridge::saves_from_core(self : Bridge, again~ : Bool = true) -> Unit {
               Ok(at) => comma_app_state::TransferStage::Moved(at)
               Err(why) => comma_app_state::TransferStage::Refused(why)
             }
+        }
         }
     }
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, stage)))
@@ -708,7 +840,7 @@ pub fn Bridge::surfaces_from_core(self : Bridge) -> Unit {
   // none, and Settings still decides), Create team workspace… where the server lets the account create one)
   let listed = core.workspaces()
   let shown = if now != "" { now } else if listed.length() > 0 { listed[0].id } else { "" }
-  let manage = shown != "" && core.workspace_kind(shown) == "team" && core.workspace_org_role(shown) != "member"
+  let manage = shown != "" && comma_workspace::workspace_grants(core.workspace_kind(shown)).org_settings && core.workspace_org_role(shown) != "member"
   let create = core.can_create_team_workspace()
   if signals::untracked(fn() { (self.model.ui.manage_members.get(), self.model.ui.can_create_team.get()) }) != (manage, create) {
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspaceRights(manage, create)))
@@ -717,7 +849,7 @@ pub fn Bridge::surfaces_from_core(self : Bridge) -> Unit {
   // `Core::workspace_local_drive`), from the account's workspaces: known at start and on every switch, before a page
   // reads its settings, so a Task's share dialog never offers a team's Task a public link and a guest's Drive never
   // shows this computer's)
-  let team = now != "" && core.workspace_kind(now) == "team"
+  let team = now != "" && comma_workspace::is_team(core.workspace_kind(now))
   let local_drive = core.workspace_local_drive(now)
   if signals::untracked(fn() { (self.model.workspace_team.get(), self.model.workspace_local_drive.get()) }) != (team, local_drive) {
     self.model_do(comma_app_state::AppAction::WorkspaceKind(team, local_drive))
@@ -743,7 +875,7 @@ pub fn Bridge::confirmed_team_workspaces(self : Bridge) -> Option[(String, Array
   }
   let ids : Array[String] = []
   for w in self.ports.core.workspaces() {
-    if self.ports.core.workspace_kind(w.id) == "team" {
+    if comma_workspace::is_team(self.ports.core.workspace_kind(w.id)) {
       ids.push(w.id)
     }
   }
@@ -843,6 +975,24 @@ pub fn Bridge::read_files(self : Bridge) -> Unit {
     }),
     can_new_folder: false,
   }))
+  // (a document saved over its file in the hosted Drive, at the version it was opened at: refused where the file has a
+  // newer one (`expected_etag`))
+  comma_app::set_document_saver(Some(comma_app::DocumentSaver::{
+    accepts: fn(space : String) { space == comma_protocol::DRIVE_HOSTED_SPACE },
+    save: fn(s : comma_app::DocSave) {
+      self.surf.doc_save_serial = self.surf.doc_save_serial + 1
+      let key = "doc-save:\{self.surf.doc_save_serial}:" + s.file
+      self.surf.doc_saves.push((key, s.done))
+      (self.ports.dispatch)(comma_core::CoreCmd::UploadDriveFile(key, s.path, to_imm(s.text.to_bytes()), if s.etag == "" { None } else { Some(s.etag) }))
+    },
+  }))
+}
+
+///|
+/// What a document save's refusal means: 1 the file has a newer version (written by someone else since it was opened),
+/// 2 any other failure.
+pub fn document_save_outcome(code : String) -> Int {
+  if code == "changed" || code == "conflict" || code == "precondition_failed" || code == "etag_mismatch" { 1 } else { 2 }
 }
 
 ///|
@@ -851,28 +1001,19 @@ pub fn Bridge::upload_drive_file(self : Bridge, key : String, relative_path : St
   (self.ports.dispatch)(comma_core::CoreCmd::UploadDriveFile(key, relative_path, to_imm(bytes), expected_etag))
 }
 
-
 // --- Drive downloads' notices (driveTransfers.ts) ----------------------------------------------------------------------
 
-// (a file's path as a `file:` address: the characters an address cannot hold as they are, escaped)
-fn file_address(path : String) -> String {
-  let sb = StringBuilder::new()
-  sb.write_string("file://")
-  for i in 0..<path.length() {
-    let c = path.code_unit_at(i)
-    if c == 0x20 {
-      sb.write_string("%20")
-    } else if c == 0x23 {
-      sb.write_string("%23")
-    } else if c == 0x25 {
-      sb.write_string("%25")
-    } else if c == 0x3F {
-      sb.write_string("%3F")
-    } else {
-      sb.write_string(path.slice(i, i + 1))
-    }
-  }
-  sb.to_string()
+// The one notice of a chat file's download (fileDownloads.ts `FILE_DOWNLOAD_TOAST_ID`): a later download's takes the
+// place of an earlier's.
+let FILE_DOWNLOAD_NOTICE : String = "file-download"
+
+// (what the notice of a file saved at `path` offers (fileDownloads.ts `savedDownloadActions`): to show it in its folder,
+// named Reveal in Finder on macOS (`revealLabel`), and to open it with the system's application for it)
+fn saved_file_actions(platform : comma_app_state::Platform, path : String) -> Array[(String, comma_app_state::AppAction)] {
+  [
+    (if platform == comma_app_state::Platform::MacOS { "file_download_reveal_in_finder" } else { "file_download_show_in_folder" }, comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(path)))),
+    ("file_download_open", comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenPath(path)))),
+  ]
 }
 
 // (a download begun: "Downloading…" under the file's key (`showDownloadInProgress`), or once for a download of several
@@ -899,6 +1040,14 @@ fn Bridge::download_said(self : Bridge, tid : Int, name : String, stage : comma_
     Some(t) => t
     None => return
   }
+  // (a download made to be copied is said by the copy; one that could not be saved, as a copy that failed)
+  if self.model.copies_after_save(tid) {
+    match stage {
+      comma_app_state::TransferStage::Refused(_) => self.model.say("", said="video_context_file_copy_failed", tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-drive-copy-file")
+      _ => ()
+    }
+    return
+  }
   if t.batch != 0 {
     let all = comma_app_state::transfers_of_batch(ts, t.batch)
     let mut saved = 0
@@ -910,12 +1059,39 @@ fn Bridge::download_said(self : Bridge, tid : Int, name : String, stage : comma_
         comma_app_state::TransferStage::Refused(_) => failed += 1
       }
     }
-    if saved == 0 {
-      self.model.say("", said="file_download_failed_title", detail=comma_app::msg("drive_download_all_failed", args=[("count", "\{failed}")]), tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-drive-download-all")
-    } else {
-      let detail = if failed == 0 { comma_app::msg("drive_download_all_complete", args=[("count", "\{saved}")]) } else { comma_app::msg("drive_download_all_partial", args=[("saved", "\{saved}"), ("failed", "\{failed}")]) }
-      self.model.say("", said="file_download_complete_title", detail~, tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-download-all")
+    let fail_all = fn() {
+      self.model.say("", said="file_download_failed_title", detail=comma_app::msg("drive_download_all_failed", args=[("count", "\{all.length()}")]), tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-drive-download-all")
     }
+    if saved == 0 {
+      fail_all()
+      return
+    }
+    // (the browser: the files read saved as one archive of their folder tree, once (downloadDriveFiles'
+    // `outcome.archive`); the desktop: the folder made for them shown in its folder (`revealDriveDownload`))
+    let mut actions : Array[(String, comma_app_state::AppAction)] = []
+    match self.surf.batches.get(t.batch) {
+      Some(plan) => {
+        if self.surf.zips && !plan.zipped && plan.entries.length() > 0 {
+          plan.zipped = true
+          let entries = plan.entries.copy()
+          plan.entries.clear()
+          let kept = match comma_app::drive_zip(entries) {
+            Some(zip) => (self.surf.save)(plan.folder + ".zip", zip) is Ok(_)
+            None => false
+          }
+          if !kept {
+            fail_all()
+            return
+          }
+        }
+        if plan.root != "" {
+          actions = [saved_file_actions(self.ports.platform, plan.root)[0]]
+        }
+      }
+      None => ()
+    }
+    let detail = if failed == 0 { comma_app::msg("drive_download_all_complete", args=[("count", "\{saved}")]) } else { comma_app::msg("drive_download_all_partial", args=[("saved", "\{saved}"), ("failed", "\{failed}")]) }
+    self.model.say("", said="file_download_complete_title", detail~, tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-download-all", actions~)
     return
   }
   let key = "comma-drive-download-" + t.file
@@ -925,14 +1101,128 @@ fn Bridge::download_said(self : Bridge, tid : Int, name : String, stage : comma_
       if at == "" {
         self.model.say("", said="file_download_complete_title", detail=comma_app::msg("file_download_complete_browser_description", args=[("fileName", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key~)
       } else {
-        self.model.say("", said="file_download_complete_title", detail=comma_app::msg("file_download_complete_description", args=[("fileName", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key~, actions=[
-          ("file_download_reveal_in_finder", comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(at)))),
-          ("file_download_open", comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(file_address(at)))),
-        ], tertiary=[1])
+        self.model.say("", said="file_download_complete_title", detail=comma_app::msg("file_download_complete_description", args=[("fileName", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key~, actions=saved_file_actions(self.ports.platform, at), tertiary=[1])
       }
     comma_app_state::TransferStage::Refused(_) => {
       let detail = if code == "too_large" { comma_app::msg("file_download_too_large_description", args=[("fileName", name)]) } else { comma_app::msg("file_download_failed_description", args=[("fileName", name)]) }
       self.model.say("", said="file_download_failed_title", detail~, tone=comma_app_state::NoticeTone::NoticeFailed, key~)
+    }
+  }
+}
+
+// --- Download all as one folder (transfers.ts `downloadBatch`) -------------------------------------------------------
+
+// (the downloads of several files whose folders are kept: Main's `MAX_TRACKED_DOWNLOAD_DIRS`)
+let BATCHES_KEPT : Int = 64
+
+///|
+/// A download of several files saved as one folder: its name, each transfer's folders under it, the files read so far
+/// for its archive (the browser) and whether it was saved, and where the folder was made ("" not yet: the desktop
+/// says it with its first file kept).
+pub struct BatchSave {
+  folder : String
+  dirs : Map[Int, Array[String]]
+  entries : Array[(String, Bytes)]
+  mut zipped : Bool
+  mut root : String
+}
+
+// (the batch of transfer `tid`, as Drive shows its files now, planned as one folder (`plan_batch_download`) as its
+// first file is saved, where the host keeps folders or makes archives: the folder open, read from, named for it, else
+// its space)
+fn Bridge::plan_batch(self : Bridge, tid : Int) -> Unit {
+  if self.surf.keep_in is None && !self.surf.zips {
+    return
+  }
+  let ts = signals::untracked(fn() { self.model.ui.transfers.get() })
+  let batch = match comma_app_state::find_transfer(ts, tid) {
+    Some(t) if t.batch != 0 => t.batch
+    _ => return
+  }
+  if self.surf.batches.get(batch) is Some(_) {
+    return
+  }
+  let all = comma_app_state::transfers_of_batch(ts, batch)
+  let files = signals::untracked(fn() { self.model.files.get() })
+  let picked : Array[comma_app_state::DriveFile] = []
+  let ids : Array[Int] = []
+  for x in all {
+    for f in files {
+      if f.id == x.file {
+        picked.push(f)
+        ids.push(x.id)
+        break
+      }
+    }
+  }
+  let at = signals::untracked(fn() { self.model.drive.get() })
+  let mut root = if at.path.length() > 0 { at.path[at.path.length() - 1] } else { "" }
+  if root == "" {
+    for sp in signals::untracked(fn() { self.model.drive_spaces.get() }) {
+      if sp.id == at.space {
+        root = sp.name
+      }
+    }
+  }
+  let (folder, subs) = comma_app_state::plan_batch_download(picked, at.path, root)
+  let dirs : Map[Int, Array[String]] = Map::new()
+  for i, id in ids {
+    dirs.set(id, subs[i])
+  }
+  self.surf.batches.set(batch, BatchSave::{ folder, dirs, entries: [], zipped: false, root: "" })
+  self.surf.batch_order.push(batch)
+  while self.surf.batch_order.length() > BATCHES_KEPT {
+    let old = self.surf.batch_order.remove(0)
+    self.surf.batches.remove(old)
+  }
+}
+
+// (a file of a download of several files, read: kept in the folder made for them (the desktop), or held for their
+// archive (the browser); false: saved as a file alone)
+fn Bridge::save_in_batch(self : Bridge, tid : Int, name : String, bytes : Bytes) -> Bool {
+  let ts = signals::untracked(fn() { self.model.ui.transfers.get() })
+  let batch = match comma_app_state::find_transfer(ts, tid) {
+    Some(t) if t.batch != 0 => t.batch
+    _ => return false
+  }
+  let plan = match self.surf.batches.get(batch) {
+    Some(p) => p
+    None => return false
+  }
+  let dirs = match plan.dirs.get(tid) {
+    Some(d) => d
+    None => return false
+  }
+  match self.surf.keep_in {
+    Some(keep_in) => {
+      keep_in(batch, plan.folder, dirs, comma_app_state::download_safe_name(name), bytes, fn(r : Result[(String, String), String]) {
+        let stage = match r {
+          Ok((path, root)) => {
+            plan.root = root
+            comma_app_state::TransferStage::Moved(path)
+          }
+          Err(why) => comma_app_state::TransferStage::Refused(why)
+        }
+        self.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, stage)))
+        self.download_said(tid, name, stage, "")
+      })
+      true
+    }
+    None => {
+      // (an archive saved already: a file tried again goes alone)
+      if !self.surf.zips || plan.zipped {
+        return false
+      }
+      let parts = [plan.folder]
+      for d in dirs {
+        parts.push(d)
+      }
+      parts.push(comma_app_state::download_safe_name(name))
+      plan.entries.push((parts.join("/"), bytes))
+      let stage = comma_app_state::TransferStage::Moved("")
+      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, stage)))
+      self.download_said(tid, name, stage, "")
+      true
     }
   }
 }

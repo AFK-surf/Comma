@@ -41,6 +41,9 @@ static int pt_is_password_manager_bundle(const char *bid) {
   }
   return 0;
 }
+static int pt_is_enhanced_ax_allowlisted_bundle(const char *bid) {
+  return bid != NULL && strcmp(bid, "com.tencent.xinWeChat") == 0;
+}
 static int pt_clip_region_bounds(CGRect d, CGRect winB, CGRect *out) {
   if (!isfinite(d.origin.x) || !isfinite(d.origin.y) || !isfinite(d.size.width) || !isfinite(d.size.height) ||
       d.size.width < 12.0 || d.size.height < 12.0 || winB.size.width <= 0.0 || winB.size.height <= 0.0) return 0;
@@ -58,6 +61,48 @@ static int pt_region_occluded_by(const PtWindowLayer *layers, size_t count, size
     }
   }
   return -1;
+}
+// A window-only click crops at most 640x480 around the click, clamped inside the window.
+static int pt_click_focus_bounds(CGPoint clickPt, CGRect winB, CGRect *out, double maxW, double maxH) {
+  if (!out || !isfinite(clickPt.x) || !isfinite(clickPt.y) ||
+      !isfinite(winB.origin.x) || !isfinite(winB.origin.y) ||
+      !isfinite(winB.size.width) || !isfinite(winB.size.height) ||
+      !isfinite(maxW) || !isfinite(maxH) ||
+      winB.size.width < 12.0 || winB.size.height < 12.0 ||
+      maxW < 12.0 || maxH < 12.0 || !CGRectContainsPoint(winB, clickPt)) {
+    return 0;
+  }
+  const double w = fmin(maxW, winB.size.width);
+  const double h = fmin(maxH, winB.size.height);
+  const double x = fmin(fmax(clickPt.x - w * 0.5, winB.origin.x), winB.origin.x + winB.size.width - w);
+  const double y = fmin(fmax(clickPt.y - h * 0.5, winB.origin.y), winB.origin.y + winB.size.height - h);
+  *out = CGRectMake(x, y, w, h);
+  return 1;
+}
+typedef enum { PtAxLookupFound, PtAxLookupAbsent, PtAxLookupUnknown } PtAxLookupStatus;
+static int pt_is_benign_absent_ax_error(int32_t err) {
+  // kAXErrorAttributeUnsupported (-25205), kAXErrorNotImplemented (-25208), kAXErrorNoValue (-25212).
+  return err == -25205 || err == -25208 || err == -25212;
+}
+static PtAxLookupStatus pt_classify_ax_window_lookup(int hasGetWindowSymbol, int appRoleIsApplication,
+                                                     int32_t windowsAttrErr, int windowsListValid, int matchedWindow) {
+  if (matchedWindow) return PtAxLookupFound;
+  if (!hasGetWindowSymbol || !appRoleIsApplication) return PtAxLookupUnknown;
+  if ((windowsAttrErr == 0 && windowsListValid) || pt_is_benign_absent_ax_error(windowsAttrErr)) return PtAxLookupAbsent;
+  return PtAxLookupUnknown;
+}
+// A self-drawn app exposes no AX element and no AX window: only a healthy, confirmed-empty lookup lets it through.
+static int pt_can_allow_unbacked_self_drawn_region(int sawAnyElement, int sawAxError, PtAxLookupStatus winLookup,
+                                                   int locked, const char *bundleId) {
+  return !sawAnyElement && !sawAxError && winLookup == PtAxLookupAbsent &&
+         !locked && !pt_is_password_manager_bundle(bundleId);
+}
+static int pt_should_retry_ax_hit_in_window(int isSelfPid, int hasLeaf, int hasAxWindow,
+                                            CGWindowID leafWid, CGWindowID targetWid,
+                                            int leafIsNonNormalSelf) {
+  if (!isSelfPid) return 0;
+  if (!hasLeaf) return 1;
+  return hasAxWindow && leafWid != targetWid && leafIsNonNormalSelf;
 }
 typedef struct { int climbing; int has_bounds; CGRect bounds; } PtClimbState;
 static int pt_clip_local_bounds(CGRect b, CGRect winB, CGPoint pt, CGRect *out) {
@@ -139,6 +184,12 @@ static int pt_is_editable_target(const char *role, const char *subrole,
     return value_settable || selected_text_settable;
   }
   return selected_text_settable;
+}
+// The zero-byte type a fill-back puts on the first item it restores, so the sensor and the next snapshot know the
+// clipboard write as Comma's own (kInternalClipboardRestoreType, #7581).
+static const char *const PT_INTERNAL_CLIPBOARD_RESTORE_TYPE = "surf.comma.proactivity.clipboard-restore";
+static int pt_is_internal_clipboard_restore_type(const char *type) {
+  return type && strcmp(type, PT_INTERNAL_CLIPBOARD_RESTORE_TYPE) == 0;
 }
 static int pt_is_sensitive_pasteboard_type(const char *type) {
   if (!type || !*type) return 0;
@@ -266,10 +317,6 @@ int comma_point_cursor(double *out_x, double *out_y) {
   if (out_y) *out_y = p.y;
   return 1;
 }
-static int pt_own(pid_t pid, NSString *bid) {
-  NSString *sb = [[NSBundle mainBundle] bundleIdentifier];
-  return pid <= 0 || pid == getpid() || (sb && bid && [sb isEqualToString:bid]) || (bid && [bid hasPrefix:@"surf.comma."]);
-}
 static NSString *pt_utf8(NSString *s, size_t cap) {
   if (!s) return @"";
   NSString *c = [s stringByReplacingOccurrencesOfString:@"\0" withString:@""];
@@ -295,6 +342,15 @@ static id pt_take(CFTypeRef value) {
 #else
   return [(id)value autorelease];
 #endif
+}
+static BOOL pt_is_non_normal_self_window(pid_t pid, CGWindowID wid) {
+  if (pid <= 0 || wid == 0 || pid != getpid()) return NO;
+  NSArray *list = pt_take(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid));
+  for (NSDictionary *d in list) {
+    if ([d[(NSString *)kCGWindowNumber] unsignedIntValue] != wid) continue;
+    return [d[(NSString *)kCGWindowOwnerPID] intValue] == pid && [d[(NSString *)kCGWindowLayer] intValue] != 0;
+  }
+  return NO;
 }
 static NSArray *pt_batch_err(AXUIElementRef el, NSArray *keys, AXError *err_out) {
   CFArrayRef raw = NULL;
@@ -528,6 +584,7 @@ static NSMutableDictionary *pt_session(void) {
   }
 }
 static void pt_manual_ax(NSMutableDictionary *cache, pid_t pid, NSString *bid, BOOL enhanced) {
+  if (enhanced && !pt_is_enhanced_ax_allowlisted_bundle(bid.UTF8String)) return;
   for (NSString *p in @[@"1password",@"bitwarden",@"keepass",@"keychainaccess",@"com.apple.Passwords"])
     if (bid && [bid rangeOfString:p options:NSCaseInsensitiveSearch].location != NSNotFound) return;
   dispatch_sync(pt_manual_queue, ^{
@@ -590,7 +647,6 @@ static NSDictionary *pt_top_win(NSMutableDictionary *cache, double x, double y) 
     pid_t pid = [w[@"pid"] intValue];
     NSRunningApplication *ra = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     NSString *bid = pt_utf8(ra.bundleIdentifier,128);
-    if (pt_own(pid,bid)) return nil;
     NSString *name = pt_utf8(ra.localizedName ?: w[@"name"],128);
     BOOL clear = YES;
     if (cache) for (NSDictionary *above in rows) {
@@ -733,6 +789,53 @@ static int pt_is_scrollable_role(NSString *role) {
                   [role isEqualToString:@"AXBrowser"] || [role isEqualToString:@"AXGrid"] ||
                   [role isEqualToString:@"AXWebArea"]);
 }
+static int pt_is_atomic_leaf_role(NSString *role) {
+  return role && ([role isEqualToString:@"AXStaticText"] || [role isEqualToString:@"AXImage"] ||
+                  [role isEqualToString:@"AXHeading"] || [role isEqualToString:@"AXCheckBox"] ||
+                  [role isEqualToString:@"AXRadioButton"] || [role isEqualToString:@"AXSlider"] ||
+                  [role isEqualToString:@"AXProgressIndicator"] || [role isEqualToString:@"AXValueIndicator"] ||
+                  [role isEqualToString:@"AXIncrementor"] || [role isEqualToString:@"AXSplitter"] ||
+                  [role isEqualToString:@"AXColorWell"] || [role isEqualToString:@"AXBusyIndicator"] ||
+                  [role isEqualToString:@"AXRelevanceIndicator"] || [role isEqualToString:@"AXLevelIndicator"]);
+}
+static int pt_window_bounds_match(CGRect a, CGRect b) {
+  return isfinite(a.origin.x) && isfinite(a.origin.y) && isfinite(a.size.width) && isfinite(a.size.height) &&
+         isfinite(b.origin.x) && isfinite(b.origin.y) && isfinite(b.size.width) && isfinite(b.size.height) &&
+         a.size.width > 1.0 && a.size.height > 1.0 &&
+         fabs(a.origin.x - b.origin.x) <= 4.0 && fabs(a.origin.y - b.origin.y) <= 4.0 &&
+         fabs(a.size.width - b.size.width) <= 4.0 && fabs(a.size.height - b.size.height) <= 4.0;
+}
+static int pt_compute_pixel_crop_rect(CGRect winFrame, CGRect regionBounds,
+                                      size_t imgW, size_t imgH, CGRect *out) {
+  if (!out || imgW == 0 || imgH == 0 ||
+      !isfinite(winFrame.origin.x) || !isfinite(winFrame.origin.y) ||
+      !isfinite(winFrame.size.width) || !isfinite(winFrame.size.height) ||
+      winFrame.size.width <= 0.0 || winFrame.size.height <= 0.0) {
+    return 0;
+  }
+  CGRect local = CGRectIntersection(
+      CGRectMake(regionBounds.origin.x - winFrame.origin.x,
+                 regionBounds.origin.y - winFrame.origin.y,
+                 regionBounds.size.width, regionBounds.size.height),
+      CGRectMake(0.0, 0.0, winFrame.size.width, winFrame.size.height));
+  if (CGRectIsNull(local) || local.size.width < 1.0 || local.size.height < 1.0) return 0;
+  double sx = (double)imgW / winFrame.size.width;
+  double sy = (double)imgH / winFrame.size.height;
+  double x0 = floor(local.origin.x * sx); if (x0 < 0.0) x0 = 0.0; if (x0 > (double)imgW) x0 = (double)imgW;
+  double y0 = floor(local.origin.y * sy); if (y0 < 0.0) y0 = 0.0; if (y0 > (double)imgH) y0 = (double)imgH;
+  double x1 = ceil((local.origin.x + local.size.width) * sx); if (x1 < 0.0) x1 = 0.0; if (x1 > (double)imgW) x1 = (double)imgW;
+  double y1 = ceil((local.origin.y + local.size.height) * sy); if (y1 < 0.0) y1 = 0.0; if (y1 > (double)imgH) y1 = (double)imgH;
+  if (x1 - x0 < 1.0 || y1 - y0 < 1.0) return 0;
+  *out = CGRectMake(x0, y0, x1 - x0, y1 - y0);
+  return 1;
+}
+static int pt_compute_half_size(size_t imgW, size_t imgH, size_t *outW, size_t *outH) {
+  if (!outW || !outH || (imgW <= 1 && imgH <= 1)) return 0;
+  size_t nw = imgW / 2; if (nw < 1) nw = 1;
+  size_t nh = imgH / 2; if (nh < 1) nh = 1;
+  *outW = nw; *outH = nh;
+  return (nw < imgW || nh < imgH) ? 1 : 0;
+}
 static BOOL pt_verify_safe_subtree(AXUIElementRef root, CGRect clip, int gen, BOOL *out_prot, const char **out_reason) {
   if (!root || !pt_current(gen) || comma_point_is_screen_locked()) {
     if (out_prot) *out_prot = YES;
@@ -740,7 +843,8 @@ static BOOL pt_verify_safe_subtree(AXUIElementRef root, CGRect clip, int gen, BO
     return NO;
   }
   NSArray *geom = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, @"AXProtectedContent", (id)kAXPositionAttribute, (id)kAXSizeAttribute];
-  uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 350000000ULL;
+  uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1500000000ULL;
+  NSMutableSet *visUnsupported = [NSMutableSet set];
   NSMutableArray *stack = [NSMutableArray arrayWithObject:(__bridge id)root];
   size_t visited = 0;
   while (stack.count > 0) {
@@ -749,7 +853,7 @@ static BOOL pt_verify_safe_subtree(AXUIElementRef root, CGRect clip, int gen, BO
       if (out_reason) *out_reason = "locked";
       return NO;
     }
-    if (++visited > 4096 || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) {
+    if (++visited > 16384 || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) {
       if (out_reason) *out_reason = "subtree_budget";
       return NO;
     }
@@ -782,13 +886,16 @@ static BOOL pt_verify_safe_subtree(AXUIElementRef root, CGRect clip, int gen, BO
       return NO;
     }
     NSString *role = pt_text(a[0], 128);
-    if ([role isEqualToString:@"AXStaticText"] || [role isEqualToString:@"AXImage"]) continue;
+    if (pt_is_atomic_leaf_role(role)) continue;
     id kids = nil;
-    if (pt_is_scrollable_role(role)) {
+    if (pt_is_scrollable_role(role) && ![visUnsupported containsObject:role]) {
       CFTypeRef cv = NULL;
       AXError ce = AXUIElementCopyAttributeValue(cur, kAXVisibleChildrenAttribute, &cv);
       if (ce == kAXErrorSuccess && cv) kids = pt_take(cv);
-      else if (cv) CFRelease(cv);
+      else {
+        if (cv) CFRelease(cv);
+        if (ce == kAXErrorAttributeUnsupported || ce == kAXErrorNotImplemented) [visUnsupported addObject:role];
+      }
       if (![kids isKindOfClass:[NSArray class]]) kids = nil;
     }
     if (!kids) kids = pt_children_list(cur);
@@ -810,12 +917,9 @@ static BOOL pt_point_region_occluded(CGWindowID target_wid, CGRect rect) {
   size_t target_idx = count;
   for (size_t i = 0; i < count; ++i) {
     NSDictionary *w = rows[i];
-    pid_t wpid = [w[@"pid"] intValue];
-    NSRunningApplication *ra = [NSRunningApplication runningApplicationWithProcessIdentifier:wpid];
-    NSString *wbid = pt_utf8(ra.bundleIdentifier, 128);
     layers[i].bounds = [w[@"bounds"] rectValue];
     layers[i].alpha = 1.0;
-    layers[i].is_self = pt_own(wpid, wbid);
+    layers[i].is_self = 0;
     if (target_idx == count && [w[@"window_id"] unsignedIntValue] == target_wid) {
       target_idx = i;
     }
@@ -823,6 +927,216 @@ static BOOL pt_point_region_occluded(CGWindowID target_wid, CGRect rect) {
   BOOL occluded = (target_idx == count) || (pt_region_occluded_by(layers, count, target_idx, rect) >= 0);
   free(layers);
   return occluded;
+}
+_Static_assert(kAXErrorSuccess == 0, "kAXErrorSuccess");
+_Static_assert(kAXErrorAttributeUnsupported == -25205, "kAXErrorAttributeUnsupported");
+_Static_assert(kAXErrorNotImplemented == -25208, "kAXErrorNotImplemented");
+_Static_assert(kAXErrorNoValue == -25212, "kAXErrorNoValue");
+// The AX window backing wid. *out_win is borrowed from the current autorelease pool.
+static PtAxLookupStatus pt_find_ax_window(AXUIElementRef app, CGWindowID wid, CGRect winBounds, id *out_win, BOOL *ax_disabled) {
+  if (out_win) *out_win = nil;
+  *ax_disabled = NO;
+  if (!app || comma_point_is_screen_locked()) return PtAxLookupUnknown;
+  CFTypeRef rawRole = NULL;
+  AXError roleErr = AXUIElementCopyAttributeValue(app, kAXRoleAttribute, &rawRole);
+  id roleObj = rawRole ? pt_take(rawRole) : nil;
+  if (roleErr == kAXErrorAPIDisabled) { *ax_disabled = YES; return PtAxLookupUnknown; }
+  int appRoleIsApplication = roleErr == kAXErrorSuccess && [pt_text(roleObj, 128) isEqualToString:@"AXApplication"];
+  CFTypeRef ws = NULL;
+  AXError err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &ws);
+  id list = ws ? pt_take(ws) : nil;
+  if (err == kAXErrorAPIDisabled) { *ax_disabled = YES; return PtAxLookupUnknown; }
+  int windowsListValid = 0;
+  if (err == kAXErrorSuccess && [list isKindOfClass:[NSArray class]]) {
+    windowsListValid = 1;
+    for (id w in (NSArray *)list) {
+      CGWindowID axw = 0;
+      CGRect wb = CGRectZero;
+      if (_AXUIElementGetWindow && _AXUIElementGetWindow((__bridge AXUIElementRef)w, &axw) == kAXErrorSuccess) {
+        if (axw == wid) { if (out_win) *out_win = w; return PtAxLookupFound; }
+      } else {
+        windowsListValid = 0;
+        if (pt_bounds((__bridge AXUIElementRef)w, &wb) && pt_window_bounds_match(wb, winBounds)) {
+          if (out_win) *out_win = w;
+          return PtAxLookupFound;
+        }
+      }
+    }
+  }
+  return pt_classify_ax_window_lookup(_AXUIElementGetWindow != NULL, appRoleIsApplication, (int32_t)err, windowsListValid, 0);
+}
+static AXUIElementRef pt_hit_ax_window(AXUIElementRef app, CGWindowID wid, CGRect winBounds, CGPoint pt, int gen) {
+  if (!app || wid == 0 || !pt_current(gen) || comma_point_is_screen_locked()) return NULL;
+  id axWin = nil;
+  BOOL axDisabled = NO;
+  if (pt_find_ax_window(app, wid, winBounds, &axWin, &axDisabled) != PtAxLookupFound || !axWin || axDisabled) {
+    return NULL;
+  }
+  NSArray *geom = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, @"AXProtectedContent", (id)kAXPositionAttribute, (id)kAXSizeAttribute];
+  uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 80000000ULL;
+  NSMutableSet *visUnsupported = [NSMutableSet set];
+  NSMutableArray *stack = [NSMutableArray arrayWithObject:axWin];
+  NSMutableArray *depths = [NSMutableArray arrayWithObject:@0];
+  id best = nil;
+  int bestDepth = -1;
+  double bestArea = HUGE_VAL;
+  size_t visited = 0;
+  while (stack.count > 0) {
+    if (!pt_current(gen) || comma_point_is_screen_locked()) return NULL;
+    if (++visited > 1024 || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) break;
+    id curObj = stack.lastObject;
+#if !__has_feature(objc_arc)
+    [[curObj retain] autorelease];
+#endif
+    int depth = [depths.lastObject intValue];
+    [stack removeLastObject];
+    [depths removeLastObject];
+    AXUIElementRef cur = (__bridge AXUIElementRef)curObj;
+    if (!cur || CFGetTypeID(cur) != AXUIElementGetTypeID()) continue;
+    NSArray *a = pt_batch(cur, geom);
+    if (!a) continue;
+    CGRect nb = CGRectZero;
+    BOOL hasRect = pt_rect_from_pair(a[3], a[4], &nb) ? YES : NO;
+    id sub = nil, flag = nil;
+    BOOL isProt = (CFGetTypeID((__bridge CFTypeRef)a[0]) != CFStringGetTypeID() || pt_secret(a[0]) ||
+                   !pt_optional(cur, kAXSubroleAttribute, a[1], &sub) ||
+                   (sub && (CFGetTypeID((__bridge CFTypeRef)sub) != CFStringGetTypeID() || pt_secret(sub))) ||
+                   !pt_optional(cur, CFSTR("AXProtectedContent"), a[2], &flag) ||
+                   (flag && flag != (__bridge id)kCFBooleanFalse));
+    if (isProt) {
+      if (!hasRect || CGRectContainsPoint(nb, pt)) return (AXUIElementRef)CFRetain(cur);
+      continue;
+    }
+    if (hasRect && !CGRectContainsPoint(CGRectInset(nb, -1.0, -1.0), pt)) continue;
+    if (depth > 0 && hasRect && CGRectContainsPoint(nb, pt)) {
+      double area = nb.size.width * nb.size.height;
+      if (depth > bestDepth || (depth == bestDepth && area < bestArea)) {
+        best = curObj;
+        bestDepth = depth;
+        bestArea = area;
+      }
+    }
+    if (depth >= 64) continue;
+    NSString *role = pt_text(a[0], 128);
+    if (pt_is_atomic_leaf_role(role)) continue;
+    id kids = nil;
+    if (pt_is_scrollable_role(role) && ![visUnsupported containsObject:role]) {
+      CFTypeRef cv = NULL;
+      AXError ce = AXUIElementCopyAttributeValue(cur, kAXVisibleChildrenAttribute, &cv);
+      if (ce == kAXErrorSuccess && cv) kids = pt_take(cv);
+      else {
+        if (cv) CFRelease(cv);
+        if (ce == kAXErrorAttributeUnsupported || ce == kAXErrorNotImplemented) [visUnsupported addObject:role];
+      }
+      if (![kids isKindOfClass:[NSArray class]]) kids = nil;
+    }
+    if (!kids) kids = pt_children_list(cur);
+    if (!kids) continue;
+    NSArray *arr = (NSArray *)kids;
+    NSNumber *nextDepth = @(depth + 1);
+    for (NSInteger i = (NSInteger)arr.count - 1; i >= 0; --i) {
+      [stack addObject:arr[(NSUInteger)i]];
+      [depths addObject:nextDepth];
+    }
+  }
+  return best ? (AXUIElementRef)CFRetain((__bridge AXUIElementRef)best) : NULL;
+}
+// Five probes (center and inset corners) must climb safely to the app; then the window subtree inside rect is verified.
+static BOOL pt_verify_safe_window_region(AXUIElementRef app, pid_t pid, CGWindowID wid, CGRect winBounds, NSString *bid,
+                                         CGRect rect, int gen, BOOL *prot_out, const char **reason_out) {
+  double ix = rect.size.width * 0.25; if (4.0 < ix) ix = 4.0;
+  double iy = rect.size.height * 0.25; if (4.0 < iy) iy = 4.0;
+  CGPoint pts[5] = {
+    {CGRectGetMidX(rect), CGRectGetMidY(rect)},
+    {CGRectGetMinX(rect) + ix, CGRectGetMinY(rect) + iy},
+    {CGRectGetMaxX(rect) - ix, CGRectGetMinY(rect) + iy},
+    {CGRectGetMinX(rect) + ix, CGRectGetMaxY(rect) - iy},
+    {CGRectGetMaxX(rect) - ix, CGRectGetMaxY(rect) - iy},
+  };
+  id axWin = nil;
+  BOOL sawAnyElement = NO, sawAxError = NO;
+  for (int pi = 0; pi < 5; ++pi) {
+    AXUIElementRef raw = NULL;
+    AXError e = AXUIElementCopyElementAtPosition(app, (float)pts[pi].x, (float)pts[pi].y, &raw);
+    id leaf = raw ? pt_take(raw) : nil;
+    if (e == kAXErrorAPIDisabled) { *prot_out = YES; if (reason_out) *reason_out = "ax_protected"; return NO; }
+    if (e != kAXErrorSuccess || !leaf) {
+      if (e == kAXErrorSuccess || !pt_is_benign_absent_ax_error((int32_t)e)) sawAxError = YES;
+      continue;
+    }
+    sawAnyElement = YES;
+    CGWindowID axw = 0;
+    if (_AXUIElementGetWindow && _AXUIElementGetWindow((__bridge AXUIElementRef)leaf, &axw) == kAXErrorSuccess && axw != wid) {
+      if (pt_is_non_normal_self_window(pid, axw)) continue;
+      if (reason_out) *reason_out = "occluded";
+      return NO;
+    }
+    id curObj = leaf;
+    BOOL safe = NO;
+    for (int depth = 0; depth < 128 && curObj; ++depth) {
+      AXUIElementRef cur = (__bridge AXUIElementRef)curObj;
+      NSArray *v = pt_guard(cur, YES);
+      id next = nil;
+      if (!v || !pt_optional(cur, kAXParentAttribute, v[3], &next)) {
+        *prot_out = YES; if (reason_out) *reason_out = "ax_protected"; return NO;
+      }
+      NSString *role = pt_utf8(v[0], 128);
+      if ([role isEqualToString:@"AXWindow"] && !axWin) {
+        CGWindowID wId = 0;
+        if (!_AXUIElementGetWindow || (_AXUIElementGetWindow(cur, &wId) == kAXErrorSuccess && wId == wid)) axWin = curObj;
+      }
+      if ([role isEqualToString:@"AXApplication"] || ([role isEqualToString:@"AXWindow"] && !next)) { safe = YES; break; }
+      curObj = next;
+    }
+    if (!safe || !pt_current(gen) || comma_point_is_screen_locked()) {
+      *prot_out = YES;
+      if (reason_out) *reason_out = comma_point_is_screen_locked() ? "locked" : "ax_protected";
+      return NO;
+    }
+  }
+  if (!axWin) {
+    BOOL axDisabled = NO;
+    PtAxLookupStatus status = pt_find_ax_window(app, wid, winBounds, &axWin, &axDisabled);
+    if (axDisabled) { *prot_out = YES; if (reason_out) *reason_out = "ax_protected"; return NO; }
+    if (status != PtAxLookupFound || !axWin) {
+      if (pt_can_allow_unbacked_self_drawn_region(sawAnyElement, sawAxError, status, comma_point_is_screen_locked(),
+                                                  bid.UTF8String ?: "")) return YES;
+      if (reason_out) *reason_out = comma_point_is_screen_locked() ? "locked" : "ax_window_missing";
+      return NO;
+    }
+  }
+  return pt_verify_safe_subtree((__bridge AXUIElementRef)axWin, rect, gen, prot_out, reason_out);
+}
+// Selected text of the focused element in the expected window, after its path to the app is proven safe.
+static NSString *pt_read_focused_selection_if_safe(pid_t pid, CGWindowID expectedWid, const char *bid, BOOL *prot_out) {
+  *prot_out = NO;
+  if (comma_point_is_screen_locked() || pt_is_password_manager_bundle(bid)) return @"";
+  AXUIElementRef app = AXUIElementCreateApplication(pid);
+  if (!app) return @"";
+  AXUIElementSetMessagingTimeout(app, 0.25f);
+  CFTypeRef rawFocused = NULL;
+  AXError err = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &rawFocused);
+  CFRelease(app);
+  id focused = rawFocused ? pt_take(rawFocused) : nil;
+  if (err != kAXErrorSuccess || !focused || CFGetTypeID((__bridge CFTypeRef)focused) != AXUIElementGetTypeID()) return @"";
+  CGWindowID axw = 0;
+  if (!_AXUIElementGetWindow ||
+      _AXUIElementGetWindow((__bridge AXUIElementRef)focused, &axw) != kAXErrorSuccess ||
+      axw != expectedWid) return @"";
+  id curObj = focused;
+  BOOL safe = NO;
+  for (int depth = 0; depth < 128 && curObj; ++depth) {
+    AXUIElementRef cur = (__bridge AXUIElementRef)curObj;
+    NSArray *v = pt_guard(cur, YES);
+    id next = nil;
+    if (!v || !pt_optional(cur, kAXParentAttribute, v[3], &next)) { *prot_out = YES; return @""; }
+    NSString *role = pt_utf8(v[0], 128);
+    if ([role isEqualToString:@"AXApplication"] || ([role isEqualToString:@"AXWindow"] && !next)) { safe = YES; break; }
+    curObj = next;
+  }
+  if (!safe || comma_point_is_screen_locked()) { *prot_out = YES; return @""; }
+  NSArray *selRead = pt_batch((__bridge AXUIElementRef)focused, @[(id)kAXSelectedTextAttribute]);
+  return selRead ? pt_text(selRead[0], 2048) : @"";
 }
 // Weak-linked ScreenCaptureKit fallback (loaded via dlopen, zero extra link flags).
 @protocol PtSCWindow <NSObject>
@@ -879,6 +1193,36 @@ static BOOL pt_point_region_occluded(CGWindowID target_wid, CGRect rect) {
 }
 @end
 
+static CGImageRef pt_sck_capture_once(Class scShotCls, id filter, id cfg) {
+  PtSckState *is = [PtSckState new];
+#if !__has_feature(objc_arc)
+  [is autorelease];
+#endif
+  if (![is sem]) return NULL;
+  [(id<PtSCScreenshotManagerClass>)scShotCls
+    captureImageWithFilter:filter
+             configuration:cfg
+         completionHandler:^(CGImageRef img, NSError *err) {
+    @synchronized (is) {
+      if (is.done) return;
+      if (!err && img) is.img = CGImageRetain(img);
+    }
+    dispatch_semaphore_signal([is sem]);
+  }];
+  BOOL capTimedOut = dispatch_semaphore_wait([is sem], dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC))) != 0;
+  CGImageRef captured = NULL;
+  @synchronized (is) {
+    is.done = YES;
+    captured = is.img;
+    is.img = NULL;
+  }
+  if (capTimedOut || comma_point_is_screen_locked()) {
+    if (captured) CGImageRelease(captured);
+    return NULL;
+  }
+  return captured;
+}
+
 static CGImageRef pt_capture_with_sck(CGWindowID wid, CGRect b) {
   if (@available(macOS 14.0, *)) {
     static dispatch_once_t sck_once;
@@ -910,7 +1254,7 @@ static CGImageRef pt_capture_with_sck(CGWindowID wid, CGRect b) {
       }
       dispatch_semaphore_signal([ws sem]);
     }];
-    BOOL timedOut = dispatch_semaphore_wait([ws sem], dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC))) != 0;
+    BOOL timedOut = dispatch_semaphore_wait([ws sem], dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC))) != 0;
     id<PtSCWindow> target = nil;
     @synchronized (ws) {
       ws.done = YES;
@@ -952,38 +1296,49 @@ static CGImageRef pt_capture_with_sck(CGWindowID wid, CGRect b) {
     [cfg setWidth:(size_t)(pw > 1 ? pw : 1)];
     [cfg setHeight:(size_t)(ph > 1 ? ph : 1)];
     [cfg setShowsCursor:NO];
-
-    PtSckState *is = [PtSckState new];
+    CGImageRef cropped = pt_sck_capture_once(scShotCls, filter, cfg);
+    if (cropped) return cropped;
+    if (comma_point_is_screen_locked()) return NULL;
+    // Fallback: macOS 15+ initWithDesktopIndependentWindow + sourceRect may return nil; capture full window and crop.
+    id<PtSCStreamConfiguration> fullCfg = [scCfgCls new];
 #if !__has_feature(objc_arc)
-    [is autorelease];
+    [fullCfg autorelease];
 #endif
-    if (![is sem]) return NULL;
-    [(id<PtSCScreenshotManagerClass>)scShotCls
-      captureImageWithFilter:filter
-               configuration:cfg
-           completionHandler:^(CGImageRef img, NSError *err) {
-      @synchronized (is) {
-        if (is.done) return;
-        if (!err && img) is.img = CGImageRetain(img);
-      }
-      dispatch_semaphore_signal([is sem]);
-    }];
-    BOOL capTimedOut = dispatch_semaphore_wait([is sem], dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC))) != 0;
-    CGImageRef captured = NULL;
-    @synchronized (is) {
-      is.done = YES;
-      captured = is.img;
-      is.img = NULL;
-    }
-    if (capTimedOut || comma_point_is_screen_locked()) {
-      if (captured) CGImageRelease(captured);
-      return NULL;
-    }
-    return captured;
+    long long fw = llround(wf.size.width * scale);
+    long long fh = llround(wf.size.height * scale);
+    [fullCfg setWidth:(size_t)(fw > 1 ? fw : 1)];
+    [fullCfg setHeight:(size_t)(fh > 1 ? fh : 1)];
+    [fullCfg setShowsCursor:NO];
+    CGImageRef fullImg = pt_sck_capture_once(scShotCls, filter, fullCfg);
+    if (!fullImg) return NULL;
+    CGRect pxCrop = CGRectZero;
+    CGImageRef subImg = pt_compute_pixel_crop_rect(wf, b, CGImageGetWidth(fullImg), CGImageGetHeight(fullImg), &pxCrop)
+        ? CGImageCreateWithImageInRect(fullImg, pxCrop) : NULL;
+    CGImageRelease(fullImg);
+    return subImg;
   }
   return NULL;
 }
 
+static CGImageRef pt_downsample_image(CGImageRef src, size_t w, size_t h) {
+  CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+  CGColorSpaceRelease(rgb);
+  if (!ctx) return NULL;
+  CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+  CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (double)w, (double)h), src);
+  CGImageRef out = CGBitmapContextCreateImage(ctx);
+  CGContextRelease(ctx);
+  return out;
+}
+static NSData *pt_encode_png_data(CGImageRef img) {
+  NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:img];
+  NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+#if !__has_feature(objc_arc)
+  [rep release];
+#endif
+  return png;
+}
 static NSString *pt_crop_png(CGWindowID wid, CGRect b, const char **out_reason) {
   if (!wid) { if (out_reason) *out_reason = "crop_failed"; return @""; }
   if (!CGPreflightScreenCaptureAccess()) { if (out_reason) *out_reason = "no_screen_recording"; return @""; }
@@ -997,14 +1352,20 @@ static NSString *pt_crop_png(CGWindowID wid, CGRect b, const char **out_reason) 
     if (out_reason) *out_reason = comma_point_is_screen_locked() ? "locked" : "crop_failed";
     return @"";
   }
-  NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:img];
+  const size_t kMaxPngBytes = 4 * 1024 * 1024;
+  NSData *png = pt_encode_png_data(img);
+  for (int attempt = 0; png.length > kMaxPngBytes && attempt < 3 && !comma_point_is_screen_locked(); ++attempt) {
+    size_t nw = 0, nh = 0;
+    if (!pt_compute_half_size(CGImageGetWidth(img), CGImageGetHeight(img), &nw, &nh)) break;
+    CGImageRef scaled = pt_downsample_image(img, nw, nh);
+    if (!scaled) break;
+    CGImageRelease(img);
+    img = scaled;
+    png = pt_encode_png_data(img);
+  }
   CGImageRelease(img);
-  NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-#if !__has_feature(objc_arc)
-  [rep release];
-#endif
-  if (!png.length || png.length > 4 * 1024 * 1024) {
-    if (out_reason) *out_reason = "crop_failed";
+  if (comma_point_is_screen_locked() || !png.length || png.length > kMaxPngBytes) {
+    if (out_reason) *out_reason = comma_point_is_screen_locked() ? "locked" : "crop_failed";
     return @"";
   }
   return [png base64EncodedStringWithOptions:0] ?: @"";
@@ -1026,6 +1387,29 @@ char *comma_point_read(int gen, double x, double y, int mode, int ep, unsigned i
       cache[@"manualWindow"] = fb;
     }
     AXUIElementRef el = pt_hit_under_overlay(cache,pid,x,y);
+    if (pid == getpid()) {
+      CGWindowID leafWid = 0;
+      int hasAxWin = el && _AXUIElementGetWindow && _AXUIElementGetWindow(el, &leafWid) == kAXErrorSuccess;
+      int nonNormalSelf = hasAxWin && leafWid != wid && pt_is_non_normal_self_window(pid, leafWid);
+      if (pt_should_retry_ax_hit_in_window(1, el != NULL, hasAxWin, leafWid, wid, nonNormalSelf)) {
+        AXUIElementRef appRef = [cache[@"pid"] intValue] == pid ? (__bridge AXUIElementRef)cache[@"app"] : NULL;
+        AXUIElementRef tempApp = NULL;
+        if (!appRef) {
+          tempApp = AXUIElementCreateApplication(pid);
+          if (tempApp) AXUIElementSetMessagingTimeout(tempApp, 0.25f);
+          appRef = tempApp;
+        }
+        AXUIElementRef direct = appRef ? pt_hit_ax_window(appRef, wid, win, CGPointMake(x, y), gen) : NULL;
+        if (tempApp) CFRelease(tempApp);
+        if (direct) {
+          if (el) CFRelease(el);
+          el = direct;
+        } else if (nonNormalSelf && el) {
+          CFRelease(el);
+          el = NULL;
+        }
+      }
+    }
     // Reuse only the already visible preview. A click never sees this cache.
     NSData *last = cache[@"last"];
     if (last && el && cache[@"source"] == fb && CFEqual(el,(__bridge CFTypeRef)cache[@"element"]) &&
@@ -1115,6 +1499,13 @@ char *comma_point_read(int gen, double x, double y, int mode, int ep, unsigned i
         siblings = pt_siblings(blockEl, (__bridge AXUIElementRef)parent, gen);
       } else {
         pt_clear_fill_target();
+        // Window-only click (self-drawn apps): the focused element's selection, read only after a safe climb.
+        if (!pt_is_password_manager_bundle(bid.UTF8String ?: "") && !comma_point_is_screen_locked()) {
+          BOOL focusedProt = NO;
+          NSString *sel = pt_read_focused_selection_if_safe(pid, wid, bid.UTF8String ?: "", &focusedProt);
+          if (focusedProt) siblings = nil;
+          else if (sel.length) target[@"selected_text"] = sel;
+        }
       }
       if (siblings) result = pt_limited(@{@"app":@{@"bundle_id":bid, @"name":name}, @"window":window, @"target":target, @"siblings":siblings});
       if (result) {
@@ -1133,6 +1524,23 @@ char *comma_point_read(int gen, double x, double y, int mode, int ep, unsigned i
             NSString *png = pt_crop_png(wid, rect, NULL);
             if (png.length > 0) {
               withMeta[@"screenshot_png_base64"] = png;
+            }
+          }
+        } else if (!local && !comma_point_is_screen_locked() && !pt_is_password_manager_bundle(bid.UTF8String ?: "")) {
+          // Window-only click: a focus crop around the click, only over an exposed, AX-safe region of the window.
+          CGRect cropRect = CGRectZero;
+          if (pt_click_focus_bounds(CGPointMake(x, y), rect, &cropRect, 640.0, 480.0) &&
+              !pt_point_region_occluded(wid, cropRect) && AXIsProcessTrusted()) {
+            AXUIElementRef app = AXUIElementCreateApplication(pid);
+            if (app) {
+              AXUIElementSetMessagingTimeout(app, 0.25f);
+              BOOL subtreeProt = NO;
+              BOOL safeRegion = pt_verify_safe_window_region(app, pid, wid, rect, bid, cropRect, gen, &subtreeProt, NULL);
+              CFRelease(app);
+              if (safeRegion && !subtreeProt && pt_current(gen) && !comma_point_is_screen_locked()) {
+                NSString *png = pt_crop_png(wid, cropRect, NULL);
+                if (png.length > 0) withMeta[@"screenshot_png_base64"] = png;
+              }
             }
           }
         }
@@ -1178,7 +1586,7 @@ char *comma_point_read_region(int gen, double rx, double ry, double rw, double r
       NSString *nm = pt_utf8(ra.localizedName ?: w[@"name"], 128);
       layers[i].bounds = [w[@"bounds"] rectValue];
       layers[i].alpha = 1.0;
-      layers[i].is_self = pt_own(pid, bid);
+      layers[i].is_self = 0;
       [bids addObject:bid.length ? bid : @"unknown.app"];
       [names addObject:nm.length ? nm : @"App"];
     }
@@ -1206,77 +1614,19 @@ char *comma_point_read_region(int gen, double rx, double ry, double rw, double r
       free(layers);
       return pt_region_abort(occProt, occProt ? "password_manager" : "occluded", len);
     }
+    CGRect winBounds = layers[idx].bounds;
     free(layers);
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     if (!app) return pt_region_abort(YES, "ax_window_missing", len);
     AXUIElementSetMessagingTimeout(app, 0.25f);
     NSMutableDictionary *sess = pt_session();
-    if (sess) pt_manual_ax(sess, pid, bid, NO);
-    double ix = clipped.size.width * 0.25; if (4.0 < ix) ix = 4.0;
-    double iy = clipped.size.height * 0.25; if (4.0 < iy) iy = 4.0;
-    CGPoint pts[5] = {
-      {CGRectGetMidX(clipped), CGRectGetMidY(clipped)},
-      {CGRectGetMinX(clipped) + ix, CGRectGetMinY(clipped) + iy},
-      {CGRectGetMaxX(clipped) - ix, CGRectGetMinY(clipped) + iy},
-      {CGRectGetMinX(clipped) + ix, CGRectGetMaxY(clipped) - iy},
-      {CGRectGetMaxX(clipped) - ix, CGRectGetMaxY(clipped) - iy},
-    };
+    if (sess) {
+      pt_manual_ax(sess, pid, bid, NO);
+      pt_manual_ax(sess, pid, bid, YES);
+    }
     BOOL regionProt = NO;
-    BOOL regionOk = YES;
     const char *abortReason = NULL;
-    id axWin = nil;
-    for (int pi = 0; pi < 5 && regionOk; ++pi) {
-      AXUIElementRef raw = NULL;
-      AXError e = AXUIElementCopyElementAtPosition(app, (float)pts[pi].x, (float)pts[pi].y, &raw);
-      id leaf = raw ? pt_take(raw) : nil;
-      if (e == kAXErrorAPIDisabled) {
-        regionProt = YES; abortReason = "ax_protected"; regionOk = NO; break;
-      }
-      if (e != kAXErrorSuccess || !leaf) continue;
-      CGWindowID axw = 0;
-      if (_AXUIElementGetWindow && _AXUIElementGetWindow((__bridge AXUIElementRef)leaf, &axw) == kAXErrorSuccess && axw != wid) {
-        abortReason = "occluded"; regionOk = NO; break;
-      }
-      id curObj = leaf;
-      BOOL safe = NO;
-      for (int depth = 0; depth < 128 && curObj; ++depth) {
-        AXUIElementRef cur = (__bridge AXUIElementRef)curObj;
-        NSArray *v = pt_guard(cur, YES);
-        id next = nil;
-        if (!v || !pt_optional(cur, kAXParentAttribute, v[3], &next)) { regionProt = YES; abortReason = "ax_protected"; break; }
-        NSString *role = pt_utf8(v[0], 128);
-        if ([role isEqualToString:@"AXWindow"] && !axWin) {
-          CGWindowID wId = 0;
-          if (!_AXUIElementGetWindow || (_AXUIElementGetWindow(cur, &wId) == kAXErrorSuccess && wId == wid)) axWin = curObj;
-        }
-        if ([role isEqualToString:@"AXApplication"] || !next) { safe = YES; break; }
-        curObj = next;
-      }
-      if (!safe || !pt_current(gen) || comma_point_is_screen_locked()) {
-        regionProt = YES;
-        abortReason = comma_point_is_screen_locked() ? "locked" : "ax_protected";
-        regionOk = NO;
-        break;
-      }
-    }
-    if (regionOk && !axWin) {
-      CFTypeRef ws = NULL;
-      if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &ws) == kAXErrorSuccess && ws) {
-        id list = pt_take(ws);
-        if ([list isKindOfClass:[NSArray class]]) {
-          for (id w in (NSArray *)list) {
-            CGWindowID axw = 0;
-            if (_AXUIElementGetWindow && _AXUIElementGetWindow((__bridge AXUIElementRef)w, &axw) == kAXErrorSuccess && axw == wid) {
-              axWin = w; break;
-            }
-          }
-        }
-      }
-    }
-    if (regionOk && !axWin) { abortReason = "ax_window_missing"; regionOk = NO; }
-    if (regionOk) {
-      regionOk = pt_verify_safe_subtree((__bridge AXUIElementRef)axWin, clipped, gen, &regionProt, &abortReason);
-    }
+    BOOL regionOk = pt_verify_safe_window_region(app, pid, wid, winBounds, bid, clipped, gen, &regionProt, &abortReason);
     CFRelease(app);
     if (!regionOk || !pt_current(gen) || comma_point_is_screen_locked()) {
       const char *finalReason = comma_point_is_screen_locked() ? "locked" : (abortReason ?: "ax_protected");
@@ -1311,6 +1661,7 @@ static BOOL pt_window_visible_for_pid(pid_t pid, CGWindowID wid) {
   for (NSDictionary *d in list) {
     if ([d[(NSString *)kCGWindowNumber] unsignedIntValue] != wid) continue;
     if ([d[(NSString *)kCGWindowOwnerPID] intValue] != pid) return NO;
+    if ([d[(NSString *)kCGWindowLayer] intValue] != 0) return NO;
     NSNumber *onscreen = d[(NSString *)kCGWindowIsOnscreen];
     if (onscreen && ![onscreen boolValue]) return NO;
     CGRect b = CGRectZero;
@@ -1377,12 +1728,12 @@ static BOOL pt_verify_focused_element_editable(AXUIElementRef appAx, CGWindowID 
     return NO;
   }
   AXUIElementRef focusedRef = (__bridge AXUIElementRef)focused;
-  if (_AXUIElementGetWindow) {
-    CGWindowID axw = 0;
-    if (_AXUIElementGetWindow(focusedRef, &axw) == kAXErrorSuccess && axw != expectedWid) {
-      if (errorOut) *errorOut = "window_changed";
-      return NO;
-    }
+  CGWindowID axw = 0;
+  if (!_AXUIElementGetWindow ||
+      _AXUIElementGetWindow(focusedRef, &axw) != kAXErrorSuccess ||
+      axw != expectedWid) {
+    if (errorOut) *errorOut = "window_changed";
+    return NO;
   }
   id curObj = focused, editableObj = nil;
   BOOL safe = NO, hitWindow = NO;
@@ -1468,7 +1819,11 @@ static void pt_restore_pasteboard_items(NSPasteboard *pb, NSArray<NSDictionary<N
     [restored addObject:item];
   }
   [pb clearContents];
-  if (restored.count > 0) [pb writeObjects:restored];
+  if (restored.count > 0) {
+    NSString *marker = [NSString stringWithUTF8String:PT_INTERNAL_CLIPBOARD_RESTORE_TYPE];
+    if (marker) [restored[0] setData:[NSData data] forType:marker];
+    [pb writeObjects:restored];
+  }
 }
 static char *pt_fill_json(BOOL ok, BOOL restored, const char *err, long long *len) {
   if (ok) {
@@ -1498,7 +1853,7 @@ char *comma_point_fill_back(int gen, int pid_in, unsigned int wid_in,
     if (!runningApp || runningApp.isTerminated) return pt_fill_json(NO, NO, "app_not_found", len);
     NSString *bidStr = pt_utf8(runningApp.bundleIdentifier, 128);
     const char *bid = bidStr.UTF8String ?: "";
-    if (pt_own(pid, runningApp.bundleIdentifier) || pt_is_password_manager_bundle(bid)) {
+    if (pt_is_password_manager_bundle(bid)) {
       return pt_fill_json(NO, NO, "protected_target", len);
     }
     if (!pt_window_visible_for_pid(pid, wid)) return pt_fill_json(NO, NO, "window_changed", len);
@@ -1509,7 +1864,9 @@ char *comma_point_fill_back(int gen, int pid_in, unsigned int wid_in,
     NSArray<NSPasteboardItem *> *items = pb.pasteboardItems ?: @[];
     for (NSPasteboardItem *item in items) {
       for (NSPasteboardType type in item.types) {
-        if (pt_is_sensitive_pasteboard_type(type.UTF8String ?: "")) {
+        const char *t = type.UTF8String ?: "";
+        if (pt_is_internal_clipboard_restore_type(t)) continue;
+        if (pt_is_sensitive_pasteboard_type(t)) {
           return pt_fill_json(NO, NO, "clipboard_sensitive", len);
         }
       }
@@ -1519,6 +1876,7 @@ char *comma_point_fill_back(int gen, int pid_in, unsigned int wid_in,
     for (NSPasteboardItem *item in items) {
       NSMutableDictionary<NSString *, NSData *> *entries = [NSMutableDictionary dictionary];
       for (NSPasteboardType type in item.types) {
+        if (pt_is_internal_clipboard_restore_type(type.UTF8String ?: "")) continue;
         NSData *data = [item dataForType:type];
         if (!data) continue;
         totalBytes += data.length;
@@ -1547,6 +1905,48 @@ char *comma_point_fill_back(int gen, int pid_in, unsigned int wid_in,
     }
     if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
       return pt_fill_json(NO, NO, "app_not_frontmost", len);
+    }
+    if (pid == getpid()) {
+      BOOL (^activateSelf)(void) = ^BOOL {
+        for (NSWindow *w in [NSApp windows]) {
+          if ([w windowNumber] == (NSInteger)wid && [w isVisible] && ![w isMiniaturized] &&
+              [w isOnActiveSpace] && [w level] == NSNormalWindowLevel) {
+            [w makeKeyAndOrderFront:nil];
+            break;
+          }
+        }
+        NSWindow *kw = [NSApp keyWindow];
+        return kw != nil && [kw windowNumber] == (NSInteger)wid;
+      };
+      BOOL keyOk = NO;
+      if ([NSThread isMainThread]) {
+        keyOk = activateSelf();
+      } else {
+        __block _Atomic BOOL timedOut = NO;
+        __block _Atomic BOOL okOut = NO;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+#if !__has_feature(objc_arc)
+        dispatch_retain(sem);
+#endif
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (!atomic_load(&timedOut)) {
+            atomic_store(&okOut, activateSelf());
+          }
+          dispatch_semaphore_signal(sem);
+#if !__has_feature(objc_arc)
+          dispatch_release(sem);
+#endif
+        });
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)) != 0) {
+          atomic_store(&timedOut, YES);
+        } else {
+          keyOk = atomic_load(&okOut);
+        }
+#if !__has_feature(objc_arc)
+        dispatch_release(sem);
+#endif
+      }
+      if (!keyOk) return pt_fill_json(NO, NO, "window_changed", len);
     }
 
     AXUIElementRef appAx = AXUIElementCreateApplication(pid);

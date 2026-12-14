@@ -17,6 +17,7 @@ import "comma_app_state"
 import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
+import "comma_workspace"
 import "headless"
 import "hostapi"
 import "signals"
@@ -254,7 +255,7 @@ pub fn nearby_personal_workspace(m : comma_app_state::AppModel) -> String {
   let all = m.ui.workspaces.get()
   let mut team = m.settings_feed.get().team
   for w in all {
-    if w.id == active && w.kind == "team" {
+    if w.id == active && comma_workspace::is_team(w.kind) {
       team = true
     }
   }
@@ -262,7 +263,7 @@ pub fn nearby_personal_workspace(m : comma_app_state::AppModel) -> String {
     return active
   }
   for w in all {
-    if w.kind != "team" && w.kind != "guest" {
+    if comma_workspace::workspace_grants(w.kind).preferred_recovery_workspace {
       return w.id
     }
   }

@@ -32,7 +32,7 @@ Special handoffs:
 ## Pools and budgets
 
 Check `proactive.state` for live remaining caps and `next_at` across pools:
-- `ordinary` and `reserve`: external inbox obligations (`reserve` skips spacing and opens when `ordinary` is spent for imminent or irreversible `act` matters).
+- `ordinary` and `reserve`: external inbox obligations (`reserve` spends its own dedicated unspaced pool directly for imminent or irreversible `act` matters without consuming `ordinary` quota).
 - `code`: isolated daily cap without spacing for login/verification codes.
 - `signal`: isolated strict cap with spacing for non-obligation insights; never uses `reserve`.
 - `agent` and `agent_code`: independent high-ceiling pools without spacing for escalated/failed Tasks (`["task", ...]`) and interactive agent cards.

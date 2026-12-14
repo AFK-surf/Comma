@@ -4,7 +4,7 @@ defmodule SalixIM.ConversationSourceProgressTest do
   use SalixStore.QueueCase, queues: [:conversation_log_recovery]
 
   alias SalixAgent.InternalSessionStore.PG, as: SessionPG
-  alias SalixIM.{ConversationPGStore, ConversationParticipantPGStore, ConversationSource}
+  alias SalixIM.{ConversationPGStore, ConversationParticipantPGStore}
   alias SalixStore.{AgentPGStore, ConversationLogRecovery, Ids, Repo, S3}
 
   defmodule WakeOnly do
@@ -159,65 +159,6 @@ defmodule SalixIM.ConversationSourceProgressTest do
     assert :ok = ConversationLogRecovery.complete(member_target)
     assert recovery_count(scope) == 1
     assert :ok = ConversationLogRecovery.complete(candidate(scope))
-    assert recovery_count(scope) == 0
-  end
-
-  test "retiring after an unfinished snapshot cannot skip the original Triage tail action", %{
-    group: group
-  } do
-    worker = agent(group, "worker")
-    session = Ids.new_session_id()
-    part = participant(worker, session)
-    assert {:ok, head} = AgentPGStore.peek(worker["agent_id"])
-    assert {:ok, _} = SessionPG.create(worker["agent_id"], session, head.epoch)
-
-    {scope, _} =
-      conversation(group, [part], %{
-        "kind" => "agent_task",
-        "status" => "active",
-        "task_worker_agent_id" => worker["agent_id"],
-        "source_refs" => %{"triage_investigation" => %{"worker_agent_id" => worker["agent_id"]}}
-      })
-
-    observed = candidate(scope)
-    observer = self()
-    handler = {__MODULE__, make_ref()}
-
-    :telemetry.attach(
-      handler,
-      [:salix_store, :repo, :query],
-      fn _, _, metadata, _ ->
-        if metadata.params == [group, scope.conversation_id] and
-             String.contains?(metadata.query, "LEFT JOIN LATERAL") and
-             Process.get(handler) != true do
-          Process.put(handler, true)
-          send(observer, {:consumers_observed, self()})
-          receive do: (:continue_recovery -> :ok)
-        end
-      end,
-      nil
-    )
-
-    on_exit(fn -> :telemetry.detach(handler) end)
-    recovery = SystemsRuntime.Task.async(fn -> ConversationSource.recover(observed) end)
-    settle_receive({:consumers_observed, reader})
-
-    Repo.query!(
-      "UPDATE salix_sessions SET deleted_at=clock_timestamp() WHERE agent_id=$1 AND session_id=$2",
-      [worker["agent_id"], session]
-    )
-
-    send(reader, :continue_recovery)
-    assert {:ok, :pending} = settled_await(recovery)
-    :telemetry.detach(handler)
-    settle_receive({:source_woken, _, _})
-    assert recovery_count(scope) == 1
-    assert {:ok, %{"status" => "active"}, _} = ConversationPGStore.read(scope)
-    assert [%{retired: true, unfinished: false}] = consumers(observed)
-
-    assert ConversationSource.recover(candidate(scope)) in [:ok, {:ok, :pending}]
-    assert {:ok, %{"status" => "escalated"}, _} = ConversationPGStore.read(scope)
-    assert :ok = ConversationSource.recover(candidate(scope))
     assert recovery_count(scope) == 0
   end
 

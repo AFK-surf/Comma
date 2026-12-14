@@ -24,6 +24,7 @@ defmodule CommaWeb.ProactiveCheck do
   alias CommaWeb.{
     HomeMail,
     ProactiveAttentionSource,
+    ProactiveDirectHome,
     ProactiveMatters,
     ProactiveNotebook,
     ProactiveOtpFastPath,
@@ -176,7 +177,7 @@ defmodule CommaWeb.ProactiveCheck do
         {:ok, outcome} ->
           if outcome != :off do
             schedule_wakeup(profile.id)
-            maybe_enqueue_followup(profile.id)
+            maybe_enqueue_followup(profile.id, check_prep?: outcome == :routed)
           end
 
           Logger.info(
@@ -184,6 +185,11 @@ defmodule CommaWeb.ProactiveCheck do
           )
 
           :ok
+
+        {:error, :mail_operation_pending} = error ->
+          schedule_wakeup(profile.id)
+          Logger.warning("proactive_check failed reason=:mail_operation_pending")
+          job_error_disposition(:mail_operation_pending, attempt, error)
 
         {:error, reason} = error ->
           Logger.warning("proactive_check failed reason=#{inspect(reason, limit: 3)}")
@@ -224,10 +230,13 @@ defmodule CommaWeb.ProactiveCheck do
   end
 
   @doc false
-  def maybe_enqueue_followup(profile_id) when is_binary(profile_id) do
+  def maybe_enqueue_followup(profile_id, opts \\ []) when is_binary(profile_id) do
+    check_prep? = Keyword.get(opts, :check_prep?, false)
+
     if not billing_cooldown_active?(profile_id) and
          not provider_cooldown_active?(profile_id) and
-         MemberSourceItems.unscreened_pending?(profile_id) do
+         (MemberSourceItems.ready_followup_pending?(profile_id) or
+            (check_prep? and CommaWeb.ProactiveMeetingPrep.due?(profile_id))) do
       %{"profile_id" => profile_id}
       |> new(
         schedule_in: 1,
@@ -254,41 +263,86 @@ defmodule CommaWeb.ProactiveCheck do
     owner = profile.user_id
 
     with {:ok, conversation} <- Conversations.get_group_conversation_record(ctx.group_id, home) do
-      routed = MailInteraction.entries(conversation)
-
       watched = watched_keys(ctx, owner)
 
-      {earlier, fresh} =
+      pending_views =
         profile.id
         |> MemberSourceItems.pending(@judged_limit)
         |> Enum.map(&view/1)
-        |> Enum.split_with(&already_routed?(routed, watched, &1))
-
-      # The owner dismissed these from Routine and does not want to hear about them.
-      {dismissed, fresh} =
-        Enum.split_with(
-          fresh,
-          &Comma.Recommendations.dismissed?(
-            profile,
-            &1["sourceId"],
-            &1["url"],
-            Comma.Recommendations.handled_item_version_ms(&1["record"])
-          )
-        )
-
-      settle(earlier, "routed_earlier")
-      settle(dismissed, "dismissed")
-      # The Home Conversation records each spend on this clock.
-      now = SystemsClock.system_time(:millisecond)
-      fresh = batch(fresh, now)
 
       cond do
         not MailInteraction.enabled?(conversation, owner) ->
-          # The owner turned automatic messages off. Nothing is judged or sent.
+          # The owner turned automatic messages off. Do not replay reserved
+          # direct_home commands or enqueue IM fallbacks; keep pending entries
+          # intact for explicit HomeMail recovery and settle remaining items off.
+          routed = MailInteraction.entries(conversation)
+
+          non_pending =
+            Enum.reject(pending_views, fn item ->
+              ref = reference(item)
+              key = MailInteraction.key(item["sourceId"], ref["source_ref"])
+              expected_obs = ref["observation_id"]
+
+              match?(
+                %{
+                  "owner_id" => ^owner,
+                  "message_id" => ^expected_obs,
+                  "pending" => %{"command" => %{"action" => "present", "direct_home" => %{}}}
+                },
+                routed[key]
+              )
+            end)
+
+          {earlier, fresh} =
+            Enum.split_with(non_pending, &already_routed?(routed, watched, &1))
+
+          {dismissed, fresh} =
+            Enum.split_with(
+              fresh,
+              &Comma.Recommendations.dismissed?(
+                profile,
+                &1["sourceId"],
+                &1["url"],
+                Comma.Recommendations.handled_item_version_ms(&1["record"])
+              )
+            )
+
+          settle(earlier, "routed_earlier")
+          settle(dismissed, "dismissed")
+          now = SystemsClock.system_time(:millisecond)
+          fresh = batch(fresh, now)
           if fresh != [], do: settle(fresh, "off")
           {:ok, :off}
 
         true ->
+          {recovered_pending, failed_recoveries, remaining_views, conversation} =
+            recover_pending_direct_home(workspace, ctx, home, owner, conversation, pending_views)
+
+          routed = MailInteraction.entries(conversation)
+
+          {earlier, fresh} =
+            Enum.split_with(remaining_views, &already_routed?(routed, watched, &1))
+
+          # The owner dismissed these from Routine and does not want to hear about them.
+          {dismissed, fresh} =
+            Enum.split_with(
+              fresh,
+              &Comma.Recommendations.dismissed?(
+                profile,
+                &1["sourceId"],
+                &1["url"],
+                Comma.Recommendations.handled_item_version_ms(&1["record"])
+              )
+            )
+
+          failed_earlier_fallbacks =
+            settle_routed_earlier(workspace, home, owner, routed, earlier)
+
+          settle(dismissed, "dismissed")
+          # The Home Conversation records each spend on this clock.
+          now = SystemsClock.system_time(:millisecond)
+          fresh = batch(fresh, now)
+
           {started_cal, fresh} =
             Enum.split_with(fresh, &ProactiveAttentionSource.started_calendar_event?(&1, now))
 
@@ -311,63 +365,250 @@ defmodule CommaWeb.ProactiveCheck do
             )
           end
 
+          {recovered_prep, failed_prep_recoveries, prep_items, conversation} =
+            recover_pending_direct_home(workspace, ctx, home, owner, conversation, prep_items)
+
+          routed_after_prep = MailInteraction.entries(conversation)
+
+          {earlier_prep, prep_items} =
+            Enum.split_with(prep_items, &already_routed?(routed_after_prep, watched, &1))
+
+          failed_prep_fallbacks =
+            settle_routed_earlier(workspace, home, owner, routed_after_prep, earlier_prep)
+
+          all_recovered = recovered_pending ++ recovered_prep
+
+          all_recovery_errors =
+            failed_recoveries ++
+              failed_earlier_fallbacks ++ failed_prep_recoveries ++ failed_prep_fallbacks
+
           {prep_items, prep_deferred?} = gate_prep_budget(conversation, owner, prep_items, now)
 
-          cond do
-            fresh == [] and prep_items == [] and prep_deferred? ->
-              {:ok, :deferred}
+          {fresh, budget_deferred?} =
+            prune_budget_deferred(conversation, owner, fresh, now)
 
-            fresh == [] and prep_items == [] ->
-              {:ok, :idle}
+          consume_result =
+            cond do
+              fresh == [] and prep_items == [] and (prep_deferred? or budget_deferred?) ->
+                {:ok, :deferred}
 
-            true ->
-              # A mail's attachments are read before its first judgment: the text
-              # often only points to them ("details in the attached file").
-              fresh = Enum.map(fresh, &with_attachments(ctx, &1))
+              fresh == [] and prep_items == [] ->
+                {:ok, :idle}
 
-              matters =
-                (fresh
-                 |> CommaWeb.ProactiveMatters.group()
-                 |> SalixStore.ProactiveKernel.coalesce_bursts()) ++ prep_items
+              true ->
+                # A mail's attachments are read before its first judgment: the text
+                # often only points to them ("details in the attached file").
+                fresh = Enum.map(fresh, &with_attachments(ctx, &1))
 
-              {remaining, fast_outcomes, conversation} =
-                route_otp_fast_pass(
-                  workspace,
-                  ctx,
-                  home,
-                  profile,
-                  conversation,
-                  matters,
-                  now
-                )
+                matters =
+                  (fresh
+                   |> CommaWeb.ProactiveMatters.group()
+                   |> SalixStore.ProactiveKernel.coalesce_bursts()) ++ prep_items
 
-              case Enum.find(fast_outcomes, &(elem(&1, 0) != :ok)) do
-                nil when remaining == [] ->
-                  {:ok, summary(fast_outcomes, [])}
+                {remaining, fast_outcomes, conversation, otp_routed} =
+                  route_otp_fast_pass(
+                    workspace,
+                    ctx,
+                    home,
+                    profile,
+                    conversation,
+                    matters,
+                    now
+                  )
 
-                nil ->
-                  case screen_and_route(
-                         workspace,
-                         ctx,
-                         home,
-                         profile,
-                         conversation,
-                         remaining,
-                         now
-                       ) do
-                    {:ok, rest_outcome} ->
-                      {:ok, merge_outcomes(summary(fast_outcomes, []), rest_outcome)}
+                remaining_handoffs = max(@handoffs_per_check - otp_routed, 0)
 
-                    error ->
-                      error
-                  end
+                case Enum.find(fast_outcomes, &fatal_dispose_error?/1) do
+                  nil when remaining == [] or remaining_handoffs == 0 ->
+                    finalize_dispose_outcomes(fast_outcomes, [])
 
-                error ->
-                  error
-              end
-          end
+                  nil ->
+                    case screen_and_route(
+                           workspace,
+                           ctx,
+                           home,
+                           profile,
+                           conversation,
+                           remaining,
+                           now,
+                           remaining_handoffs
+                         ) do
+                      {:ok, rest_outcome} ->
+                        if Enum.any?(
+                             fast_outcomes,
+                             &match?({:error, :mail_operation_pending}, &1)
+                           ) do
+                          {:error, :mail_operation_pending}
+                        else
+                          {:ok, merge_outcomes(summary(fast_outcomes, []), rest_outcome)}
+                        end
+
+                      error ->
+                        error
+                    end
+
+                  error ->
+                    error
+                end
+            end
+
+          finalize_consume_result(consume_result, all_recovered, all_recovery_errors)
       end
     end
+  end
+
+  defp finalize_consume_result({:error, _} = error, _recovered, _recovery_errors), do: error
+
+  defp finalize_consume_result({:ok, _outcome}, _recovered, [first_error | _rest]),
+    do: {:error, {:direct_home_recovery_failed, first_error}}
+
+  defp finalize_consume_result({:ok, outcome}, [_ | _], []),
+    do: {:ok, merge_outcomes(:routed, outcome)}
+
+  defp finalize_consume_result(result, [], []), do: result
+
+  defp recover_pending_direct_home(_workspace, _ctx, _home, _owner, conversation, []),
+    do: {[], [], [], conversation}
+
+  defp recover_pending_direct_home(workspace, ctx, home, owner, conversation, views) do
+    routed = MailInteraction.entries(conversation)
+
+    {recovered_rev, failed_rev, remaining_rev, any_committed?} =
+      Enum.reduce(views, {[], [], [], false}, fn item, {rec, failed, rem, changed?} ->
+        ref = reference(item)
+        expected_obs = ref["observation_id"]
+        key = MailInteraction.key(item["sourceId"], ref["source_ref"])
+        entry = routed[key]
+
+        case entry do
+          %{
+            "owner_id" => ^owner,
+            "message_id" => ^expected_obs,
+            "pending" => %{"command" => %{"action" => "present", "direct_home" => %{}} = cmd}
+          } ->
+            case ConversationServer.mail_interaction(ctx.group_id, home, owner, ctx.agent_id, cmd) do
+              {:ok, committed} ->
+                dedup_req_id =
+                  case committed["home_message_id"] do
+                    id when is_binary(id) and id != "" -> "direct:" <> id
+                    _ -> cmd["request_id"]
+                  end
+
+                fallback_res =
+                  if is_binary(dedup_req_id) and dedup_req_id != "" do
+                    ProactiveDirectHome.enqueue_unread_fallback(
+                      workspace,
+                      owner,
+                      home,
+                      key,
+                      committed,
+                      dedup_req_id,
+                      Comma.Accounts.present?(owner)
+                    )
+                  else
+                    :skipped
+                  end
+
+                case fallback_res do
+                  {:error, reason} ->
+                    Logger.warning(
+                      "proactive_check pending_direct_fallback_enqueue_failed key=#{key} reason=#{inspect(reason)}"
+                    )
+
+                    {rec, [{key, {:unread_fallback_enqueue_failed, reason}} | failed], rem, true}
+
+                  _ ->
+                    settle([item], "routed", committed["urgency"], committed["assessment"],
+                      pool: committed["pool"],
+                      decision: get_in(committed, ["decision", "decision"]),
+                      reason: get_in(committed, ["decision", "reason"])
+                    )
+
+                    {[item | rec], failed, rem, true}
+                end
+
+              {:error, reason} ->
+                Logger.warning(
+                  "proactive_check pending_direct_replay_failed key=#{key} reason=#{inspect(reason)}"
+                )
+
+                {rec, [{key, reason} | failed], rem, changed?}
+
+              other ->
+                Logger.warning(
+                  "proactive_check pending_direct_replay_failed key=#{key} reason=#{inspect(other)}"
+                )
+
+                {rec, [{key, other} | failed], rem, changed?}
+            end
+
+          _ ->
+            {rec, failed, [item | rem], changed?}
+        end
+      end)
+
+    refreshed_conv =
+      if any_committed? do
+        case Conversations.get_group_conversation_record(ctx.group_id, home) do
+          {:ok, %{} = refreshed} -> refreshed
+          _ -> conversation
+        end
+      else
+        conversation
+      end
+
+    {
+      Enum.reverse(recovered_rev),
+      Enum.reverse(failed_rev),
+      Enum.reverse(remaining_rev),
+      refreshed_conv
+    }
+  end
+
+  defp settle_routed_earlier(_workspace, _home, _owner, _routed, []), do: []
+
+  defp settle_routed_earlier(workspace, home, owner, routed, earlier) do
+    {to_settle_rev, failed_rev} =
+      Enum.reduce(earlier, {[], []}, fn item, {ok_acc, err_acc} ->
+        ref = reference(item)
+        expected_obs = ref["observation_id"]
+        key = MailInteraction.key(item["sourceId"], ref["source_ref"])
+        entry = routed[key]
+
+        case entry do
+          %{
+            "owner_id" => ^owner,
+            "message_id" => ^expected_obs,
+            "home_message_id" => home_msg_id
+          }
+          when is_binary(home_msg_id) and home_msg_id != "" ->
+            case ProactiveDirectHome.enqueue_unread_fallback(
+                   workspace,
+                   owner,
+                   home,
+                   key,
+                   entry,
+                   "direct:" <> home_msg_id,
+                   Comma.Accounts.present?(owner)
+                 ) do
+              {:error, reason} ->
+                Logger.warning(
+                  "proactive_check routed_earlier_fallback_enqueue_failed key=#{key} reason=#{inspect(reason)}"
+                )
+
+                {ok_acc, [{key, {:unread_fallback_enqueue_failed, reason}} | err_acc]}
+
+              _ ->
+                {[item | ok_acc], err_acc}
+            end
+
+          _ ->
+            {[item | ok_acc], err_acc}
+        end
+      end)
+
+    settle(Enum.reverse(to_settle_rev), "routed_earlier")
+    Enum.reverse(failed_rev)
   end
 
   defp route_otp_fast_pass(workspace, ctx, home, profile, conversation, matters, now) do
@@ -386,23 +627,76 @@ defmodule CommaWeb.ProactiveCheck do
       )
 
     if fast_hits == [] do
-      {matters, [], conversation}
+      {matters, [], conversation, 0}
     else
-      {to_deliver, overflow} = Enum.split(fast_hits, @handoffs_per_check)
+      {outcomes_rev, final_conv, routed_count, overflow} =
+        dispatch_otp_hits(
+          fast_hits,
+          workspace,
+          ctx,
+          home,
+          profile,
+          conversation,
+          now,
+          [],
+          0
+        )
 
-      {outcomes, final_conv} =
-        Enum.map_reduce(to_deliver, conversation, fn {_matter, {:fast_pass, item, message}},
-                                                     conv ->
-          result =
-            dispose(workspace, ctx, home, profile, conv, item, message, now, :free)
+      remaining = Enum.map(overflow, &elem(&1, 0)) ++ escalates
+      {remaining, Enum.reverse(outcomes_rev), final_conv, routed_count}
+    end
+  end
 
-          Logger.info("proactive_check otp_fastpass outcome=#{inspect(elem(result, 1))}")
+  defp dispatch_otp_hits(
+         [],
+         _workspace,
+         _ctx,
+         _home,
+         _profile,
+         conv,
+         _now,
+         acc,
+         routed_count
+       ),
+       do: {acc, conv, routed_count, []}
 
-          next_conv =
-            case {result, ctx} do
-              {{:ok, :routed}, %{group_id: group_id}} when is_binary(group_id) ->
+  defp dispatch_otp_hits(
+         hits,
+         _workspace,
+         _ctx,
+         _home,
+         _profile,
+         conv,
+         _now,
+         acc,
+         routed_count
+       )
+       when routed_count >= @handoffs_per_check,
+       do: {acc, conv, routed_count, hits}
+
+  defp dispatch_otp_hits(
+         [{_matter, {:fast_pass, item, message}} | rest],
+         workspace,
+         ctx,
+         home,
+         profile,
+         conv,
+         now,
+         acc,
+         routed_count
+       ) do
+    result = dispose(workspace, ctx, home, profile, conv, item, message, now, :free)
+
+    Logger.info("proactive_check otp_fastpass outcome=#{inspect(elem(result, 1))}")
+
+    {next_conv, next_routed} =
+      case result do
+        {:ok, :routed} ->
+          refreshed =
+            case ctx do
+              %{group_id: group_id} when is_binary(group_id) ->
                 case Conversations.get_group_conversation_record(group_id, home) do
-                  {:ok, %{} = refreshed} -> refreshed
+                  {:ok, %{} = refreshed_conv} -> refreshed_conv
                   _ -> conv
                 end
 
@@ -410,11 +704,44 @@ defmodule CommaWeb.ProactiveCheck do
                 conv
             end
 
-          {result, next_conv}
-        end)
+          {refreshed, routed_count + 1}
 
-      remaining = Enum.map(overflow, &elem(&1, 0)) ++ escalates
-      {remaining, outcomes, final_conv}
+        _ ->
+          {conv, routed_count}
+      end
+
+    next_acc = [result | acc]
+
+    if fatal_dispose_error?(result) do
+      {next_acc, next_conv, next_routed, rest}
+    else
+      dispatch_otp_hits(
+        rest,
+        workspace,
+        ctx,
+        home,
+        profile,
+        next_conv,
+        now,
+        next_acc,
+        next_routed
+      )
+    end
+  end
+
+  defp fatal_dispose_error?({:error, reason}), do: reason != :mail_operation_pending
+  defp fatal_dispose_error?(_), do: false
+
+  defp finalize_dispose_outcomes(outcomes, screened) do
+    case Enum.find(outcomes, &fatal_dispose_error?/1) do
+      nil ->
+        case Enum.find(outcomes, &match?({:error, :mail_operation_pending}, &1)) do
+          nil -> {:ok, summary(outcomes, screened)}
+          pending -> pending
+        end
+
+      fatal ->
+        fatal
     end
   end
 
@@ -429,15 +756,21 @@ defmodule CommaWeb.ProactiveCheck do
     end
   end
 
-  defp screen_and_route(workspace, ctx, home, profile, conversation, matters, now) do
+  defp screen_and_route(
+         workspace,
+         ctx,
+         home,
+         profile,
+         conversation,
+         matters,
+         now,
+         handoff_limit
+       ) do
     at = DateTime.from_unix!(now, :millisecond)
 
     with {:ok, model} <- RecommendationRuntime.model(workspace["router_agent_id"]),
-         {:ok, history} <-
-           Conversations.list_group_conversation_messages(ctx.group_id, home,
-             tail: 12,
-             limit: 12
-           ) do
+         {:ok, history, snapshot_tail_seq} <-
+           ProactiveDirectHome.snapshot_history(ctx.group_id, home) do
       owner_ctx = ProactiveOwnerContext.load(workspace, ctx, home, profile, conversation, at)
       abort = :atomics.new(1, signed: false)
       pipeline_ctx = ProactiveOwnerContext.to_pipeline_ctx(owner_ctx, history)
@@ -482,7 +815,9 @@ defmodule CommaWeb.ProactiveCheck do
       {screened, _meta} =
         CommaWeb.ProactiveCheck.Pipeline.screen_batch(matters, pipeline_ctx, ports)
 
-      route_screened(workspace, ctx, home, profile, conversation, screened, now)
+      route_screened(workspace, ctx, home, profile, conversation, screened, now, handoff_limit,
+        snapshot_tail_seq: snapshot_tail_seq
+      )
     end
   end
 
@@ -1028,13 +1363,24 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp slice_utf8(text, max_bytes), do: Comma.ProactiveText.slice_utf8(text, max_bytes)
 
-  # Settles each screened matter by its decision and hands over at most
-  # #{@handoffs_per_check} `interrupt` or `ask` matters, earliest due first.
-  # The others the screening would hand over stay pending for the next check.
-  # A failure the model could not finish counts on its matter alone; any
-  # other error (billing) leaves every item pending.
+  # Settles each screened matter by its decision and hands over up to
+  # `handoff_limit` (sharing #{@handoffs_per_check} per check with OTP
+  # fast-pass) `interrupt`, `ask`, or `signal` matters, ordered by pool
+  # priority, earliest due time, then oldest arrival. Matters beyond the limit
+  # stay pending for the follow-up check. A single-item `:mail_operation_pending`
+  # conflict retries later without blocking healthy sibling matters.
   @doc false
-  def route_screened(workspace, ctx, home, profile, conversation, screened, now) do
+  def route_screened(
+        workspace,
+        ctx,
+        home,
+        profile,
+        conversation,
+        screened,
+        now,
+        handoff_limit \\ @handoffs_per_check,
+        opts \\ []
+      ) do
     any_provider_succeeded? = Enum.any?(screened, &provider_succeeded?/1)
     fatal = select_batch_fatal(screened, any_provider_succeeded?)
 
@@ -1055,10 +1401,26 @@ defmodule CommaWeb.ProactiveCheck do
             settle_screened(ctx, home, profile, conversation, matter, result, now)
           end)
 
+        # Refresh Home conversation after settling batch items so same-batch
+        # `resolved` -> `handled`/`close_advice` transitions are visible to Gate 3.
+        conversation =
+          case ctx do
+            %{group_id: group_id} when is_binary(group_id) ->
+              case Conversations.get_group_conversation_record(group_id, home) do
+                {:ok, %{} = refreshed} -> refreshed
+                _ -> conversation
+              end
+
+            _ ->
+              conversation
+          end
+
+        now_dt = DateTime.from_unix!(now, :millisecond)
+
         {deduped_handoffs, duplicate_handoffs} =
           handoffs
           |> Enum.sort_by(fn {item, _message} ->
-            {handoff_deadline_ms(item), arrived(item)}
+            {handoff_pool_rank(pool_for(item, now_dt)), handoff_deadline_ms(item), arrived(item)}
           end)
           |> dedupe_cross_mailbox_handoffs()
 
@@ -1068,16 +1430,15 @@ defmodule CommaWeb.ProactiveCheck do
           )
         end)
 
-        {now_batch, _later} = Enum.split(deduped_handoffs, @handoffs_per_check)
-
         meeting_busy =
-          if now_batch == [],
+          if deduped_handoffs == [],
             do: :free,
             else:
               SalixStore.ProactiveKernel.active_meeting_end_ms(calendar_events(profile.id), now)
 
-        {outcomes, _latest_conv} =
-          Enum.map_reduce(now_batch, conversation, fn {item, message}, conv ->
+        {outcomes_rev, _latest_conv, _routed_count} =
+          Enum.reduce_while(deduped_handoffs, {[], conversation, 0}, fn {item, message},
+                                                                        {acc, conv, routed_count} ->
             result =
               dispose(
                 workspace,
@@ -1088,7 +1449,8 @@ defmodule CommaWeb.ProactiveCheck do
                 item,
                 message,
                 now,
-                meeting_busy
+                meeting_busy,
+                opts
               )
 
             Logger.info(
@@ -1096,25 +1458,43 @@ defmodule CommaWeb.ProactiveCheck do
                 "outcome=#{inspect(elem(result, 1))}"
             )
 
-            next_conv =
-              case {result, ctx} do
-                {{:ok, :routed}, %{group_id: group_id}} when is_binary(group_id) ->
-                  case Conversations.get_group_conversation_record(group_id, home) do
-                    {:ok, %{} = refreshed} -> refreshed
-                    _ -> conv
-                  end
+            {next_conv, next_routed} =
+              case result do
+                {:ok, :routed} ->
+                  refreshed_conv =
+                    case ctx do
+                      %{group_id: group_id} when is_binary(group_id) ->
+                        case Conversations.get_group_conversation_record(group_id, home) do
+                          {:ok, %{} = refreshed} -> refreshed
+                          _ -> conv
+                        end
+
+                      _ ->
+                        conv
+                    end
+
+                  {refreshed_conv, routed_count + 1}
 
                 _ ->
-                  conv
+                  {conv, routed_count}
               end
 
-            {result, next_conv}
+            next_acc = [result | acc]
+
+            cond do
+              fatal_dispose_error?(result) ->
+                {:halt, {next_acc, next_conv, next_routed}}
+
+              next_routed >= handoff_limit ->
+                {:halt, {next_acc, next_conv, next_routed}}
+
+              true ->
+                {:cont, {next_acc, next_conv, next_routed}}
+            end
           end)
 
-        case Enum.find(outcomes, &(elem(&1, 0) != :ok)) do
-          nil -> {:ok, summary(outcomes, screened)}
-          error -> error
-        end
+        outcomes = Enum.reverse(outcomes_rev)
+        finalize_dispose_outcomes(outcomes, screened)
     end
   end
 
@@ -1125,7 +1505,251 @@ defmodule CommaWeb.ProactiveCheck do
         do: event
   end
 
+  @handoff_pool_ranks %{
+    "code" => 0,
+    "reserve" => 1,
+    "prep" => 2,
+    "ordinary" => 3,
+    "signal" => 4
+  }
+
+  defp handoff_pool_rank(pool), do: Map.get(@handoff_pool_ranks, pool, 3)
+
   defp handoff_deadline_ms(item), do: due_ms(item) || item["prep_start_ms"] || :infinity
+
+  @budget_prune_reasons ~w(notification_budget handoff_budget budgets in_meeting quiet_hours screen_cap)
+  @spaced_wakeup_pools ~w(ordinary signal)
+  @spaced_wakeup_screen_cap 2
+  @spaced_wakeup_overflow_ms 60_000
+
+  @doc false
+  def prune_budget_deferred(
+        conversation,
+        owner,
+        fresh,
+        now_ms,
+        redefer_fn \\ &MemberSourceItems.redefer_if_unchanged/3
+      )
+
+  def prune_budget_deferred(_conversation, _owner, [], _now_ms, _redefer_fn), do: {[], false}
+
+  def prune_budget_deferred(conversation, owner, fresh, now_ms, redefer_fn) do
+    recheck_limit = MemberSourceItems.rechecks()
+    matters = CommaWeb.ProactiveMatters.group(fresh)
+
+    {kept_matters, spaced_candidates, closed_deferred?} =
+      Enum.reduce(matters, {[], %{}, false}, fn matter, {kept, spaced, any_deferred?} ->
+        case prunable_deferred_pool(matter, now_ms, recheck_limit) do
+          nil ->
+            {[matter | kept], spaced, any_deferred?}
+
+          effective_pool ->
+            handoff =
+              MailInteraction.pool_budget(conversation, owner, effective_pool, :handoff, now_ms)
+
+            notify =
+              MailInteraction.pool_budget(
+                conversation,
+                owner,
+                effective_pool,
+                :notification,
+                now_ms,
+                include_inflight: true
+              )
+
+            case {handoff, notify} do
+              {{:open, _}, {:open, _}} when effective_pool in @spaced_wakeup_pools ->
+                {kept, Map.update(spaced, effective_pool, [matter], &[matter | &1]),
+                 any_deferred?}
+
+              {{:open, _}, {:open, _}} ->
+                {[matter | kept], spaced, any_deferred?}
+
+              _ ->
+                {reason, opens} =
+                  case {handoff, notify} do
+                    {{:closed, a}, {:closed, b}} -> {"budgets", max(a, b)}
+                    {{:closed, a}, _} -> {"handoff_budget", a}
+                    {_, {:closed, b}} -> {"notification_budget", b}
+                  end
+
+                redefer_pruned_matter(matter, effective_pool, reason, opens, now_ms, redefer_fn)
+                {kept, spaced, true}
+            end
+        end
+      end)
+
+    {kept_from_spaced, overflow_deferred?} =
+      Enum.reduce(spaced_candidates, {[], false}, fn {pool, pool_matters}, {acc, any_deferred?} ->
+        {selected, overflow} =
+          pool_matters
+          |> Enum.sort_by(fn matter ->
+            {matter_stored_due_ms(matter) || :infinity, arrived(matter)}
+          end)
+          |> Enum.split(@spaced_wakeup_screen_cap)
+
+        Enum.each(overflow, fn matter ->
+          redefer_pruned_matter(
+            matter,
+            pool,
+            "screen_cap",
+            now_ms + @spaced_wakeup_overflow_ms,
+            now_ms,
+            redefer_fn
+          )
+        end)
+
+        {Enum.reverse(selected) ++ acc, any_deferred? or overflow != []}
+      end)
+
+    kept_fresh =
+      (Enum.reverse(kept_matters) ++ Enum.reverse(kept_from_spaced))
+      |> CommaWeb.ProactiveMatters.items()
+
+    {kept_fresh, closed_deferred? or overflow_deferred?}
+  end
+
+  defp prunable_deferred_pool(matter, now_ms, recheck_limit) do
+    members = CommaWeb.ProactiveMatters.items([matter])
+
+    if members != [] and Enum.all?(members, &prunable_deferred_item?(&1, now_ms, recheck_limit)) do
+      stored_effective_pool(members, now_ms)
+    else
+      nil
+    end
+  end
+
+  defp prunable_deferred_item?(
+         %{
+           "record" => %MemberSourceItem{attention: %{} = att, changed_at: %DateTime{} = changed}
+         },
+         now_ms,
+         recheck_limit
+       ) do
+    att["outcome"] == "deferred" and
+      att["reason"] in @budget_prune_reasons and
+      (is_nil(att["due_at"]) or (is_integer(att["due_at"]) and att["due_at"] > now_ms)) and
+      (att["rechecks"] || 0) < recheck_limit and
+      is_integer(att["at"]) and
+      DateTime.to_unix(changed, :millisecond) <= att["at"]
+  end
+
+  defp prunable_deferred_item?(_item, _now_ms, _recheck_limit), do: false
+
+  defp stored_effective_pool(members, now_ms) do
+    pools = Enum.map(members, &member_effective_pool(&1, now_ms))
+
+    if Enum.any?(pools, &is_nil/1) do
+      nil
+    else
+      case Enum.uniq(pools) do
+        [single] ->
+          single
+
+        unique ->
+          if Enum.all?(unique, &(&1 in ["ordinary", "reserve"])),
+            do: "reserve",
+            else: nil
+      end
+    end
+  end
+
+  defp member_effective_pool(
+         %{"record" => %MemberSourceItem{attention: %{} = att}} = item,
+         now_ms
+       ) do
+    pool = att["pool"] || "ordinary"
+
+    cond do
+      pool in ["code", "prep"] ->
+        nil
+
+      pool in ["ordinary", "reserve"] ->
+        if is_map(att["assessment"]) do
+          full = stored_full_assessment(att)
+
+          if not junk_matter?(item) and
+               not ProactiveAttentionSource.promotion_rescue?(item) and
+               not ProactiveAttentionSource.started_calendar_event?(item, now_ms) and
+               MailInteraction.reserve_eligible?(full, now_ms) do
+            "reserve"
+          else
+            "ordinary"
+          end
+        else
+          nil
+        end
+
+      true ->
+        pool
+    end
+  end
+
+  defp stored_full_assessment(att) when is_map(att) do
+    assessment = if is_map(att["assessment"]), do: att["assessment"], else: %{}
+    if is_binary(att["role"]), do: Map.put(assessment, "role", att["role"]), else: assessment
+  end
+
+  defp matter_stored_due_ms(matter) do
+    matter
+    |> List.wrap()
+    |> CommaWeb.ProactiveMatters.items()
+    |> Enum.reduce(nil, fn
+      %{"record" => %MemberSourceItem{attention: %{} = att}}, acc ->
+        case stored_due_ms(att) do
+          ms when is_integer(ms) -> if is_nil(acc), do: ms, else: min(acc, ms)
+          _ -> acc
+        end
+
+      _other, acc ->
+        acc
+    end)
+  end
+
+  defp stored_due_ms(att) when is_map(att) do
+    case DateTime.from_iso8601(get_in(att, ["assessment", "due"]) || "") do
+      {:ok, dt, _offset} -> DateTime.to_unix(dt, :millisecond)
+      _ -> nil
+    end
+  end
+
+  defp redefer_pruned_matter(matter, effective_pool, reason, opens_at, now_ms, redefer_fn) do
+    members = CommaWeb.ProactiveMatters.items([matter])
+
+    fallback_att =
+      Enum.find_value(members, fn
+        %{"record" => %MemberSourceItem{attention: %{"assessment" => %{}} = att}} -> att
+        _ -> nil
+      end) ||
+        case members do
+          [%{"record" => %MemberSourceItem{attention: %{} = att}} | _] -> att
+          _ -> %{}
+        end
+
+    Enum.each(members, fn %{"record" => %MemberSourceItem{attention: %{} = att} = record} ->
+      member_ref = if is_map(att["assessment"]), do: att, else: fallback_att
+      full_assessment = stored_full_assessment(member_ref)
+
+      %{next_at: next_at} =
+        SalixStore.ProactiveKernel.schedule_deferral(
+          %{
+            opens_at: opens_at,
+            busy_until_ms: nil,
+            role: member_ref["role"],
+            due_ms: stored_due_ms(member_ref),
+            reserve_window_at: MailInteraction.reserve_window_at(full_assessment, now_ms)
+          },
+          now_ms
+        )
+
+      redefer_fn.(record, att["at"], %{
+        "at" => now_ms,
+        "reason" => reason,
+        "pool" => effective_pool,
+        "next_at" => next_at
+      })
+    end)
+  end
 
   defp gate_prep_budget(_conversation, _owner, [], _now_ms), do: {[], false}
 
@@ -1545,24 +2169,19 @@ defmodule CommaWeb.ProactiveCheck do
   end
 
   defp lookup_home_message_text(group_id, home, message_id) do
-    case Conversations.list_group_conversation_messages(group_id, home, tail: 30, limit: 30) do
-      {:ok, messages} when is_list(messages) ->
-        case Enum.find(messages, &(&1["id"] == message_id or &1["message_id"] == message_id)) do
-          %{"content" => blocks} when is_list(blocks) ->
-            blocks
-            |> Enum.flat_map(fn
-              %{"type" => "text", "text" => text} when is_binary(text) -> [String.trim(text)]
-              _ -> []
-            end)
-            |> Enum.reject(&(&1 == ""))
-            |> Enum.join("\n\n")
-            |> case do
-              "" -> nil
-              text -> text
-            end
-
-          _ ->
-            nil
+    case Conversations.get_group_conversation_message(group_id, home, message_id) do
+      {:ok, %{"content" => blocks}} when is_list(blocks) ->
+        blocks
+        |> Enum.reject(&SalixIM.ConversationQuestion.fallback?/1)
+        |> Enum.flat_map(fn
+          %{"type" => "text", "text" => text} when is_binary(text) -> [String.trim(text)]
+          _ -> []
+        end)
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.join("\n\n")
+        |> case do
+          "" -> nil
+          text -> text
         end
 
       _ ->
@@ -1789,10 +2408,12 @@ defmodule CommaWeb.ProactiveCheck do
   defp failed(items, reason) do
     now = SystemsClock.system_time(:millisecond)
 
-    records =
+    {synth, records} =
       items
       |> ProactiveMatters.items()
-      |> Enum.reject(&synthetic?/1)
+      |> Enum.split_with(&synthetic?/1)
+
+    defer_synthetic_retry(synth, now)
 
     single_item? = length(records) == 1
 
@@ -1801,6 +2422,25 @@ defmodule CommaWeb.ProactiveCheck do
         [item["record"]],
         next_failure_attention(item["record"].attention, reason, single_item?, now)
       )
+    end)
+  end
+
+  @prep_retry_backoff_ms 180_000
+
+  defp defer_synthetic_retry(items, now_ms) do
+    Enum.each(items, fn
+      %{"meeting_prep" => true} = item ->
+        next_at = now_ms + @prep_retry_backoff_ms
+        prep_cutoff = prep_window_cutoff(item)
+
+        if is_integer(prep_cutoff) and next_at > prep_cutoff do
+          CommaWeb.ProactiveMeetingPrep.mark_checked(item, now_ms)
+        else
+          CommaWeb.ProactiveMeetingPrep.mark_deferred(item, next_at, now_ms)
+        end
+
+      _other ->
+        :ok
     end)
   end
 
@@ -1863,15 +2503,14 @@ defmodule CommaWeb.ProactiveCheck do
          item,
          message,
          now_ms,
-         meeting_busy
+         meeting_busy,
+         opts \\ []
        ) do
     owner = profile.user_id
     now = DateTime.from_unix!(now_ms, :millisecond)
     key = item_key(item)
 
     pool = pool_for(item, now)
-
-    reserve = pool == "reserve"
     item = Map.put(item, "pool", pool)
 
     busy_until_ms =
@@ -1927,13 +2566,10 @@ defmodule CommaWeb.ProactiveCheck do
         )
 
       true ->
-        effective_pool = if pool == "ordinary" and reserve, do: "reserve", else: pool
-
-        handoff =
-          MailInteraction.pool_budget(conversation, owner, effective_pool, :handoff, now_ms)
+        handoff = MailInteraction.pool_budget(conversation, owner, pool, :handoff, now_ms)
 
         notify =
-          MailInteraction.pool_budget(conversation, owner, effective_pool, :notification, now_ms,
+          MailInteraction.pool_budget(conversation, owner, pool, :notification, now_ms,
             include_inflight: true,
             exclude_key: key
           )
@@ -1951,7 +2587,8 @@ defmodule CommaWeb.ProactiveCheck do
               item,
               message,
               now_ms,
-              busy_until_ms
+              busy_until_ms,
+              opts
             )
 
           {{:open, _}, {:open, _}, busy_ms} when is_integer(busy_ms) ->
@@ -2047,7 +2684,8 @@ defmodule CommaWeb.ProactiveCheck do
          item,
          message,
          now_ms,
-         busy_until_ms
+         busy_until_ms,
+         opts
        ) do
     # The judgment read the item before a model call. It is routed only if it
     # still waits unchanged: revocation, a source turned off or a newer
@@ -2100,17 +2738,44 @@ defmodule CommaWeb.ProactiveCheck do
         end
       end
 
+    app_active? = if(direct_code?, do: false, else: Comma.Accounts.present?(profile.user_id))
+
     evidence =
       if direct_code? do
         evidence
       else
         Map.put(evidence, "delivery", %{
-          "app_active" => Comma.Accounts.present?(profile.user_id),
+          "app_active" => app_active?,
           "personal_targets" =>
             CommaWeb.ProactiveDelivery.personal_targets(workspace, profile.user_id),
           "notebook" => CommaWeb.ProactiveNotebook.locate(workspace, profile.user_id)
         })
       end
+
+    key = item_key(item)
+    current = MailInteraction.entries(conversation)[key]
+    item_continues = continues(item, key)
+    snapshot_tail_seq = Keyword.get(opts, :snapshot_tail_seq)
+
+    delivery_mode =
+      ProactiveDirectHome.delivery_mode(%{
+        direct_code?: direct_code?,
+        item: item,
+        message: message,
+        evidence: evidence,
+        conversation: conversation,
+        current: current,
+        continues: item_continues,
+        group_id: ctx.group_id,
+        home: home,
+        snapshot_tail_seq: snapshot_tail_seq
+      })
+
+    route_opts = [
+      delivery_mode: delivery_mode,
+      profile: profile,
+      snapshot_tail_seq: snapshot_tail_seq
+    ]
 
     _ = CommaWeb.ProactiveUnreadFallback.ensure_read_baseline(workspace)
 
@@ -2118,21 +2783,53 @@ defmodule CommaWeb.ProactiveCheck do
       case item do
         %{"meeting_prep" => true, "record" => %MemberSourceItem{} = record} ->
           MemberSourceItems.while_current(record, fn ->
-            route(ctx, home, profile.user_id, conversation, item, message, evidence)
+            route(ctx, home, profile.user_id, conversation, item, message, evidence, route_opts)
           end)
 
         %{"meeting_prep" => true} ->
-          route(ctx, home, profile.user_id, conversation, item, message, evidence)
+          route(ctx, home, profile.user_id, conversation, item, message, evidence, route_opts)
 
         _ ->
           MemberSourceItems.while_pending(item["record"], fn ->
-            route(ctx, home, profile.user_id, conversation, item, message, evidence,
-              direct_code?: direct_code?
-            )
+            route(ctx, home, profile.user_id, conversation, item, message, evidence, route_opts)
           end)
       end
 
     case routed do
+      {:ok, %{mode: mode, entry: committed, key: routed_key, request_id: routed_request_id}} ->
+        fallback_result =
+          if mode == :direct do
+            ProactiveDirectHome.enqueue_unread_fallback(
+              workspace,
+              profile.user_id,
+              home,
+              routed_key,
+              committed,
+              routed_request_id,
+              app_active?
+            )
+          else
+            :skipped
+          end
+
+        case fallback_result do
+          {:error, reason} ->
+            Logger.warning(
+              "proactive_check direct_unread_fallback_enqueue_failed pool=#{item["pool"]} reason=#{inspect(reason)}"
+            )
+
+            {:error, {:unread_fallback_enqueue_failed, reason}}
+
+          _ ->
+            settle([item], "routed", item["urgency"], item["assessment"],
+              pool: item["pool"],
+              decision: item["decision"],
+              reason: item["reason"]
+            )
+
+            {:ok, :routed}
+        end
+
       {:ok, _} ->
         settle([item], "routed", item["urgency"], item["assessment"],
           pool: item["pool"],
@@ -2197,7 +2894,7 @@ defmodule CommaWeb.ProactiveCheck do
   end
 
   defp budget_reopen_after_race(ctx, home, owner, pool, budget_kind, key, now_ms) do
-    fallback = now_ms + 30 * 60 * 1000
+    fallback = now_ms + 10 * 60 * 1000
 
     with {:ok, fresh_conv} <- Conversations.get_group_conversation_record(ctx.group_id, home) do
       status =
@@ -2868,10 +3565,14 @@ defmodule CommaWeb.ProactiveCheck do
   defp retry(items) do
     now = SystemsClock.system_time(:millisecond)
 
-    items
-    |> ProactiveMatters.items()
-    |> Enum.reject(&synthetic?/1)
-    |> Enum.each(fn item ->
+    {synth, records} =
+      items
+      |> ProactiveMatters.items()
+      |> Enum.split_with(&synthetic?/1)
+
+    defer_synthetic_retry(synth, now)
+
+    Enum.each(records, fn item ->
       next_att = next_retry_attention(item["record"].attention, now)
 
       if next_att["outcome"] == "invalid" do
@@ -2990,15 +3691,17 @@ defmodule CommaWeb.ProactiveCheck do
     {kept_fresh, kept_prep, covered_by_prep}
   end
 
-  defp already_routed?(routed, watched, item) do
+  @doc false
+  def already_routed?(routed, watched, item) do
     ref = reference(item)
     key = MailInteraction.key(item["sourceId"], ref["source_ref"])
 
     # The owner's active watch follows this matter and wakes the Router itself.
     observation = ref["observation_id"]
+    entry = routed[key]
 
     MapSet.member?(watched, key) or
-      match?(%{"message_id" => ^observation}, routed[key])
+      (is_map(entry) and entry["message_id"] == observation and is_nil(entry["pending"]))
   end
 
   # Matter keys of the owner's active watches (at most 17 rows per agent).
@@ -3797,14 +4500,33 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp message_age_ms(_message, _now_ms), do: nil
 
-  defp route(ctx, home, owner, conversation, item, message, evidence, opts \\ []) do
+  defp route(ctx, home, owner, conversation, item, message, evidence, opts) do
     ref = reference(item)
     key = MailInteraction.key(item["sourceId"], ref["source_ref"])
     current = MailInteraction.entries(conversation)[key]
     text = CommaWeb.Proactive.message(message, item["title"], item["url"])
     read_recipe = ref["live_read"] || ref["read"]
+    item_continues = continues(item, key)
 
-    command =
+    request_id =
+      "check:" <>
+        Base.encode16(:crypto.hash(:sha256, key <> ref["observation_id"]), case: :lower)
+
+    channel =
+      case Comma.ProviderDisplay.channel_label(
+             item["toolkit"],
+             get_in(item, ["facts", "channelName"])
+           ) do
+        ch when is_binary(ch) -> ch
+        _ -> nil
+      end
+
+    delivery_mode =
+      Keyword.get_lazy(opts, :delivery_mode, fn ->
+        if Keyword.get(opts, :direct_code?, false), do: :direct_code, else: {:router, :default}
+      end)
+
+    base_command =
       %{
         "action" => "present",
         "automatic" => true,
@@ -3820,13 +4542,11 @@ defmodule CommaWeb.ProactiveCheck do
         "assessment" => Map.delete(item["assessment"] || %{}, "continues"),
         # The earlier matter this one continues: the Router sees its decision,
         # and the notebook shows them together.
-        "continues" => continues(item, key),
+        "continues" => item_continues,
         # How the item reached the owner, such as through the junk folder.
         "relationship" => item["relationship"],
         "key" => key,
-        "request_id" =>
-          "check:" <>
-            Base.encode16(:crypto.hash(:sha256, key <> ref["observation_id"]), case: :lower),
+        "request_id" => request_id,
         "generation" => if(is_map(current), do: current["generation"]),
         "account_id" => item["sourceId"],
         "thread_id" => ref["source_ref"],
@@ -3844,16 +4564,12 @@ defmodule CommaWeb.ProactiveCheck do
         "delivery" => evidence["delivery"]
       }
       |> then(fn map ->
-        case Comma.ProviderDisplay.channel_label(
-               item["toolkit"],
-               get_in(item, ["facts", "channelName"])
-             ) do
-          channel when is_binary(channel) -> Map.put(map, "channel", channel)
-          _ -> map
-        end
+        if is_binary(channel), do: Map.put(map, "channel", channel), else: map
       end)
-      |> then(fn map ->
-        if Keyword.get(opts, :direct_code?, false) do
+
+    command =
+      case delivery_mode do
+        :direct_code ->
           direct_meta =
             %{
               "proactive_direct" => true,
@@ -3875,7 +4591,7 @@ defmodule CommaWeb.ProactiveCheck do
             |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
             |> Map.new()
 
-          Map.put(map, "direct_home", %{
+          Map.put(base_command, "direct_home", %{
             "content" => [%{"type" => "text", "text" => text}],
             "metadata" => direct_meta,
             "kind" => "code",
@@ -3886,13 +4602,71 @@ defmodule CommaWeb.ProactiveCheck do
             "advise_router" => false,
             "router_context" => router_ctx
           })
-        else
-          map
-        end
-      end)
+
+        :direct ->
+          profile = Keyword.get(opts, :profile, %{})
+          snapshot_tail_seq = Keyword.get(opts, :snapshot_tail_seq)
+
+          Map.put(
+            base_command,
+            "direct_home",
+            ProactiveDirectHome.build(%{
+              home: home,
+              item: item,
+              message: message,
+              evidence: evidence,
+              profile: profile,
+              locale: Comma.Accounts.locale(owner),
+              read_recipe: read_recipe,
+              channel: channel,
+              continues: item_continues,
+              snapshot_tail_seq: snapshot_tail_seq
+            })
+          )
+
+        {:router, reason} ->
+          Logger.info(
+            "proactive_check route_mode=router reason=#{reason} pool=#{item["pool"] || "ordinary"}"
+          )
+
+          base_command
+      end
 
     with {:ok, command} <- HomeMail.retire_completed_task(command, ctx, home) do
-      ConversationServer.mail_interaction(ctx.group_id, home, owner, ctx.agent_id, command)
+      case ConversationServer.mail_interaction(ctx.group_id, home, owner, ctx.agent_id, command) do
+        {:ok, committed} ->
+          mode = if delivery_mode in [:direct, :direct_code], do: delivery_mode, else: :router
+          {:ok, %{entry: committed, mode: mode, key: key, request_id: request_id}}
+
+        {:error, reason}
+        when reason in [
+               :direct_home_owner_activity,
+               :direct_home_precondition_failed,
+               :direct_home_invalid_content
+             ] and delivery_mode == :direct ->
+          Logger.info(
+            "proactive_check direct_home_escalated reason=#{reason} pool=#{item["pool"] || "ordinary"}"
+          )
+
+          router_command = Map.delete(command, "direct_home")
+
+          case ConversationServer.mail_interaction(
+                 ctx.group_id,
+                 home,
+                 owner,
+                 ctx.agent_id,
+                 router_command
+               ) do
+            {:ok, committed} ->
+              {:ok, %{entry: committed, mode: :router, key: key, request_id: request_id}}
+
+            error ->
+              error
+          end
+
+        error ->
+          error
+      end
     end
   end
 

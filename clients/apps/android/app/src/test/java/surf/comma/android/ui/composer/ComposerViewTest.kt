@@ -833,6 +833,73 @@ class ComposerViewTest {
         assertEquals("draft", composer.field.text.toString())
     }
 
+    @Test fun `orderedListNewline handles continuation, indentation, splits, exits, and non-list lines`() {
+        assertEquals(OrderedListEdit("1. first\n2. ", 12, 8, 8, "\n2. "), orderedListNewline("1. first", 8, 8))
+        assertEquals(OrderedListEdit("  9. item\n  10. ", 16, 9, 9, "\n  10. "), orderedListNewline("  9. item", 9, 9))
+        assertEquals(OrderedListEdit("1. foo\n2. bar", 10, 6, 6, "\n2. "), orderedListNewline("1. foobar", 6, 6))
+        assertEquals(OrderedListEdit("1. \n2. foo", 7, 3, 3, "\n2. "), orderedListNewline("1. foo", 3, 3))
+        assertEquals(OrderedListEdit("1. \n2. ", 7, 3, 6, "\n2. "), orderedListNewline("1. foo", 3, 6))
+        assertEquals(OrderedListEdit("1. a\n", 5, 5, 8, ""), orderedListNewline("1. a\n2. ", 8, 8))
+        assertEquals(OrderedListEdit("", 0, 0, 3, ""), orderedListNewline("1. ", 3, 3))
+        assertEquals(OrderedListEdit("1. a\n\nmore", 5, 5, 8, ""), orderedListNewline("1. a\n2. \nmore", 8, 8))
+        assertNull(orderedListNewline("1.0", 3, 3))
+        assertNull(orderedListNewline("v1.2", 4, 4))
+        assertNull(orderedListNewline("1.foo", 5, 5))
+        assertNull(orderedListNewline("1234567890. too long", 20, 20))
+        assertNull(orderedListNewline("1. foo", 1, 1))
+        assertNull(orderedListNewline("1. foo", 2, 2))
+    }
+
+    @Test fun `hardware Shift-Enter continues and exits ordered lists in ComposerView`() = withComposer { _, _, composer ->
+        composer.field.requestFocus()
+        composer.field.setText("1. first")
+        composer.field.setSelection(8)
+        val shiftEnter = android.view.KeyEvent(
+            0, 0, android.view.KeyEvent.ACTION_DOWN,
+            android.view.KeyEvent.KEYCODE_ENTER, 0,
+            android.view.KeyEvent.META_SHIFT_ON,
+            1, 0,
+        )
+        composer.field.dispatchKeyEvent(shiftEnter)
+        assertEquals("1. first\n2. ", composer.field.text.toString())
+        assertEquals(12, composer.field.selectionStart)
+
+        composer.field.dispatchKeyEvent(shiftEnter)
+        assertEquals("1. first\n", composer.field.text.toString())
+        assertEquals(9, composer.field.selectionStart)
+    }
+
+    @Test fun `software keyboard newline continues and exits ordered lists in ComposerView`() = withComposer { _, _, composer ->
+        composer.field.requestFocus()
+        composer.field.setText("1. first")
+        composer.field.setSelection(8)
+        composer.field.text.insert(8, "\n")
+        assertEquals("1. first\n2. ", composer.field.text.toString())
+        assertEquals(12, composer.field.selectionStart)
+
+        composer.field.text.insert(12, "\n")
+        assertEquals("1. first\n", composer.field.text.toString())
+        assertEquals(9, composer.field.selectionStart)
+    }
+
+    @Test fun `ordered list continuation and exit preserve spans on earlier lines`() = withComposer { _, _, composer ->
+        composer.field.requestFocus()
+        composer.field.setText("1. @Task")
+        val span = android.text.style.ForegroundColorSpan(android.graphics.Color.BLUE)
+        composer.field.text.setSpan(span, 3, 8, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        composer.field.setSelection(8)
+
+        composer.field.text.insert(8, "\n")
+        assertEquals("1. @Task\n2. ", composer.field.text.toString())
+        assertEquals(3, composer.field.text.getSpanStart(span))
+        assertEquals(8, composer.field.text.getSpanEnd(span))
+
+        composer.field.text.insert(12, "\n")
+        assertEquals("1. @Task\n", composer.field.text.toString())
+        assertEquals(3, composer.field.text.getSpanStart(span))
+        assertEquals(8, composer.field.text.getSpanEnd(span))
+    }
+
     private fun withComposer(block: (ComponentActivity, FrameLayout, ComposerView) -> Unit) {
         Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
             val activity = controller.get()

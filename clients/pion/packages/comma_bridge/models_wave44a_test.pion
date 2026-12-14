@@ -1,0 +1,164 @@
+// Settings › Model & API end to end, Wave 4.4A (useModelsCategory.tsx over FakeHost, with models_settings_test.pion's
+// `ms_open`): the Add profile page's shelves and a Custom endpoint listed before its profile, a plan's resets and
+// credits, a profile's models chosen, the Router renamed, and #7027: a model the catalog no longer lists stays on a
+// profile's page while it is turned off or chosen, never in the composer's `@` list.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "ui"
+import "view"
+
+let W4_AGENTS : String = "{\"workspace_id\":\"ws_m\",\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"name\":\"Comma\",\"role\":\"router\",\"selection\":{\"kind\":\"catalog\",\"model\":\"gpt-old\",\"reasoning_effort\":null,\"allow_paid\":false,\"profile_id\":null}}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}}}"
+
+// (ChatGPT plans and an OpenAI key; Custom endpoints; DeepSeek; Azure; a listed model, one the catalog no longer lists
+// that the Router has chosen, and two more no longer listed)
+let W4_CATALOG : String = "{\"sources\":{" +
+  "\"codex\":{\"name\":\"ChatGPT\",\"kind\":\"subscription\"},\"openai\":{\"name\":\"OpenAI\",\"kind\":\"api_key\"}," +
+  "\"custom\":{\"name\":\"Custom\",\"kind\":\"api_key\",\"base_url\":null},\"deepseek\":{\"name\":\"DeepSeek\",\"kind\":\"api_key\"}," +
+  "\"azure-openai\":{\"name\":\"Azure OpenAI\",\"kind\":\"api_key\",\"protocols\":[\"chat_completions\",\"responses\"]}},\"models\":[" +
+  "{\"id\":\"gpt-new\",\"name\":\"GPT New\",\"family\":\"GPT\",\"vendor\":\"openai\",\"efforts\":[],\"routes\":{\"codex\":{\"model\":\"gpt-new\",\"protocol\":\"responses\"}}}," +
+  "{\"id\":\"gpt-old\",\"name\":\"GPT Old\",\"family\":\"GPT\",\"vendor\":\"openai\",\"listed\":false,\"efforts\":[],\"routes\":{\"codex\":{\"model\":\"gpt-old\",\"protocol\":\"responses\"}}}," +
+  "{\"id\":\"gpt-off\",\"name\":\"GPT Off\",\"family\":\"GPT\",\"vendor\":\"openai\",\"listed\":false,\"efforts\":[],\"routes\":{\"codex\":{\"model\":\"gpt-off\",\"protocol\":\"responses\"}}}," +
+  "{\"id\":\"gpt-gone\",\"name\":\"GPT Gone\",\"family\":\"GPT\",\"vendor\":\"openai\",\"listed\":false,\"efforts\":[],\"routes\":{\"codex\":{\"model\":\"gpt-gone\",\"protocol\":\"responses\"}}}]}"
+
+// (a ChatGPT plan with two kinds of reset, credits and gpt-off turned off)
+let W4_PROFILES : String = "{\"accounts\":[{\"id\":\"pf_gpt\",\"credential_kind\":\"subscription_oauth\",\"source\":\"codex\",\"name\":\"Lin ChatGPT\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\",\"disabled_models\":[\"gpt-off\"],\"use_credits\":false," +
+  "\"quota\":{\"plan_type\":\"pro\",\"credits\":{\"has_credits\":true,\"unlimited\":false,\"balance\":\"12345.67\"},\"resets\":[{\"kind\":\"weekly\",\"left\":2,\"usable\":true,\"expiries\":[\"2026-12-20T08:00:00Z\"]},{\"kind\":\"session\",\"left\":1,\"usable\":false}],\"windows\":[{\"period\":\"five_hour\",\"remaining_percent\":40,\"reset_at\":\"2026-12-14T03:00:00Z\"}]}}],\"next\":\"\"}"
+
+fn w4_loaded() -> MsRun {
+  let r = ms_open()
+  r.answer("GET", MS_WS + "/agent-models", 200, W4_AGENTS)
+  r.answer("GET", MS_WS + "/subscription-accounts", 200, W4_PROFILES)
+  r.answer("GET", "/v1/comma/model-catalog", 200, W4_CATALOG)
+  r
+}
+
+fn w4_profile(r : MsRun) -> Option[comma_app_state::ProfileRow] {
+  match r.b.model.settings_feed.get().models {
+    Some(mv) => { for p in mv.profiles { if p.id == "pf_gpt" { return Some(p) } } }
+    None => ()
+  }
+  None
+}
+
+test "#7027: a model no longer listed stays on a profile's page while turned off or chosen; the picker keeps the chosen one" {
+  let r = w4_loaded()
+  match w4_profile(r) {
+    Some(p) => {
+      let ids : Array[String] = []
+      for s in p.servable {
+        ids.push(s.id + (if s.off { ":off" } else { "" }))
+      }
+      debug_assert(ids == ["gpt-new", "gpt-old", "gpt-off:off"], "listed, chosen and turned off; never one neither: " + ids.join(","))
+    }
+    None => debug_assert(false, "the plan")
+  }
+  match r.b.model.settings_feed.get().models {
+    Some(mv) => {
+      let mut old_listed = true
+      let mut gone = false
+      for pm in mv.models {
+        if pm.id == "gpt-old" {
+          old_listed = pm.listed
+        }
+        gone = gone || pm.id == "gpt-gone"
+      }
+      debug_assert(!old_listed && !gone, "the chosen one is there, marked as no longer listed; the others are not")
+    }
+    None => debug_assert(false, "models")
+  }
+  // (its page: the summary counts the three, the checklist shows the one turned off unchecked)
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_open_named", args=[("name", "Lin ChatGPT")]))
+  r.settle()
+  debug_assert(r.says(comma_app::msg("settings_providers_models_some_on", args=[("on", "2"), ("count", "3")])), "2 of 3 on")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_models_choose"))
+  r.settle()
+  debug_assert(r.says("GPT Off") && r.says("GPT Old") && !r.says("GPT Gone"), "the checklist keeps the turned-off and chosen models")
+  // (turning GPT Off on: saved as the list without it)
+  r.t.click(view::Role::Checkbox, label="GPT Off")
+  r.settle()
+  debug_assert(r.body("PATCH", MS_WS + "/subscription-accounts/pf_gpt") == "{\"version\":\"v1\",\"disabled_models\":[]}", "turned on: " + r.body("PATCH", MS_WS + "/subscription-accounts/pf_gpt"))
+  r.t.dispose()
+}
+
+test "resets and credits: each kind said, the reset dialog picks the soonest usable kind; use_credits saves a boolean" {
+  let r = w4_loaded()
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_open_named", args=[("name", "Lin ChatGPT")]))
+  r.settle()
+  debug_assert(r.says(comma_app::msg("settings_providers_reset_row")), "the reset row")
+  debug_assert(r.says(comma_app::msg("settings_providers_use_credits_hint") + " " + comma_app::msg("settings_providers_credits_balance", args=[("balance", "12,345")])), "credits: their hint and balance in whole credits")
+  r.t.click(view::Role::Switch, label=comma_app::msg("settings_providers_use_credits"))
+  r.settle()
+  debug_assert(r.body("PATCH", MS_WS + "/subscription-accounts/pf_gpt") == "{\"version\":\"v1\",\"use_credits\":true}", "use_credits: " + r.body("PATCH", MS_WS + "/subscription-accounts/pf_gpt"))
+  r.answer("PATCH", MS_WS + "/subscription-accounts/pf_gpt", 200, "{\"id\":\"pf_gpt\",\"credential_kind\":\"subscription_oauth\",\"source\":\"codex\",\"name\":\"Lin ChatGPT\",\"disabled\":false,\"status\":\"active\",\"version\":\"v2\",\"use_credits\":true}")
+  match w4_profile(r) {
+    Some(p) => debug_assert(p.use_credits && p.resets.length() == 2, "on, the quota kept from its read")
+    None => debug_assert(false, "the plan")
+  }
+  // (Reset quota (3 left): its dialog, the weekly kind chosen (the session one is at its limit))
+  let menu = match comma_i18n::key_named("settings_providers_reset_menu") { Some(k) => comma_i18n::plural(comma_i18n::Locale::En, k, 3, []); None => "" }
+  r.t.click(view::Role::Button, label=menu)
+  r.settle()
+  debug_assert(r.b.model.settings_dialog.get() == comma_app_state::SettingsDialog::ResetQuota("pf_gpt"), "the reset dialog")
+  debug_assert(r.says(comma_app::msg("settings_providers_reset_kind_weekly")) && r.says(comma_app::msg("settings_providers_reset_kind_session")), "both kinds")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_reset_confirm"))
+  r.settle()
+  let body = r.body("POST", MS_WS + "/subscription-accounts/pf_gpt/quota/reset")
+  debug_assert(body.contains("\"kind\":\"weekly\"") && body.contains("\"version\":\"v2\""), "the weekly reset: " + body)
+  r.answer("POST", MS_WS + "/subscription-accounts/pf_gpt/quota/reset", 200, "{\"outcome\":\"reset\",\"quota_refreshed\":true,\"account\":{\"id\":\"pf_gpt\",\"credential_kind\":\"subscription_oauth\",\"source\":\"codex\",\"name\":\"Lin ChatGPT\",\"disabled\":false,\"status\":\"active\",\"version\":\"v3\"}}")
+  debug_assert(r.says(comma_app::msg("settings_providers_reset_done")) && r.says(comma_app::msg("settings_providers_close")), "done, Close")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_close"))
+  r.settle()
+  debug_assert(r.b.model.settings_dialog.get() == comma_app_state::SettingsDialog::ManageProfile("pf_gpt") && r.b.model.settings_feed.get().reset.is_none(), "back on its page, the outcome put away")
+  r.t.dispose()
+}
+
+test "Add profile page: shelves by group; a Custom endpoint lists its models first, then the profile serves them" {
+  let r = w4_loaded()
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_add_profile"))
+  r.settle()
+  debug_assert(r.says(comma_app::msg("settings_providers_pick")) && r.says(comma_app::msg("settings_providers_group_popular")) && r.says(comma_app::msg("settings_providers_group_china")) && r.says(comma_app::msg("settings_providers_group_cloud")), "the shelves")
+  debug_assert(r.says("OpenAI") && r.says("ChatGPT") && r.says("DeepSeek") && r.says("Azure OpenAI"), "tiles with the plan people know")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_custom"))
+  r.settle()
+  debug_assert(r.says(comma_app::msg("settings_providers_endpoint_hint")), "Custom says its address must be public")
+  r.t.click(view::Role::TextField, label=comma_app::msg("settings_providers_base_url"))
+  r.t.type_text("https://llm.example.com/v1")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_connect"))
+  r.settle()
+  debug_assert(r.body("POST", MS_WS + "/model-discovery") == "{\"base_url\":\"https://llm.example.com/v1\",\"protocol\":\"chat_completions\"}", "listed first: " + r.body("POST", MS_WS + "/model-discovery"))
+  r.answer("POST", MS_WS + "/model-discovery", 200, "{\"data\":[]}")
+  debug_assert(r.says(comma_app::msg("settings_providers_discover_none")), "none listed said")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_connect"))
+  r.settle()
+  r.answer("POST", MS_WS + "/model-discovery", 200, "{\"data\":[{\"id\":\"llama-4\"}]}")
+  let c = r.body("POST", MS_WS + "/subscription-accounts")
+  debug_assert(c.contains("\"source\":\"custom\"") && c.contains("\"models\":[\"llama-4\"]") && c.contains("\"name\":\"llm.example.com\""), "the profile: " + c)
+  r.t.dispose()
+}
+
+test "renameAgent: the Router's overflow Rename saves its name and the row shows it" {
+  let r = w4_loaded()
+  // (the row's overflow shows as the mouse comes over its row (`.comma-settings-row-overflow`))
+  match r.t.query(view::Role::Button, label=comma_app::msg("settings_providers_actions", args=[("name", "Comma")])) {
+    Some(n) => r.t.move_to(n.rect.0 + n.rect.2 / 2.0, n.rect.1 + n.rect.3 / 2.0)
+    None => ()
+  }
+  r.t.run_for(300.0)
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_actions", args=[("name", "Comma")]))
+  r.settle()
+  r.t.click(view::Role::MenuItem, label=comma_app::msg("settings_providers_rename"))
+  r.settle()
+  debug_assert(r.b.model.settings_dialog.get() == comma_app_state::SettingsDialog::RenameAgent, "the rename dialog")
+  r.t.click(view::Role::TextField, label=comma_app::msg("settings_providers_agent_name"))
+  r.t.key(ui::key_code_text_end)
+  r.t.type_text(" Atlas")
+  r.t.click(view::Role::Button, label=comma_app::msg("settings_providers_save"))
+  r.settle()
+  debug_assert(r.body("PATCH", MS_WS + "/agents/ag_r") == "{\"name\":\"Comma Atlas\"}", "the name: " + r.body("PATCH", MS_WS + "/agents/ag_r"))
+  r.answer("PATCH", MS_WS + "/agents/ag_r", 200, "{}")
+  debug_assert(r.b.model.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog && r.says("Comma Atlas"), "closed, the row renamed")
+  r.t.dispose()
+}

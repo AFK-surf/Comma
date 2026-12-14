@@ -20,16 +20,18 @@ const base64Url = (maxBytes: number, minBytes = 0) =>
     .min(Math.ceil((minBytes * 4) / 3))
     .max(Math.ceil((maxBytes * 4) / 3));
 const entityName = z.string().max(1024);
+// The bounds are wider than any real site needs: a site whose options Chromium
+// accepts must not be refused here. Unusable entries are dropped later.
 const descriptorSchema = z.object({
-  id: base64Url(1023, 1),
-  transports: z.array(z.string().max(32)).max(8).optional(),
+  id: base64Url(4096, 0),
+  transports: z.array(z.string().max(64)).max(16).optional(),
 });
 
 export const pageCredentialRequestSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("create"),
     options: z.object({
-      challenge: base64Url(1024, 1),
+      challenge: base64Url(16384, 0),
       rp: z.object({ id: z.string().max(253).optional(), name: entityName }),
       user: z.object({
         id: base64Url(64, 1),
@@ -38,8 +40,8 @@ export const pageCredentialRequestSchema = z.discriminatedUnion("kind", [
       }),
       pubKeyCredParams: z
         .array(z.object({ alg: z.number().int(), type: z.string().max(32) }))
-        .max(32),
-      excludeCredentials: z.array(descriptorSchema).max(64).optional(),
+        .max(64),
+      excludeCredentials: z.array(descriptorSchema).max(256).optional(),
       authenticatorSelection: z
         .object({
           residentKey: z.string().max(32).optional(),
@@ -54,9 +56,9 @@ export const pageCredentialRequestSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("get"),
     options: z.object({
-      challenge: base64Url(1024, 1),
+      challenge: base64Url(16384, 0),
       rpId: z.string().max(253).optional(),
-      allowCredentials: z.array(descriptorSchema).max(64).optional(),
+      allowCredentials: z.array(descriptorSchema).max(256).optional(),
       userVerification: z.string().max(32).optional(),
     }),
   }),
@@ -152,6 +154,37 @@ const descriptors = (list: PageCredentialDescriptor[] | undefined) =>
       ])
   );
 
+const positiveInteger = (value: unknown) =>
+  typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+
+/**
+ * The entries of a credential list that the phone can take: no empty id, no id
+ * longer than its `maxCredentialIdLength` and, with `hybridOnly`, only entries
+ * whose transports allow a phone. At most `maxCredentialCountInList` stay.
+ */
+export function phoneCredentials(
+  list: PageCredentialDescriptor[] | undefined,
+  getInfo: Map<number, unknown>,
+  { hybridOnly }: { hybridOnly: boolean }
+) {
+  const maxCount = positiveInteger(getInfo.get(7));
+  const maxIdLength = positiveInteger(getInfo.get(8));
+  const usable = (list ?? []).filter((credential) => {
+    const length = fromBase64Url(credential.id).length;
+    return (
+      length > 0 &&
+      (maxIdLength === undefined || length <= maxIdLength) &&
+      (!hybridOnly ||
+        !credential.transports?.length ||
+        // "cable" is the older name of "hybrid"; Chromium reads both as hybrid.
+        credential.transports.some(
+          (transport) => transport === "hybrid" || transport === "cable"
+        ))
+    );
+  });
+  return maxCount === undefined ? usable : usable.slice(0, maxCount);
+}
+
 const supportsOption = (getInfo: Map<number, unknown>, option: string) => {
   const options = getInfo.get(4);
   return options instanceof Map && options.get(option) === true;
@@ -175,7 +208,9 @@ export function ctapCommand(
     const rk =
       residentKey === "required" ||
       (residentKey === "preferred" && supportsOption(getInfo, "rk"));
-    const exclude = descriptors(options.excludeCredentials);
+    const exclude = descriptors(
+      phoneCredentials(options.excludeCredentials, getInfo, { hybridOnly: false })
+    );
     const body = new Map<number, unknown>([
       [1, clientDataHash],
       [
@@ -223,7 +258,17 @@ export function ctapCommand(
     return { command: Buffer.concat([Buffer.from([0x01]), encodeCbor(body)]), rk };
   }
   const { options } = request;
-  const allow = descriptors(options.allowCredentials);
+  const allowCredentials = phoneCredentials(options.allowCredentials, getInfo, {
+    hybridOnly: true,
+  });
+  // An empty list would let the phone use any of its passkeys for the site.
+  if (options.allowCredentials?.length && allowCredentials.length === 0) {
+    throw new WebAuthnError(
+      "NotAllowedError",
+      "No credential in this request can be used with a phone."
+    );
+  }
+  const allow = descriptors(allowCredentials);
   const requireUv = allow.length === 0 || options.userVerification !== "discouraged";
   const body = new Map<number, unknown>([
     [1, rpId],
@@ -231,7 +276,11 @@ export function ctapCommand(
     ...(allow.length > 0 ? [[3, allow] as [number, unknown]] : []),
     [5, new Map<string, boolean>(uv && requireUv ? [["uv", true]] : [])],
   ]);
-  return { command: Buffer.concat([Buffer.from([0x02]), encodeCbor(body)]), rk: false };
+  return {
+    command: Buffer.concat([Buffer.from([0x02]), encodeCbor(body)]),
+    rk: false,
+    allowCredentials,
+  };
 }
 
 const ctapStatus = { ok: 0x00, credentialExcluded: 0x19 } as const;
@@ -306,6 +355,7 @@ export function pageCredential({
   body,
   rk,
   getInfo,
+  allowCredentials,
 }: {
   request: PageCredentialRequest;
   rpId: string;
@@ -314,6 +364,8 @@ export function pageCredential({
   body: Uint8Array;
   rk: boolean;
   getInfo: Map<number, unknown>;
+  /** The list sent to the phone, when it differs from the page's. */
+  allowCredentials?: PageCredentialDescriptor[] | undefined;
 }): PageCredential {
   if (status !== ctapStatus.ok) throw statusError(status);
   const reply = decodeCbor(body);
@@ -367,7 +419,7 @@ export function pageCredential({
     };
   }
 
-  const allowed = request.options.allowCredentials ?? [];
+  const allowed = allowCredentials ?? request.options.allowCredentials ?? [];
   const credential = reply.get(1);
   const credentialId =
     credential instanceof Map && credential.get("id") instanceof Uint8Array

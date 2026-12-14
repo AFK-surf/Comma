@@ -1012,6 +1012,38 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
     },
     [navigate, workspaceId]
   );
+  const handleCloseCollaboration = useCallback(
+    async (task: TaskViewModel) => {
+      if (!task.archiveVersion) return false;
+      try {
+        const changed = await call("tasks.setStatus", {
+          group: task.groupId,
+          conversation: task.conversationId,
+          status: "cancelled",
+          version: task.archiveVersion,
+        });
+        if (!changed) return true;
+        toast.success(messages.people_collab_closed_toast());
+        const sidebarWorkspaceId = workspacePreference || workspaceId;
+        if (sidebar && sidebarWorkspaceId) {
+          sidebar.closeChat(
+            peopleSidebarHost(sidebarWorkspaceId),
+            chatSidebarHostKey({
+              conversationId: task.conversationId,
+              groupId: task.groupId,
+              workspaceId: sidebarWorkspaceId,
+            })
+          );
+        }
+        return true;
+      } catch {
+        toast.error(messages.task_requests_failed());
+        return false;
+      }
+    },
+    [call, messages, sidebar, workspaceId, workspacePreference]
+  );
+
   const handleLeaveCollaboration = useCallback(
     async (collaboration: Collaboration) => {
       try {
@@ -1249,6 +1281,7 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
       greetingName={greetingName}
       items={items}
       onAskRouter={onSendPrompt}
+      onCloseCollaboration={handleCloseCollaboration}
       onDiscuss={handleDiscuss}
       onDismiss={handleDismiss}
       onExecute={handleExecute}

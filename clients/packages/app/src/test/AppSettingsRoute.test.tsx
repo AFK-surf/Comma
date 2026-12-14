@@ -208,6 +208,55 @@ describe("AppSettingsRoute", () => {
     expect(trigger()).toHaveTextContent("Tasks");
   });
 
+  it("turns /new-task's remembered choices on in General, and changes what it makes there", async () => {
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic === "workspace") return resolvedWorkspace("ws-2");
+        if (topic.topic === "taskRequests")
+          return {
+            workspace: "ws-2",
+            loading: false,
+            targets: [
+              {
+                grant_id: "trg_alex",
+                workspace: {
+                  id: "w_alex",
+                  name: "Alex",
+                  owner: { id: "u_alex", name: "Alex", email: "alex@example.com" },
+                },
+                remaining: 5,
+              },
+            ],
+            people: [],
+          };
+        return undefined;
+      },
+    });
+    renderSettings(defaultAuth(), undefined, core);
+    const remember = setting("new-task.remember").getByRole("switch", {
+      name: /Remember choice/,
+    });
+    expect(remember).not.toBeChecked();
+    expect(screen.queryByTestId("new-task-choices")).toBeNull();
+
+    await user.click(remember);
+    await flush();
+    expect(readStoredClientSettings().slashNewTaskRemember).toBe(true);
+
+    const choices = within(await screen.findByTestId("new-task-choices"));
+    await user.click(choices.getByRole("button", { name: "What to make" }));
+    await user.click(screen.getByRole("menuitemradio", { name: "New request" }));
+    expect(choices.getByRole("button", { name: "Send to" })).toHaveTextContent("Alex");
+    expect(JSON.parse(localStorage.getItem("comma.newTaskChoice")!)).toMatchObject({
+      "ws-2": { slashKind: "request", slashTargetGrantId: "trg_alex" },
+    });
+
+    await user.click(remember);
+    await flush();
+    expect(readStoredClientSettings().slashNewTaskRemember).toBe(false);
+    expect(screen.queryByTestId("new-task-choices")).toBeNull();
+  });
+
   it("persists Meeting controls with Reminder, visible recorder and Smart summary defaults", async () => {
     // The recorder's notch, and so its row, is the macOS app's.
     installNativeBridgeMock({ platform: "electron", os: "macos" });
@@ -1536,11 +1585,9 @@ describe("AppSettingsRoute", () => {
     const state = createNativeStateBridgeMock(() => suggestionState(0));
     const listDrafts = vi.fn(async () => ({ ok: true, drafts: [] }));
     const pickAuthorizedDocFolder = vi.fn(async () => ({ path: "/Users/lin/Notes" }));
-    const openPrivacySettings = vi.fn(async () => ({ opened: true }));
     installNativeBridgeMock({
       platform: "electron",
       os: "macos",
-      macApps: { openPrivacySettings },
       proactivity: { pickAuthorizedDocFolder, state, listDrafts },
     });
     let offered = false;
@@ -1589,9 +1636,6 @@ describe("AppSettingsRoute", () => {
       expect(state.subscribe).toHaveBeenCalledOnce();
       expect(listDrafts).toHaveBeenCalledWith({ workspaceId: "ws_own" });
       expect(setting("proactivity.files.sensor").getByRole("switch")).toBeVisible();
-      await user.click(screen.getByRole("button", { name: "Add window" }));
-      const dialog = screen.getByRole("dialog", { name: "Exclude a window" });
-      await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
       await user.click(screen.getByRole("button", { name: "Add folder" }));
       await flush();
       expect(pickAuthorizedDocFolder).toHaveBeenCalledExactlyOnceWith({});
@@ -1599,10 +1643,6 @@ describe("AppSettingsRoute", () => {
       await user.click(screen.getByRole("button", { name: "Remove ~/Notes" }));
       await flush();
       expect(screen.queryByText("~/Notes")).not.toBeInTheDocument();
-      await user.click(setting("proactivity.permissions.files").getByRole("button"));
-      expect(openPrivacySettings).toHaveBeenCalledExactlyOnceWith({
-        requirement: "files_and_folders",
-      });
 
       offered = false;
       act(() => core.changed("workspaces"));
@@ -1941,11 +1981,7 @@ describe("AppSettingsRoute", () => {
       });
 
       // Jump to Devices → This Mac to toggle local coding tools.
-      await user.click(
-        setting("proactivity.local-cli.manage").getByRole("button", {
-          name: "Open Devices",
-        })
-      );
+      await user.click(screen.getByRole("button", { name: "Open Devices" }));
       await flush();
       await user.click(screen.getByRole("button", { name: /Ada’s MacBook Air/ }));
       await flush();
@@ -2006,12 +2042,16 @@ describe("AppSettingsRoute", () => {
     try {
       renderSettings(undefined, undefined, core);
       await flush();
-      act(() => live?.(suggestionState(3)));
-      await act(async () => answer?.(suggestionState(1)));
+      act(() => live?.({ ...suggestionState(3), accessibilityGranted: true }));
+      await act(async () =>
+        answer?.({ ...suggestionState(1), accessibilityGranted: false })
+      );
       await flush();
       expect(
-        screen.getByText("Up to 8 suggestions a day, 3 so far today.")
-      ).toBeInTheDocument();
+        document.querySelector(
+          '[data-setting-id="proactivity.permissions.accessibility"]'
+        )
+      ).toBeNull();
     } finally {
       raisedOn.category = undefined;
     }

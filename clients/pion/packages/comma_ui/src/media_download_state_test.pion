@@ -1,0 +1,70 @@
+// A player's Download as it stands (ChatPanelMediaDownloadControl.tsx): pressed with the pointer through the inline
+// video's bar once it slid in over its stage; under way it says so and takes no press; saved, it says so for a
+// moment (`successFeedbackDuration`), then is Download again; refused, it says so and a press tries again, unless the
+// refusal is for good.
+
+import "player"
+import "signals"
+import "ui"
+import "view"
+
+test "media download: a real press through the inline video's bar, then under way, saved for a moment, refused, again" {
+  let m = player::Media::new(key="gate-download-state")
+  m.pin(media_status_at(0.0, 2085000.0, width=1920.0, height=1080.0))
+  let st : signals::Signal[MediaDownloadState] = signals::signal(MediaDownloadState::Idle)
+  let pressed = ui::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(820.0)))
+      let _ = media_player_node(row, layer, m, label="talk.mp4", inline=true, download=fn() { pressed.v = pressed.v + 1 }, download_state=fn() { st.get() })
+    })
+  })
+  let stage = rect_of(t, view::Role::Group, "talk.mp4")
+  // (the pointer over the stage slides the bar in; the press lands on Download through it)
+  hover(t, stage)
+  t.click(view::Role::Button, label="Download video")
+  debug_assert(pressed.v == 1, "the press reached Download")
+  // (under way: said so, its press taken by nothing)
+  st.set(MediaDownloadState::Downloading)
+  t.run_shown(100.0)
+  let busy = t.get(view::Role::Button, label="Downloading video")
+  hover(t, stage)
+  t.tap(busy.rect.0 + busy.rect.2 / 2.0, busy.rect.1 + busy.rect.3 / 2.0)
+  debug_assert(pressed.v == 1, "no second download while one is under way")
+  // (saved: said so for a moment, then Download again)
+  st.set(MediaDownloadState::Downloaded)
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Button, label="Downloaded video") is Some(_), "said saved")
+  t.run_shown(1700.0)
+  debug_assert(t.query(view::Role::Button, label="Download video") is Some(_), "Download again after a moment")
+  hover(t, stage)
+  t.click(view::Role::Button, label="Download video")
+  debug_assert(pressed.v == 2, "downloaded again")
+  // (refused, the network's: said so, a press tries again)
+  st.set(MediaDownloadState::Failed(true))
+  t.run_shown(100.0)
+  hover(t, stage)
+  t.click(view::Role::Button, label="Download video failed. Try again")
+  debug_assert(pressed.v == 3, "tried again")
+  // (refused for good: said so, not pressed)
+  st.set(MediaDownloadState::Failed(false))
+  t.run_shown(100.0)
+  let gone = t.get(view::Role::Button, label="Download video failed")
+  hover(t, stage)
+  t.tap(gone.rect.0 + gone.rect.2 / 2.0, gone.rect.1 + gone.rect.3 / 2.0)
+  debug_assert(pressed.v == 3, "a refusal for good takes no press")
+  t.dispose()
+}
+
+test "media download: a player made while its file is saved shows Download, not the saved moment" {
+  let m = player::Media::new(key="gate-download-saved")
+  m.pin(media_status_at(0.0, 60000.0, width=1920.0, height=1080.0))
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(820.0)))
+      let _ = media_player_node(row, layer, m, label="talk.mp4", inline=true, download=fn() { () }, download_state=fn() { MediaDownloadState::Downloaded })
+    })
+  })
+  debug_assert(t.query(view::Role::Button, label="Download video") is Some(_), "Download")
+  t.dispose()
+}

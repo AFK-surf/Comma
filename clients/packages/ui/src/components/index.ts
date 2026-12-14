@@ -1,6 +1,8 @@
 export {
   Button,
   ButtonGroup,
+  CloseButton,
+  closeButtonSizeClasses,
   SegmentedIndicator,
   useSegmentedIndicator,
 } from "./Button";
@@ -10,6 +12,8 @@ export type {
   ButtonGroupItem,
   ButtonHierarchy,
   ButtonSize,
+  CloseButtonProps,
+  CloseButtonSize,
   SegmentedIndicatorProps,
   UseSegmentedIndicatorOptions,
 } from "./Button";
@@ -752,6 +756,7 @@ export type { ProviderBrandLogoProps } from "./provider-brand-logos";
 export {
   TaskArchiveMenu,
   type TaskArchiveAction,
+  type TaskCloseAction,
 } from "./task-workspace/TaskArchiveMenu";
 
 export { MediaContextMenu } from "./menu/MediaContextMenu";

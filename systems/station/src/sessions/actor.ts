@@ -135,11 +135,23 @@ type Phase = "idle" | "running" | "waiting" | "closed";
 /// nothing pending), or `gone` (no such Session). `pending`: messages not handed to it yet. `for_ms`: how long it has
 /// been in this state (a duration, so the host's clock need not agree with this one's), null when not known (a Session
 /// no actor has held since the station started).
+export type LastTurnOutcome = "completed" | "failed" | "aborted";
+
+export function turnStatusOutcome(
+  last: { outcome?: string | null; declared?: string | null; endedAt?: number | null } | null | undefined,
+): LastTurnOutcome | null {
+  if (!last || last.endedAt === null || last.endedAt === undefined) return null;
+  if (last.outcome === "failed" || last.outcome === "aborted") return last.outcome;
+  if (last.outcome === "completed") return last.declared === "waiting" ? null : "completed";
+  return null;
+}
+
 export type SessionStatus = {
   state: "running" | "waiting" | "idle" | "cannot_start" | "gone";
   pending: number;
   for_ms: number | null;
   last_failure: string | null;
+  last_turn_outcome?: LastTurnOutcome | null;
 };
 
 /// At most this much of why a turn did not start goes in a status.
@@ -230,6 +242,8 @@ export class SessionActor {
   /// For `status()`: a turn being started (its runtime opening, before the turn begins); when the running turn (or its
   /// start) began; when the wait began; when the starts began failing, and why the last did.
   private starting = false;
+  private settling = 0;
+  private lastOutcome: LastTurnOutcome | null = null;
   private runningSince: number | null = null;
   private waitingSince = 0;
   private failingSince = 0;
@@ -310,14 +324,23 @@ export class SessionActor {
     return this.notices.length > 0 || this.waiting !== null;
   }
 
+  private lastTurnOutcome(): LastTurnOutcome | null {
+    return this.lastOutcome ?? turnStatusOutcome(this.deps.store.lastTurn(this.key));
+  }
+
   /// Where it stands now, for the host of a Task it takes part in (task.status). A read: starts no turn, changes nothing.
   status(): SessionStatus {
     const pending = this.deps.store.pendingMessages(this.key).length;
     const since = (at: number | null) => (at === null ? null : Math.max(0, this.now() - at));
-    if (this.starting || this.turn || this.agent?.session.busy()) return { state: "running", pending, for_ms: since(this.runningSince), last_failure: null };
-    if (this.waiting !== null) return { state: "waiting", pending, for_ms: since(this.waitingSince), last_failure: null };
-    if ((pending > 0 || this.pendingRecovery) && this.startFailures > 0) return { state: "cannot_start", pending, for_ms: since(this.failingSince), last_failure: this.lastStartFailure };
-    return { state: "idle", pending, for_ms: since(this.idleSince), last_failure: null };
+    const last_turn_outcome = this.lastTurnOutcome();
+    if (this.starting || this.settling > 0 || this.turn || this.agent?.session.busy() || (this.pendingRecovery && this.startFailures === 0)) {
+      return { state: "running", pending, for_ms: since(this.runningSince), last_failure: null, last_turn_outcome };
+    }
+    if (this.waiting !== null) return { state: "waiting", pending, for_ms: since(this.waitingSince), last_failure: null, last_turn_outcome };
+    if ((pending > 0 || this.pendingRecovery) && this.startFailures > 0) {
+      return { state: "cannot_start", pending, for_ms: since(this.failingSince), last_failure: this.lastStartFailure, last_turn_outcome };
+    }
+    return { state: "idle", pending, for_ms: since(this.idleSince), last_failure: null, last_turn_outcome };
   }
 
   /// Delivers any pending messages.
@@ -488,18 +511,27 @@ export class SessionActor {
       const steered = this.steered;
       this.steered = [];
       if (!agent && !turn) return;
-      const store = this.deps.store;
-      const resume = (turn !== null || busy) && !(turn?.declared && settled(turn.declared));
-      log.info("session", "ending the runtime process: the station is in no workspace", { session: this.key, resume });
-      await agent?.session.dispose();
-      if (turn) store.endTurn(turn.id, "aborted", "other: the station left its workspace", turn.declared?.kind ?? null, null);
-      store.setRunning(this.key, resume);
-      if (turn || busy) store.markUndelivered(this.key, steered);
-      this.deps.live?.turnEnded(this.key);
-      store.notify(this.key);
-      this.phase = "idle";
-      this.runningSince = null;
-      this.idleSince = this.now();
+      this.settling++;
+      this.runningSince ??= this.now();
+      try {
+        const store = this.deps.store;
+        const resume = (turn !== null || busy) && !(turn?.declared && settled(turn.declared));
+        log.info("session", "ending the runtime process: the station is in no workspace", { session: this.key, resume });
+        await agent?.session.dispose();
+        if (turn) {
+          store.endTurn(turn.id, "aborted", "other: the station left its workspace", turn.declared?.kind ?? null, null);
+          this.lastOutcome = "aborted";
+        }
+        store.setRunning(this.key, resume);
+        if (turn || busy) store.markUndelivered(this.key, steered);
+        this.deps.live?.turnEnded(this.key);
+        store.notify(this.key);
+        this.phase = "idle";
+        this.idleSince = this.now();
+      } finally {
+        this.settling--;
+        if (!this.turn && !this.starting && this.settling === 0) this.runningSince = null;
+      }
     });
   }
 
@@ -934,6 +966,7 @@ export class SessionActor {
       this.runningSince = null;
       this.idleSince = this.now();
       if (turn) store.endTurn(turn.id, "failed", `other: ${message}`, null, null);
+      this.lastOutcome = "failed";
       if (!this.pendingRecovery) store.setRunning(this.key, false);
       this.doneWorking();
       if (this.startFailures === 0) this.failingSince = this.now();
@@ -990,6 +1023,7 @@ export class SessionActor {
 
   private beginTurn(kind: string, by: TurnFor) {
     const id = crypto.randomUUID();
+    this.lastOutcome = null;
     this.turn = { id, declared: null, authRetried: kind === "auth_retry", by, oomKillsAtStart: getOomReader().readOomKillCount() };
     this.phase = "running";
     this.runningSince ??= this.now();
@@ -1095,110 +1129,130 @@ export class SessionActor {
 
   private async onTurnEnded(generation: number, outcome: TurnOutcome) {
     if (!this.isCurrent(generation)) return;
-    const store = this.deps.store;
-    this.idleSince = this.now();
-    const turn = this.turn;
-    this.turn = null;
-    this.phase = "idle";
-    this.runningSince = null;
-    const stopRequested = this.stopRequested;
-    const quiet = this.quietStop;
-    this.stopRequested = false;
-    this.quietStop = false;
-    if (!this.pendingRecovery) store.setRunning(this.key, false);
-    const oomInfo = detectTurnOom(outcome, turn);
-    if (turn) {
-      const detail =
-        outcome.kind === "failed"
-          ? `${outcome.reason}: ${oomInfo ? enrichOomMessage(outcome.message, oomInfo.memory) : outcome.message}`
-          : null;
-      const wait = turn.declared?.kind === "waiting" ? turn.declared.seconds : null;
-      store.endTurn(turn.id, outcome.kind, detail, turn.declared?.kind ?? null, wait);
-    }
-    // Reopen Claude or Codex once so it reads the current credentials (Claude refreshes an expiring machine token; a
-    // Codex login lent by another station is lent anew, renewed there). Resume its transcript with a continuation,
-    // never replay the original request: it may already have run tools.
-    if ((this.runtime === "claude" || this.runtime === "codex") && outcome.kind === "failed" && outcome.reason === "auth" && !stopRequested && !this.deps.held(this.key) && turn && !turn.authRetried && !turn.declared) {
-      this.nudges = 0;
-      const agent = this.agent;
-      this.agent = null;
-      await agent?.session.dispose();
-      log.info("session", "authentication failed; reopening and continuing once", { session: this.key, runtime: this.runtime });
-      return this.startTurn("auth_retry", GO_ON_AFTER_AUTH, turn.by);
-    }
-    if (outcome.kind === "failed" && outcome.reason === "rate_limit") {
-      this.nudges = 0;
-      // Left to the station, it moves to another account and goes on there; otherwise it waits for a change.
-      let moved: [string, string] | null = null;
-      try {
-        moved = this.deps.spend(this.key);
-      } catch (error) {
-        log.warn("session", "could not move off a spent profile", { session: this.key, error: (error as Error).message });
+    this.settling++;
+    this.runningSince ??= this.now();
+    try {
+      const store = this.deps.store;
+      this.idleSince = this.now();
+      const turn = this.turn;
+      this.turn = null;
+      this.phase = "idle";
+      const stopRequested = this.stopRequested;
+      const quiet = this.quietStop;
+      this.stopRequested = false;
+      this.quietStop = false;
+      if (!this.pendingRecovery) store.setRunning(this.key, false);
+      const oomInfo = detectTurnOom(outcome, turn);
+      if (turn) {
+        const detail =
+          outcome.kind === "failed"
+            ? `${outcome.reason}: ${oomInfo ? enrichOomMessage(outcome.message, oomInfo.memory) : outcome.message}`
+            : null;
+        const wait = turn.declared?.kind === "waiting" ? turn.declared.seconds : null;
+        store.endTurn(turn.id, outcome.kind, detail, turn.declared?.kind ?? null, wait);
       }
-      if (moved) {
-        // Its process runs on the account left: the next starts on the one taken.
+      if (outcome.kind === "failed") this.lastOutcome = "failed";
+      else if (outcome.kind === "aborted") this.lastOutcome = "aborted";
+      else if (outcome.kind === "completed") this.lastOutcome = turn?.declared?.kind === "waiting" ? null : "completed";
+      // Reopen Claude or Codex once so it reads the current credentials (Claude refreshes an expiring machine token; a
+      // Codex login lent by another station is lent anew, renewed there). Resume its transcript with a continuation,
+      // never replay the original request: it may already have run tools.
+      if ((this.runtime === "claude" || this.runtime === "codex") && outcome.kind === "failed" && outcome.reason === "auth" && !stopRequested && !this.deps.held(this.key) && turn && !turn.authRetried && !turn.declared) {
+        this.nudges = 0;
         const agent = this.agent;
         this.agent = null;
         await agent?.session.dispose();
-        log.info("session", "allowance ran out; going on on another profile", { session: this.key, from: moved[0], to: moved[1] });
-        if (store.pendingMessages(this.key).length > 0) return this.pump();
-        return this.startTurn("resume", GO_ON_AFTER_SPENT);
+        log.info("session", "authentication failed; reopening and continuing once", { session: this.key, runtime: this.runtime });
+        return await this.startTurn("auth_retry", GO_ON_AFTER_AUTH, turn.by);
       }
-      await this.notice(failureNotice(outcome), this.profile, { session: this.key, turnFailed: "rate_limit" });
-    } else if (outcome.kind === "failed") {
-      this.nudges = 0;
-      // A sign-in that failed is its profile's: the notice points there.
-      await this.notice(failureNotice(outcome, oomInfo), outcome.reason === "auth" ? this.profile : null, { session: this.key, turnFailed: turnFailure(outcome, oomInfo) });
-    } else if (outcome.kind === "aborted") {
-      this.nudges = 0;
-      if (stopRequested && !quiet) await this.notice(t("station.notice.stopped"));
-    }
+      if (outcome.kind === "failed" && outcome.reason === "rate_limit") {
+        this.nudges = 0;
+        // Left to the station, it moves to another account and goes on there; otherwise it waits for a change.
+        let moved: [string, string] | null = null;
+        try {
+          moved = this.deps.spend(this.key);
+        } catch (error) {
+          log.warn("session", "could not move off a spent profile", { session: this.key, error: (error as Error).message });
+        }
+        if (moved) {
+          // Its process runs on the account left: the next starts on the one taken.
+          const agent = this.agent;
+          this.agent = null;
+          await agent?.session.dispose();
+          log.info("session", "allowance ran out; going on on another profile", { session: this.key, from: moved[0], to: moved[1] });
+          if (store.pendingMessages(this.key).length > 0) return await this.pump();
+          return await this.startTurn("resume", GO_ON_AFTER_SPENT);
+        }
+        await this.notice(failureNotice(outcome), this.profile, { session: this.key, turnFailed: "rate_limit" });
+      } else if (outcome.kind === "failed") {
+        this.nudges = 0;
+        // A sign-in that failed is its profile's: the notice points there.
+        await this.notice(failureNotice(outcome, oomInfo), outcome.reason === "auth" ? this.profile : null, { session: this.key, turnFailed: turnFailure(outcome, oomInfo) });
+      } else if (outcome.kind === "aborted") {
+        this.nudges = 0;
+        if (stopRequested && !quiet) await this.notice(t("station.notice.stopped"), null, { session: this.key, stationNotice: "stopped" });
+      }
 
-    if (store.pendingMessages(this.key).length > 0) return this.pump();
-    if (this.notices.length > 0) return this.giveNotices();
-    const declared = turn?.declared ?? null;
-    if (outcome.kind === "completed" && declared?.kind === "waiting") {
-      this.nudges = 0;
-      this.wait(declared.seconds);
+      if (store.pendingMessages(this.key).length > 0) return await this.pump();
+      if (this.notices.length > 0) return await this.giveNotices();
+      const declared = turn?.declared ?? null;
+      if (outcome.kind === "completed" && declared?.kind === "waiting") {
+        this.nudges = 0;
+        this.wait(declared.seconds);
+        this.deps.idle(this.key);
+        return;
+      }
       this.deps.idle(this.key);
-      return;
-    }
-    this.deps.idle(this.key);
-    if (outcome.kind !== "completed" || declared) {
+      if (outcome.kind !== "completed" || declared) {
+        this.nudges = 0;
+        return;
+      }
+      if (this.deps.held(this.key)) return;
+      if (this.nudges < this.deps.maxNudges()) {
+        this.nudges++;
+        log.info("session", "turn ended without a state; nudging", { session: this.key, attempt: this.nudges });
+        return await this.startTurn("nudge", NUDGE);
+      }
       this.nudges = 0;
-      return;
+      if (turn) store.endTurn(turn.id, "failed", "no_result: turn ended without declaring a state", null, null);
+      this.lastOutcome = "failed";
+      await this.notice(`⚠️ ${t("station.notice.noResult")}`, null, { session: this.key, turnFailed: "no_result" });
+    } finally {
+      this.settling--;
+      if (!this.turn && !this.starting && this.settling === 0) this.runningSince = null;
     }
-    if (this.deps.held(this.key)) return;
-    if (this.nudges < this.deps.maxNudges()) {
-      this.nudges++;
-      log.info("session", "turn ended without a state; nudging", { session: this.key, attempt: this.nudges });
-      return this.startTurn("nudge", NUDGE);
-    }
-    this.nudges = 0;
-    await this.notice(`⚠️ ${t("station.notice.noResult")}`, null, { session: this.key, turnFailed: "no_result" });
   }
 
   /// Stopped while it waits: the wait ends, and so does the work that would bring it back (session.rs `stop_waiting`).
   private async stopWaiting(quiet = false) {
     const store = this.deps.store;
     const waited = this.waiting !== null;
-    this.waiting = null;
-    if (this.phase === "waiting") {
-      this.phase = "idle";
-      this.idleSince = this.now();
-    }
     // Its wait may be on record only (an earlier station had it).
     const last = store.lastTurn(this.key);
-    const recorded = last && last.endedAt !== null && last.declared === "waiting";
+    const recorded = Boolean(last && last.endedAt !== null && last.declared === "waiting");
     if (!waited && !recorded) return;
-    log.info("session", "stopped while waiting", { session: this.key });
-    await this.deps.stopJobs(this.key);
-    this.nudges = 0;
-    const agent = this.agent;
-    this.agent = null;
-    await agent?.session.dispose();
-    store.stopWait(this.key);
-    if (!quiet) await this.notice(t("station.notice.stopped"));
+    this.settling++;
+    this.runningSince ??= this.now();
+    try {
+      this.waiting = null;
+      if (this.phase === "waiting") {
+        this.phase = "idle";
+        this.idleSince = this.now();
+      }
+      log.info("session", "stopped while waiting", { session: this.key });
+      store.stopWait(this.key);
+      this.lastOutcome = "aborted";
+      await this.deps.stopJobs(this.key);
+      this.nudges = 0;
+      const agent = this.agent;
+      this.agent = null;
+      await agent?.session.dispose();
+      if (!quiet) await this.notice(t("station.notice.stopped"), null, { session: this.key, stationNotice: "stopped" });
+      this.idleSince = this.now();
+    } finally {
+      this.settling--;
+      if (!this.turn && !this.starting && this.settling === 0) this.runningSince = null;
+    }
   }
 
   /// Asks the agent again after `seconds`, unless a turn has started by then.
@@ -1250,7 +1304,11 @@ export class SessionActor {
       return;
     }
     try {
-      const ts = await chat.post({ channel: latest.thread.channel, threadTs: latest.thread.threadTs }, text, [], from);
+      const postFrom: PostFrom =
+        from?.cannotStart || from?.turnFailed || from?.stationNotice
+          ? from
+          : { ...(from ?? { session: this.key }), stationNotice: true };
+      const ts = await chat.post({ channel: latest.thread.channel, threadTs: latest.thread.threadTs }, text, [], postFrom);
       store.insertMessage({ thread: latest.thread.id, ts, authorKind: "ember", author: "ember", text, profile, attachments: [], quotes: [], declared: null, client: null, card: null, options: null, agentIdentity: null });
     } catch (error) {
       log.warn("session", "notice failed", { session: this.key, error: (error as Error).message });

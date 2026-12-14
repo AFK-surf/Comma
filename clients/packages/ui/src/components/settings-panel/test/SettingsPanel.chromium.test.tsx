@@ -117,4 +117,23 @@ describe("SettingsPanel", () => {
     const note = container.querySelector('[data-slot="settings-section-note"]');
     expect(note).toHaveClass("text-warning-primary");
   });
+
+  it("keeps empty-state description readable without collapsing to spacing-md width", async () => {
+    await page.viewport(1280, 600);
+    render(
+      <SettingsPanel
+        className="h-[480px] w-[800px]"
+        title="Proactivity"
+        sections={[]}
+        emptyTitle="No settings available"
+        emptyDescription="Connect a workspace or enable desktop sensors to configure automatic suggestions."
+      />
+    );
+
+    const description = page.getByText(
+      "Connect a workspace or enable desktop sensors to configure automatic suggestions."
+    );
+    await expect.element(description).toBeVisible();
+    expect(description.element().getBoundingClientRect().width).toBeGreaterThan(120);
+  });
 });

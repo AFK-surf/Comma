@@ -1,0 +1,870 @@
+// WebView / sandboxed iframe slots and PDF/HTML document preview for `comma_web` (Invar Web host).
+//
+// Wires `comma_app::set_web_views` for all four `WebSlot` kinds:
+//   - `CaptchaSlot`: Turnstile security-check iframe via `ui::NativeView::site("/__comma_web_view/captcha", ...)`
+//     with strict origin/source/challengeId/token validation in `web-views.mjs` + `AnswerCaptcha` dispatch here.
+//   - `MiniAppSlot(id)`: `/app-runtime/` sandboxed iframe over `MessageChannel`, forwarding broker calls through
+//     `comma_bridge::Bridge::mini_app_invoke` / `mini_app_take`, live theme/tokens sync, and 10s start / 5-ping stall
+//     lifecycle recovery.
+//   - `DocumentSlot(id)`: PDF reader (`PreviewAs::AsPdf`): waits for `bridge.document(id)`, opens `ui::Pdf::open(bytes)`
+//     backed by `H.pdfProvider` (`pdfjs-dist`), and renders reactively via `comma_app::pdf_reader_node`.
+//   - `HtmlPreviewSlot(id, bytes)`: standalone HTML preview (<= 10 MiB) rendered in `/html-preview-runtime/` via
+//     `MessageChannel`, falling back to 256 KiB-capped highlighted HTML source on error/timeout (the offline external
+//     resource banner is rendered by `comma_app::html_preview_panel`).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Largest HTML file rendered in the offline sandboxed preview iframe (10 MiB, matching `htmlPreviewMaxBytes`).
+pub let html_preview_max_bytes : Int = 10 * 1048576
+
+///|
+/// Maximum characters passed to `code_block_node` in the HTML source fallback (256 KiB, matching `drive.pion`'s `text_preview_max`).
+pub let html_source_fallback_max_chars : Int = 262144
+
+///|
+/// Maximum JSON payload length accepted by `comma_bridge::Bridge::mini_app_invoke` (2 MiB).
+pub let mini_app_call_args_max_bytes : Int = 2097152
+
+///|
+/// Chunk size for transferring HTML bytes to `web-views.mjs` over `tell_frame` (raw bytes before base64).
+let html_chunk_bytes : Int = 262144
+
+fn url_origin_prefix(u : String) -> String {
+  let scheme_end = u.index_of("://")
+  if scheme_end <= 0 {
+    return ""
+  }
+  let start = scheme_end + 3
+  let mut end = start
+  while end < u.length() {
+    let c = u.code_unit_at(end)
+    if c == 47 || c == 63 || c == 35 {
+      break
+    }
+    end = end + 1
+  }
+  comma_protocol::ascii_lower(u.slice(0, end))
+}
+
+///|
+/// Whether a Turnstile challenge URL is valid for mounting in the browser CaptchaSlot:
+/// `https://` or loopback `http://` (`127.0.0.1`, `localhost`, `[::1]`) only; rejects non-loopback `http://` and control chars.
+pub fn captcha_url_allowed(url : String) -> Bool {
+  let u = url.trim(" ").to_string()
+  if u == "" || u.contains("\n") || u.contains("\r") || u.contains("\u{0}") {
+    return false
+  }
+  let orig = url_origin_prefix(u)
+  if orig.starts_with("https://") && orig.length() > 8 {
+    return true
+  }
+  is_loopback_origin(orig)
+}
+
+///|
+/// Validates and extracts `(challenge_id, token)` from a `"comma.captcha"` host post payload.
+/// Fails closed if JSON is invalid, `challengeId` does not match `expected_challenge_id`, or `token` is empty / > 2048 chars.
+pub fn parse_captcha_post(raw : String, expected_challenge_id : String) -> Option[(String, String)] {
+  if expected_challenge_id == "" {
+    return None
+  }
+  let v = match json::parse(raw) {
+    Ok(x) => x
+    Err(_) => return None
+  }
+  let cid = match v.get_str("challengeId") {
+    Some(s) if s == expected_challenge_id => s
+    _ => return None
+  }
+  let tok = match v.get_str("token") {
+    Some(s) if s.length() > 0 && s.length() <= 2048 => s
+    _ => return None
+  }
+  Some((cid, tok))
+}
+
+///|
+/// Capabilities supported by the browser Mini App host (`comma_bridge::Bridge::mini_app_init`).
+pub fn web_mini_host_runs(capability : String) -> Bool {
+  [
+    "identity.basic",
+    "ai.chat",
+    "web.search",
+    "chat.draft",
+    "tasks.create",
+    "files.pick",
+    "drive.app_folder",
+    "notifications",
+    "clipboard.write",
+    "clipboard.read",
+    "links.open",
+    "screen.wake",
+    "fullscreen",
+  ].contains(capability)
+}
+
+///|
+/// Whether a core-authorized `"host"` op is executed by `web-views.mjs` in the browser.
+pub fn is_web_browser_host_op(op : String) -> Bool {
+  [
+    "clipboard.write",
+    "clipboard.read",
+    "links.open",
+    "files.pick",
+    "notify",
+    "screen.fullscreen",
+    "screen.keepAwake",
+  ].contains(op)
+}
+
+///|
+/// Lifecycle phase of a mounted web Mini App iframe.
+#derive(Eq)
+pub enum WebMiniPhase {
+  Starting
+  Running
+  Failed(String)
+  Stalled
+}
+
+///|
+/// Document read/render state for a mounted `DocumentSlot` (PDF or HTML).
+#derive(Eq)
+pub enum WebDocPhase {
+  DocLoading
+  DocReady
+  DocTooLarge
+  DocFailed
+}
+
+struct WebMiniEntry {
+  app_id : String
+  session_key : String
+  page : ui::NativeView
+  phase : signals::Signal[WebMiniPhase]
+  mut dark : Bool
+  pending_ops : Map[Int, String]
+}
+
+struct PendingDoc {
+  id : String
+  holder : view::View
+  doc_bytes : signals::Signal[Option[Result[Bytes, String]]]
+  mut settled : Bool
+}
+
+struct HtmlMountEntry {
+  mount_id : Int
+  doc_id : String
+  phase : signals::Signal[WebDocPhase]
+  mut page : Option[ui::NativeView]
+}
+
+///|
+/// Browser host controller for `WebSlot::CaptchaSlot`, `WebSlot::MiniAppSlot`, and `WebSlot::DocumentSlot`.
+pub struct WebViewsHost {
+  bridge : comma_bridge::Bridge
+  mini_pages : Array[WebMiniEntry]
+  pending_docs : Array[PendingDoc]
+  html_mounts : Map[Int, HtmlMountEntry]
+  mut next_html_mount : Int
+}
+
+///|
+/// Creates and installs `WebViewsHost` for `bridge`: sets mini-app platform to `"web"`, registers
+/// `comma_app::set_web_views`, hooks `ui::on_before_frame` for broker/theme/document pumping, and
+/// listens on `"comma.captcha"`, `"comma.miniapp"`, and `"comma.html_preview"` host channels.
+pub fn install_web_views(bridge : comma_bridge::Bridge) -> WebViewsHost {
+  bridge.set_mini_app_platform("web")
+  let h = WebViewsHost::{ bridge, mini_pages: [], pending_docs: [], html_mounts: Map::new(), next_html_mount: 0 }
+  comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
+    h.mount(slot, what)
+  }))
+  let _ = ui::on_before_frame(fn() { h.pump() })
+  set_web_views_step_hook(Some(fn() {
+    if h.has_pending() {
+      h.pump()
+      hostapi::request_frame()
+    }
+  }))
+  ui::on_message("comma.captcha", fn(raw : String, _bytes : Option[Bytes]) -> Unit {
+    let _ = h.handle_captcha_message(raw)
+  })
+  ui::on_message("comma.miniapp", fn(raw : String, _bytes : Option[Bytes]) -> Unit {
+    let _ = h.handle_miniapp_message(raw)
+  })
+  ui::on_message("comma.html_preview", fn(raw : String, _bytes : Option[Bytes]) -> Unit {
+    let _ = h.handle_html_message(raw)
+  })
+  h
+}
+
+///|
+/// Returns the current `WebDocPhase` for the most recent mounted HTML preview of `doc_id`, if any.
+pub fn WebViewsHost::html_phase(self : WebViewsHost, doc_id : String) -> Option[WebDocPhase] {
+  let mut best_id = -1
+  let mut best : Option[WebDocPhase] = None
+  for mid in self.html_mounts.keys() {
+    match self.html_mounts.get(mid) {
+      Some(e) if e.doc_id == doc_id && mid > best_id => {
+        best_id = mid
+        best = Some(e.phase.untracked())
+      }
+      _ => ()
+    }
+  }
+  best
+}
+
+///|
+/// Returns the count of pending in-flight Mini App broker calls for `app_id`.
+pub fn WebViewsHost::mini_pending_count(self : WebViewsHost, app_id : String) -> Int {
+  for e in self.mini_pages {
+    if e.app_id == app_id {
+      return e.pending_ops.length()
+    }
+  }
+  0
+}
+
+///|
+/// Returns the count of `DocumentSlot` mounts still waiting for document bytes to resolve.
+pub fn WebViewsHost::pending_doc_count(self : WebViewsHost) -> Int {
+  self.pending_docs.length()
+}
+
+///|
+/// Whether any mounted Mini App has in-flight broker calls or any `DocumentSlot` is waiting for bytes.
+pub fn WebViewsHost::has_pending(self : WebViewsHost) -> Bool {
+  if self.pending_docs.length() > 0 {
+    return true
+  }
+  for e in self.mini_pages {
+    if e.pending_ops.length() > 0 {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Mounts the browser WebView or native PDF reader for `what` inside `slot`.
+pub fn WebViewsHost::mount(self : WebViewsHost, slot : view::View, what : comma_app::WebSlot) -> Bool {
+  match what {
+    comma_app::WebSlot::CaptchaSlot => self.mount_captcha(slot)
+    comma_app::WebSlot::MiniAppSlot(id) => self.mount_miniapp(slot, id)
+    comma_app::WebSlot::DocumentSlot(id) => self.mount_document(slot, id)
+    comma_app::WebSlot::HtmlPreviewSlot(id, bytes) => self.mount_html_preview(slot, id, bytes)
+  }
+}
+
+fn WebViewsHost::mount_captcha(self : WebViewsHost, slot : view::View) -> Bool {
+  let c = match signals::untracked(fn() { self.bridge.ports.signals.auth.get().captcha }) {
+    Some(c) => c
+    None => return false
+  }
+  if !captcha_url_allowed(c.url) || c.challenge_id == "" {
+    return false
+  }
+  let page = ui::NativeView::site("/__comma_web_view/captcha", fn(_req : ui::SiteRequest, _reply : ui::SiteReply) { () })
+  if !page.here() {
+    page.close()
+    return false
+  }
+  let cfg = comma_protocol::encode(comma_protocol::jobj([
+    ("t", comma_protocol::jstr("captcha_init")),
+    ("url", comma_protocol::jstr(c.url)),
+    ("challengeId", comma_protocol::jstr(c.challenge_id)),
+  ]))
+  page.tell_frame(cfg)
+  let _ = ui::native(slot, page, corners=fn() {
+    (comma_tokens::radius_md, comma_tokens::radius_md, comma_tokens::radius_md, comma_tokens::radius_md)
+  }).fill().fills_across(view::Live::Is(true))
+  true
+}
+
+///|
+/// Processes a `"comma.captcha"` post from `web-views.mjs`: validates against the active challenge
+/// and dispatches `CoreCmd::AnswerCaptcha`. Returns whether the message was accepted.
+pub fn WebViewsHost::handle_captcha_message(self : WebViewsHost, raw : String) -> Bool {
+  let c = match signals::untracked(fn() { self.bridge.ports.signals.auth.get().captcha }) {
+    Some(c) => c
+    None => return false
+  }
+  match parse_captcha_post(raw, c.challenge_id) {
+    Some((cid, token)) => {
+      (self.bridge.ports.dispatch)(comma_core::CoreCmd::AnswerCaptcha(cid, Some(token)))
+      self.bridge.sync()
+      true
+    }
+    None => false
+  }
+}
+
+fn WebViewsHost::drop_mini_pages(self : WebViewsHost, app_id : String) -> Unit {
+  let keep : Array[WebMiniEntry] = []
+  for e in self.mini_pages {
+    if e.app_id == app_id {
+      e.page.close()
+    } else {
+      keep.push(e)
+    }
+  }
+  self.mini_pages.clear()
+  for e in keep {
+    self.mini_pages.push(e)
+  }
+}
+
+fn mini_phase_bucket(ph : WebMiniPhase) -> (Int, String) {
+  match ph {
+    WebMiniPhase::Starting | WebMiniPhase::Running => (0, "")
+    WebMiniPhase::Failed(reason) => (1, reason)
+    WebMiniPhase::Stalled => (2, "")
+  }
+}
+
+fn WebViewsHost::mount_miniapp(self : WebViewsHost, slot : view::View, id : String) -> Bool {
+  let key = match self.bridge.mini_app_key(id) {
+    Some(k) => k
+    None => return false
+  }
+  let dark = signals::untracked(fn() { comma_ui::is_dark() })
+  let init_str = signals::untracked(fn() { self.bridge.mini_app_init(key, dark, web_mini_host_runs) })
+  if init_str == "" {
+    return false
+  }
+  let init_json = match json::parse(init_str) {
+    Ok(v) => v
+    Err(_) => return false
+  }
+  let files = match self.bridge.mini_app_files(key) {
+    Some(fs) => fs
+    None => return false
+  }
+  self.drop_mini_pages(id)
+  let page = ui::NativeView::site("/__comma_web_view/miniapp", fn(_req : ui::SiteRequest, _reply : ui::SiteReply) { () })
+  if !page.here() {
+    page.close()
+    return false
+  }
+  let init_msg = comma_protocol::encode(comma_protocol::jobj([
+    ("t", comma_protocol::jstr("miniapp_init")),
+    ("appId", comma_protocol::jstr(id)),
+    ("sessionKey", comma_protocol::jstr(key)),
+    ("init", init_json),
+  ]))
+  page.tell_frame(init_msg)
+  for f in files {
+    let fmsg = comma_protocol::encode(comma_protocol::jobj([
+      ("t", comma_protocol::jstr("miniapp_file")),
+      ("path", comma_protocol::jstr(f.path)),
+      ("mime", comma_protocol::jstr(f.mime)),
+      ("b64", comma_protocol::jstr(comma_protocol::base64_encode(f.data))),
+    ]))
+    page.tell_frame(fmsg)
+  }
+  page.tell_frame("{\"t\":\"miniapp_files_done\"}")
+
+  let phase = signals::signal(WebMiniPhase::Starting)
+  self.mini_pages.push(WebMiniEntry::{ app_id: id, session_key: key, page, phase, dark, pending_ops: Map::new() })
+
+  let r = comma_tokens::radius_xl
+  let _ = slot.fill().fills_across(view::Live::Is(true))
+  let _ = slot.owns(fn() {
+    page.close()
+    let keep : Array[WebMiniEntry] = []
+    for e in self.mini_pages {
+      if !(e.app_id == id && e.session_key == key) {
+        keep.push(e)
+      }
+    }
+    self.mini_pages.clear()
+    for e in keep {
+      self.mini_pages.push(e)
+    }
+  })
+
+  // Partition into Active (0) vs Failed (1) vs Stalled (2) so Starting -> Running never rebuilds `ui::native`.
+  slot.switch_by(fn() { mini_phase_bucket(phase.get()) }, fn(s : view::View, bucket : (Int, String)) -> Unit {
+    let (kind, reason) = bucket
+    let _ = s.fill().fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md))
+    if kind == 0 {
+      let _ = ui::native(s, page, corners=fn() { (r, r, r, r) }, kept=true).fill().fills_across(view::Live::Is(true))
+      s.show(fn() { phase.get() == WebMiniPhase::Starting }, fn(loader : view::View) -> Unit {
+        let _ = loader.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+        let _ = comma_app::words_node(loader, fn() { comma_app::msg("mini_app_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+      })
+    } else if kind == 1 {
+      let _ = comma_app::words_node(s, fn() { comma_app::msg("mini_app_failed_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+      if reason != "" {
+        let _ = comma_app::words_node(s, fn() { reason }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      }
+      let _ = comma_ui::button_node(s, fn() { comma_app::msg("mini_app_reload") }, fn() { self.bridge.mini_app_reload(id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+    } else {
+      let _ = comma_app::words_node(s, fn() { comma_app::msg("mini_app_stalled_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+      let _ = comma_ui::button_node(s, fn() { comma_app::msg("mini_app_reload") }, fn() { self.bridge.mini_app_reload(id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+    }
+  })
+  true
+}
+
+///|
+/// Processes a `"comma.miniapp"` post from `web-views.mjs` (`started`, `error`, `stalled`, `call`).
+pub fn WebViewsHost::handle_miniapp_message(self : WebViewsHost, raw : String) -> Bool {
+  let msg = match json::parse(raw) {
+    Ok(v) => v
+    Err(_) => return false
+  }
+  let t = msg.get_str("t").unwrap_or("")
+  let app_id = msg.get_str("appId").unwrap_or("")
+  let session_key = msg.get_str("sessionKey").unwrap_or("")
+  if app_id == "" || session_key == "" {
+    return false
+  }
+  let mut found : Option[WebMiniEntry] = None
+  for e in self.mini_pages {
+    if e.app_id == app_id && e.session_key == session_key {
+      found = Some(e)
+      break
+    }
+  }
+  let entry = match found {
+    Some(e) => e
+    None => return false
+  }
+  if t == "started" {
+    entry.phase.set(WebMiniPhase::Running)
+    true
+  } else if t == "error" {
+    let reason = msg.get_str("reason").unwrap_or("")
+    entry.page.close()
+    entry.phase.set(WebMiniPhase::Failed(reason))
+    true
+  } else if t == "stalled" {
+    entry.page.close()
+    entry.phase.set(WebMiniPhase::Stalled)
+    true
+  } else if t == "call" {
+    if self.bridge.mini_app_key(app_id) != Some(session_key) {
+      return false
+    }
+    let call_id = match msg.get("id") {
+      Some(json::Json::Int(n)) => n.to_int()
+      Some(json::Json::Float(f)) => f.to_int()
+      _ => return false
+    }
+    let op = msg.get_str("op").unwrap_or("")
+    if op == "" {
+      return false
+    }
+    let args_json = match msg.get("args") {
+      Some(a) => comma_protocol::encode(a)
+      None => "{}"
+    }
+    let call_str = call_id.to_string()
+    // Reject oversized payloads or call IDs up front before touching `pending_ops` so the frame Promise settles.
+    if call_str == "" || call_str.length() > 64 || args_json.length() > mini_app_call_args_max_bytes {
+      let rmsg = comma_protocol::encode(comma_protocol::jobj([
+        ("t", comma_protocol::jstr("miniapp_result")),
+        ("id", json::Json::Int(call_id.to_int64())),
+        ("op", comma_protocol::jstr(op)),
+        ("ok", json::Json::Bool(false)),
+        ("error", comma_protocol::jobj([
+          ("code", comma_protocol::jstr("invalid")),
+          ("message", comma_protocol::jstr("Call payload exceeds limit.")),
+        ])),
+      ]))
+      entry.page.tell_frame(rmsg)
+      return true
+    }
+    entry.pending_ops.set(call_id, op)
+    self.bridge.mini_app_invoke(session_key, call_str, op, args_json)
+    self.bridge.sync()
+    self.pump()
+    true
+  } else {
+    false
+  }
+}
+
+fn WebViewsHost::mount_document(self : WebViewsHost, slot : view::View, id : String) -> Bool {
+  let fl = match comma_app_state::find_file(signals::untracked(fn() { self.bridge.model.files.get() }), id) {
+    Some(f) => f
+    None => return false
+  }
+  if comma_app::preview_of(fl) != comma_app_state::PreviewAs::AsPdf {
+    return false
+  }
+  if self.bridge.document(id).is_none() {
+    (self.bridge.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id))
+  }
+  let doc_bytes : signals::Signal[Option[Result[Bytes, String]]] = signals::signal(None)
+  let file_name = fl.name
+  let _ = slot.box(fn(holder : view::View) -> Unit {
+    let _ = holder.fill().fills_across(view::Live::Is(true))
+    holder.switch_by(fn() { doc_bytes.get() }, fn(body : view::View, state : Option[Result[Bytes, String]]) -> Unit {
+      let _ = body.fill().fills_across(view::Live::Is(true))
+      match state {
+        None => {
+          let _ = body.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = comma_app::words_node(body, fn() { comma_app::msg("share_view_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        }
+        Some(Ok(bytes)) => render_pdf_in_holder(body, bytes, file_name)
+        Some(Err(_why)) => {
+          let _ = body.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = comma_app::words_node(body, fn() { comma_app::msg("file_preview_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        }
+      }
+    })
+    self.pending_docs.push(PendingDoc::{ id, holder, doc_bytes, settled: false })
+  })
+  self.pump_documents()
+  true
+}
+
+fn render_pdf_in_holder(holder : view::View, bytes : Bytes, file_name : String) -> Unit {
+  let pdf = ui::Pdf::open(bytes)
+  let _ = holder.owns(fn() { pdf.close() })
+  let _ = holder.box(fn(box : view::View) -> Unit {
+    let _ = box.fill().fills_across(view::Live::Is(true))
+    box.switch_by(fn() { pdf.state() }, fn(b : view::View, st : ui::PdfState) -> Unit {
+      let _ = b.fill().fills_across(view::Live::Is(true))
+      match st {
+        ui::PdfState::Ready if pdf.pages > 0 => {
+          let _ = comma_app::pdf_reader_node(b, comma_app::PdfDoc::of_pdf(pdf), label=file_name)
+        }
+        ui::PdfState::Loading => {
+          let _ = b.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = b.says(view::Live::Is(Some(view::said(view::Role::Status, label=comma_app::msg("share_view_loading")))))
+          let _ = comma_app::words_node(b, fn() { comma_app::msg("share_view_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        }
+        _ => {
+          let _ = b.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = b.says(view::Live::Is(Some(view::said(view::Role::Status, label=comma_app::msg("file_preview_failed")))))
+          let _ = comma_app::words_node(b, fn() { comma_app::msg("file_preview_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        }
+      }
+    })
+  })
+}
+
+fn send_html_chunks(page : ui::NativeView, bytes : Bytes) -> Unit {
+  let total = bytes.length()
+  let mut off = 0
+  while off < total {
+    let end = if off + html_chunk_bytes < total { off + html_chunk_bytes } else { total }
+    let chunk = bytes.slice(off, end)
+    let msg = comma_protocol::encode(comma_protocol::jobj([
+      ("t", comma_protocol::jstr("html_chunk")),
+      ("b64", comma_protocol::jstr(comma_protocol::base64_encode(chunk))),
+    ]))
+    page.tell_frame(msg)
+    off = end
+  }
+  page.tell_frame("{\"t\":\"html_done\"}")
+}
+
+///|
+/// Truncates oversized HTML source fallback text to 256 KiB (matching `drive.pion`'s `text_preview_max`)
+/// so a 10 MiB HTML fallback never stalls `code_block_node`.
+pub fn truncate_html_source_fallback(html_text : String) -> String {
+  if html_text.length() <= html_source_fallback_max_chars {
+    return html_text
+  }
+  let mut cut = html_source_fallback_max_chars
+  while cut > 0 && (html_text.code_unit_at(cut) & 0xC0) == 0x80 {
+    cut = cut - 1
+  }
+  html_text.slice(0, cut) + "\n…"
+}
+
+fn render_html_source_fallback(parent : view::View, html_text : String, file_name : String) -> Unit {
+  let shown = truncate_html_source_fallback(html_text)
+  let _ = comma_ui::scroll_area_node(parent, fn(sc : view::View) {
+    let _ = sc.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+    let _ = comma_app::code_block_node(sc, "html", shown, corner=comma_tokens::radius_xl, collapsible=false)
+  }, label=file_name)
+}
+
+fn WebViewsHost::mount_html_preview(self : WebViewsHost, slot : view::View, id : String, bytes : Bytes) -> Bool {
+  let file_name = match comma_app_state::find_file(signals::untracked(fn() { self.bridge.model.files.get() }), id) {
+    Some(f) => f.name
+    None => id
+  }
+  let phase = signals::signal(WebDocPhase::DocLoading)
+  self.next_html_mount = self.next_html_mount + 1
+  let mount_id = self.next_html_mount
+  self.html_mounts.set(mount_id, HtmlMountEntry::{ mount_id, doc_id: id, phase, page: None })
+  let _ = slot.owns(fn() {
+    match self.html_mounts.get(mount_id) {
+      Some(entry) => {
+        match entry.page {
+          Some(p) => p.close()
+          None => ()
+        }
+        self.html_mounts.remove(mount_id)
+      }
+      None => ()
+    }
+  })
+  // `comma_app::html_preview_panel` already renders the offline blocked-resources banner above `slot`.
+  self.render_html_in_holder(slot, mount_id, id, file_name, bytes, phase)
+  true
+}
+
+fn WebViewsHost::render_html_in_holder(self : WebViewsHost, holder : view::View, mount_id : Int, id : String, file_name : String, bytes : Bytes, phase : signals::Signal[WebDocPhase]) -> Unit {
+  if bytes.length() > html_preview_max_bytes {
+    phase.set(WebDocPhase::DocTooLarge)
+    let _ = holder.box(fn(b : view::View) -> Unit {
+      let _ = b.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = b.says(view::Live::Is(Some(view::said(view::Role::Status, label=comma_app::msg("file_preview_too_large")))))
+      let _ = comma_app::words_node(b, fn() { comma_app::msg("file_preview_too_large") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+    })
+    return
+  }
+  let html_text = bytes.to_string()
+  let page = ui::NativeView::site("/__comma_web_view/html", fn(_req : ui::SiteRequest, _reply : ui::SiteReply) { () })
+  if !page.here() {
+    page.close()
+    phase.set(WebDocPhase::DocFailed)
+    render_html_source_fallback(holder, html_text, file_name)
+    return
+  }
+  match self.html_mounts.get(mount_id) {
+    Some(entry) => entry.page = Some(page)
+    None => ()
+  }
+  let init_msg = comma_protocol::encode(comma_protocol::jobj([
+    ("t", comma_protocol::jstr("html_init")),
+    ("docId", comma_protocol::jstr(id)),
+    ("mountId", json::Json::Int(mount_id.to_int64())),
+    ("title", comma_protocol::jstr(file_name)),
+  ]))
+  page.tell_frame(init_msg)
+  send_html_chunks(page, bytes)
+  // Keep `phase` at `DocLoading` until `/html-preview-runtime/` confirms `t == "rendered"`.
+
+  let _ = holder.owns(fn() { page.close() })
+  // 2-state switch (failed vs active) so `DocLoading -> DocReady` never tears down `ui::native`.
+  holder.switch_by(fn() { phase.get() == WebDocPhase::DocFailed }, fn(b : view::View, failed : Bool) -> Unit {
+    let _ = b.fill().fills_across(view::Live::Is(true))
+    if failed {
+      render_html_source_fallback(b, html_text, file_name)
+    } else {
+      let _ = ui::native(b, page, corners=fn() {
+        (comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg)
+      }, kept=true).fill().fills_across(view::Live::Is(true))
+      b.show(fn() { phase.get() == WebDocPhase::DocLoading }, fn(loader : view::View) -> Unit {
+        let _ = loader.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+        let _ = comma_app::words_node(loader, fn() { comma_app::msg("share_view_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+      })
+    }
+  })
+}
+
+///|
+/// Processes a `"comma.html_preview"` post from `web-views.mjs` (`rendered`, `error`).
+pub fn WebViewsHost::handle_html_message(self : WebViewsHost, raw : String) -> Bool {
+  let msg = match json::parse(raw) {
+    Ok(v) => v
+    Err(_) => return false
+  }
+  let t = msg.get_str("t").unwrap_or("")
+  let doc_id = msg.get_str("docId").unwrap_or("")
+  if doc_id == "" {
+    return false
+  }
+  let mount_id = match msg.get("mountId") {
+    Some(json::Json::Int(n)) => n.to_int()
+    Some(json::Json::Float(f)) => f.to_int()
+    _ => 0
+  }
+  let target : Option[HtmlMountEntry] = if mount_id > 0 {
+    match self.html_mounts.get(mount_id) {
+      Some(e) if e.doc_id == doc_id => Some(e)
+      _ => None
+    }
+  } else {
+    let mut best_id = -1
+    let mut best : Option[HtmlMountEntry] = None
+    for mid in self.html_mounts.keys() {
+      match self.html_mounts.get(mid) {
+        Some(e) if e.doc_id == doc_id && mid > best_id => {
+          best_id = mid
+          best = Some(e)
+        }
+        _ => ()
+      }
+    }
+    best
+  }
+  match target {
+    Some(entry) =>
+      if t == "rendered" {
+        entry.phase.set(WebDocPhase::DocReady)
+        true
+      } else if t == "error" {
+        let reason = msg.get_str("reason").unwrap_or("")
+        match entry.page {
+          Some(p) => {
+            p.close()
+            entry.page = None
+          }
+          None => ()
+        }
+        entry.phase.set(if reason == "too_large" { WebDocPhase::DocTooLarge } else { WebDocPhase::DocFailed })
+        true
+      } else {
+        false
+      }
+    None => false
+  }
+}
+
+fn WebViewsHost::pump_documents(self : WebViewsHost) -> Unit {
+  let keep : Array[PendingDoc] = []
+  for d in self.pending_docs {
+    if d.settled || !d.holder.alive() {
+      continue
+    }
+    match self.bridge.document(d.id) {
+      Some(Ok((bytes, _media))) => {
+        d.settled = true
+        d.doc_bytes.set(Some(Ok(bytes)))
+      }
+      Some(Err(why)) => {
+        d.settled = true
+        d.doc_bytes.set(Some(Err(why)))
+      }
+      None => keep.push(d)
+    }
+  }
+  self.pending_docs.clear()
+  for d in keep {
+    self.pending_docs.push(d)
+  }
+}
+
+///|
+/// Per-frame pump: syncs dark/light theme to running Mini App iframes, drains broker answers from
+/// `comma_bridge::Bridge::mini_app_take`, sweeps closed sessions, and settles pending documents.
+pub fn WebViewsHost::pump(self : WebViewsHost) -> Unit {
+  let now_dark = comma_ui::is_dark()
+  let keep : Array[WebMiniEntry] = []
+  for e in self.mini_pages {
+    if self.bridge.mini_app_key(e.app_id) != Some(e.session_key) || !e.page.here() {
+      e.page.close()
+      continue
+    }
+    keep.push(e)
+    if e.dark != now_dark {
+      e.dark = now_dark
+      let tmsg = comma_protocol::encode(comma_protocol::jobj([
+        ("t", comma_protocol::jstr("miniapp_theme")),
+        ("theme", comma_protocol::jstr(if now_dark { "dark" } else { "light" })),
+        ("tokens", comma_bridge::mini_app_tokens()),
+      ]))
+      e.page.tell_frame(tmsg)
+    }
+    let answers = self.bridge.mini_app_take(e.session_key)
+    for item in answers {
+      let (call_str, ans) = item
+      let call_id = parse_int_ascii(call_str)
+      let op = e.pending_ops.get(call_id).unwrap_or("")
+      e.pending_ops.remove(call_id)
+      let status = ans.get_str("status").unwrap_or("")
+      if status == "done" {
+        let rmsg = comma_protocol::encode(comma_protocol::jobj([
+          ("t", comma_protocol::jstr("miniapp_result")),
+          ("id", json::Json::Int(call_id.to_int64())),
+          ("op", comma_protocol::jstr(op)),
+          ("ok", json::Json::Bool(true)),
+          ("value", ans.get("value").unwrap_or(json::Json::Null)),
+        ]))
+        e.page.tell_frame(rmsg)
+      } else if status == "error" {
+        let code = ans.get_str("code").unwrap_or("failed")
+        let message = ans.get_str("message").unwrap_or("The call failed.")
+        let rmsg = comma_protocol::encode(comma_protocol::jobj([
+          ("t", comma_protocol::jstr("miniapp_result")),
+          ("id", json::Json::Int(call_id.to_int64())),
+          ("op", comma_protocol::jstr(op)),
+          ("ok", json::Json::Bool(false)),
+          ("error", comma_protocol::jobj([
+            ("code", comma_protocol::jstr(code)),
+            ("message", comma_protocol::jstr(message)),
+          ])),
+        ]))
+        e.page.tell_frame(rmsg)
+      } else if status == "host" {
+        let hop = ans.get_str("op").unwrap_or(op)
+        let hargs = ans.get("args").unwrap_or(comma_protocol::jobj([]))
+        if hop == "chat.draft" {
+          self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AppDraft(hargs.get_str("text").unwrap_or(""))))
+          let rmsg = comma_protocol::encode(comma_protocol::jobj([
+            ("t", comma_protocol::jstr("miniapp_result")),
+            ("id", json::Json::Int(call_id.to_int64())),
+            ("op", comma_protocol::jstr(hop)),
+            ("ok", json::Json::Bool(true)),
+            ("value", json::Json::Null),
+          ]))
+          e.page.tell_frame(rmsg)
+        } else if is_web_browser_host_op(hop) {
+          let emsg = comma_protocol::encode(comma_protocol::jobj([
+            ("t", comma_protocol::jstr("miniapp_host_effect")),
+            ("id", json::Json::Int(call_id.to_int64())),
+            ("op", comma_protocol::jstr(hop)),
+            ("args", hargs),
+          ]))
+          e.page.tell_frame(emsg)
+        } else {
+          let rmsg = comma_protocol::encode(comma_protocol::jobj([
+            ("t", comma_protocol::jstr("miniapp_result")),
+            ("id", json::Json::Int(call_id.to_int64())),
+            ("op", comma_protocol::jstr(hop)),
+            ("ok", json::Json::Bool(false)),
+            ("error", comma_protocol::jobj([
+              ("code", comma_protocol::jstr("unsupported")),
+              ("message", comma_protocol::jstr(hop + " is not available here.")),
+            ])),
+          ]))
+          e.page.tell_frame(rmsg)
+        }
+      }
+    }
+  }
+  self.mini_pages.clear()
+  for e in keep {
+    self.mini_pages.push(e)
+  }
+  self.pump_documents()
+}
+
+fn parse_int_ascii(s : String) -> Int {
+  let mut n = 0
+  let mut neg = false
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if i == 0 && c == 45 {
+      neg = true
+    } else if c >= 48 && c <= 57 {
+      n = n * 10 + (c - 48)
+    } else {
+      break
+    }
+  }
+  if neg { -n } else { n }
+}

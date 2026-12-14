@@ -8,8 +8,8 @@ defmodule BridgeForTeams.Operators.Handover do
   readable: `/OPERATOR.md`, `/PLAN.md`, `/REPORTS.md` (the badge's report
   block) and its memory (`Operators.memory_docs/0`) in the Router's
   workspace, and the Swarm's own editable Group skills. An org owner or the
-  Swarm's `admin` reads them on its badge (`block/3`); anyone else gets
-  `"forbidden"`.
+  Swarm's `admin` reads them on its badge (`block/3`, which also shows them
+  for a colleague at work); anyone else gets `"forbidden"`.
 
   A hire may name an archived AI colleague of the same organization to take
   over from (`handover_from_project_id`, checked by `source/3`); the id rides
@@ -28,7 +28,6 @@ defmodule BridgeForTeams.Operators.Handover do
   alias BridgeForTeams.Schema.{Agent, Organization, Project, User}
 
   @handover_doc "/HANDOVER.md"
-  @read_limit 65_536
   # The most of each predecessor document quoted into `/HANDOVER.md`.
   @quote_limit 16_384
   @max_skills 50
@@ -98,25 +97,27 @@ defmodule BridgeForTeams.Operators.Handover do
   end
 
   @doc """
-  The badge's handover block of an archived colleague: its memory files
-  (`"memory"`, `"people"`) and its skills (`/PLAN.md` is the badge's plan block). Empty for one at work.
-  Only those who may take it over read it (an org owner or the Swarm's
-  `admin`, as `source/3`); anyone else gets `"status" => "forbidden"` and no
-  content. Each read that fails answers `"unavailable"` for its own part.
+  What the badge shows of what an AI colleague learned: its memory files
+  (`"memory"`, `"people"`) and its own skills (`/PLAN.md` is the badge's
+  plan block). An archived colleague's is its `"handover"`; a colleague at
+  work has the same block as `"brain"`, where each document also carries the
+  `"revision"` a correction names (`Operators.update_doc/6`).
+  Only an org owner or the Swarm's `admin` reads it (as `source/3`); anyone
+  else gets `"status" => "forbidden"` and no content. Each read that fails
+  answers `"unavailable"` for its own part.
   """
   @spec block(Project.t(), Agent.t() | nil, User.t()) :: map()
-  def block(%Project{archived_at: nil}, _router, _viewer), do: %{}
-
   def block(%Project{} = project, router, %User{} = viewer) do
     org = Repo.get!(Organization, project.org_id)
+    key = if is_nil(project.archived_at), do: "brain", else: "handover"
 
     cond do
       not owner_or_admin?(org, project, viewer) ->
-        %{"handover" => %{"status" => "forbidden"}}
+        %{key => %{"status" => "forbidden"}}
 
       is_nil(router) ->
         %{
-          "handover" => %{
+          key => %{
             "status" => "ok",
             "memory" => %{"status" => "unavailable"},
             "people" => %{"status" => "unavailable"},
@@ -125,19 +126,20 @@ defmodule BridgeForTeams.Operators.Handover do
         }
 
       true ->
-        %{"handover" => Map.put(contents(org, router), "status", "ok")}
+        %{key => Map.put(contents(org, router, key), "status", "ok")}
     end
   end
 
-  defp contents(org, router) do
+  defp contents(org, router, key) do
     [memory_doc, people_doc] = Operators.memory_docs()
 
     skills =
       case role_skills(router, org) do
-        {:ok, skills} ->
+        {:ok, %{"items" => skills, "total" => total}} ->
           %{
             "status" => "ok",
-            "items" => Enum.map(skills, &Map.take(&1, ~w(skill_id name description)))
+            "items" => Enum.map(skills, &Map.take(&1, ~w(skill_id name description))),
+            "total" => total
           }
 
         {:error, _reason} ->
@@ -145,46 +147,19 @@ defmodule BridgeForTeams.Operators.Handover do
       end
 
     %{
-      "memory" => doc_block(router, memory_doc),
-      "people" => doc_block(router, people_doc),
+      "memory" => doc_block(router, memory_doc, key),
+      "people" => doc_block(router, people_doc, key),
       "skills" => skills
     }
   end
 
   defp unavailable, do: %{"status" => "unavailable", "items" => []}
 
-  defp doc_block(router, path) do
-    case Client.impl().read_agent_file(router.salix_agent_id, path) do
-      {:ok, body} when is_binary(body) ->
-        case utf8_prefix(body, @read_limit) do
-          nil ->
-            %{"status" => "unavailable"}
+  # A colleague who left takes no corrections: its blocks name no revision.
+  defp doc_block(router, path, "brain"), do: Operators.doc_block(router, path)
 
-          content ->
-            %{
-              "status" => "ready",
-              "content" => content,
-              "truncated" => byte_size(content) < byte_size(body)
-            }
-        end
-
-      {:error, :not_found} ->
-        %{"status" => "pending"}
-
-      _error ->
-        %{"status" => "unavailable"}
-    end
-  end
-
-  defp utf8_prefix(body, limit) when byte_size(body) <= limit,
-    do: if(String.valid?(body), do: body)
-
-  defp utf8_prefix(body, limit) do
-    Enum.find_value(limit..max(limit - 3, 0)//-1, fn size ->
-      prefix = binary_part(body, 0, size)
-      if String.valid?(prefix), do: prefix
-    end)
-  end
+  defp doc_block(router, path, "handover"),
+    do: router |> Operators.doc_block(path) |> Map.delete("revision")
 
   @doc """
   Writes `/HANDOVER.md` in the successor's workspace, a copy of what the
@@ -330,18 +305,34 @@ defmodule BridgeForTeams.Operators.Handover do
   end
 
   # The Swarm's own editable Group skills (made by its Router or its
-  # people), for the badge.
+  # people), newest first, at most 50, with how many there are:
+  # one read of the Group catalog, no skill body.
   defp role_skills(%Agent{} = router, org) do
-    case Client.impl().list_agent_skills(router.salix_agent_id, org.salix_tenant_id) do
-      {:ok, %{"skills" => skills}} ->
-        {:ok,
-         skills
-         |> Enum.filter(&(&1["layer"] == "group" and &1["source"] == "custom"))
-         |> Enum.take(@max_skills)}
+    case Client.call_optional(:list_group_skill_summaries, [
+           router.salix_agent_id,
+           org.salix_tenant_id,
+           @max_skills
+         ]) do
+      {:ok, %{"items" => items, "total" => total}} when is_list(items) and is_integer(total) ->
+        {:ok, %{"items" => items, "total" => total}}
 
-      {:error, reason} ->
-        {:error, reason}
+      _unread ->
+        {:error, :unavailable}
     end
+  rescue
+    _exception -> {:error, :unavailable}
+  catch
+    :exit, _reason -> {:error, :unavailable}
+  end
+
+  defp utf8_prefix(body, limit) when byte_size(body) <= limit,
+    do: if(String.valid?(body), do: body)
+
+  defp utf8_prefix(body, limit) do
+    Enum.find_value(limit..max(limit - 3, 0)//-1, fn size ->
+      prefix = binary_part(body, 0, size)
+      if String.valid?(prefix), do: prefix
+    end)
   end
 
   defp quote_doc(:missing), do: "(none)"

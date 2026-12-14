@@ -533,6 +533,14 @@ defmodule SalixAgent.AgentWorkspace do
           _ -> {:halt, {:error, :uuid_mismatch}}
         end
 
+      # Replaces only the version whose content hash the writer read.
+      %{"type" => "vfs_write", "path" => path, "if_match_hash" => expected}, :ok
+      when is_binary(expected) and expected != "" ->
+        case Map.get(state.vfs, path) do
+          %{"hash" => ^expected} -> {:cont, :ok}
+          _ -> {:halt, {:error, :hash_mismatch}}
+        end
+
       _event, :ok ->
         {:cont, :ok}
     end)

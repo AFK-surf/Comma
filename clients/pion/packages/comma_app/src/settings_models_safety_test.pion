@@ -149,7 +149,7 @@ test "models subscription sign-in covers presets, device/callback modes, and cle
   // Expired subscription in ManageProfile offers Sign in re-authorization and clears sign-in on close.
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
-    models: Some(comma_app_state::ModelsView::{
+    models: Some(comma_app_state::ModelsView::{ router_name: "", presets: [],
       router: ("", "", "", false),
       task: ("", "", "", false),
       place: "salix",
@@ -297,6 +297,7 @@ test "plugins personal source shows ready account labels" {
       missing_scopes: [],
       ccu_balance: None,
       active_vm_count: 0,
+      account: None,
     }],
     sources_error: "",
     sources_busy: "",
@@ -358,6 +359,7 @@ test "plugins multi-account personal sources hide redundant ready subtitle and r
       missing_scopes: [],
       ccu_balance: None,
       active_vm_count: 0,
+      account: None,
     }],
     sources_error: "",
     sources_busy: "",

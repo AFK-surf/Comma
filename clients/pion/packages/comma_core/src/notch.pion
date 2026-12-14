@@ -8,6 +8,7 @@
 // excluded from the Notch list.
 
 import "comma_protocol"
+import "comma_workspace"
 
 ///|
 /// Maximum number of Unicode scalar values kept in a single-line Notch progress string
@@ -469,7 +470,7 @@ pub fn with_worker_steps(
 /// Workspace display name for Notch subtitles: team workspaces use their org name (or workspace name);
 /// personal/standard workspaces return `""` so personal rows omit the prefix (`workspaceLabel(w, "")`).
 pub fn notch_workspace_label(ws : NotchWorkspaceMeta) -> String {
-  if ws.kind != "team" {
+  if !comma_workspace::is_team(ws.kind) {
     return ""
   }
   let org = ws.org_name.trim()

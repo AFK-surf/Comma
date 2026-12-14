@@ -10,11 +10,11 @@ import "ui"
 import "view"
 
 fn dpt_md(id : String, name : String, size : Int64, body : String) -> comma_app_state::DriveFile {
-  comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body }
+  comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body, mime: "" }
 }
 
 fn dpt_png(id : String, name : String) -> comma_app_state::DriveFile {
-  comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size: 4096L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindImage, body: "" }
+  comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size: 4096L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindImage, body: "", mime: "" }
 }
 
 fn dpt_drive(files : Array[comma_app_state::DriveFile]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {

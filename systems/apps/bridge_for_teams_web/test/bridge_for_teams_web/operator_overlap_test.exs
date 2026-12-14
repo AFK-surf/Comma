@@ -20,7 +20,17 @@ defmodule BridgeForTeamsWeb.OperatorOverlapTest do
   alias BridgeForTeams.Schema.{Organization, Project, ReconcileOutbox}
 
   setup %{conn: conn} do
+    prev_group_context = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
+    SystemsRuntime.put_env(:salix_agent, :group_context_mod, Salix.Bindings.AgentGroupContext)
+
+    on_exit(fn ->
+      if prev_group_context,
+        do: SystemsRuntime.put_env(:salix_agent, :group_context_mod, prev_group_context),
+        else: SystemsRuntime.delete_env(:salix_agent, :group_context_mod)
+    end)
+
     SalixStore.S3.Fake.reset()
+    bind_product_group_port!()
     %{conn: conn, user: owner, org: org} = register_and_log_in_user(%{conn: conn})
     drain_all()
     %{conn: conn, owner: owner, org: org}
@@ -201,9 +211,8 @@ defmodule BridgeForTeamsWeb.OperatorOverlapTest do
     target = Operators.schedule_id(plain, "day1")
     held = hold_drain(plain.id, target)
     drain_all()
-    # The upgrade, the connect, and the row the start of Day 1 committed for
-    # the probation it moved.
-    assert statuses(plain.id) == ["done", "done", "done"]
+    # The upgrade and the connect.
+    assert statuses(plain.id) == ["done", "done"]
 
     {:ok, first} = Erpc.get_schedule(target)
     assert {:ok, :fired} = fire(first)
@@ -240,9 +249,8 @@ defmodule BridgeForTeamsWeb.OperatorOverlapTest do
     target = Operators.schedule_id(plain, "day1")
     held = hold_drain(plain.id, target)
     drain_all()
-    # The upgrade, the connect, and the row the start of Day 1 committed for
-    # the probation it moved.
-    assert statuses(plain.id) == ["done", "done", "done"]
+    # The upgrade and the connect.
+    assert statuses(plain.id) == ["done", "done"]
 
     {:ok, first} = Erpc.get_schedule(target)
     assert {:ok, :fired} = fire(first)

@@ -469,6 +469,44 @@ class ComposerView @JvmOverloads constructor(
             }
             true
         }
+        var beforeSnapshot = ""
+        var pendingListEdit: OrderedListEdit? = null
+        var pendingNewlineStart = -1
+        addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
+                if (!applyingListContinuation) {
+                    beforeSnapshot = s?.toString().orEmpty()
+                }
+            }
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                if (applyingListContinuation) return
+                if (count == 1 && s != null && start >= 0 && start < s.length && s[start] == '\n') {
+                    pendingListEdit = orderedListNewline(beforeSnapshot, start, start + before)
+                    pendingNewlineStart = start
+                } else {
+                    pendingListEdit = null
+                    pendingNewlineStart = -1
+                }
+            }
+            override fun afterTextChanged(s: android.text.Editable?) {
+                val edit = pendingListEdit ?: return
+                val newlineStart = pendingNewlineStart
+                pendingListEdit = null
+                pendingNewlineStart = -1
+                if (applyingListContinuation || s == null) return
+                applyingListContinuation = true
+                try {
+                    if (edit.insertText.isNotEmpty()) {
+                        s.replace(newlineStart, newlineStart + 1, edit.insertText)
+                    } else {
+                        s.replace(edit.replaceStart, edit.replaceEnd + 1, "")
+                    }
+                    setSelection(edit.caret)
+                } finally {
+                    applyingListContinuation = false
+                }
+            }
+        })
         doAfterTextChanged {
             val before = model.text
             model.updateText(it?.toString().orEmpty())
@@ -670,13 +708,26 @@ class ComposerView @JvmOverloads constructor(
         }
     }
 
+    private var applyingListContinuation = false
+
     /** A line break replaces the selection, or goes at the end with no caret, and the caret follows it. */
     private fun insertLineBreak() {
         val text = editText.text
         val start = minOf(editText.selectionStart, editText.selectionEnd).takeIf { it >= 0 } ?: text.length
         val end = maxOf(editText.selectionStart, editText.selectionEnd).takeIf { it >= 0 } ?: text.length
-        text.replace(start, end, "\n")
-        editText.setSelection(start + 1)
+        val edit = orderedListNewline(text.toString(), start, end)
+        applyingListContinuation = true
+        try {
+            if (edit != null) {
+                text.replace(edit.replaceStart, edit.replaceEnd, edit.insertText)
+                editText.setSelection(edit.caret)
+            } else {
+                text.replace(start, end, "\n")
+                editText.setSelection(start + 1)
+            }
+        } finally {
+            applyingListContinuation = false
+        }
     }
 
     // ---- Attachments ----

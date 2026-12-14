@@ -68,6 +68,17 @@ defmodule SalixWeb.StationTasksTest do
 
     def turns, do: SystemsRuntime.Agent.get(__MODULE__, &Map.get(&1, :turns, []))
 
+    # The Task's record, as the test sets it (`put_task/1`).
+    def task(_group_id, conversation_id) do
+      case SystemsRuntime.Agent.get(__MODULE__, &Map.get(&1, :task)) do
+        nil -> {:error, :not_found}
+        {:error, _reason} = error -> error
+        task -> {:ok, Map.put(task, "conversation_id", conversation_id)}
+      end
+    end
+
+    def put_task(task), do: SystemsRuntime.Agent.update(__MODULE__, &Map.put(&1, :task, task))
+
     def participants(_group_id, _conversation_id),
       do: {:ok, SystemsRuntime.Agent.get(__MODULE__, & &1.participants)}
 
@@ -202,6 +213,9 @@ defmodule SalixWeb.StationTasksTest do
              "for_ms" => 12_000,
              "last_failure" => String.duplicate("x", 300)
            }}
+
+        {{:status, payload}, "task.status"} ->
+          {:ok, payload}
 
         # A station from before task.status.
         {:old, "task.status"} ->
@@ -549,6 +563,103 @@ defmodule SalixWeb.StationTasksTest do
     )
 
     assert_sent(context.row, 3)
+  end
+
+  test "a Task made from a Task request tells its station's Worker, with each person's Message, whose request it is and where the reply goes",
+       context do
+    FakeTask.put_task(%{
+      "kind" => "agent_task",
+      "metadata" => %{
+        "task_request" => %{"id" => "trq_1", "sender_name" => "Lin", "own_request" => false}
+      }
+    })
+
+    run_id = connect!(context.view)
+    assert :ok = StationTasks.joined(context.row)
+
+    settle_receive(
+      {:asked, ^run_id, "task.put", %{"messages" => [router, person], "through" => 2}}
+    )
+
+    # Only the person's Message carries it, never another Agent's.
+    assert router["text"] == "build it"
+    assert "and test it\n\n" <> other = person["text"]
+
+    # Each later person's Message carries it as the Task's request says now.
+    told = fn request ->
+      FakeTask.put_task(%{"kind" => "agent_task", "metadata" => %{"task_request" => request}})
+      seq = length(FakeTask.messages()) + 1
+
+      FakeTask.add(%{
+        "actor_type" => "user",
+        "user_id" => "usr_ann",
+        "content" => "more #{seq}",
+        "created_at" => seq
+      })
+
+      StationTasks.appended(context.row.group_id, "cnv_task")
+
+      settle_receive(
+        {:asked, ^run_id, "task.put", %{"messages" => [%{"text" => text}], "through" => ^seq}}
+      )
+
+      words = "more #{seq}\n\n"
+      assert String.starts_with?(text, words)
+      String.replace_prefix(text, words, "")
+    end
+
+    own = told.(%{"id" => "trq_2", "own_request" => true, "cft_personal" => false})
+    cft = told.(%{"id" => "trq_3", "own_request" => true, "cft_personal" => true})
+
+    # A Task accepted before its request said where the reply goes.
+    before = told.(%{"id" => "trq_4", "sender_name" => "Lin"})
+
+    assert Enum.all?([other, own, cft, before], &(String.trim(&1) != ""))
+    assert length(Enum.uniq([other, own, cft, before])) == 4
+    assert other =~ "Lin"
+    assert before =~ "Lin"
+    refute own =~ "Lin"
+  end
+
+  test "a Task of no Task request gives its station's Worker the person's words alone",
+       context do
+    FakeTask.put_task(%{"kind" => "agent_task", "metadata" => %{}})
+    run_id = connect!(context.view)
+    assert :ok = StationTasks.joined(context.row)
+
+    settle_receive(
+      {:asked, ^run_id, "task.put", %{"messages" => [_, %{"text" => "and test it"}]}}
+    )
+  end
+
+  test "a transient Task read error blocks task.put and does not advance sent", context do
+    FakeTask.put_task({:error, :timeout})
+    run_id = connect!(context.view)
+
+    assert :ok = StationTasks.joined(context.row)
+    settle_after(500)
+    refute_received {:asked, ^run_id, "task.put", _}
+
+    assert {:ok, [%{sent: 0}]} =
+             StationTaskSessions.of_task(context.row.group_id, context.row.conversation_id)
+
+    # Once the read recovers, the retry delivers the same messages with the request guidance.
+    FakeTask.put_task(%{
+      "kind" => "agent_task",
+      "metadata" => %{
+        "task_request" => %{"id" => "trq_retry", "sender_name" => "Lin", "own_request" => false}
+      }
+    })
+
+    settle_after(2_500)
+
+    settle_receive(
+      {:asked, ^run_id, "task.put", %{"messages" => [_router, person], "through" => 2}}
+    )
+
+    assert "and test it\n\n" <> guidance = person["text"]
+    assert String.trim(guidance) != ""
+    assert guidance =~ "Lin"
   end
 
   test "a station is given where the Task opens, with its invite and each put, once the product has links",
@@ -1228,6 +1339,42 @@ defmodule SalixWeb.StationTasksTest do
                "task_turn_failed" => %{"reason" => "other"}
              }
            } = List.last(FakeTask.messages())
+
+    # Station notice: "stopped" marks task_turn_stopped without counting a fault interruption;
+    # generic `true` marks station_notice: true without setting message_type.
+    assert {:ok, _} =
+             StationTasks.post(
+               context.view,
+               Map.merge(post, %{
+                 "key" => "k-stopped",
+                 "text" => "已停止当前任务",
+                 "station_notice" => "stopped"
+               })
+             )
+
+    refute_received {:interrupted, _}
+
+    assert %{
+             "metadata" => %{
+               "message_type" => "task_turn_stopped",
+               "station_notice" => "stopped"
+             }
+           } = List.last(FakeTask.messages())
+
+    assert {:ok, _} =
+             StationTasks.post(
+               context.view,
+               Map.merge(post, %{
+                 "key" => "k-generic-notice",
+                 "text" => "checkout failed",
+                 "station_notice" => true
+               })
+             )
+
+    refute_received {:interrupted, _}
+    generic_meta = List.last(FakeTask.messages())["metadata"]
+    assert generic_meta["station_notice"] == true
+    refute Map.has_key?(generic_meta, "message_type")
 
     notice = fn key ->
       StationTasks.notice(
@@ -2373,5 +2520,48 @@ defmodule SalixWeb.StationTasksTest do
              })
 
     refute_received {:asked, ^run_id, "task.leave", %{"task" => ^borrower_task}}
+  end
+
+  test "session_status parses last_turn_outcome and omits the key for older stations", context do
+    group = context.row.group_id
+    assert :ok = StationTasks.joined(context.row)
+    _run_id = connect!(context.view)
+
+    for {raw, expected} <- [
+          {"completed", :completed},
+          {"failed", :failed},
+          {"aborted", :aborted},
+          {nil, :none},
+          {"unexpected", :unknown}
+        ] do
+      Station.answer(
+        {:status,
+         %{
+           "state" => "idle",
+           "pending" => 0,
+           "for_ms" => 1_000,
+           "last_failure" => nil,
+           "last_turn_outcome" => raw
+         }}
+      )
+
+      assert {:ok, %{state: :idle, last_turn_outcome: ^expected}} =
+               StationTasks.session_status(group, "cnv_task")
+    end
+
+    # Older station without last_turn_outcome key omits it for backwards compatibility.
+    Station.answer(
+      {:status,
+       %{
+         "state" => "idle",
+         "pending" => 0,
+         "for_ms" => 1_000,
+         "last_failure" => nil
+       }}
+    )
+
+    assert {:ok, legacy} = StationTasks.session_status(group, "cnv_task")
+    assert legacy.state == :idle
+    refute Map.has_key?(legacy, :last_turn_outcome)
   end
 end

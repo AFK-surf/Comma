@@ -303,7 +303,17 @@ function createFileOperations() {
   const files = new Map<string, Uint8Array>();
 
   return {
+    directories,
     files,
+    createDirectoryExclusive: vi.fn(async (path: string) => {
+      if (!directories.has(dirname(path))) {
+        throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+      }
+      if (directories.has(path) || files.has(path)) {
+        throw Object.assign(new Error(`EEXIST: ${path}`), { code: "EEXIST" });
+      }
+      directories.add(path);
+    }),
     createExclusive: vi.fn(async (path: string, content: Uint8Array) => {
       if (!directories.has(dirname(path))) {
         throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
@@ -336,7 +346,7 @@ function createFileOperations() {
     ensureDirectory: vi.fn(async (path: string) => {
       directories.add(path);
     }),
-    exists: vi.fn(async (path: string) => files.has(path)),
+    exists: vi.fn(async (path: string) => files.has(path) || directories.has(path)),
   };
 }
 
@@ -480,5 +490,69 @@ describe("selected download applications", () => {
     await expect(
       createDownloads().service.listOpenApplications({ fileName: "report.pdf" })
     ).resolves.toEqual({ status: "unavailable" });
+  });
+});
+
+describe("batch download directories", () => {
+  it("allocates unique directories with collision suffixes and reveals them", async () => {
+    const { fileOperations, revealPath, service } = createDownloads();
+    const first = await service.allocateDownloadDirectory("Family iOS Oct 2026 (2)");
+    const second = await service.allocateDownloadDirectory("Family iOS Oct 2026 (2)");
+
+    expect(first.dirName).toBe("Family iOS Oct 2026 (2)");
+    expect(second.dirName).toBe("Family iOS Oct 2026 (2) (1)");
+    expect(
+      fileOperations.directories.has(
+        join(DOWNLOADS_DIRECTORY, "Family iOS Oct 2026 (2)")
+      )
+    ).toBe(true);
+    expect(
+      fileOperations.directories.has(
+        join(DOWNLOADS_DIRECTORY, "Family iOS Oct 2026 (2) (1)")
+      )
+    ).toBe(true);
+
+    await expect(
+      service.revealDownload({ downloadRef: first.downloadRef })
+    ).resolves.toEqual({ status: "revealed" });
+    expect(revealPath).toHaveBeenCalledWith(
+      join(DOWNLOADS_DIRECTORY, "Family iOS Oct 2026 (2)")
+    );
+  });
+
+  it("saves files into sanitized nested relativeDir paths without escaping Downloads", async () => {
+    const { fileOperations, service } = createDownloads();
+    const saved = await service.saveDownload({
+      content: new Uint8Array([1, 2, 3]),
+      fileName: "shot.png",
+      relativeDir: "Family iOS Oct 2026 (2)/../../screens/./sub",
+    });
+
+    expect(saved.status).toBe("saved");
+    const expectedPath = join(
+      DOWNLOADS_DIRECTORY,
+      "Family iOS Oct 2026 (2)",
+      "screens",
+      "sub",
+      "shot.png"
+    );
+    expect(fileOperations.files.get(expectedPath)).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
+  it("keeps a batch directory handle revealable after saving more than 256 files", async () => {
+    const { revealPath, service } = createDownloads();
+    const dir = await service.allocateDownloadDirectory("Large Batch");
+    for (let i = 0; i < 260; i += 1) {
+      await service.saveDownload({
+        content: new Uint8Array([i & 0xff]),
+        fileName: `f-${i}.bin`,
+        relativeDir: dir.dirName,
+      });
+    }
+
+    await expect(
+      service.revealDownload({ downloadRef: dir.downloadRef })
+    ).resolves.toEqual({ status: "revealed" });
+    expect(revealPath).toHaveBeenCalledWith(join(DOWNLOADS_DIRECTORY, "Large Batch"));
   });
 });

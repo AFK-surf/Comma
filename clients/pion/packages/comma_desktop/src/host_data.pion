@@ -15,11 +15,9 @@
 // own log still goes to its default folder, the install folder.
 
 import "comma_net"
+import "host"
 import "signals"
 
-// (the folder Invar's host settled on for this run: its `mb_win_data_root` (host/native/win.h; name and meaning kept by
-// Invar), read until its hostapi `data_dir()` comes; asked here alone)
-extern "C" fn comma_host_data_root(out_len : Ptr) -> Ptr
 extern "C" fn comma_dir_ready(path : Ptr) -> Int
 extern "C" fn comma_expand_env(path : Ptr, out_len : Ptr) -> Ptr
 extern "C" fn comma_known_local_app_data(out_len : Ptr) -> Ptr
@@ -139,7 +137,9 @@ fn host_c_string(f : (Ptr) -> Ptr) -> String {
 /// The system's own (native/host_data.c).
 pub fn native_host_data_ports() -> HostDataPorts {
   HostDataPorts::{
-    root: fn() { host_c_string(fn(out_len : Ptr) { comma_host_data_root(out_len) }) },
+    // (the folder Invar's host settled on for this run, its `hostapi::data_root`: asked of the native host itself, as
+    // `host::install` has not run yet when the start asks)
+    root: fn() { (host::native_host().data_root)() },
     ready: fn(path : String) {
       let r = comma_dir_ready(path.as_cstr())
       let _ = path.length()

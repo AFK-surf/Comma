@@ -82,6 +82,7 @@ export const collaborationSchema = lazySchema(() =>
       members: z.array(memberSchema),
       member_count: z.number().int().nonnegative().optional(),
       invited_at: z.number().nullable(),
+      task_status: z.string().nullable().optional(),
     })
     .strip()
 );

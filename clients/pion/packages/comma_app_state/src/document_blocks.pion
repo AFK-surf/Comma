@@ -1,0 +1,906 @@
+// A Markdown document as its block editor holds it, and back (documentEditorModel.ts, documentColors.ts,
+// documentRevision.ts): each block a heading, a paragraph, a list item (bulleted, numbered or a task, with its depth),
+// a quote, a code block, a divider, a table, or Markdown the editor has no block for, kept as it was written (an
+// equation, HTML, a picture). A block's words are its inline Markdown as written, so bold, links and code in a line
+// keep their syntax; a colour given to a whole block's text or ground is the document's inline HTML around it
+// (`<span data-color="red">`, `<mark data-color="red">`), one of a fixed set of names the page draws from its palette.
+// Front matter (`---` … `---` at the top) is no part of the page: set aside and written back unchanged. A table's rows
+// and columns are added, moved, cleared and removed here, each cell its inline Markdown.
+
+///|
+/// The colours a reader gives to a document's text and to the ground behind it (documentColors.ts).
+pub let document_colors : Array[String] = ["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"]
+
+///|
+/// What a block is.
+#derive(Eq)
+pub enum DocKind {
+  DocParagraph
+  DocHeading(Int)
+  DocBullet
+  DocNumbered
+  DocTodo(Bool)
+  DocQuote
+  DocCode(String)
+  DocDivider
+  DocTable
+  DocRaw
+}
+
+///|
+/// A block of the document: what it is, its words (inline Markdown; a code block's code; a raw block's Markdown), the
+/// colour of its text and of its ground ("" none), a list item's depth, a table's cells (its first row the header) and
+/// its columns' alignments ("", "left", "center", "right").
+#derive(Eq)
+pub struct DocBlock {
+  kind : DocKind
+  text : String
+  color : String
+  ground : String
+  depth : Int
+  cells : Array[Array[String]]
+  aligns : Array[String]
+}
+
+///|
+/// A block of `kind` holding `text`, no colour, at the top level.
+pub fn doc_block(kind : DocKind, text : String) -> DocBlock {
+  DocBlock::{ kind, text, color: "", ground: "", depth: 0, cells: [], aligns: [] }
+}
+
+///|
+/// A table of `rows` by `columns` empty cells, its first row the header.
+pub fn doc_table(rows : Int, columns : Int) -> DocBlock {
+  let cells : Array[Array[String]] = []
+  for _r in 0..<rows {
+    let row : Array[String] = []
+    for _c in 0..<columns {
+      row.push("")
+    }
+    cells.push(row)
+  }
+  let aligns : Array[String] = []
+  for _c in 0..<columns {
+    aligns.push("")
+  }
+  DocBlock::{ ..doc_block(DocKind::DocTable, ""), cells, aligns }
+}
+
+// --- Reading -----------------------------------------------------------------------------------------------------
+
+fn doc_lines(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x0A || c == 0x0D {
+      out.push(s.slice(start, i))
+      if c == 0x0D && i + 1 < s.length() && s.code_unit_at(i + 1) == 0x0A {
+        i += 1
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  out.push(s.slice(start, s.length()))
+  out
+}
+
+fn blank(line : String) -> Bool {
+  line.trim(" \t").to_string() == ""
+}
+
+// (spaces before a line's text, a tab as four)
+fn indent_of(line : String) -> Int {
+  let mut n = 0
+  let mut i = 0
+  while i < line.length() {
+    let c = line.code_unit_at(i)
+    if c == 0x20 {
+      n += 1
+    } else if c == 0x09 {
+      n += 4
+    } else {
+      break
+    }
+    i += 1
+  }
+  n
+}
+
+fn strip_cr(line : String) -> String {
+  if line.ends_with("\r") { line.slice(0, line.length() - 1) } else { line }
+}
+
+fn trim_start(line : String) -> String {
+  let mut i = 0
+  while i < line.length() && (line.code_unit_at(i) == 0x20 || line.code_unit_at(i) == 0x09) {
+    i += 1
+  }
+  line.slice(i, line.length())
+}
+
+///|
+/// A document's front matter as written (with its closing line and the line break after it) and its page.
+pub fn document_parts(markdown : String) -> (String, String) {
+  if !(markdown.starts_with("---\n") || markdown.starts_with("---\r\n")) {
+    return ("", markdown)
+  }
+  let first = if markdown.starts_with("---\r\n") { 5 } else { 4 }
+  let mut i = first
+  while i < markdown.length() {
+    // (a line that is `---` alone closes it)
+    let line_end = {
+      let mut e = i
+      while e < markdown.length() && markdown.code_unit_at(e) != 0x0A {
+        e += 1
+      }
+      e
+    }
+    let line = strip_cr(markdown.slice(i, line_end))
+    if line == "---" || line == "..." {
+      let end = if line_end < markdown.length() { line_end + 1 } else { line_end }
+      return (markdown.slice(0, end), markdown.slice(end, markdown.length()))
+    }
+    i = line_end + 1
+  }
+  ("", markdown)
+}
+
+// (a fence's marker and its language: "```js" -> ("```", "js"); None for no fence)
+fn fence_of(line : String) -> Option[(String, String)] {
+  let t = trim_start(line)
+  if indent_of(line) > 3 {
+    return None
+  }
+  for ch in ["`", "~"] {
+    let mut n = 0
+    while n < t.length() && t.slice(n, n + 1) == ch {
+      n += 1
+    }
+    if n >= 3 {
+      let lang = t.slice(n, t.length()).trim(" \t").to_string()
+      let word = {
+        let mut e = 0
+        while e < lang.length() && lang.code_unit_at(e) != 0x20 {
+          e += 1
+        }
+        lang.slice(0, e)
+      }
+      return Some((t.slice(0, n), word))
+    }
+  }
+  None
+}
+
+fn heading_of(line : String) -> Option[(Int, String)] {
+  if indent_of(line) > 3 {
+    return None
+  }
+  let t = trim_start(line)
+  let mut n = 0
+  while n < t.length() && t.code_unit_at(n) == 0x23 {
+    n += 1
+  }
+  if n < 1 || n > 6 {
+    return None
+  }
+  if n == t.length() {
+    return Some((n, ""))
+  }
+  if t.code_unit_at(n) != 0x20 && t.code_unit_at(n) != 0x09 {
+    return None
+  }
+  let mut words = t.slice(n, t.length()).trim(" \t").to_string()
+  // (closing hashes dropped)
+  let mut e = words.length()
+  while e > 0 && words.code_unit_at(e - 1) == 0x23 {
+    e -= 1
+  }
+  if e < words.length() && (e == 0 || words.code_unit_at(e - 1) == 0x20) {
+    words = words.slice(0, e).trim(" ").to_string()
+  }
+  Some((n, words))
+}
+
+fn rule_of(line : String) -> Bool {
+  if indent_of(line) > 3 {
+    return false
+  }
+  let t = line.trim(" \t").to_string()
+  if t.length() < 3 {
+    return false
+  }
+  let c = t.code_unit_at(0)
+  if c != 0x2D && c != 0x2A && c != 0x5F {
+    return false
+  }
+  let mut count = 0
+  for i in 0..<t.length() {
+    let d = t.code_unit_at(i)
+    if d == c {
+      count += 1
+    } else if d != 0x20 && d != 0x09 {
+      return false
+    }
+  }
+  count >= 3
+}
+
+// (a list item: its kind, its depth (two spaces a level), its words; None for no item)
+fn item_of(line : String) -> Option[(DocKind, Int, String)] {
+  let ind = indent_of(line)
+  let t = trim_start(line)
+  let depth = ind / 2
+  if t.length() >= 2 && (t.code_unit_at(0) == 0x2D || t.code_unit_at(0) == 0x2A || t.code_unit_at(0) == 0x2B) && (t.code_unit_at(1) == 0x20 || t.code_unit_at(1) == 0x09) {
+    let rest = t.slice(2, t.length())
+    if rest.starts_with("[ ] ") || rest == "[ ]" {
+      return Some((DocKind::DocTodo(false), depth, if rest.length() > 4 { rest.slice(4, rest.length()) } else { "" }))
+    }
+    if rest.starts_with("[x] ") || rest.starts_with("[X] ") || rest == "[x]" || rest == "[X]" {
+      return Some((DocKind::DocTodo(true), depth, if rest.length() > 4 { rest.slice(4, rest.length()) } else { "" }))
+    }
+    return Some((DocKind::DocBullet, depth, rest))
+  }
+  if t.length() == 1 && (t == "-" || t == "*" || t == "+") {
+    return Some((DocKind::DocBullet, depth, ""))
+  }
+  let mut n = 0
+  while n < t.length() && n < 9 && t.code_unit_at(n) >= 0x30 && t.code_unit_at(n) <= 0x39 {
+    n += 1
+  }
+  if n > 0 && n + 1 <= t.length() && (t.code_unit_at(n) == 0x2E || t.code_unit_at(n) == 0x29) && (n + 1 == t.length() || t.code_unit_at(n + 1) == 0x20) {
+    return Some((DocKind::DocNumbered, depth, if n + 2 <= t.length() { t.slice(n + 2, t.length()) } else { "" }))
+  }
+  None
+}
+
+// (a table row's cells, its outer pipes dropped and `\|` read as a pipe)
+fn row_cells(line : String) -> Array[String] {
+  let t = line.trim(" \t").to_string()
+  let s = if t.starts_with("|") { t.slice(1, t.length()) } else { t }
+  let body = if s.ends_with("|") && !s.ends_with("\\|") { s.slice(0, s.length() - 1) } else { s }
+  let out : Array[String] = []
+  let cell = StringBuilder::new()
+  let mut i = 0
+  while i < body.length() {
+    let c = body.code_unit_at(i)
+    if c == 0x5C && i + 1 < body.length() && body.code_unit_at(i + 1) == 0x7C {
+      cell.write_string("|")
+      i += 2
+      continue
+    }
+    if c == 0x7C {
+      out.push(cell.to_string().trim(" \t").to_string())
+      cell.reset()
+      i += 1
+      continue
+    }
+    cell.write_string(body.slice(i, i + 1))
+    i += 1
+  }
+  out.push(cell.to_string().trim(" \t").to_string())
+  out
+}
+
+// (a delimiter row's alignments; None where the line is none)
+fn delimiter_of(line : String) -> Option[Array[String]] {
+  if !line.contains("-") {
+    return None
+  }
+  let out : Array[String] = []
+  for c in row_cells(line) {
+    if c.length() == 0 {
+      return None
+    }
+    let left = c.starts_with(":")
+    let right = c.ends_with(":")
+    let mid = c.slice(if left { 1 } else { 0 }, if right { c.length() - 1 } else { c.length() })
+    if mid.length() == 0 {
+      return None
+    }
+    for i in 0..<mid.length() {
+      if mid.code_unit_at(i) != 0x2D {
+        return None
+      }
+    }
+    out.push(if left && right { "center" } else if right { "right" } else if left { "left" } else { "" })
+  }
+  Some(out)
+}
+
+///|
+/// The colour a whole block's words wear (documentColors.ts `documentColorOf`): `<span data-color="red">…</span>` for its
+/// text, `<mark data-color="red">…</mark>` for its ground, the ground outside the text's; its words without them.
+pub fn doc_color_of(words : String) -> (String, String, String) {
+  let mut w = words
+  let mut ground = ""
+  let mut color = ""
+  match color_wrap(w, "mark") {
+    Some((c, inner)) => {
+      ground = c
+      w = inner
+    }
+    None => ()
+  }
+  match color_wrap(w, "span") {
+    Some((c, inner)) => {
+      color = c
+      w = inner
+    }
+    None => ()
+  }
+  (w, color, ground)
+}
+
+// (`<tag data-color="name">inner</tag>` around all of `w`, its name one of the palette's: (name, inner))
+fn color_wrap(w : String, tag : String) -> Option[(String, String)] {
+  let open = "<" + tag + " data-color=\""
+  let close = "</" + tag + ">"
+  if !w.starts_with(open) || !w.ends_with(close) {
+    return None
+  }
+  let rest = w.slice(open.length(), w.length())
+  let mut q = 0
+  while q < rest.length() && rest.code_unit_at(q) != 0x22 {
+    q += 1
+  }
+  if q >= rest.length() || q + 2 > rest.length() || rest.code_unit_at(q + 1) != 0x3E {
+    return None
+  }
+  let name = rest.slice(0, q)
+  if !document_colors.contains(name) {
+    return None
+  }
+  let inner = rest.slice(q + 2, rest.length() - close.length())
+  // (one element around all of it: no other of the same tag closes inside)
+  if inner.contains(close) {
+    return None
+  }
+  Some((name, inner))
+}
+
+///|
+/// A block's words with their colour around them (documentColors.ts `documentColorElement`): a name the palette has
+/// not is no colour.
+pub fn doc_colored(words : String, color : String, ground : String) -> String {
+  let mut w = words
+  if color != "" && document_colors.contains(color) && w != "" {
+    w = "<span data-color=\"" + color + "\">" + w + "</span>"
+  }
+  if ground != "" && document_colors.contains(ground) && w != "" {
+    w = "<mark data-color=\"" + ground + "\">" + w + "</mark>"
+  }
+  w
+}
+
+fn colored_block(kind : DocKind, words : String, depth : Int) -> DocBlock {
+  let (w, color, ground) = doc_color_of(words)
+  DocBlock::{ ..doc_block(kind, w), color, ground, depth }
+}
+
+///|
+/// A document's page as blocks (documentEditorModel.ts `documentToEditor`), its front matter set aside; at least one
+/// (an empty paragraph).
+pub fn document_blocks(markdown : String) -> (String, Array[DocBlock]) {
+  let (front, page) = document_parts(markdown)
+  let lines = doc_lines(page)
+  let out : Array[DocBlock] = []
+  let mut i = 0
+  let n = lines.length()
+  while i < n {
+    let line = lines[i]
+    if blank(line) {
+      i += 1
+      continue
+    }
+    match fence_of(line) {
+      Some((marker, lang)) => {
+        let code : Array[String] = []
+        i += 1
+        while i < n {
+          let t = lines[i].trim(" \t").to_string()
+          if t.starts_with(marker) && t.slice(marker.length(), t.length()).trim(marker.slice(0, 1)).to_string() == "" {
+            i += 1
+            break
+          }
+          code.push(lines[i])
+          i += 1
+        }
+        out.push(doc_block(DocKind::DocCode(lang), code.join("\n")))
+        continue
+      }
+      None => ()
+    }
+    match heading_of(line) {
+      Some((level, words)) => {
+        out.push(colored_block(DocKind::DocHeading(level), words, 0))
+        i += 1
+        continue
+      }
+      None => ()
+    }
+    if rule_of(line) {
+      out.push(doc_block(DocKind::DocDivider, ""))
+      i += 1
+      continue
+    }
+    if trim_start(line).starts_with(">") {
+      let quote : Array[String] = []
+      while i < n && trim_start(lines[i]).starts_with(">") {
+        let t = trim_start(lines[i])
+        quote.push(if t.starts_with("> ") { t.slice(2, t.length()) } else { t.slice(1, t.length()) })
+        i += 1
+      }
+      out.push(colored_block(DocKind::DocQuote, quote.join("\n"), 0))
+      continue
+    }
+    match item_of(line) {
+      Some((kind, depth, words)) => {
+        // (an item's lazy continuation lines join its words)
+        let parts = [words]
+        i += 1
+        while i < n && !blank(lines[i]) && item_of(lines[i]) is None && fence_of(lines[i]) is None && heading_of(lines[i]) is None && indent_of(lines[i]) >= 2 {
+          parts.push(trim_start(lines[i]))
+          i += 1
+        }
+        out.push(colored_block(kind, parts.join(" "), depth))
+        continue
+      }
+      None => ()
+    }
+    // (a table: a row of pipes over a delimiter row)
+    if line.contains("|") && i + 1 < n {
+      match delimiter_of(lines[i + 1]) {
+        Some(aligns) => {
+          let head = row_cells(line)
+          if head.length() == aligns.length() {
+            let cells : Array[Array[String]] = [head]
+            i += 2
+            while i < n && !blank(lines[i]) && lines[i].contains("|") {
+              let row = row_cells(lines[i])
+              while row.length() < head.length() {
+                row.push("")
+              }
+              let fitted : Array[String] = []
+              for c in 0..<head.length() {
+                fitted.push(row[c])
+              }
+              cells.push(fitted)
+              i += 1
+            }
+            out.push(DocBlock::{ ..doc_block(DocKind::DocTable, ""), cells, aligns })
+            continue
+          }
+        }
+        None => ()
+      }
+    }
+    // (HTML or a picture alone: kept as written)
+    let t = trim_start(line)
+    if t.starts_with("<") || t.starts_with("![") || t.starts_with("$$") {
+      let raw : Array[String] = []
+      while i < n && !blank(lines[i]) {
+        raw.push(lines[i])
+        i += 1
+      }
+      let joined = raw.join("\n")
+      // (a coloured paragraph is inline HTML around words: a paragraph with its colour)
+      let (w, color, ground) = doc_color_of(joined)
+      if (color != "" || ground != "") && !w.contains("\n") {
+        out.push(DocBlock::{ ..doc_block(DocKind::DocParagraph, w), color, ground })
+      } else {
+        out.push(doc_block(DocKind::DocRaw, joined))
+      }
+      continue
+    }
+    // (a paragraph: its lines, a line break in the source a space in the page)
+    let para : Array[String] = []
+    while i < n && !blank(lines[i]) && fence_of(lines[i]) is None && heading_of(lines[i]) is None && !rule_of(lines[i]) && !trim_start(lines[i]).starts_with(">") && item_of(lines[i]) is None {
+      para.push(lines[i].trim(" \t").to_string())
+      i += 1
+    }
+    if para.length() == 0 {
+      out.push(doc_block(DocKind::DocRaw, line))
+      i += 1
+    } else {
+      out.push(colored_block(DocKind::DocParagraph, para.join(" "), 0))
+    }
+  }
+  if out.length() == 0 {
+    out.push(doc_block(DocKind::DocParagraph, ""))
+  }
+  (front, out)
+}
+
+// --- Writing -----------------------------------------------------------------------------------------------------
+
+fn cell_text(c : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<c.length() {
+    let ch = c.code_unit_at(i)
+    if ch == 0x7C {
+      sb.write_string("\\|")
+    } else if ch == 0x0A || ch == 0x0D {
+      sb.write_string(" ")
+    } else {
+      sb.write_string(c.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn list_kind(k : DocKind) -> Int {
+  match k {
+    DocKind::DocBullet => 1
+    DocKind::DocNumbered => 2
+    DocKind::DocTodo(_) => 3
+    _ => 0
+  }
+}
+
+///|
+/// The Markdown of `blocks` (documentExport.ts `documentMarkdown` over documentEditorModel.ts `editorToDocument`):
+/// `front` as it was, then each block, a blank line between blocks and one line break between items of one list; an
+/// empty paragraph is no paragraph of the document.
+pub fn document_markdown(front : String, blocks : Array[DocBlock]) -> String {
+  let parts : Array[String] = []
+  let mut prev_list = 0
+  // (each depth's count of a numbered list)
+  let counts : Array[Int] = []
+  for b in blocks {
+    let lk = list_kind(b.kind)
+    let words = doc_colored(b.text, b.color, b.ground)
+    let piece = match b.kind {
+      DocKind::DocParagraph => if b.text.trim(" \t").to_string() == "" { "" } else { words }
+      DocKind::DocHeading(l) => {
+        let level = if l < 1 { 1 } else if l > 6 { 6 } else { l }
+        let hashes = StringBuilder::new()
+        for _k in 0..<level {
+          hashes.write_string("#")
+        }
+        hashes.to_string() + " " + words
+      }
+      DocKind::DocBullet | DocKind::DocNumbered | DocKind::DocTodo(_) => {
+        let pad = StringBuilder::new()
+        for _k in 0..<b.depth {
+          pad.write_string("  ")
+        }
+        while counts.length() <= b.depth {
+          counts.push(0)
+        }
+        if prev_list == 0 || prev_list != lk {
+          for k in 0..<counts.length() {
+            counts[k] = 0
+          }
+        }
+        // (deeper counts start again under a new parent)
+        for k in (b.depth + 1)..<counts.length() {
+          counts[k] = 0
+        }
+        let marker = match b.kind {
+          DocKind::DocNumbered => {
+            counts[b.depth] = counts[b.depth] + 1
+            "\{counts[b.depth]}. "
+          }
+          DocKind::DocTodo(done) => if done { "- [x] " } else { "- [ ] " }
+          _ => "- "
+        }
+        pad.to_string() + marker + words
+      }
+      DocKind::DocQuote => {
+        let lines : Array[String] = []
+        for l in doc_lines(words) {
+          lines.push(if l == "" { ">" } else { "> " + l })
+        }
+        lines.join("\n")
+      }
+      DocKind::DocCode(lang) => {
+        // (a fence longer than any run of backticks in the code)
+        let mut longest = 0
+        let mut run = 0
+        for i in 0..<b.text.length() {
+          if b.text.code_unit_at(i) == 0x60 {
+            run += 1
+            if run > longest {
+              longest = run
+            }
+          } else {
+            run = 0
+          }
+        }
+        let fence = StringBuilder::new()
+        for _k in 0..<(if longest >= 3 { longest + 1 } else { 3 }) {
+          fence.write_string("`")
+        }
+        fence.to_string() + lang + "\n" + b.text + (if b.text == "" { "" } else { "\n" }) + fence.to_string()
+      }
+      DocKind::DocDivider => "---"
+      DocKind::DocTable => {
+        if b.cells.length() == 0 {
+          ""
+        } else {
+          let cols = b.cells[0].length()
+          let lines : Array[String] = []
+          for r, row in b.cells {
+            let cs : Array[String] = []
+            for c in 0..<cols {
+              cs.push(cell_text(if c < row.length() { row[c] } else { "" }))
+            }
+            lines.push("| " + cs.join(" | ") + " |")
+            if r == 0 {
+              let ds : Array[String] = []
+              for c in 0..<cols {
+                let a = if c < b.aligns.length() { b.aligns[c] } else { "" }
+                ds.push(if a == "center" { ":---:" } else if a == "right" { "---:" } else if a == "left" { ":---" } else { "---" })
+              }
+              lines.push("| " + ds.join(" | ") + " |")
+            }
+          }
+          lines.join("\n")
+        }
+      }
+      DocKind::DocRaw => b.text.trim("\n").to_string()
+    }
+    if piece == "" {
+      prev_list = 0
+      continue
+    }
+    if parts.length() > 0 {
+      parts.push(if lk != 0 && lk == prev_list { "\n" } else { "\n\n" })
+    }
+    parts.push(piece)
+    prev_list = lk
+  }
+  let page = parts.join("")
+  front + (if page == "" { "" } else { page + "\n" })
+}
+
+// --- Editing -----------------------------------------------------------------------------------------------------
+
+///|
+/// `blocks` with block `at` replaced by `b`.
+pub fn doc_put(blocks : Array[DocBlock], at : Int, b : DocBlock) -> Array[DocBlock] {
+  let out = blocks.copy()
+  if at >= 0 && at < out.length() {
+    out[at] = b
+  }
+  out
+}
+
+///|
+/// `blocks` with `b` put in after block `at` (-1: first).
+pub fn doc_insert_after(blocks : Array[DocBlock], at : Int, b : DocBlock) -> Array[DocBlock] {
+  let out : Array[DocBlock] = []
+  if at < 0 {
+    out.push(b)
+  }
+  for i, x in blocks {
+    out.push(x)
+    if i == at {
+      out.push(b)
+    }
+  }
+  out
+}
+
+///|
+/// `blocks` without block `at`; an empty paragraph where none is left.
+pub fn doc_remove(blocks : Array[DocBlock], at : Int) -> Array[DocBlock] {
+  let out : Array[DocBlock] = []
+  for i, x in blocks {
+    if i != at {
+      out.push(x)
+    }
+  }
+  if out.length() == 0 {
+    out.push(doc_block(DocKind::DocParagraph, ""))
+  }
+  out
+}
+
+///|
+/// `blocks` with block `at` moved by `by` places (-1 up, 1 down), where it can go.
+pub fn doc_move(blocks : Array[DocBlock], at : Int, by : Int) -> Array[DocBlock] {
+  let to = at + by
+  if at < 0 || at >= blocks.length() || to < 0 || to >= blocks.length() {
+    return blocks
+  }
+  let out = blocks.copy()
+  let x = out[at]
+  out[at] = out[to]
+  out[to] = x
+  out
+}
+
+///|
+/// Block `b` turned into `kind` (the `/` menu's "Turn into"): its words kept (a divider's and a table's none; a table
+/// made 3 by 3 where it was none), its colour kept where the new kind takes words.
+pub fn doc_turn_into(b : DocBlock, kind : DocKind) -> DocBlock {
+  match kind {
+    DocKind::DocDivider => doc_block(DocKind::DocDivider, "")
+    DocKind::DocTable => if b.kind == DocKind::DocTable { b } else { doc_table(3, 3) }
+    DocKind::DocCode(_) => DocBlock::{ ..doc_block(kind, b.text), depth: 0 }
+    _ => {
+      let words = match b.kind {
+        DocKind::DocTable | DocKind::DocDivider => ""
+        _ => b.text
+      }
+      let keeps_depth = list_kind(kind) != 0
+      DocBlock::{ ..b, kind, text: words, cells: [], aligns: [], depth: if keeps_depth { b.depth } else { 0 } }
+    }
+  }
+}
+
+///|
+/// What a table's row or column does (DocumentTableControls.tsx): insert one before or after, duplicate, clear its
+/// cells, remove it; a column's alignment.
+#derive(Eq)
+pub enum TableAct {
+  RowAbove(Int)
+  RowBelow(Int)
+  RowDuplicate(Int)
+  RowClear(Int)
+  RowDelete(Int)
+  ColumnLeft(Int)
+  ColumnRight(Int)
+  ColumnDuplicate(Int)
+  ColumnClear(Int)
+  ColumnDelete(Int)
+  ColumnAlign(Int, String)
+  AddRow
+  AddColumn
+}
+
+///|
+/// Table `b` after `act`; None where it leaves no table (its last row or column removed: the table goes). The header
+/// row stays first: a row put above it goes below it.
+pub fn doc_table_act(b : DocBlock, act : TableAct) -> Option[DocBlock] {
+  let cols = if b.cells.length() > 0 { b.cells[0].length() } else { 0 }
+  let empty_row = fn() -> Array[String] {
+    let r : Array[String] = []
+    for _c in 0..<cols {
+      r.push("")
+    }
+    r
+  }
+  let rows_with = fn(f : (Int, Array[String], Array[Array[String]]) -> Unit) -> Array[Array[String]] {
+    let out : Array[Array[String]] = []
+    for i, r in b.cells {
+      f(i, r, out)
+    }
+    out
+  }
+  let map_cols = fn(f : (Array[String]) -> Array[String]) -> Array[Array[String]] {
+    let out : Array[Array[String]] = []
+    for r in b.cells {
+      out.push(f(r))
+    }
+    out
+  }
+  let at_col = fn(r : Array[String], c : Int, put : (Array[String], Int, String) -> Unit) -> Array[String] {
+    let out : Array[String] = []
+    for i, v in r {
+      put(out, i, v)
+    }
+    let _ = c
+    out
+  }
+  match act {
+    TableAct::RowAbove(at) => Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { if i == at && at > 0 { out.push(empty_row()) }; out.push(r); if i == 0 && at == 0 { out.push(empty_row()) } }) })
+    TableAct::RowBelow(at) => Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { out.push(r); if i == at { out.push(empty_row()) } }) })
+    TableAct::RowDuplicate(at) => Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { out.push(r); if i == at { out.push(r.copy()) } }) })
+    TableAct::RowClear(at) => Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { out.push(if i == at { empty_row() } else { r }) }) })
+    TableAct::RowDelete(at) => {
+      if b.cells.length() <= 1 {
+        return None
+      }
+      Some(DocBlock::{ ..b, cells: rows_with(fn(i, r, out) { if i != at { out.push(r) } }) })
+    }
+    TableAct::ColumnLeft(at) | TableAct::ColumnRight(at) => {
+      let right = match act { TableAct::ColumnRight(_) => true; _ => false }
+      let cells = map_cols(fn(r) { at_col(r, at, fn(out, i, v) { if i == at && !right { out.push("") }; out.push(v); if i == at && right { out.push("") } }) })
+      let aligns = at_col(b.aligns, at, fn(out, i, v) { if i == at && !right { out.push("") }; out.push(v); if i == at && right { out.push("") } })
+      Some(DocBlock::{ ..b, cells, aligns })
+    }
+    TableAct::ColumnDuplicate(at) => {
+      let cells = map_cols(fn(r) { at_col(r, at, fn(out, i, v) { out.push(v); if i == at { out.push(v) } }) })
+      let aligns = at_col(b.aligns, at, fn(out, i, v) { out.push(v); if i == at { out.push(v) } })
+      Some(DocBlock::{ ..b, cells, aligns })
+    }
+    TableAct::ColumnClear(at) => Some(DocBlock::{ ..b, cells: map_cols(fn(r) { at_col(r, at, fn(out, i, v) { out.push(if i == at { "" } else { v }) }) }) })
+    TableAct::ColumnDelete(at) => {
+      if cols <= 1 {
+        return None
+      }
+      let cells = map_cols(fn(r) { at_col(r, at, fn(out, i, v) { if i != at { out.push(v) } }) })
+      let aligns = at_col(b.aligns, at, fn(out, i, v) { if i != at { out.push(v) } })
+      Some(DocBlock::{ ..b, cells, aligns })
+    }
+    TableAct::ColumnAlign(at, a) => Some(DocBlock::{ ..b, aligns: at_col(b.aligns, at, fn(out, i, v) { out.push(if i == at { a } else { v }) }) })
+    TableAct::AddRow => {
+      let cells = rows_with(fn(_i, r, out) { out.push(r) })
+      cells.push(empty_row())
+      Some(DocBlock::{ ..b, cells })
+    }
+    TableAct::AddColumn => {
+      let cells = map_cols(fn(r) { let x = r.copy(); x.push(""); x })
+      let aligns = b.aligns.copy()
+      aligns.push("")
+      Some(DocBlock::{ ..b, cells, aligns })
+    }
+  }
+}
+
+///|
+/// Table `b` with cell (`row`, `column`) set to `words`.
+pub fn doc_table_cell(b : DocBlock, row : Int, column : Int, words : String) -> DocBlock {
+  let cells : Array[Array[String]] = []
+  for i, r in b.cells {
+    if i == row {
+      let next = r.copy()
+      if column >= 0 && column < next.length() {
+        next[column] = words
+      }
+      cells.push(next)
+    } else {
+      cells.push(r)
+    }
+  }
+  DocBlock::{ ..b, cells }
+}
+
+// --- Revisions ---------------------------------------------------------------------------------------------------
+
+///|
+/// What `next` changes of `previous`, cut at line starts so no line is typed from its middle (documentRevision.ts
+/// `documentRevisionSpan`): the text both start with, what the new one has in place of the old one's middle, and the
+/// text both end with.
+pub fn document_revision_span(previous : String, next : String) -> (String, String, String) {
+  let shared = if previous.length() < next.length() { previous.length() } else { next.length() }
+  let mut start = 0
+  while start < shared && previous.code_unit_at(start) == next.code_unit_at(start) {
+    start += 1
+  }
+  // (back to the start of its line)
+  let mut s0 = start - 1
+  while s0 >= 0 && next.code_unit_at(s0) != 0x0A {
+    s0 -= 1
+  }
+  start = s0 + 1
+  let mut same = 0
+  while same < shared - start && previous.code_unit_at(previous.length() - 1 - same) == next.code_unit_at(next.length() - 1 - same) {
+    same += 1
+  }
+  let mut end = next.length() - same
+  if end > 0 && end < next.length() && next.code_unit_at(end - 1) != 0x0A {
+    let mut e = end
+    while e < next.length() && next.code_unit_at(e) != 0x0A {
+      e += 1
+    }
+    end = if e >= next.length() { next.length() } else { e + 1 }
+  }
+  (next.slice(0, start), next.slice(start, end), next.slice(end, next.length()))
+}
+
+///|
+/// The title a document page shows when its text opens with none: its file's name without the extension
+/// (`documentFileTitle`).
+pub fn document_file_title(name : String) -> String {
+  let mut dot = -1
+  for i in 0..<name.length() {
+    if name.code_unit_at(i) == 0x2E {
+      dot = i
+    }
+  }
+  if dot > 0 { name.slice(0, dot) } else { name }
+}
+
+///|
+/// Whether a document opens with its own title: a first-level heading as its first line of text
+/// (`documentOpensWithTitle`).
+pub fn document_opens_with_title(text : String) -> Bool {
+  let t = text.trim("\n\r\t ").to_string()
+  t.starts_with("# ") && t.length() > 2 && t.code_unit_at(2) != 0x20
+}

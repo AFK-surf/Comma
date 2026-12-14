@@ -2,7 +2,6 @@ import type { BftCapabilities } from "./api";
 import { messages } from "./messages";
 import {
   normalizePath,
-  type LarkTriageView,
   type MeetingsView,
   type SettingsPage,
   type TriageView,
@@ -73,17 +72,11 @@ export const meetingsPaths: Record<MeetingsView, string> = {
   settings: "/meetings/settings",
 };
 
-/** The Slack triage pages, all rendered by the SPA. */
+/** The group chat triage pages, all rendered by the SPA. */
 export const triagePaths: Record<TriageView, string> = {
   overview: "/triage",
   timeline: "/triage/timeline",
   knowledge: "/triage/knowledge",
-};
-
-/** The Feishu / Lark triage pages, all rendered by the SPA. */
-export const larkTriagePaths: Record<LarkTriageView, string> = {
-  overview: "/lark-triage",
-  timeline: "/lark-triage/timeline",
 };
 
 /** An Agent Swarm's pages. */
@@ -174,14 +167,12 @@ export function buildOrgNav({
       ]),
     capabilities.daily_brief &&
       page("daily-brief", "dailyBrief", t.dailyBrief, "/daily-brief"),
-    // One Triage entry: Slack triage and group chat triage keep their pages.
+    // Unified Triage entry across Slack, Feishu, Lark and Telegram.
     capabilities.triage &&
       page("triage", "triage", t.triage, triagePaths.overview, [
-        sub("triage:overview", t.slackTriageOverview, triagePaths.overview),
-        sub("triage:timeline", t.slackTriageTimeline, triagePaths.timeline),
+        sub("triage:overview", t.triageOverview, triagePaths.overview),
+        sub("triage:timeline", t.triageTimeline, triagePaths.timeline),
         sub("triage:knowledge", t.triageKnowledge, triagePaths.knowledge),
-        sub("lark-triage:overview", t.groupTriageOverview, larkTriagePaths.overview),
-        sub("lark-triage:timeline", t.groupTriageTimeline, larkTriagePaths.timeline),
       ]),
     capabilities.data_policy &&
       page("data-policy", "dataPolicy", t.dataPolicy, "/data-policy"),

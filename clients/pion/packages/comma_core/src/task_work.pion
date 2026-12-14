@@ -17,6 +17,7 @@
 // only where its file's size changed or this client wrote it; the latest 32 ends told.
 
 import "comma_protocol"
+import "comma_workspace"
 import "json"
 
 ///|
@@ -395,7 +396,7 @@ pub fn Core::user_id(self : Core) -> String {
 /// Task `task`'s folder (None: not a Task together, or not asked for).
 pub fn Core::task_folder(self : Core, task : String) -> Option[TaskFolder] {
   let f = match self.work.folders.get(task) { Some(f) => f; None => return None }
-  let team = self.workspace_kind(self.work.workspace) == "team"
+  let team = comma_workspace::is_team(self.workspace_kind(self.work.workspace))
   let host = self.together_role(task) == "host"
   if !team {
     return Some(TaskFolder::{ read: f.read, failed: f.failed, files: f.files, repos: [], docs: [], changes: [], team, host, busy: [] })
@@ -623,7 +624,7 @@ fn Core::took_folder(self : Core, task : String, files : Array[comma_protocol::F
   let group = self.work_group(task)
   f.next = files
   f.waits = 0
-  if self.workspace_kind(self.work.workspace) == "team" {
+  if comma_workspace::is_team(self.workspace_kind(self.work.workspace)) {
     let mut repos = 0
     let mut docs = 0
     for x in files {

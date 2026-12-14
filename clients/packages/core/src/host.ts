@@ -307,13 +307,23 @@ export interface DesktopPorts {
    */
   pickAttachments(request: ChatPickRequest): Effect.Effect<ChatPickAnswer, HostError>;
   /**
-   * Saves `content` into the Downloads folder as `fileName`: the saved file's opaque handle and the name it took, or
+   * Saves `content` into the Downloads folder as `fileName` (optionally inside
+   * `relativeDir`): the saved file's opaque handle and the name it took, or
    * null when it could not be saved.
    */
   saveDownload(
     fileName: string,
-    content: Uint8Array
+    content: Uint8Array,
+    relativeDir?: string
   ): Effect.Effect<{ downloadRef: string; fileName: string } | null, HostError>;
+  /**
+   * Allocates a unique directory inside the Downloads folder for a batch
+   * download: its opaque handle (revealable in Finder/Explorer) and actual
+   * directory name, or null when it could not be created.
+   */
+  allocateDownloadDir(
+    folderName: string
+  ): Effect.Effect<{ downloadRef: string; dirName: string } | null, HostError>;
   /**
    * Begins saving a file the core reads itself a part at a time (a file of a Task a station hosts) into the Downloads
    * folder as `fileName`: its `id`. `saveWrite` writes each part in order, once the one before it is written;
@@ -518,7 +528,13 @@ export interface LocalDriveOps {
    * it took, or null when it could not be saved.
    */
   saveDownload: {
-    input: { space: string; path: string; policy: string; fileName: string };
+    input: {
+      space: string;
+      path: string;
+      policy: string;
+      fileName: string;
+      relativeDir?: string | undefined;
+    };
     result: { downloadRef: string; fileName: string } | null;
   };
   /** Imports a file a window staged with Main (its opaque `ref`) into a space at `path`, streamed from disk. */

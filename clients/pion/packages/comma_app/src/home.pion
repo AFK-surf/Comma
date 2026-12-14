@@ -1360,7 +1360,7 @@ pub fn deck_review_card_live(
             comma_app_state::ReviewBody::BodyAutomation(_) => Some(ic("CalendarRepeatIcon"))
             _ => None
           }
-          let sn0 = if r0.source_label != "" { r0.source_label } else { en_zh("Source", "来源") }
+          let sn0 = if r0.source_label != "" { r0.source_label } else { msg("settings_devices_fact_source") }
           match glyph {
             Some(g) => { let _ = comma_ui::icon_node(badge, g, 14.0, fn() { comma_ui::colors().text_secondary }) }
             None => {
@@ -1387,7 +1387,7 @@ pub fn deck_review_card_live(
         })
         head.switch_by(fn() {
           let r = r_fn()
-          let sn = if r.source_label != "" { r.source_label } else { en_zh("Source", "来源") }
+          let sn = if r.source_label != "" { r.source_label } else { msg("settings_devices_fact_source") }
           (sn, r.origin.channel, source_link_of(r), r.origin.author)
         }, fn(sh : view::View, src_st : (String, String, String, String)) -> Unit {
           let (source_name, channel, source_link, orig_author) = src_st
@@ -1423,7 +1423,7 @@ pub fn deck_review_card_live(
             }
           }
           if source_link != "" {
-            let _ = plain_button(sh, fn() { en_zh("Open in " + accessible, "在 " + accessible + " 中打开") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(source_link))) }, fn(b : view::View) {
+            let _ = plain_button(sh, fn() { msg("mail_preview_open_in", args=[("provider", accessible)]) }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(source_link))) }, fn(b : view::View) {
               let lit = fn() { comma_ui::lit(b, fn() { true }) || (clickable_fn() && card.pointed_in() && !(match foot_ref.v { Some(ft) => ft.pointed() || ft.pointed_in(); None => false })) }
               label(b, lit)
               let lean = comma_ui::eased_by(b, lit, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
@@ -1850,7 +1850,7 @@ fn routine_card_body_live(secs : view::View, f : Frame, lc : DeckLocal, r_fn : (
               })
             }
             if subject != "" {
-              meta_row(en_zh("Subject", "主题"), fn(v : view::View) {
+              meta_row(msg("home_card_subject"), fn(v : view::View) {
                 let _ = words_node(v, fn() { subject }, role_of(13.0, 20.0), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
               })
             } else if channel_label != "" {
@@ -1935,7 +1935,7 @@ fn routine_card_body_live(secs : view::View, f : Frame, lc : DeckLocal, r_fn : (
             if long {
               let _ = s.box(fn(more : view::View) -> Unit {
                 let _ = more.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_sm, comma_tokens::space_xs, 0.0, 0.0)))
-                let label = fn() { if lc.unfolded.get().contains(id) { en_zh("Show less", "收起") } else { en_zh("Show more", "展开全文") } }
+                let label = fn() { if lc.unfolded.get().contains(id) { msg("home_review_show_less") } else { msg("home_review_show_more") } }
                 let _ = text_button(more, label, fn() { comma_ui::cause(fn() { toggle_in(lc.unfolded, id) }) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_sm, 2.0, comma_tokens::space_sm, 2.0), wash=fn() { comma_ui::colors().sidebar_bg_item })
               })
             }
@@ -2085,7 +2085,7 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
         let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::By(fn() { (comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs + pad_of(local) - 5.0, 0.0) })).height(view::Live::Is(Some(comma_tokens::type_scale_text_sm.line))).shrink(view::Live::Is(0.0))
         let _ = head.box(fn(l : view::View) -> Unit {
           let _ = l.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
-          let _ = words_node(l, fn() { en_zh("To decide", "待拍板") }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
+          let _ = words_node(l, fn() { msg("home_deck_title") }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
           // (the count of the cards in the feed; cleared, the header stays bare)
           let count = fn() { deck_count(m) }
           l.show(fn() { count() > 0 }, fn(c : view::View) -> Unit {
@@ -2247,7 +2247,7 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
           })
         }
         if scrolls {
-          let _ = comma_ui::scroll_area_node(scroll, feed_body, label=en_zh("Decisions", "待拍板"), scroll=deck_scroll, by_hand=true)
+          let _ = comma_ui::scroll_area_node(scroll, feed_body, label=msg("home_deck_decisions"), scroll=deck_scroll, by_hand=true)
           let focus_hook : signals::Ref[Int] = signals::ref_new(-1)
           let last_focus_turn : signals::Ref[Int] = signals::ref_new(0)
           focus_hook.v = ui::on_before_frame(fn() {
@@ -2363,7 +2363,7 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
         let _ = home_rail_handle_node(
           outer,
           f,
-          fn() { msg("home_collapse_panel", args=[("panel", en_zh("Decisions", "待拍板"))]) },
+          fn() { msg("home_collapse_panel", args=[("panel", msg("home_deck_decisions"))]) },
           true,
           view::Side::Left,
           fn() {
@@ -2567,8 +2567,48 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
       }
     })
   })
-  // (the chat's open questions, worked out again only as its messages or its cards change)
-  let questions = col.memo_by(fn() { open_question_cards(messages(), fn(c) { m.card_state(c) }) }, fn(x, y) { x == y })
+  // (what the chat waits on the person for (useChatAttentionCards.ts): its open questions, its Agent's requests still
+  // asked and the label proposals its replies filed, worked out again only as its messages, its cards or the
+  // catalog change, and as the soonest request's time is up (one wake-up for it, no polling))
+  let expiry_tick : signals::Signal[Int] = signals::signal(0)
+  let home_proposals = fn() -> Array[comma_app_state::LabelProposalRow] {
+    let conv = m.more.home_conversation.get()
+    let out : Array[comma_app_state::LabelProposalRow] = []
+    if conv != "" {
+      for p in m.settings_feed.get().chat_label_proposals {
+        if p.conversation == conv {
+          out.push(p)
+        }
+      }
+    }
+    out
+  }
+  let questions = col.memo_by(fn() {
+    let _ = expiry_tick.get()
+    chat_attention_cards(messages(), fn(c) { m.card_state(c) }, signals::untracked(fn() { m.ask_now() }), home_proposals(), m.settings_feed.get().labels.unwrap_or([]))
+  }, fn(x, y) { x == y })
+  col.reacts(fn() { attention_next_expiry(questions(), signals::untracked(fn() { m.ask_now() })) }, fn(next : Option[Int64]) -> Unit {
+    match next {
+      Some(at) => {
+        let delay = (at - signals::untracked(fn() { m.ask_now() })).to_double() + 50.0
+        let _ = ui::after(col, if delay < 0.0 { 0.0 } else { delay }, fn() { expiry_tick.set(signals::untracked(fn() { expiry_tick.get() }) + 1) })
+      }
+      None => ()
+    }
+  })
+  // (the chat Task panel's dismissals read as it shows, and again as the reader comes back to the window (at most once
+  // per 30 s: chatTaskPanelDismissals.ts `useRefreshPanelDismissalsWhenAttended`))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadPanelDismissals)))
+  col.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) -> Unit {
+    if front {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RefreshPanelDismissals)))
+    }
+  }, at_start=false)
+  // (the Group's label catalog read as Home's chat shows, and again as a new reply comes, which may have filed
+  // proposals (useTaskLabelsCatalog.ts, ChatLabelProposals.tsx `replyKey`))
+  col.reacts(fn() { latest_reply_id(messages()) }, fn(_k : String) -> Unit {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::OpenArea("labels"))))
+  })
   // (the task dock over the composer whether the chat is empty or not: ConversationView.tsx `showTaskDock` holds for
   // Home's variant: the Tasks this chat made, and every Task waiting for review in the workspace
   // (`includeWorkspaceReviewTasks`); `running_bar` reads them reactively so `.comma-chat-dock-popover` stays open across
@@ -2582,7 +2622,17 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
       m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
     }, archive_task=fn(id : String) {
       m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ArchiveTask(id))))
-    }, layer=f.layer, cards=questions, reveal_card=fn(c : AttentionCard) {
+    }, layer=f.layer, cards=questions, now=fn() { m.ask_now() }, dismissed=fn(id : String) { m.panel_task_dismissed(id) }, dismiss_task=fn(id : String) {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DismissPanelTask(id, signals::untracked(fn() { m.task_run_version(id) })))))
+    }, dismiss_all_tasks=fn(ids : Array[String]) {
+      let entries : Array[(String, Int64)] = []
+      for id in ids {
+        entries.push((id, signals::untracked(fn() { m.task_run_version(id) })))
+      }
+      if entries.length() > 0 {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DismissPanelTasks(entries))))
+      }
+    }, reveal_card=fn(c : AttentionCard) {
       // (Answer: the question's message brought `3xl` under the thread's top, as a reply preview's target is)
       ts.place.bring("id:" + c.message, offset=-comma_tokens::space_3xl)
     })
@@ -3023,7 +3073,7 @@ fn deck_sheet_node(f : Frame, open : () -> Bool, close : () -> Unit, drafts : ()
         .margin(view::Live::Is((0.0, 0.0, 0.0, -comma_tokens::border_width_0_5)))
         .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 0.0)))
         .clips(view::Live::Is(true))
-        .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=en_zh("Decisions", "待拍板")))))
+        .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("home_deck_decisions")))))
         comma_ui::face(p, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_3xl, comma_tokens::shadow_dark_3xl) })
         let _ = p.corners(view::Live::Is(Some((comma_tokens::radius_2xl, comma_tokens::radius_2xl, 0.0, 0.0))))
         // (its ground whole before its words come, going after them: never its words over the page's)

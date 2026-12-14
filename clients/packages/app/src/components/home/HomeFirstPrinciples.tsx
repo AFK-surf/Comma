@@ -155,6 +155,10 @@ export interface HomeFirstPrinciplesProps {
   onOpenTaskPage?: ((task: TaskViewModel) => void) | undefined;
   /** Opens a collaboration hosted by another person (or Inbox for an unanswered invite). */
   onOpenCollaboration?: ((collaboration: Collaboration) => void) | undefined;
+  /** Closes an open hosted collaborative Task (sets its status to cancelled). */
+  onCloseCollaboration?:
+    | ((task: TaskViewModel) => Promise<boolean> | boolean | void)
+    | undefined;
   /** Leaves an active collaboration hosted by another person. */
   onLeaveCollaboration?:
     | ((collaboration: Collaboration) => Promise<boolean> | boolean | void)
@@ -573,6 +577,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   currentUserId,
   greetingName,
   items,
+  onCloseCollaboration,
   onConnectApps,
   onDiscuss,
   onDismiss,
@@ -2305,6 +2310,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         discovering={briefing?.discovering}
         envelope={briefing?.envelope}
         items={deckItems}
+        onCloseCollaboration={onCloseCollaboration}
         onConnectApps={onConnectApps}
         onFocusItem={focusItem}
         onLeaveCollaboration={onLeaveCollaboration}

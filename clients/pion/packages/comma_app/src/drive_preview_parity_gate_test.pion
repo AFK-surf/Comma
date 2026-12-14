@@ -14,7 +14,7 @@ import "ui"
 import "view"
 
 fn dpp_file(id : String, name : String, kind~ : comma_app_state::FileKind = comma_app_state::FileKind::KindOther, size~ : Int64 = 2048L, path~ : Array[String] = [], space~ : String = "s-smoke") -> comma_app_state::DriveFile {
-  comma_app_state::DriveFile::{ id, space, path, name, folder: false, size, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind, body: "" }
+  comma_app_state::DriveFile::{ id, space, path, name, folder: false, size, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind, body: "", mime: "" }
 }
 
 fn dpp_drive(files~ : Array[comma_app_state::DriveFile] = [], w~ : Double = 1440.0) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
@@ -223,9 +223,18 @@ test "Drive P1-217 P2-032: a folder counts every file under it; its checkbox che
   t.click(view::Role::Checkbox, label=msg("drive_select_folder", args=[("name", "reports")]))
   t.run_for(300.0)
   debug_assert(shows(t, msg("drive_selected_count", args=[("count", "3")])), "3 selected")
+  // Clicking the selected folder row while multi-selecting unchecks it instead of opening it.
+  t.tap_text("reports")
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Toolbar, label=msg("drive_selection_toolbar")) is None, "selection cleared")
+  // With selection cleared, clicking the folder row opens it.
   t.tap_text("reports")
   t.run_for(400.0)
-  dpp_check(t, "Q4-report.docx")
+  let r2026 = t.get(view::Role::Button, label=msg("drive_folder_row_open", args=[("name", "2026")])).rect
+  t.move_to(r2026.0 + 60.0, r2026.1 + r2026.3 / 2.0)
+  t.run_for(200.0)
+  t.click(view::Role::Checkbox, label=msg("drive_select_folder", args=[("name", "2026")]))
+  t.run_for(300.0)
   match t.get(view::Role::Checkbox, label=msg("drive_select_folder", args=[("name", "2026")])).check {
     Some(view::Check::On) => ()
     _ => debug_assert(false, "2026's files all checked still")
@@ -371,7 +380,7 @@ test "Preview P1-180: a notebook's cells, an archive's entries, a JSON document 
   debug_assert(shows(t, "Revenue") && shows(t, "In [3]") && shows(t, "42\n"), "the notebook's cells: \{joined(drawn_words(t))}")
   m.act(comma_app_state::AppAction::PreviewFile(Some("p-zip")))
   t.run_for(600.0)
-  debug_assert(t.query(view::Role::ListItem, label="docs/readme.md") is Some(_) && t.query(view::Role::ListItem, label="data.csv") is Some(_), "the archive's entries")
+  debug_assert(t.query(view::Role::TreeItem, label="docs/readme.md") is Some(_) && t.query(view::Role::TreeItem, label="data.csv") is Some(_), "the archive's entries")
   m.act(comma_app_state::AppAction::PreviewFile(Some("p-csv")))
   t.run_for(600.0)
   debug_assert(shows(t, "North") && shows(t, "1200"), "the table")

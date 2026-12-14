@@ -1,0 +1,557 @@
+// Wave 4.5B's 1:1 gates, each against its Electron source: the before/after comparison (ChatPanelImageCompare.tsx and
+// its test, imageDifference.ts, messageMarkdownImages.ts `beforeAfterImagePairs`), Share as Image
+// (TextShareImageDialog.tsx, shareTextLayout.ts, renderShareCardCanvas.ts), a file's annotations (ArtifactAnnotations.tsx)
+// and the `@` menu's Slack and Drive (slackMentionMenu.tsx, useComposerMentionSources.ts, useDriveCatalogMentions.ts,
+// richText.ts `filterAiInputMenuGroups`). Every value made up.
+
+import "comma_app_state"
+import "comma_ui"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+// --- Before and after --------------------------------------------------------------------------------------------------
+
+test "compare: the pair's facts, a file's size, the divider's keys and labels as ChatPanelImageCompare says them" {
+  debug_assert(compare_union(Some((800, 600)), Some((800, 640))) == Some((800, 640)), "the area holding both")
+  debug_assert(compare_union(None, Some((80, 60))) == Some((80, 60)), "the one known")
+  debug_assert(media_file_size(40600L) == "40KB" && media_file_size(1536L) == "1.5KB" && media_file_size(900L) == "900B", "formatMediaFileSize: \{media_file_size(40600L)} \{media_file_size(1536L)}")
+  debug_assert(compare_pair_facts(Some((800, 600)), Some((800, 640)), 40960L, 40960L) == "800 × 600 → 800 × 640 · 40KB", "a fact the change left as it was said once: \{compare_pair_facts(Some((800, 600)), Some((800, 640)), 40960L, 40960L)}")
+  debug_assert(compare_image_facts(Some((1280, 800)), 34816L) == "1280 × 800 · 34KB", "a picture's facts")
+  debug_assert(compare_pair_facts(None, None, -1L, -1L) == "", "nothing known: no line")
+  // (ChatPanelImageCompare.test.tsx: → then Shift+→ from 50 is 62; Home 0; End 100; held in 0…100)
+  debug_assert(swipe_key_target(50.0, ui::key_code_right, false) == Some(52.0) && swipe_key_target(52.0, ui::key_code_right, true) == Some(62.0), "2, then 10 with Shift")
+  debug_assert(swipe_key_target(30.0, ui::key_code_home, false) == Some(0.0) && swipe_key_target(30.0, ui::key_code_end, false) == Some(100.0), "Home and End")
+  debug_assert(swipe_key_target(1.0, ui::key_code_left, true) == Some(0.0), "never past its end")
+  debug_assert(swipe_key_target(50.0, ui::key_escape, false) is None, "another key is not the divider's")
+  debug_assert(swipe_chip_covered(true, 10.0) && !swipe_chip_covered(true, 50.0) && swipe_chip_covered(false, 90.0), "a label gives way within 16% of its edge")
+  debug_assert(changed_percent(1, 8) == "12.5%" && changed_percent(0, 8) == "0%" && changed_percent(1, 3) == "33.3%", "the share said as a percent: \{changed_percent(1, 3)}")
+}
+
+test "compare: the difference counts the pixels that moved past the tolerance, a size changed counts as changed, regions box them" {
+  let px = fn(w : Int, h : Int, r : Int) { let a = FixedArray::make(w * h * 4, b'\xFF'); a[0] = r.to_byte(); a }
+  // (one channel moved by 8 is noise; by 20 it changed)
+  let same = image_difference(2, 2, px(2, 2, 250), 2, 2, px(2, 2, 242))
+  debug_assert(same.changed == 0 && same.regions.length() == 0 && same.total == 4, "within the tolerance: nothing changed")
+  let one = image_difference(2, 2, px(2, 2, 255), 2, 2, px(2, 2, 200))
+  debug_assert(one.changed == 1 && one.regions == [(0, 0, 1, 1)] && one.mask[3] == b'\xFF' && one.mask[7] == b'\x00', "one pixel, one region round it")
+  let grown = image_difference(2, 2, px(2, 2, 255), 3, 2, px(3, 2, 255))
+  debug_assert(grown.width == 3 && grown.changed == 2, "the column only after has is changed: \{grown.changed}")
+}
+
+test "compare: a reply's paragraph of two attached pictures named before and after is one pair; by their words or their file names" {
+  let f = fn(i : Int, name : String, path : String) { comma_app_state::ChatFile::{ message: "m", index: i, name, mime: "image/png", kind: "image", path, size: 1L, local: false, hosted: false } }
+  let files = [f(0, "checkout-before.png", "/artifacts/checkout-before.png"), f(1, "checkout.png", "/artifacts/checkout.png"), f(2, "old.png", "/a/old.png"), f(3, "new.png", "/a/new.png")]
+  debug_assert(before_after_pairs(["The fix:\n\n![after](/artifacts/checkout.png) ![before](/artifacts/checkout-before.png)"], files) == [(0, 1)], "by their words, either order")
+  debug_assert(before_after_pairs(["![改动前](old.png) ![改动后](new.png)"], files) == [(2, 3)], "改动前 / 改动后, matched by name")
+  debug_assert(before_after_pairs(["![](/artifacts/checkout-before.png)\n![](/a/new-after.png)"], files) == [], "a name that names no file: no pair")
+  debug_assert(before_after_pairs(["Look ![before](old.png) ![after](new.png)"], files) == [], "a paragraph with words is no pair")
+  debug_assert(before_after_pairs(["![before](old.png) ![before](new.png)"], files) == [], "two befores are no pair")
+  debug_assert(before_after_pairs(["![before](old.png) ![after](new.png)"], [files[2]]) == [], "one file is no pair")
+}
+
+// (a task whose agent reply shows a change: two attached pictures read)
+fn compare_task(id~ : String = "m-cmp") -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", [agent_msg(id, "The checkout button moved.\n\n![before](/artifacts/checkout-before.png) ![after](/artifacts/checkout.png)")])])
+  let f = fn(i : Int, name : String) { comma_app_state::ChatFile::{ message: id, index: i, name, mime: "image/png", kind: "image", path: "/artifacts/" + name, size: 40600L + i.to_int64() * 2300L, local: false, hosted: false } }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([f(0, "checkout-before.png"), f(1, "checkout.png")]))
+  for i in 0..<2 {
+    let rgba = FixedArray::make(80 * 60 * 4, b'\xFF')
+    for p in 0..<(80 * 60) {
+      if i == 1 && p % 80 < 20 {
+        rgba[p * 4] = b'\x20'
+      }
+    }
+    more_fed(m, comma_app_state::MoreFeed::Media("att:" + id + ":" + i.to_string(), comma_app_state::MediaState::MediaHere(pixels::png(80, 60, rgba), "image/png")))
+  }
+  let t = page(m)
+  t.run_for(400.0)
+  (m, t)
+}
+
+test "compare: the reply's two pictures are one card; pressed, the viewer: the ways and zooms, the divider's keys, the reader's choices kept" {
+  // (the viewer's ground is the media preview's, the overlay at 80%: its title lies over the page's words as the
+  // Electron viewer's does while it fades in)
+  ui::words_over_known([("", 4)])
+  let (_m, t) = compare_task()
+  t.set_a11y(true)
+  let open = msg("chat_image_compare_open", args=[("title", "checkout-before.png, checkout.png")])
+  debug_assert(t.query(view::Role::Button, label=open) is Some(_), "the card's Compare, named for the pair: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "80 × 60 · 40KB → 42KB") && shows(t, msg("chat_image_compare_before")) && shows(t, msg("chat_image_compare_after")), "the pair's facts and the labels on its picture: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Slider, label=msg("chat_image_compare_swipe_handle")) is None, "nothing to move on the card")
+  t.click(view::Role::Button, label=open)
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("chat_image_compare_title")) is Some(_), "the viewer, headed Before and after")
+  debug_assert(t.query(view::Role::RadioGroup, label=msg("chat_image_compare_mode_label")) is Some(_) && t.query(view::Role::RadioGroup, label=msg("chat_image_compare_zoom_label")) is Some(_), "the ways and the zooms")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_image_compare_next")) is None, "one comparison has no other to go to")
+  t.tap_text(msg("chat_image_compare_mode_swipe"))
+  t.run_for(300.0)
+  let handle = t.get(view::Role::Slider, label=msg("chat_image_compare_swipe_handle"))
+  debug_assert(handle.value == "50", "the divider at its middle: \{handle.value}")
+  t.click(view::Role::Slider, label=msg("chat_image_compare_swipe_handle"))
+  t.run_for(100.0)
+  t.key(ui::key_code_right)
+  t.key(ui::key_code_right, mods=ui::mod_shift_key)
+  t.run_for(100.0)
+  debug_assert(t.get(view::Role::Slider, label=msg("chat_image_compare_swipe_handle")).value == "62", "→ then Shift+→: \{t.get(view::Role::Slider, label=msg("chat_image_compare_swipe_handle")).value}")
+  t.key(ui::key_code_home)
+  t.run_for(100.0)
+  debug_assert(t.get(view::Role::Slider, label=msg("chat_image_compare_swipe_handle")).value == "0", "Home")
+  t.tap_text(msg("chat_image_compare_mode_onion_skin"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Slider, label=msg("chat_image_compare_onion_opacity")) is Some(_), "Onion skin's opacity")
+  t.tap_text(msg("chat_image_compare_mode_difference"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("chat_image_compare_pixels_changed", args=[("percent", "25%")])), "a quarter of the pixels changed: \{joined(drawn_words(t))}")
+  // (the viewer keeps the reader's choices while the message stays)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("chat_image_compare_title")) is None, "Escape closes it")
+  t.click(view::Role::Button, label=open)
+  t.run_for(500.0)
+  debug_assert(shows(t, msg("chat_image_compare_pixels_changed", args=[("percent", "25%")])), "opened again in the way chosen")
+  t.dispose()
+}
+
+test "compare: the difference is worked out on the host's worker, Loading meanwhile; an ask let go is skipped and its late answer never lands" {
+  ui::words_over_known([("", 4)])
+  let asks : Array[CompareAsk] = []
+  let answers : Array[(CompareSaid) -> Unit] = []
+  set_compare_worker(Some(fn(ask : CompareAsk, told : (CompareSaid) -> Unit) {
+    asks.push(ask)
+    answers.push(told)
+  }))
+  let (_m, t) = compare_task(id="m-cmp-worker")
+  t.set_a11y(true)
+  t.click(view::Role::Button, label=msg("chat_image_compare_open", args=[("title", "checkout-before.png, checkout.png")]))
+  t.run_for(500.0)
+  t.tap_text(msg("chat_image_compare_mode_difference"))
+  t.run_for(300.0)
+  // (nothing compared on the render thread: one ask on the worker, Loading said until it answers)
+  debug_assert(asks.length() == 1 && shows(t, msg("chat_image_compare_difference_loading")), "asked once, Loading meanwhile: \{asks.length()} \{joined(drawn_words(t))}")
+  // (another way chosen before the answer: the ask is let go, so the worker skips it)
+  t.tap_text(msg("chat_image_compare_mode_swipe"))
+  t.run_for(300.0)
+  debug_assert(asks[0].gone.load() != 0 && asks[0].work() is CompareSaid::CompareFailed, "the ask let go is skipped")
+  t.tap_text(msg("chat_image_compare_mode_difference"))
+  t.run_for(300.0)
+  debug_assert(asks.length() == 2 && asks[1].gone.load() == 0, "asked again when shown again")
+  // (the first ask's answer comes late, worked before it was let go: it never lands on the newer ask's difference)
+  let stale = CompareAsk::{ before: asks[0].before, after: asks[0].after, ink: asks[0].ink, gone: AtomicInt::new(0) }.work()
+  debug_assert(stale is CompareSaid::CompareDone(_, _, _, _, _, _), "the stale ask's pixels compared")
+  (answers[0])(stale)
+  t.run_for(200.0)
+  debug_assert(shows(t, msg("chat_image_compare_difference_loading")) && !shows(t, msg("chat_image_compare_pixels_changed", args=[("percent", "25%")])), "the older answer is not taken: \{joined(drawn_words(t))}")
+  (answers[1])(asks[1].work())
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("chat_image_compare_pixels_changed", args=[("percent", "25%")])), "the newer answer is: \{joined(drawn_words(t))}")
+  // (its pictures let go of meanwhile (another window's or page's images dropped): shown again, they are drawn again)
+  let mut mask = ""
+  for k in difference_jobs.keys() {
+    if k.contains("m-cmp-worker") {
+      match difference_jobs.get(k) { Some(j) if j.pictures.length() > 0 => mask = j.pictures[0].0; _ => () }
+    }
+  }
+  debug_assert(mask != "" && ui::has_image(mask), "the mask made a picture: \{mask}")
+  ui::forget_image(mask)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("chat_image_compare_open", args=[("title", "checkout-before.png, checkout.png")]))
+  t.run_for(500.0)
+  debug_assert(ui::has_image(mask) && asks.length() == 2, "shown again: the kept answer's pictures given again, nothing asked again")
+  set_compare_worker(None)
+  // (the message gone: its difference and its pictures let go of)
+  t.dispose()
+  debug_assert(!ui::has_image(mask), "the mask forgotten with the message")
+}
+
+test "message: a picture that names a file the message attached shows once, in its attachments, not again in its words" {
+  // (withoutAttachedImages: by workspace path or by name; a paragraph of only such pictures goes with them)
+  let f = fn(i : Int, name : String, path : String) { comma_app_state::ChatFile::{ message: "m", index: i, name, mime: "image/png", kind: "image", path, size: 1L, local: false, hosted: false } }
+  let files = [f(0, "chart.png", "/artifacts/chart.png"), f(1, "plan.png", "/drive/plan.png")]
+  debug_assert(without_attached_images("The chart:\n\n![chart](/artifacts/chart.png)\n\nDone.", files) == "The chart:\n\nDone.", "by its path, its paragraph gone: \{without_attached_images("The chart:\n\n![chart](/artifacts/chart.png)\n\nDone.", files)}")
+  debug_assert(without_attached_images("See ![](plan.png) here and ![x](https://example.com/x.png)", files) == "See  here and ![x](https://example.com/x.png)", "by its name; an address of no file stays")
+  debug_assert(without_attached_images("![a](/artifacts/chart%2Epng)", files) == "", "the address read decoded")
+  debug_assert(without_attached_images("`![chart](/artifacts/chart.png)`\n```\n![chart](/artifacts/chart.png)\n```", files) == "`![chart](/artifacts/chart.png)`\n```\n![chart](/artifacts/chart.png)\n```", "code is left as written")
+  // (the row: one attached chart (no before/after pair), its picture once, in the attachments; the words stay)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", [agent_msg("m-att", "The weekly chart is ready.\n\n![weekly chart](/artifacts/chart.png)\n\nNumbers are up.")])])
+  let t = page(m)
+  t.run_for(200.0)
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([comma_app_state::ChatFile::{ message: "m-att", index: 0, name: "chart.png", mime: "image/png", kind: "image", path: "/artifacts/chart.png", size: 4000L, local: false, hosted: false }]))
+  more_fed(m, comma_app_state::MoreFeed::Media("att:m-att:0", comma_app_state::MediaState::MediaHere(pixels::png(4, 4, FixedArray::make(64, b'\xFF')), "image/png")))
+  t.run_for(400.0)
+  t.set_a11y(true)
+  debug_assert(shows(t, "The weekly chart is ready.") && shows(t, "Numbers are up."), "the words stay: \{joined(drawn_words(t))}")
+  // (each group of pictures says how many it holds: the words' and the attachments' together hold the chart once)
+  let groups : Array[String] = []
+  for g in t.all(view::Role::Group) {
+    if g.label.ends_with(" images") {
+      groups.push(g.label)
+    }
+  }
+  debug_assert(groups == ["1 images"], "the chart once, though its files came after the words: \{groups.join(" | ")}")
+  t.dispose()
+}
+
+test "compare: a reply whose files come before its words shows its pair once its words name it" {
+  ui::words_over_known([("", 4)])
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", [agent_msg("m-late", "Moving the checkout button.")])])
+  let f = fn(i : Int, name : String) { comma_app_state::ChatFile::{ message: "m-late", index: i, name, mime: "image/png", kind: "image", path: "/artifacts/" + name, size: 4000L, local: false, hosted: false } }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([f(0, "checkout-before.png"), f(1, "checkout.png")]))
+  for i in 0..<2 {
+    more_fed(m, comma_app_state::MoreFeed::Media("att:m-late:" + i.to_string(), comma_app_state::MediaState::MediaHere(pixels::png(8, 6, FixedArray::make(8 * 6 * 4, b'\xFF')), "image/png")))
+  }
+  let t = page(m)
+  t.run_for(300.0)
+  t.set_a11y(true)
+  let open = msg("chat_image_compare_open", args=[("title", "checkout-before.png, checkout.png")])
+  debug_assert(t.query(view::Role::Button, label=open) is None, "no pair named yet: \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", [agent_msg("m-late", "Moved the checkout button.\n\n![before](/artifacts/checkout-before.png) ![after](/artifacts/checkout.png)")]))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=open) is Some(_), "the pair's card once the words name it: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+// --- Send to collaboration's preview ------------------------------------------------------------------------------------
+
+test "forward: the words kept as forwardedText cuts them, as forwardMessage.test.ts says" {
+  let src = ["Launch plan is ready, see [the brief](comma://task/abc) and /workspace/notes/plan.md.", "", "```comma:card", "{\"kind\":\"task\"}", "```", "", "Attached files in your workspace:", "- plan.pdf (workspace file: /uploads/plan.pdf)"].join("\n")
+  debug_assert(forwarded_text(src) == "Launch plan is ready, see the brief and plan.md.", "no Comma block, file list, Comma link or workspace path: \{forwarded_text(src)}")
+  debug_assert(forwarded_text("文件在/drive/reports/q3.pdf，请看") == "文件在q3.pdf，请看", "a path after Chinese with no space: \{forwarded_text("文件在/drive/reports/q3.pdf，请看")}")
+  debug_assert(forwarded_text("见comma://task/abc 详情") == "见 详情", "a Comma address after Chinese")
+  debug_assert(forwarded_text("a\n\n\n\nb") == "a\n\nb" && forwarded_text("see https://example.com/drive/x and ~/drive/y") == "see https://example.com/drive/x and ~/drive/y", "breaks collapsed; a path inside an address or a home path stays")
+}
+
+test "forward: the dialog's preview is words alone: no **, *, _ or backticks, a link as its words, no pictures" {
+  let md = "Moved **Checkout** to the *top* of the __summary__ and ran `pnpm test`.\n\n```ts\nconst ok = true\n```\n\nSee [the PR](https://example.com/pr/7) and [the brief](comma://task/abc); file_name.ts stays.\n\n![before](/artifacts/checkout-before.png) ![after](/artifacts/checkout.png)"
+  debug_assert(forward_preview_text(md) == "Moved Checkout to the top of the summary and ran pnpm test.\n\nconst ok = true\n\nSee the PR and the brief; file_name.ts stays.", "the marks gone: \{forward_preview_text(md)}")
+  let (m, _fx, t) = task_with([agent_msg("m-fwp", md)])
+  open_send_to(m, "m-fwp")
+  more_fed(m, comma_app_state::MoreFeed::Targets([comma_app_state::CollabTarget::{ group: "g2", task: "c1", workspace: "ws2", title: "Launch room", people: ["Kai"], members: 1 }]))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("collab_forward_preview_label")), "the preview shown: \{joined(drawn_words(t))}")
+  for w in drawn_words(t) {
+    debug_assert(!w.contains("**") && !w.contains("`") && !w.contains("](") && !w.contains("__"), "no Markdown mark is drawn: \{w}")
+  }
+  debug_assert(forward_preview_of(m, "m-fwp").0 == forward_preview_text(md), "the dialog's words are the preview's")
+  t.dispose()
+}
+
+// --- Share as Image ----------------------------------------------------------------------------------------------------
+
+test "share: what is shared of a message's words, its context bounded, and what one card holds" {
+  let words = "First paragraph here.\n\nThe quick brown fox jumps. Over the lazy dog."
+  match share_payload_of(words, "quick brown fox") {
+    Some(p) => {
+      debug_assert(p.selected == "quick brown fox" && p.before == "First paragraph here.\n\nThe" && p.after == "jumps. Over the lazy dog.", "the words round it: \{p.before} | \{p.after}")
+      debug_assert(p.before_join == ShareJoin::JoinSpace && p.after_join == ShareJoin::JoinSpace, "a space either side")
+    }
+    None => debug_assert(false, "found")
+  }
+  match share_payload_of(words, "First paragraph here.") {
+    Some(p) => debug_assert(p.before == "" && p.before_join == ShareJoin::JoinParagraph && p.after_join == ShareJoin::JoinParagraph, "a paragraph apart, nothing before")
+    None => debug_assert(false, "found")
+  }
+  debug_assert(share_payload_of(words, "not here") is None && share_payload_of(words, "   ") is None, "nothing visible picked, or not of it")
+  // (shareTextLayout.ts: about two lines of context, cut clean)
+  let long_before = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon"
+  let trimmed = trim_before_context(long_before)
+  debug_assert(share_units(trimmed) <= 44.0 && long_before.ends_with(trimmed) && !trimmed.starts_with(" "), "its tail, from a word's start: \{trimmed}")
+  let after = trim_after_context("One sentence ends here. Then another one goes on and on past the limit of two lines of words.")
+  debug_assert(after == "One sentence ends here. Then another one goes on and on past the limit of two", "cut at a word's end near the limit (the sentence's end too far back): \{after}")
+  let short_after = trim_after_context("Done here. Then the rest goes on past two lines of the card's words for sure.")
+  debug_assert(short_after == "Done here. Then the rest goes on past two lines of the card's words for sure." || share_units(short_after) <= 42.0, "within the limit")
+  debug_assert(share_units("中文") == 2.0 && (share_units("ab") - 1.1).abs() < 0.000001, "CJK one unit, Latin 0.55")
+  debug_assert(!exceeds_share_limit(rep("a", 600)) && exceeds_share_limit(rep("a", 601)), "600 visible characters at most")
+  debug_assert(swiss_date(1797206400000L) == "2026.12.14", "YYYY.MM.DD: \{swiss_date(1797206400000L)}")
+}
+
+test "share: the body breaks lines as the canvas does: Latin words whole, closing marks hung, a short pick whole; the title in two lines with …" {
+  let w = fn(t : String) { t.length().to_double() * 10.0 }
+  let p = SharePayload::{ selected: "aaaa bbbb cccc", before: "", after: "", before_join: ShareJoin::JoinParagraph, after_join: ShareJoin::JoinParagraph }
+  let lines = layout_share_lines(p, 90.0, w)
+  let texts : Array[String] = []
+  for l in lines {
+    let sb = StringBuilder::new()
+    for r in l.runs {
+      sb.write_string(r.0)
+    }
+    texts.push(sb.to_string())
+  }
+  debug_assert(texts == ["aaaa bbbb", " cccc"], "a short pick wider than the line breaks by its own characters only where it must (`pushToken`): \{texts.join("|")}")
+  let q = SharePayload::{ selected: "picked", before: "ctx", after: "", before_join: ShareJoin::JoinParagraph, after_join: ShareJoin::JoinParagraph }
+  let two = layout_share_lines(q, 200.0, w)
+  debug_assert(two.length() == 2 && two[0].paragraph_end && !two[0].has_picked && two[1].has_picked, "the context its own paragraph before the pick")
+  let title = wrap_title("A very long task title that will not fit in two short lines at all", 120.0, 2, w)
+  debug_assert(title.length() == 2 && title[1].ends_with("…"), "two lines, the last cut: \{title.join("|")}")
+  debug_assert(share_body_type("short").0 == 22.0 && share_body_type(rep("x", 700)).0 == 16.0, "type grows as the passage shortens")
+  match share_qr_svg(comma_ios_store_url, true, "#1A1B1E") {
+    Some(svg) => debug_assert(svg.contains("<circle") && svg.contains("evenodd") && svg.contains("viewBox=\"0 0 45 45\""), "version 7 (45 modules): dots, finders, the mark")
+    None => debug_assert(false, "the App Store's address fits version 7 at level H")
+  }
+}
+
+test "share: a message's menu with words picked in it offers Share; too much says how much one card holds" {
+  let (m, _fx, t) = task_with([agent_msg("m-sh", "Deploy started. Logs are clean.")])
+  let p = share_payload_of(message_plain_words(comma_app_state::Message::{ id: "m-sh", from: "agent", at_ms: 0L, parts: [comma_app_state::Part::Markdown("Deploy **started**. Logs are clean.")] }), "Logs are clean")
+  debug_assert(p is Some(_), "the words as they read, the markup gone")
+  match p {
+    Some(x) => open_share_image(m, x, "Smoke task", comma_app_state::fixture_now_ms)
+    None => ()
+  }
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("chat_share_image_dialog_title")) is Some(_) && t.query(view::Role::Image, label=msg("chat_share_image_preview_label")) is Some(_), "the dialog and its card: \{joined(drawn_words(t))}")
+  debug_assert(shows_part(t, "comma.surf") && shows_part(t, "Logs are clean") && shows_part(t, "Smoke task"), "the card's address, the words picked, the Task's title: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_share_image_copy")) is Some(_) && t.query(view::Role::Button, label=msg("chat_share_image_save")) is Some(_), "Copy image and Save image")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("chat_share_image_dialog_title")) is None, "Escape closes it")
+  open_share_image(m, SharePayload::{ selected: rep("x", 601), before: "", after: "", before_join: ShareJoin::JoinParagraph, after_join: ShareJoin::JoinParagraph }, "", comma_app_state::fixture_now_ms)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("chat_share_image_dialog_title")) is None && shows(t, msg("chat_share_image_too_long", args=[("max", "600")])), "a toast instead: \{joined(drawn_words(t))}")
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+// --- Annotations -------------------------------------------------------------------------------------------------------
+
+test "annotations: what the agent reads: each quote as the text has it, its context where that says more, never offsets" {
+  let text = "line one\nthe second line holds the quote here\nthird"
+  let at = text.index_of("quote")
+  let notes = [
+    ArtifactNote::{ id: "a", start: at, end: at + 5, quote: "quote", body: "Rename this." },
+    ArtifactNote::{ id: "b", start: 0, end: text.length(), quote: text, body: "All of it." },
+    ArtifactNote::{ id: "c", start: 999, end: 1003, quote: "gone \"x\"", body: "Moved." },
+  ]
+  let said = annotation_message(text, "notes.txt", notes)
+  let want = "Artifact annotations: notes.txt\n\nQuotes and context are text from the rendered preview: Markdown markup is removed and a line break separates blocks.\n\n1. Quote: \"quote\"\nContext: \"line one\\nthe second line holds the quote here\\nthird\"\nComment: Rename this.\n\n2. Quote: \"line one\\nthe second line holds the quote here\\nthird\"\nComment: All of it.\n\n3. Quote: \"gone \\\"x\\\"\"\nComment: Moved."
+  debug_assert(said == want, "annotationMessage:\n\{said}")
+  debug_assert(locate_quote("ab ab ab", "ab", "ab ") == Some((3, 5)), "the place the pick's words before it say")
+  debug_assert(locate_quote("ab ab", "ab", "") == Some((0, 2)) && locate_quote("ab", "zz", "") is None, "else the first; none where it is not")
+}
+
+test "annotations: a note kept per file, marked and numbered, listed with Edit and Delete; Send gives the agent's words" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let sent : Array[String] = []
+  let text = "alpha beta\ngamma delta"
+  artifact_notes_kept.set("t|f1", [ArtifactNote::{ id: "n1", start: 6, end: 10, quote: "beta", body: "Why beta?" }])
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(b : view::View) { artifact_annotations_node(b, layer, "t|f1", "notes.txt", text, fn(w : String) { sent.push(w) }) })
+  }, w=600.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  let _ = m
+  t.set_a11y(true)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("artifact_notes_hint")) && shows(t, msg("artifact_notes_title") + " (1)") && shows(t, "1. beta") && shows(t, "Why beta?"), "the hint, the list: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Button, label=msg("artifact_notes_edit") + " 1") is Some(_), "its number at its line's end")
+  t.click(view::Role::Button, label=msg("artifact_notes_send"))
+  t.run_for(100.0)
+  debug_assert(sent.length() == 1 && sent[0].contains("1. Quote: \"beta\"") && sent[0].contains("Comment: Why beta?"), "sent: \{sent.length()}")
+  t.click(view::Role::Button, label=msg("artifact_notes_edit"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label=msg("artifact_notes_body")) is Some(_), "the note being written opened")
+  t.click(view::Role::Button, label=msg("artifact_notes_cancel"))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("artifact_notes_delete"))
+  t.run_for(200.0)
+  debug_assert(!shows(t, msg("artifact_notes_title") + " (1)") && artifact_notes_of("t|f1").length() == 0, "deleted, and no list left")
+  t.dispose()
+}
+
+// --- The `@` menu's Slack and Drive -----------------------------------------------------------------------------------
+
+fn slack_home() -> comma_app_state::AppModel {
+  let m = mention_home()
+  m.act(comma_app_state::AppAction::PluginsLoaded([comma_app_state::Plugin::{ id: "slack", name: "Slack", summary: "", description: "", icon: "", kind: comma_app_state::PluginKind::Account, category: "", status: comma_app_state::PluginStatus::Connected, installed: true, tools: [], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" }]))
+  more_fed(m, comma_app_state::MoreFeed::Slack(
+    [comma_app_state::SlackChannelRow::{ id: "C1", name: "general", member: true, team: "T1" }, comma_app_state::SlackChannelRow::{ id: "C2", name: "launch", member: false, team: "T1" }],
+    [comma_app_state::SlackPersonRow::{ id: "U1", name: "Mia Chen", handle: "mia", team: "T1", avatar: "" }],
+  ))
+  m
+}
+
+test "`@` menu: Slack's channels and direct messages listed once words are typed; behind its row Channels and Direct messages" {
+  let m = slack_home()
+  let picked : Array[(String, String)] = []
+  let stepped : Array[String] = []
+  let take = fn(l : String, w : String, _d : String) { picked.push((l, w)) }
+  let none = section_titles(composer_sections(m, "home", ("@", ""), "", take, fn(_w : String) { () }, fn(l : String) { stepped.push(l) }))
+  debug_assert(!none.contains(msg("chat_menu_slack_channels_group")) && !none.contains(msg("chat_menu_slack_dms_group")), "nothing typed: no Slack groups (`whenTyped`): \{none.join(" | ")}")
+  let typed = composer_sections(m, "home", ("@", "gen"), "", take, fn(_w : String) { () }, fn(l : String) { stepped.push(l) })
+  debug_assert(section_titles(typed).contains(msg("chat_menu_slack_channels_group")), "typed: Slack channels: \{section_titles(typed).join(" | ")}")
+  let dms = composer_sections(m, "home", ("@", "mia"), "", take, fn(_w : String) { () }, fn(l : String) { stepped.push(l) })
+  for s in dms {
+    if s.0 == msg("chat_menu_slack_dms_group") {
+      debug_assert(entry_labels(s.1) == ["Mia Chen"] && s.1[0].detail == "@mia", "a person, their handle beside")
+      (s.1[0].press)()
+    }
+  }
+  debug_assert(picked == [("Mia Chen", "[Slack DM @Mia Chen](https://app.slack.com/team/U1)")], "a direct message names the person by their Slack link: \{picked.length()}")
+  // (the plugin's row steps into Slack's own level)
+  let root = composer_sections(m, "home", ("@", ""), "", take, fn(_w : String) { () }, fn(l : String) { stepped.push(l) })
+  for s in root {
+    if s.0 == msg("chat_plugin_menu_group") {
+      debug_assert(s.1[0].label == "Slack" && s.1[0].steps, "Slack's row steps in")
+      (s.1[0].press)()
+    }
+  }
+  debug_assert(stepped == ["@slack"], "into Slack: \{stepped.join(" | ")}")
+  let level = composer_sections(m, "home", ("@", "slack"), "@slack", take, fn(_w : String) { () }, fn(l : String) { stepped.push(l) })
+  debug_assert(section_titles(level) == [msg("chat_menu_slack_channels"), msg("chat_menu_slack_dms")] && entry_labels(level[0].1) == ["#general", "#launch"], "the words that found the row narrow nothing: \{section_titles(level).join(" | ")}")
+  (level[0].1[0].press)()
+  debug_assert(stepped == ["@slack", "@slack-channel:C1"], "a channel steps in")
+}
+
+test "`@` menu: behind a channel the whole channel or one of its members, named with the channel" {
+  let m = slack_home()
+  more_fed(m, comma_app_state::MoreFeed::SlackMembers("C1", ["U1"]))
+  let picked : Array[(String, String)] = []
+  let secs = composer_sections(m, "home", ("@", ""), "@slack-channel:C1", fn(l : String, w : String, _d : String) { picked.push((l, w)) }, fn(_w : String) { () }, fn(_l : String) { () })
+  debug_assert(entry_labels(secs[0].1) == [msg("chat_menu_slack_whole_channel")] && secs[1].0 == msg("chat_menu_slack_channel_members") && entry_labels(secs[1].1) == ["Mia Chen"], "Whole channel, then Members")
+  (secs[0].1[0].press)()
+  (secs[1].1[0].press)()
+  debug_assert(picked == [("#general", "[Slack #general](https://app.slack.com/client/T1/C1)"), ("#general · Mia Chen", "[Slack #general](https://app.slack.com/client/T1/C1) [Slack @Mia Chen](https://app.slack.com/team/U1)")], "both links: \{picked.length()}")
+  more_fed(m, comma_app_state::MoreFeed::Slack([], []))
+  let empty = composer_sections(m, "home", ("@", ""), "@slack", fn(_l : String, _w : String, _d : String) { () }, fn(_w : String) { () }, fn(_l : String) { () })
+  debug_assert(entry_labels(empty[0].1) == [msg("chat_menu_slack_empty")], "none: No channels or people")
+}
+
+test "`@` menu: Drive says it is searching, offers Retry where its read failed, and keeps View more once settled, matches or not" {
+  let m = mention_home()
+  let noop = fn(_l : String, _w : String, _d : String) { () }
+  let drive_rows = fn(q : String, level : String) -> Array[MenuEntry] {
+    let out : Array[MenuEntry] = []
+    for s in composer_sections(m, "home", ("@", q), level, noop, fn(_w : String) { () }, fn(_l : String) { () }) {
+      if level != "" || s.0 == msg("nav_drive") {
+        for e in s.1 {
+          out.push(e)
+        }
+      }
+    }
+    out
+  }
+  debug_assert(entry_labels(drive_rows("zzz", "")) == [msg("chat_menu_drive_view_more")], "no match still leaves View more: \{entry_labels(drive_rows("zzz", "")).join(" | ")}")
+  more_fed(m, comma_app_state::MoreFeed::MentionDrive(true, ""))
+  debug_assert(entry_labels(drive_rows("", "")) == ["plan.md", msg("ui_ai_menu_searching")], "while it is read: the files so far, then Searching…: \{entry_labels(drive_rows("", "")).join(" | ")}")
+  more_fed(m, comma_app_state::MoreFeed::MentionDrive(false, "Drive is unavailable."))
+  let failed = drive_rows("", "")
+  debug_assert(failed[0].label == msg("common_retry") && failed[0].detail == "Drive is unavailable.", "Retry first, with why")
+  let fx = effects_of(m)
+  (failed[0].press)()
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::RetryMentionDrive)), "read again")
+  more_fed(m, comma_app_state::MoreFeed::MentionDrive(false, ""))
+  debug_assert(entry_labels(drive_rows("zzz", "@drive")) == [msg("chat_menu_drive_no_results")] && entry_labels(drive_rows("plan", "@drive")) == ["plan.md"], "behind View more: No results found, or the files by folder")
+  more_fed(m, comma_app_state::MoreFeed::Mentions([]))
+  debug_assert(entry_labels(drive_rows("", "@drive")) == [msg("chat_menu_drive_empty")], "none at all: No files")
+}
+
+fn rep(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+// (some drawn words hold `part`)
+fn shows_part(t : ui::Tester, part : String) -> Bool {
+  for w in drawn_words(t) {
+    if w.contains(part) {
+      return true
+    }
+  }
+  false
+}
+
+
+// --- The review's findings (R1) -----------------------------------------------------------------------------------------
+
+test "`@` menu: a note is said, never chosen; a menu of notes alone moves nowhere and leaves Enter to the composer" {
+  let m = mention_home()
+  more_fed(m, comma_app_state::MoreFeed::Mentions([]))
+  more_fed(m, comma_app_state::MoreFeed::MentionDrive(false, ""))
+  let menu = ComposerMenu::new(m, "home", ui::Field::new(text="@"), signals::signal([]), fn(_w : String, _t : Array[ComposerToken], _c : Int) { () })
+  menu.made.set(true)
+  menu.token.set(("@", ""))
+  menu.level.set("@drive")
+  debug_assert(entry_labels(menu.sections()[0].1) == [msg("chat_menu_drive_empty")], "No files said: \{entry_labels(menu.sections()[0].1).join(" | ")}")
+  debug_assert(menu.entries().length() == 0, "none to choose")
+  debug_assert(menu.key(view::Key::{ code: ui::key_code_down, mods: 0, at: 0.0 }), "↓ is the menu's, and moves nowhere")
+  debug_assert(!menu.key(view::Key::{ code: ui::key_enter, mods: 0, at: 0.0 }), "Enter is not swallowed")
+}
+
+test "annotations: their words go on their own send, past 16,000 characters as its file; the composer's draft stays" {
+  let m = comma_app_state::AppModel::new()
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "half a thought"))))
+  // (6,000 characters of Chinese are 18,000 bytes: still words, the limit is characters)
+  let zh = rep("注", 6000)
+  send_annotations(m, "home", zh)
+  let long = rep("a", 16001)
+  send_annotations(m, "home", long)
+  let sends : Array[comma_app_state::MoreCmd] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(c) => if c is comma_app_state::MoreCmd::SendInspection(_, _, _) { sends.push(c) }
+      comma_app_state::Effect::SendMessage(_, _) | comma_app_state::Effect::SendReply(_, _, _) => debug_assert(false, "never the composer's send")
+      _ => ()
+    }
+  }
+  debug_assert(sends.length() == 2, "two sends of their own: \{sends.length()}")
+  debug_assert(sends[0] == comma_app_state::MoreCmd::SendInspection("home", zh, []), "words alone")
+  debug_assert(sends[1] == comma_app_state::MoreCmd::SendInspection("home", "Please read the attached artifact annotations.", [("artifact-annotations.txt", long.to_bytes())]), "a file of their own")
+  debug_assert(m.draft_for("home") == "half a thought", "the draft stays: \{m.draft_for("home")}")
+}
+
+test "annotations: a comment and a quote are cut by characters, never in the middle of one" {
+  let comment = rep("注", 4005)
+  let kept = note_comment_kept(comment)
+  debug_assert(annotation_chars(kept) == 4000 && kept.length() == 12000 && comment.starts_with(kept), "4,000 characters kept: \{annotation_chars(kept)}")
+  let q55 = rep("中", 55)
+  debug_assert(note_quote_shown(q55) == q55, "55 characters (165 bytes) shown whole")
+  let q161 = rep("中", 161)
+  let shown = note_quote_shown(q161)
+  debug_assert(shown == rep("中", 160) + "…", "160 characters then …: \{annotation_chars(shown)}")
+  let a = ArtifactNote::{ id: "a", start: 1, end: 3, quote: "bc", body: "" }
+  let b = ArtifactNote::{ id: "b", start: 3, end: 5, quote: "de", body: "" }
+  let runs = note_marked_runs("abcdef", 0, [a, b], 1L, 0L, focus="b", focused=2L)
+  let got : Array[(String, Int64)] = []
+  for r in runs {
+    got.push((r.text, r.bg))
+  }
+  debug_assert(got == [("a", 0L), ("bc", 1L), ("de", 2L), ("f", 0L)], "the note in focus picked out of the others")
+}
+
+test "forward: a file line naming a Comma address goes whole; the workspace a message was sent from not known, nowhere to start one" {
+  debug_assert(forwarded_text("Done.\n- a.png (workspace file: comma://x/a.png)") == "Done.", "the file line: \{forwarded_text("Done.\n- a.png (workspace file: comma://x/a.png)")}")
+  let m = comma_app_state::AppModel::new()
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-acme", name: "Acme Engineering", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ], "ws-gone")))
+  debug_assert(signals::untracked(fn() { forward_team_workspaces(m) }).length() == 0, "none")
+}
+
+test "forward: New collaboration lists the People of the Team Workspace it starts in, read for it" {
+  let (m, fx, t) = task_with([agent_msg("m-fwn", "Deploy started.")])
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-lin", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-acme", name: "Acme Engineering", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ], "ws-lin")))
+  open_send_to(m, "m-fwn")
+  more_fed(m, comma_app_state::MoreFeed::Targets([]))
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RequestsWatch("ws-acme"))), "its People read")
+  debug_assert(!shows(t, "Mia Chen"), "none listed before they are read: \{joined(drawn_words(t))}")
+  let person = fn(id : String, name : String, blocked : Bool) { comma_app_state::PersonRow::{ id, name, email: id + "@example.com", sends: None, receives: "", blocked, avatar: "" } }
+  let feed = signals::untracked(fn() { m.settings_feed.get() })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded({ ..feed, requests_pages: [("ws-acme", comma_app_state::RequestsPageView::{ workspace: Some("ws-acme"), people: Some([person("u-2", "Mia Chen", false), person("u-3", "Ada Park", false), person("u-4", "Bo Blocked", true)]) })] })))
+  t.run_for(300.0)
+  // (in its PeoplePicker's menu, as NewTaskPeople's: Choose teammates until someone is picked)
+  debug_assert(shows(t, msg("collab_forward_new_pick")) && !shows(t, "Mia Chen"), "the picker, closed: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("people_add_people"))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Mia Chen") && shows(t, "Ada Park") && !shows(t, "Bo Blocked"), "the Team Workspace's People, the blocked left out: \{joined(drawn_words(t))}")
+  t.dispose()
+}

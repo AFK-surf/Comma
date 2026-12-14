@@ -6,7 +6,9 @@ defmodule CommaWeb.ProactiveTask do
   Task. A Task that becomes escalated or failed is handed to the owner's Router
   as a Home matter, like an arrived source item: the Router alone decides
   whether to notify. One escalation hands over once. The matter closes when the
-  Task leaves that status, or when the owner has answered in the Task.
+  Task leaves that status, or when the owner has answered in the Task. A Task
+  made from a Task request (`SalixIM.TaskRequestTask`) is never handed over:
+  it never wakes its owner's Router.
 
   The matter key is `["task", task_id]`. Its observation is the status and the
   Task's message position when the status was entered, so a later escalation
@@ -36,7 +38,9 @@ defmodule CommaWeb.ProactiveTask do
     # Only a Task that needs its owner queues work here. A Task that moves on
     # closes its matter at the next collection (`reconcile/3`), so other
     # status changes, of every product's Tasks, touch no Comma state.
-    if snapshot["status"] in @attention, do: enqueue(group, task, snapshot), else: :ok
+    if snapshot["status"] in @attention and snapshot["task_request_task"] != true,
+      do: enqueue(group, task, snapshot),
+      else: :ok
   end
 
   def task_status_changed(_snapshot), do: :ok
@@ -71,6 +75,8 @@ defmodule CommaWeb.ProactiveTask do
   def perform(%Oban.Job{args: %{"group_id" => group, "task_id" => task_id}}) do
     with {:ok, task} <- Conversations.get_group_conversation_record(group, task_id),
          %{"kind" => "agent_task", "owner_user_id" => owner} when is_binary(owner) <- task,
+         # A check queued before the Task's status said so.
+         false <- Conversations.task_request_task?(task),
          {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(owner),
          {:ok, workspace, ctx, home} <- HomeMail.context(user, %{}, group),
          true <- workspace["owner_user_id"] == owner do

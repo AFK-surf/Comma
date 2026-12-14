@@ -34,9 +34,11 @@ defmodule SalixAgent.SkillStore do
                        "skill_control_plane_delete",
                        "skill_control_plane_publish",
                        "skill_control_plane_retract",
+                       "skill_control_plane_file_write",
                        "skill_file_write",
                        "skill_file_delete"
                      ])
+  @file_write_types ["skill_file_write", "skill_control_plane_file_write"]
   @max_commit_retries 8
   @max_operations 1_000
   @operation_ttl_seconds 24 * 60 * 60
@@ -229,6 +231,51 @@ defmodule SalixAgent.SkillStore do
 
   def prepare_group_control_plane_delete(_ctx, _skill_id, _actor),
     do: {:error, "control-plane actor is required"}
+
+  @doc """
+  Replace an editable group skill's `SKILL.md` as an authenticated human
+  control-plane actor (a Swarm admin correcting it in the dashboard), like
+  `prepare_group_control_plane_delete/3`: it does not impersonate the
+  creating agent. Only `SKILL.md`; a renamed skill keeps its id and must
+  keep a name no other skill of the Group has. The commit checks again that
+  the skill is an editable group skill.
+  """
+  @spec prepare_group_control_plane_skill_md_write(ctx(), map(), binary(), map(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def prepare_group_control_plane_skill_md_write(ctx, skill, content, actor, base_hash)
+      when is_map(skill) and is_binary(content) and is_map(actor) and is_binary(base_hash) and
+             base_hash != "" do
+    with {:ok, group_id} <- required(ctx, :group_id),
+         {:ok, agent_id} <- required(ctx, :agent_id),
+         true <- skill["editable"] == true || {:error, "skill is read-only"},
+         {:ok, actor} <- normalize_control_plane_actor(actor),
+         # The new file says the description itself: an empty one is not
+         # filled in from the current skill.
+         {:ok, _metadata} <-
+           SalixAgent.SkillFrontmatter.metadata(content, Map.take(skill, ["name"])),
+         {:ok, entry} <- blob_entry(agent_id, "SKILL.md", content, media_type_for("SKILL.md")) do
+      scope = %{"layer" => "group", "id" => group_id}
+      event = file_write_event(scope, skill, "SKILL.md", agent_id, entry, content)
+      frontmatter = SalixAgent.SkillFrontmatter.parse(content)
+
+      {:ok,
+       event
+       |> Map.delete("created_by_agent_id")
+       |> Map.merge(%{
+         "type" => "skill_control_plane_file_write",
+         "requested_via_agent_id" => agent_id,
+         "actor" => actor,
+         "base_hash" => base_hash
+       })
+       |> put_in(
+         ["skill_md_metadata", "description"],
+         string(frontmatter["description"] || frontmatter["summary"])
+       )}
+    end
+  end
+
+  def prepare_group_control_plane_skill_md_write(_ctx, _skill, _content, _actor, _base_hash),
+    do: {:error, "control-plane actor and base hash are required"}
 
   @doc """
   Publish a read-only group skill on behalf of a control-plane source
@@ -589,13 +636,14 @@ defmodule SalixAgent.SkillStore do
 
   defp apply_skill_event(
          %{
-           "type" => "skill_file_write",
+           "type" => type,
            "skill_id" => skill_id,
            "path" => path,
            "entry" => entry
          } = event,
          %State{} = state
-       ) do
+       )
+       when type in @file_write_types do
     update_skill(state, skill_id, fn skill ->
       now = SystemsClock.system_time(:second)
       files = Map.put(skill["files"] || %{}, path, normalize_file_entry(entry))
@@ -647,12 +695,19 @@ defmodule SalixAgent.SkillStore do
   defp refresh_skill_md_metadata(skill, "SKILL.md", metadata) when is_map(metadata) do
     skill
     |> maybe_put_metadata("name", metadata["name"])
-    |> maybe_put_metadata("description", metadata["description"])
+    |> put_description(metadata)
     |> Map.put("activation", metadata["activation"] || "regular")
     |> then(fn skill -> Map.put(skill, "normalized_name", normalize_name(skill["name"])) end)
   end
 
   defp refresh_skill_md_metadata(skill, _path, _entry), do: skill
+
+  # An agent's write leaves out an empty description and keeps the current
+  # one; a control-plane write names it, empty included.
+  defp put_description(skill, %{"description" => ""}), do: Map.put(skill, "description", "")
+
+  defp put_description(skill, metadata),
+    do: maybe_put_metadata(skill, "description", metadata["description"])
 
   defp maybe_put_metadata(skill, _key, value) when value in [nil, ""], do: skill
   defp maybe_put_metadata(skill, key, value), do: Map.put(skill, key, string(value))
@@ -713,6 +768,32 @@ defmodule SalixAgent.SkillStore do
       {:error, _} = err -> err
     end
   end
+
+  defp validate_event(
+         %State{scope: %{"layer" => "group"}} = state,
+         %{"type" => "skill_control_plane_file_write"} = event
+       ) do
+    case Map.get(state.skills, string(event["skill_id"])) do
+      nil ->
+        {:error, "skill not found"}
+
+      %{"editable" => true} = skill ->
+        with {:ok, _actor} <- normalize_control_plane_actor(event["actor"]),
+             true <- event["path"] == "SKILL.md" || {:error, "invalid skill file path"},
+             true <-
+               get_in(skill, ["files", "SKILL.md", "hash"]) == event["base_hash"] ||
+                 {:error, :skill_changed},
+             :ok <- validate_skill_md_metadata_change(state, event, skill) do
+          {:ok, apply_skill_event(event, state)}
+        end
+
+      _ ->
+        {:error, "skill is read-only"}
+    end
+  end
+
+  defp validate_event(%State{}, %{"type" => "skill_control_plane_file_write"}),
+    do: {:error, "skill is read-only"}
 
   defp validate_event(%State{} = state, %{"type" => "skill_file_delete"} = event) do
     validate_mutating_file_event(state, event)
@@ -825,13 +906,13 @@ defmodule SalixAgent.SkillStore do
   defp validate_skill_md_metadata_change(
          %State{} = state,
          %{
-           "type" => "skill_file_write",
+           "type" => type,
            "path" => "SKILL.md",
            "skill_md_metadata" => metadata
          },
          skill
        )
-       when is_map(metadata) do
+       when type in @file_write_types and is_map(metadata) do
     case string(metadata["name"]) do
       "" ->
         :ok
@@ -850,9 +931,10 @@ defmodule SalixAgent.SkillStore do
 
   defp validate_skill_md_metadata_change(
          _state,
-         %{"type" => "skill_file_write", "path" => "SKILL.md"},
+         %{"type" => type, "path" => "SKILL.md"},
          _skill
-       ) do
+       )
+       when type in @file_write_types do
     {:error, "SKILL.md write metadata is missing"}
   end
 

@@ -26,6 +26,7 @@ import { McpServers } from "./McpServers";
 import { PluginBrandArtwork } from "./PluginBrandArtwork";
 import { PluginColabUninstallDialog } from "./PluginColabUninstallDialog";
 import { usePluginInstall } from "./pluginInstall";
+import { PersonalImSettingsSection } from "./PersonalImSettingsSection";
 import { PluginPersonalSources, withMcpGrants } from "./PluginPersonalSources";
 import { PluginStations } from "./PluginStations";
 import { PluginScanDialog } from "./PluginScanDialog";
@@ -97,6 +98,10 @@ export function PluginsRoute() {
   const [confirmUninstallColab, setConfirmUninstallColab] = useState(false);
 
   const workspaceId = state.status === "ready" ? state.workspace : undefined;
+  const { value: workspacesState } = useTopic({ topic: "workspaces" });
+  const groupId = workspacesState?.workspaces.find(
+    (w) => w.id === workspaceId
+  )?.groupId;
   // Only an account with no workspace selected yet works in the one the catalog picked: a selected one (a team
   // workspace still being set up, whose catalog falls back to another) stays the person's choice.
   useEffect(() => {
@@ -387,6 +392,12 @@ export function PluginsRoute() {
               plugin={selectedPlugin}
               reauthorizingConnectionId={reauthorizingConnectionId}
             />
+            {selectedPlugin.id === "feishu" || selectedPlugin.id === "lark" ? (
+              <PersonalImSettingsSection
+                groupId={groupId}
+                provider={selectedPlugin.id}
+              />
+            ) : null}
           </>
         ) : null}
       </PluginDetail>

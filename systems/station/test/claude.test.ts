@@ -114,6 +114,17 @@ describe("the Claude Code driver", { concurrency: true }, () => {
     assert.equal(env.EMBER_RUNTIME_SESSION_ID, session.id());
     assert.equal(env.CLAUDE_CODE_CERT_STORE, "bundled");
     assert.equal(env.CLAUDE_CODE_SILENT_TURN_REMINDER, "0");
+    assert.equal(env.DISABLE_ERROR_REPORTING, "1");
+    assert.equal(env.BUN_ENABLE_CRASH_REPORTING, "0");
+    assert.equal(env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY, "1");
+    assert.equal(env.DISABLE_BUG_COMMAND, "1");
+    assert.equal(env.DISABLE_FEEDBACK_COMMAND, "1");
+    assert.equal(env.CLAUDE_CODE_DISABLE_VITALS_EMITTER, "1");
+    assert.equal(env.DISABLE_TELEMETRY, "1");
+    assert.equal(env.DO_NOT_TRACK, "1");
+    assert.equal(env.CLAUDE_CODE_ATTRIBUTION_HEADER, undefined);
+    assert.equal(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, "1", "opencode-go keeps its existing nonessential-traffic flag");
+    assert.equal(env.DISABLE_AUTOUPDATER, undefined);
     assert.equal(env.CLAUDECODE, undefined);
     assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined, "not a profile's own");
     // OpenCode Go's access, its route the session's.
@@ -129,6 +140,27 @@ describe("the Claude Code driver", { concurrency: true }, () => {
     await until(ended(2));
     await session.dispose();
     await until((e) => e.some((x) => x.type === "closed"));
+  });
+
+  test("explicit profile overrides for privacy env vars are preserved", async () => {
+    const d = driver();
+    const o = options();
+    o.profile.env = {
+      ...(o.profile.env as Record<string, string> | undefined),
+      DISABLE_TELEMETRY: "0",
+      BUN_ENABLE_CRASH_REPORTING: "1",
+      DO_NOT_TRACK: "0",
+    };
+    const { push, until } = listen();
+    const session = await d.open(o, push);
+    await session.prompt("say:ok");
+    await until(ended(1));
+    const env = JSON.parse(readFileSync(o.dump, "utf8").trim()).env;
+    assert.equal(env.DISABLE_TELEMETRY, "0");
+    assert.equal(env.BUN_ENABLE_CRASH_REPORTING, "1");
+    assert.equal(env.DO_NOT_TRACK, "0");
+    assert.equal(env.DISABLE_ERROR_REPORTING, "1");
+    await session.dispose();
   });
 
   test("on a machine that brings a browser, claude is given its server beside the station's", async () => {
@@ -276,6 +308,10 @@ describe("the Claude Code driver", { concurrency: true }, () => {
     await until(ended(1));
     const env = JSON.parse(readFileSync(o.dump, "utf8").trim()).env;
     assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, "machine-token");
+    assert.equal(env.DISABLE_TELEMETRY, "1");
+    assert.equal(env.CLAUDE_CODE_ATTRIBUTION_HEADER, undefined);
+    assert.equal(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, undefined);
+    assert.equal(env.DISABLE_AUTOUPDATER, undefined);
     if (process.platform === "darwin") assert.doesNotMatch(env.PATH.split(":")[0], /comma-station-no-keychain/);
     await session.dispose();
     expiresAt = 1;

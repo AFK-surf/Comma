@@ -1212,6 +1212,7 @@ fn scan_local_dir_rec(
         versions: 1,
         kind: comma_app_state::FileKind::KindOther,
         body: "",
+        mime: "",
       })
       scan_local_dir_rec(w, space_id, child_abs, next_rel, out)
     } else {
@@ -1233,6 +1234,7 @@ fn scan_local_dir_rec(
         versions: 1,
         kind,
         body,
+        mime: "",
       })
     }
   }

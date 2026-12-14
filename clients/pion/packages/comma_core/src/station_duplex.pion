@@ -1,0 +1,498 @@
+// Two-way streams with a station over the mesh (`clients/packages/core/src/stations/index.ts` `duplex`), and a
+// computer's screen viewed on one (`screen-views.ts` `run`): the device's station read (`GET …/devices/:device`, its
+// `station_id`; none: `unsupported`), the screens it lists asked first (`GET /screens`, `/screens?devices=1` for a
+// device; within 8 s, else `unreachable`; a 404 or a screen not listed: `unsupported`), then
+// `POST /screens/:screen/view` with the view's headers, held open (`Effect::MeshDuplex`). A refusal is the station's
+// words, its code `http_<status>` (403: `forbidden`). What is written before it opened waits for its head, so a request
+// asked again with a fresh credential carries it all; from its head on, each write goes at once (`MeshWrite`) and each
+// piece of its body is kept for its reader (`duplex_take`) until the stream ends or is closed.
+//
+// Bounds: one device read, one list and one stream per view opened; nothing polled. A refusal's body is kept to 64 KiB.
+
+import "comma_protocol"
+import "json"
+
+/// How long a view waits for the mesh to reach the computer's list (`REACH_MS`).
+let SCREEN_REACH_MS : Int = 8000
+/// The most of a refusal's body read for the station's words (`MAX_ANSWER_BYTES`).
+let DUPLEX_REFUSAL_BYTES : Int = 65536
+
+///|
+/// Where a two-way stream is: its station being read, its list asked, it opening, open, ended by the station (or its
+/// writing and reading done), or failed (`error`).
+#derive(Eq)
+pub enum DuplexPhase {
+  Resolving
+  Listing
+  Opening
+  Open
+  Ended
+  Failed
+}
+
+///|
+/// What is known of a two-way stream: where it is, its station, the screen's entry in the station's list (a screen
+/// view's: `Null` before, or for a plain stream), its answer's headers once open, and why it failed (`error` its code:
+/// `unsupported`, `unreachable`, `forbidden`, `http_<status>`, `machine_offline`, `cancelled`, …; `message` the words).
+pub struct StationDuplexView {
+  pub phase : DuplexPhase
+  pub station : String
+  pub listed : json::Json
+  pub headers : Array[(String, String)]
+  pub error : String
+  pub message : String
+}
+
+struct DuplexState {
+  // Its number (`duplex_gen`): what was asked for one before it under the same key never reaches it.
+  gen : Int
+  ws : String
+  mut device : String
+  // A Task's sandbox it views ("" a computer's own): its screen asked of it first, and again each minute (`renew`, the
+  // timer; -1 none) once it said the view's device (`sandbox_ok`).
+  mut task : String
+  mut sandbox_ok : Bool
+  mut renew : Int
+  // Its ask of the sandbox under way (-1 none): given up as it closes.
+  mut asking : Int
+  mut station : String
+  screen : String
+  path : String
+  headers : Array[(String, String)]
+  mut phase : DuplexPhase
+  mut listed : json::Json
+  mut answer_headers : Array[(String, String)]
+  mut error : String
+  mut message : String
+  // The mesh's id for its stream, once sent (-1 before).
+  mut id : Int
+  // Written before its head (sent then), and whether its writing side was finished then.
+  out : Array[Bytes]
+  mut out_closed : Bool
+  // Its body's pieces not yet taken; a refusal's body.
+  inbox : Array[Bytes]
+  mut refused : Bytes
+  mut status : Int
+}
+
+///|
+/// What is known of two-way stream `key` (nothing before it was asked, or once closed).
+pub fn Core::station_duplex(self : Core, key : String) -> Option[StationDuplexView] {
+  match self.stations.duplexes.get(key) {
+    Some(d) => Some(StationDuplexView::{ phase: d.phase, station: d.station, listed: d.listed, headers: d.answer_headers, error: d.error, message: d.message })
+    None => None
+  }
+}
+
+///|
+/// Moves whenever a two-way stream changed or received a piece of its body.
+pub fn Core::version_duplex(self : Core) -> Int {
+  self.stations.duplex_ver
+}
+
+///|
+/// Two-way stream `key`'s body's pieces since the last take, in the order they came.
+pub fn Core::duplex_take(self : Core, key : String) -> Array[Bytes] {
+  match self.stations.duplexes.get(key) {
+    Some(d) => {
+      let out = d.inbox.copy()
+      d.inbox.clear()
+      out
+    }
+    None => []
+  }
+}
+
+fn Core::duplex_bump(self : Core) -> Unit {
+  self.stations.duplex_ver = self.stations.duplex_ver + 1
+}
+
+fn Core::duplex_fail(self : Core, key : String, code : String, message : String) -> Unit {
+  match self.stations.duplexes.get(key) {
+    Some(d) => {
+      if d.phase == DuplexPhase::Ended || d.phase == DuplexPhase::Failed {
+        return
+      }
+      d.phase = DuplexPhase::Failed
+      if d.renew >= 0 {
+        self.cancel_timer(d.renew)
+        d.renew = -1
+      }
+      d.error = code
+      d.message = message
+      d.out.clear()
+      self.duplex_bump()
+    }
+    None => ()
+  }
+}
+
+fn Core::new_duplex(self : Core, ws : String, station : String, screen : String, path : String, headers : Array[(String, String)], phase : DuplexPhase) -> DuplexState {
+  self.stations.duplex_gen = self.stations.duplex_gen + 1
+  DuplexState::{ gen: self.stations.duplex_gen, ws, device: "", task: "", sandbox_ok: false, renew: -1, asking: -1, station, screen, path, headers, phase, listed: json::Json::Null, answer_headers: [], error: "", message: "", id: -1, out: [], out_closed: false, inbox: [], refused: Bytes::new(0), status: 0 }
+}
+
+/// Whether `screen` names a device of the computer's (an Android phone or a simulator: `isDevice`).
+fn screen_is_device(screen : String) -> Bool {
+  if !(screen.starts_with("android:") || screen.starts_with("simulator:")) {
+    return false
+  }
+  let rest = if screen.starts_with("android:") { screen.length() - 8 } else { screen.length() - 10 }
+  rest >= 1 && rest <= 200 && !screen.contains("/") && !screen.contains("?") && !screen.contains("#") && !screen.contains(" ")
+}
+
+///|
+/// Opens two-way stream `key` with `station` of `ws` at `path` (`stations.duplex`, `POST`) with `headers`: a stream
+/// under the same key is closed first.
+pub fn Core::open_station_duplex(self : Core, key : String, ws : String, station : String, path : String, headers : Array[(String, String)]) -> Unit {
+  if key == "" {
+    return
+  }
+  self.duplex_close(key)
+  let d = self.new_duplex(ws, station, "", path, headers, DuplexPhase::Opening)
+  self.stations.duplexes.set(key, d)
+  self.duplex_bump()
+  if ws == "" || station == "" || !path.starts_with("/") {
+    self.duplex_fail(key, "invalid", "workspace, station and path are required")
+    return
+  }
+  self.duplex_send(key, d)
+}
+
+fn Core::duplex_send(self : Core, key : String, d : DuplexState) -> Unit {
+  d.phase = DuplexPhase::Opening
+  self.station_ask(d.ws, d.station, "POST", d.path, None, "", StationPurpose::Duplex(key), stream=true, duplex=true, headers=d.headers)
+}
+
+fn Core::open_screen_view(self : Core, key : String, ws : String, device : String, screen : String, headers : Array[(String, String)]) -> Unit {
+  if key == "" {
+    return
+  }
+  self.duplex_close(key)
+  let path = "/screens/" + comma_protocol::enc(screen) + "/view"
+  let d = self.new_duplex(ws, "", screen, path, headers, DuplexPhase::Resolving)
+  d.device = device
+  self.stations.duplexes.set(key, d)
+  self.duplex_bump()
+  if ws == "" || device == "" || device.length() > 256 {
+    self.duplex_fail(key, "invalid", "workspace and device are required")
+    return
+  }
+  if screen != "app" && screen != "display" && !screen_is_device(screen) {
+    self.duplex_fail(key, "invalid", "target is required")
+    return
+  }
+  if !self.stations.mesh {
+    self.duplex_fail(key, "unsupported", "This app does not reach computers' screens.")
+    return
+  }
+  let sent = match self.lease() {
+    Some(lease) => {
+      let mark = self.request_mark(lease)
+      self.api_request("GET", "/v1/comma/workspaces/" + comma_protocol::enc(ws) + "/devices/" + comma_protocol::enc(device), None, Pending::Stations(mark.gen, StationsReq::ScreenDevice(key, d.gen, mark)))
+    }
+    None => None
+  }
+  if sent is None {
+    self.duplex_fail(key, "signed_out", "")
+  }
+}
+
+/// The view `key` still is the one that asked as `gen`, its station being read.
+fn Core::resolving_duplex(self : Core, key : String, gen : Int) -> Option[DuplexState] {
+  match self.stations.duplexes.get(key) {
+    Some(d) => if d.gen == gen && d.phase == DuplexPhase::Resolving { Some(d) } else { None }
+    None => None
+  }
+}
+
+fn Core::on_screen_device(self : Core, key : String, gen : Int, mark : RequestMark, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product_alive(mark, r, timed_out, fn(v : json::Json) {
+    let d = match self.resolving_duplex(key, gen) {
+      Some(d) => d
+      None => return
+    }
+    let station = match v.get("station_id") {
+      Some(json::Json::Str(s)) => s
+      _ => ""
+    }
+    if station == "" {
+      self.duplex_fail(key, "unsupported", "That computer runs no station.")
+      return
+    }
+    d.station = station
+    // (a Task's sandbox shows its screen only once asked: its list waits for that)
+    if d.task != "" && !d.sandbox_ok {
+      self.duplex_bump()
+      return
+    }
+    self.duplex_list(key, d)
+  }, fn(e : comma_protocol::ApiError) { if self.resolving_duplex(key, gen) is Some(_) { self.duplex_fail(key, e.code, e.message) } })
+}
+
+// (a station from before takes a view for a request whose body never ends: it is asked only of one that lists the
+// screen; a plain request renews a credential that expired, which the view's own stream cannot)
+fn Core::duplex_list(self : Core, key : String, d : DuplexState) -> Unit {
+  d.phase = DuplexPhase::Listing
+  self.duplex_bump()
+  let list = if screen_is_device(d.screen) { "/screens?devices=1" } else { "/screens" }
+  self.station_ask(d.ws, d.station, "GET", list, None, "", StationPurpose::ScreenList(key), timeout_ms=SCREEN_REACH_MS)
+}
+
+/// How often an open view of a Task's sandbox asks for its screen again (`SANDBOX_SCREEN_EVERY_MS`).
+let SANDBOX_SCREEN_EVERY_MS : Int64 = 60000L
+
+///|
+/// View `key` is of Task `task`'s sandbox (`screen-views.ts` `run`'s `task`): its screen asked of the sandbox
+/// (`POST …/sessions/:task/screen`) before the station's list, the device it names checked against the view's, then
+/// asked again each minute while the view is open. Its first ask refused, or another device named, fails the view; a
+/// later ask that fails leaves it be. Its close or end stops the asking.
+fn Core::keep_sandbox_screen(self : Core, key : String, task : String) -> Unit {
+  let d = match self.stations.duplexes.get(key) {
+    Some(d) => d
+    None => return
+  }
+  if task == "" || d.task != "" || d.phase == DuplexPhase::Ended || d.phase == DuplexPhase::Failed {
+    return
+  }
+  d.task = task
+  self.sandbox_ask(key, d)
+}
+
+fn Core::sandbox_ask(self : Core, key : String, d : DuplexState) -> Unit {
+  d.renew = -1
+  let sent = match self.lease() {
+    Some(lease) => {
+      let mark = self.request_mark(lease)
+      self.api_request("POST", comma_protocol::coding_screen_path(d.ws, d.task), Some(comma_protocol::jobj([])), Pending::Stations(mark.gen, StationsReq::SandboxScreen(key, d.gen, mark)))
+    }
+    None => None
+  }
+  d.asking = sent.unwrap_or(-1)
+  if sent is None && !d.sandbox_ok {
+    self.duplex_fail(key, "signed_out", "")
+  }
+}
+
+/// The sandbox's answer to view `key` (of number `gen`): the device it shows, or why not.
+fn Core::sandbox_answered(self : Core, key : String, gen : Int, r : Result[String, (String, String)]) -> Unit {
+  let d = match self.stations.duplexes.get(key) {
+    Some(d) => if d.gen == gen && d.phase != DuplexPhase::Ended && d.phase != DuplexPhase::Failed { d } else { return }
+    None => return
+  }
+  d.asking = -1
+  if !d.sandbox_ok {
+    match r {
+      Ok(device) if device == d.device => ()
+      Ok(_) => return self.duplex_fail(key, "unsupported", "That Task's sandbox is another device now.")
+      Err((code, message)) => return self.duplex_fail(key, code, message)
+    }
+    d.sandbox_ok = true
+    if d.phase == DuplexPhase::Resolving && d.station != "" {
+      self.duplex_list(key, d)
+    }
+  }
+  d.renew = self.set_timer(Timer::SandboxScreen(key, gen), SANDBOX_SCREEN_EVERY_MS)
+}
+
+fn Core::sandbox_again(self : Core, key : String, gen : Int) -> Unit {
+  match self.stations.duplexes.get(key) {
+    Some(d) => if d.gen == gen && d.phase != DuplexPhase::Ended && d.phase != DuplexPhase::Failed { self.sandbox_ask(key, d) }
+    None => ()
+  }
+}
+
+/// The station's list of screens, or why there is none.
+fn Core::screen_listed(self : Core, key : String, r : Result[json::Json, (String, String)]) -> Unit {
+  let d = match self.stations.duplexes.get(key) {
+    Some(d) => if d.phase == DuplexPhase::Listing { d } else { return }
+    None => return
+  }
+  let v = match r {
+    Ok(v) => v
+    Err((code, message)) => {
+      if code == "http_404" {
+        self.duplex_fail(key, "unsupported", "That computer's station shows no screens over the mesh.")
+      } else if code == "machine_offline" {
+        self.duplex_fail(key, "unreachable", "The mesh did not reach that computer.")
+      } else {
+        self.duplex_fail(key, code, message)
+      }
+      return
+    }
+  }
+  let mut shown : Option[json::Json] = None
+  match v.get("screens") {
+    Some(json::Json::Array(items)) => {
+      for item in items {
+        match item.get("id") {
+          Some(json::Json::Str(id)) => if id == d.screen { shown = Some(item) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  match shown {
+    Some(item) => d.listed = item
+    None => {
+      self.duplex_fail(key, "unsupported", "That computer's station shows no such screen over the mesh.")
+      return
+    }
+  }
+  self.duplex_bump()
+  self.duplex_send(key, d)
+}
+
+fn Core::duplex_head(self : Core, id : Int, call : StationCall, key : String, status : Int, headers : Array[(String, String)]) -> Unit {
+  let d = match self.stations.duplexes.get(key) {
+    Some(d) => d
+    None => {
+      self.stations.asked.remove(id)
+      self.emit(Effect::MeshCancel(id))
+      return
+    }
+  }
+  d.status = status
+  if status != 200 {
+    // (its body is the station's words, read to its end)
+    return
+  }
+  call.opened = true
+  d.id = id
+  d.phase = DuplexPhase::Open
+  d.answer_headers = headers
+  for b in d.out {
+    self.emit(Effect::MeshWrite(id, b))
+  }
+  d.out.clear()
+  if d.out_closed {
+    self.emit(Effect::MeshDuplexClose(id))
+  }
+  self.duplex_bump()
+}
+
+fn Core::duplex_piece(self : Core, key : String, bytes : Bytes) -> Unit {
+  match self.stations.duplexes.get(key) {
+    Some(d) =>
+    if d.phase == DuplexPhase::Open {
+      d.inbox.push(bytes)
+      self.duplex_bump()
+    } else if d.status != 0 && d.refused.length() < DUPLEX_REFUSAL_BYTES {
+      d.refused = d.refused.concat(bytes)
+    }
+    None => ()
+  }
+}
+
+/// A stream that opened ended: cleanly (the station ended it), or failed.
+fn Core::duplex_ended(self : Core, key : String, r : MeshResult) -> Unit {
+  match r {
+    MeshResult::MeshAnswered(_, _, _) =>
+    match self.stations.duplexes.get(key) {
+      Some(d) => {
+        d.phase = DuplexPhase::Ended
+        d.id = -1
+        self.duplex_bump()
+      }
+      None => ()
+    }
+    MeshResult::MeshRefused(code, message) | MeshResult::MeshFailed(code, message) => self.duplex_fail(key, if code == "timeout" { "unreachable" } else { code }, message)
+  }
+}
+
+/// A stream the station answered with no 200: its words.
+fn Core::duplex_refused(self : Core, key : String, status : Int) -> Unit {
+  let body = match self.stations.duplexes.get(key) {
+    Some(d) => d.refused
+    None => return
+  }
+  let said = match comma_protocol::parse_body(body) {
+    Some(v) =>
+    match v.get("error") {
+      Some(json::Json::Str(s)) => s
+      _ => ""
+    }
+    None => ""
+  }
+  self.duplex_fail(key, if status == 403 { "forbidden" } else { "http_" + status.to_string() }, if said != "" { said } else { "The station answered " + status.to_string() + "." })
+}
+
+fn Core::duplex_write(self : Core, key : String, bytes : Bytes) -> Unit {
+  match self.stations.duplexes.get(key) {
+    Some(d) =>
+    if d.out_closed || bytes.length() == 0 {
+      ()
+    } else if d.phase == DuplexPhase::Open {
+      self.emit(Effect::MeshWrite(d.id, bytes))
+    } else if d.phase != DuplexPhase::Ended && d.phase != DuplexPhase::Failed {
+      d.out.push(bytes)
+    }
+    None => ()
+  }
+}
+
+fn Core::duplex_close_write(self : Core, key : String) -> Unit {
+  match self.stations.duplexes.get(key) {
+    Some(d) =>
+    if !d.out_closed {
+      d.out_closed = true
+      if d.phase == DuplexPhase::Open {
+        self.emit(Effect::MeshDuplexClose(d.id))
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+/// Closes two-way stream `key` (both its sides), and forgets it: what is under way for it is given up.
+fn Core::duplex_close(self : Core, key : String) -> Unit {
+  match self.stations.duplexes.get(key) {
+    Some(d) => {
+      if d.renew >= 0 {
+        self.cancel_timer(d.renew)
+      }
+      if d.asking >= 0 {
+        self.cancel_request(d.asking)
+      }
+    }
+    None => return
+  }
+  self.stations.duplexes.remove(key)
+  let st = self.stations
+  let mine : Array[Int] = []
+  for id in st.asked.keys() {
+    match st.asked.get(id) {
+      Some(c) =>
+      match c.purpose {
+        StationPurpose::Duplex(k) | StationPurpose::ScreenList(k) => if k == key { mine.push(id) }
+        _ => ()
+      }
+      None => ()
+    }
+  }
+  for id in mine {
+    st.asked.remove(id)
+    self.emit(Effect::MeshCancel(id))
+  }
+  let keep : Array[StationCall] = []
+  for c in st.queue {
+    match c.purpose {
+      StationPurpose::Duplex(k) | StationPurpose::ScreenList(k) => if k != key { keep.push(c) }
+      _ => keep.push(c)
+    }
+  }
+  st.queue.clear()
+  for c in keep {
+    st.queue.push(c)
+  }
+  self.duplex_bump()
+}
+
+/// The account changed: each stream fails `cancelled` (the mesh let its links go).
+fn Core::duplex_forget(self : Core) -> Unit {
+  for key in self.stations.duplexes.keys() {
+    self.duplex_fail(key, "cancelled", "")
+  }
+}

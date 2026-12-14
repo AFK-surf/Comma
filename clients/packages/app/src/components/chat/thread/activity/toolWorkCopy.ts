@@ -52,6 +52,7 @@ const workCopy = {
   feishuUse: ["chat_tool_feishu_use", "chat_tool_feishu_use_failed"],
   larkSend: ["chat_tool_lark_send", "chat_tool_lark_send_failed"],
   larkUse: ["chat_tool_lark_use", "chat_tool_lark_use_failed"],
+  personalImSend: ["chat_tool_personal_im_send", "chat_tool_personal_im_send_failed"],
   wechatSend: ["chat_tool_wechat_send", "chat_tool_wechat_send_failed"],
   wechatUse: ["chat_tool_wechat_use", "chat_tool_wechat_use_failed"],
   imessageSend: ["chat_tool_imessage_send", "chat_tool_imessage_send_failed"],

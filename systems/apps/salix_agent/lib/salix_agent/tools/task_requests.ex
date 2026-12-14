@@ -29,7 +29,7 @@ defmodule SalixAgent.Tools.TaskRequests do
       {"task_request.send",
        "Send one Task request from the requester to one Workspace from task_request.targets: their own by its workspace_id, or by its target_ref with its kind when it has one, another person's by its grant_id. It waits in that Workspace's Inbox; its owner decides whether and how it runs, and nothing runs until they accept, unless they set that person's requests to accept automatically. " <>
          "To send to a Swarm, use kind cft_swarm, the target_ref from task_request.targets, a title, and the content the owner approved. Confirm the organization, Swarm and organization payer with the owner before sending. " <>
-         "Write content as the requester's ask in their words, complete enough to act on without this chat. Tell the requester it was sent and that the receiver decides. Returns request_id so you can later inspect or update it with task_request.list and task_request.update. A link_required status is answered as in task_request.targets.",
+         "Write content as the requester's ask addressed to the recipient's workspace, complete enough to act on without this chat; resolve ambiguous third-person pronouns (like he/she/they or 他/她) referring to the recipient into \"you\" or the recipient's name. Tell the requester it was sent and that the receiver decides. Returns request_id so you can later inspect or update it with task_request.list and task_request.update. A link_required status is answered as in task_request.targets.",
        send_schema(), &__MODULE__.send_request/2, @user_interaction_auto_wait_seconds,
        [safety: "write", roles: ["router"], runtimes: [:internal]]},
       {"task_request.list",

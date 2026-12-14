@@ -1268,3 +1268,45 @@ pub fn decode_task_feed_page(v : json::Json, path : String, group : String) -> R
   }
   Ok(TaskFeedPage::{ entries, has_more, next_cursor })
 }
+
+// --- The chat Task panel's dismissals (`clients/packages/core/src/task-panel-dismissals.ts`) ---------------------------
+
+///|
+/// The account's settled Tasks cleared out of the chat Task panel, kept by the server for every device.
+pub let TASK_PANEL_DISMISSALS_PATH : String = "/v1/comma/me/task-panel-dismissals"
+
+///|
+/// At most this many dismissals go in one request, or come back in one answer (`BATCH`).
+pub let TASK_PANEL_DISMISSALS_BATCH : Int = 300
+
+///|
+/// The server's list (`{data: [{task_id, revision}]}`, at most 300): each Task with the run it was dismissed at.
+pub fn decode_task_panel_dismissals(v : json::Json, path : String) -> Result[Array[(String, Int64)], DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "data", path)?
+  if rows.length() > TASK_PANEL_DISMISSALS_BATCH {
+    return Err(DecodeError::new(path + ".data", "too many"))
+  }
+  let out : Array[(String, Int64)] = []
+  for i, r in rows {
+    let p = path + ".data[" + i.to_string() + "]"
+    let _ = obj_of(r, p)?
+    let id = req_str_bounded(r, "task_id", p, 1, 256)?
+    let rev = req_int(r, "revision", p)?
+    if rev < 0L {
+      return Err(DecodeError::new(p + ".revision", "negative"))
+    }
+    out.push((id, rev))
+  }
+  Ok(out)
+}
+
+///|
+/// The dismissals sent (`{dismissals: [{task_id, revision}]}`).
+pub fn task_panel_dismissals_body(entries : Array[(String, Int64)]) -> json::Json {
+  let rows : Array[json::Json] = []
+  for e in entries {
+    rows.push(jobj([("task_id", jstr(e.0)), ("revision", jint(e.1))]))
+  }
+  jobj([("dismissals", json::Json::Array(rows))])
+}

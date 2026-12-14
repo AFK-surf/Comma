@@ -682,4 +682,95 @@ defmodule SalixStore.StationTaskIndexTest do
     assert replaced == id(2)
     assert rows(id(2)) == %{}
   end
+
+  test "list_group/3, page_group/2 and get/4 include owned unenrolled desktop devices and exclude removed enrolled stations" do
+    desktop_station = id(40)
+    desktop_device = "dev_desktop_owner"
+
+    assert {:ok, %{"epoch" => "d1", "through" => 1}} =
+             StationTaskIndex.apply_device_page(
+               %{
+                 tenant_id: @tenant,
+                 group_id: @group,
+                 station_id: desktop_station,
+                 device_id: desktop_device
+               },
+               %{"epoch" => nil, "through" => 0},
+               page("d1", [row("EMBER/desktop", 1, %{"last_activity_at" => 9_000})], reset: true)
+             )
+
+    # Without owned_device_ids (or with another person's device), unenrolled desktop rows stay hidden.
+    assert StationTaskIndex.unenrolled_device_ids(@group) == [desktop_device]
+    assert StationTaskIndex.list_group(@group) == []
+    assert StationTaskIndex.list_group(@group, 50, ["dev_someone_else"]) == []
+    assert {[], false} == StationTaskIndex.page_group(@group, limit: 10)
+
+    assert {[], false} ==
+             StationTaskIndex.page_group(@group,
+               limit: 10,
+               owned_device_ids: ["dev_someone_else"]
+             )
+
+    assert is_nil(StationTaskIndex.get(@group, desktop_station, "EMBER/desktop"))
+
+    assert is_nil(
+             StationTaskIndex.get(@group, desktop_station, "EMBER/desktop", ["dev_someone_else"])
+           )
+
+    # With the owner's device id, list_group, page_group and get include the desktop Task.
+    assert [%{station_id: ^desktop_station, thread: "EMBER/desktop", device_id: ^desktop_device}] =
+             StationTaskIndex.list_group(@group, 50, [desktop_device])
+
+    assert {[%{station_id: ^desktop_station, thread: "EMBER/desktop"}], false} =
+             StationTaskIndex.page_group(@group, limit: 10, owned_device_ids: [desktop_device])
+
+    assert {[], false} ==
+             StationTaskIndex.page_group(@group,
+               limit: 10,
+               source: "stillfail",
+               owned_device_ids: [desktop_device]
+             )
+
+    assert %Row{station_id: ^desktop_station, thread: "EMBER/desktop", device_id: ^desktop_device} =
+             StationTaskIndex.get(@group, desktop_station, "EMBER/desktop", [desktop_device])
+
+    # A removed enrolled station must never fall back to the unenrolled device branch even if a
+    # row stamped with an owned device_id exists for it.
+    removed_station = id(41)
+    {:ok, _removed, nil} = Stations.admit(@tenant, @group, removed_station)
+    assert :ok = Stations.remove(@tenant, @group, removed_station)
+
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+
+    Repo.insert_all(Row, [
+      %{
+        station_id: removed_station,
+        thread: "EMBER/removed",
+        tenant_id: @tenant,
+        group_id: @group,
+        device_id: desktop_device,
+        task: "EMBER/removed",
+        title: "Stale removed row",
+        status: "done",
+        created_at: 1_000,
+        last_activity_at: 10_000,
+        rev: 1,
+        inserted_at: now,
+        updated_at: now
+      }
+    ])
+
+    assert [%{station_id: ^desktop_station, thread: "EMBER/desktop"}] =
+             StationTaskIndex.list_group(@group, 50, [desktop_device])
+
+    assert {[%{station_id: ^desktop_station, thread: "EMBER/desktop"}], false} =
+             StationTaskIndex.page_group(@group, limit: 10, owned_device_ids: [desktop_device])
+
+    assert is_nil(
+             StationTaskIndex.get(@group, removed_station, "EMBER/removed", [desktop_device])
+           )
+
+    # A removed enrolled station's rows are not an unenrolled computer's.
+    assert StationTaskIndex.unenrolled_device_ids(@group) == [desktop_device]
+  end
 end

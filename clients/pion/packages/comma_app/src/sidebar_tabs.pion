@@ -79,7 +79,7 @@ pub fn side_tab_panel(p : view::View, f : Frame, t : comma_app_state::SideTab, n
     comma_app_state::SideTab::Task(x) => side_task_panel(p, f, x.task)
     comma_app_state::SideTab::Drive(id) => drive_preview_tab(p, f.model, id, Some(f.layer))
     comma_app_state::SideTab::App(a) => side_app_panel(p, f, a)
-    comma_app_state::SideTab::Screen(s) => side_screen_panel(p, f.model, s)
+    comma_app_state::SideTab::Screen(s) => side_screen_panel(p, f, s)
     comma_app_state::SideTab::Changes(c) => coding_changes_panel(p, f, fn() { match now() { comma_app_state::SideTab::Changes(x) => x; _ => c } })
     comma_app_state::SideTab::Link(l) => {
       let title = fn() { match now() { comma_app_state::SideTab::Link(x) => x.title; _ => l.title } }
@@ -134,7 +134,7 @@ fn side_task_panel(p : view::View, f : Frame, id : String) -> Unit {
     })
     let _ = page.box(fn(ov : view::View) -> Unit {
       let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
-      let _ = comma_ui::drop_overlay_node(ov, fn() { held.get() }, fn() { msg("ui_ai_drop_anything_here") }, fn() { en_zh("They go with your next message", "它们会随下一条消息发送") })
+      let _ = comma_ui::drop_overlay_node(ov, fn() { held.get() }, fn() { msg("ui_ai_drop_anything_here") }, fn() { msg("chat_attachments_go_with_next") })
     })
   })
 }
@@ -146,8 +146,8 @@ fn side_app_panel(p : view::View, f : Frame, a : comma_app_state::AppTab) -> Uni
   let m = f.model
   let settings_open = signals::signal(false)
   let settings_for = signals::signal(a.app)
-  app_settings_dialog(f.layer, m, settings_open, settings_for)
-  let report = report_dialog(f.layer, m)
+  app_settings_dialog(f.layer, m, settings_open, settings_for, p)
+  let report = report_dialog(f.layer, m, p)
   let app = match comma_app_state::find_app(signals::untracked(fn() { m.apps.get() }), a.app) {
     Some(x) => x
     None => comma_app_state::MiniApp::{ id: a.app, name: a.name, state: "", about: "", runnable: true }
@@ -201,13 +201,24 @@ pub enum ScreenNow {
 }
 
 ///|
-/// A host that can show a computer's screen: `mount(slot, device, task)` shows it in `slot` and says whether it did,
-/// `now(device)` how it stands, `retry(device)` connects it again. None gives it yet: the panel says the screen cannot be
-/// shown here.
+/// A host that can show a computer's screen: `mount(slot, device, task, screen)` shows it in `slot` and says whether it did,
+/// `now(device)` how it stands, `retry(device)` connects it again; `control(device)` whether the view drives it now,
+/// `choose(device, on)` Watch or Control, `refused(device)` why the computer did not let it drive ("" it did, or was
+/// not asked), `again(device)` whether it shows again after it showed (Reconnecting); `stats(device)` its figures
+/// (`screen_panel.pion`), None while it shows nothing; `picture(device)` the node its picture is drawn in and the
+/// picture's size, None while none shows; `copied(device)` how many copies made on the screen it put on this device's
+/// clipboard, and whether the last was text. None gives it yet: the panel says the screen cannot be shown here.
 pub struct ScreenPort {
-  mount : (view::View, String, String) -> Bool
+  mount : (view::View, String, String, String) -> Bool
   now : (String) -> ScreenNow
   retry : (String) -> Unit
+  control : (String) -> Bool
+  choose : (String, Bool) -> Unit
+  refused : (String) -> String
+  again : (String) -> Bool
+  stats : (String) -> Option[ScreenStats]
+  picture : (String) -> Option[(view::View, Int, Int)]
+  copied : (String) -> (Int, Bool)
 }
 
 let screen_port : signals::Ref[Option[ScreenPort]] = signals::ref_new(None)
@@ -218,21 +229,106 @@ pub fn set_screen_view(port : Option[ScreenPort]) -> Unit {
   screen_port.v = port
 }
 
-// (screenFailure.ts `screenFailureDetail`)
-fn screen_failure_words(why : String) -> String {
-  match why {
-    "upstream_unavailable" | "unreachable" | "disconnected" | "unavailable" => msg("remote_screen_failure_unreachable")
-    "forbidden" | "unauthorized" | "screen_refused" => msg("remote_screen_failure_refused")
-    _ => ""
+///|
+/// Why a screen could not be shown, in the terms a person can act on (`screenFailure.ts` `ScreenFailureKind`).
+#derive(Eq)
+pub enum ScreenFailureKind {
+  FailureUnreachable
+  FailureRefused
+  FailureAppGone
+  FailureUnsupported
+  FailureOther
+}
+
+/// This host cannot decode a screen at all: nothing to try again (`SCREEN_DECODER_UNSUPPORTED`).
+pub let screen_decoder_unsupported : String = "decoder_unsupported"
+
+///|
+/// The kind of a failure's code or words (`screenFailureKind`).
+pub fn screen_failure_kind(failure : String) -> ScreenFailureKind {
+  match failure {
+    "upstream_unavailable" | "unreachable" | "disconnected" | "unavailable" => ScreenFailureKind::FailureUnreachable
+    "forbidden" | "unauthorized" | "screen_refused" => ScreenFailureKind::FailureRefused
+    _ =>
+    if failure == screen_decoder_unsupported {
+      ScreenFailureKind::FailureUnsupported
+    } else if ascii_lower(failure).contains("app was not found") {
+      ScreenFailureKind::FailureAppGone
+    } else {
+      ScreenFailureKind::FailureOther
+    }
   }
 }
 
-// (the stage: the host's picture, over it how it stands while there is none)
-fn side_screen_panel(p : view::View, m : comma_app_state::AppModel, s : comma_app_state::ScreenTab) -> Unit {
-  let _ = p.box(fn(stage : view::View) -> Unit {
-    let _ = stage.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("remote_screen_tab")))))
-    let mounted = match screen_port.v { Some(port) => (port.mount)(stage, s.device, s.task); None => false }
+///|
+/// A refusal stands until something changes, and an app that went is not back by itself: neither is tried again
+/// unasked (`screenFailureRetries`).
+pub fn screen_failure_retries(failure : String) -> Bool {
+  match screen_failure_kind(failure) {
+    ScreenFailureKind::FailureUnreachable | ScreenFailureKind::FailureOther => true
+    _ => false
+  }
+}
+
+// What a person reads of a failure (`screenFailureDetail`): a bare code with no words of its own says nothing more.
+fn screen_failure_words(why : String) -> String {
+  match screen_failure_kind(why) {
+    ScreenFailureKind::FailureUnreachable => msg("remote_screen_failure_unreachable")
+    ScreenFailureKind::FailureRefused => msg("remote_screen_failure_refused")
+    ScreenFailureKind::FailureAppGone => msg("remote_screen_failure_app_gone")
+    ScreenFailureKind::FailureUnsupported => msg("remote_screen_failure_unsupported")
+    ScreenFailureKind::FailureOther => if screen_code_only(why) { "" } else { why }
+  }
+}
+
+fn screen_code_only(why : String) -> Bool {
+  let b = why.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if !((c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F || c == 0x2E || c == 0x2D) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Why the computer did not let a view drive, from the station's own words (`screenControlRefusal`).
+pub fn screen_control_refusal(why : String) -> String {
+  let w = ascii_lower(why)
+  if w.contains("may drive this computer") {
+    msg("remote_screen_control_refused_read_only")
+  } else if w.contains("access is not full") {
+    msg("remote_screen_control_refused_access")
+  } else {
+    msg("remote_screen_control_refused")
+  }
+}
+
+// (the panel: the toolbar over the stage, the host's picture on it, over that how it stands while there is none
+// (ScreenStreamStage.tsx: `.comma-remote-screen-failure` with Try again, `secondary-gray sm`, or Connecting…))
+fn side_screen_panel(p : view::View, f : Frame, s : comma_app_state::ScreenTab) -> Unit {
+  let m = f.model
+  let _ = p.box(fn(col : view::View) -> Unit {
+    let _ = col.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("remote_screen_tab")))))
+    let head = col.box(fn(_h : view::View) -> Unit { () })
+    let stage = col.box(fn(st : view::View) -> Unit {
+      let _ = st.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+    })
+    let mounted = match screen_port.v { Some(port) => (port.mount)(stage, s.device, s.task, s.screen); None => false }
     let now = fn() { match screen_port.v { Some(port) if mounted => (port.now)(s.device); _ => ScreenNow::ScreenFailed("no_transport") } }
+    screen_toolbar(head, f, s, mounted, now)
+    // (a copy made on the screen while it is driven, put on this device's clipboard by the host: said, as
+    // ScreenStreamStage.tsx's `onCopied` toast)
+    match screen_port.v {
+      Some(port) if mounted =>
+      col.reacts(fn() { (port.copied)(s.device) }, fn(c : (Int, Bool)) {
+        if c.0 > 0 {
+          m.say("", said=if c.1 { "remote_screen_copied" } else { "remote_screen_copied_image" }, tone=comma_app_state::NoticeTone::NoticeDone, key="remote-screen-copied")
+        }
+      }, at_start=false)
+      _ => ()
+    }
     stage.switch_by(fn() { (now(), locale()) }, fn(v : view::View, k : (ScreenNow, comma_i18n::Locale)) -> Unit {
       if k.0 == ScreenNow::ScreenLive {
         return
@@ -242,7 +338,7 @@ fn side_screen_panel(p : view::View, m : comma_app_state::AppModel, s : comma_ap
         ScreenNow::ScreenFailed(why) => {
           // (no host here has a screen stream: what it needs is said, and no Try again that could never work)
           let none = why == "no_transport"
-          let detail = if none { en_zh("This version of Comma cannot show a computer's screen yet. Open the Task in the current Comma app to see it.", "这个版本的 Comma 还不能显示电脑屏幕。请在现有的 Comma 应用中打开该任务查看。") } else { screen_failure_words(why) }
+          let detail = if none { msg("remote_screen_unsupported_build") } else { screen_failure_words(why) }
           let _ = v.says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("remote_screen_failed")))))
           let _ = words_node(v, fn() { msg("remote_screen_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
           if detail != "" {
@@ -256,7 +352,67 @@ fn side_screen_panel(p : view::View, m : comma_app_state::AppModel, s : comma_ap
       }
     })
   })
-  let _ = m
+}
+
+// (a device's screen by its serial or its simulator's id, as its link names it: screenLinks.ts' label aside)
+fn screen_device_name(screen : String) -> String {
+  let i = screen.index_of(":")
+  if i >= 0 { screen.slice(i + 1, screen.length()).to_string() } else { screen }
+}
+
+// The bar's controls' height (`--comma-remote-screen-button: var(--comma-icon-button-size)`: spacing-3xl + spacing-xs).
+let screen_bar_button : Double = comma_tokens::space_3xl + comma_tokens::space_xs
+
+// (`.comma-remote-screen-toolbar`: spacing-5xl high, `gap-md px-lg` over a 0.5px border-primary foot; its name over how
+// it stands (`.comma-remote-screen-title`: `text-sm font-medium` on text-xs's line, its line `text-xs text-tertiary`),
+// Watch and Control, but for a Task's sandbox, then the tools (`screen_panel.pion`) at the far end)
+fn screen_toolbar(h : view::View, f : Frame, s : comma_app_state::ScreenTab, mounted : Bool, now : () -> ScreenNow) -> Unit {
+  let port = fn() -> Option[ScreenPort] { if mounted { screen_port.v } else { None } }
+  let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_tokens::space_5xl))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+  let line = fn() -> String {
+    let refused = match port() { Some(pt) => (pt.refused)(s.device); None => "" }
+    if refused != "" {
+      return screen_control_refusal(refused)
+    }
+    match now() {
+      ScreenNow::ScreenLive => msg("remote_screen_live")
+      ScreenNow::ScreenFailed(_) => msg("remote_screen_not_connected")
+      ScreenNow::ScreenConnecting => match port() { Some(pt) if (pt.again)(s.device) => msg("remote_screen_reconnecting"); _ => msg("remote_screen_connecting") }
+    }
+  }
+  let _ = h.box(fn(t : view::View) -> Unit {
+    let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let _ = words_node(t, fn() { if s.screen == "display" { msg("remote_screen_desktop") } else { screen_device_name(s.screen) } }, role_of(comma_tokens::type_small.size, comma_tokens::type_mini.line), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    let _ = words_node(t, line, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+  })
+  match port() {
+    // (a computer's own display and a device of it (a phone, an emulator, a simulator) are driven here; a Task's
+    // sandbox is watched)
+    Some(pt) if s.task == "" => screen_segments(h, fn() { (pt.control)(s.device) }, fn(on : Bool) { (pt.choose)(s.device, on) })
+    _ => ()
+  }
+  match port() {
+    Some(pt) => screen_tools(h, f, s, pt, fn() { now() == ScreenNow::ScreenLive })
+    None => ()
+  }
+  let _ = h.box(fn(rule : view::View) -> Unit {
+    let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+  })
+}
+
+// (ScreenStreamPanel.tsx `ScreenPanelControlSegments`, `.comma-remote-screen-segments`: Watch and Control `gap-xs`, each
+// a `tertiary-gray xs` button the bar's height, `px-sm rounded-sm text-xs`, the chosen one under a sliding
+// `rounded-sm bg-sidebar-bg-item`; no track of its own)
+fn screen_segments(h : view::View, control : () -> Bool, choose : (Bool) -> Unit) -> Unit {
+  let _ = h.box(fn(g : view::View) -> Unit {
+    let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("remote_screen_control"))) }))
+    let seg = comma_ui::segmented_indicator_node(g, fn() { if control() { "control" } else { "watch" } }, fn() { comma_tokens::radius_sm }, fn() { comma_ui::colors().sidebar_bg_item })
+    for one in [("watch", false), ("control", true)] {
+      let (key, on) = one
+      let b = comma_ui::button_node(g, fn() { if on { msg("remote_screen_control") } else { msg("remote_screen_watch") } }, fn() { choose(on) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, compact=(comma_tokens::space_sm, 0.0), height=screen_bar_button, words=comma_tokens::type_mini, corner=comma_tokens::radius_sm, hover_ground=fn() { comma_ui::colors().sidebar_bg_item })
+      seg.register(key, b)
+    }
+  })
 }
 
 // --- A link's panel (styles.css `.comma-stillfail-*`) ----------------------------------------------------------------------

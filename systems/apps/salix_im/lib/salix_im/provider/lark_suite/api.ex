@@ -71,8 +71,34 @@ defmodule SalixIM.Provider.LarkSuite.API do
          do: {:ok, app_id}
   end
 
-  def resource_ref_signing_key(%{"member_only" => true}, region),
-    do: {:error, member_only_error(region)}
+  def resource_ref_signing_key(%{"member_only" => true} = connect, region) do
+    tenant_id = str(connect["tenant_id"])
+    group_id = str(connect["group_id"])
+    connect_id = str(connect["connect_id"])
+
+    with true <- tenant_id != "" and group_id != "" and connect_id != "",
+         {:ok, key} <- SalixStore.Crypto.derived_key("lark-member-resource-ref-v1") do
+      input =
+        region.resource_ref_key_domain <>
+          <<0>> <>
+          "member" <>
+          <<0>> <>
+          tenant_id <>
+          <<0>> <>
+          group_id <>
+          <<0>> <>
+          connect_id
+
+      {:ok, :crypto.mac(:hmac, :sha256, key, input)}
+    else
+      false ->
+        {:error,
+         "#{region.product} member resource_ref signing requires non-empty tenant_id, group_id, and connect_id"}
+
+      {:error, _reason} ->
+        {:error, "#{region.product} member resource_ref signing secret is not configured"}
+    end
+  end
 
   def resource_ref_signing_key(connect, region) when is_map(connect) do
     with {:ok, app} <- tenant_app(connect, region),
@@ -532,11 +558,7 @@ defmodule SalixIM.Provider.LarkSuite.API do
 
   def external_chat_rejected?(_reason), do: false
 
-  # Scopes a refusal still lists among its alternatives that no app can be given any more.
-  # Feishu lists `im:message.history:readonly` for the message history
-  # (`GET /open-apis/im/v1/messages`) and marks it a retired scope ("历史版本", tags
-  # `history,offline`): `im:message` or `im:message:readonly` serve in its place.
-  @retired_scopes ~w(im:message.history:readonly)
+  alias SalixStore.OAuth.LarkSuite.ScopeCatalog
 
   @doc """
   A scope the refusal in `reason` asks for that an app can be given: of a list of
@@ -544,14 +566,27 @@ defmodule SalixIM.Provider.LarkSuite.API do
   retired. Nil when the refusal names none.
   """
   def missing_scope(reason) when is_binary(reason) do
-    reason |> missing_scope_alternatives() |> Enum.find(&(&1 not in @retired_scopes))
+    reason |> missing_scope_alternatives() |> Enum.find(&(not ScopeCatalog.retired?(&1)))
   end
 
   def missing_scope(_reason), do: nil
 
+  @doc """
+  A user-identity scope the refusal in `reason` asks for: of the listed
+  alternatives, the first active user-grantable scope in `ScopeCatalog`
+  (filtering out retired and app/tenant-only scopes).
+  """
+  def missing_user_scope(reason) when is_binary(reason) do
+    reason
+    |> missing_scope_alternatives()
+    |> Enum.find(&ScopeCatalog.user_grantable?/1)
+  end
+
+  def missing_user_scope(_reason), do: nil
+
   @doc "Every scope the refusal in `reason` names, any one of which serves, as the platform lists them."
   def missing_scope_alternatives(reason) when is_binary(reason) do
-    case Regex.run(~r/scopes is required: \[([^\]]*)\]/, reason) do
+    case Regex.run(~r/(?:scopes is required|under the user identity): \[([^\]]*)\]/, reason) do
       [_match, listed] ->
         listed |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.filter(&scope_name?/1)
 
@@ -570,8 +605,11 @@ defmodule SalixIM.Provider.LarkSuite.API do
   def provider_error(code, msg, status, log_id \\ nil, region) do
     action =
       case code do
+        99_991_679 ->
+          " Missing #{region.product} user permission; reauthorize the user account with the required user capability or user scope and ensure the app enables it as a user scope and publishes a new version."
+
         code
-        when code in [99_991_672, 99_991_679, 230_027] or
+        when code in [99_991_672, 230_027] or
                (code == 234_019 and region.provider == "feishu") ->
           " Missing #{region.product} permission or an unpublished app version; import the required scope JSON, publish, and reinstall the app."
 
@@ -624,12 +662,22 @@ defmodule SalixIM.Provider.LarkSuite.API do
       end
 
     action =
-      case missing_scope(msg) do
-        nil ->
-          action
+      if code == 99_991_679 do
+        case missing_user_scope(msg) do
+          nil ->
+            action
 
-        scope ->
-          " The app lacks the #{region.product} permission #{scope}; add it and publish a new app version. An app made by a scan gets it by a new scan that updates the app."
+          scope ->
+            " This sign-in lacks the #{region.product} user permission #{scope}; reauthorize with that user scope (and ensure the app enables it as a user scope and publishes a new version)."
+        end
+      else
+        case missing_scope(msg) do
+          nil ->
+            action
+
+          scope ->
+            " The app lacks the #{region.product} permission #{scope}; add it and publish a new app version. An app made by a scan gets it by a new scan that updates the app."
+        end
       end
 
     action = if external_chat?(code, msg), do: external_chat_action(region), else: action

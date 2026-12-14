@@ -69,6 +69,30 @@ export function usePanelTaskDismissal() {
   );
 }
 
+const DISMISS_BATCH_SIZE = 300;
+
+/**
+ * Acknowledges multiple settled tasks in batched `marks.mark` calls so a
+ * "Dismiss all" action hides every row at once and syncs in a single request.
+ */
+export function usePanelTaskBatchDismissal() {
+  const call = useCall();
+  return useCallback(
+    (entries: readonly (readonly [string, number])[]) => {
+      for (let index = 0; index < entries.length; index += DISMISS_BATCH_SIZE) {
+        const chunk = entries
+          .slice(index, index + DISMISS_BATCH_SIZE)
+          .map(([id, version]): [string, number] => [id, version]);
+        void call("marks.mark", {
+          kind: "chatTaskDismissed",
+          entries: chunk,
+        }).catch(() => undefined);
+      }
+    },
+    [call]
+  );
+}
+
 /**
  * Reads the acknowledgements again when the reader comes back to the window,
  * so one made on another device clears its row here. The core reads at most

@@ -2,7 +2,8 @@
 // are its pages' rows): on macOS, Windows and Linux, in the desktop app and the browser, in a person's own workspace and
 // a Team's, with Model & API's catalog read, still loading or refused. Each item the search offers is pressed in the
 // search's own results, and the page it opens must have that row. States whose search offers the same items (refused
-// and loading; Windows and Linux) expose the same searchable rows, so the items are pressed in the first of them only.
+// and loading; Windows and Linux) expose the same searchable rows, so the items are pressed in the first of them only,
+// each distinct state in a test of its own.
 
 import "comma_app_state"
 import "ui"
@@ -77,7 +78,9 @@ fn search_rows_missing(m : comma_app_state::AppModel, items : Array[comma_app_st
     } else {
       missing.push(tab_label(it.tab) + " › " + it.title + " (not among what the search found)")
     }
-    t.run_for(300.0)
+    // (what is asked is so on the press's own frame: the category opened and its rows made; the jump's scroll after it is
+    // not asked, so its frames are not waited for)
+    t.run_for(50.0)
     let landed = m.settings.get() == Some(it.tab)
     // (a category found by its own name opens as itself; a row is there by its title)
     let there = it.title == tab_label(it.tab) || settings_row_named(it.title) is Some(_) || shows(t, it.title)
@@ -89,27 +92,90 @@ fn search_rows_missing(m : comma_app_state::AppModel, items : Array[comma_app_st
   missing
 }
 
-test "Settings search: every row it finds is on the page its result opens, on each platform, host, workspace and catalog state" {
-  // (the items offered in each state pressed once per distinct set of them, in the first state offering it)
-  let pressed : Array[String] = []
+// (the states a person can be in: each platform, in the desktop app and the browser, in a person's own workspace and a
+// Team's, with Model & API's catalog read, refused or still loading; in the order the search is pressed in)
+fn search_states() -> Array[(String, comma_app_state::Platform, Bool, Bool, String)] {
+  let out : Array[(String, comma_app_state::Platform, Bool, Bool, String)] = []
   for pair in [("macOS", comma_app_state::Platform::MacOS), ("Windows", comma_app_state::Platform::Windows), ("Linux", comma_app_state::Platform::Linux)] {
     let (name, platform) = pair
     for st in [(false, false, "listed"), (false, true, "listed"), (true, false, "listed"), (false, false, "failed"), (false, false, "loading")] {
       let (web, team, models) = st
-      let m = search_state(platform, web~, team~, models~)
-      let items = search_items(m, team~, web~)
-      let key = search_items_key(items)
-      if pressed.contains(key) {
-        continue
-      }
-      pressed.push(key)
-      let missing = search_rows_missing(m, items)
-      let gone = missing.join(", ")
-      let host = if web { "web" } else { "desktop" }
-      let ws = if team { "team" } else { "personal" }
-      debug_assert(missing.length() == 0, "\{name} \{host} \{ws} catalog \{models}: the search offers rows its pages do not show: \{gone}")
+      out.push((name, platform, web, team, models))
     }
   }
+  out
+}
+
+// (the states whose items are pressed: the first of those offering each distinct set of them)
+fn search_pressed_states() -> Array[(String, comma_app_state::Platform, Bool, Bool, String)] {
+  let keys : Array[String] = []
+  let out : Array[(String, comma_app_state::Platform, Bool, Bool, String)] = []
+  for s in search_states() {
+    let (_, platform, web, team, models) = s
+    let key = search_items_key(search_items(search_state(platform, web~, team~, models~), team~, web~))
+    if keys.contains(key) {
+      continue
+    }
+    keys.push(key)
+    out.push(s)
+  }
+  out
+}
+
+// (how many distinct sets of items the tests below press: each in a test of its own, so they run side by side)
+let search_slots : Int = 8
+
+// (the `k`th distinct state's items pressed, in a page of its own; none where there is no `k`th)
+fn search_pressed(k : Int) -> Unit {
+  let states = search_pressed_states()
+  if k >= states.length() {
+    return
+  }
+  let (name, platform, web, team, models) = states[k]
+  let m = search_state(platform, web~, team~, models~)
+  let items = search_items(m, team~, web~)
+  let missing = search_rows_missing(m, items)
+  let gone = missing.join(", ")
+  let host = if web { "web" } else { "desktop" }
+  let ws = if team { "team" } else { "personal" }
+  debug_assert(missing.length() == 0, "\{name} \{host} \{ws} catalog \{models}: the search offers rows its pages do not show: \{gone}")
+}
+
+test "Settings search: every distinct state's items are pressed by the tests below" {
+  let n = search_pressed_states().length()
+  debug_assert(n > 0 && n <= search_slots, "\{n} distinct sets of items, \{search_slots} pressed: add a test for each one more")
+}
+
+test "Settings search: every row it finds is on the page its result opens (state 1)" {
+  search_pressed(0)
+}
+
+test "Settings search: every row it finds is on the page its result opens (state 2)" {
+  search_pressed(1)
+}
+
+test "Settings search: every row it finds is on the page its result opens (state 3)" {
+  search_pressed(2)
+}
+
+test "Settings search: every row it finds is on the page its result opens (state 4)" {
+  search_pressed(3)
+}
+
+test "Settings search: every row it finds is on the page its result opens (state 5)" {
+  search_pressed(4)
+}
+
+test "Settings search: every row it finds is on the page its result opens (state 6)" {
+  search_pressed(5)
+}
+
+test "Settings search: every row it finds is on the page its result opens (state 7)" {
+  search_pressed(6)
+}
+
+test "Settings search: every row it finds is on the page its result opens (state 8)" {
+  search_pressed(7)
 }
 
 // (expected values: the reviewer's search/electron-search.json, Electron's SettingsPage and createSettingsRegistry at Cue

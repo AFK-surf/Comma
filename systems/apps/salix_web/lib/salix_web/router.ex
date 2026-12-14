@@ -20,12 +20,14 @@ defmodule SalixWeb.Router do
   plug(:put_runtime_auth_no_store)
   plug(SalixWeb.Auth)
 
-  plug(Plug.Parsers,
-    parsers: [:urlencoded, :json],
-    json_decoder: Jason,
-    pass: ["application/json", "application/x-comma-voice"],
-    body_reader: {__MODULE__, :cache_raw_body, []}
-  )
+  @plug_parsers_opts Plug.Parsers.init(
+                       parsers: [:urlencoded, :json],
+                       json_decoder: Jason,
+                       pass: ["application/json", "application/x-comma-voice"],
+                       body_reader: {__MODULE__, :cache_raw_body, []}
+                     )
+
+  plug(:parse_body)
 
   plug(:dispatch)
 
@@ -81,6 +83,13 @@ defmodule SalixWeb.Router do
             "Use replace_existing=true only to replace the project's current webhook destination."
         })
 
+      {:error, :shared_default_webhook} ->
+        send_json(conn, 409, %{
+          error: "shared_default_webhook",
+          action:
+            "This tenant shares the deployment default Composio project; manage its webhook through the deployment default settings."
+        })
+
       {:error, :not_found} ->
         send_json(conn, 404, %{error: "configure_settings_for_this_scope_first"})
 
@@ -89,6 +98,14 @@ defmodule SalixWeb.Router do
 
       {:error, _} ->
         send_json(conn, 503, %{error: "composio_webhook_configuration_failed"})
+    end
+  end
+
+  defp parse_body(conn, _opts) do
+    if SalixWeb.Auth.oauth_egress_proxy_path?(conn.request_path) do
+      conn
+    else
+      Plug.Parsers.call(conn, @plug_parsers_opts)
     end
   end
 
@@ -432,6 +449,10 @@ defmodule SalixWeb.Router do
   # browser arrives here from the provider with no bearer token — the route
   # is carved out in SalixWeb.Auth; the one-time
   # `state` parameter (consumed atomically) is the credential.
+  match "/v1/oauth/egress-proxy/:provider/*rest" do
+    SalixWeb.OAuthEgressProxy.serve(conn, provider)
+  end
+
   get "/v1/oauth/mcp/callback" do
     conn = Plug.Conn.fetch_query_params(conn)
     send_oauth_callback_response(conn, RemoteMCPOAuth.handle_callback(conn.query_params))

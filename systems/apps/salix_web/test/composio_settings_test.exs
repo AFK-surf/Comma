@@ -105,4 +105,91 @@ defmodule Salix.Control.ComposioSettingsTest do
     refute Map.has_key?(view, "api_key")
     assert %{"api_key_configured" => true} = ComposioSettings.view_default()
   end
+
+  test "stale tenant record sharing the deployment default api_key inherits the default webhook scope" do
+    {:ok, _} =
+      ComposioSettings.put_default(%{
+        "api_key" => "ck_shared",
+        "base_url" => "https://backend.composio.dev"
+      })
+
+    {:ok, default_rec} = SalixStore.ComposioSettings.get("__composio_default__")
+
+    {:ok, _} =
+      SalixStore.ComposioSettings.put(
+        "__composio_default__",
+        Map.put(default_rec, "webhook_secret", "whsec_default_shared")
+      )
+
+    # Tenant with identical api_key and blank base_url (no tenant webhook_secret) inherits default.
+    {:ok, _} = ComposioSettings.put(@tenant, %{"api_key" => "ck_shared", "base_url" => ""})
+
+    assert {:ok,
+            %{
+              "api_key" => "ck_shared",
+              "scope" => "__composio_default__",
+              "webhook_configured" => true
+            }} = ComposioSettings.get(@tenant)
+
+    assert %{"source" => "tenant", "webhook_configured" => false} = ComposioSettings.view(@tenant)
+
+    # A different api_key must NOT inherit the deployment default webhook.
+    other_tenant = "tenant-custom-project"
+    {:ok, _} = ComposioSettings.put(other_tenant, %{"api_key" => "ck_other", "base_url" => ""})
+
+    assert {:ok,
+            %{
+              "api_key" => "ck_other",
+              "scope" => ^other_tenant,
+              "webhook_configured" => false
+            }} = ComposioSettings.get(other_tenant)
+
+    # A different base_url with the same api_key must NOT inherit the deployment default webhook.
+    eu_tenant = "tenant-eu-project"
+
+    {:ok, _} =
+      ComposioSettings.put(eu_tenant, %{
+        "api_key" => "ck_shared",
+        "base_url" => "https://eu.composio.dev"
+      })
+
+    assert {:ok,
+            %{
+              "api_key" => "ck_shared",
+              "scope" => ^eu_tenant,
+              "webhook_configured" => false
+            }} = ComposioSettings.get(eu_tenant)
+
+    # Slash-only base_url must NOT normalize to the default base URL or inherit the default webhook.
+    slash_tenant = "tenant-slash-url"
+
+    {:ok, _} =
+      ComposioSettings.put(slash_tenant, %{"api_key" => "ck_shared", "base_url" => "///"})
+
+    assert {:ok,
+            %{
+              "api_key" => "ck_shared",
+              "scope" => ^slash_tenant,
+              "webhook_configured" => false
+            }} = ComposioSettings.get(slash_tenant)
+
+    # A tenant sharing the deployment default Composio project cannot hijack the shared webhook.
+    assert {:error, :shared_default_webhook} =
+             ComposioSettings.configure_webhook(@tenant, %{"replace_existing" => true})
+
+    # Updating equivalent normalized base_url forms preserves an existing webhook_secret.
+    {:ok, _} =
+      ComposioSettings.put_default(%{
+        "api_key" => "ck_shared",
+        "base_url" => "https://backend.composio.dev/"
+      })
+
+    assert {:ok, %{"webhook_secret" => "whsec_default_shared"}} =
+             SalixStore.ComposioSettings.get("__composio_default__")
+
+    {:ok, _} = ComposioSettings.put_default(%{"api_key" => "ck_shared", "base_url" => ""})
+
+    assert {:ok, %{"webhook_secret" => "whsec_default_shared"}} =
+             SalixStore.ComposioSettings.get("__composio_default__")
+  end
 end

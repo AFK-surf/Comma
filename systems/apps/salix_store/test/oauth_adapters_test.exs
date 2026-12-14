@@ -141,9 +141,12 @@ defmodule SalixStore.OAuthAdaptersTest do
 
       assert {:ok, url} = Lark.authorization_url(@app, req)
       {uri, params} = query(url)
-      on_demand = Lark.on_demand_scopes() |> Map.values() |> List.flatten()
+
+      additive_on_demand =
+        Lark.on_demand_scopes()["tables"] ++ Lark.on_demand_scopes()["document_writes"]
+
       assert String.split(params["scope"], " ") == Lark.default_scopes()
-      assert Enum.filter(on_demand, &(&1 in Lark.default_scopes())) == []
+      assert Enum.filter(additive_on_demand, &(&1 in Lark.default_scopes())) == []
       assert uri.host == "accounts.larksuite.com"
       assert params["client_id"] == "cid"
       assert params["state"] == "state"
@@ -269,9 +272,12 @@ defmodule SalixStore.OAuthAdaptersTest do
 
       assert {:ok, url} = Feishu.authorization_url(@app, req)
       {uri, params} = query(url)
-      on_demand = Feishu.on_demand_scopes() |> Map.values() |> List.flatten()
+
+      additive_on_demand =
+        Feishu.on_demand_scopes()["tables"] ++ Feishu.on_demand_scopes()["document_writes"]
+
       assert String.split(params["scope"], " ") == Feishu.default_scopes()
-      assert Enum.filter(on_demand, &(&1 in Feishu.default_scopes())) == []
+      assert Enum.filter(additive_on_demand, &(&1 in Feishu.default_scopes())) == []
       assert uri.host == "accounts.feishu.cn"
       assert params["client_id"] == "cid"
       assert params["code_challenge_method"] == "S256"

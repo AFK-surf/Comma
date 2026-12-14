@@ -185,6 +185,32 @@ pub fn is_internal_app_event(event_type : String) -> Bool {
 }
 
 ///|
+/// A Task together's line for its people (conversationChannel.ts `memberChangeOf`): an `app_event` of the server's
+/// `collaboration.member_changed` whose `metadata.member` names who (`user_id`) and what became of them (`status`:
+/// joined, left or removed); any other status draws no line. (status, user id)
+pub fn member_change_of(msg : SalixMessage) -> Option[(String, String)] {
+  if msg.kind != "app_event" {
+    return None
+  }
+  match msg.raw.get("metadata") {
+    Some(meta) =>
+      if meta.get_str("event_type") != Some("collaboration.member_changed") {
+        None
+      } else {
+        match meta.get("member") {
+          Some(member) =>
+            match (member.get_str("status"), member.get_str("user_id")) {
+              (Some(st), Some(uid)) if st == "joined" || st == "left" || st == "removed" => Some((st, uid))
+              _ => None
+            }
+          None => None
+        }
+      }
+    None => None
+  }
+}
+
+///|
 /// The desktop app targeted by Point-to-Ask (`metadata.screen_context.app`), for display only.
 #derive(Eq)
 pub struct ScreenApp {

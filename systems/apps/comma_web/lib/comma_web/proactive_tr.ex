@@ -59,8 +59,9 @@ defmodule CommaWeb.ProactiveTr do
       Proactive.automatic?(c.group, c.owner_id) == {:ok, true}
   end
 
-  def default_grants(workspace, owner_id, profile) do
-    for toolkit <- ~w(slack github linear feishu lark gmail outlook),
+  @toolkits ~w(slack github linear feishu lark gmail outlook)
+  def default_grants(workspace, owner_id, profile, toolkits \\ @toolkits) do
+    for toolkit <- toolkits,
         source = enabled_source(profile, toolkit),
         source != nil,
         {:ok, identity} <-
@@ -107,7 +108,7 @@ defmodule CommaWeb.ProactiveTr do
           )
         end
       end,
-      sources: %{read: &ProactiveAnchorRead.Provider.read/3, grants: &default_grants/3},
+      sources: %{read: &ProactiveAnchorRead.Provider.read/3, grants: &__MODULE__.default_grants/3},
       llm: &router_call(c, :proactive_prd, &1, &2),
       media_resolver: &SalixAgent.MediaResolver.resolve/1,
       image_brief: &router_call(c, :proactive_image_brief, &1, &2),

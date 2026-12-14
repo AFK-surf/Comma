@@ -54,7 +54,15 @@ const localCli: LocalCliSettings = {
   onClearChoice: () => undefined,
 };
 
-function Page({ shown }: { shown: (category: SettingsCategoryDefinition) => void }) {
+function Page({
+  shown,
+  runtimeOverride = runtime,
+  localCliOverride = localCli,
+}: {
+  shown: (category: SettingsCategoryDefinition) => void;
+  runtimeOverride?: ProactivityRuntimeSnapshot;
+  localCliOverride?: LocalCliSettings;
+}) {
   const category = useProactivitySettingsCategory({
     value: {
       ...defaultProactivitySettings,
@@ -65,12 +73,13 @@ function Page({ shown }: { shown: (category: SettingsCategoryDefinition) => void
       sensorEnabled: true,
       fileLocalMatchEnabled: true,
     },
-    runtime,
+    runtime: runtimeOverride,
     supported: true,
     onPickDocFolder: async () => null,
-    onOpenFilesSettings: () => undefined,
+    onRequestAccessibility: () => undefined,
+    onOpenDevices: () => undefined,
     onChange: () => undefined,
-    localCli,
+    localCli: localCliOverride,
   });
   shown(category);
   return (
@@ -149,3 +158,44 @@ it.each([
     }
   }
 );
+
+it("renders the Devices titleAction without width collapse and hides optional sections when clear", async () => {
+  await page.viewport(1100, 900);
+  let category: SettingsCategoryDefinition | undefined;
+  render(
+    <CommaI18nProvider locale="zh-CN" documentLanguage={false}>
+      <Page
+        runtimeOverride={{ ...runtime, accessibilityGranted: true, mutedApps: [] }}
+        shown={(shown) => (category = shown)}
+      />
+    </CommaI18nProvider>
+  );
+  expect(await settledLayout()).toBe("rail");
+  await document.fonts.ready;
+
+  // Granted accessibility and empty optional lists take zero rows.
+  expect(
+    document.querySelector('[data-setting-id="proactivity.permissions.accessibility"]')
+  ).toBeNull();
+  expect(
+    document.querySelector('[data-setting-id^="proactivity.muted-apps"]')
+  ).toBeNull();
+  expect(
+    document.querySelector('[data-setting-id^="proactivity.excluded-windows"]')
+  ).toBeNull();
+
+  // titleAction button is full width (no Tailwind v4 max-w-* collapse) and aligned.
+  const devicesButton = [
+    ...document.querySelectorAll<HTMLButtonElement>("button"),
+  ].find((btn) => btn.textContent?.trim() === "前往设备");
+  expect(devicesButton).toBeDefined();
+  const rect = devicesButton!.getBoundingClientRect();
+  expect(rect.width).toBeGreaterThanOrEqual(48);
+  expect(rect.height).toBeGreaterThanOrEqual(24);
+  expect(category?.sections.map((section) => section.id)).toEqual([
+    "proactivity.files",
+    "proactivity.local-cli",
+    "proactivity.doc-folders",
+    "proactivity.excluded-apps",
+  ]);
+});

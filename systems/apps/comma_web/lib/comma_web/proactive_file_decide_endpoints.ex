@@ -27,11 +27,22 @@ defmodule CommaWeb.ProactiveFileDecideEndpoints do
       deadline = started + request.remaining_budget_ms
 
       result =
-        with {:ok, thread} <-
-               ProactiveFileThread.fetch(request, user, session, workspace_id, deadline),
-             {:ok, args} <- with_thread(args, thread, request.input_text),
-             {:ok, ctx} <- router_context(user, workspace) do
-          Decide.proactive_file_decide_call(args, ctx, deadline: deadline)
+        if request.anchor == nil do
+          with {:ok, ctx} <- router_context(user, workspace),
+               do: Decide.proactive_file_decide_call(args, ctx, deadline: deadline)
+        else
+          ctx_task = SystemsRuntime.Task.async(fn -> router_context(user, workspace) end)
+
+          with {:ok, thread} <-
+                 ProactiveFileThread.fetch(request, user, session, workspace_id, deadline),
+               {:ok, args} <- with_thread(args, thread, request.input_text),
+               {:ok, ctx} <- SystemsRuntime.Task.await(ctx_task, :infinity) do
+            Decide.proactive_file_decide_call(args, ctx, deadline: deadline)
+          else
+            error ->
+              SystemsRuntime.Task.shutdown(ctx_task, 500)
+              error
+          end
         end
 
       json(conn, 200, reply(result, request.candidates, started))

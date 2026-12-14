@@ -141,6 +141,26 @@ defmodule BridgeForTeamsWeb.DashboardCase do
     end
   end
 
+  @doc """
+  Binds Salix's Group port to the product binding (`Salix.App.configure/0`)
+  for the calling test and restores the earlier one on exit. An AI
+  colleague's schedule fires read its pause through this port; a fixture of
+  an earlier test in the same VM may have left a test port bound that cannot
+  answer it.
+  """
+  def bind_product_group_port! do
+    previous = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
+    SystemsRuntime.put_env(:salix_agent, :group_context_mod, Salix.Bindings.AgentGroupContext)
+
+    ExUnit.Callbacks.on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :group_context_mod, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :group_context_mod)
+    end)
+
+    :ok
+  end
+
   @doc "Setup helper: create user + org + owner membership and log in. Returns %{conn, user, org}."
   def register_and_log_in_user(%{conn: conn}) do
     %{user: user, org: org} = org_with_owner_fixture()

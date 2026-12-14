@@ -1,0 +1,570 @@
+// One foreground Bluetooth setup of a Comma device, as data (core device-setup/flow.ts and protocol.ts, 1:1): the
+// state machine that answers each `SetupEvent` with the `SetupEffect`s to carry out, the GATT protocol's values (its
+// advertisement, the Wi-Fi list's pages, the JSON written to the device) and their bounds. Credentials and effect
+// inputs never enter the view (`SetupState`); a credential that arrives late, or for another attempt, is revoked.
+
+import "comma_protocol"
+import "json"
+
+pub let GATT_WIFI_SCAN : String = "f2d20002-eb8e-4a64-9ec7-ab0cbb8107c8"
+pub let GATT_WIFI_CREDENTIALS : String = "f2d20003-eb8e-4a64-9ec7-ab0cbb8107c8"
+pub let GATT_CREDENTIALS : String = "f2d20004-eb8e-4a64-9ec7-ab0cbb8107c8"
+pub let GATT_STATUS : String = "f2d20005-eb8e-4a64-9ec7-ab0cbb8107c8"
+pub let GATT_INFO : String = "f2d20006-eb8e-4a64-9ec7-ab0cbb8107c8"
+
+#derive(Eq)
+pub struct FoundDevice {
+  pub id : String
+  pub name : String
+  pub rssi : Int
+}
+
+#derive(Eq)
+pub struct WifiNetwork {
+  pub ssid : String
+  pub rssi : Int
+  pub secure : Bool
+}
+
+///|
+/// A Comma device's credentials (`connector.provisionDevice`): never in a view.
+pub struct DeviceCredentials {
+  pub device_id : String
+  pub connector_token : String
+  pub connect_url : String
+  pub voice_key_id : String
+  pub voice_key : String
+  pub voice_server : String
+  pub voice_group : String
+}
+
+pub struct DeviceStatus {
+  pub state : String
+  pub ssid : String
+  pub error : String
+}
+
+#derive(Eq)
+pub enum SetupState {
+  Idle
+  // (devices, quiet: nothing heard for 15 s)
+  Scanning(Array[FoundDevice], Bool)
+  // (device, connected)
+  Pairing(FoundDevice, Bool)
+  // (device, name, networks (None: not read yet), scanning, failure ("" none))
+  Wifi(FoundDevice, String, Option[Array[WifiNetwork]], Bool, String)
+  // (device, name, ssid, networks, phase: joining | minting | saving | online)
+  Setup(FoundDevice, String, String, Option[Array[WifiNetwork]], String)
+  // (name, device id, online)
+  Done(String, String, Bool)
+  Failed(String)
+  Cancelled
+}
+
+#derive(Eq)
+pub enum SetupTimer {
+  Quiet
+  Connect
+  Pair
+  Scan
+  Join
+  Save
+  Online
+}
+
+pub fn setup_timeout(t : SetupTimer) -> Int64 {
+  match t {
+    SetupTimer::Quiet => 15000L
+    SetupTimer::Connect => 20000L
+    SetupTimer::Pair => 120000L
+    SetupTimer::Scan => 20000L
+    SetupTimer::Join => 45000L
+    SetupTimer::Save => 20000L
+    SetupTimer::Online => 90000L
+  }
+}
+
+pub enum SetupEvent {
+  Found(FoundDevice)
+  Pick(String)
+  Paired(String)
+  Networks(Array[WifiNetwork])
+  Rename(String)
+  Join(String, String)
+  Status(DeviceStatus)
+  Minted(DeviceCredentials, Int)
+  Remembered(Int)
+  // (problem, attempt (None: any))
+  Fail(String, Option[Int])
+  Timeout(SetupTimer, Int)
+  Connected
+  Lost
+  Rescan
+  ScanFailed
+  Online
+  Cancel
+  Retry
+}
+
+pub enum SetupEffect {
+  Scan
+  StopScan
+  Pair
+  ScanWifi
+  Disconnect
+  StopWatching
+  Connect(FoundDevice)
+  JoinWifi(WifiNetwork, String)
+  Mint(String, Int)
+  Remember(DeviceCredentials, String, Int)
+  Write(DeviceCredentials, String)
+  Revoke(DeviceCredentials)
+  Watch(String)
+  Confirm(String)
+  RenameDevice(String, String)
+  Arm(SetupTimer, Int)
+}
+
+fn trimmed(s : String) -> String {
+  s.trim().to_string()
+}
+
+///|
+/// A name the device takes (`validName`): not blank, at most 63 UTF-8 bytes once trimmed.
+pub fn valid_device_name(name : String) -> Bool {
+  let t = trimmed(name)
+  t.length() > 0 && t.length() <= 63
+}
+
+// (its length in UTF-16 code units, as `password.length` counts it)
+pub fn valid_wifi_password(n : WifiNetwork, password : String) -> Bool {
+  let units = comma_protocol::utf16_length(password)
+  if n.secure { units >= 8 && units <= 64 } else { password == "" }
+}
+
+fn hex2(b : Int) -> String {
+  let d = "0123456789ABCDEF"
+  d.view(b / 16, b / 16 + 1).to_string() + d.view(b % 16, b % 16 + 1).to_string()
+}
+
+///|
+/// The setup family's manufacturer data (CoreBluetooth includes the company id): its name and whether it is new or
+/// pairing; None for any other advertisement.
+pub fn setup_advertisement(bytes : Array[Int]) -> Option[(String, Bool)] {
+  if bytes.length() < 7 || bytes[0] != 255 || bytes[1] != 255 || bytes[2] != 1 || bytes[3] != 1 || (bytes[4] != 0 && bytes[4] != 1) {
+    return None
+  }
+  Some(("Comma-" + hex2(bytes[5]) + hex2(bytes[6]), bytes[4] == 0))
+}
+
+pub fn wifi_json(n : WifiNetwork, password : String) -> Option[String] {
+  if n.ssid.length() < 1 || n.ssid.length() > 32 || !valid_wifi_password(n, password) {
+    return None
+  }
+  Some(comma_protocol::encode(comma_protocol::jobj([("ssid", comma_protocol::jstr(n.ssid)), ("password", comma_protocol::jstr(password))])))
+}
+
+fn bounded(s : String, max : Int) -> Bool {
+  s.length() > 0 && s.length() <= max
+}
+
+///|
+/// What the credentials characteristic is written (`credentialsJson`): None when a value is out of its bounds.
+pub fn credentials_json(c : DeviceCredentials, workspace : String, name : String) -> Option[String] {
+  let ok = valid_device_name(name) &&
+    bounded(workspace, 95) &&
+    bounded(c.voice_group, 95) &&
+    bounded(c.voice_server, 127) &&
+    (c.voice_server.starts_with("http://") || c.voice_server.starts_with("https://")) &&
+    c.voice_server.length() > 8 &&
+    bounded(c.connect_url, 159) &&
+    (c.connect_url.starts_with("ws://") || c.connect_url.starts_with("wss://")) &&
+    c.connect_url.length() > 6 &&
+    bounded(c.connector_token, 159) &&
+    c.connector_token.starts_with("salix_conn_") &&
+    bounded(c.voice_key, 159) &&
+    c.voice_key.starts_with("salix_vk_")
+  if !ok {
+    return None
+  }
+  let s = comma_protocol::jstr
+  let v = comma_protocol::encode(comma_protocol::jobj([
+    ("server", s(c.voice_server)),
+    ("connect_url", s(c.connect_url)),
+    ("workspace_id", s(workspace)),
+    ("group_id", s(c.voice_group)),
+    ("connector_token", s(c.connector_token)),
+    ("voice_key", s(c.voice_key)),
+    ("device_name", s(trimmed(name))),
+  ]))
+  if v.length() > 512 { None } else { Some(v) }
+}
+
+fn json_int(v : Option[json::Json]) -> Option[Int64] {
+  match v {
+    Some(json::Json::Int(n)) => Some(n)
+    Some(json::Json::Float(f)) if f == f.to_int64().to_double() => Some(f.to_int64())
+    _ => None
+  }
+}
+
+///|
+/// The Wi-Fi list's pages as they come (`WifiPages`): the whole list once every page of one scan came (the strongest
+/// of each name, strongest first, at most 20), `Err(())` when the scan failed; None meanwhile or for a page out of shape.
+pub struct WifiPages {
+  mut total : Int
+  pages : Map[Int, Array[WifiNetwork]]
+}
+
+pub fn WifiPages::new() -> WifiPages {
+  WifiPages::{ total: 0, pages: Map::new() }
+}
+
+pub fn WifiPages::reset(self : WifiPages) -> Unit {
+  self.total = 0
+  self.pages.clear()
+}
+
+pub fn WifiPages::accept(self : WifiPages, v : json::Json) -> Option[Result[Array[WifiNetwork], Unit]] {
+  match v {
+    json::Json::Object(_) =>
+      if v.get("error") is Some(_) {
+        self.reset()
+        return Some(Err(()))
+      }
+    _ => return None
+  }
+  let (page, pages) = match (json_int(v.get("page")), json_int(v.get("pages"))) {
+    (Some(p), Some(n)) if p >= 0L && p <= 31L && n >= 1L && n <= 32L && p < n => (p.to_int(), n.to_int())
+    _ => return None
+  }
+  let aps : Array[WifiNetwork] = []
+  match v.get("aps") {
+    Some(json::Json::Array(xs)) if xs.length() <= 20 => {
+      for x in xs {
+        match (x.get("ssid"), x.get("rssi"), x.get("secure")) {
+          (Some(json::Json::Str(ssid)), Some(r), Some(json::Json::Bool(secure))) if ssid.length() >= 1 && ssid.length() <= 32 => {
+            let rssi = match r {
+              json::Json::Int(n) => n.to_int()
+              json::Json::Float(f) => f.to_int()
+              _ => return None
+            }
+            aps.push(WifiNetwork::{ ssid, rssi, secure })
+          }
+          _ => return None
+        }
+      }
+    }
+    _ => return None
+  }
+  if pages != self.total {
+    self.reset()
+    self.total = pages
+  }
+  self.pages.set(page, aps)
+  if self.pages.length() != self.total {
+    return None
+  }
+  let best : Array[WifiNetwork] = []
+  for p in 0..<self.total {
+    for ap in self.pages.get(p).unwrap_or([]) {
+      let mut seen = false
+      for i in 0..<best.length() {
+        if best[i].ssid == ap.ssid {
+          seen = true
+          if best[i].rssi < ap.rssi {
+            best[i] = ap
+          }
+        }
+      }
+      if !seen {
+        best.push(ap)
+      }
+    }
+  }
+  self.reset()
+  // (strongest first, stable)
+  for i in 1..<best.length() {
+    let cur = best[i]
+    let mut j = i
+    while j > 0 && best[j - 1].rssi < cur.rssi {
+      best[j] = best[j - 1]
+      j = j - 1
+    }
+    best[j] = cur
+  }
+  let out : Array[WifiNetwork] = []
+  for i in 0..<best.length() {
+    if i < 20 {
+      out.push(best[i])
+    }
+  }
+  Some(Ok(out))
+}
+
+// (byte order: the names are `Comma-XXXX`, ASCII)
+fn name_before(a : String, b : String) -> Bool {
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  for i in 0..<n {
+    if a.code_unit_at(i) != b.code_unit_at(i) {
+      return a.code_unit_at(i) < b.code_unit_at(i)
+    }
+  }
+  a.length() < b.length()
+}
+
+///|
+/// One foreground setup (`SetupFlow`).
+pub struct SetupFlow {
+  pub mut state : SetupState
+  mut credentials : Option[DeviceCredentials]
+  mut saved : Bool
+  mut attempt : Int
+  mut generation : Int
+  mut timer : Option[SetupTimer]
+}
+
+pub fn SetupFlow::new() -> SetupFlow {
+  SetupFlow::{ state: SetupState::Idle, credentials: None, saved: false, attempt: 0, generation: 0, timer: None }
+}
+
+pub fn SetupFlow::start(self : SetupFlow) -> Array[SetupEffect] {
+  self.credentials = None
+  self.saved = false
+  self.state = SetupState::Scanning([], false)
+  [SetupEffect::Scan, self.arm(SetupTimer::Quiet)]
+}
+
+fn SetupFlow::arm(self : SetupFlow, t : SetupTimer) -> SetupEffect {
+  self.timer = Some(t)
+  self.generation = self.generation + 1
+  SetupEffect::Arm(t, self.generation)
+}
+
+fn SetupFlow::disarm(self : SetupFlow) -> Unit {
+  self.timer = None
+  self.generation = self.generation + 1
+}
+
+fn SetupFlow::end(self : SetupFlow, revoke : Bool) -> Array[SetupEffect] {
+  let out = [SetupEffect::StopScan, SetupEffect::StopWatching, SetupEffect::Disconnect]
+  match self.credentials {
+    Some(c) if revoke && !self.saved => out.push(SetupEffect::Revoke(c))
+    _ => ()
+  }
+  self.credentials = None
+  self.disarm()
+  out
+}
+
+fn SetupFlow::fail(self : SetupFlow, problem : String) -> Array[SetupEffect] {
+  let out = self.end(true)
+  self.state = SetupState::Failed(problem)
+  out
+}
+
+fn SetupFlow::watch(self : SetupFlow) -> Array[SetupEffect] {
+  match (self.state, self.credentials) {
+    (SetupState::Setup(d, n, ssid, nets, _), Some(c)) => {
+      self.state = SetupState::Setup(d, n, ssid, nets, "online")
+      [SetupEffect::Watch(c.device_id), self.arm(SetupTimer::Online)]
+    }
+    _ => self.fail("disconnected")
+  }
+}
+
+fn SetupFlow::timeout(self : SetupFlow, t : SetupTimer) -> Array[SetupEffect] {
+  match (t, self.state) {
+    (SetupTimer::Quiet, SetupState::Scanning(ds, _)) => {
+      self.state = SetupState::Scanning(ds, true)
+      return []
+    }
+    (SetupTimer::Scan, SetupState::Wifi(d, n, nets, _, _)) => {
+      self.state = SetupState::Wifi(d, n, nets, false, "scan_failed")
+      return []
+    }
+    (SetupTimer::Save, _) => return self.watch()
+    (SetupTimer::Online, SetupState::Setup(_, n, _, _, _)) if self.saved =>
+      match self.credentials {
+        Some(c) => {
+          self.state = SetupState::Done(n, c.device_id, false)
+          // (the device holds its credentials, so its record no longer expires: confirmed as any offline device)
+          return [SetupEffect::Confirm(c.device_id), SetupEffect::StopWatching, SetupEffect::Disconnect]
+        }
+        None => ()
+      }
+    _ => ()
+  }
+  self.fail(match t {
+    SetupTimer::Connect => "connect_failed"
+    SetupTimer::Online => "not_online"
+    _ => "timeout"
+  })
+}
+
+pub fn SetupFlow::handle(self : SetupFlow, e : SetupEvent) -> Array[SetupEffect] {
+  let s = self.state
+  match e {
+    SetupEvent::Minted(c, attempt) => {
+      let minting = match s {
+        SetupState::Setup(_, _, _, _, phase) => phase == "minting"
+        _ => false
+      }
+      if attempt != self.attempt || !minting || self.credentials is Some(_) {
+        return [SetupEffect::Revoke(c)]
+      }
+      self.credentials = Some(c)
+      let name = match s {
+        SetupState::Setup(_, n, _, _, _) => n
+        _ => ""
+      }
+      return [SetupEffect::Remember(c, name, attempt)]
+    }
+    SetupEvent::Cancel => {
+      let online = match s {
+        SetupState::Done(_, _, _) | SetupState::Cancelled => return []
+        SetupState::Setup(_, _, _, _, phase) => phase == "online"
+        _ => false
+      }
+      let out = self.end(!online)
+      self.state = SetupState::Cancelled
+      return out
+    }
+    SetupEvent::Retry => return match s { SetupState::Failed(_) => self.start(); _ => [] }
+    SetupEvent::Timeout(t, gen) => return if gen == self.generation && self.timer == Some(t) { self.timeout(t) } else { [] }
+    _ => ()
+  }
+  match s {
+    SetupState::Done(_, _, _) | SetupState::Failed(_) | SetupState::Cancelled | SetupState::Idle => return []
+    _ => ()
+  }
+  match e {
+    SetupEvent::Fail(problem, attempt) => return if attempt is None || attempt == Some(self.attempt) { self.fail(problem) } else { [] }
+    _ => ()
+  }
+  match (s, e) {
+    (SetupState::Scanning(ds, quiet), SetupEvent::Found(d)) => {
+      let kept : Array[FoundDevice] = []
+      for x in ds {
+        if x.id != d.id && x.name != d.name {
+          kept.push(x)
+        }
+      }
+      kept.push(d)
+      // (the newest 50, by name)
+      let out : Array[FoundDevice] = []
+      for i in 0..<kept.length() {
+        if i >= kept.length() - 50 {
+          out.push(kept[i])
+        }
+      }
+      for i in 1..<out.length() {
+        let cur = out[i]
+        let mut j = i
+        while j > 0 && name_before(cur.name, out[j - 1].name) {
+          out[j] = out[j - 1]
+          j = j - 1
+        }
+        out[j] = cur
+      }
+      self.state = SetupState::Scanning(out, quiet)
+      []
+    }
+    (SetupState::Scanning(ds, _), SetupEvent::Pick(id)) => {
+      for d in ds {
+        if d.id == id {
+          self.state = SetupState::Pairing(d, false)
+          return [SetupEffect::StopScan, SetupEffect::Connect(d), self.arm(SetupTimer::Connect)]
+        }
+      }
+      []
+    }
+    (SetupState::Pairing(d, false), SetupEvent::Connected) => {
+      self.state = SetupState::Pairing(d, true)
+      [SetupEffect::Pair, self.arm(SetupTimer::Pair)]
+    }
+    (SetupState::Pairing(d, _), SetupEvent::Paired(name)) => {
+      self.state = SetupState::Wifi(d, name, None, true, "")
+      [SetupEffect::ScanWifi, self.arm(SetupTimer::Scan)]
+    }
+    (SetupState::Pairing(_, connected), SetupEvent::Lost) => self.fail(if connected { "pairing_failed" } else { "connect_failed" })
+    (SetupState::Wifi(d, n, _, _, _), SetupEvent::Networks(nets)) => {
+      self.state = SetupState::Wifi(d, n, Some(nets), false, "")
+      self.disarm()
+      []
+    }
+    (SetupState::Wifi(d, n, nets, _, _), SetupEvent::ScanFailed) => {
+      self.state = SetupState::Wifi(d, n, nets, false, "scan_failed")
+      self.disarm()
+      []
+    }
+    (SetupState::Wifi(d, n, nets, false, _), SetupEvent::Rescan) => {
+      self.state = SetupState::Wifi(d, n, nets, true, "")
+      [SetupEffect::ScanWifi, self.arm(SetupTimer::Scan)]
+    }
+    (SetupState::Wifi(d, _, nets, scanning, failure), SetupEvent::Rename(name)) => {
+      if valid_device_name(name) {
+        self.state = SetupState::Wifi(d, trimmed(name), nets, scanning, failure)
+      }
+      []
+    }
+    (SetupState::Wifi(d, n, nets, _, _), SetupEvent::Join(ssid, password)) => {
+      for net in nets.unwrap_or([]) {
+        if net.ssid == ssid && valid_device_name(n) && valid_wifi_password(net, password) {
+          self.state = SetupState::Setup(d, n, net.ssid, nets, "joining")
+          return [SetupEffect::JoinWifi(net, password), self.arm(SetupTimer::Join)]
+        }
+      }
+      []
+    }
+    (SetupState::Wifi(_, _, _, _, _), SetupEvent::Lost) => self.fail("disconnected")
+    (SetupState::Setup(d, n, ssid, nets, phase), _) => self.setup_event(d, n, ssid, nets, phase, e)
+    _ => []
+  }
+}
+
+fn SetupFlow::setup_event(self : SetupFlow, d : FoundDevice, n : String, ssid : String, nets : Option[Array[WifiNetwork]], phase : String, e : SetupEvent) -> Array[SetupEffect] {
+  match (phase, e) {
+    ("joining", SetupEvent::Status(st)) if st.state == "wifi_failed" => {
+      self.state = SetupState::Wifi(d, n, nets, false, if st.error == "" { "failed" } else { st.error })
+      self.disarm()
+      []
+    }
+    ("joining", SetupEvent::Status(st)) if st.state == "wifi_up" && (st.ssid == "" || st.ssid == ssid) => {
+      self.state = SetupState::Setup(d, n, ssid, nets, "minting")
+      self.disarm()
+      self.attempt = self.attempt + 1
+      [SetupEffect::Mint(n, self.attempt)]
+    }
+    ("minting", SetupEvent::Remembered(attempt)) if attempt == self.attempt =>
+      match self.credentials {
+        Some(c) => {
+          self.state = SetupState::Setup(d, n, ssid, nets, "saving")
+          [SetupEffect::Write(c, n), self.arm(SetupTimer::Save)]
+        }
+        None => []
+      }
+    ("joining", SetupEvent::Lost) | ("minting", SetupEvent::Lost) => self.fail("disconnected")
+    ("saving", SetupEvent::Status(st)) if st.state == "saved" => {
+      self.saved = true
+      self.watch()
+    }
+    ("saving", SetupEvent::Status(st)) if st.error == "save_failed" => self.fail("save_failed")
+    ("saving", SetupEvent::Lost) => self.watch()
+    ("online", SetupEvent::Status(st)) if st.state == "connector_failed" => {
+      self.saved = false
+      self.fail("connector_rejected")
+    }
+    ("online", SetupEvent::Online) =>
+      match self.credentials {
+        Some(c) => {
+          self.saved = true
+          self.disarm()
+          self.state = SetupState::Done(n, c.device_id, true)
+          [SetupEffect::Confirm(c.device_id), SetupEffect::StopWatching, SetupEffect::Disconnect, SetupEffect::RenameDevice(c.device_id, n)]
+        }
+        None => []
+      }
+    _ => []
+  }
+}

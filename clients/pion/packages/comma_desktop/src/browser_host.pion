@@ -53,6 +53,11 @@ pub fn host_keep(name : String, data : Bytes) -> Option[() -> hostapi::Kept] {
   }
 }
 
+// (why a file is not where downloads go: the system did not save it)
+fn not_saved_words() -> String {
+  comma_app::msg("browser_download_not_saved")
+}
+
 // The keeps the system has not answered yet: how each is looked at and whom its answer is told.
 let keeps_waiting : Array[(() -> hostapi::Kept, (Result[String, String]) -> Unit)] = []
 
@@ -60,8 +65,8 @@ fn kept_words(k : hostapi::Kept) -> Option[Result[String, String]] {
   match k {
     hostapi::Kept::Keeping => None
     hostapi::Kept::KeptAt(path) => Some(Ok(path))
-    hostapi::Kept::CalledOff => Some(Err(comma_app::en_zh("The download was called off", "下载已取消")))
-    hostapi::Kept::Failed => Some(Err(comma_app::en_zh("The system did not save it", "系统未能保存该文件")))
+    hostapi::Kept::CalledOff => Some(Err(comma_app::msg("browser_download_called_off")))
+    hostapi::Kept::Failed => Some(Err(not_saved_words()))
   }
 }
 
@@ -105,7 +110,7 @@ pub fn keep_download(name : String, data : Bytes, told : (Result[String, String]
       tick_keeps()
     }
     None =>
-      told(if hostapi::save_file(name, data) { Ok("") } else { Err(comma_app::en_zh("The system did not save it", "系统未能保存该文件")) })
+      told(if hostapi::save_file(name, data) { Ok("") } else { Err(not_saved_words()) })
   }
 }
 
@@ -136,9 +141,9 @@ pub fn install_surfaces(
   bridge.on_save(fn(name : String, data : Bytes) -> Result[String, String] {
     if hostapi::save_file(name, data) {
       saved(name)
-      Ok(comma_app::en_zh("Saved to Downloads", "已保存到“下载”"))
+      Ok(comma_app::msg("browser_download_saved"))
     } else {
-      Err(comma_app::en_zh("The system did not save it", "系统未能保存该文件"))
+      Err(not_saved_words())
     }
   })
   // (a Drive file: its row told the path it landed at, which Reveal in Finder shows)
@@ -163,7 +168,7 @@ pub fn install_surfaces(
 ///|
 /// A surface's effect the bridge hands the desktop: the picker asked, voice (comma_host's, said for this build).
 pub fn surface_effect(bridge : comma_bridge::Bridge, waits : Array[comma_host::PickWait], fx : comma_app_state::SurfaceFx) -> Unit {
-  comma_host::pick_effect(bridge, waits, fx, voice_why=comma_app::en_zh("This desktop build takes no microphone input; type the message instead.", "此桌面版本不使用麦克风输入，请直接输入文字。"))
+  comma_host::pick_effect(bridge, waits, fx, voice_why=comma_app::msg("voice_no_mic_input_desktop"))
 }
 
 // --- The Chat Sidebar's browser ---------------------------------------------------------------------------------------

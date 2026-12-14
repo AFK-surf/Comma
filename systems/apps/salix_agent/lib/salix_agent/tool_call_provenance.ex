@@ -9,7 +9,6 @@ defmodule SalixAgent.ToolCallProvenance do
   # selects one already admitted source; it never creates source authority.
   @task_create "im_api.internal.task.create"
   @send_message "im_api.internal.send_message"
-  @triage_schema "comma.triage-delegation-origin.v1"
 
   def select(call, context) do
     # The reply binding a call was admitted with travels with its own context.
@@ -65,8 +64,7 @@ defmodule SalixAgent.ToolCallProvenance do
 
     cond do
       name == @task_create ->
-        not present?(value(args, :source_message_id)) and value(args, :own_work) != true and
-          not present?(value(args, :triage_delegation_ref))
+        not present?(value(args, :source_message_id)) and value(args, :own_work) != true
 
       name in @person_bound_tools ->
         true
@@ -329,8 +327,7 @@ defmodule SalixAgent.ToolCallProvenance do
     origins = origins(context)
 
     if to_string(value(call, :name) || "") == @task_create and
-         not Enum.any?(origins, &proactive_handoff?/1) and
-         not (truncated?(context) and has_triage_source?(origins, context)) do
+         not Enum.any?(origins, &proactive_handoff?/1) do
       guidance <> own_work_hint(context)
     else
       guidance
@@ -347,35 +344,12 @@ defmodule SalixAgent.ToolCallProvenance do
     end
   end
 
-  @doc """
-  The way out of a refused Task source. A Task that names no source beside a
-  Triage handoff is refused with `triage_delegation_ref_required`. When the
-  activation also holds a schedule, Loop or person input, the Router's own
-  Task is admitted with `own_work: true`: name that path only where
-  `select/2` admits it.
-  """
-  def task_source_guidance(reason, call, context) when is_binary(reason) do
-    guidance =
-      "Select one admitted Task source: triage_delegation_ref for Triage, or source_message_id for a human request. Do not combine them: " <>
-        reason
-
-    if reason == "triage_delegation_ref_required" and
-         value(value(call, :args) || %{}, :own_work) != true and not truncated?(context) and
-         not Enum.any?(origins(context), &proactive_handoff?/1) and
-         has_non_triage_source?(context) do
-      guidance <>
-        "." <>
-        own_work_hint(context) <>
-        " Send neither triage_delegation_ref nor source_message_id with it."
-    else
-      guidance
-    end
+  def task_source_guidance(reason, _call, _context) when is_binary(reason) do
+    "Select one admitted Task source using source_message_id for a human request: " <> reason
   end
 
   defp person?(origin),
-    do:
-      is_map(origin) and origin["source_actor_type"] in ["user", "provider_user"] and
-        not triage_origin?(origin)
+    do: is_map(origin) and origin["source_actor_type"] in ["user", "provider_user"]
 
   defp distinct_people(people) do
     people
@@ -414,7 +388,6 @@ defmodule SalixAgent.ToolCallProvenance do
 
   defp select_bound(call, context) do
     args = value(call, :args) || %{}
-    ref = value(args, :triage_delegation_ref)
     source = value(args, :source_message_id)
     origins = origins(context)
     name = value(call, :name)
@@ -425,27 +398,12 @@ defmodule SalixAgent.ToolCallProvenance do
         own_work? = value(args, :own_work) == true
 
         cond do
-          not is_nil(source) and not is_nil(ref) ->
-            {:error, "task_source_conflict"}
-
           own_work? and
-              (not is_nil(source) or not is_nil(ref) or
-                 present?(value(call, :acting_source_message_id))) ->
+              (not is_nil(source) or present?(value(call, :acting_source_message_id))) ->
             {:error, "task_source_conflict"}
 
           not is_nil(source) ->
             select_human(context, origins, source)
-
-          not is_nil(ref) ->
-            select_triage(context, origins, ref)
-
-          own_work? and not truncated?(context) and not Enum.any?(origins, &proactive_handoff?/1) and
-            has_triage_source?(origins, context) and
-              has_non_triage_source?(context) ->
-            {:ok, exclude_triage_sources(context, origins)}
-
-          has_triage_source?(origins, context) ->
-            select_triage(context, origins, ref)
 
           Enum.any?(origins, &proactive_handoff?/1) ->
             # Comma handed the Router evidence about a matter. Importance does
@@ -492,9 +450,7 @@ defmodule SalixAgent.ToolCallProvenance do
 
     case {present?(source), matches} do
       {true, [origin]} ->
-        if not triage_origin?(origin) and
-             origin["source_actor_type"] in ["user", "provider_user"] and
-             not String.starts_with?(source, "triage-delegation:") and
+        if origin["source_actor_type"] in ["user", "provider_user"] and
              present?(value(context, :group_id)) and
              origin["agent_group_id"] == value(context, :group_id) and
              source in authority_ids(context) do
@@ -527,125 +483,6 @@ defmodule SalixAgent.ToolCallProvenance do
     |> Map.delete(:reply_origin)
     |> put_acting({kind, origin, source})
   end
-
-  defp has_triage_source?(origins, context) do
-    Enum.any?(origins, &triage_origin?/1) or
-      Enum.any?(source_ids(context), &String.starts_with?(&1, "triage-delegation:"))
-  end
-
-  defp has_non_triage_source?(context) do
-    passive = context |> value(:passive_source_message_ids) |> normalize_ids() |> MapSet.new()
-
-    context
-    |> admitted_source_ids(:activation)
-    |> Enum.any?(fn id ->
-      not MapSet.member?(passive, id) and not String.starts_with?(id, "triage-delegation:")
-    end)
-  end
-
-  defp admitted_source_ids(context, scope \\ :call) do
-    cond do
-      is_list(value(context, :admitted_source_message_ids)) ->
-        context |> value(:admitted_source_message_ids) |> normalize_ids()
-
-      scope == :activation and is_list(value(context, :activation_source_message_ids)) ->
-        context |> value(:activation_source_message_ids) |> normalize_ids()
-
-      true ->
-        source_ids(context)
-    end
-  end
-
-  defp truncated?(context), do: value(context, :source_message_ids_truncated) == true
-
-  # In a mixed activation that holds both a Triage handoff and another admitted
-  # input (for example a scheduled duty or human message), an explicit
-  # `own_work: true` Task drops all Triage provenance so it neither borrows
-  # Triage authority nor fails with `triage_delegation_ref_required`.
-  defp exclude_triage_sources(context, origins) do
-    remaining_origins = Enum.reject(origins, &triage_origin?/1)
-
-    remaining_ids =
-      Enum.reject(source_ids(context), &String.starts_with?(&1, "triage-delegation:"))
-
-    context =
-      context
-      |> Map.put_new(:activation_source_message_ids, source_ids(context))
-      |> Map.put(:trusted_origins, remaining_origins)
-      |> Map.put(:source_message_ids, remaining_ids)
-
-    context =
-      if is_map(context[:reply_origin]) and triage_origin?(context[:reply_origin]),
-        do: Map.delete(context, :reply_origin),
-        else: context
-
-    acting_origin = SalixStore.ActingPerson.origin(context)
-    acting_source = SalixStore.ActingPerson.source_message_id(context)
-
-    if (is_map(acting_origin) and triage_origin?(acting_origin)) or
-         (is_binary(acting_source) and String.starts_with?(acting_source, "triage-delegation:")) do
-      put_acting(context, :none)
-    else
-      context
-    end
-  end
-
-  defp select_triage(context, origins, ref) do
-    matches =
-      Enum.filter(origins, fn origin ->
-        case origin["triage_delegation"] do
-          %{"request_id" => ^ref} -> true
-          _ -> false
-        end
-      end)
-
-    case {present?(ref), matches} do
-      {true, [origin]} ->
-        if valid_triage_origin?(origin, context, ref) do
-          {:ok, select_origin(context, origin, ref)}
-        else
-          {:error, "triage_delegation_origin_invalid"}
-        end
-
-      {false, _} ->
-        {:error, "triage_delegation_ref_required"}
-
-      {true, []} ->
-        {:error, "triage_delegation_ref_unknown"}
-
-      {true, _} ->
-        {:error, "triage_delegation_ref_ambiguous"}
-    end
-  end
-
-  defp valid_triage_origin?(origin, context, ref) do
-    handoff = origin["triage_delegation"]
-    obligation_id = handoff["obligation_id"]
-    index = handoff["index"]
-    group_id = value(context, :group_id)
-    router_agent_id = value(context, :agent_id)
-
-    # A Triage handoff is a non-person server origin (`provider_system`, never
-    # `:person`) whose PG obligation, target authority, and Slack freshness are
-    # revalidated by `SalixIM.Triage.DelegationAuthorization`. On CMFT, each
-    # dispatch frame signs only its own single input, so a newer frame in the
-    # same Router turn replaces `requester_source_message_ids`; requiring `ref`
-    # among this call's `source_ids` AND its admitted Session inputs
-    # (`admitted_source_ids`, while `select_human` keeps `authority_ids` for
-    # person-impersonating sources) allows same-turn handoffs reported by the
-    # authenticated station without letting forged or foreign refs pass.
-    handoff["schema"] == @triage_schema and present?(handoff["namespace_key"]) and
-      present?(obligation_id) and index in [0, 1] and
-      ref == "triage-delegation:#{obligation_id}:#{index}" and
-      origin["source_actor_type"] == "provider_system" and
-      origin["source_message_id"] == ref and ref in source_ids(context) and
-      ref in admitted_source_ids(context) and
-      present?(group_id) and origin["agent_group_id"] == group_id and
-      handoff["group_id"] == group_id and present?(router_agent_id) and
-      handoff["router_agent_id"] == router_agent_id
-  end
-
-  defp triage_origin?(origin), do: Map.has_key?(origin, "triage_delegation")
 
   @doc """
   Whether the activation's only admitted origins are automatic proactive
@@ -713,7 +550,7 @@ defmodule SalixAgent.ToolCallProvenance do
 
             if present?(source_id),
               do: source_id in inherited_ids and MapSet.member?(current_ids, source_id),
-              else: not triage_origin?(origin)
+              else: true
           end)
         else
           []

@@ -651,3 +651,46 @@ test "lane_f_engine PR-E: T1 waits off the render thread; the answer, the 4500 m
   engine.reset()
   debug_assert(got.length() == 5 && got[4] == "policy_changed" && engine.t1_in_flight() == 0, "reset settles the call in flight")
 }
+
+test "lane_f_engine: already-arrived T1 answer past budget is kept when guard is still current" {
+  let now = 4_000_000L
+  let mut mono = 100_000L
+  let home = "/Users/lin"
+  let pool = HotFilePool::new(fn() { now }, home)
+  let _ = pool.admit(HotFileAdmission::new("/Users/lin/Desktop/report.pdf", HotFileSource::DownloadComplete))
+  let stat_ok = fn(_p : String) -> Option[HotFileStat] {
+    Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 10L })
+  }
+  let dguard = DecisionGuard::{ auth_epoch: 1, context_epoch: 1, window_id: Some(7L), input_text_hash: "h" }
+  let engine = LaneFEngine::new(
+    fn() { now },
+    fn() { mono },
+    pool,
+    home,
+    stat_ok,
+    file_decide=Some(sync_port(fn(_req : FileDecideRequest) -> Option[FileDecideResponse] {
+      mono = mono + LANE_F_T1_BUDGET_MS + 50L
+      Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500 })
+    })),
+  )
+  match decide_now(engine, LaneFInput::{
+    anchor: None,
+    text: "发你",
+    app_bundle_id: "com.tinyspeck.slackmacgap",
+    place_labels: [],
+    scope_key: "s-late",
+    settled_at_ms: now,
+    settled_at_mono_ms: Some(mono),
+    decision_guard: dguard,
+    is_guard_current: fn(_) { true },
+    is_dismissed: fn(_) { false },
+    local_only: false,
+    local_match_enabled: true,
+    cloud_rank_enabled: true,
+    may_call_cloud: None,
+    aborted: None,
+  }) {
+    LaneFDecision::Show(LaneFVia::T1, _) => ()
+    _ => debug_assert(false, "already-arrived T1 answer with intact guard must be shown")
+  }
+}

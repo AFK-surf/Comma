@@ -1,0 +1,428 @@
+// Annotations on a text file the Chat Sidebar previews (ArtifactAnnotations.tsx, FilePreviewPanel's
+// `annotationContext`): words picked in it get Annotate selection beside them; a note's quote and its comment are kept
+// in this window while it lasts (sessionStorage there, the app's memory here: at most 100 a file, each comment and
+// quote 4,000 characters at most), its words marked where it is, its number at the line's end to edit it, and listed
+// under the file (the quote, the comment, Edit, Delete) with Send annotations to conversation: what the agent reads is
+// the preview's text it can find, never offsets (`annotationMessage`), sent by the conversation's own send.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+///|
+/// A note (`noteSchema`): its id, where its quote is in the file's text (`[start, end)`), the quote and the comment.
+#derive(Eq)
+pub struct ArtifactNote {
+  id : String
+  start : Int
+  end : Int
+  quote : String
+  body : String
+}
+
+// (the notes of each file of each conversation, by `storageKey`, as long as this window lasts)
+let artifact_notes_kept : Map[String, Array[ArtifactNote]] = Map::new()
+
+let artifact_notes_serial : signals::Ref[Int] = signals::ref_new(0)
+
+///|
+/// The most notes a file keeps, and the longest quote or comment (`z.array(noteSchema).max(100)`, `.max(4000)`).
+pub let artifact_notes_most : Int = 100
+
+pub let artifact_note_most_chars : Int = 4000
+
+///|
+/// The notes kept under `key` from now on (a window's own, as if written there).
+pub fn set_artifact_notes(key : String, notes : Array[ArtifactNote]) -> Unit {
+  artifact_notes_kept.set(key, notes)
+}
+
+///|
+/// The notes kept under `key`.
+pub fn artifact_notes_of(key : String) -> Array[ArtifactNote] {
+  artifact_notes_kept.get(key).unwrap_or([])
+}
+
+///|
+/// A string as JSON writes it (`JSON.stringify`): in quotes, its quotes, backslashes and control characters escaped.
+pub fn note_json_quoted(s : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("\"")
+  // (the words between escapes copied as runs: never part of a character)
+  let mut from = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let esc = if c == 0x22 { "\\\"" } else if c == 0x5C { "\\\\" } else if c == 0x0A { "\\n" } else if c == 0x0D { "\\r" } else if c == 0x09 { "\\t" } else if c == 0x08 { "\\b" } else if c == 0x0C { "\\f" } else if c < 0x20 { let hex = "0123456789abcdef"; "\\u00" + hex.slice(c / 16, c / 16 + 1).to_string() + hex.slice(c % 16, c % 16 + 1).to_string() } else { "" }
+    if esc != "" {
+      sb.write_string(s.slice(from, i).to_string())
+      sb.write_string(esc)
+      from = i + 1
+    }
+  }
+  sb.write_string(s.slice(from, s.length()).to_string())
+  sb.write_string("\"")
+  sb.to_string()
+}
+
+///|
+/// What the agent reads of `notes` on `file_name` whose preview reads `text` (`annotationMessage`): each note's quote
+/// as the preview has it where it still does (else as kept), 40 characters either side of it as its context where
+/// that says more, and its comment.
+pub fn annotation_message(text : String, file_name : String, notes : Array[ArtifactNote]) -> String {
+  let parts : Array[String] = [
+    "Artifact annotations: " + file_name,
+    "Quotes and context are text from the rendered preview: Markdown markup is removed and a line break separates blocks.",
+  ]
+  for i, n in notes {
+    let here = n.start >= 0 && n.end <= text.length() && n.start <= n.end && text.slice(n.start, n.end).to_string() == n.quote
+    let quote = if here { text.slice(n.start, n.end).to_string() } else { n.quote }
+    let context = if here {
+      // (40 characters either side, never part of one)
+      let mut from = n.start
+      let mut back = 0
+      while from > 0 && back < 40 {
+        from -= 1
+        while from > 0 && (text.code_unit_at(from) & 0xC0) == 0x80 {
+          from -= 1
+        }
+        back += 1
+      }
+      let mut to = n.end
+      let mut on = 0
+      while to < text.length() && on < 40 {
+        to += 1
+        while to < text.length() && (text.code_unit_at(to) & 0xC0) == 0x80 {
+          to += 1
+        }
+        on += 1
+      }
+      text.slice(from, to).to_string()
+    } else {
+      quote
+    }
+    parts.push("\{i + 1}. Quote: " + note_json_quoted(quote) + "\n" + (if context == quote { "" } else { "Context: " + note_json_quoted(context) + "\n" }) + "Comment: " + n.body)
+  }
+  parts.join("\n\n")
+}
+
+///|
+/// Where `quote` picked in `text` is (`[start, end)`): the place whose words before it end as `before` says (what the
+/// pick's first paragraph held before it), else its first; None where it is not in the text.
+pub fn locate_quote(text : String, quote : String, before : String) -> Option[(Int, Int)] {
+  if quote == "" {
+    return None
+  }
+  let mut first = -1
+  let mut from = 0
+  while from <= text.length() - quote.length() {
+    let rest = text.slice(from, text.length()).to_string()
+    let i = rest.index_of(quote)
+    if i < 0 {
+      break
+    }
+    let at = from + i
+    if first < 0 {
+      first = at
+    }
+    if before != "" && text.slice(0, at).to_string().ends_with(before) {
+      return Some((at, at + quote.length()))
+    }
+    from = at + 1
+  }
+  if first < 0 { None } else { Some((first, first + quote.length())) }
+}
+
+// (the lines of `text` with where each starts in it)
+fn note_lines(text : String) -> Array[(Int, String)] {
+  let out : Array[(Int, String)] = []
+  let mut start = 0
+  for i in 0..<text.length() {
+    if text.code_unit_at(i) == 0x0A {
+      out.push((start, text.slice(start, i).to_string()))
+      start = i + 1
+    }
+  }
+  out.push((start, text.slice(start, text.length()).to_string()))
+  out
+}
+
+// (line `line` (starting at `at` in the text) as runs: what the notes quote of it marked on the warning colour at 20%)
+// and the note `focus` names (its quote pressed in the list) on `focused`
+fn note_marked_runs(line : String, at : Int, notes : Array[ArtifactNote], mark : Int64, ink : Int64, focus~ : String = "", focused~ : Int64 = 0L) -> Array[text::Run] {
+  let n = line.length()
+  if n == 0 {
+    return [text::span(" ", color=ink)]
+  }
+  // (0 not quoted, 1 quoted, 2 quoted by the note in focus)
+  let marked = FixedArray::make(n, 0)
+  for note in notes {
+    let a = note.start - at
+    let b = note.end - at
+    let from = if a < 0 { 0 } else { a }
+    let to = if b > n { n } else { b }
+    let k = if focus != "" && note.id == focus { 2 } else { 1 }
+    for i in from..<to {
+      if marked[i] < k {
+        marked[i] = k
+      }
+    }
+  }
+  let out : Array[text::Run] = []
+  let mut i = 0
+  while i < n {
+    let on = marked[i]
+    let mut j = i
+    while j < n && marked[j] == on {
+      j += 1
+    }
+    out.push(text::span(line.slice(i, j).to_string(), color=ink, bg=if on == 2 { focused } else if on == 1 { mark } else { 0L }))
+    i = j
+  }
+  out
+}
+
+///|
+/// A note's comment as kept: 4,000 characters at most, never a character cut in two.
+pub fn note_comment_kept(body : String) -> String {
+  if annotation_chars(body) > artifact_note_most_chars { cut_chars(body, artifact_note_most_chars) } else { body }
+}
+
+///|
+/// A note's quote as its list shows it: 160 characters at most, then `…` (never a character cut in two).
+pub fn note_quote_shown(quote : String) -> String {
+  if annotation_chars(quote) > 160 { cut_chars(quote, 160) + "…" } else { quote }
+}
+
+// (what is being written: the quote's place, the note it edits ("" a new one), the line it is under)
+#derive(Eq)
+struct NoteDraft {
+  start : Int
+  end : Int
+  quote : String
+  id : String
+  line : Int
+}
+
+///|
+/// The annotations of the file `file_name` previewed as `text` in `parent`, kept under `key` (`storageKey`); `send`
+/// takes what the agent reads (the conversation's own send). Floating parts (the selection's Annotate selection, the
+/// note being written) in `layer`.
+pub fn artifact_annotations_node(parent : view::View, layer : comma_ui::Layer, key : String, file_name : String, text_ : String, send : (String) -> Unit) -> Unit {
+  let notes : signals::Signal[Array[ArtifactNote]] = signals::signal(artifact_notes_of(key))
+  let draft : signals::Signal[Option[NoteDraft]] = signals::signal(None)
+  let focused : signals::Signal[String] = signals::signal("")
+  let field = ui::Field::new(text="")
+  let lines = note_lines(text_)
+  let line_nodes : Map[Int, view::NodeId] = Map::new()
+  let line_of = fn(at : Int) -> Int {
+    let mut found = 0
+    for i, l in lines {
+      if l.0 <= at {
+        found = i
+      }
+    }
+    found
+  }
+  let commit = fn(next : Array[ArtifactNote]) {
+    artifact_notes_kept.set(key, next)
+    comma_ui::cause(fn() { notes.set(next) })
+  }
+  let open_draft = fn(d : NoteDraft, body : String) {
+    field.set(body)
+    comma_ui::cause(fn() { draft.set(Some(d)) })
+  }
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    // (`flex min-w-0 flex-col gap-md`: the hint `text-sm text-secondary`, the file's words, then the notes)
+    let _ = col.gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
+    let _ = words_node(col, fn() { msg("artifact_notes_hint") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    // (the file's words, a line a row: what the notes quote marked, a note's number at the end of the line it starts in)
+    let content = col.box(fn(c : view::View) -> Unit {
+      let _ = c.min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      ui::words_picked(c, apart=true)
+      for li, l in lines {
+        let (at, words) = l
+        let _ = c.box(fn(row : view::View) -> Unit {
+          let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+          let w = row.box(fn(t : view::View) -> Unit {
+            let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            .words_runs(view::Live::By(fn() { note_marked_runs(words, at, notes.get(), comma_ui::alpha(comma_ui::colors().bg_warning_solid, 0.2), comma_ui::colors().text_primary, focus=focused.get(), focused=comma_ui::alpha(comma_ui::colors().bg_brand_solid, 0.25)) }), look=comma_ui::words_in(comma_ui::with_line(comma_tokens::type_small, comma_tokens::space_2xl), wrap=true))
+          })
+          line_nodes.set(li, w.id())
+          // (each note that starts in this line: its number, a secondary-gray sm button that edits it)
+          row.switch_by(fn() {
+            let out : Array[(Int, ArtifactNote)] = []
+            for i, n in notes.get() {
+              if line_of(n.start) == li {
+                out.push((i, n))
+              }
+            }
+            out
+          }, fn(b : view::View, here : Array[(Int, ArtifactNote)]) -> Unit {
+            let _ = b.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xxs)).shrink(view::Live::Is(0.0))
+            for h in here {
+              let (i, n) = h
+              let _ = comma_ui::button_node(b, fn() { msg("artifact_notes_edit") + " \{i + 1}" }, fn() {
+                open_draft(NoteDraft::{ start: n.start, end: n.end, quote: n.quote, id: n.id, line: li }, n.body)
+              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, words_shown=fn() { (i + 1).to_string() })
+            }
+          })
+        })
+      }
+    })
+    // (words picked in them, no note being written: Annotate selection beside where the pick ends, the selection
+    // action pill's look (selectionActionBarChrome))
+    let pick = fn() -> Option[ui::WordsPicked] {
+      if draft.get() is Some(_) {
+        return None
+      }
+      match ui::picked_now_in(content) {
+        Some(p) if p.text.trim(" \t\r\n").to_string() != "" && annotation_chars(p.text) <= artifact_note_most_chars => Some(p)
+        _ => None
+      }
+    }
+    let h = layer.holder(col)
+    h.switch_by(pick, fn(slot : view::View, picked : Option[ui::WordsPicked]) -> Unit {
+      let p = match picked { Some(x) => x; None => return }
+      let bar = slot.box(fn(b : view::View) -> Unit {
+        let _ = b.over(view::Live::Is(true)).beside(p.ends_in, side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_xs, piece=ui::picked_box_piece(p)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().ai_input_panel_bg_input }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+        let _ = plain_button(b, fn() { msg("artifact_notes_add") }, fn() {
+          match locate_quote(text_, p.text, p.first_before) {
+            Some((s, e)) => {
+              open_draft(NoteDraft::{ start: s, end: e, quote: text_.slice(s, e).to_string(), id: "", line: line_of(e) }, "")
+              ui::picked_let_go()
+            }
+            None => ()
+          }
+        }, fn(btn : view::View) -> Unit {
+          let hand = comma_ui::eased_by(btn, fn() { comma_ui::lit(btn, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+          let _ = btn.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary, hand.shown(btn)) }))
+          let _ = words_node(btn, fn() { msg("artifact_notes_add") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+        })
+      })
+      let _ = ui::keeps_picked(bar)
+    })
+    // (the note being written, under the line it is of: `w-[360px] rounded-xl border-0.5 bg-popup-primary p-md
+    // shadow-lg gap-md`; its quote two lines at most behind a `border-l-2` rule, the comment (3 rows, 4,000 at most),
+    // Cancel and Save annotation (off while the comment is empty, or a new one past 100); Escape cancels)
+    h.switch_by(fn() { draft.get() }, fn(slot : view::View, d : Option[NoteDraft]) -> Unit {
+      let dr = match d { Some(x) => x; None => return }
+      let anchor = match line_nodes.get(dr.line) { Some(n) => n; None => return }
+      let cancel = fn() { comma_ui::cause(fn() { draft.set(None) }) }
+      let can_save = fn() { field.text().trim(" \t\r\n").to_string() != "" && (dr.id != "" || notes.get().length() < artifact_notes_most) }
+      let save = fn() {
+        if !signals::untracked(can_save) {
+          return
+        }
+        let body = signals::untracked(fn() { field.text() }).trim(" \t\r\n").to_string()
+        let body_cut = note_comment_kept(body)
+        let now = signals::untracked(fn() { notes.get() })
+        let next : Array[ArtifactNote] = []
+        if dr.id != "" {
+          for n in now {
+            next.push(if n.id == dr.id { ArtifactNote::{ ..n, body: body_cut } } else { n })
+          }
+        } else {
+          for n in now {
+            next.push(n)
+          }
+          artifact_notes_serial.v = artifact_notes_serial.v + 1
+          next.push(ArtifactNote::{ id: "note-\{artifact_notes_serial.v}", start: dr.start, end: dr.end, quote: dr.quote, body: body_cut })
+        }
+        commit(next)
+        comma_ui::cause(fn() { draft.set(None) })
+      }
+      let _ = slot.box(fn(f : view::View) -> Unit {
+        let _ = f.over(view::Live::Is(true)).beside(anchor, side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_xs).width(view::Live::Is(Some(360.0))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+        .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("artifact_notes_body")))))
+        comma_ui::face(f, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+        let _ = f.on_key_first(fn(k : view::Key) -> Bool {
+          if k.code == ui::key_escape {
+            cancel()
+            true
+          } else {
+            false
+          }
+        })
+        let _ = f.box(fn(q : view::View) -> Unit {
+          let _ = q.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+          let _ = q.box(fn(rule : view::View) -> Unit {
+            let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(2.0))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+          })
+          let _ = words_node(q, fn() { dr.quote }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=2)
+        })
+        let area = comma_ui::text_area_node(f, field, placeholder=msg("artifact_notes_placeholder"), label=msg("artifact_notes_body"), lines=3)
+        let _ = area.ask_focus()
+        let _ = f.box(fn(acts : view::View) -> Unit {
+          let _ = acts.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_sm))
+          let _ = comma_ui::button_node(acts, fn() { msg("artifact_notes_cancel") }, cancel, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+          let _ = comma_ui::button_node(acts, fn() { msg("artifact_notes_save") }, save, size=comma_ui::Size::Sm, disabled=fn() { !can_save() })
+        })
+      })
+    })
+    col.show(fn() { notes.get().length() >= artifact_notes_most }, fn(o : view::View) -> Unit {
+      let _ = o.says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("artifact_notes_limit")))))
+      let _ = words_node(o, fn() { msg("artifact_notes_limit") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    })
+    // (the notes: `border-t border-primary pt-md gap-md`, "Annotations (n)", each a `rounded-lg border p-md gap-sm`
+    // card: its number and quote (160 characters, then "…"), its comment, Edit and Delete; then Send annotations)
+    col.switch_by(fn() { notes.get() }, fn(aside : view::View, all : Array[ArtifactNote]) -> Unit {
+      if all.length() == 0 {
+        return
+      }
+      let _ = aside.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("artifact_notes_title")))))
+      let _ = aside.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_default))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+      let _ = words_node(aside, fn() { msg("artifact_notes_title") + " (\{all.length()})" }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+      for i, n in all {
+        let _ = aside.box(fn(card : view::View) -> Unit {
+          let _ = card.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_lg)).edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }))
+          let shown = note_quote_shown(n.quote)
+          // (its quote pressed: its words in the file shown picked out and brought into sight, as the selection the
+          // Electron list sets)
+          let nid = n.id
+          let nline = line_of(n.start)
+          let _ = plain_button(card, fn() { "\{i + 1}. " + shown }, fn() {
+            comma_ui::cause(fn() { focused.set(nid) })
+            match line_nodes.get(nline) {
+              Some(id) => col.tree.show_in_sight(id)
+              None => ()
+            }
+          }, fn(q : view::View) -> Unit {
+            let _ = q.padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xxs, comma_tokens::space_xs, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_md))
+            let _ = words_node(q, fn() { "\{i + 1}. " + shown }, comma_tokens::type_small, fn() { comma_ui::colors().button_tertiary_fg }, weight=comma_tokens::weight_medium, wrap=true)
+          })
+          let _ = words_node(card, fn() { n.body }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+          let _ = card.box(fn(acts : view::View) -> Unit {
+            let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+            let _ = comma_ui::button_node(acts, fn() { msg("artifact_notes_edit") }, fn() {
+              open_draft(NoteDraft::{ start: n.start, end: n.end, quote: n.quote, id: n.id, line: line_of(n.start) }, n.body)
+            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+            let _ = comma_ui::button_node(acts, fn() { msg("artifact_notes_delete") }, fn() {
+              let next : Array[ArtifactNote] = []
+              for x in signals::untracked(fn() { notes.get() }) {
+                if x.id != n.id {
+                  next.push(x)
+                }
+              }
+              commit(next)
+              match signals::untracked(fn() { draft.get() }) {
+                Some(dd) if dd.id == n.id => comma_ui::cause(fn() { draft.set(None) })
+                _ => ()
+              }
+            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+          })
+        })
+      }
+      let _ = aside.box(fn(sb : view::View) -> Unit {
+        let _ = sb.row(view::Live::Is(true))
+        let _ = comma_ui::button_node(sb, fn() { msg("artifact_notes_send") }, fn() { send(annotation_message(text_, file_name, signals::untracked(fn() { notes.get() }))) })
+      })
+    })
+  })
+}

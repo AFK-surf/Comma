@@ -3,25 +3,25 @@
 # a person does on the pages becomes the core's commands, and the window's router, keys and size. No IO and no
 # platform: each app gives its own through `BridgePorts` (the core, its signals, how a command reaches it, opening a
 # link, the window's buttons, the shell's effects). Also the demo (the core on comma_core's `FakeHost` with a scripted
-# API, every value made up), which both apps run without a network. Outside the workspace, as comma_core is: tested
-# on its own (`pionc test packages/comma_bridge`, no GPU).
+# API, every value made up), which both apps run without a network. Tested on its own (`pionc test
+# packages/comma_bridge`, no GPU).
 [package]
 name = "comma_bridge"
 version = "0.1.0"
 license = "UNLICENSED"
 
 [dependencies]
-comma_protocol = { path = "../comma_protocol" }
-comma_core = { path = "../comma_core" }
-comma_tokens = { path = "../comma_tokens" }
-comma_icons = { path = "../comma_icons" }
-comma_i18n = { path = "../comma_i18n" }
-comma_ui = { path = "../comma_ui" }
-comma_app_state = { path = "../comma_app_state" }
-comma_app = { path = "../comma_app" }
-json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
-# AFK-surf/invar at the workspace's pin (clients/pion/pion.toml): comma_ui is built on it, so one rev for both.
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/signals" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/view" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/ui" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/hostapi" }
+comma_protocol = { workspace = true }
+comma_workspace = { workspace = true }
+comma_core = { workspace = true }
+comma_tokens = { workspace = true }
+comma_icons = { workspace = true }
+comma_i18n = { workspace = true }
+comma_ui = { workspace = true }
+comma_app_state = { workspace = true }
+comma_app = { workspace = true }
+json = { workspace = true }
+signals = { workspace = true }
+view = { workspace = true }
+ui = { workspace = true }
+hostapi = { workspace = true }

@@ -1,0 +1,528 @@
+// Blender on this computer held to the Electron app's blender.test.ts: the script into each Blender's startup folder and
+// only Comma's taken out; the bridge's hello and token; the `blender` MCP over the client control (its bearer, its
+// server's name), a Blender's operations, one that goes away mid-call, a render job in a background "Blender"; off,
+// every call refused and the scripts gone. Over real loopback sockets, the Blender a script speaking its protocol.
+
+import "base64"
+import "comma_app_state"
+import "comma_protocol"
+import "comma_bridge"
+import "json"
+import "proc"
+import "signals"
+import "ui"
+
+// (a 1×1 PNG)
+let BT_ID : String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+let BT_PNG : String = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+fn bt_dir(w : World, tag : String) -> String {
+  let d = "/tmp/comma-blender-" + tag + "-" + os_random_hex(6)
+  let _ = fs_mkdir_p(w, d)
+  d
+}
+
+test "blender: the script goes into each Blender's startup folder, and only Comma's comes out" (w : World) {
+  let home = bt_dir(w, "home")
+  let p = BlenderPlace::{ os: DesktopOs::MacOS, home, appdata: "", program_files: [], xdg: "" }
+  let _ = fs_mkdir_p(w, blender_user_root(p) + "/4.2/config")
+  let vs = blender_target_versions(["4.2"], [comma_app_state::BlenderInstall::{ path: "/x/Blender", version: "" }], fn(_e : String) { "4.5" })
+  debug_assert(vs == ["4.2", "4.5"], "the user folders and each Blender's own version: " + vs.join(","))
+  let script = blender_render_script(BLENDER_SCRIPT_MARK + "\nBRIDGE_FILE = \"__COMMA_BRIDGE_FILE__\"\n", "/d/bridge.json")
+  debug_assert(script.index_of("BRIDGE_FILE = \"/d/bridge.json\"") > 0, "pointed at the bridge file")
+  debug_assert(blender_install_scripts(w, p, vs, script) is Some(_) && blender_installed_versions(w, p) == vs, "written for every version")
+  let theirs = blender_script_path(p, "4.5")
+  let _ = fs_write(w, theirs, "# someone else's")
+  let cache = blender_user_root(p) + "/4.2/scripts/startup/__pycache__"
+  let _ = fs_mkdir_p(w, cache)
+  let _ = fs_write(w, cache + "/comma_bridge.cpython-311.pyc", "x")
+  blender_remove_scripts(w, p)
+  debug_assert(blender_installed_versions(w, p).length() == 0 && fs_read(w, theirs).unwrap_or("") == "# someone else's", "another file of its name stays")
+  debug_assert(!fs_exists(w, blender_script_path(p, "4.2")) && !fs_exists(w, cache + "/comma_bridge.cpython-311.pyc"), "Comma's and its compiled copy gone")
+  // (all or none: one version's folder that cannot be written puts back the one written before it)
+  let _ = fs_write(w, blender_script_path(p, "4.2"), "# old")
+  let _ = fs_mkdir_p(w, blender_user_root(p) + "/4.6")
+  let _ = fs_write(w, blender_user_root(p) + "/4.6/scripts", "a file where its folder goes")
+  debug_assert(blender_install_scripts(w, p, ["4.2", "4.6"], script) is None && fs_read(w, blender_script_path(p, "4.2")).unwrap_or("") == "# old", "a part failed: what was written put back")
+  let win = BlenderPlace::{ ..p, os: DesktopOs::Windows, appdata: "C:\\U\\AppData\\Roaming" }
+  debug_assert(blender_script_path(win, "4.2") == "C:\\U\\AppData\\Roaming\\Blender Foundation\\Blender\\4.2\\scripts\\startup\\comma_bridge.py", "Windows: " + blender_script_path(win, "4.2"))
+  debug_assert(blender_user_root(BlenderPlace::{ ..p, os: DesktopOs::Linux, xdg: "/c" }) == "/c/blender", "Linux: XDG_CONFIG_HOME")
+  debug_assert(blender_executable("/Applications/Blender 4.2.app") == "/Applications/Blender 4.2.app/Contents/MacOS/Blender" && blender_executable("C:\\B\\blender.exe") == "C:\\B\\blender.exe" && blender_executable("/x/notes.txt") == "", "what the person picked")
+  debug_assert(blender_major_minor("4.2.3 LTS") == "4.2" && blender_major_minor("4") == "" && blender_major_minor(".2") == "", "a version's major.minor")
+}
+
+// (one request to the client control: its status and its JSON, null when none)
+fn bt_post(w : World, port : Int, token : String, server : String, body : String, length~ : Int = -1) -> (Int, json::Json) {
+  let fd = tcp_connect(w, "127.0.0.1", port)
+  let _ = tcp_write(w, fd, "POST /v1/mcp/" + server + " HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer " + token + "\r\ncontent-type: application/json\r\ncontent-length: " + (if length >= 0 { length } else { body.length() }).to_string() + "\r\n\r\n" + body)
+  let mut raw = ""
+  while true {
+    let got = tcp_read(w, fd, 65536)
+    if got == "" {
+      break
+    }
+    raw = raw + got
+  }
+  tcp_close(w, fd)
+  let at = raw.index_of("\r\n\r\n")
+  (if raw.length() > 12 { raw.slice(9, 12).to_string().to_int().unwrap_or(0) } else { 0 }, if at < 0 { json::Json::null() } else { json::parse(raw.slice(at + 4, raw.length()).to_string()).unwrap_or(json::Json::null()) })
+}
+
+fn bt_call(w : World, port : Int, name : String, args : String) -> json::Json {
+  let (_, v) = bt_post(w, port, "tok", "blender", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"" + name + "\",\"arguments\":" + args + "}}")
+  v.get("result").unwrap_or(json::Json::null())
+}
+
+fn bt_said(r : json::Json) -> json::Json {
+  r.get("structuredContent").unwrap_or(json::Json::null())
+}
+
+// (a Blender that connected: it answers each operation as comma_bridge.py would, until Comma closes it; `hang` makes
+// it go away mid-call)
+fn bt_blender(w : World, fd : Int) -> Unit {
+  let mut buf = ""
+  while true {
+    let got = tcp_read(w, fd, 65536)
+    if got == "" {
+      break
+    }
+    buf = buf + got
+    let (msgs, rest) = match blender_unframe(buf) { Ok(x) => x; Err(_) => break }
+    buf = rest
+    for m in msgs {
+      let args = m.get("args").unwrap_or(json::Json::null())
+      let result = match m.get_str("op").unwrap_or("") {
+        "info" => "{\"file\":\"/w/robot.blend\",\"dirty\":true}"
+        "scene" => "{\"objects\":[{\"name\":\"Cube\"}],\"limit\":" + args.get_i64("limit").unwrap_or(0L).to_string() + "}"
+        "execute" if args.get_str("code").unwrap_or("").index_of("hang") >= 0 => {
+          tcp_close(w, fd)
+          return
+        }
+        // (a capture that fails after its picture was begun)
+        "capture" => { let _ = fs_write(w, args.get_str("path").unwrap_or(""), "x"); let _ = tcp_write(w, fd, blender_frame(json::parse("{\"type\":\"reply\",\"id\":\"" + m.get_str("id").unwrap_or("") + "\",\"ok\":false,\"error\":\"no 3D view\"}").unwrap_or(json::Json::null()))); continue }
+        "execute" => "{\"output\":\"\",\"error\":\"" + (if args.get_str("code").unwrap_or("").index_of("boom") >= 0 { "boom" } else { "" }) + "\"}"
+        _ => "{}"
+      }
+      let _ = tcp_write(w, fd, blender_frame(json::Json::obj([("type", json::Json::str("reply")), ("id", json::Json::str(m.get_str("id").unwrap_or(""))), ("ok", json::Json::bool(true)), ("result", json::parse(result).unwrap_or(json::Json::null()))])))
+    }
+  }
+}
+
+fn bt_hello(w : World, port : Int, token : String, worker : String) -> Int {
+  let fd = tcp_connect(w, "127.0.0.1", port)
+  let _ = tcp_write(w, fd, blender_frame(json::parse("{\"type\":\"hello\",\"protocol\":1,\"token\":\"" + token + "\",\"instance\":{\"id\":\"" + BT_ID + "\",\"pid\":4242,\"version\":\"4.2.23 LTS\",\"binary\":\"" + worker + "\",\"platform\":\"linux\"}}").unwrap_or(json::Json::null())))
+  fd
+}
+
+// (what the service said, a line each: "S" and a snapshot's JSON, or "D<id>:<true|false>" an ask's end)
+fn bt_said_line(ev : BlenderSaid) -> String {
+  match ev {
+    BlenderSaid::BlSnapshot(x) => "S" + x
+    BlenderSaid::BlDone(op, ok) => "D" + op.to_string() + ":" + ok.to_string()
+    BlenderSaid::BlOpened(why, _) => "O" + why
+  }
+}
+
+// (snapshots said until one `ok` takes; the ends of asks between them passed over)
+fn bt_until(said : Channel[String], ok : (comma_app_state::BlenderSnapshot) -> Bool) -> comma_app_state::BlenderSnapshot {
+  while true {
+    match said.recv() {
+      Some(t) if t.starts_with("S") =>
+        match blender_snapshot_of(t.slice(1, t.length()).to_string()) {
+          Some(s) if ok(s) => return s
+          _ => ()
+        }
+      Some(_) => ()
+      None => break
+    }
+  }
+  comma_app_state::BlenderSnapshot::{ revision: -1, enabled: false, installs: [], versions: [], instances: [], waiting: 0 }
+}
+
+// (the end of ask `op`, snapshots passed over: whether it was done)
+fn bt_done(said : Channel[String], op : Int) -> Bool {
+  while true {
+    match said.recv() {
+      Some(t) if t.starts_with("D" + op.to_string() + ":") => return t.ends_with(":true")
+      Some(_) => ()
+      None => break
+    }
+  }
+  false
+}
+
+// (each probe answered as the probing thread would, `got` its answer, until none is left)
+fn bt_probes(s : BlenderServe, got : String) -> Unit {
+  while s.probes.length() > 0 {
+    for id in s.probes.keys() {
+      match s.probes.get(id) {
+        Some(k) => {
+          let _ = s.probes.remove(id)
+          k(got)
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+test "blender: the bridge and the MCP over the client control, a render job, and off refusing every call" (w : World) {
+  let root = bt_dir(w, "app")
+  let home = bt_dir(w, "home")
+  let scripts = bt_dir(w, "scripts")
+  let _ = fs_write(w, scripts + "/comma_bridge.py", BLENDER_SCRIPT_MARK + "\nBRIDGE_FILE = \"__COMMA_BRIDGE_FILE__\"\n")
+  let _ = fs_write(w, scripts + "/render_job.py", "# render\n")
+  let _ = fs_mkdir_p(w, home + "/.config/blender/4.2")
+  let png = scripts + "/out.png"
+  let _ = fs_write_bytes(w, png, base64::decode(BT_PNG).unwrap_or(Bytes::new(0)))
+  // (a background "Blender": once `gate` is there, the picture and its result where the job file says)
+  let worker = scripts + "/blender"
+  let _ = fs_write(w, worker, "#!/bin/sh\nout=$(sed 's/.*\"output\":\"\\([^\"]*\\)\".*/\\1/' \"$6\")\nwhile [ ! -f " + scripts + "/gate ]; do sleep 0.02; done\ncp " + png + " \"$out\"\nprintf '{\"state\":\"done\",\"seconds\":42.5,\"resolution\":[1920,1080]}' > \"$out.result.json\"\n")
+  let _ = fs_chmod(w, worker, 493)
+  let (cfd, cport) = match blender_control_listen(w) { Some(x) => x; None => (-1, 0) }
+  let asks : Channel[BlenderAsk] = Channel::new(0)
+  let said : Channel[String] = Channel::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let place = BlenderPlace::{ os: DesktopOs::Linux, home, appdata: "", program_files: [], xdg: "" }
+      let srv = BlenderServe::new(root, place, scripts, cfd, "tok", fn(ev : BlenderSaid) { let _ = said.send(bt_said_line(ev)) })
+      // (a canceled worker not waited for: its end is seen by the loop)
+      srv.cancel_ms = 0
+      blender_serve(w, srv, asks)
+    })
+    debug_assert(bt_post(w, cport, "nope", "blender", "{}").0 == 401 && bt_post(w, cport, "tok", "mac-apps", "{}").0 == 404, "a wrong bearer, a server it does not serve")
+    debug_assert(bt_post(w, cport, "tok", "blender", "{not json").0 == 400, "a body that is not JSON")
+    debug_assert(bt_post(w, cport, "nope", "blender", "", length=9000000).0 == 401 && bt_post(w, cport, "nope", "nothing", "", length=9000000).0 == 401, "a wrong bearer refused at its head: no body waited for, no route said")
+    debug_assert(bt_post(w, cport, "tok", "blender", "", length=9000000).0 == 413, "a body past 8 MiB refused at its head")
+    debug_assert(bt_call(w, cport, "session", "{}").get_bool("isError") == Some(true), "before any choice: off")
+    // (a workspace's first initialize turns it on: the script in Blender, the bridge listening)
+    // (two workspaces at once: one turn on, its end shared)
+    let other : Channel[String] = Channel::new(1)
+    spawn(s, fn() -> Unit { let _ = other.send(comma_protocol::encode(bt_post(w, cport, "tok", "blender", "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\",\"params\":{}}").1)) })
+    let (st, init) = bt_post(w, cport, "tok", "blender", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}")
+    debug_assert(st == 200 && init.get("result").unwrap_or(json::Json::null()).get_str("protocolVersion") == Some("2025-03-26"), "initialized")
+    debug_assert(json::parse(other.recv().unwrap_or("")).unwrap_or(json::Json::null()).get("result") is Some(_), "the other initialize too")
+    debug_assert(bt_post(w, cport, "tok", "blender", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").0 == 202, "a notification has no reply")
+    let _ = bt_until(said, fn(x : comma_app_state::BlenderSnapshot) { x.enabled })
+    debug_assert(fs_read(w, home + "/.config/blender/4.2/scripts/startup/comma_bridge.py").unwrap_or("").index_of(root + "/bridge.json") > 0, "the script points at the bridge file")
+    let bridge = json::parse(fs_read(w, root + "/bridge.json").unwrap_or("")).unwrap_or(json::Json::null())
+    let port = bridge.get_i64("port").unwrap_or(0L).to_int()
+    let bad = bt_hello(w, port, "not-the-token", worker)
+    debug_assert(tcp_read(w, bad, 64) == "", "a hello without this run's token is closed")
+    tcp_close(w, bad)
+    // (before its hello a connection may say no frame past 64 KiB)
+    let big = tcp_connect(w, "127.0.0.1", port)
+    let _ = tcp_write(w, big, "\x00\x10\x00\x00{")
+    debug_assert(tcp_read(w, big, 64) == "", "a 1 MiB frame before the hello is closed")
+    tcp_close(w, big)
+    let b = bt_hello(w, port, bridge.get_str("token").unwrap_or(""), worker)
+    spawn(s, fn() -> Unit { bt_blender(w, b) })
+    let snap = bt_until(said, fn(x : comma_app_state::BlenderSnapshot) { x.instances.length() == 1 })
+    debug_assert(snap.instances[0].file == "/w/robot.blend" && snap.instances[0].dirty == Some(true), "a connected window and what it has open")
+    let (_, tools) = bt_post(w, cport, "tok", "blender", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    debug_assert(tools.get("result").unwrap_or(json::Json::null()).get_array("tools").unwrap_or([]).length() == 6, "six tools while on")
+    let scene = bt_said(bt_call(w, cport, "scene", "{\"limit\":500}"))
+    debug_assert(scene.get_str("instance_id") == Some(BT_ID) && scene.get_i64("limit") == Some(50L), "the scene, its page clamped: " + comma_protocol::encode(scene))
+    let boom = bt_call(w, cport, "execute", "{\"code\":\"boom()\"}")
+    debug_assert(boom.get_bool("isError") == Some(true) && bt_said(boom).get_str("undo").unwrap_or("") != "", "a script's error is the call's, with how to undo")
+    debug_assert(bt_said(bt_call(w, cport, "execute", "{\"code\":\" \"}")).get("error").unwrap_or(json::Json::null()).get_str("code") == Some("bad_arguments"), "no code")
+    // (a render: its job at once, running in the background "Blender", then its picture)
+    let job = bt_said(bt_call(w, cport, "render", "{\"request_id\":\"r1\"}"))
+    let id = job.get_str("job_id").unwrap_or("")
+    debug_assert(job.get_str("state") == Some("running") && job.get_str("next").unwrap_or("") != "", "started: " + comma_protocol::encode(job))
+    debug_assert(bt_said(bt_call(w, cport, "render", "{\"request_id\":\"r1\"}")).get_str("job_id") == Some(id), "the same request, the same job")
+    debug_assert(job.get("request_id") is None, "its request id is the record's alone")
+    let other = bt_said(bt_call(w, cport, "render", "{}")).get_str("job_id").unwrap_or("")
+    // (canceled, its worker not yet seen to end: said so, never canceled before it is; its end then seen by the loop)
+    debug_assert(bt_said(bt_call(w, cport, "job", "{\"job_id\":\"" + other + "\",\"op\":\"cancel\"}")).get("error").unwrap_or(json::Json::null()).get_str("code") == Some("cancel_pending"), "cancel pending until the worker ended")
+    debug_assert(bt_said(bt_call(w, cport, "job", "{\"job_id\":\"" + other + "\",\"op\":\"wait\"}")).get_str("state") == Some("canceled") && bt_said(bt_call(w, cport, "job", "{\"job_id\":\"" + other + "\"}")).get_str("state") == Some("canceled"), "then canceled, and it stays so")
+    let cap = bt_said(bt_call(w, cport, "capture", "{}"))
+    debug_assert(cap.get("error").unwrap_or(json::Json::null()).get_str("message") == Some("no 3D view") && fs_list_dir(w, root + "/captures").length() == 0, "a failed capture says why and leaves no picture behind")
+    debug_assert(bt_said(bt_call(w, cport, "job", "{\"job_id\":\"" + id + "\"}")).get_str("state") == Some("running"), "still running")
+    // (two waits for one job: the one that ends first leaves the other waiting, which the picture then ends)
+    let later : Channel[String] = Channel::new(1)
+    spawn(s, fn() -> Unit { let _ = later.send(comma_protocol::encode(bt_call(w, cport, "job", "{\"job_id\":\"" + id + "\",\"op\":\"wait\",\"wait_seconds\":20}"))) })
+    debug_assert(bt_said(bt_call(w, cport, "job", "{\"job_id\":\"" + id + "\",\"op\":\"wait\",\"wait_seconds\":1}")).get_str("state") == Some("running"), "a 1 s wait ends running")
+    let _ = fs_write(w, scripts + "/gate", "")
+    let done = json::parse(later.recv().unwrap_or("")).unwrap_or(json::Json::null())
+    let content = done.get_array("content").unwrap_or([])
+    debug_assert(bt_said(done).get_str("state") == Some("done") && content.length() == 2 && content[1].get_str("mimeType") == Some("image/jpeg"), "done, with its picture: " + comma_protocol::encode(bt_said(done)))
+    // (a job this app was rendering when it last quit: its worker went with it)
+    let _ = fs_mkdir_p(w, root + "/jobs/11111111-1111-1111-1111-111111111111")
+    let _ = fs_write(w, root + "/jobs/11111111-1111-1111-1111-111111111111/job.json", "{\"job_id\":\"11111111-1111-1111-1111-111111111111\",\"state\":\"running\",\"instance_id\":\"" + BT_ID + "\",\"created_at\":\"x\",\"output\":\"" + root + "/none.png\"}")
+    debug_assert(bt_said(bt_call(w, cport, "job", "{\"job_id\":\"11111111-1111-1111-1111-111111111111\"}")).get_str("state") == Some("interrupted"), "after a restart: interrupted")
+    debug_assert(bt_said(bt_call(w, cport, "job", "{\"job_id\":\"00000000-0000-0000-0000-000000000000\"}")).get("error").unwrap_or(json::Json::null()).get_str("code") == Some("unknown_job"), "a job never started")
+    // (a Blender that goes away mid-call: the call says so, and none is connected)
+    let gone = bt_said(bt_call(w, cport, "execute", "{\"code\":\"hang()\"}"))
+    debug_assert(gone.get("error").unwrap_or(json::Json::null()).get_str("message") == Some("This Blender disconnected."), "disconnected: " + comma_protocol::encode(gone))
+    debug_assert(bt_said(bt_call(w, cport, "scene", "{}")).get("error").unwrap_or(json::Json::null()).get_str("code") == Some("no_instance"), "none connected now")
+    // (off: the scripts gone, nothing listed, every call refused)
+    let _ = asks.send(BlenderAsk::BlSwitch(false, 7))
+    let _ = bt_until(said, fn(x : comma_app_state::BlenderSnapshot) { !x.enabled })
+    debug_assert(bt_done(said, 7), "the page's switch ends its ask, after the snapshot that shows it")
+    debug_assert(!fs_exists(w, home + "/.config/blender/4.2/scripts/startup/comma_bridge.py") && !fs_exists(w, root + "/bridge.json"), "the script and the bridge file gone")
+    let (_, none) = bt_post(w, cport, "tok", "blender", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")
+    debug_assert(none.get("result").unwrap_or(json::Json::null()).get_array("tools").unwrap_or([json::Json::null()]).length() == 0, "no tools while off")
+    debug_assert(bt_said(bt_call(w, cport, "session", "{}")).get("error").unwrap_or(json::Json::null()).get_str("code") == Some("plugin_off"), "plugin_off")
+    let _ = asks.send(BlenderAsk::BlStop)
+  })
+  debug_assert(tcp_connect(w, "127.0.0.1", cport) < 0, "stopped: the client control closed")
+  let failed : Array[String] = []
+  for d in [root, home, scripts] { let _ = remove_tree(w, d, failed) }
+}
+
+test "blender: only its own end frees the page's ask; an earlier ask's late answer never does" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, platform_now(), false))
+  let asks : Channel[BlenderAsk] = Channel::new(0)
+  let h = BlenderHost::new(b, asks, ui::EventQueue::new())
+  b.on_shell(fn(e : comma_app_state::Effect) { let _ = h.effect(e) })
+  let snap = comma_protocol::encode(blender_snapshot_json(comma_app_state::BlenderSnapshot::{ revision: 1, enabled: true, installs: [], versions: [], instances: [], waiting: 0 }))
+  let pending = fn() { signals::untracked(fn() { b.model.blender.pending.get() }) }
+  let switch = fn(on : Bool) -> Int {
+    b.act(comma_app_state::AppAction::Blender(comma_app_state::BlenderAct::BlenderSetEnabled(on)))
+    let mut op = -1
+    while true {
+      match asks.try_recv() {
+        Ok(Some(BlenderAsk::BlSwitch(x, id))) if x == on => op = id
+        Ok(Some(_)) => ()
+        _ => break
+      }
+    }
+    op
+  }
+  let a = switch(false)
+  debug_assert(pending() && a > 0, "A asked, waiting")
+  h.heard(BlenderSaid::BlSnapshot(snap))
+  debug_assert(pending() && signals::untracked(fn() { b.model.blender.available() }), "a snapshot told, A still waiting")
+  h.heard(BlenderSaid::BlDone(a, false))
+  debug_assert(!pending(), "A failed: free, said")
+  let b2 = switch(true)
+  debug_assert(pending() && b2 != a, "B asked")
+  h.heard(BlenderSaid::BlSnapshot(snap))
+  h.heard(BlenderSaid::BlDone(a, true))
+  debug_assert(pending(), "A's late snapshot and late end leave B waiting")
+  h.heard(BlenderSaid::BlDone(b2, true))
+  debug_assert(!pending(), "B's own end frees it")
+}
+
+test "blender: a turn on that a turn off supersedes is told at once; turns on at once share one end" (w : World) {
+  let root = bt_dir(w, "app")
+  let home = bt_dir(w, "home")
+  let scripts = bt_dir(w, "scripts")
+  let _ = fs_write(w, scripts + "/comma_bridge.py", BLENDER_SCRIPT_MARK + "\n")
+  let _ = fs_mkdir_p(w, home + "/.config/blender/4.2")
+  let s = BlenderServe::new(root, BlenderPlace::{ os: DesktopOs::Linux, home, appdata: "", program_files: [], xdg: "" }, scripts, -1, "tok", fn(_e : BlenderSaid) { () })
+  s.pfd = poll_create(w)
+  let told : Array[String] = []
+  let k = fn(tag : String) { fn(ok : Bool) { told.push(tag + ":" + ok.to_string()) } }
+  s.turn(w, true, k("a"))
+  s.turn(w, true, k("b"))
+  debug_assert(told.length() == 0 && s.probes.length() == 1 && s.switch(w) is None, "one install under way for both, nothing written yet")
+  s.turn(w, false, k("off"))
+  debug_assert(told == ["a:false", "b:false"], "superseded: told at once: " + told.join(","))
+  bt_probes(s, "")
+  debug_assert(told == ["a:false", "b:false", "off:true"] && s.switch(w) == Some(false) && !fs_exists(w, root + "/bridge.json"), "off; the late install did nothing: " + told.join(","))
+  told.clear()
+  s.turn(w, true, k("c"))
+  s.turn(w, true, k("d"))
+  bt_probes(s, "")
+  debug_assert(told == ["c:true", "d:true"] && s.switch(w) == Some(true) && blender_installed_versions(w, s.place) == ["4.2"], "on once installed, both told: " + told.join(","))
+  // (off that cannot be kept: everything stays on)
+  told.clear()
+  let _ = fs_remove(w, root + "/switch.json")
+  let _ = fs_mkdir_p(w, root + "/switch.json/x")
+  s.turn(w, false, k("off"))
+  bt_probes(s, "")
+  debug_assert(told == ["off:false"] && blender_installed_versions(w, s.place) == ["4.2"] && fs_exists(w, root + "/bridge.json") && s.bridge_fd >= 0, "off not kept: the scripts and the bridge stay: " + told.join(","))
+  s.stop(w)
+  let failed : Array[String] = []
+  for d in [root, home, scripts] { let _ = remove_tree(w, d, failed) }
+}
+
+test "blender: a reply its reader never takes is let go, when the reader goes and when its time is up" (w : World) {
+  let dir = bt_dir(w, "out")
+  let s = BlenderServe::new(dir, BlenderPlace::{ os: DesktopOs::Linux, home: dir, appdata: "", program_files: [], xdg: "" }, dir, -1, "tok", fn(_e : BlenderSaid) { () })
+  s.pfd = poll_create(w)
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, l)
+  let chunk = StringBuilder::new()
+  for _i in 0..<4096 { chunk.write_string("0123456789abcdef") }
+  let big = StringBuilder::new()
+  for _i in 0..<256 { big.write_string(chunk.to_string()) }
+  let reply = big.to_string()
+  // (a reader that goes after a part of it)
+  let gone = tcp_connect(w, "127.0.0.1", port)
+  let a = tcp_accept(w, l)
+  let _ = tcp_set_nonblock(w, a, true)
+  s.send(w, a, reply, close=true)
+  debug_assert(s.outbox.contains(a), "16 MiB: a part written, the rest queued")
+  let _ = tcp_read(w, gone, 65536)
+  tcp_close(w, gone)
+  let mut tries = 0
+  while s.outbox.contains(a) && tries < 1000 {
+    s.flush(w, a)
+    tries = tries + 1
+  }
+  debug_assert(!s.outbox.contains(a), "its reader gone: let go")
+  // (a reader that never reads: let go once its time is up)
+  let slow = tcp_connect(w, "127.0.0.1", port)
+  let b = tcp_accept(w, l)
+  let _ = tcp_set_nonblock(w, b, true)
+  s.write_ms = 0L
+  s.send(w, b, reply, close=true)
+  debug_assert(s.outbox.contains(b), "queued")
+  s.tick(w)
+  debug_assert(!s.outbox.contains(b), "its time up: let go")
+  tcp_close(w, slow)
+  tcp_close(w, l)
+  poll_close(w, s.pfd)
+  let failed : Array[String] = []
+  let _ = remove_tree(w, dir, failed)
+}
+
+test "blender: one readiness that writes a reply out and finds its socket broken closes it once, never reads it" (w : World) {
+  let dir = bt_dir(w, "ev")
+  let s = BlenderServe::new(dir, BlenderPlace::{ os: DesktopOs::Linux, home: dir, appdata: "", program_files: [], xdg: "" }, dir, -1, "tok", fn(_e : BlenderSaid) { () })
+  s.pfd = poll_create(w)
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, l)
+  for ev in [2 | 4, 2 | 1 | 4] {
+    let peer = tcp_connect(w, "127.0.0.1", port)
+    let fd = tcp_accept(w, l)
+    let _ = tcp_set_nonblock(w, fd, true)
+    let before = s.closed
+    s.outbox.set(fd, ("HTTP/1.1 202 Accepted\r\n\r\n", true, 4611686018427387904L))
+    s.event(w, fd, ev)
+    s.close_fd(w, fd)
+    debug_assert(s.closed == before + 1 && !s.outbox.contains(fd), "written, closed once (ev \{ev})")
+    tcp_close(w, peer)
+  }
+  tcp_close(w, l)
+  poll_close(w, s.pfd)
+  let failed : Array[String] = []
+  let _ = remove_tree(w, dir, failed)
+}
+
+test "blender: a probe under way stops at once when stopping begins; workers stopped together by one deadline" (w : World) {
+  let dir = bt_dir(w, "stop")
+  let slow = dir + "/slow"
+  // (a probe that never ends on its own: only being stopped ends it, else the test never does)
+  let _ = fs_write(w, slow, "#!/bin/sh\n: > " + dir + "/started\nwhile :; do sleep 1; done\n")
+  let _ = fs_chmod(w, slow, 493)
+  let stop = AtomicInt::new(0)
+  debug_assert(blender_version_said(blender_run(w, ["sh", "-c", "echo 'Blender 4.2.1 LTS'"], 5000L, stop)) == "4.2", "a version read")
+  let got : Channel[String] = Channel::new(1)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit { let _ = got.send(blender_run(w, [slow], 600000L, stop)) })
+    // (once it runs)
+    let mut looked = 0
+    while !fs_exists(w, dir + "/started") && looked < 50000000 { looked = looked + 1 }
+    stop.store(1)
+  })
+  debug_assert(got.recv() == Some(""), "stopped under way, nothing said")
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), stdin: proc::Stdio::Null, stdout: proc::Stdio::Null, stderr: proc::Stdio::Null }
+  let chs : Array[proc::Child] = []
+  for _i in 0..<3 {
+    match proc::start(w, [slow], opts) {
+      Ok(c) => chs.push(c)
+      Err(_) => ()
+    }
+  }
+  let ended = bl_stop_workers(w, chs, 2000)
+  for c in chs { proc::child_close(w, c) }
+  debug_assert(chs.length() == 3 && ended == [true, true, true], "all three killed first, then reaped by one deadline")
+  let failed : Array[String] = []
+  let _ = remove_tree(w, dir, failed)
+}
+
+test "blender: a worker's last lines: each output's own unended line, never more than twenty" {
+  let tail : Array[String] = []
+  let mut out = blender_take_lines(tail, "", "rendering ha")
+  let mut err = blender_take_lines(tail, "", "warn: no GP")
+  out = blender_take_lines(tail, out, "lf\nsaved\r\n")
+  err = blender_take_lines(tail, err, "U\n")
+  debug_assert(tail == ["rendering half", "saved", "warn: no GPU"] && out == "" && err == "", "two outputs never mixed within a line: " + tail.join("|"))
+  for i in 0..<25 { out = blender_take_lines(tail, out, "line \{i}\n") }
+  out = blender_take_lines(tail, out, "last, unended")
+  bl_keep(tail, out)
+  debug_assert(tail.length() == 20 && tail[19] == "last, unended" && tail[0] == "line 6", "the last twenty, its unended line among them: " + tail.join("|"))
+}
+
+// (a service on its own, no loop: Linux, `home` with Blender 4.2 and 4.6 user folders, a bridge script to install)
+fn bt_alone(w : World, tag : String) -> (BlenderServe, String, String) {
+  let root = bt_dir(w, tag)
+  let home = root + "/home"
+  let _ = fs_write(w, root + "/comma_bridge.py", BLENDER_SCRIPT_MARK + "\n")
+  let _ = fs_mkdir_p(w, home + "/.config/blender/4.2/scripts/startup")
+  let _ = fs_mkdir_p(w, home + "/.config/blender/4.6")
+  let _ = fs_write(w, home + "/.config/blender/4.2/scripts/startup/comma_bridge.py", "# someone's")
+  let s = BlenderServe::new(root + "/app", BlenderPlace::{ os: DesktopOs::Linux, home, appdata: "", program_files: [], xdg: "" }, root, -1, "tok", fn(_e : BlenderSaid) { () })
+  s.pfd = poll_create(w)
+  (s, root, home + "/.config/blender")
+}
+
+// (a turn on, its answer: "called:true", "called:false", or "never" when it was not called)
+fn bt_turn_on(w : World, s : BlenderServe) -> String {
+  let got = ["never"]
+  s.turn(w, true, fn(ok : Bool) { got[0] = "called:" + ok.to_string() })
+  bt_probes(s, "")
+  got[0]
+}
+
+test "blender: a turn on that cannot be done leaves every Blender's scripts as they were" (w : World) {
+  // (one version's script cannot be written)
+  let (s1, r1, b1) = bt_alone(w, "on1")
+  let _ = fs_write(w, b1 + "/4.6/scripts", "a file where its folder goes")
+  debug_assert(bt_turn_on(w, s1) == "called:false" && fs_read(w, b1 + "/4.2/scripts/startup/comma_bridge.py").unwrap_or("") == "# someone's" && s1.switch(w) is None && s1.bridge_fd < 0, "a part failed: put back, nothing on")
+  s1.stop(w)
+  // (one version's script cannot be read: nothing written)
+  let (s2, r2, b2) = bt_alone(w, "on2")
+  let _ = fs_mkdir_p(w, b2 + "/4.6/scripts/startup/comma_bridge.py")
+  debug_assert(bt_turn_on(w, s2) == "called:false" && fs_read(w, b2 + "/4.2/scripts/startup/comma_bridge.py").unwrap_or("") == "# someone's", "unreadable: nothing written")
+  s2.stop(w)
+  // (installed, but `enabled: true` cannot be kept: this turn's copies put back)
+  let (s3, r3, b3) = bt_alone(w, "on3")
+  let _ = fs_mkdir_p(w, r3 + "/app/switch.json/x")
+  debug_assert(bt_turn_on(w, s3) == "called:false" && fs_read(w, b3 + "/4.2/scripts/startup/comma_bridge.py").unwrap_or("") == "# someone's" && !fs_exists(w, b3 + "/4.6/scripts/startup/comma_bridge.py") && s3.bridge_fd < 0, "not kept on: the scripts as they were")
+  s3.stop(w)
+  for d in [r1, r2, r3] { let _ = remove_tree(w, d, []) }
+}
+
+test "blender: once stopping begins no Blender is started, and an output's end is not taken for the process's" (w : World) {
+  let dir = bt_dir(w, "probe")
+  let mark = fn(name : String, body : String) {
+    let _ = fs_write(w, dir + "/" + name, "#!/bin/sh\n" + body + "\n")
+    let _ = fs_chmod(w, dir + "/" + name, 493)
+    dir + "/" + name
+  }
+  let slow = mark("slow", ": > " + dir + "/started\nwhile :; do sleep 1; done")
+  let second = mark("second", ": > " + dir + "/second-ran\necho 'Blender 4.6.0'")
+  let stop = AtomicInt::new(0)
+  let asks : Channel[BlProbe] = Channel::new(0)
+  let said : Channel[(Int, String)] = Channel::new(0)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit { blender_probe(w, asks, said, stop) })
+    let _ = asks.send(BlProbe::PVersions(1, slow + "\n" + second))
+    let mut looked = 0
+    while !fs_exists(w, dir + "/started") && looked < 50000000 { looked = looked + 1 }
+    debug_assert(fs_exists(w, dir + "/started"), "the first path runs")
+    stop.store(1)
+    asks.close()
+  })
+  // (its answer, looked for a bounded number of times)
+  let mut answer : Option[(Int, String)] = None
+  let mut tries = 0
+  while answer is None && tries < 50000000 {
+    match said.try_recv() {
+      Ok(Some(x)) => answer = Some(x)
+      _ => tries = tries + 1
+    }
+  }
+  debug_assert(answer == Some((1, "\n")) && !fs_exists(w, dir + "/second-ran"), "stopped under way; the next path never started")
+  // (its output closed first, its end later: taken only once it ended well)
+  let off = AtomicInt::new(0)
+  debug_assert(blender_version_said(blender_run(w, [mark("late-ok", "echo 'Blender 4.2.1'\nexec 1>&-\nsleep 1\nexit 0")], 60000L, off)) == "4.2", "waited for its end")
+  debug_assert(blender_run(w, [mark("late-bad", "echo 'Blender 4.2.1'\nexec 1>&-\nsleep 1\nexit 3")], 60000L, off) == "", "it failed: nothing taken")
+  let _ = remove_tree(w, dir, [])
+}

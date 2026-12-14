@@ -1154,6 +1154,29 @@ defmodule SalixWeb.LoopEventsTest do
     assert webhook(url, event).status == 202
   end
 
+  test "a tenant sharing the deployment default Composio project gets 409 on tenant webhook configuration",
+       ctx do
+    composio_setup(ctx)
+
+    assert req(:put, "/v1/admin/composio/default-settings", json: %{api_key: "ck_shared_default"}).status ==
+             200
+
+    assert req(:post, "/v1/admin/composio/default-webhook", json: %{replace_existing: true}).status ==
+             200
+
+    assert req_as(ctx.tenant_key, :put, "/v1/runtime/composio/settings",
+             json: %{api_key: "ck_shared_default", base_url: ""}
+           ).status == 200
+
+    blocked =
+      req_as(ctx.tenant_key, :post, "/v1/runtime/composio/webhook",
+        json: %{replace_existing: true}
+      )
+
+    assert blocked.status == 409
+    assert blocked.body["error"] == "shared_default_webhook"
+  end
+
   test "Composio ingress rejects foreign accounts and revoked URLs, and bounds input", ctx do
     {state, url} = composio_setup(ctx)
     tool_ctx = %{agent_id: ctx.agent_id, session_id: ctx.session_id}

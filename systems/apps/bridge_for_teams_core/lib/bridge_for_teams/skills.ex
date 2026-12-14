@@ -63,9 +63,10 @@ defmodule BridgeForTeams.Skills do
 
   @doc """
   Create a user skill as a group-level catalog entry whose id is the slugged
-  name. `attrs` needs a `"name"`; `"description"` and `"instructions"` are
-  optional. Returns `{:error, :invalid_name}` for a blank name and
-  `{:error, :duplicate}` when the name is already taken in the projection.
+  name (`skill_id_for/1`, so a name in any script works). `attrs` needs a
+  `"name"`; `"description"` and `"instructions"` are optional. Returns
+  `{:error, :invalid_name}` for a blank name and `{:error, :duplicate}` when
+  the name is already taken in the projection.
   """
   @spec create_user_skill(Organization.t(), Agent.t(), map()) :: {:ok, map()} | {:error, term()}
   def create_user_skill(
@@ -78,7 +79,7 @@ defmodule BridgeForTeams.Skills do
     description = attrs |> Map.get("description", "") |> to_string() |> String.trim()
     instructions = attrs |> Map.get("instructions", "") |> to_string() |> String.trim()
 
-    case slugify(name) do
+    case skill_id_for(name) do
       "" ->
         {:error, :invalid_name}
 
@@ -93,6 +94,155 @@ defmodule BridgeForTeams.Skills do
   end
 
   def create_user_skill(_org, _agent, _attrs), do: {:error, :unavailable}
+
+  @doc """
+  Change a user skill's name, description and instructions in place for a
+  Swarm admin (`opts`: `actor_user_id`, `actor_label`, `request_id`), as
+  `delete_user_skill/4` decides who may: BFT checks the Agent Swarm Admin
+  role and records the audit row (`"skill.group.updated"`, with no text of
+  the skill); Salix checks that the target is an editable group skill. A
+  Swarm that is archived is `{:error, :not_found}`. The id stays.
+
+  `current` is the skill's catalog entry with its `SKILL.md` (`"content"`,
+  nil when it could not be read: `{:error, :unavailable}`): the new file
+  keeps its other frontmatter, such as the activation, and replaces the body
+  with the instructions, which may not be empty
+  (`{:error, :invalid_instructions}`). `attrs["base_revision"]` is the
+  SHA-256 of the `SKILL.md` the person edited; Salix refuses the write as
+  `{:error, :skill_changed}` when the skill changed since.
+  """
+  @spec update_user_skill(Organization.t(), Agent.t(), map(), map(), keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def update_user_skill(
+        %Organization{id: org_id},
+        %Agent{id: agent_record_id, project_id: project_id},
+        %{"skill_id" => skill_id} = current,
+        attrs,
+        opts
+      )
+      when is_binary(skill_id) and is_map(attrs) and is_list(opts) do
+    name = attrs |> Map.get("name", "") |> to_string() |> String.trim()
+    description = attrs |> Map.get("description", "") |> to_string() |> String.trim()
+    instructions = attrs |> Map.get("instructions", "") |> to_string() |> String.trim()
+
+    base = attrs["base_revision"]
+
+    with true <- name != "" || {:error, :invalid_name},
+         true <- instructions != "" || {:error, :invalid_instructions},
+         true <- (is_binary(base) and base != "") || {:error, :invalid_base_revision},
+         true <- is_binary(current["content"]) || {:error, :unavailable},
+         {:ok, org, project, agent} <- delete_scope(org_id, project_id, agent_record_id),
+         true <- is_nil(project.archived_at) || {:error, :not_found},
+         {:ok, actor} <- delete_actor(opts),
+         :ok <-
+           Memberships.authorize(actor["user_id"], :write, %{
+             project_id: project.id,
+             min_project_role: "admin"
+           }),
+         content = rewrite_skill_md(current["content"], name, description, instructions),
+         {:ok, _skill} = ok <-
+           Client.impl().update_agent_skill(
+             agent.salix_agent_id,
+             org.salix_tenant_id,
+             skill_id,
+             content,
+             actor,
+             base
+           ) do
+      record_update_audit(org, project, agent, skill_id, actor)
+      ok
+    end
+  end
+
+  def update_user_skill(_org, _agent, _current, _attrs, _opts), do: {:error, :unavailable}
+
+  # The current file's frontmatter with a new name and description (other
+  # keys, such as `activation` and `metadata`, stay as they are), and the
+  # instructions as its body.
+  defp rewrite_skill_md(current, name, description, instructions) do
+    kept =
+      case current_frontmatter(current) do
+        nil -> []
+        lines -> drop_keys(lines, ["name", "description", "summary"])
+      end
+
+    Enum.join(
+      ["---", "name: " <> single_line(name), "description: " <> single_line(description)] ++
+        kept ++ ["---", "", instructions, ""],
+      "\n"
+    )
+  end
+
+  defp current_frontmatter(content) when is_binary(content) do
+    case content |> String.replace("\r\n", "\n") |> String.split("\n") do
+      ["---" | rest] ->
+        case Enum.split_while(rest, &(&1 != "---")) do
+          {lines, ["---" | _body]} -> lines
+          _unclosed -> nil
+        end
+
+      _other ->
+        nil
+    end
+  end
+
+  defp current_frontmatter(_content), do: nil
+
+  # Top-level `key:` lines of `keys` and the indented (or blank) lines that
+  # continue them.
+  defp drop_keys(lines, keys) do
+    {kept, _dropping} =
+      Enum.reduce(lines, {[], false}, fn line, {kept, dropping} ->
+        cond do
+          dropping and (String.starts_with?(line, [" ", "\t"]) or String.trim(line) == "") ->
+            {kept, true}
+
+          top_key(line) in keys ->
+            {kept, true}
+
+          true ->
+            {[line | kept], false}
+        end
+      end)
+
+    Enum.reverse(kept)
+  end
+
+  defp top_key(line) do
+    case String.split(line, ":", parts: 2) do
+      [key, _value] -> if String.starts_with?(key, [" ", "\t"]), do: nil, else: String.trim(key)
+      _other -> nil
+    end
+  end
+
+  defp record_update_audit(org, project, agent, skill_id, actor) do
+    attrs = %{
+      org_id: org.id,
+      actor_user_id: actor["user_id"],
+      actor_label: actor["label"],
+      action: "skill.group.updated",
+      resource_type: "skill",
+      resource_id: skill_id,
+      resource_label: "Skill #{skill_id}",
+      result: "ok",
+      request_id: actor["request_id"],
+      metadata: %{
+        "project_id" => project.id,
+        "project_name" => project.name,
+        "salix_group_id" => project.salix_group_id,
+        "requested_via_agent_id" => agent.salix_agent_id
+      }
+    }
+
+    case Observability.record_audit(attrs) do
+      {:ok, _audit} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("skill update audit could not be recorded: #{inspect(reason)}")
+        :ok
+    end
+  end
 
   @doc """
   Store an uploaded `SKILL.md` body verbatim as a new user skill, after
@@ -126,7 +276,7 @@ defmodule BridgeForTeams.Skills do
   locations read back from `list_skills/2`, never client input directly.
 
   The authenticated human in `opts` must have effective Agent Swarm Admin
-  access. BFT makes that RBAC decision and records the audit row; Salix then
+  access, of a Swarm that is not archived (`{:error, :not_found}`). BFT makes that RBAC decision and records the audit row; Salix then
   enforces that the target is an editable group-owned skill. The selected
   Agent is a routing context, not the ownership principal.
   """
@@ -143,6 +293,7 @@ defmodule BridgeForTeams.Skills do
       when is_binary(location) and is_list(opts) do
     with {:ok, skill_id} <- skill_id_from_location(location),
          {:ok, org, project, agent} <- delete_scope(org_id, project_id, agent_record_id),
+         true <- is_nil(project.archived_at) || {:error, :not_found},
          {:ok, actor} <- delete_actor(opts),
          :ok <-
            Memberships.authorize(actor["user_id"], :write, %{
@@ -292,6 +443,28 @@ defmodule BridgeForTeams.Skills do
       |> String.trim("-")
 
     if Regex.match?(@slug_pattern, slug), do: slug, else: ""
+  end
+
+  @doc """
+  The id a new skill named `name` is stored under: its slug, or for a name
+  with no ASCII letter or digit (a Chinese name, say) `"skill-"` and the
+  first 10 hex digits of the name's SHA-256, so the same name maps to the
+  same id and a second skill of that name is a duplicate. `""` for a blank
+  name.
+  """
+  @spec skill_id_for(String.t()) :: String.t()
+  def skill_id_for(name) when is_binary(name) do
+    case {String.trim(name), slugify(name)} do
+      {"", _slug} ->
+        ""
+
+      {trimmed, ""} ->
+        "skill-" <>
+          (:crypto.hash(:sha256, trimmed) |> Base.encode16(case: :lower) |> binary_part(0, 10))
+
+      {_trimmed, slug} ->
+        slug
+    end
   end
 
   @doc "The runtime location a slug will surface at, for UI hints."

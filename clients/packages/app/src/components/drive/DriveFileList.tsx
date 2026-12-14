@@ -214,23 +214,31 @@ function DriveListHeader({
 
 /**
  * A folder inside the space, derived from the files under it. A single click
- * steps in; Enter does the same from the keyboard.
+ * steps in, or toggles the folder's files while a selection is under way;
+ * Enter and Space do the same from the keyboard.
  */
 function DriveFolderRow({
   itemCount,
   name,
   onOpen,
   onToggleSelected,
+  selecting,
   selection,
 }: {
   itemCount: number;
   name: string;
   onOpen: () => void;
   onToggleSelected: (selected: boolean) => void;
+  /** True while a selection is under way: the row's press joins or leaves it. */
+  selecting: boolean;
   /** How much of the folder's contents is selected: its checkbox mirrors that. */
   selection: "all" | "none" | "some";
 }) {
   const messages = useCommaMessages();
+  // Once anything is checked the list is in the middle of a selection, so a
+  // press adds this folder's files to it — or takes them back out — instead of
+  // stepping into the folder, matching DriveFileRow.
+  const press = () => (selecting ? onToggleSelected(selection !== "all") : onOpen());
   return (
     <div
       aria-label={messages.drive_folder_row_open({ name })}
@@ -241,12 +249,12 @@ function DriveFolderRow({
       )}
       data-selected={selection === "all" ? "true" : undefined}
       data-testid={`drive-folder-${name}`}
-      onClick={onOpen}
+      onClick={press}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
-        if (event.key === "Enter") {
+        if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
-          onOpen();
+          press();
         }
       }}
       role="button"
@@ -1048,6 +1056,7 @@ export function DriveFileList({
                         onToggleSelected={(selected) =>
                           onToggleFiles(folder.descendants, selected)
                         }
+                        selecting={selecting}
                         selection={
                           chosen === 0
                             ? "none"

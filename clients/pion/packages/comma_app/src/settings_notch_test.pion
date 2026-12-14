@@ -1,0 +1,84 @@
+// Settings › General › Notch as a person meets it on the Mac: while the Notch is shown, its width's preview and the
+// slider field under the row (NotchWidthSetting: Notch width, its value, Reset, Preview on notch), the width saved as
+// `notchSideWidth` and shown once on the real Notch; the AirDrop name's row ends in its chevron.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn notch_page(show : Bool) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["airdrop", "notch", "computer_use_notch"]))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInNotch", if show { "true" } else { "false" }))))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = page(m)
+  t.run_for(800.0)
+  (m, t, fx)
+}
+
+test "Settings › Notch: the width's preview, slider, Reset and Preview on notch show only while the Notch is shown" {
+  let (m, t, _) = notch_page(false)
+  debug_assert(shows(t, msg("settings_show_in_notch")), "the Notch's row")
+  debug_assert(t.query(view::Role::Slider, label=msg("settings_notch_width")) is None, "no width while the Notch is off")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_notch_preview_on_notch")) is None, "no preview while the Notch is off")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInNotch", "true"))))
+  t.run_for(800.0)
+  debug_assert(t.query(view::Role::Slider, label=msg("settings_notch_width")) is Some(_), "Notch width's slider once the Notch is on")
+  debug_assert(shows(t, msg("settings_notch_width")) && shows(t, "156"), "its name and the default width inside the field")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_notch_width_reset"), disabled=true) is Some(_), "Reset waits while it is at the default")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_notch_preview_on_notch"), disabled=false) is Some(_), "Preview on notch")
+  // (the preview: the sample Task's title in the shell and its count)
+  debug_assert(shows(t, msg("settings_notch_preview_task")), "the preview shows the running Task's title")
+  t.dispose()
+}
+
+test "Settings › Notch: a width chosen is saved as notchSideWidth, shown at once, Reset brings back 156 and Preview on notch asks the host" {
+  let (m, t, fx) = notch_page(true)
+  let slider = t.get(view::Role::Slider, label=msg("settings_notch_width"))
+  debug_assert(slider.value == "156 pt on each side", "spoken as its points on each side: \{slider.value}")
+  // (a saved width read back: shown in the field, Reset now offered)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("notchSideWidth", "200"))))
+  t.run_for(800.0)
+  debug_assert(shows(t, "200"), "the saved width in the field")
+  // (past its ends a saved width is held to them)
+  debug_assert(comma_app_state::notch_side_width_of("999") == 240 && comma_app_state::notch_side_width_of("1") == 32 && comma_app_state::notch_side_width_of("") == 156 && comma_app_state::notch_side_width_of("x") == 156, "held to 32…240, 156 unread")
+  // (the Notch's section in sight, as a person scrolls to it)
+  let _ = t.drive("wheel 800\nwait 600")
+  t.click(view::Role::Button, label=msg("settings_notch_preview_on_notch"))
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::PreviewNotch(200, msg("settings_notch_preview_task")))), "Preview on notch shows the width the field shows, with the preview's title")
+  t.click(view::Role::Button, label=msg("settings_notch_width_reset"))
+  t.run_for(800.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetPref("notchSideWidth", "156"))), "Reset saves the default")
+  debug_assert(m.pref("notchSideWidth", "") == "156" && shows(t, "156"), "and shows it")
+  t.dispose()
+}
+
+test "Settings › AirDrop: the name's row ends in its chevron, as a row that opens something" {
+  let (m, t, _) = notch_page(true)
+  let acc = m.account.get()
+  let name = comma_app_state::airdrop_default_name(acc.name, acc.email)
+  let mut name_x = -1.0
+  let mut name_y = 0.0
+  let mut name_h = 0.0
+  for d in t.drawn() {
+    if d.words != "" && d.words == name {
+      name_x = d.x
+      name_y = d.y
+      name_h = d.h
+    }
+  }
+  debug_assert(name_x >= 0.0, "the AirDrop name is shown: \{name}")
+  let mut chevron = false
+  for d in t.drawn() {
+    if d.tint != 0L && d.x > name_x && d.y <= name_y + name_h && d.y + d.h >= name_y {
+      chevron = true
+    }
+  }
+  debug_assert(chevron, "a chevron after the name on its line")
+  t.dispose()
+}

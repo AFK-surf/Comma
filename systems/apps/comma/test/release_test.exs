@@ -85,10 +85,10 @@ defmodule Comma.ReleaseTest do
 
     # Then Task search opens and its titles get one-character grams, the Task
     # file index opens, the Cloud VM cutover runs where the deployment retires
-    # the Cloud VM, the Tenant directory is filled, then failed Workspace
-    # provisioning is requeued.
+    # the Cloud VM, the Tenant directory is filled, failed Workspace
+    # provisioning is requeued, and AI colleague prompt refreshes are queued.
     assert %{"stage" => "conversation_search"} = decode_transfer_cursor(cursor)
-    assert finish_transfer(cursor, 0) == "workspace_provisioning"
+    assert finish_transfer(cursor, 0) == "operator_prompt_refresh"
 
     # A later run of the job finds them done and runs no page: Task search has
     # no generation to open.
@@ -185,14 +185,13 @@ defmodule Comma.ReleaseTest do
 
     assert %{"stage" => "workspace_provisioning"} = decode_transfer_cursor(workspace_cursor)
 
-    output =
-      capture_io(fn ->
-        assert :ok = Comma.Release.transfer_agent_configuration_page(workspace_cursor)
-      end)
+    assert %{"processed" => 0, "next_cursor" => refresh_cursor} =
+             run_transfer_page(workspace_cursor)
 
-    [_, body] = Regex.run(~r/COMMA_AGENT_TRANSFER_RESULT:(\{[^\n]+\})/, output)
+    assert %{"stage" => "operator_prompt_refresh", "source" => nil} =
+             decode_transfer_cursor(refresh_cursor)
 
-    assert Jason.decode!(body) == %{
+    assert run_transfer_page(refresh_cursor) == %{
              "processed" => 0,
              "next_cursor" => nil,
              "cmft_protocol_activation_required" => true
@@ -400,6 +399,76 @@ defmodule Comma.ReleaseTest do
              )
 
     assert_received {:marker_migration, ["comma-20260723000003"]}
+  end
+
+  defmodule StubOperatorPromptRefresh do
+    def enqueue_prompt_refresh(opts),
+      do: SystemsRuntime.get_env(:comma, :operator_prompt_refresh_stub_fn).(opts)
+  end
+
+  test "operator_prompt_refresh paginates, skips when disabled or repo absent, and surfaces errors" do
+    keys = [
+      {:comma, :operator_prompt_refresh_module},
+      {:comma, :operator_prompt_refresh_stub_fn},
+      {:comma, :enabled_subsystems},
+      {:comma_core, :cmft_control_bft_repo}
+    ]
+
+    orig = Enum.map(keys, fn {app, k} -> {app, k, SystemsRuntime.get_env(app, k)} end)
+
+    on_exit(fn ->
+      Enum.each(orig, fn
+        {app, k, nil} -> SystemsRuntime.delete_env(app, k)
+        {app, k, val} -> SystemsRuntime.put_env(app, k, val)
+      end)
+    end)
+
+    all_subsystems = [:bridge_for_teams, :comma_product, :salix]
+    SystemsRuntime.put_env(:comma, :operator_prompt_refresh_module, StubOperatorPromptRefresh)
+    SystemsRuntime.put_env(:comma, :enabled_subsystems, all_subsystems)
+
+    SystemsRuntime.put_env(:comma, :operator_prompt_refresh_stub_fn, fn
+      [after: nil] -> {:ok, %{enqueued: 2, next: "proj_2"}}
+      [after: "proj_2"] -> {:ok, %{enqueued: 1, next: nil}}
+    end)
+
+    cursor =
+      Base.encode64(Jason.encode!(%{"stage" => "operator_prompt_refresh", "source" => nil}))
+
+    assert %{"processed" => 2, "next_cursor" => next} = res1 = run_transfer_page(cursor)
+    refute Map.has_key?(res1, "cmft_protocol_activation_required")
+
+    assert %{"stage" => "operator_prompt_refresh", "source" => "proj_2"} =
+             decode_transfer_cursor(next)
+
+    assert run_transfer_page(next) == %{
+             "processed" => 1,
+             "next_cursor" => nil,
+             "cmft_protocol_activation_required" => true
+           }
+
+    SystemsRuntime.put_env(:comma, :operator_prompt_refresh_stub_fn, fn _ ->
+      {:error, :db_down}
+    end)
+
+    assert_raise RuntimeError, ~r/\{:operator_prompt_refresh, :db_down\}/, fn ->
+      Comma.Release.transfer_agent_configuration_page(cursor)
+    end
+
+    SystemsRuntime.put_env(:comma, :enabled_subsystems, [:comma_product, :salix])
+    assert %{"processed" => 0, "next_cursor" => nil} = run_transfer_page(cursor)
+
+    SystemsRuntime.put_env(:comma, :enabled_subsystems, all_subsystems)
+    SystemsRuntime.put_env(:comma_core, :cmft_control_bft_repo, :absent_bft_repo_for_refresh_test)
+    assert %{"processed" => 0, "next_cursor" => nil} = run_transfer_page(cursor)
+  end
+
+  defp run_transfer_page(cursor) do
+    output =
+      capture_io(fn -> assert :ok = Comma.Release.transfer_agent_configuration_page(cursor) end)
+
+    [_, body] = Regex.run(~r/COMMA_AGENT_TRANSFER_RESULT:(\{[^\n]+\})/, output)
+    Jason.decode!(body)
   end
 
   defp plan_step(id, phase) do

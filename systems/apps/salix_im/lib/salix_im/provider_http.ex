@@ -1052,11 +1052,9 @@ defmodule SalixIM.ProviderHTTP do
   end
 
   # Authentication and ClickHouse mirroring already happened before this point.
-  # Triage content callbacks stop here: the CH patrol owns ambient receipts, and
-  # it admits a bot root but no reply. Another app answering inside a thread this
-  # app already speaks in is that reply, so it continues the existing lane
-  # instead of ending as observation. Everything else stays observation-only,
-  # and goes to Slack group triage for a tenant on it.
+  # Another app answering inside a thread this app already speaks in continues
+  # the existing lane instead of ending as observation. Everything else stays
+  # observation-only and goes to `SalixIM.GroupTriage.Slack`.
   defp consume_slack_thread_event(connect, envelope) do
     TriageCallbackRouter.route_agent_thread_continuation(
       connect,

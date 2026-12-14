@@ -127,37 +127,86 @@ test "Send to collaboration: a failed send says why, never the server's code" {
   debug_assert(forward_failure("failed:network") == msg("collab_forward_failed") && forward_failure("failed:collaborations_unavailable") == msg("collab_forward_failed"), "anything else: try again")
 }
 
-test "Send to collaboration: the dialog says a 403's reason and lets another Task be picked" {
+test "Send to collaboration: the first Task is picked, Send sends it; a 403's reason is said and another Task can be picked" {
   let (m, fx, t) = task_with([agent_msg("m-fw", "Deploy started.")])
   open_send_to(m, "m-fw")
+  t.run_for(300.0)
+  // (ForwardToCollaborationDialog.test.tsx: what goes and what stays said before anything is picked; the list read)
+  debug_assert(shows(t, msg("collab_forward_privacy")) && t.query(view::Role::Status, label=msg("collab_forward_target_label")) is Some(_), "the privacy line and the list being read: \{joined(drawn_words(t))}")
   more_fed(m, comma_app_state::MoreFeed::Targets([
     comma_app_state::CollabTarget::{ group: "g2", task: "c1", workspace: "ws2", title: "Launch room", people: ["Kai"], members: 1 },
     comma_app_state::CollabTarget::{ group: "g3", task: "c2", workspace: "ws2", title: "Review room", people: ["Mia"], members: 1 },
   ]))
   t.run_for(300.0)
-  t.tap_text("Launch room")
-  t.run_for(200.0)
-  let keys : Array[String] = []
-  for e in fx {
-    match e {
-      comma_app_state::Effect::More(comma_app_state::MoreCmd::Forward(_, _, "m-fw", k)) => keys.push(k)
-      _ => ()
+  debug_assert(shows(t, "Deploy started.") && shows(t, msg("collab_forward_preview_label")), "what is sent: \{joined(drawn_words(t))}")
+  let sends = fn(g : String) -> Array[String] {
+    let keys : Array[String] = []
+    for e in fx {
+      match e {
+        comma_app_state::Effect::More(comma_app_state::MoreCmd::Forward(gg, _, "m-fw", k, true)) if gg == g => keys.push(k)
+        _ => ()
+      }
     }
+    keys
   }
-  debug_assert(keys.length() == 1, "sent on once")
-  more_fed(m, comma_app_state::MoreFeed::Change(keys[0], "failed:forbidden"))
+  debug_assert(sends("g2").length() == 0, "a pick alone sends nothing")
+  t.click(view::Role::Button, label=msg("collab_forward_send"))
   t.run_for(200.0)
+  debug_assert(sends("g2").length() == 1, "Send sends it into the first Task, its files with it")
+  more_fed(m, comma_app_state::MoreFeed::Change(sends("g2")[0], "failed:forbidden"))
+  t.run_for(300.0)
   debug_assert(shows(t, msg("collab_forward_failed_forbidden")) && !shows(t, "forbidden"), "the reason in words: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Dialog, label=msg("collab_forward_title")) is Some(_), "the dialog stays to pick another")
   t.tap_text("Review room")
   t.run_for(200.0)
-  let mut again = 0
+  t.click(view::Role::Button, label=msg("collab_forward_send"))
+  t.run_for(200.0)
+  debug_assert(sends("g3").length() == 1, "another Task picked after the failure")
+  more_fed(m, comma_app_state::MoreFeed::Change(sends("g3")[0], "sent"))
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("collab_forward_title")) is None && shows(t, msg("collab_forward_sent_toast", args=[("title", "Review room")])) && shows(t, msg("collab_forward_open")), "sent: the dialog closes, a toast says where with Open task: \{joined(drawn_words(t))}")
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "Send to collaboration: a read that failed says so with Try again; none to send to says why and asks nothing more" {
+  let (m, fx, t) = task_with([agent_msg("m-fw", "Deploy started.")])
+  open_send_to(m, "m-fw")
+  more_fed(m, comma_app_state::MoreFeed::TargetsFailed)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("collab_forward_load_failed")), "the failure said: \{joined(drawn_words(t))}")
+  let reads = fn() { let mut n = 0; for e in fx { if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::ForwardTargets("m-fw")) { n += 1 } }; n }
+  let before = reads()
+  t.click(view::Role::Button, label=msg("collab_forward_retry"))
+  t.run_for(200.0)
+  debug_assert(reads() == before + 1, "read again")
+  more_fed(m, comma_app_state::MoreFeed::Targets([]))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("collab_forward_empty_title")) && shows(t, msg("collab_forward_empty_body")) && !shows(t, msg("collab_forward_preview_label")), "nowhere to send it, and what it would carry not asked: \{joined(drawn_words(t))}")
+  debug_assert(t.get(view::Role::Button, label=msg("collab_forward_send")).disabled, "Send off")
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "Send to collaboration: an Agent's files go unless the box is cleared" {
+  let (m, fx, t) = task_with([agent_msg("m-fw", "The report.")])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([comma_app_state::ChatFile::{ message: "m-fw", index: 0, name: "report.pdf", mime: "application/pdf", kind: "file", path: "", size: 2048L, local: false, hosted: false }]))
+  open_send_to(m, "m-fw")
+  more_fed(m, comma_app_state::MoreFeed::Targets([comma_app_state::CollabTarget::{ group: "g2", task: "c1", workspace: "ws2", title: "Launch room", people: ["Kai"], members: 1 }]))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("collab_forward_files", args=[("count", "1")])) && shows(t, "report.pdf"), "the files' box with their names: \{joined(drawn_words(t))}")
+  t.click(view::Role::Checkbox, label=msg("collab_forward_files", args=[("count", "1")]))
+  t.run_for(150.0)
+  t.click(view::Role::Button, label=msg("collab_forward_send"))
+  t.run_for(200.0)
+  let mut without = 0
   for e in fx {
     match e {
-      comma_app_state::Effect::More(comma_app_state::MoreCmd::Forward("g3", "c2", "m-fw", _)) => again += 1
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Forward("g2", "c1", "m-fw", _, false)) => without += 1
       _ => ()
     }
   }
-  debug_assert(again == 1, "another Task picked after the failure")
+  debug_assert(without == 1, "sent without its files")
   reset_chat_dialogs()
   t.dispose()
 }

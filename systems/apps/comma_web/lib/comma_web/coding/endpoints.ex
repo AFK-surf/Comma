@@ -143,9 +143,29 @@ defmodule CommaWeb.Coding.Endpoints do
                |> put_present("account_id", account(body["account_id"])),
                %{requester_user_id: user["id"]}
              ) do
+        SalixIM.ModelMentionTask.tell_router_later(
+          group,
+          "coding-task:" <> user["id"] <> ":" <> request_id,
+          coding_router_context(created["conversation_id"], text, body["repo"]),
+          "coding_task"
+        )
+
         json(conn, 201, %{task_id: created["conversation_id"], group_id: group})
       end
     end)
+  end
+
+  defp coding_router_context(task_id, text, %{"owner" => owner, "name" => name})
+       when is_binary(owner) and owner != "" and is_binary(name) and name != "" do
+    "The person started a coding Task from the New task window, so you were not asked: " <>
+      "\"#{title(text)}\" (conversation #{task_id}) on #{owner}/#{name}. " <>
+      "It is in your Task list; their words were its first message. This is context only, not a request."
+  end
+
+  defp coding_router_context(task_id, text, _repo) do
+    "The person started a coding Task from the New task window, so you were not asked: " <>
+      "\"#{title(text)}\" (conversation #{task_id}). " <>
+      "It is in your Task list; their words were its first message. This is context only, not a request."
   end
 
   def show(conn, workspace_id, task) do

@@ -6,8 +6,8 @@
 //   .desktop file's MimeType); comma_app_state reads it (`parse_app_link`, the Electron app's grammar) and the model
 //   opens its place.
 // - The menu bar's (tray's) icon and the app's menus (`hostapi::menu_setup`): Open, Settings, Check for Updates, Quit;
-//   on the Mac also the menu bar's App, Edit and Window menus. Its items come back on the system channel
-//   (`{"menu": action}`). Settings' toggle keeps it or takes it off.
+//   on the Mac also the menu bar's App, File, Edit, View, Window and Help menus (application-menu.ts's). Its items come
+//   back on the system channel (`{"menu": action}`). Settings' toggle keeps it or takes it off.
 // - The global shortcut (`hostapi::hotkey_set`): brings the window to the front from any app.
 // - Notifications (`hostapi::notice_show`): each message the Router sends as it arrives while Comma is not in front
 //   (`NotifyRouter`; opened, the Router's chat in its workspace), and each task request that arrives (`RequestsArrived`;
@@ -334,6 +334,8 @@ pub struct Shell {
   mut quick : Option[QuickChat]
   pub mut point_ask : Option[PointAskHost]
   mut audio : Option[AudioHost]
+  // Settings › Voice's samples played on this Mac (voice_sample_host.pion; None where none plays them).
+  mut voice_sample : Option[VoiceSampleHost]
   // Desktop Router voice call audio host (voice_call_host.pion).
   voice_call : VoiceCallHost
   // The Mac apps (mac_apps_host.pion; macOS only says any).
@@ -383,34 +385,87 @@ pub struct Shell {
 }
 
 ///|
-/// The app's menus as `hostapi::menu_setup` takes them: on the Mac the menu bar's App, Edit and Window menus; with
-/// `icon`, the menu bar's (tray's) icon and its menu. Its words in the app's language. `open_keys`: Open Comma's global
-/// shortcut, shown on its row while the system holds it for Comma (status-tray.ts `shortcut(openCommaAccelerator)`;
-/// "" none).
-pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_chat~ : Bool = false, open_keys~ : String = "", router_keys~ : String = "", windows~ : Bool = false, product~ : String = "Comma") -> String {
+/// The app's menus as `hostapi::menu_setup` takes them: on the Mac the menu bar's App, File, Edit, View, Window and Help
+/// menus; with `icon`, the menu bar's (tray's) icon and its menu. Its words in the app's language. `open_keys`: Open
+/// Comma's global shortcut, shown on its row while the system holds it for Comma (status-tray.ts `shortcut(openCommaAccelerator)`;
+/// "" none). `shortcuts`: the app's shortcuts with this device's changes (`AppModel::shortcut_table`), shown on the
+/// menu bar's commands as application-menu.ts shows them (a chord as the item's keys, a sequence after its title).
+pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_chat~ : Bool = false, open_keys~ : String = "", shortcuts~ : Array[(comma_app_state::Shortcut, comma_app_state::Binding)] = [], windows~ : Bool = false, product~ : String = "Comma", enabled~ : Array[String] = []) -> String {
   let item = fn(title : String, what : String) { "{\"title\":" + quoted(title) + ",\"action\":" + quoted(what) + "}" }
-  let item_keys = fn(title : String, what : String, keys : String) {
-    if keys == "" {
-      item(title, what)
-    } else {
-      "{\"title\":" + quoted(title) + ",\"action\":" + quoted(what) + ",\"keys\":" + quoted(keys) + "}"
+  // (an application menu command (`app_menu_action`): greyed while it cannot be done now, as `enabled` says)
+  let command = fn(title : String, id : String) {
+    "{\"title\":" + quoted(title) + ",\"action\":" + quoted(app_menu_action(id)) + (if enabled.contains(id) { "" } else { ",\"enabled\":false" }) + "}"
+  }
+  let palette = fn(c : comma_app_state::MenuCommand) { command(comma_app::msg(c.title_key()), c.id()) }
+  // (a shortcut's command (application-menu.ts `command` over useAppProductShortcutListener's items): its title in the
+  // menu's words, a chord as its keys, a sequence's keys after its title ("Home    G → C"); greyed as `enabled` says)
+  let shortcut = fn(label : String, s : comma_app_state::Shortcut) {
+    let b = comma_app_state::binding_in(shortcuts, s)
+    let title = match b {
+      comma_app_state::Binding::Sequence(_, _) => app_menu_words(label) + "    " + comma_app_state::binding_caps(b, comma_app_state::Platform::MacOS).join(" → ")
+      _ => app_menu_words(label)
     }
+    let keys = menu_keys(b)
+    "{\"title\":" + quoted(title) + ",\"action\":" + quoted(app_menu_action(s.slug())) + (if keys == "" { "" } else { ",\"keys\":" + quoted(keys) }) + (if enabled.contains(s.slug()) { "" } else { ",\"enabled\":false" }) + "}"
   }
   let role = fn(title : String, r : String) { "{\"title\":" + quoted(title) + ",\"role\":" + quoted(r) + "}" }
   let sep = "{\"separator\":true}"
   let name = [("productName", "Comma")]
   let menus : Array[String] = []
   if mac {
-    menus.push("{\"title\":\"Comma\",\"items\":[" + role("About Comma", "about") + "," + sep + "," + item(comma_app::msg("electron_tray_settings"), "settings") + "," + item(comma_app::msg("electron_tray_check_updates"), "check_updates") + "," + sep + "," + item(comma_app::en_zh("Reset Comma…", "重置 Comma…"), "reset_app") + "," + sep + "," + role("Hide Comma", "hide") + "," + role("Hide Others", "hideOthers") + "," + role("Show All", "showAll") + "," + sep + "," + role(comma_app::msg("electron_tray_quit", args=name), "quit") + "]}")
+    // (the app's menu, application-menu.ts :157-174: About; Check for Updates; Settings… on its shortcut; Services; Hide,
+    // Hide Others, Show All; Quit. Nothing in it resets the app: that is Settings', asked first)
+    let settings = shortcut("Settings…", comma_app_state::Shortcut::GoSettings)
+    menus.push("{\"title\":\"Comma\",\"items\":[" + role("About Comma", "about") + "," + command(app_menu_words("Check for Updates…"), comma_app_state::MenuCommand::CheckUpdates.id()) + "," + sep + "," + settings + "," + sep + "," + role("Services", "services") + "," + sep + "," + role("Hide Comma", "hide") + "," + role("Hide Others", "hideOthers") + "," + role("Show All", "showAll") + "," + sep + "," + role(comma_app::msg("electron_tray_quit", args=name), "quit") + "]}")
+    // (File, application-menu.ts :175-197: New Task; the recorder's; Drive's; the Chat Sidebar's browser tabs; Close)
+    let file : Array[String] = [command(comma_app::msg("settings_new_task"), "new-task"), sep]
+    for c in [comma_app_state::MenuCommand::RecordStart, comma_app_state::MenuCommand::RecordPause, comma_app_state::MenuCommand::RecordResume, comma_app_state::MenuCommand::RecordStop, comma_app_state::MenuCommand::GoRecordingSettings] {
+      // (Pause and Resume each only where it can be used: Resume while paused, Pause otherwise)
+      if c == comma_app_state::MenuCommand::RecordResume && !enabled.contains(c.id()) {
+        continue
+      }
+      if c == comma_app_state::MenuCommand::RecordPause && enabled.contains(comma_app_state::MenuCommand::RecordResume.id()) {
+        continue
+      }
+      file.push(palette(c))
+    }
+    file.push(sep)
+    for c in [comma_app_state::MenuCommand::DriveUpload, comma_app_state::MenuCommand::DriveUploadFolder, comma_app_state::MenuCommand::DriveAddFolder, comma_app_state::MenuCommand::DriveDownload] {
+      file.push(palette(c))
+    }
+    file.push(sep)
+    file.push(palette(comma_app_state::MenuCommand::BrowserNewTab))
+    file.push(palette(comma_app_state::MenuCommand::BrowserCloseTab))
+    file.push(sep)
+    file.push(role("Close Window", "close"))
+    menus.push("{\"title\":\"File\",\"items\":[" + file.join(",") + "]}")
     menus.push("{\"title\":\"Edit\",\"items\":[" + role("Undo", "undo") + "," + role("Redo", "redo") + "," + sep + "," + role("Cut", "cut") + "," + role("Copy", "copy") + "," + role("Paste", "paste") + "," + role("Select All", "selectAll") + "]}")
-    menus.push("{\"title\":\"View\",\"items\":[" + item(comma_app::msg("settings_toggle_left_sidebar"), "toggle_left_sidebar") + "," + item(comma_app::msg("settings_toggle_right_sidebar"), "toggle_right_sidebar") + "," + sep + "," + item_keys(comma_app::msg("settings_toggle_comma_chat"), "toggle_comma_chat", router_keys) + "," + item(comma_app::msg("nav_inbox"), "notifications") + "]}")
-    menus.push("{\"title\":\"Window\",\"role\":\"window\",\"items\":[" + role("Minimize", "minimize") + "," + role("Zoom", "zoom") + "," + sep + "," + item(comma_app::en_zh("Open Preview in Window", "在窗口中打开预览"), "document_window") + "," + sep + "," + role("Bring All to Front", "front") + "]}")
+    // (View, application-menu.ts :199-223: the places and Search; Back and Forward; the sidebars and Open Comma. Its
+    // keys the window's first (`"role": "actions"`: the view takes them before the menu, so a key does its command once,
+    // in whichever window has it))
+    let view_items : Array[String] = []
+    for e in [("Home", comma_app_state::Shortcut::GoCommaAssistant), ("Inbox", comma_app_state::Shortcut::GoInbox), ("Drive", comma_app_state::Shortcut::GoDrive), ("Tasks", comma_app_state::Shortcut::GoTasks), ("Plugins", comma_app_state::Shortcut::GoPlugins)] {
+      view_items.push(shortcut(e.0, e.1))
+    }
+    view_items.push(command(app_menu_words("Routines"), comma_app_state::MenuCommand::GoRoutines.id()))
+    view_items.push(shortcut("Search Tasks…", comma_app_state::Shortcut::GoSearch))
+    view_items.push(sep)
+    view_items.push(shortcut("Back", comma_app_state::Shortcut::HistoryBack))
+    view_items.push(shortcut("Forward", comma_app_state::Shortcut::HistoryForward))
+    view_items.push(sep)
+    view_items.push(shortcut("Show Left Sidebar", comma_app_state::Shortcut::ToggleLeftSidebar))
+    view_items.push(shortcut("Show Right Sidebar", comma_app_state::Shortcut::ToggleRightSidebar))
+    view_items.push(shortcut("Open Comma", comma_app_state::Shortcut::ToggleCommaChat))
+    menus.push("{\"title\":" + quoted(app_menu_words("View")) + ",\"role\":\"actions\",\"items\":[" + view_items.join(",") + "]}")
+    menus.push("{\"title\":\"Window\",\"role\":\"window\",\"items\":[" + role("Minimize", "minimize") + "," + role("Zoom", "zoom") + "," + sep + "," + item(comma_app::msg("desktop_menu_open_preview_window"), "document_window") + "," + sep + "," + role("Bring All to Front", "front") + "]}")
+    // (Help, application-menu.ts :242: Keyboard Shortcuts)
+    menus.push("{\"title\":\"Help\",\"items\":[" + palette(comma_app_state::MenuCommand::GoShortcuts) + "]}")
   }
   if icon {
     // (status-tray.ts :360-450, as far as the host's menu says it: Open and Quick Chat; the In progress Tasks, newest
     // first, and More tasks; Settings; Check for Updates; Quit. Not yet: the In progress title, the usage and the
     // version, rows that cannot be chosen, which the host's menu does not draw)
-    let open = "{\"title\":" + quoted(comma_app::msg("electron_tray_open", args=name)) + ",\"role\":\"show\"" + (if open_keys == "" { "" } else { ",\"keys\":" + quoted(open_keys) }) + "}"
+    let open = "{\"title\":" + quoted(comma_app::msg("electron_tray_open", args=name)) + ",\"role\":\"show\"" + (if open_keys == "" { "" } else { ",\"keys\":" + quoted(accel_menu_keys(open_keys, mac)) }) + "}"
     let rows : Array[String] = [open]
     if quick_chat {
       rows.push(item(comma_app::msg("electron_tray_quick_chat"), "quick_chat"))
@@ -443,6 +498,122 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
 }
 
 ///|
+/// The menu bar's action of an application menu command (its id, `MenuCommand::id`, or `new-task`): `Shell::menu` hands
+/// it to the model (`AppAction::AppMenu`).
+pub fn app_menu_action(id : String) -> String {
+  "menu:" + id
+}
+
+///|
+/// A menu bar word as application-menu.ts says it (its `translations`, by the app's language): the menu's own words,
+/// not the pages' messages.
+pub fn app_menu_words(label : String) -> String {
+  if comma_app::locale() != comma_i18n::Locale::ZhCn {
+    return label
+  }
+  match label {
+    "File" => "文件"
+    "View" => "显示"
+    "Window" => "窗口"
+    "Settings…" => "设置…"
+    "Home" => "首页"
+    "Inbox" => "收件箱"
+    "Tasks" => "任务"
+    "Plugins" => "插件"
+    "Search Tasks…" => "搜索任务…"
+    "Back" => "后退"
+    "Forward" => "前进"
+    "Show Left Sidebar" => "显示左侧栏"
+    "Show Right Sidebar" => "显示右侧栏"
+    "Open Comma" => "打开 Comma"
+    "Show Comma" => "显示 Comma"
+    "Check for Updates…" => "检查更新…"
+    _ => label
+  }
+}
+
+///|
+/// A binding as the menu bar's keys (`hostapi::menu_setup`'s "Mod+Shift+J": `Mod` the primary modifier, then `Ctrl`,
+/// `Alt`, `Shift`, then the key): "" for a sequence or none, which no menu key can say.
+pub fn menu_keys(b : comma_app_state::Binding) -> String {
+  match b {
+    comma_app_state::Binding::Chord(k) => {
+      let parts : Array[String] = []
+      if k.meta { parts.push("Mod") }
+      if k.control { parts.push("Ctrl") }
+      if k.alt { parts.push("Alt") }
+      if k.shift { parts.push("Shift") }
+      parts.push(menu_key_name(k.code))
+      parts.join("+")
+    }
+    _ => ""
+  }
+}
+
+// (a key code as the menu bar's keys name it: a letter or digit itself, the arrows, Space, Escape and Enter by name,
+// `+` as Plus (it joins the parts), a punctuation key its character)
+fn menu_key_name(code : String) -> String {
+  match code {
+    "ArrowUp" => "Up"
+    "ArrowDown" => "Down"
+    "ArrowLeft" => "Left"
+    "ArrowRight" => "Right"
+    "Space" => "Space"
+    "Escape" => "Escape"
+    "Enter" => "Enter"
+    "Equal" => "="
+    "Minus" => "-"
+    "Period" => "."
+    "Slash" => "/"
+    "Backslash" => "\\"
+    "Semicolon" => ";"
+    "Quote" => "'"
+    "Backquote" => "`"
+    _ => comma_app_state::code_cap(code)
+  }
+}
+
+///|
+/// An accelerator kept in the preferences ("Alt+Cmd+Space", "CmdOrCtrl+Shift+K") as the menu bar's keys: on the Mac
+/// its ⌘ as `Mod`, `Control` as `Ctrl`, `Option` as `Alt` (`hostapi::menu_setup` reads no other names: "Cmd+J" would
+/// show J alone).
+pub fn accel_menu_keys(accel : String, mac : Bool) -> String {
+  let out : Array[String] = []
+  for p in accel.split("+") {
+    let x = p.to_string()
+    let l = ascii_lower(x)
+    out.push(
+      if l == "cmd" || l == "command" || l == "meta" || l == "super" || l == "cmdorctrl" || l == "commandorcontrol" {
+        if mac || l == "cmdorctrl" || l == "commandorcontrol" { "Mod" } else { x }
+      } else if l == "control" || l == "ctrl" {
+        "Ctrl"
+      } else if l == "option" || l == "alt" {
+        "Alt"
+      } else {
+        x
+      },
+    )
+  }
+  out.join("+")
+}
+
+///|
+/// The application menu's commands enabled now, by id (application-menu.ts `enabled`): the shortcuts' as the signed-in
+/// shell enables them (`AppModel::menu_shortcuts`), and the palette's as their owners enable them (`palette_menus`).
+pub fn app_menu_enabled(m : comma_app_state::AppModel) -> Array[String] {
+  let out : Array[String] = []
+  for s in m.menu_shortcuts() {
+    out.push(s.slug())
+  }
+  if m.route.get() != comma_app_state::Route::Login {
+    for c in m.palette_menus() {
+      out.push(c.id())
+    }
+  }
+  out
+}
+
+///|
 /// The keys the tray's Open Comma row shows (status-tray.ts `shortcut(openCommaAccelerator)`): Open Comma's global
 /// shortcut while the system holds it for Comma; none where it refused it (`openCommaShortcutStatus` `unavailable`) or
 /// none is kept.
@@ -466,7 +637,7 @@ fn window_to_front() -> Unit {
 pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv]) -> Shell {
   let voice_call = VoiceCallHost::new(bridge)
   let tray = TrayMenuHost::new()
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, point_ask: None, audio: None, voice_call, mac: None, nearby: None, notch: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, quitting: false, velo: None, velo_missing: false }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, quitting: false, velo: None, velo_missing: false }
   let m = bridge.model
   let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: prefs.in_menu_bar, launch_at_login_requires_approval: false }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
@@ -623,7 +794,7 @@ pub fn quitting_menus_json(icon : Bool, windows~ : Bool = false) -> String {
       "[]"
     }
   }
-  let words = comma_app::en_zh("Comma is quitting…", "Comma 正在退出…")
+  let words = comma_app::msg("desktop_quitting")
   // (one row, its action answered by nothing while quitting: `Shell::menu`)
   "[{\"title\":\"Comma\",\"role\":\"tray\",\"left\":\"event\",\"macos\":true,\"tooltip\":" + quoted(words) + ",\"items\":[{\"title\":" + quoted(words) + ",\"action\":\"quitting\"}]}]"
 }
@@ -667,6 +838,12 @@ fn Shell::tray_extras_now(self : Shell) -> comma_app::TrayMenuExtras {
     product_name: self.product,
     open_keys,
     point_to_ask_enabled: match self.point_ask { Some(pa) => pa.enabled(); None => false },
+    // (status-tray.ts `statusTrayPreferenceContent`: its keys only while the system holds them for Comma)
+    point_to_ask_hint: match self.point_ask {
+      Some(pa) if pa.enabled() && pa.shortcut_status() == "registered" =>
+        comma_app::tray_shortcut_display(pa.shortcut, m.platform)
+      _ => ""
+    },
     quick_chat_enabled: quick_on,
     quick_chat_hint: quick_hint,
     usage_refreshing: self.tray.usage.refreshing,
@@ -783,21 +960,27 @@ fn Shell::tray_action(self : Shell, act : comma_app::TrayMenuAction) -> Unit {
 ///|
 /// What the desktop adds once its parts are up: the desk (its windows, preferences, reset), Quick Chat, the
 /// microphone, and where Downloads is.
-pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? : AudioHost, mac? : MacAppsHost, downloads~ : String = "", sounds~ : String = "", is_macos~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
+pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? : AudioHost, mac? : MacAppsHost, voice_sample? : VoiceSampleHost, downloads~ : String = "", sounds~ : String = "", is_macos~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
   self.desk = Some(desk)
   self.mac = mac
+  self.voice_sample = voice_sample
   self.sounds = sounds
   self.quick = quick
   self.audio = audio
   self.downloads = downloads
   // (what this desktop can do, told to the pages: the reset is the desk's, the meeting recorder the microphone's, the
-  // application menu whose commands the palette offers the window's; on macOS, General's 4 macOS rows (P1-148))
-  let can : Array[String] = ["reset", comma_app_state::app_menu]
+  // application menu whose commands the palette offers the window's, sign-ins a browser finishes by coming back to this
+  // computer the core's; on macOS, General's 4 macOS rows (P1-148))
+  let can : Array[String] = ["reset", comma_app_state::app_menu, comma_app_state::loopback_sign_in]
   if audio is Some(_) {
     can.push("meeting")
   }
   if quick is Some(_) {
     can.push("quick_chat")
+  }
+  // (Settings › Voice's Preview where this computer plays the samples (voice_sample_host.pion))
+  if voice_sample is Some(_) {
+    can.push(comma_app_state::voice_preview_audio)
   }
   if is_macos {
     can.push("keep_awake_lid")
@@ -917,6 +1100,8 @@ pub fn router_banner_plan(ns : Array[comma_app_state::RouterNotice], allowed~ : 
 pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   let m = self.bridge.model
   root.reacts(fn() { (m.desktop.get().in_menu_bar, comma_app::locale(), m.pref_on("quickChatEnabled", true)) }, fn(_x : (Bool, comma_i18n::Locale, Bool)) { self.say_menus() }, at_start=false)
+  // (the shortcuts as this device changed them: the menu bar's keys with them)
+  root.reacts(fn() { m.pref(comma_app_state::shortcuts_pref, "") }, fn(_s : String) { self.say_menus() }, at_start=false)
   root.reacts(fn() { m.settings.get() is Some(_) }, fn(open : Bool) {
     if open {
       self.auto_launch_said()
@@ -929,6 +1114,8 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   }
   // (the menu's Tasks and the desk's items as they change; what keeps the computer awake)
   root.reacts(fn() { tray_tasks(m.tasks.get()) }, fn(_t : Array[TrayTask]) { self.say_menus() }, at_start=false)
+  // (File's and Help's commands greyed or not as their owners say: the recorder, Drive, the Chat Sidebar)
+  root.reacts(fn() { app_menu_enabled(m) }, fn(_e : Array[String]) { self.say_menus() }, at_start=false)
   match self.desk {
     Some(d) => {
       // (the icon as this device keeps it: read by the desk, or back to its default by a reset)
@@ -1006,20 +1193,8 @@ fn Shell::say_menus(self : Shell) -> Unit {
   let signed_in = signals::untracked(fn() { m.route.get() }) != comma_app_state::Route::Login
   let tasks = if signed_in { tray_tasks(signals::untracked(fn() { m.tasks.get() })) } else { [] }
   let open_keys = signals::untracked(fn() { tray_open_keys(m.pref("openCommaShortcutStatus", ""), m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)) })
-  let router_keys = match comma_app_state::binding_in(signals::untracked(fn() { m.shortcut_table() }), comma_app_state::Shortcut::ToggleCommaChat) {
-    comma_app_state::Binding::Chord(k) => {
-      let parts : Array[String] = []
-      if k.meta { parts.push("Cmd") }
-      if k.control { parts.push("Ctrl") }
-      if k.alt { parts.push("Alt") }
-      if k.shift { parts.push("Shift") }
-      parts.push(comma_app_state::code_cap(k.code))
-      parts.join("+")
-    }
-    _ => ""
-  }
   let qc_on = signals::untracked(fn() { m.pref_on("quickChatEnabled", true) })
-  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, quick_chat=self.quick is Some(_) && signed_in && qc_on, open_keys~, router_keys~, windows=desktop_os() == DesktopOs::Windows, product=self.product)
+  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, quick_chat=self.quick is Some(_) && signed_in && qc_on, open_keys~, shortcuts=signals::untracked(fn() { m.shortcut_table() }), windows=desktop_os() == DesktopOs::Windows, product=self.product, enabled=signals::untracked(fn() { app_menu_enabled(m) }))
   if json != self.menus_said {
     self.menus_said = json
     hostapi::menu_setup(json)
@@ -1031,6 +1206,12 @@ fn Shell::menu(self : Shell, action : String) -> Unit {
     return
   }
   let task = task_of_action(action)
+  // (an application menu command: the model runs it as the palette does, in the window brought to front)
+  if action.starts_with(app_menu_action("")) {
+    window_to_front()
+    self.bridge.act(comma_app_state::AppAction::AppMenu(action.slice(app_menu_action("").length(), action.length()).to_string()))
+    return
+  }
   if action == "quick_chat" {
     match self.quick {
       Some(q) => q.open()
@@ -1047,12 +1228,7 @@ fn Shell::menu(self : Shell, action : String) -> Unit {
   }
   match self.desk {
     Some(d) =>
-    if action == "reset_app" {
-      let _ = d.reset(done=fn() {
-        self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Comma was reset", "Comma 已重置"), "", comma_app_state::NoticeTone::NoticeDone)))
-      })
-      return
-    } else if action == "document_window" {
+    if action == "document_window" {
       match signals::untracked(fn() { self.bridge.model.drive.get() }).preview {
         Some(id) => { let _ = self.open_document_window(id) }
         None => ()
@@ -1066,21 +1242,9 @@ fn Shell::menu(self : Shell, action : String) -> Unit {
   } else if action == "more_tasks" {
     // (More tasks: the Tasks page, status-tray.ts `onOpenTasks`)
     self.bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
-  } else if action == "notifications" {
-    self.bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
   } else if action == "check_updates" {
     self.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
     comma_app::check_updates(self.bridge.model)
-  } else if action == "toggle_left_sidebar" {
-    self.bridge.act(comma_app_state::AppAction::ToggleLeftRail)
-  } else if action == "toggle_right_sidebar" {
-    self.bridge.act(comma_app_state::AppAction::ToggleRightSidebar)
-  } else if action == "toggle_comma_chat" {
-    if signals::untracked(fn() { self.bridge.model.floating_router_on() }) {
-      self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
-    } else {
-      self.bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-    }
   }
 }
 
@@ -1298,10 +1462,33 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
     }
     // (a sound: a sample in Settings › Notifications, or a request newly waiting)
     comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::PlaySound(name)) => self.play(name)
+    // (Settings › General › Notch's Preview on notch: the width shown once where the Notch really sits, `notch.preview`)
+    comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::PreviewNotch(side_width, title)) =>
+    match self.notch {
+      Some(nh) => nh.preview(side_width, title)
+      None => ()
+    }
+    // (Settings › Voice: a call voice's sample played, the one playing stopped)
+    comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoiceSamplePlay(content_type, audio)) =>
+      match self.voice_sample {
+        Some(v) => v.play(content_type, audio)
+        None => ()
+      }
+    comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoiceSampleStop) =>
+      match self.voice_sample {
+        Some(v) => v.stop()
+        None => ()
+      }
     // (Settings › Notifications: the system's settings of Comma's notifications, read again on the way back)
     comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::OpenNotificationSettings) => {
       let _ = hostapi::notice_settings()
       self.notice_permission_said()
+    }
+    // (Settings › Proactive suggestions: what only this Mac's suggestions can do)
+    comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::Proactivity(cmd)) =>
+    match self.proactivity {
+      Some(ph) => ph.settings_cmd(cmd, self.bridge, self.desk)
+      None => ()
     }
     // (P1-8: Onboarding Permissions — open real OS settings pane and re-read notifications permission; never fabricate grant)
     comma_app_state::Effect::RequestHostPermission(id) => {
@@ -1511,15 +1698,14 @@ pub fn Shell::mount(self : Shell, slot : view::View, what : comma_app::WebSlot) 
       true
     }
     comma_app::WebSlot::DocumentSlot(id) => {
-      let pdf = match comma_app_state::find_file(signals::untracked(fn() { self.bridge.model.files.get() }), id) {
-        Some(f) => f.kind == comma_app_state::FileKind::KindPdf
+      let supported = match comma_app_state::find_file(signals::untracked(fn() { self.bridge.model.files.get() }), id) {
+        Some(f) => f.kind == comma_app_state::FileKind::KindPdf || comma_app_state::preview_as(f.name, mime=f.mime) == comma_app_state::PreviewAs::AsHtml
         None => false
       }
-      if !pdf {
+      if !supported {
         return false
       }
-      // (natively, page by page, as soon as the core has read its bytes; a host that draws no PDF falls back to the
-      // system's viewer in a web view: answer_documents)
+      // (natively, page by page for PDF, or offline sandboxed web view for HTML, as soon as the core has read its bytes)
       let _ = slot.box(fn(holder : view::View) {
         let _ = holder.fill()
         self.docs_native.push((id, holder))
@@ -1527,6 +1713,7 @@ pub fn Shell::mount(self : Shell, slot : view::View, what : comma_app::WebSlot) 
       self.answer_documents()
       true
     }
+    comma_app::WebSlot::HtmlPreviewSlot(id, bytes) => comma_host::mount_html_preview(slot, id, bytes)
     comma_app::WebSlot::MiniAppSlot(id) => self.mini.mount(slot, id)
   }
 }
@@ -1541,7 +1728,16 @@ fn Shell::answer_documents(self : Shell) -> Unit {
       continue
     }
     match self.bridge.document(id) {
-      Some(Ok((bytes, _media))) => {
+      Some(Ok((bytes, media))) => {
+        let (name, file_mime) = match comma_app_state::find_file(signals::untracked(fn() { self.bridge.model.files.get() }), id) {
+          Some(f) => (f.name, f.mime)
+          None => (id, "")
+        }
+        let effective_mime = if media != "" { media } else { file_mime }
+        if comma_app_state::preview_as(name, mime=effective_mime) == comma_app_state::PreviewAs::AsHtml {
+          comma_app::html_preview_panel(holder, id, name, bytes, fill=true)
+          continue
+        }
         let shown = comma_host::pdf_view(holder, bytes, ask=fn(a : comma_app::PdfAsk) { ask_about_pdf(self.bridge, id, a) })
         if shown.pages <= 0 {
           let _ = holder.box(fn(slot : view::View) {
@@ -1554,7 +1750,7 @@ fn Shell::answer_documents(self : Shell) -> Unit {
               let _ = ui::native(slot, page, corners=fn() { (comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg, comma_tokens::radius_lg) }).fill().fills_across(view::Live::Is(true))
             } else {
               page.close()
-              let _ = slot.words(view::Live::Is(comma_app::en_zh("This system cannot show PDF files", "此系统无法显示 PDF 文件")), look=view::words_plain)
+              let _ = slot.words(view::Live::Is(comma_app::msg("desktop_pdf_unsupported")), look=view::words_plain)
             }
           })
         }

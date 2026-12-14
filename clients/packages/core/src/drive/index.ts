@@ -592,6 +592,30 @@ export class DriveFiles {
         doing: true,
         run: (p) => this.#transfers.download(text(p, "file")),
       },
+      "drive.downloadBatch": {
+        doing: true,
+        run: (p) => {
+          const { files, baseFolderPath, rootFolderName } = (p ?? {}) as {
+            files?: unknown;
+            baseFolderPath?: unknown;
+            rootFolderName?: unknown;
+          };
+          if (
+            !Array.isArray(files) ||
+            files.length === 0 ||
+            files.length > 5000 ||
+            !files.every((id): id is string => typeof id === "string" && id !== "") ||
+            (baseFolderPath !== undefined && typeof baseFolderPath !== "string") ||
+            (rootFolderName !== undefined && typeof rootFolderName !== "string")
+          ) {
+            throw CoreError.invalid("files must be a non-empty list of file ids");
+          }
+          return this.#transfers.downloadBatch(files, {
+            baseFolderPath,
+            rootFolderName,
+          });
+        },
+      },
       "drive.upload": {
         doing: true,
         run: (p) => {

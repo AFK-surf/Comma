@@ -11,7 +11,7 @@ import {
 import { CommaLogoAnimation } from "./comma-mascot";
 import { MarkdownStream } from "./markdown-stream";
 import { ScrollArea } from "./scroll-area";
-import { Button } from "./Button";
+import { Button, CloseButton } from "./Button";
 import { Tooltip } from "./tooltip";
 import {
   ArrowUpRightIcon,
@@ -21,7 +21,6 @@ import {
   CopyIcon,
   LockIcon,
   WindowAppIcon,
-  XIcon,
 } from "./icons";
 import { brandMarks, isBrandKey, type BrandKey } from "./icons/brandMarks";
 import {
@@ -785,7 +784,7 @@ export function PointToAskPanel(
       className={cx(
         compact
           ? "pointer-events-auto flex w-full max-w-[420px] flex-col gap-1.5"
-          : "shrink-0"
+          : "shrink-0 px-4"
       )}
       onPointerEnter={() => (
         (pointerInsideRef.current = true),
@@ -851,24 +850,16 @@ export function PointToAskPanel(
         <div className="flex w-full flex-col">
           <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-secondary px-4">
             <Badge {...p} summary={p.summary || m.point_to_ask_window()} />
-            <Button
-              iconOnly
-              className="size-7"
-              size="xs"
-              hierarchy="tertiary-gray"
-              aria-label={m.common_close()}
-              iconLeading={<XIcon />}
-              onPress={p.onClose}
-            />
+            <CloseButton aria-label={m.common_close()} onPress={p.onClose} size="lg" />
           </div>
-          <div className="flex flex-col gap-3 px-4 py-3">
+          <div className="flex flex-col gap-3 py-3">
             {(p.messages.length > 0 || p.draftText || showThinking) && (
               <ScrollArea
                 ref={transcript}
                 edgeEffect="none"
                 scrollbarRevealSource="interaction"
                 viewportClassName="max-h-64"
-                contentClassName="comma-chat-thread min-h-0! justify-start! px-0! py-1! flex flex-col gap-3 text-sm leading-5 text-primary"
+                contentClassName="comma-chat-thread min-h-0! justify-start! px-4! py-1! flex flex-col gap-3 text-sm leading-5 text-primary"
                 onClick={(e) => openMarkdownLink(e, p.onOpenLink)}
               >
                 {p.messages.map((v) =>
@@ -936,7 +927,7 @@ export function PointToAskPanel(
               </ScrollArea>
             )}
             {notice || p.status === "error" ? (
-              <div className="flex items-start justify-between gap-3 rounded-xl bg-secondary px-3.5 py-2.5 text-sm leading-5 text-secondary dark:bg-tertiary">
+              <div className="mx-4 flex items-start justify-between gap-3 rounded-xl bg-secondary px-3.5 py-2.5 text-sm leading-5 text-secondary dark:bg-tertiary">
                 <span>{notice || m.chat_selection_reply_failed()}</span>
                 <Button
                   className="shrink-0"

@@ -1639,7 +1639,7 @@ pub fn install_nearby(bridge : comma_bridge::Bridge, desk : DeskHost, workers : 
       }
       for w in all {
         if w.id == ws {
-          return if w.kind == "team" { if w.org_name != "" { w.org_name } else if w.name != "" { w.name } else { comma_app::msg("workspace_personal_label") } } else if w.kind == "guest" { if w.name != "" { w.name } else { comma_app::msg("workspace_personal_label") } } else { comma_app::msg("workspace_personal_label") }
+          return comma_app::workspace_label(w)
         }
       }
       ""

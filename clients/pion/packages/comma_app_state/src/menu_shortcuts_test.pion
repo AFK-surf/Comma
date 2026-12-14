@@ -1,0 +1,14 @@
+// The application menu's shortcut commands (application-menu.ts over useAppProductShortcutListener's items): enabled
+// as the signed-in shell enables them, run as their keys run them, never run greyed.
+
+test "menu shortcuts: a guest's Session has no Search, New Task, right sidebar or floating Comma chat; chosen anyway, nothing runs" {
+  let m = AppModel::new(tasks=[])
+  let all = signals::untracked(fn() { m.menu_shortcuts() })
+  debug_assert(all.contains(Shortcut::GoSearch) && all.contains(Shortcut::NewTask) && all.contains(Shortcut::ToggleCommaChat) && !all.contains(Shortcut::HistoryBack) && !all.contains(Shortcut::Escape), "a member's")
+  m.more.guest_session.set(true)
+  let guest = signals::untracked(fn() { m.menu_shortcuts() })
+  debug_assert(!guest.contains(Shortcut::GoSearch) && !guest.contains(Shortcut::NewTask) && !guest.contains(Shortcut::ToggleRightSidebar) && !guest.contains(Shortcut::ToggleCommaChat) && guest.contains(Shortcut::GoInbox), "a guest's")
+  let _ = m.dispatch(AppAction::AppMenu("new-task"))
+  debug_assert(signals::untracked(fn() { m.new_task.get() }) == None, "New Task greyed, never run")
+  debug_assert(shortcut_of_slug("toggle-comma-chat") == Some(Shortcut::ToggleCommaChat) && shortcut_of_slug("escape") == None && shortcut_of_slug("reset") == None, "ids")
+}

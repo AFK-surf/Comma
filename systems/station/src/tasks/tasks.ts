@@ -1776,6 +1776,13 @@ export class Tasks implements ChatSurface {
       const forMsValues = slotStatuses.map((s) => s.for_ms);
       const for_ms = forMsValues.every((v): v is number => typeof v === "number") ? Math.min(...forMsValues) : null;
       const last_failure = slotStatuses.find((s) => typeof s.last_failure === "string" && s.last_failure !== "")?.last_failure ?? null;
+      const last_turn_outcome = slotStatuses.some((s) => s.last_turn_outcome === "failed")
+        ? "failed"
+        : slotStatuses.some((s) => s.last_turn_outcome === "aborted")
+          ? "aborted"
+          : slotStatuses.some((s) => s.last_turn_outcome === "completed")
+            ? "completed"
+            : null;
       const dirty = slotStatuses.some((s) => (s as Json).dirty === true);
       const unpushed = slotStatuses.some((s) => (s as Json).unpushed === true);
       const unmerged = slotStatuses.some((s) => (s as Json).unmerged === true);
@@ -1785,6 +1792,7 @@ export class Tasks implements ChatSurface {
         pending,
         for_ms,
         last_failure,
+        last_turn_outcome,
         dirty,
         unpushed,
         unmerged,
@@ -2072,10 +2080,12 @@ export class Tasks implements ChatSurface {
     const cannotStart = from?.cannotStart ? { cannot_start: { error: from.cannotStart } } : {};
     // The station's word that its Session's turn ended without a result: the host counts it by this.
     const turnFailed = from?.turnFailed ? { turn_failed: from.turnFailed } : {};
+    // The station's own notice (e.g. stopped turn/wait or checkout failure), never a Worker reply.
+    const stationNotice = from?.stationNotice ? { station_notice: from.stationNotice } : {};
     const isOnlyMilestones = message.trim() === "" && files.length === 0 && Array.isArray(milestones) && milestones.length > 0;
     const answeredThrough = !isOnlyMilestones && row ? this.hub.store.lastDeliveredSeq(row.id, session) : null;
     const request = {
-      method: POST, task: where.task, session, text: message, key: randomUUID(), declared: from?.declared ?? null, ...(milestones ? { milestones } : {}), ...cannotStart, ...turnFailed,
+      method: POST, task: where.task, session, text: message, key: randomUUID(), declared: from?.declared ?? null, ...(milestones ? { milestones } : {}), ...cannotStart, ...turnFailed, ...stationNotice,
       ...(answeredThrough !== null ? { answered_through_seq: answeredThrough } : {}),
       ...(files.length > 0 ? { files: files.map((f, index) => ({ index, name: f.name, size: f.size })) } : {}),
     };

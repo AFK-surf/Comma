@@ -3441,4 +3441,29 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     await emit(8, "Note 8", "PRD: local writing draft flow #8");
     expect(t.fake.called("anchorTrigger")).toHaveLength(7);
   });
+
+  it("clears primaryActionLabel on terminal apply failures and keeps it on transient failures", async () => {
+    for (const [errorCode, expectedLabel] of [
+      ["source_revoked", ""],
+      ["source_closed", ""],
+      ["network", "Create Task"],
+      ["permission_unverifiable", "Create Task"],
+    ] as const) {
+      const t = lanes();
+      t.fake.queue(
+        "anchorTrigger",
+        triggered({ proposal: proposal({ key: `t-${errorCode}` }) })
+      );
+      await t.leave(ISSUE);
+      t.fake.queue("applyTask", refused(409, errorCode));
+      await t.service.onProposalAction({
+        type: "proposalAction",
+        action: "apply",
+        itemId: `t-${errorCode}#0`,
+      });
+      const shown = t.slot()?.items.find((item) => item.mailKey === `t-${errorCode}`);
+      expect(shown?.state).toBe("failed");
+      expect(shown?.primaryActionLabel).toBe(expectedLabel);
+    }
+  });
 });

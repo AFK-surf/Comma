@@ -1,7 +1,7 @@
 defmodule SalixStore.CasRecord do
   @moduledoc "Small JSON-record CAS primitive for domain owners."
 
-  alias SalixStore.{S3, TriageRecordStore}
+  alias SalixStore.S3
   @attempts 8
 
   def get(key, invalid \\ :invalid_record, opts \\ []) do
@@ -32,57 +32,6 @@ defmodule SalixStore.CasRecord do
   end
 
   def get_bounded(_key, _max_bytes, invalid), do: {:error, invalid, 0}
-
-  @doc """
-  Reads several Triage records in one call for callers that then consume them
-  with `from_prefetch/3`. Returns an empty map when the backend cannot batch or
-  the read fails, so every record falls back to `get_bounded/3`.
-  """
-  def prefetch_bounded([], _max_total_bytes), do: %{}
-
-  def prefetch_bounded(keys, max_total_bytes) when is_list(keys) do
-    if Enum.all?(keys, &TriageRecordStore.owned?/1) do
-      case TriageRecordStore.get_bounded_many(keys, max_total_bytes) do
-        {:ok, results} -> results
-        _unsupported_or_failed -> %{}
-      end
-    else
-      %{}
-    end
-  end
-
-  @doc """
-  The `get_bounded/3` result for `key` with `max_bytes`, taken from a
-  `prefetch_bounded/2` map that was read with a total of at least `max_bytes`.
-  A key the prefetch did not return is read now.
-  """
-  def from_prefetch(prefetched, key, max_bytes, invalid \\ :invalid_record)
-
-  def from_prefetch(prefetched, key, max_bytes, invalid)
-      when is_integer(max_bytes) and max_bytes > 0 do
-    case Map.fetch(prefetched, key) do
-      {:ok, {:ok, %{body: body, size: size}}} when size <= max_bytes ->
-        case Jason.decode(body) do
-          {:ok, value} when is_map(value) -> {:ok, value, size}
-          _invalid -> {:error, invalid, size}
-        end
-
-      {:ok, {:ok, _too_large_for_remaining}} ->
-        {:error, :too_large, max_bytes}
-
-      {:ok, {:error, :too_large}} ->
-        {:error, :too_large, max_bytes}
-
-      {:ok, {:error, reason}} ->
-        {:error, reason, 0}
-
-      :error ->
-        get_bounded(key, max_bytes, invalid)
-    end
-  end
-
-  def from_prefetch(_prefetched, key, max_bytes, invalid),
-    do: get_bounded(key, max_bytes, invalid)
 
   def create(key, value, opts \\ []) when is_map(value) do
     with :ok <- validate(value, opts[:validate]) do
@@ -207,7 +156,5 @@ defmodule SalixStore.CasRecord do
   defp guard(nil), do: :ok
   defp guard(fun) when is_function(fun, 0), do: fun.()
 
-  defp store(key) do
-    if TriageRecordStore.owned?(key), do: TriageRecordStore, else: S3
-  end
+  defp store(_key), do: S3
 end

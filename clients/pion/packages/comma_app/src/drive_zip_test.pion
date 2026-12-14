@@ -1,0 +1,38 @@
+// Download all in the browser as one archive (drive/zip.ts): the folder tree's paths, UTF-8 names, a path given twice
+// numbered, each file whole, and the same bytes each time.
+
+import "ooxml_zip"
+
+test "drive zip: the tree's paths in order, UTF-8 names flagged, a path given twice numbered, each file read back whole" {
+  let entries = [("Family/a.png", "AAAA".to_bytes()), ("Family/sub/deep/b.txt", "bee".to_bytes()), ("Family/报告/季度.pdf", "pdf".to_bytes()), ("Family/a.png", "second".to_bytes()), ("Family/README", "r1".to_bytes()), ("Family/README", "r2".to_bytes())]
+  let zip = match drive_zip(entries) {
+    Some(z) => z
+    None => {
+      debug_assert(false, "made")
+      return
+    }
+  }
+  let r = match ooxml_zip::ZipReader::open(zip) {
+    Ok(r) => r
+    Err(_) => {
+      debug_assert(false, "a zip a reader opens")
+      return
+    }
+  }
+  let names : Array[String] = []
+  for e in r.entries() {
+    names.push(e.name)
+  }
+  debug_assert(names == ["Family/a.png", "Family/sub/deep/b.txt", "Family/报告/季度.pdf", "Family/a (1).png", "Family/README", "Family/README (1)"], "the paths: \{names.join(", ")}")
+  let flags = r.entries()[2].flags
+  debug_assert((flags & 0x0800U) != 0U, "a UTF-8 name says so")
+  debug_assert(r.entries()[0].method == 0U, "stored whole")
+  match r.read_entry(3) {
+    Ok(b) => debug_assert(b.to_string() == "second", "the second file of one path kept")
+    Err(_) => debug_assert(false, "read back")
+  }
+  match drive_zip(entries) {
+    Some(again) => debug_assert(again == zip, "the same files, the same bytes")
+    None => debug_assert(false, "made again")
+  }
+}

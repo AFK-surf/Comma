@@ -233,6 +233,7 @@ describe("client CI CLI", () => {
       ".github/workflows/ios-testflight.yml",
       ".github/workflows/client-checks.yml",
       ".github/actions/setup-apple-build/action.yml",
+      ".github/scripts/lanes.sh",
     ];
     for (const input of inputs) {
       expect(appleCiChanged([input])).toBe(true);
@@ -314,6 +315,7 @@ describe("client CI CLI", () => {
       ".github/scripts/public_mirror.py",
       ".github/actions/setup-pinned-node/action.yml",
       ".github/actions/setup-android/action.yml",
+      ".github/scripts/lanes.sh",
       "package.json",
       "pnpm-lock.yaml",
     ])

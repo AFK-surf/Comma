@@ -549,6 +549,32 @@ defmodule CommaWeb.CollaborationDocImportTest do
 
   # The person's own sign-in in their own Team Workspace's Group, made with
   # the organization's app unless told otherwise.
+  test "CollaborationDocImports.Credentials.token resolves <provider>-member carrying IM send scopes via resolve_internal" do
+    %{member: member} = team_task!("im-send-scopes")
+    %Workspace{salix_tenant_id: tenant} = Repo.get!(Workspace, member.workspace["id"])
+
+    for provider <- ~w(feishu lark) do
+      sign_in!(member, provider,
+        token: "u-collab-#{provider}",
+        scopes: [
+          "im:chat:readonly",
+          "im:message",
+          "im:message.send_as_user",
+          "docx:document:readonly"
+        ]
+      )
+
+      assert {:ok, token} =
+               CommaWeb.CollaborationDocImports.Credentials.token(
+                 provider,
+                 %{"salix_tenant_id" => tenant, "salix_group_id" => member.group_id},
+                 member.user["id"]
+               )
+
+      assert token == "u-collab-#{provider}"
+    end
+  end
+
   defp sign_in!(person, provider, opts \\ []) do
     %Workspace{salix_tenant_id: tenant} = Repo.get!(Workspace, person.workspace["id"])
     connection_id = "conn-doc-#{unique()}"
@@ -565,7 +591,7 @@ defmodule CommaWeb.CollaborationDocImportTest do
         "comma_member" => %{"user_id" => owner, "workspace_id" => person.workspace["id"]},
         "provider_account_id" => "ou_" <> owner,
         "status" => Keyword.get(opts, :status, "active"),
-        "scopes" => []
+        "scopes" => Keyword.get(opts, :scopes, [])
       })
 
     {:ok, _binding, _previous} =

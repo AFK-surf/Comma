@@ -1,9 +1,8 @@
 defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
   @moduledoc """
   Group chat triage pages for `DashboardAPIController`: Overview (each
-  Swarm's Feishu, Lark and Telegram connects, their monitoring switch and
+  Swarm's Slack, Feishu, Lark and Telegram connects, their monitoring switch and
   watched group chats) and Timeline (settled batches and their audited message text).
-  Slack triage is `BridgeForTeamsWeb.DashboardTriage`.
 
   The controller admits owners and admins only. A request reads the org's
   Router roster (`BridgeForTeams.Triage.router_agents/1`), checks the
@@ -23,7 +22,7 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
 
   # ---- Overview ----
 
-  @doc "Every Router Agent with its Feishu, Lark and Telegram connects."
+  @doc "Every Router Agent with its Slack, Feishu, Lark and Telegram connects."
   def overview(org) do
     case safely(fn -> Triage.router_agents(org) end) do
       {:ok, agents} ->
@@ -63,9 +62,6 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
   defp router?(agent, {:ok, %{router_agent_id: router}}), do: router == agent.salix_agent_id
   defp router?(_agent, _unavailable), do: true
 
-  defp slack_group_triage({:ok, %{slack_group_triage: on?}}) when is_boolean(on?), do: on?
-  defp slack_group_triage(_unread), do: nil
-
   defp public_agent(agent, result) do
     {state, sources} =
       case result do
@@ -78,9 +74,6 @@ defmodule BridgeForTeamsWeb.DashboardLarkSuiteTriage do
       "name" => agent_name(agent),
       "project_name" => agent.project_name,
       "state" => state,
-      # Whether the tenant is on Slack group triage (its Slack sources are
-      # here, the older Slack triage is off for it); `nil` when unread.
-      "slack_group_triage" => slack_group_triage(result),
       "sources" =>
         sources
         |> Enum.sort_by(&{&1.provider, &1.app_name || "", &1.connect_id})

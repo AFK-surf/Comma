@@ -3391,7 +3391,7 @@ defmodule SalixAgent.AccountPool do
 
           credential = %{"provider" => provider, "credentials" => credentials}
 
-          received = SystemsRuntime.Atomics.new(3, [])
+          received = SystemsRuntime.Atomics.new(4, [])
 
           transport = fn url, opts ->
             path = URI.parse(url).path
@@ -3405,7 +3405,8 @@ defmodule SalixAgent.AccountPool do
                 on_received.()
               end,
               fn -> SystemsRuntime.Atomics.put(received, 2, 1) end,
-              fn -> SystemsRuntime.Atomics.put(received, 3, 1) end
+              fn -> SystemsRuntime.Atomics.put(received, 3, 1) end,
+              fn -> SystemsRuntime.Atomics.put(received, 4, 1) end
             )
           end
 
@@ -3432,11 +3433,19 @@ defmodule SalixAgent.AccountPool do
               # A worker that refused before running says nothing of the account,
               # nor does a failure of this node's worker (`worker_down`,
               # `worker_unavailable`, `worker_busy`), even after a partial stream.
+              # A stream that the upstream interrupted after it began is
+              # not an account limit. With no other ready account, a cooldown
+              # would only block the retry of the same request.
               rejected = SystemsRuntime.Atomics.get(received, 2) == 1
               local = SystemsRuntime.Atomics.get(received, 3) == 1
 
-              unless rejected or local or recover_auth? or status in [400, 403, 404],
-                do: cool_down(tenant, record)
+              sole_interrupted =
+                rest == [] and SystemsRuntime.Atomics.get(received, 4) == 1 and
+                  attempts.refill.(attempts.tried) == []
+
+              unless rejected or local or sole_interrupted or recover_auth? or
+                       status in [400, 403, 404],
+                     do: cool_down(tenant, record)
 
               # A 403 for every model means the account itself is refused;
               # each one is logged against the account so that shows.

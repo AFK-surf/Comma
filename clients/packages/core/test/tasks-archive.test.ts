@@ -363,3 +363,90 @@ describe("a member's other changes to a Task", () => {
     await restarted.close();
   });
 });
+
+describe("setting a Task status (tasks.setStatus)", () => {
+  const statusUrl = "/v1/comma/groups/g/conversations/t1/status";
+
+  it("stages the new status immediately, commits on success, and records summary + reconciles", async () => {
+    const t = setup();
+    t.api.on("GET", list, { data: [task("t1", { status: "active", updated_at: 1 })] });
+    const tasks = t.watch<ProductInboxListResult>({ topic: "tasks", workspace: "wsp" });
+    await t.time.pass(100);
+    expect(statusOf(tasks())).toBe("active");
+
+    t.api.on("POST", statusUrl, task("t1", { status: "cancelled", updated_at: 2 }));
+    const release = t.api.hold("POST", statusUrl);
+    let settled = false;
+    const callPromise = t.client
+      .call("tasks.setStatus", {
+        group: "g",
+        conversation: "t1",
+        status: "cancelled",
+        version: 1,
+      })
+      .then((res) => {
+        settled = true;
+        return res;
+      });
+    await t.time.pass(100);
+    expect(statusOf(tasks())).toBe("cancelled");
+    expect(settled).toBe(false);
+    // Concurrent call for the same task is ignored and returns false.
+    expect(
+      await t.client.call("tasks.setStatus", {
+        group: "g",
+        conversation: "t1",
+        status: "cancelled",
+        version: 1,
+      })
+    ).toBe(false);
+
+    t.api.on("GET", "/v1/comma/groups/g/task-summaries", {
+      data: [task("t1", { status: "cancelled", updated_at: 2 })],
+    });
+    release();
+    await t.time.pass(100);
+    expect(await callPromise).toBe(true);
+    expect(statusOf(tasks())).toBe("cancelled");
+    expect(t.api.seen("POST", statusUrl)).toHaveLength(1);
+    expect(t.api.seen("POST", statusUrl)[0]!.body).toEqual({
+      status: "cancelled",
+      expected_updated_at: 1,
+    });
+    expect(t.api.seen("GET", "/v1/comma/groups/g/task-summaries")[0]!.path).toContain(
+      "ids=t1"
+    );
+  });
+
+  it("rolls back when refused and reconciles on 409 conflict", async () => {
+    const t = setup();
+    t.api.on("GET", list, { data: [task("t1", { status: "active", updated_at: 1 })] });
+    t.api.on("GET", "/v1/comma/groups/g/task-summaries", {
+      data: [task("t1", { status: "active", updated_at: 2 })],
+    });
+    const tasks = t.watch<ProductInboxListResult>({ topic: "tasks", workspace: "wsp" });
+    await t.time.pass(100);
+    expect(statusOf(tasks())).toBe("active");
+
+    t.api.on("POST", statusUrl, json(409, { error: "conversation_changed" }));
+    const release = t.api.hold("POST", statusUrl);
+    const done = t.client
+      .call("tasks.setStatus", {
+        group: "g",
+        conversation: "t1",
+        status: "cancelled",
+        version: 1,
+      })
+      .then(
+        () => null,
+        (error: { code: string }) => error.code
+      );
+    await t.time.pass(100);
+    expect(statusOf(tasks())).toBe("cancelled");
+    release();
+    await t.time.pass(100);
+    expect(await done).toBe("conversation_changed");
+    expect(statusOf(tasks())).toBe("active");
+    expect(t.api.seen("GET", "/v1/comma/groups/g/task-summaries")).toHaveLength(1);
+  });
+});

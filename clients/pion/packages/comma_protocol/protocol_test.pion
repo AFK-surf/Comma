@@ -229,3 +229,32 @@ test "web picture redirects resolve as a browser resolves them against the hop" 
   debug_assert(web_image_redirect(from, "http://cdn.example.net/e.png") == None, "never plain http")
   debug_assert(web_image_redirect(from, "javascript:alert(1)") == None, "no other scheme")
 }
+
+test "decode_station_profiles filters uninstalled runtimes from overview updates with startup-race guard" {
+  let filtered = json::parse(
+    "{\"profiles\":[{\"id\":\"p_codex\",\"name\":\"Codex\",\"runtime\":\"codex\"},{\"id\":\"p_multi\",\"name\":\"Multi\",\"runtime\":\"codex\",\"runtimes\":[\"codex\",\"claude\"]}],\"updates\":[{\"id\":\"station\",\"installed\":true},{\"id\":\"codex\",\"installed\":false},{\"id\":\"claude\",\"installed\":true}]}"
+  ).unwrap_or(json::Json::Null)
+  match decode_station_profiles(filtered, "$") {
+    Ok(ps) => {
+      debug_assert(ps.length() == 1, "codex-only profile dropped")
+      debug_assert(ps[0].id == "p_multi" && ps[0].runtimes == ["claude"], "multi runtime narrowed to claude")
+    }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+
+  let race = json::parse(
+    "{\"profiles\":[{\"id\":\"p_codex\",\"name\":\"Codex\",\"runtime\":\"codex\"}],\"updates\":[{\"id\":\"station\",\"installed\":false},{\"id\":\"codex\",\"installed\":false}]}"
+  ).unwrap_or(json::Json::Null)
+  match decode_station_profiles(race, "$") {
+    Ok(ps) => debug_assert(ps.length() == 1 && ps[0].id == "p_codex", "startup race does not filter")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+
+  let legacy = json::parse(
+    "{\"profiles\":[{\"id\":\"p_codex\",\"name\":\"Codex\",\"runtime\":\"codex\"}]}"
+  ).unwrap_or(json::Json::Null)
+  match decode_station_profiles(legacy, "$") {
+    Ok(ps) => debug_assert(ps.length() == 1 && ps[0].id == "p_codex", "missing updates stays unfiltered")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}

@@ -164,13 +164,13 @@ pub fn helper_named(name : String) -> Option[Helper] {
 /// What a person does to have it, in the app's language. The render thread's alone (it reads the locale).
 pub fn Helper::guide(self : Helper) -> String {
   match self {
-    Helper::Synch => comma_app::en_zh("Comes with Comma's package; reinstall Comma to restore it, or set COMMA_HELPER_SYNCH to its path.", "随 Comma 安装包提供，重新安装 Comma 即可恢复，或用 COMMA_HELPER_SYNCH 指向其路径。")
-    Helper::Nearby => comma_app::en_zh("Install Avahi (avahi-utils) to find Comma nearby.", "安装 Avahi（avahi-utils）以发现附近的 Comma。")
-    Helper::NotchHost | Helper::MacAppsHost => comma_app::en_zh("Comes with Comma's macOS package; reinstall Comma to restore it.", "随 Comma 的 macOS 安装包提供，重新安装 Comma 即可恢复。")
-    Helper::OpenDropKit => comma_app::en_zh("Comes with Comma's macOS package; reinstall Comma to restore it, or set COMMA_HELPER_OPENDROPKIT to its path.", "随 Comma 的 macOS 安装包提供，重新安装 Comma 即可恢复，或用 COMMA_HELPER_OPENDROPKIT 指向其路径。")
-    Helper::ComputerUse => comma_app::en_zh("Comes with Comma's Windows package (Cua Driver); reinstall Comma to restore it, or set COMMA_HELPER_COMPUTER_USE to its path.", "随 Comma 的 Windows 安装包（Cua Driver）提供，重新安装 Comma 即可恢复，或用 COMMA_HELPER_COMPUTER_USE 指向其路径。")
-    Helper::Blender => comma_app::en_zh("Install Blender from blender.org, or set COMMA_HELPER_BLENDER to its program.", "从 blender.org 安装 Blender，或用 COMMA_HELPER_BLENDER 指向其程序。")
-    Helper::ProactiveFileCardHost | Helper::ComputerUseDaemon => comma_app::en_zh("Comes with Comma's macOS package; reinstall Comma to restore it.", "随 Comma 的 macOS 安装包提供，重新安装 Comma 即可恢复。")
+    Helper::Synch => comma_app::msg("desktop_helper_hint_synch")
+    Helper::Nearby => comma_app::msg("desktop_helper_hint_nearby")
+    Helper::NotchHost | Helper::MacAppsHost => comma_app::msg("desktop_helper_hint_mac_package")
+    Helper::OpenDropKit => comma_app::msg("desktop_helper_hint_opendropkit")
+    Helper::ComputerUse => comma_app::msg("desktop_helper_hint_computer_use")
+    Helper::Blender => comma_app::msg("desktop_helper_hint_blender")
+    Helper::ProactiveFileCardHost | Helper::ComputerUseDaemon => comma_app::msg("desktop_helper_hint_mac_package")
   }
 }
 

@@ -17,6 +17,7 @@ fn Core::phase_is(self : Core, name : String) -> Bool {
 
 fn Core::next_epoch(self : Core) -> Int {
   self.epoch = self.epoch + 1
+  self.web_cookie_reconcile_in_flight = false
   self.epoch
 }
 
@@ -77,6 +78,7 @@ fn Core::publish_signed_in(self : Core, p : comma_protocol::SessionProjection) -
       },
     ),
   )
+  self.flush_pending_cft_link()
 }
 
 fn Core::publish_signed_out(self : Core, reason : comma_protocol::SignedOutReason) -> Unit {
@@ -174,9 +176,9 @@ fn Core::start_web_cookie_reconcile(
   self.attempt = None
   self.active_ref = None
   self.guest_handoff_in_flight = false
-  self.web_cookie_reconcile_in_flight = true
   self.publish_problem(code, op)
   let epoch = self.next_epoch()
+  self.web_cookie_reconcile_in_flight = true
   let _ = self.auth_request(
     "GET",
     comma_protocol::AUTH_SESSION_PATH,
@@ -375,6 +377,57 @@ fn Core::retry_session(self : Core) -> Unit {
   self.start_session()
 }
 
+// Passive Web Cookie session reconcile (focus, online, bfcache pageshow, or cross-tab broadcast):
+// probes GET /v1/comma/auth/session under the current epoch without flashing out of SignedIn or breaking on network jitter.
+fn Core::reconcile_web_session(self : Core) -> Unit {
+  if !self.is_web_cookie() {
+    return
+  }
+  if !(self.phase_is("signed_in") || self.phase_is("signed_out")) || self.web_cookie_reconcile_in_flight {
+    return
+  }
+  self.web_cookie_reconcile_in_flight = true
+  let _ = self.auth_request(
+    "GET",
+    comma_protocol::AUTH_SESSION_PATH,
+    None,
+    None,
+    Pending::WebReconcile(self.epoch),
+    expected_session=Some(comma_protocol::EXPECTED_SESSION_UNKNOWN),
+  )
+}
+
+fn Core::on_web_reconcile(self : Core, epoch : Int, r : HttpResult) -> Unit {
+  if epoch != self.epoch {
+    return
+  }
+  self.web_cookie_reconcile_in_flight = false
+  match auth_answer(r) {
+    Ok(v) =>
+      match comma_protocol::decode_session_projection(v, "$") {
+        Ok(p) if p.credential is None => {
+          self.reprobe_idx = 0
+          self.publish_signed_in(p)
+          if !p.guest {
+            self.redeem_guest_import()
+          }
+        }
+        _ => ()
+      }
+    Err(e) =>
+      if e.unauthorized {
+        if self.lease().is_some() {
+          self.active_ref = None
+          self.guest_handoff_in_flight = false
+          let _ = self.next_epoch()
+          self.publish_signed_out(comma_protocol::SignedOutReason::Unauthorized)
+          self.check_guest_availability()
+        }
+      }
+      // Non-401 network jitter / 5xx / offline: ignore silently, never disrupt SignedIn or gate_open.
+  }
+}
+
 // --- Signing in ----------------------------------------------------------------------------------------------------
 
 fn Core::retire_attempt(self : Core) -> Unit {
@@ -395,7 +448,7 @@ fn Core::start_attempt(self : Core, kind : AttemptKind) -> Option[Attempt] {
   if !(self.phase_is("signed_out") || self.phase_is("authenticating")) {
     return None
   }
-  if self.is_web_cookie() && (self.web_cookie_auth_in_flight > 0 || self.web_cookie_reconcile_in_flight) {
+  if self.is_web_cookie() && self.web_cookie_auth_in_flight > 0 {
     return None
   }
   self.retire_attempt()
@@ -823,11 +876,99 @@ fn Core::on_google_complete(self : Core, epoch : Int, answer : Result[json::Json
   }
 }
 
+///|
+/// Status of the latest Telegram Mini App sign-in (`CoreCmd::LoginTelegram`).
+pub fn Core::telegram_auth_status(self : Core) -> TelegramAuthStatus {
+  self.telegram_auth
+}
+
+fn Core::sign_in_with_telegram(self : Core, init_data : String, group_id : String) -> Unit {
+  self.retire_attempt()
+  self.active_ref = None
+  self.guest_handoff_in_flight = false
+  self.epoch = self.epoch + 1
+  let epoch = self.epoch
+  self.telegram_auth = TelegramAuthStatus::TelegramPending
+  self.publish_transient(comma_protocol::TransientPhase::Authenticating)
+  let body = comma_protocol::jobj([
+    ("init_data", json::Json::Str(init_data)),
+    ("group_id", json::Json::Str(group_id)),
+  ])
+  let _ = self.auth_request(
+    "POST",
+    "/v1/comma/auth/telegram-miniapp",
+    Some(body),
+    None,
+    Pending::TelegramLogin(epoch),
+    expected_session=Some(comma_protocol::EXPECTED_SESSION_UNKNOWN),
+  )
+}
+
+fn Core::on_telegram_login(self : Core, epoch : Int, r : HttpResult) -> Unit {
+  self.finish_web_cookie_auth_flight()
+  if epoch != self.epoch {
+    if self.is_web_cookie() {
+      let uncertain = match r {
+        HttpResult::Failed(_) => true
+        HttpResult::Answered(status, _, _) => status >= 200 && status < 300
+      }
+      self.reconcile_late_web_cookie_auth(uncertain)
+    }
+    return
+  }
+  match r {
+    HttpResult::Failed(_) => {
+      self.telegram_auth = TelegramAuthStatus::TelegramFailed
+      if self.is_web_cookie() {
+        self.start_web_cookie_reconcile(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Authenticate)
+      } else {
+        self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Authenticate)
+      }
+    }
+    HttpResult::Answered(status, _, body) => {
+      if status == 409 {
+        self.telegram_auth = TelegramAuthStatus::TelegramAccountMismatch
+        self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Authenticate)
+        return
+      }
+      if status >= 200 && status < 300 {
+        match json::parse(body.to_string()) {
+          Ok(v) =>
+            match comma_protocol::decode_session_projection(v, "$") {
+              Ok(p) => {
+                if self.is_web_cookie() && p.credential.is_some() {
+                  self.telegram_auth = TelegramAuthStatus::TelegramFailed
+                  self.start_web_cookie_reconcile(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Authenticate)
+                  return
+                }
+                self.telegram_auth = TelegramAuthStatus::TelegramSignedIn
+                self.publish_signed_in(p)
+                return
+              }
+              Err(_) => ()
+            }
+          Err(_) => ()
+        }
+        self.telegram_auth = TelegramAuthStatus::TelegramFailed
+        if self.is_web_cookie() {
+          self.start_web_cookie_reconcile(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Authenticate)
+        } else {
+          self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Authenticate)
+        }
+        return
+      }
+      self.telegram_auth = TelegramAuthStatus::TelegramFailed
+      self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Authenticate)
+    }
+  }
+}
+
 fn Core::cancel_sign_in(self : Core) -> Unit {
-  if self.attempt.is_none() {
+  if self.attempt.is_none() && self.telegram_auth == TelegramAuthStatus::TelegramNone {
     return
   }
   self.retire_attempt()
+  self.telegram_auth = TelegramAuthStatus::TelegramNone
   self.publish_signed_out(comma_protocol::SignedOutReason::NoSession)
 }
 

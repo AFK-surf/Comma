@@ -616,19 +616,42 @@ defmodule CommaWeb.OpenThreads do
   def due_for_tracking?(_thread, _now), do: true
 
   @doc false
-  def partition_verification(target_threads, github_settled_ids, read_result, judge_fun)
+  def partition_verification(target_threads, github_evidence, read_result, judge_fun)
       when is_list(target_threads) and is_function(judge_fun, 2) do
     tracked = Map.new(target_threads, &{&1.id, &1})
-    github_settled = MapSet.new(github_settled_ids)
+
+    github_map =
+      cond do
+        is_map(github_evidence) -> github_evidence
+        true -> %{}
+      end
 
     {read_ids, checked, slack_closed, slack_closures} =
       case read_result do
         {:ok, read} when is_map(read) ->
-          news = Map.reject(read, fn {_id, messages} -> messages == [] end)
-          {judged, closed} = judge_fun.(news, tracked)
+          github_trigger_ids =
+            for thread <- target_threads,
+                linked = Map.get(github_map, thread.id, []),
+                github_has_closed?(linked),
+                Map.has_key?(read, thread.id) or match?({nil, _}, split_key(thread.thread_key)),
+                into: MapSet.new(),
+                do: thread.id
+
+          news =
+            read
+            |> Enum.filter(fn {id, messages} ->
+              messages != [] or MapSet.member?(github_trigger_ids, id)
+            end)
+            |> Map.new()
+            |> then(fn map ->
+              Enum.reduce(github_trigger_ids, map, fn id, acc -> Map.put_new(acc, id, []) end)
+            end)
+
+          {judged, closed} =
+            if map_size(news) == 0, do: {[], []}, else: judge_fun.(news, tracked)
 
           checked =
-            for {id, messages} <- news,
+            for {id, [_ | _] = messages} <- news,
                 id in judged,
                 into: %{},
                 do: {id, List.last(messages)["ts"]}
@@ -651,10 +674,14 @@ defmodule CommaWeb.OpenThreads do
               end
             end
 
-          # Only advance tracked_at for threads with no new messages OR threads
+          # Only advance tracked_at for threads with no new messages/GitHub closure OR threads
           # the verification model actually judged; unjudged threads (LLM timeout/error)
           # stay due so the next refresh retries them instead of waiting 12h.
-          quiet_ids = for {id, []} <- read, do: id
+          quiet_ids =
+            for {id, []} <- read,
+                not MapSet.member?(github_trigger_ids, id),
+                do: id
+
           verified_ids = Enum.uniq(quiet_ids ++ judged)
 
           {verified_ids, checked, closed, closures}
@@ -663,13 +690,11 @@ defmodule CommaWeb.OpenThreads do
           {[], %{}, [], []}
       end
 
-    settled = MapSet.to_list(github_settled)
-
     %{
-      read_ids: Enum.uniq(read_ids ++ settled),
+      read_ids: read_ids,
       checked: checked,
-      closed_ids: Enum.uniq(slack_closed ++ settled),
-      closures: slack_closures ++ settled
+      closed_ids: slack_closed,
+      closures: slack_closures
     }
   end
 
@@ -679,24 +704,20 @@ defmodule CommaWeb.OpenThreads do
   defp verify_threads(workspace, profile, source, target_threads, opts) do
     timeout_ms = Keyword.get(opts, :timeout_ms, @timeout_ms)
 
-    github_settled =
+    github_evidence =
       target_threads
       |> RecommendationMemberRead.map(
-        fn thread -> {thread.id, github_closed?(workspace, profile, thread)} end,
+        fn thread -> {thread.id, github_linked_evidence(workspace, profile, thread)} end,
         4
       )
-      |> Enum.flat_map(fn
-        {id, true} -> [id]
-        _ -> []
-      end)
-
-    github_set = MapSet.new(github_settled)
+      |> Enum.reject(fn {_id, linked} -> linked == [] end)
+      |> Map.new()
 
     threads =
       Map.new(
         Enum.flat_map(target_threads, fn thread ->
-          case {MapSet.member?(github_set, thread.id), split_key(thread.thread_key)} do
-            {false, {channel, ts}} when is_binary(channel) ->
+          case split_key(thread.thread_key) do
+            {channel, ts} when is_binary(channel) ->
               [{thread.id, {channel, ts, thread.checked_ts || url_ts(thread.url) || ts}}]
 
             _ ->
@@ -717,12 +738,20 @@ defmodule CommaWeb.OpenThreads do
         )
       end
 
-    partition_verification(target_threads, github_settled, read_result, fn news, tracked ->
-      closed(workspace, news, tracked, timeout_ms)
+    partition_verification(target_threads, github_evidence, read_result, fn news, tracked ->
+      closed(workspace, news, tracked, github_evidence, timeout_ms)
     end)
   end
 
-  defp github_closed?(workspace, profile, thread) do
+  defp github_has_closed?(linked) when is_list(linked) do
+    Enum.any?(linked, fn item ->
+      is_map(item) and (item["merged"] == true or item["state"] == "closed")
+    end)
+  end
+
+  defp github_has_closed?(_other), do: false
+
+  defp github_linked_evidence(workspace, profile, thread) do
     text = Enum.join([thread.summary || "", thread.quote || ""], "\n")
 
     urls =
@@ -733,40 +762,53 @@ defmodule CommaWeb.OpenThreads do
       |> Enum.take(3)
 
     if urls == [] do
-      false
+      []
     else
-      linked =
-        CommaWeb.ProactiveEvidence.linked(
-          workspace,
-          profile.user_id,
-          profile.sources,
-          %{"url" => nil, "excerpt" => text}
-        )
-
-      length(linked) == length(urls) and
-        Enum.all?(linked, fn item ->
-          item["merged"] == true or item["state"] == "closed"
-        end)
+      workspace
+      |> CommaWeb.ProactiveEvidence.linked(
+        profile.user_id,
+        profile.sources,
+        %{"url" => nil, "excerpt" => text}
+      )
+      |> Enum.filter(&is_map/1)
+      |> Enum.map(fn item ->
+        item
+        |> Map.take(~w(url title state merged))
+        |> Map.reject(fn {_k, v} -> is_nil(v) or v == "" end)
+      end)
+      |> Enum.reject(&(&1 == %{}))
     end
   end
 
-  defp closed(_workspace, news, _tracked, _timeout_ms) when news == %{}, do: {[], []}
-
-  defp closed(workspace, news, tracked, timeout_ms) do
-    input = %{
+  @doc false
+  def build_verification_input(news, tracked, github_evidence \\ %{})
+      when is_map(news) and is_map(tracked) and is_map(github_evidence) do
+    %{
       "items" =>
         Enum.map(news, fn {id, messages} ->
           thread = tracked[id]
 
-          %{
+          base = %{
             "id" => id,
             "kind" => thread.kind,
             "summary" => thread.summary,
             "quote" => thread.quote,
             "messages" => Enum.map(messages, &Map.take(&1, ~w(from text)))
           }
+
+          case Map.get(github_evidence, id, []) do
+            [] -> base
+            linked -> Map.put(base, "linked", linked)
+          end
         end)
     }
+  end
+
+  defp closed(_workspace, news, _tracked, _github_evidence, _timeout_ms) when news == %{},
+    do: {[], []}
+
+  defp closed(workspace, news, tracked, github_evidence, timeout_ms) do
+    input = build_verification_input(news, tracked, github_evidence)
 
     with {:ok, model} <- RecommendationRuntime.model(workspace["router_agent_id"]),
          {:ok, %{"items" => items}} when is_list(items) <-

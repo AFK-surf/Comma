@@ -16,6 +16,9 @@ export type Request = {
   /// When the request came through a desktop computer's own mesh (`serveDeviceComma`), the connector instance host
   /// (`salix:<id>`) for the admitted Workspace so profiles, new sessions and chats stay isolated per Workspace.
   host?: string | null;
+  /// When true (Comma mesh clients via `serveComma` / `serveDeviceComma`), `GET /overview` filters profiles to
+  /// runtimes currently installed on this machine and syncs runtime `updates[].installed` to the same live probe.
+  runnableProfiles?: boolean;
 };
 
 export type Answer = {

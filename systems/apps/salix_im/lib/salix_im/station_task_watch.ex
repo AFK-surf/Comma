@@ -144,6 +144,13 @@ defmodule SalixIM.StationTaskWatch do
       as the same notification to its Router, which delivers it to nobody;
       no `task_status_pending` is checked for: the child Task goes into
       review when its sandbox's turn ends.
+    * A Task made from another person's Task Request
+      (`SalixIM.TaskRequestTask`) has a silent Router too. Its Worker result
+      is checked as above, without the Router's Session: once the station's
+      Session is done with it, the Task goes into review by itself
+      (`SalixIM.ConversationActor.child_result_ready/2`, fenced to the
+      Messages read). Each Router notification above, except a recoverable
+      stall (`cannot_start`, `vm_not_ready`), first fails the Task.
     * A failure inside this actor is logged and the check is made again; it
       never stops the Task's owner.
   """
@@ -159,6 +166,7 @@ defmodule SalixIM.StationTaskWatch do
     ConversationMessage,
     Conversations,
     TaskConversationInput,
+    TaskRequestTask,
     TaskWorkerWatch
   }
 
@@ -215,6 +223,16 @@ defmodule SalixIM.StationTaskWatch do
             # (`SalixIM.ChildTaskReport`): its stalls go to the parent Task's
             # Worker, and its silent Router is never asked for a status.
             report_to_parent?: false,
+            # A Task made from another person's Task Request
+            # (`SalixIM.TaskRequestTask`): its silent Router is never asked
+            # for a status; the Task goes into review by itself once the
+            # station's Session is done with a result, and fails when the
+            # Worker stops without one.
+            self_review?: false,
+            # The latest Message seq the current stop was judged on: such a
+            # Task fails only while it is still its latest
+            # (`SalixIM.TaskRequestTask.stopped/4`).
+            judged_tail: nil,
             run_started_at: nil,
             run_ended_seq: nil,
             # Where the Task runs (`:cloud_vm` or `:device`): from the Task
@@ -395,13 +413,14 @@ defmodule SalixIM.StationTaskWatch do
               do: conversation["created_by_agent_id"]
             ),
           report_to_parent?: SalixIM.ChildTaskReport.reports_to_parent?(conversation),
+          self_review?: Conversations.task_request_task?(conversation),
           run_started_at: conversation["run_started_at"],
           run_ended_seq: conversation["run_ended_seq"],
           place:
             device_place(get_in(conversation, ["runs_on", "device_id"]), state) || state.place
       }
       |> sync_pending_review(conversation)
-      |> observe()
+      |> observe(conversation)
     else
       _ -> unwatch(state)
     end
@@ -463,6 +482,7 @@ defmodule SalixIM.StationTaskWatch do
         delegator_agent_id: nil,
         loop_router_agent_id: nil,
         report_to_parent?: false,
+        self_review?: false,
         run_started_at: nil,
         run_ended_seq: nil,
         place: nil,
@@ -487,10 +507,62 @@ defmodule SalixIM.StationTaskWatch do
     state
     |> apply_to_pending(message, seq)
     |> apply_to_review(message, seq)
+    |> fail_on_interruption(message, seq)
   end
 
   # Without the record (an owner that notified with less), the Task is read.
   defp apply_message(state, _message), do: observe(state)
+
+  # Salix's notice that a sandbox failed, was lost, was refused for billing
+  # or could not start because billing did not answer
+  # (`SalixWeb.StationTasks.notice/6`), or a station's `task_turn_failed`:
+  # the station runs nothing more of the Task until someone writes in it. A
+  # Task made from a Task request has no Router to tell, so it fails
+  # (`SalixIM.TaskRequestTask.stopped/5`) while the interruption still matches.
+  # A remade sandbox or a notice of another kind changes nothing.
+  @terminal_interruptions ~w(sandbox_failed sandbox_lost billing billing_unavailable)
+
+  defp terminal_interruption?(message, state) do
+    if Map.get(state, :self_review?) == true do
+      TaskRequestTask.terminal_interruption_reason(message) != nil
+    else
+      sandbox_notice?(message) and
+        get_in(message, ["metadata", "sandbox_interruption"]) in @terminal_interruptions
+    end
+  end
+
+  defp fail_on_interruption(%{self_review?: true} = state, message, seq) do
+    case TaskRequestTask.terminal_interruption_reason(message) do
+      reason when is_binary(reason) ->
+        case fail_task_on_interruption(state, reason, seq, seq) do
+          :stale -> observe(state)
+          _ -> state
+        end
+
+      nil ->
+        state
+    end
+  end
+
+  defp fail_on_interruption(state, _message, _seq), do: state
+
+  defp fail_task_on_interruption(state, reason, tail_seq, interruption_seq \\ nil) do
+    opts = if is_integer(interruption_seq), do: [interruption_seq: interruption_seq], else: []
+
+    with {:ok, conversation} <- ConversationActor.get_conversation(state.owner) do
+      case TaskRequestTask.stopped(state.owner, conversation, reason, tail_seq, opts) do
+        {:error, error} ->
+          Logger.warning(
+            "station Task #{state.conversation_id}: not failed after #{reason}: #{inspect(error)}"
+          )
+
+          {:error, error}
+
+        other ->
+          other
+      end
+    end
+  end
 
   defp apply_to_pending(state, message, seq) do
     state =
@@ -502,9 +574,12 @@ defmodule SalixIM.StationTaskWatch do
       worker_reply?(message, state) ->
         case state.pending do
           %{epoch: epoch, at: at} = pending when seq > epoch ->
-            # Only clear pending if this reply satisfies it AND no other active worker
-            # still holds a persisted unanswered obligation.
-            if reply_satisfies_pending?(message, pending, state) and
+            # Only clear pending if this reply is not stale for the epoch,
+            # satisfies it, AND no other active worker still holds a persisted
+            # unanswered obligation.
+            if not (Map.get(state, :self_review?) == true and
+                      TaskRequestTask.stale_for_epoch?(message, epoch)) and
+                 reply_satisfies_pending?(message, pending, state) and
                  map_size(state.worker_obligations) == 0,
                do: answered(state, epoch, at, message),
                else: state
@@ -629,10 +704,58 @@ defmodule SalixIM.StationTaskWatch do
   end
 
   # A Worker result is checked on; a newer delegation asks for a new one.
-  defp apply_to_review(state, message, seq) do
+  # A sandbox that ended the Task's work takes back a result checked on before it.
+  # For tracked `self_review?` Tasks, `ConversationActor`'s `metadata.task_request`
+  # is the single authoritative source of the review candidate so late stale-epoch
+  # messages can never overwrite or clear a valid current-epoch candidate.
+  defp apply_to_review(%{self_review?: true} = state, message, seq) do
+    case ConversationActor.get_conversation(state.owner) do
+      {:ok, %{"kind" => "agent_task", "status" => "active"} = conversation} ->
+        if TaskRequestTask.tracked?(conversation) do
+          case {TaskRequestTask.active_interruption(conversation),
+                TaskRequestTask.active_pending_result(conversation)} do
+            {nil, {result_seq, result_at}} ->
+              begin_review(state, result_seq, result_at || now())
+
+            _ ->
+              end_review(state)
+          end
+        else
+          apply_to_review_window(state, message, seq)
+        end
+
+      {:ok, _conversation} ->
+        unwatch(state)
+
+      {:error, :not_found} ->
+        unwatch(state)
+
+      {:error, _reason} ->
+        apply_to_review_window(state, message, seq)
+    end
+  end
+
+  defp apply_to_review(state, message, seq), do: apply_to_review_window(state, message, seq)
+
+  defp apply_to_review_window(state, message, seq) do
     cond do
+      terminal_interruption?(message, state) ->
+        end_review(state)
+
+      Map.get(state, :self_review?) == true and TaskRequestTask.run_blocked_message?(message) ->
+        observe(state)
+
       result?(message, state) ->
-        begin_review(state, seq, timestamp_ms(message["created_at"]) || now())
+        stale? =
+          Map.get(state, :self_review?) == true and
+            case state.pending do
+              %{epoch: epoch} -> TaskRequestTask.stale_for_epoch?(message, epoch)
+              nil -> TaskRequestTask.source_seq(message) == 0
+            end
+
+        if stale?,
+          do: state,
+          else: begin_review(state, seq, timestamp_ms(message["created_at"]) || now())
 
       delegation?(message, state) ->
         end_review(state)
@@ -643,9 +766,112 @@ defmodule SalixIM.StationTaskWatch do
   end
 
   defp observe(state) do
+    case ConversationActor.get_conversation(state.owner) do
+      {:ok, %{"kind" => "agent_task", "status" => "active"} = conversation} ->
+        observe(state, conversation)
+
+      {:ok, _conversation} ->
+        unwatch(state)
+
+      {:error, :not_found} ->
+        unwatch(state)
+
+      {:error, _reason} ->
+        state
+    end
+  end
+
+  defp observe(state, conversation) do
     case read_messages(state) do
-      {:ok, messages} -> state |> settle(messages) |> review_from(messages)
-      {:error, _reason} -> state
+      {:ok, messages} ->
+        if state.self_review? and TaskRequestTask.tracked?(conversation) do
+          observe_tracked(state, conversation, messages)
+        else
+          state |> settle(messages) |> review_from(messages) |> fail_on_latest(messages)
+        end
+
+      {:error, _reason} ->
+        state
+    end
+  end
+
+  defp observe_tracked(state, conversation, messages) do
+    case TaskRequestTask.active_interruption(conversation) do
+      %{"reason" => reason, "seq" => iseq} ->
+        state = state |> settle(messages) |> end_review()
+        _ = fail_task_on_interruption(state, reason, conversation["message_tail_seq"] || 0, iseq)
+        state
+
+      nil ->
+        case TaskRequestTask.active_pending_result(conversation) do
+          {result_seq, result_at} ->
+            state |> settle(messages) |> begin_review(result_seq, result_at || now())
+
+          nil ->
+            state = state |> settle(messages) |> end_review()
+
+            case {state.pending, TaskRequestTask.active_pending_epoch(conversation)} do
+              {nil, epoch} when is_integer(epoch) ->
+                ensure_pending(
+                  state,
+                  epoch,
+                  timestamp_ms(conversation["updated_at"]) || now(),
+                  nil
+                )
+
+              _ ->
+                state
+            end
+        end
+    end
+  end
+
+  # Legacy fallback for pre-upgrade untracked Tasks: a Watch that starts after
+  # a terminal sandbox notice, or re-observes after a live :stale fence, still
+  # fails the Task while no newer delegation or Worker result superseded it.
+  defp fail_on_latest(%{self_review?: true} = state, [_ | _] = messages) do
+    case latest_terminal_interruption(messages, state) do
+      {reason, tail} when tail > 0 ->
+        _ = fail_task_on_interruption(state, reason, tail)
+        state
+
+      _ ->
+        state
+    end
+  end
+
+  defp fail_on_latest(state, _messages), do: state
+
+  defp latest_terminal_interruption(messages, state) do
+    messages = TaskConversationInput.run_messages(messages, Map.get(state, :run_ended_seq))
+
+    epoch =
+      messages
+      |> Enum.filter(&delegation?(&1, state))
+      |> Enum.map(&seq/1)
+      |> Enum.max(fn -> 0 end)
+
+    interruption =
+      messages
+      |> Enum.filter(fn m ->
+        seq(m) > epoch and terminal_interruption?(m, state) and
+          not (Map.get(state, :self_review?) == true and
+                 TaskRequestTask.stale_for_epoch?(m, epoch))
+      end)
+      |> Enum.max_by(&seq/1, fn -> nil end)
+
+    case interruption do
+      nil ->
+        nil
+
+      message ->
+        interruption_seq = seq(message)
+
+        if Enum.any?(messages, &(seq(&1) > interruption_seq and result?(&1, state))) do
+          nil
+        else
+          {TaskRequestTask.terminal_interruption_reason(message), tail_seq(messages)}
+        end
     end
   end
 
@@ -782,6 +1008,7 @@ defmodule SalixIM.StationTaskWatch do
     messages
     |> Enum.filter(fn m ->
       seq(m) > epoch and worker_reply?(m, state) and
+        not (Map.get(state, :self_review?) == true and TaskRequestTask.stale_for_epoch?(m, epoch)) and
         reply_matches_obligated?(m, obligated_pids, state)
     end)
     |> Enum.min_by(&seq/1, fn -> nil end)
@@ -829,10 +1056,18 @@ defmodule SalixIM.StationTaskWatch do
   defp seq(message), do: if(is_integer(message["seq"]), do: message["seq"], else: 0)
 
   # Milestones alone show the Worker at work, not a reply: they answer no one.
-  defp worker_reply?(message, state),
-    do:
-      by_worker?(message, state) and
-        not SalixIM.ConversationMilestone.only_milestones?(message["content"])
+  # For a self-reviewing Task (`task_request_task`), non-terminal runtime notices
+  # (e.g. `cloud_vm_notice` or sandbox remade `sandbox_notice`) do not satisfy a
+  # pending delegation either.
+  defp worker_reply?(message, state) do
+    self_review? = Map.get(state, :self_review?) == true
+
+    by_worker?(message, state) and
+      not SalixIM.ConversationMilestone.only_milestones?(message["content"]) and
+      not (self_review? and runtime_notice?(message) and
+             not terminal_interruption?(message, state)) and
+      not (self_review? and TaskRequestTask.non_reply_notice?(message))
+  end
 
   defp by_worker?(message, state) do
     msg_pid = message["participant_id"]
@@ -925,6 +1160,22 @@ defmodule SalixIM.StationTaskWatch do
   # Whether a watch Message of `type` was written for the delegation `epoch`.
   defp sent?(messages, epoch, type),
     do: Enum.any?(messages, &(seq(&1) > epoch and message_type(&1) == type))
+
+  # Whether the epoch's stop was told for good. A Task made from another
+  # person's request was only told of a recoverable stall
+  # (`SalixIM.TaskRequestTask`) while it stays active: a later stop of the same
+  # epoch that is no stall still fails it.
+  defp told?(%{self_review?: true}, messages, epoch),
+    do:
+      Enum.any?(
+        messages,
+        &(seq(&1) > epoch and message_type(&1) == TaskWorkerWatch.notify_type() and
+            not SalixIM.TaskRequestTask.recoverable_stall?(
+              get_in(&1, ["metadata", "task_worker_watch", "reason"]) || ""
+            ))
+      )
+
+  defp told?(_state, messages, epoch), do: sent?(messages, epoch, TaskWorkerWatch.notify_type())
 
   # The delegation this actor waited for was answered: the wait is recorded,
   # and a reported stall is said to be over. One it did not wait for (a stale
@@ -1150,6 +1401,8 @@ defmodule SalixIM.StationTaskWatch do
   # A port that raises is a failure of this actor's (`guarded/2`): logged, and
   # the standing is asked for again.
   defp assess(%{pending: pending} = state, at, messages) do
+    state = %{state | judged_tail: tail_seq(messages)}
+
     case TaskStations.standing(state.group_id, state.conversation_id) do
       :not_station ->
         left(state, messages, max(now() - at, 0))
@@ -1244,7 +1497,7 @@ defmodule SalixIM.StationTaskWatch do
     threshold = threshold(:idle_no_reply)
 
     cond do
-      sent?(messages, epoch, TaskWorkerWatch.notify_type()) ->
+      told?(state, messages, epoch) ->
         state |> report_once(:idle_no_reply, standing, session, age) |> recheck()
 
       age < threshold or not settled?(session, threshold) ->
@@ -1327,7 +1580,7 @@ defmodule SalixIM.StationTaskWatch do
   # tell), under the place last known, and this wait ends: there is no
   # station to check on.
   defp left(%{pending: pending} = state, messages, age) do
-    if sent?(messages, pending.epoch, TaskWorkerWatch.notify_type()) do
+    if told?(state, messages, pending.epoch) do
       %{state | pending: nil}
     else
       standing = %{place: state.place || :other, vm_status: nil}
@@ -1368,6 +1621,25 @@ defmodule SalixIM.StationTaskWatch do
          result when result in [:ok, :unchanged] <-
            SalixIM.ChildTaskReport.notify_parent_stopped(conversation, reason, pending.epoch) do
       notify(%{state | report_to_parent?: false}, reason, session, vm_status)
+    else
+      _error -> :error
+    end
+  end
+
+  # A Task made from another person's request fails only while its latest
+  # Message is the one the stop was judged on (`judged_tail`): a newer
+  # delegation or a Worker reply since leaves it active.
+  defp notify(%{self_review?: true} = state, reason, session, vm_status) do
+    with {:ok, conversation} <- ConversationActor.get_conversation(state.owner),
+         told when told in [:ok, :unchanged] <-
+           (case state.judged_tail do
+              tail when is_integer(tail) ->
+                SalixIM.TaskRequestTask.stopped(state.owner, conversation, reason, tail)
+
+              _ ->
+                :unchanged
+            end) do
+      notify(%{state | self_review?: false}, reason, session, vm_status)
     else
       _error -> :error
     end
@@ -1511,9 +1783,25 @@ defmodule SalixIM.StationTaskWatch do
       |> Enum.map(&seq/1)
       |> Enum.max(fn -> 0 end)
 
+    # A self-reviewed Task's result before its sandbox stopped or turn failed is no result.
+    interrupted =
+      if Map.get(state, :self_review?) == true,
+        do:
+          messages
+          |> Enum.filter(fn m ->
+            terminal_interruption?(m, state) and not TaskRequestTask.stale_for_epoch?(m, epoch)
+          end)
+          |> Enum.map(&seq/1)
+          |> Enum.max(fn -> 0 end),
+        else: 0
+
     result =
       messages
-      |> Enum.filter(&(seq(&1) > epoch and result?(&1, state)))
+      |> Enum.filter(fn m ->
+        seq(m) > max(epoch, interrupted) and result?(m, state) and
+          not (Map.get(state, :self_review?) == true and
+                 TaskRequestTask.stale_for_epoch?(m, epoch))
+      end)
       |> Enum.max_by(&seq/1, fn -> nil end)
 
     case result do
@@ -1529,8 +1817,16 @@ defmodule SalixIM.StationTaskWatch do
     end
   end
 
+  @runtime_notice_kinds ~w(sandbox_notice cloud_vm_notice)
+
   defp result?(message, state),
-    do: worker_reply?(message, state) and not sandbox_notice?(message)
+    do:
+      worker_reply?(message, state) and not runtime_notice?(message) and
+        not (Map.get(state, :self_review?) == true and
+               TaskRequestTask.non_reply_notice?(message))
+
+  defp runtime_notice?(message),
+    do: get_in(message, ["metadata", "kind"]) in @runtime_notice_kinds
 
   defp sandbox_notice?(message), do: get_in(message, ["metadata", "kind"]) == "sandbox_notice"
 
@@ -1610,19 +1906,11 @@ defmodule SalixIM.StationTaskWatch do
            ConversationActor.get_conversation(state.owner),
          true <- conversation["task_worker_agent_id"] == state.worker_agent_id,
          true <- TaskWorkerWatch.router_decides_status?(conversation),
-         false <- SalixIM.TaskLoop.loop_runs?(conversation),
-         {:ok, messages} <- read_messages(state),
-         messages = TaskConversationInput.run_messages(messages, conversation["run_ended_seq"]),
-         {result_seq, epoch, _at} when result_seq == review.result_seq <-
-           pending_result(messages, state) do
-      result_msg = Enum.find(messages, &(seq(&1) == result_seq))
-
-      with :idle <- worker_settled(state, review),
-           {:ok, router_pid} <- router_settled(state, review, result_msg) do
-        tell_status(state, router_pid, epoch)
+         false <- SalixIM.TaskLoop.loop_runs?(conversation) do
+      if state.self_review? and TaskRequestTask.tracked?(conversation) do
+        review_check_tracked(state, conversation, review)
       else
-        :running -> arm_review(state, config()[:recheck_ms])
-        :busy -> arm_review(state, TaskWorkerWatch.grace_ms())
+        review_check_window(state, conversation, review)
       end
     else
       {:ok, %{"status" => status}} when status != "active" ->
@@ -1644,6 +1932,160 @@ defmodule SalixIM.StationTaskWatch do
     end
   end
 
+  defp review_check_tracked(state, conversation, %{result_seq: expected_seq} = review) do
+    case TaskRequestTask.active_interruption(conversation) do
+      %{"reason" => reason, "seq" => iseq} ->
+        _ = fail_task_on_interruption(state, reason, conversation["message_tail_seq"] || 0, iseq)
+        end_review(state)
+
+      nil ->
+        case TaskRequestTask.active_pending_result(conversation) do
+          {^expected_seq, _at} ->
+            tail = conversation["message_tail_seq"] || 0
+
+            case worker_settled(state, review) do
+              :idle ->
+                enter_review(state, tail)
+
+              {:interrupted, outcome} ->
+                fail_task_on_station_interrupted(state, outcome, tail, expected_seq)
+
+              :running ->
+                arm_review(state, config()[:recheck_ms])
+            end
+
+          {other_seq, other_at} ->
+            begin_review(state, other_seq, other_at || now())
+
+          nil ->
+            end_review(state)
+        end
+    end
+  end
+
+  defp review_check_window(state, conversation, review) do
+    with {:ok, messages} <- read_messages(state),
+         messages = TaskConversationInput.run_messages(messages, conversation["run_ended_seq"]),
+         {result_seq, epoch, _at} when result_seq == review.result_seq <-
+           pending_result(messages, state) do
+      result_msg = Enum.find(messages, &(seq(&1) == result_seq))
+
+      case worker_settled(state, review) do
+        :running ->
+          arm_review(state, config()[:recheck_ms])
+
+        {:interrupted, outcome} when state.self_review? ->
+          fail_task_on_station_interrupted(state, outcome, tail_seq(messages), result_seq)
+
+        :idle ->
+          if state.self_review? do
+            enter_review(state, tail_seq(messages))
+          else
+            case router_settled(state, review, result_msg) do
+              {:ok, router_pid} -> tell_status(state, router_pid, epoch)
+              :busy -> arm_review(state, TaskWorkerWatch.grace_ms())
+            end
+          end
+      end
+    else
+      {:error, reason} ->
+        Logger.warning(
+          "station task watch #{state.conversation_id}: status check not read, checked again: #{inspect(reason)}"
+        )
+
+        arm_review(state, config()[:recheck_ms])
+
+      _changed ->
+        end_review(state)
+    end
+  end
+
+  # A Task made from another person's request goes into review once the
+  # station's Session is done with the result, as a Task whose Worker runs
+  # inside Salix does (`SalixIM.ConversationActor.child_result_ready/3`,
+  # fenced to the Messages read). A Message after them leaves the Task
+  # active, and the result is checked again a grace later.
+  defp enter_review(%{review: review} = state, tail_seq) do
+    case ConversationActor.child_result_ready(state.owner, tail_seq, review.result_seq) do
+      {:ok, "ready_for_review"} ->
+        end_review(state)
+
+      {:ok, _status} ->
+        arm_review(state, TaskWorkerWatch.grace_ms())
+
+      {:error, _reason} when review.attempts < @max_attempts ->
+        review = %{review | attempts: review.attempts + 1}
+        arm_review(%{state | review: review}, @retry_base_ms * review.attempts)
+
+      {:error, reason} ->
+        Logger.warning(
+          "station task watch #{state.conversation_id}: giving up on review for result #{review.result_seq}: #{inspect(reason)}"
+        )
+
+        end_review(state)
+    end
+  end
+
+  defp fail_task_on_station_interrupted(
+         %{review: review} = state,
+         outcome,
+         tail_seq,
+         expected_seq
+       ) do
+    case ConversationActor.task_request_station_interrupted(
+           state.owner,
+           tail_seq,
+           expected_seq
+         ) do
+      {:ok, status} when status != "active" ->
+        end_review(state)
+
+      {:ok, "active"} ->
+        arm_review(state, TaskWorkerWatch.grace_ms())
+
+      {:error, _reason} when review.attempts < @max_attempts ->
+        review = %{review | attempts: review.attempts + 1}
+        arm_review(%{state | review: review}, @retry_base_ms * review.attempts)
+
+      {:error, reason} ->
+        Logger.warning(
+          "station task watch #{state.conversation_id}: giving up on failing interrupted result #{review.result_seq} (#{outcome}): #{inspect(reason)}"
+        )
+
+        end_review(state)
+    end
+  end
+
+  defp tail_seq(messages), do: messages |> Enum.map(&seq/1) |> Enum.max(fn -> 0 end)
+
+  # For a self-reviewing `task_request` Task, `:idle` freezes `first_result_seq`
+  # and publishes the reply directly to the requester, so only a confirmed `:idle`
+  # with no pending messages and `:completed` (or omitted for older stations)
+  # settles the Worker; `:failed`/`:aborted` fails the Task instead of publishing
+  # intermediate progress; `:none`, `:unknown`, `:gone`, `:cannot_start`,
+  # `:running`, `:waiting`, or pending messages keep checking.
+  defp worker_settled(%{self_review?: true} = state, _review) do
+    case TaskStations.session_statuses(state.group_id, state.conversation_id) do
+      {:ok, %{state: :idle, pending: pending}} when is_integer(pending) and pending > 0 ->
+        :running
+
+      {:ok, %{state: :idle, last_turn_outcome: outcome}} when outcome in [:failed, :aborted] ->
+        {:interrupted, outcome}
+
+      {:ok, %{state: :idle, last_turn_outcome: :completed}} ->
+        :idle
+
+      {:ok, %{state: :idle, last_turn_outcome: _other}} ->
+        :running
+
+      {:ok, %{state: :idle}} ->
+        :idle
+
+      _not_confirmed_idle ->
+        :running
+    end
+  end
+
   # `:idle` once ALL active station Sessions are not running and hold nothing
   # for the Worker; on single-session Tasks a station that cannot say counts as
   # idle once the result is old enough, whereas on multi-session Tasks `:unknown`
@@ -1653,7 +2095,8 @@ defmodule SalixIM.StationTaskWatch do
       {:ok, %{state: session_state}} when session_state in [:running, :waiting] ->
         :running
 
-      {:ok, %{state: :idle, pending: pending}} when is_integer(pending) and pending > 0 ->
+      {:ok, %{state: session_state, pending: pending}}
+      when session_state in [:idle, :cannot_start] and is_integer(pending) and pending > 0 ->
         :running
 
       {:ok, %{state: session_state}} when session_state in [:idle, :gone, :cannot_start] ->

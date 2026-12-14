@@ -1,0 +1,98 @@
+// P-42: Settings names the keys of the platform it runs on (AppSettingsRoute.tsx `quickChatTrigger`,
+// `pointToAskShortcutVisible`): General › Quick Chat, Keyboard shortcuts and Debug › Point to Ask on macOS and Windows,
+// and the composer's dictation keys.
+
+fn pk_words(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.5 {
+      out.push(d.words)
+    }
+  }
+  out
+}
+
+fn pk_settings(platform : comma_app_state::Platform, tab : comma_app_state::SettingsTab, reset_locale~ : Bool = true) -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(tasks=[], platform~)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["quick_chat"]))))
+  m.act(comma_app_state::AppAction::AccountSwitched("u_lin"))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    desktop_flags_ready: true,
+    point_to_ask_enabled: true,
+  })))
+  m.act(comma_app_state::AppAction::OpenSettings(tab))
+  let t = page(m, reset_locale~)
+  t.run_for(600.0)
+  (m, t)
+}
+
+test "Settings (P-42): General › Quick Chat says the platform's own trigger, as kept, in the platform's words" {
+  set_locale(comma_i18n::Locale::En)
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let mac = platform == comma_app_state::Platform::MacOS
+    let (m, t) = pk_settings(platform, comma_app_state::SettingsTab::General)
+    let about = fn(trigger : String) {
+      msg(if mac { "settings_quick_chat_enabled_description" } else { "settings_quick_chat_enabled_description_windows" }, args=[("trigger", trigger)])
+    }
+    let tap = if mac { "Double-tap ⌘" } else { "Double-tap Ctrl" }
+    debug_assert(pk_words(t).contains(about(tap)), "mac=\{mac}: \{about(tap)} in \{pk_words(t).join(" | ")}")
+    // (a chord kept: its keys as the platform writes them)
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_chat_pref, "Ctrl+Alt+K"))))
+    t.run_for(300.0)
+    let press = if mac { "Press ⌃⌥K" } else { "Press Ctrl+Alt+K" }
+    debug_assert(pk_words(t).contains(about(press)), "mac=\{mac}: \{about(press)} in \{pk_words(t).join(" | ")}")
+    if !mac {
+      for w in pk_words(t) {
+        debug_assert(!w.contains("⌘") && !w.contains("⌥") && !w.contains("menu bar"), "Windows General names no Mac key or menu bar: \{w}")
+      }
+    }
+    t.dispose()
+  }
+  set_locale(comma_i18n::Locale::ZhCn)
+  let (_m, t) = pk_settings(comma_app_state::Platform::Windows, comma_app_state::SettingsTab::General, reset_locale=false)
+  let zh = msg("settings_quick_chat_enabled_description_windows", args=[("trigger", "双击 Ctrl")])
+  debug_assert(pk_words(t).contains(zh), "zh Windows: \{zh}")
+  t.dispose()
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "Settings (P-42): Keyboard shortcuts shows Point to Ask's keys on the Mac only; Debug › Point to Ask says it is the Mac's" {
+  set_locale(comma_i18n::Locale::En)
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let mac = platform == comma_app_state::Platform::MacOS
+    let (m, t) = pk_settings(platform, comma_app_state::SettingsTab::KeyboardShortcuts)
+    debug_assert(pk_words(t).contains(msg("settings_debug_point_to_ask_title")) == mac, "mac=\{mac}: Point to Ask's shortcut row on the Mac only")
+    let tap = if mac { "Double-tap ⌘" } else { "Double-tap Ctrl" }
+    debug_assert(pk_words(t).contains(msg("settings_quick_chat_description", args=[("trigger", tap)])), "mac=\{mac}: Quick Chat's keys")
+    if !mac {
+      for w in pk_words(t) {
+        debug_assert(!w.contains("⌘") && !w.contains("⌥"), "Windows Keyboard shortcuts names no Mac key: \{w}")
+      }
+    }
+    m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Debug))
+    t.run_for(500.0)
+    t.wheel(760.0, 480.0, 1200.0)
+    t.run_for(600.0)
+    let about = msg("settings_debug_point_to_ask_description")
+    debug_assert(pk_words(t).contains(about), "mac=\{mac}: Point to Ask's switch described: \{pk_words(t).join(" | ")}")
+    debug_assert(about.starts_with("On supported Macs"), "Point to Ask's ⌥⌘Space said to be the Mac's: \{about}")
+    t.dispose()
+  }
+}
+
+test "Composer (P-42): the dictation button's keys are ⌃ D on the Mac and Ctrl D on Windows" {
+  set_locale(comma_i18n::Locale::En)
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let mac = platform == comma_app_state::Platform::MacOS
+    let m = comma_app_state::AppModel::new(tasks=[], platform~)
+    let t = page(m)
+    t.run_for(600.0)
+    let (x, y, w, h) = t.get(view::Role::Button, label=msg("ui_ai_voice_input")).rect
+    t.move_to(x + w / 2.0, y + h / 2.0)
+    t.run_for(1500.0)
+    let words = pk_words(t)
+    debug_assert(words.contains(if mac { "⌃" } else { "Ctrl" }) && !words.contains(if mac { "Ctrl" } else { "⌃" }), "mac=\{mac}: dictation keys in \{words.join(" | ")}")
+    t.dispose()
+  }
+}

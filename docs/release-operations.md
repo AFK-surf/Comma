@@ -10,6 +10,10 @@ Stage mainline artifacts and promote staging-proven releases only with `Comma De
 
 `.github/workflows/client-build.yml` builds `website/dist` (`pnpm build:website:cloudflare`) and main deploys it with `pnpm deploy:website` to Worker `comma-website-static` on `comma.surf`. The `prod` token `COMMA_WEBSITE_CLOUDFLARE_API_TOKEN` needs Worker and custom-domain permissions. Keep Worker Git builds disconnected; no branch deployments.
 
+## Staging Web (`app-staging.comma.surf`)
+
+`.github/workflows/comma-pion-web-staging.yml` builds `clients/pion/packages/comma_web/dist-staging` (`build-web.sh --channel staging`, `REQUIRE_PDFJS=1`, `REQUIRE_MESH=1`) and deploys it via `clients/pion/packages/comma_web/wrangler.staging.jsonc` (`PION_SPA="1"`) to Worker `cue-web-static-staging` on `app-staging.comma.surf` using the `staging` environment (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`). Keep `cue-web-static-staging` Workers Builds Git triggers disconnected so React Web commits never overwrite Staging Web. Production Web (`app.comma.surf`) remains on `clients/apps/web/wrangler.jsonc`.
+
 ## Rollout policy and human shutdown approval
 
 Graceful rolling updates are the default. Mixed-version errors never justify shutdown; only an incompatible durable-data cutover (`exclusive`, the Session lifecycle hard cut, or the legacy shutdown path) does, and on staging it needs a human approval before migrations or writer fencing.

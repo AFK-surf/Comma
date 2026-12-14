@@ -1,0 +1,65 @@
+// The desktop's loopback sign-ins through the Bridge (useSubscriptionSignIn.ts, useTokenDanceConnect.ts): where the
+// desktop listens, Codex and Claude go to the core's listener, elsewhere they sign in as before; the dialog put away
+// leaves the sign-in under way (its account still added), Cancel ends it; TokenDance's state reaches the page, its key
+// never does.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+
+test "loopback bridge: a plan's sign-in goes to the core's listener only where the desktop listens; leaving the dialog lets it finish" {
+  let r = ms_loaded()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SignInBegin("codex", "", ""))))
+  r.settle()
+  debug_assert(r.host.loop_listens.length() == 0 && r.asked("POST", MS_WS + "/subscription-accounts/oauth") == 1, "no listener where none is offered: the device code as before")
+  r.answer("POST", MS_WS + "/subscription-accounts/oauth", 503, "{\"error\":\"unavailable\"}")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SignInClear)))
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::loopback_sign_in]))))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
+  r.settle()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SignInBegin("claude", "pf_lapsed", ""))))
+  r.settle()
+  debug_assert(r.host.loop_listens.length() == 1 && r.host.loop_listens[0].1 == 54545, "Claude listens at its port")
+  let id = r.host.loop_listens[0].0
+  r.host.loopback_opened(id, Ok((54545, "v", "c", "s")))
+  r.settle()
+  let begin = r.body("POST", MS_WS + "/subscription-accounts/oauth")
+  debug_assert(begin.contains("\"mode\":\"callback\"") && begin.contains("\"account_id\":\"pf_lapsed\"") && begin.contains("\"version\":\"v4\""), "renews the lapsed plan at its version: " + begin)
+  r.answer("POST", MS_WS + "/subscription-accounts/oauth", 200, "{\"id\":\"att_c\",\"url\":\"https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&state=st_c\",\"expires_at\":\"2026-12-20T00:00:00Z\",\"mode\":\"callback\"}")
+  match r.b.model.settings_feed.get().sign_in {
+    Some(si) => debug_assert(si.mode == "loopback" && si.url.starts_with("https://claude.ai/") && si.provider == "claude", "waiting, its page to open again")
+    None => debug_assert(false, "waiting")
+  }
+  // (the dialog put away: shown nowhere, the browser's return still finishes it)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+  r.settle()
+  debug_assert(r.b.model.settings_feed.get().sign_in is None && !r.host.loop_closes.contains(id), "cleared, not cancelled")
+  r.host.loopback_visit(id, 1, "/callback?code=c&state=st_c")
+  r.settle()
+  r.answer("POST", MS_WS + "/subscription-accounts/oauth/att_c", 200, "{\"id\":\"pf_lapsed\",\"credential_kind\":\"subscription_oauth\",\"source\":\"claude\",\"name\":\"Lapsed plan\",\"disabled\":false,\"status\":\"active\",\"version\":\"v5\"}")
+  debug_assert(r.b.model.settings_feed.get().sign_in_error == "" && r.asked("GET", MS_WS + "/subscription-accounts") >= 2, "finished: the profiles read again, nothing said")
+  // (Cancel: the explicit reset)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SignInBegin("codex", "", ""))))
+  r.settle()
+  let second = r.host.loop_listens[r.host.loop_listens.length() - 1].0
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::LoopbackCancel("subscription"))))
+  r.settle()
+  debug_assert(r.host.loop_closes.contains(second) && r.b.model.settings_feed.get().sign_in is None, "Cancel closes it")
+  r.t.dispose()
+}
+
+test "loopback bridge: TokenDance's state reaches the page, its key never" {
+  let r = ms_loaded()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::TokenDanceConnect)))
+  r.settle()
+  debug_assert(r.b.model.settings_feed.get().token_dance == "pending", "pending")
+  let id = r.host.loop_listens[0].0
+  r.host.loopback_opened(id, Ok((40001, "v", "c", "s")))
+  r.host.loopback_visit(id, 1, "/callback?state=s&code=k")
+  r.settle()
+  r.answer("POST", comma_core::TOKENDANCE + "/portal/api/v1/auth/keys", 200, "{\"key\":\"td-bridge-secret\"}")
+  debug_assert(!r.says("td-bridge-secret") && !r.b.model.settings_feed.get().token_dance.contains("td-bridge"), "the key in no page")
+  r.answer("POST", MS_WS + "/model-discovery", 503, "{\"error\":\"unavailable\"}")
+  debug_assert(r.b.model.settings_feed.get().token_dance == "authorization_failed", "why it failed reaches the page")
+  r.t.dispose()
+}

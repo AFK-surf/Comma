@@ -1295,9 +1295,26 @@ pub fn ProactivityService::tick(self : ProactivityService, now_ms : Int64) -> Ar
   out
 }
 
-fn ProactivityService::worded_item(self : ProactivityService, item : ProactiveProposalFloatItem) -> ProactiveProposalFloatItem {
+fn is_terminal_apply_failure(err_code : String) -> Bool {
+  err_code == "source_closed" || err_code == "source_revoked"
+}
+
+fn ProactivityService::worded_item(
+  self : ProactivityService,
+  item : ProactiveProposalFloatItem,
+  terminal_failure : Bool,
+) -> ProactiveProposalFloatItem {
   let labels = proposal_labels(self.cfg.locale)
   let primary = match item.state {
+    Some(ProposalItemState::Failed) =>
+      if terminal_failure {
+        ""
+      } else {
+        match item.lane {
+          ProposalLane::LaneR => labels.preview
+          ProposalLane::LaneT => labels.create_task
+        }
+      }
     Some(ProposalItemState::Created) => labels.open_task
     _ => match item.lane {
       ProposalLane::LaneR => labels.preview
@@ -1385,7 +1402,7 @@ fn ProactivityService::receive_proposal(
     state: None,
     status_text: None,
     auto_dismiss_ms: Some(hold_ms.to_int()),
-  })
+  }, false)
   if existing_idx >= 0 {
     let _ = self.shown.remove(existing_idx)
   }
@@ -1627,7 +1644,7 @@ pub fn ProactivityService::on_file_card_host_event(
               state: Some(ProposalItemState::Applying),
               status_text: None,
               auto_dismiss_ms: None,
-            })
+            }, false)
             shown.expiry_ms = None
             self.publish_slot(now_ms, out)
             out.push(ProactivityEffect::CallApplyTask(self.cfg.workspace_id, item.mail_key, item.lane, item.draft_id, item.draft_rev, item.intent_epoch))
@@ -1686,7 +1703,7 @@ pub fn ProactivityService::on_apply_task_result(
             state: Some(ProposalItemState::Failed),
             status_text: Some(labels.apply_failed(err_code)),
             auto_dismiss_ms: Some(PROPOSAL_FAILED_MS.to_int()),
-          })
+          }, is_terminal_apply_failure(err_code))
           s.expiry_ms = Some(now_ms + PROPOSAL_FAILED_MS + PROPOSAL_HOST_GRACE_MS)
           self.publish_slot(now_ms, out)
           break
@@ -1707,7 +1724,7 @@ pub fn ProactivityService::on_apply_task_result(
               state: Some(ProposalItemState::Created),
               status_text: None,
               auto_dismiss_ms: Some(PROPOSAL_CREATED_MS.to_int()),
-            })
+            }, false)
             s.expiry_ms = Some(now_ms + PROPOSAL_CREATED_MS + PROPOSAL_HOST_GRACE_MS)
             updated = true
             break
@@ -1974,6 +1991,31 @@ pub fn resolve_sensor_app_bundle_fallback(helper_path : String) -> Option[String
     }
   }
   None
+}
+
+pub let ACCESSIBILITY_SETTINGS_URL : String = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+
+///|
+pub fn accessibility_prompt_argv(app_bundle : String) -> Array[String] {
+  ["/usr/bin/open", "-n", "-g", app_bundle, "--args", "--proactivity-accessibility-prompt"]
+}
+
+fn launch_accessibility_prompt(w : World, helper_path : String) -> Bool {
+  let app_bundle = match prepare_sensor_app_bundle(w, helper_path) {
+    Some(b) => b
+    None => return false
+  }
+  match proc::child_spawn(w, accessibility_prompt_argv(app_bundle), proc::spawn_options()) {
+    Ok(launcher) => {
+      let status = proc::child_wait(w, launcher)
+      proc::child_close(w, launcher)
+      match status {
+        Ok(proc::ExitStatus::Exited(0)) => true
+        _ => false
+      }
+    }
+    Err(_) => false
+  }
 }
 
 ///|
@@ -2281,6 +2323,10 @@ pub enum ProactivityApiCmd {
   // (id, ws, draft_id, row_generation)
   PreviewUndoDiscard(Int, String, String, Int)
   SaveLocalAck(Int, SaveLocalAckInput)
+  // The drafts still in memory for a workspace (`listActiveDrafts`): Settings' ready drafts.
+  ListDrafts(String)
+  // Ask `CommaComputerUseDaemon --proactivity-accessibility-prompt` off the render thread.
+  RequestAccessibility(String)
 }
 
 ///|
@@ -2297,6 +2343,10 @@ pub enum ProactivityApiEv {
   PreviewDiscardDone(Int, Result[DiscardAck, PreviewApiError])
   // (undo-discard and save-local acks)
   PreviewAckDone(Int, Result[Unit, PreviewApiError])
+  // (the workspace asked, whether the answer was read, its drafts)
+  DraftsListed(String, Bool, ImmArray[comma_app_state::ProactivityReadyDraft])
+  // (whether `/usr/bin/open --args --proactivity-accessibility-prompt` exited 0)
+  AccessibilityPromptDone(Bool)
 }
 
 ///|
@@ -2443,7 +2493,42 @@ pub fn encode_proactivity_api_request(cmd : ProactivityApiCmd) -> (String, Strin
         ("burn_after_save", json::Json::Bool(input.burn_after_save)),
       ])),
     )
+    ProactivityApiCmd::ListDrafts(ws_id) => ("GET", PROACTIVE_API_PREFIX + "/drafts?workspace_id=" + ipc_url_encode_segment(ws_id), "")
+    ProactivityApiCmd::RequestAccessibility(_) => ("", "", "")
   }
+}
+
+///|
+/// The drafts still in memory as `listActiveDrafts` reads them (`draftHandlesSchema`): None where the answer is not
+/// one (each draft's id up to 256 bytes, its revision at least 1, its root up to 160, its mail key up to 256, its title
+/// up to 160, its end not before 1970; at most 64).
+pub fn parse_ready_drafts(status : Int, body : String) -> Option[Array[comma_app_state::ProactivityReadyDraft]] {
+  if status < 200 || status >= 300 {
+    return None
+  }
+  let items = match json::parse(body) {
+    Ok(v) => match v.get("drafts") {
+      Some(json::Json::Array(xs)) => xs
+      _ => return None
+    }
+    Err(_) => return None
+  }
+  if items.length() > 64 {
+    return None
+  }
+  let out : Array[comma_app_state::ProactivityReadyDraft] = []
+  for d in items {
+    let id = d.get_str("draft_id").unwrap_or("")
+    let root = d.get_str("root_key").unwrap_or("")
+    let mail = d.get_str("mail_key").unwrap_or("")
+    let title = match d.get_str("title") { Some(t) => t; None => return None }
+    match (json_whole(d, "draft_rev", 1L), json_whole(d, "expires_at_ms", 0L)) {
+      (Some(rev), Some(exp)) if id != "" && id.length() <= 256 && root != "" && root.length() <= 160 && mail != "" && mail.length() <= 256 && title.length() <= 160 =>
+        out.push(comma_app_state::ProactivityReadyDraft::{ draft_id: id, draft_rev: rev.to_int(), title, expires_at_ms: exp })
+      _ => return None
+    }
+  }
+  Some(out)
 }
 
 fn preview_path(ws_id : String, draft_id : String) -> String {
@@ -2781,6 +2866,12 @@ pub fn interpret_proactivity_api_response(cmd : ProactivityApiCmd, status : Int,
       })))
     ProactivityApiCmd::PreviewUndoDiscard(id, _, _, _) | ProactivityApiCmd::SaveLocalAck(id, _) =>
       Some(ProactivityApiEv::PreviewAckDone(id, preview_reply(status, body, read_preview_ack)))
+    ProactivityApiCmd::ListDrafts(ws_id) =>
+      match parse_ready_drafts(status, body) {
+        Some(drafts) => Some(ProactivityApiEv::DraftsListed(ws_id, true, drafts.to_imm()))
+        None => Some(ProactivityApiEv::DraftsListed(ws_id, false, [].to_imm()))
+      }
+    ProactivityApiCmd::RequestAccessibility(_) => None
   }
 }
 
@@ -2802,7 +2893,27 @@ fn read_vault_active_bearer(place : comma_host::Place) -> Option[String] {
 }
 
 ///|
-/// Executes one authenticated Proactivity HTTP request off the render thread using `comma_net::exchange`.
+/// Encodes one authenticated Proactivity HTTP/1.1 Keep-Alive request for `proactivity_api_step`.
+pub fn proactivity_api_request_bytes(
+  origin : comma_net::Origin,
+  cmd : ProactivityApiCmd,
+  bearer : String,
+) -> Result[String, String] {
+  let (method, path, body_json) = encode_proactivity_api_request(cmd)
+  let headers : Array[(String, String)] = [
+    ("accept", "application/json"),
+    ("content-type", "application/json"),
+    ("x-comma-client-capabilities", "proactive-image,proactive-demo"),
+  ]
+  let body = if method == "GET" { None } else { Some(body_json) }
+  match comma_net::encode_request(origin, method, path, headers, Some("Bearer " + bearer), body, keep_alive=true) {
+    Ok(b) => Ok(b.to_string())
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Executes one authenticated Proactivity HTTP request off the render thread using `comma_net::exchange_pooled`.
 /// Bearer token is read from the platform secret store strictly inside the worker thread and never crosses to UI.
 pub fn proactivity_api_step(
   w : World,
@@ -2811,6 +2922,13 @@ pub fn proactivity_api_step(
   cmd : ProactivityApiCmd,
   emit : (ProactivityApiEv) -> Unit,
 ) -> Unit {
+  match cmd {
+    ProactivityApiCmd::RequestAccessibility(helper_path) => {
+      emit(ProactivityApiEv::AccessibilityPromptDone(launch_accessibility_prompt(w, helper_path)))
+      return
+    }
+    _ => ()
+  }
   if api_base == "" {
     match interpret_proactivity_api_response(cmd, 0, "") {
       Some(ev) => emit(ev)
@@ -2838,16 +2956,8 @@ pub fn proactivity_api_step(
       return
     }
   }
-  let (method, path, body_json) = encode_proactivity_api_request(cmd)
-  let headers : Array[(String, String)] = [
-    ("accept", "application/json"),
-    ("content-type", "application/json"),
-    ("authorization", "Bearer " + bearer),
-    ("x-comma-client-capabilities", "proactive-image,proactive-demo"),
-  ]
-  let body = if method == "GET" { None } else { Some(body_json) }
-  let req_bytes = match comma_net::encode_request(origin, method, path, headers, body, None) {
-    Ok(b) => b.to_string()
+  let req_bytes = match proactivity_api_request_bytes(origin, cmd, bearer) {
+    Ok(s) => s
     Err(_) => {
       match interpret_proactivity_api_response(cmd, 0, "") {
         Some(ev) => emit(ev)
@@ -2862,7 +2972,7 @@ pub fn proactivity_api_step(
   let resp_body = StringBuilder::new()
   let mut resp_bytes = 0
   let mut resp_overflow = false
-  let _ = comma_net::exchange(w, origin, req_bytes, comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+  let _ = comma_net::exchange_pooled(w, origin, req_bytes, comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
     match ev {
       comma_net::ResponseEvent::Head(st, _) => status = st
       comma_net::ResponseEvent::Body(b) => {
@@ -3056,9 +3166,28 @@ pub struct ProactivityHost {
   file_decides : Array[(String, (Option[FileDecideResponse]) -> Unit)]
   mut file_decide_seq : Int
   mut ax_granted : Bool
+  // (#7559: the decision being judged now, the moment a card was last shown for (context epoch, text hash), and the
+  // last focus's readable thread, for judging a moment again on fresh evidence)
+  mut active_eval_seq : Option[Int]
+  mut shown_moment : Option[(Int, String)]
+  mut lane_f_last_thread_anchor : Option[ThreadAnchor]
+  // (#7581 `#pendingOcrReeval`: a screenshot's text read while a decision was in flight, as (auth epoch, context epoch,
+  // input text hash) then; the moment is judged again once that decision settles, if all three still hold)
+  mut pending_ocr_reeval : Option[(Int, Int, String)]
+  // Settings › Proactive suggestions (proactivity_settings_host.pion): the sensor ended since it last started, a
+  // picker open, the apps picked here by name, the ready drafts of the workspace last asked, and what the page was
+  // told last.
+  mut sensor_closed_seen : Bool
+  mut settings_picking : Bool
+  picked_app_names : Array[(String, String)]
+  mut drafts_ws : String
+  mut ready_drafts : Array[comma_app_state::ProactivityReadyDraft]
+  mut local_forget_failed : Bool
+  mut runtime_said : Option[comma_app_state::ProactivityRuntime]
   home_directory : String
-  // (a PNG thumbnail of an image file, base64; none where the host has no way to make one)
-  thumbnail_probe : (String) -> Option[String]
+  // (a PNG thumbnail of an image file, base64, within the ms given (`ThumbnailProbe`'s `timeoutMs`, #7559); none
+  // where the host has no way to make one)
+  thumbnail_probe : (String, Int64) -> Option[String]
 }
 
 ///|
@@ -3072,7 +3201,7 @@ pub fn ProactivityHost::new(
   home_directory~ : String = "/Users/default",
   stat_probe~ : (String) -> Option[HotFileStat] = fn(_p) { None },
   preview_ports~ : PreviewWindowPorts = preview_window_ports(),
-  thumbnail_probe~ : (String) -> Option[String] = fn(_p) { None },
+  thumbnail_probe~ : (String, Int64) -> Option[String] = fn(_p, _ms) { None },
 ) -> ProactivityHost {
   let service = ProactivityService::new(supported, now_ms())
   let hot_pool = HotFilePool::new(now_ms, home_directory)
@@ -3219,6 +3348,17 @@ pub fn ProactivityHost::new(
     file_decides: [],
     file_decide_seq: 0,
     ax_granted: true,
+    active_eval_seq: None,
+    shown_moment: None,
+    pending_ocr_reeval: None,
+    lane_f_last_thread_anchor: None,
+    sensor_closed_seen: false,
+    settings_picking: false,
+    picked_app_names: [],
+    drafts_ws: "",
+    ready_drafts: [],
+    local_forget_failed: false,
+    runtime_said: None,
     home_directory,
     thumbnail_probe,
   }
@@ -3245,7 +3385,7 @@ fn ProactivityHost::reset_wave3b_state(self : ProactivityHost) -> Unit {
   self.companion_history.clear()
   self.desktop_note.reset()
   self.service.set_active_local_writing_anchor(None)
-  self.ocr.clear()
+  self.clear_pending_ocr()
   self.sensor_pid = None
   self.last_focus_eligible = false
 }
@@ -3311,6 +3451,7 @@ pub fn ProactivityHost::handle_sensor_admitted(self : ProactivityHost, pid : Int
     self.lane_f_invalidate()
   }
   self.ax_granted = ax
+  self.sensor_closed_seen = false
   self.sensor_pid = Some(pid)
   self.admission_gate.invalidate_all()
   self.apply_service_effects(self.service.on_sensor_admitted((self.now_ms)()))
@@ -3432,9 +3573,15 @@ pub fn ProactivityHost::handle_sensor_event(self : ProactivityHost, ev : SensorT
     }
     SensorToMain::Clipboard(_, paths) => {
       if self.policy_allows_admission() {
+        let mut admitted = false
         for p in paths {
-          let _ = self.hot_pool.admit(HotFileAdmission::new(p, HotFileSource::ClipboardFileUrl))
+          if self.hot_pool.admit(HotFileAdmission::new(p, HotFileSource::ClipboardFileUrl)) is HotFileAdmitResult::Admitted(_) {
+            admitted = true
+          }
           self.working_set.note_clipboard(p)
+        }
+        if admitted {
+          self.lane_f_fresh_evidence()
         }
       }
       self.apply_service_effects(self.service.on_sensor_event(ev, now_ms))
@@ -3452,12 +3599,15 @@ pub fn ProactivityHost::handle_sensor_event(self : ProactivityHost, ev : SensorT
           context=label,
           allowed_temp_dir=Some(clip_dir),
         )) {
-          HotFileAdmitResult::Admitted(_) =>
+          HotFileAdmitResult::Admitted(_) => {
             match self.ocr.request_ocr(path, self.service.governance.auth_epoch, label, now_ms) {
               Some((req_id, _)) =>
                 self.apply_service_effects([ProactivityEffect::SendFileCardHost(MainToFileCardHost::OcrImage(req_id, path))])
               None => ()
             }
+            // (#7559: a T0 file entered the pool)
+            self.lane_f_fresh_evidence()
+          }
           HotFileAdmitResult::Rejected(_) => ()
         }
       }
@@ -3478,7 +3628,24 @@ pub fn ProactivityHost::handle_ocr_result_event(self : ProactivityHost, req_id :
     ("requestId", comma_protocol::jstr(req_id)),
     ("text", payload),
   ]))
-  self.ocr.handle_ocr_result_line(line, self.service.governance.auth_epoch, self.policy_allows_admission(), self.hot_pool)
+  let set = self.ocr.handle_ocr_result_line(line, self.service.governance.auth_epoch, self.policy_allows_admission(), self.hot_pool)
+  // (#7559: a screenshot's on-device text landed in the pool; #7581: while a decision is in flight for a moment
+  // worth judging, it is judged again once that decision settles instead)
+  if set {
+    let text = self.lane_f_last_text
+    if self.active_eval_seq.is_some() && text != "" && self.card.is_none() && lane_f_entry(text) == LaneFEntry::Evaluate {
+      self.pending_ocr_reeval = Some((self.service.governance.auth_epoch, self.service.tracker.current_epoch(), input_text_hash(text)))
+    } else {
+      self.lane_f_fresh_evidence()
+    }
+  }
+  set
+}
+
+// (`#clearPendingOcr`: the screenshots still being read are let go, and a judgement waiting on one with them)
+fn ProactivityHost::clear_pending_ocr(self : ProactivityHost) -> Unit {
+  self.ocr.clear()
+  self.pending_ocr_reeval = None
 }
 
 ///|
@@ -3725,6 +3892,25 @@ pub fn ProactivityHost::set_helper_paths(self : ProactivityHost, file_card_prog 
 }
 
 ///|
+/// Launches `CommaComputerUseDaemon --proactivity-accessibility-prompt` off the render thread; falls back to the
+/// Accessibility settings pane when the helper path is missing, the worker is unavailable, or the launch fails.
+pub fn ProactivityHost::request_accessibility(self : ProactivityHost) -> Unit {
+  if !self.service.supported {
+    return
+  }
+  if self.sensor_prog != "" {
+    match self.api_worker {
+      Some(worker) =>
+        if worker.send(ProactivityApiCmd::RequestAccessibility(self.sensor_prog)) {
+          return
+        }
+      None => ()
+    }
+  }
+  let _ = (self.preview_ports.open_url)(ACCESSIBILITY_SETTINGS_URL)
+}
+
+///|
 pub fn ProactivityHost::dispose(self : ProactivityHost) -> Unit {
   if !self.service.supported {
     return
@@ -3829,7 +4015,7 @@ fn ProactivityHost::apply_file_card_effects(self : ProactivityHost, effects : Ar
       }
       FileCardBridgeEffect::HostExited => {
         self.active_file_card = None
-        self.ocr.clear()
+        self.clear_pending_ocr()
         match self.card {
           Some(card) => self.forget_card(card, "host_exited")
           None => ()
@@ -3877,6 +4063,7 @@ pub fn ProactivityHost::apply_service_effects(self : ProactivityHost, effects : 
         }
       }
       ProactivityEffect::StartSensor => {
+        self.sensor_closed_seen = false
         if self.sensor_prog != "" && self.active_sensor.is_none() {
           match self.sensor_worker {
             Some(worker) => {
@@ -4052,6 +4239,7 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
             match self.active_sensor {
               Some((active_gen, _, _)) if active_gen == gen => {
                 self.active_sensor = None
+                self.sensor_closed_seen = true
                 self.lane_f_stop("sensor_closed")
                 self.safe_paster.abandon(LivenessFailure::NoSample)
                 self.apply_service_effects(self.service.on_sensor_closed(now))
@@ -4108,6 +4296,11 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
           ProactivityApiEv::UndoDiscardDone(draft_id, draft_rev, ok) => {
             self.apply_service_effects(self.service.on_undo_discard_result(draft_id, draft_rev, ok, now))
           }
+          ProactivityApiEv::DraftsListed(ws_id, ok, drafts) => self.drafts_listed(ws_id, ok, drafts)
+          ProactivityApiEv::AccessibilityPromptDone(ok) =>
+            if !ok {
+              let _ = (self.preview_ports.open_url)(ACCESSIBILITY_SETTINGS_URL)
+            }
           _ => ()
         }
       })
@@ -4230,7 +4423,7 @@ pub fn proactivity_follow(
     let blocked_wins = parse_proactivity_list_pref(signals::untracked(fn() { m.pref("proactivityBlockedWindows", "") }))
     let dev_id = signals::untracked(fn() { m.devices.get().local })
     let appearance = proactivity_appearance_of(signals::untracked(fn() { m.theme.get() }))
-    let loc = signals::untracked(fn() { comma_app::en_zh("en", "zh-CN") })
+    let loc = signals::untracked(fn() { comma_app::locale_id(comma_app::locale()) })
     let next = ProactivityConfig::{
       proactivity_enabled: feed.proactivity_enabled,
       sensor_enabled: sensor_on,
@@ -4299,6 +4492,14 @@ pub fn proactivity_follow(
     }
     None => ()
   }
+  // (Settings › Proactive suggestions: its ready drafts read as it opens in a workspace, and what it shows of this Mac's
+  // suggestions said whenever that changes)
+  root.reacts(fn() {
+    (m.settings.get() == Some(comma_app_state::SettingsTab::Proactivity) && m.settings_feed.get().proactivity_enabled, m.ui.workspace_id.get())
+  }, fn(k : (Bool, String)) { ph.list_drafts(if k.0 { k.1 } else { "" }) })
   ph.install_preview_window()
-  let _ = ui::on_before_frame(fn() { ph.drain() })
+  let _ = ui::on_before_frame(fn() {
+    ph.drain()
+    ph.publish_settings(bridge)
+  })
 }

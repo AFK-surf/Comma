@@ -34,15 +34,20 @@ pub fn passkey_ask(page_url : String, rp_id : String, challenge : String, allow 
   if colon >= 0 {
     host = host.slice(0, colon)
   }
-  let rp = if rp_id == "" { host } else { ascii_lower(rp_id) }
-  if !rp_covers(rp, host) {
-    return Err("the relying party " + rp + " is not this page's site")
+  // (the relying party as Chromium checks it: the host or a domain above it that is no public suffix)
+  let rp = match cable_rp_id(origin, rp_id) {
+    Ok(r) => r
+    Err(_) => return Err("the relying party " + (if rp_id == "" { host } else { ascii_lower(rp_id) }) + " is not this page's site")
   }
-  if challenge == "" || !is_b64url(challenge) {
+  // (bounds as wide as Chromium's (#7555): a challenge of up to 16 KiB, up to 256 credentials of up to 4 KiB each)
+  if !is_b64url(challenge) || challenge.length() > 21846 {
     return Err("the challenge is not base64url")
   }
+  if allow.length() > 256 {
+    return Err("too many credentials")
+  }
   for id in allow {
-    if !is_b64url(id) {
+    if !is_b64url(id) || id.length() > 5462 {
       return Err("a credential id is not base64url")
     }
   }

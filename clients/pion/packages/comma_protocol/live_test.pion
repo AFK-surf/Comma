@@ -279,3 +279,20 @@ test "plugins: a Colab account's compute units and VMs decode from its source's 
     Err(_) => ()
   }
 }
+
+// agentRequests.ts `taskCreateSchema`: a New task card's prompt, title and what it made; a result of another kind or an
+// outcome it cannot have fails the request; `completeTaskCreate`'s body says only what was made.
+test "cards: a task_create request and its completion's body" {
+  match decode_agent_request(j("{\"id\":\"t\",\"type\":\"task_create\",\"status\":\"completed\",\"outcome\":\"created\",\"task_create\":{\"prompt\":\"Fix it\",\"title\":null,\"result\":{\"kind\":\"request\",\"target_label\":\"Lin\"}}}")) {
+    Some(r) =>
+    match r.kind {
+      AgentRequestKind::TaskCreate(p, t, Some(x)) => debug_assert(p == "Fix it" && t == "" && x.kind == "request" && x.target_label == "Lin" && x.conversation_id == "", "prompt, no title, a request sent to Lin")
+      _ => debug_assert(false, "task_create")
+    }
+    None => debug_assert(false, "decoded")
+  }
+  debug_assert(decode_agent_request(j("{\"id\":\"t\",\"type\":\"task_create\",\"status\":\"completed\",\"task_create\":{\"prompt\":\"x\",\"result\":{\"kind\":\"pizza\"}}}")).is_none(), "an unknown kind")
+  debug_assert(decode_agent_request(j("{\"id\":\"t\",\"type\":\"task_create\",\"status\":\"completed\",\"outcome\":\"connected\",\"task_create\":{\"prompt\":\"x\"}}")).is_none(), "an outcome it cannot have")
+  debug_assert(decode_agent_request(j("{\"id\":\"t\",\"type\":\"task_create\",\"status\":\"pending\"}")).is_none(), "no task_create")
+  debug_assert(encode(agent_task_create_body("request", [("conversation_id", ""), ("target_label", "Lin")])) == "{\"kind\":\"request\",\"target_label\":\"Lin\"}", "only what was said")
+}

@@ -17,6 +17,8 @@
 //   refuses requests of a lease its gate does not hold, before anything is sent.
 // - Google sign-in: a loopback listener thread, the system browser opened by whoever runs the host (`OpenBrowser`),
 //   the page held until the core says how the sign-in ended (`GoogleDone`).
+// - A plan's or TokenDance's sign-in (the core's sign_in_loopback.pion): a loopback listener thread each
+//   (sign_in_host.pion), every return held until the core says its page; a provider's own bounded request.
 
 import "comma_core"
 import "comma_protocol"
@@ -25,6 +27,9 @@ import "comma_tls"
 
 // A download's bytes are written out each time this many have come (and at its end).
 pub let DOWNLOAD_FLUSH_BYTES : Int = 1048576
+
+// How far a download got is told at its first bytes, then at most once each this long (µs, monotonic).
+pub let DOWNLOAD_PROGRESS_US : Int64 = 200000L
 
 // A refused download's body is read at most this far (its error code is in it).
 let DOWNLOAD_ERROR_BODY_MAX : Int = 65536
@@ -76,6 +81,11 @@ pub enum HostCall {
   // id, link, station, relays, ips, credential, method, path, headers, body ("" none), timeout, a stream
   // (`Effect::MeshAsk`, `Effect::MeshStream`)
   MeshAsk(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], String, Int, Bool)
+  // A two-way stream (`Effect::MeshDuplex`): id, link, station, relays, ips, credential, method, path, headers,
+  // timeout; what is written on it, and its writing side finished.
+  MeshDuplex(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], Int)
+  MeshWrite(Int, ImmBytes)
+  MeshCloseWrite(Int)
   MeshCancel(Int)
   MeshReset
   // A socket through Salix (`Effect::MeshCarry`): id, URL, single-use ticket; its close.
@@ -87,6 +97,16 @@ pub enum HostCall {
   AnalyticsStop(Int)
   // The system's idle seconds read for the core (`Effect::ReadIdle`), on this thread: never the render thread's.
   ReadIdle(Int)
+  // A sign-in's loopback listener (`Effect::LoopbackListen`: id, port, path, source, URL scheme), a return's page (id,
+  // visit, page), its close; a page opened in the system browser.
+  LoopbackListen(Int, Int, String, String, String)
+  LoopbackReply(Int, Int, String)
+  LoopbackClose(Int)
+  OpenBrowser(String)
+  // A provider's own request (`Effect::ProviderFetch`): id, https address, headers, body, the most bytes answered.
+  ProviderFetch(Int, String, ImmArray[(String, String)], String, Int)
+  // A call to Bluetooth setup (`Effect::DeviceSetup`): this host has none, so it is refused (`NetEvent::DeviceSetupDone`).
+  DeviceSetup(Int)
 }
 
 pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
@@ -119,11 +139,21 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     HostCall::MeshAsk(id, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), r.body.unwrap_or(""), timeout, false)
     comma_core::Effect::MeshStream(id, r, timeout) =>
     HostCall::MeshAsk(id, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), r.body.unwrap_or(""), timeout, true)
+    comma_core::Effect::MeshDuplex(id, r, timeout) =>
+    HostCall::MeshDuplex(id, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), timeout)
+    comma_core::Effect::MeshWrite(id, bytes) => HostCall::MeshWrite(id, bytes.to_imm())
+    comma_core::Effect::MeshDuplexClose(id) => HostCall::MeshCloseWrite(id)
     comma_core::Effect::MeshCancel(id) => HostCall::MeshCancel(id)
     comma_core::Effect::MeshReset => HostCall::MeshReset
     comma_core::Effect::MeshCarry(id, url, ticket) => HostCall::MeshCarry(id, url, ticket)
     comma_core::Effect::MeshUncarry(id) => HostCall::MeshUncarry(id)
     comma_core::Effect::ReadIdle(id) => HostCall::ReadIdle(id)
+    comma_core::Effect::LoopbackListen(id, port, path, source, scheme) => HostCall::LoopbackListen(id, port, path, source, scheme)
+    comma_core::Effect::LoopbackReply(id, visit, page) => HostCall::LoopbackReply(id, visit, page)
+    comma_core::Effect::LoopbackClose(id) => HostCall::LoopbackClose(id)
+    comma_core::Effect::OpenBrowser(url) => HostCall::OpenBrowser(url)
+    comma_core::Effect::ProviderFetch(id, url, hs, body, max) => HostCall::ProviderFetch(id, url, hs.to_imm(), body, max)
+    comma_core::Effect::DeviceSetup(id, _, _) => HostCall::DeviceSetup(id)
   }
 }
 
@@ -207,6 +237,8 @@ pub enum NetEvent {
   // A download written (where, its bytes), or why not.
   Downloaded(Int, String, Int64)
   DownloadFailed(Int, String)
+  // How far a download got: its bytes come so far, and all it has (-1: not said, as a chunked answer's).
+  DownloadProgress(Int, Int64, Int64)
   Timer(Int)
   // window id, code, verifier, redirect uri, the held browser connection
   GoogleGrant(Int, String, String, String, Int)
@@ -237,6 +269,14 @@ pub enum NetEvent {
   AnalyticsDone(Int, Int)
   // The system's idle seconds (`HostCall::ReadIdle`): -1 where it cannot be told.
   IdleRead(Int, Double)
+  // A sign-in's listener open (id, port, PKCE verifier, its challenge, state), or not (id, why); a browser come back
+  // (id, visit, its request target, the held connection); the app's window brought to the front (received, denied).
+  LoopbackOpened(Int, Int, String, String, String)
+  LoopbackRefused(Int, String)
+  LoopbackVisit(Int, Int, String, Int)
+  // A Bluetooth setup call refused: id, why.
+  DeviceSetupDone(Int, String)
+  ReturnToApp
   Quit
 }
 
@@ -254,6 +294,7 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     NetEvent::Timer(id) => Some(comma_core::Input::TimerFired(id))
     NetEvent::Downloaded(id, path, size) => Some(comma_core::Input::DownloadDone(id, Ok((path, size))))
     NetEvent::DownloadFailed(id, why) => Some(comma_core::Input::DownloadDone(id, Err(why)))
+    NetEvent::DownloadProgress(id, got, total) => Some(comma_core::Input::DownloadProgress(id, got, total))
     NetEvent::GoogleGrant(id, code, verifier, redirect, _conn) =>
     Some(comma_core::Input::GoogleGranted(id, Ok(comma_protocol::GoogleGrant::{
       authorization_code: code,
@@ -270,6 +311,9 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     NetEvent::VoiceCallMessage(id, text) => Some(comma_core::Input::VoiceCallMessage(id, text))
     NetEvent::VoiceCallClosed(id, code, reason) => Some(comma_core::Input::VoiceCallClosed(id, code, reason))
     NetEvent::IdleRead(id, s) => Some(comma_core::Input::IdleRead(id, s))
+    NetEvent::LoopbackOpened(id, port, verifier, challenge, state) => Some(comma_core::Input::LoopbackOpened(id, Ok((port, verifier, challenge, state))))
+    NetEvent::LoopbackRefused(id, why) => Some(comma_core::Input::LoopbackOpened(id, Err(why)))
+    NetEvent::LoopbackVisit(id, visit, target, _conn) => Some(comma_core::Input::LoopbackVisit(id, visit, target))
     NetEvent::MeshOpened(id, ok, endpoint, key, why) => Some(comma_core::Input::MeshOpened(id, if ok { Ok((endpoint, key)) } else { Err(why) }))
     NetEvent::MeshDone(id, kind, status, hs, body, code, words) =>
     Some(comma_core::Input::MeshDone(id, if kind == 0 {
@@ -283,6 +327,7 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     NetEvent::MeshData(id, data) => Some(comma_core::Input::MeshChunk(id, data.to_bytes()))
     NetEvent::MeshCarried(id, ok, why) => Some(comma_core::Input::MeshCarried(id, if ok { Ok(()) } else { Err(why) }))
     NetEvent::MeshCarryEnded(id) => Some(comma_core::Input::MeshCarryEnded(id))
+    NetEvent::DeviceSetupDone(id, why) => Some(comma_core::Input::DeviceSetupDone(id, Err(why)))
     _ => None
   }
 }
@@ -324,6 +369,12 @@ pub struct NetHost {
   // How the system's idle seconds are read here (`set_idle_reader`: the desktop's hostapi::system_idle_seconds); -1
   // where none is given (the phones).
   mut idle_reader : () -> Double
+  // Sign-ins' loopback listeners by id, and the returns waiting for their page (`<id>:<visit>` -> (id, connection)).
+  loops : Map[Int, LoopListener]
+  loop_held : Map[String, (Int, Int)]
+  // An end-to-end run's provider stand-in (`set_provider_fixture`, plain HTTP on this machine): where a provider's
+  // request goes, whatever address it names.
+  mut provider_fixture : Option[Origin]
 }
 
 // `events` is the host's one inbox: the calls sent to it and the results its threads post.
@@ -349,6 +400,9 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     analytics: AnalyticsSends::new(),
     analytics_fixture: None,
     idle_reader: fn() { -1.0 },
+    loops: Map::new(),
+    loop_held: Map::new(),
+    provider_fixture: None,
   }
 }
 
@@ -479,6 +533,9 @@ fn NetHost::shut(self : NetHost, w : World) -> Unit {
     }
   }
   self.held.clear()
+  for id in self.loops.keys() {
+    self.loop_close(w, id)
+  }
   self.voice_ws.close_call(false)
   match self.mesh {
     Some(j) => send_mesh_job(j, MeshJob::Stop)
@@ -524,6 +581,10 @@ fn NetHost::receive(self : NetHost, ev : NetEvent) -> NetEvent {
       self.google_locales.remove(id)
       ev
     }
+    NetEvent::LoopbackVisit(id, visit, _, conn) => {
+      self.loop_held.set(id.to_string() + ":" + visit.to_string(), (id, conn))
+      ev
+    }
     _ => ev
   }
 }
@@ -561,6 +622,18 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     HostCall::MeshOpen(id, key, relays, policy) => send_mesh_job(self.mesh_jobs(s), MeshJob::Open(id, key, relays, policy))
     HostCall::MeshAsk(id, link, station, relays, ips, cred, method, path, hs, body, timeout, stream) =>
     send_mesh_job(self.mesh_jobs(s), MeshJob::Ask(id, link, station, relays, ips, cred, method, path, hs, body, timeout, stream))
+    HostCall::MeshDuplex(id, link, station, relays, ips, cred, method, path, hs, timeout) =>
+    send_mesh_job(self.mesh_jobs(s), MeshJob::Duplex(id, link, station, relays, ips, cred, method, path, hs, timeout))
+    HostCall::MeshWrite(id, bytes) =>
+    match self.mesh {
+      Some(j) => send_mesh_job(j, MeshJob::Write(id, bytes))
+      None => ()
+    }
+    HostCall::MeshCloseWrite(id) =>
+    match self.mesh {
+      Some(j) => send_mesh_job(j, MeshJob::CloseWrite(id))
+      None => ()
+    }
     HostCall::MeshCancel(id) =>
     match self.mesh {
       Some(j) => send_mesh_job(j, MeshJob::Cancel(id))
@@ -580,6 +653,12 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     HostCall::AnalyticsCapture(gen, base, body) => self.analytics_capture(w, s, gen, base, body)
     HostCall::AnalyticsStop(gen) => self.analytics_stop(gen)
     HostCall::ReadIdle(id) => { let _ = self.events.send(NetEvent::IdleRead(id, (self.idle_reader)())) }
+    HostCall::LoopbackListen(id, port, path, source, scheme) => self.loop_listen(w, s, id, port, path, source, scheme)
+    HostCall::LoopbackReply(id, visit, page) => self.loop_reply(w, id, visit, page)
+    HostCall::LoopbackClose(id) => self.loop_close(w, id)
+    HostCall::OpenBrowser(url) => events.send(NetEvent::OpenBrowser(url))
+    HostCall::ProviderFetch(id, url, hs, body, max) => self.start_provider_fetch(w, s, id, url, hs, body, max)
+    HostCall::DeviceSetup(id) => { let _ = self.events.send(NetEvent::DeviceSetupDone(id, "unsupported")) }
   }
 }
 
@@ -983,7 +1062,52 @@ pub fn download_file_name(name : String) -> String {
     }
   }
   let t = sb.to_string().trim(" .").to_string()
-  if t == "" { "download" } else if t.length() > 200 { t.slice(t.length() - 200, t.length()) } else { t }
+  if t == "" {
+    return "download"
+  }
+  if t.length() <= DOWNLOAD_NAME_MAX {
+    return t
+  }
+  // (too long: its start and its extension kept, cut between whole characters, so the system's UTF-16 name is made of
+  // it (Windows refuses a broken one))
+  let mut dot = -1
+  for i in 0..<t.length() {
+    if t.code_unit_at(i) == 0x2E {
+      dot = i
+    }
+  }
+  let ext = if dot > 0 && t.length() - dot <= DOWNLOAD_EXT_MAX { t.slice(dot, t.length()) } else { "" }
+  let mut end = DOWNLOAD_NAME_MAX - ext.length()
+  while end > 0 && (t.code_unit_at(end) & 0xC0) == 0x80 {
+    end = end - 1
+  }
+  let head = t.slice(0, end).trim(" .").to_string()
+  (if head == "" { "download" } else { head }) + ext
+}
+
+// (a file name's longest in bytes, and the longest extension kept with it as it is cut)
+let DOWNLOAD_NAME_MAX : Int = 200
+let DOWNLOAD_EXT_MAX : Int = 16
+
+// (the waits before each try again of a write Windows refuses for a moment, as an antivirus scanning the file just
+// closed holds it (`ERROR_SHARING_VIOLATION`), in ms)
+let DOWNLOAD_RETRY_MS : Array[Int] = [10, 25, 50, 100]
+
+// Whether `f` did it, tried again after each of `DOWNLOAD_RETRY_MS` while `again` holds (never once `intr` fired).
+fn download_retried(w : World, intr : comma_tls::Interrupt, f : () -> Bool, again~ : () -> Bool = fn() { true }) -> Bool {
+  if f() {
+    return true
+  }
+  for ms in DOWNLOAD_RETRY_MS {
+    if intr.fired() || !again() {
+      return false
+    }
+    sleep_ms(w, ms)
+    if f() {
+      return true
+    }
+  }
+  false
 }
 
 // The `n`th other name for `name` ("notes (1).md"): the number before its extension.
@@ -999,6 +1123,58 @@ pub fn download_other_name(name : String, n : Int) -> String {
   } else {
     name + " (" + n.to_string() + ")"
   }
+}
+
+///|
+/// A download's whole size as its answer's head says it (`content-length`, any case): -1 where it says none, says it
+/// wrong, or sends it chunked.
+pub fn download_total(headers : Array[(String, String)]) -> Int64 {
+  let mut total = -1L
+  for h in headers {
+    let name = comma_protocol::ascii_lower(h.0)
+    if name == "transfer-encoding" {
+      return -1L
+    }
+    if name == "content-length" {
+      let v = h.1.trim(" ").to_string()
+      let mut n = 0L
+      if v == "" || v.length() > 18 {
+        return -1L
+      }
+      for i in 0..<v.length() {
+        let c = v.code_unit_at(i)
+        if c < 0x30 || c > 0x39 {
+          return -1L
+        }
+        n = n * 10L + (c - 0x30).to_int64()
+      }
+      total = n
+    }
+  }
+  total
+}
+
+///|
+/// When a download's progress is told (`NetEvent::DownloadProgress`): at its first bytes, then at most once each
+/// `DOWNLOAD_PROGRESS_US`; never once it is given up or its write failed.
+pub struct DownloadMeter {
+  mut told_us : Int64
+  mut told : Bool
+}
+
+pub fn DownloadMeter::new() -> DownloadMeter {
+  DownloadMeter::{ told_us: 0L, told: false }
+}
+
+///|
+/// Whether to tell how far it got now (`now_us`, monotonic), while it still `goes`; marked told if so.
+pub fn DownloadMeter::due(self : DownloadMeter, now_us : Int64, goes : Bool) -> Bool {
+  if !goes || (self.told && now_us - self.told_us < DOWNLOAD_PROGRESS_US) {
+    return false
+  }
+  self.told = true
+  self.told_us = now_us
+  true
 }
 
 fn NetHost::start_download(self : NetHost, w : World, s : Scope, id : Int, wr : WireRequest, name : String) -> Unit {
@@ -1046,11 +1222,26 @@ fn NetHost::start_download(self : NetHost, w : World, s : Scope, id : Int, wr : 
     let mut wrote_err = ""
     let refusal = StringBuilder::new()
     let mut refusal_len = 0
+    let mut total = -1L
+    let meter = DownloadMeter::new()
     let flush = fn() -> Unit {
       if held_len > 0 && wrote_err == "" {
-        match fs_append(w, part, held.to_string()) {
-          Ok(_) => written = written + held_len.to_int64()
-          Err(e) => wrote_err = e
+        let chunk = held.to_string()
+        let mut why = ""
+        // (tried again only while nothing of it was written: the part as long as before)
+        let ok = download_retried(w, intr, fn() {
+          match fs_append(w, part, chunk) {
+            Ok(_) => true
+            Err(e) => {
+              why = e
+              false
+            }
+          }
+        }, again=fn() { let n = fs_size(w, part); n == written || (written == 0L && n < 0L) })
+        if ok {
+          written = written + held_len.to_int64()
+        } else {
+          wrote_err = if why == "" { "write_failed" } else { why }
         }
       }
       held.reset()
@@ -1058,13 +1249,19 @@ fn NetHost::start_download(self : NetHost, w : World, s : Scope, id : Int, wr : 
     }
     let r = exchange(w, origin, encoded, intr, fn(ev : ResponseEvent) -> Bool {
       match ev {
-        ResponseEvent::Head(st, _) => status = st
+        ResponseEvent::Head(st, hs) => {
+          status = st
+          total = download_total(hs)
+        }
         ResponseEvent::Body(b) =>
         if status >= 200 && status < 300 {
           held.write_bytes(b)
           held_len = held_len + b.length()
           if held_len >= DOWNLOAD_FLUSH_BYTES {
             flush()
+          }
+          if meter.due(clock_monotonic_us(), !intr.fired() && wrote_err == "") {
+            events.send(NetEvent::DownloadProgress(id, written + held_len.to_int64(), total))
           }
         } else if refusal_len < DOWNLOAD_ERROR_BODY_MAX {
           refusal_len = refusal_len + b.length()
@@ -1105,7 +1302,7 @@ fn NetHost::start_download(self : NetHost, w : World, s : Scope, id : Int, wr : 
           target = dir + sep + download_other_name(file, n)
           n = n + 1
         }
-        if fs_exists(w, target) || !fs_rename(w, part, target) {
+        if fs_exists(w, target) || !download_retried(w, intr, fn() { fs_rename(w, part, target) }) {
           fail("write_failed")
         } else {
           events.send(NetEvent::Downloaded(id, target, written))

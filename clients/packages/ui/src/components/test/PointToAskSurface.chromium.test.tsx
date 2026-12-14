@@ -987,3 +987,55 @@ it("shows fill-back pill only for editable targets alongside a permanent icon-on
   const copiedBtn = getByRole("button", { name: "Copied" });
   expect(copiedBtn.querySelector(".t-icon-swap")?.getAttribute("data-state")).toBe("b");
 });
+
+it("keeps the transcript scrollbar flush with the card right edge without overlapping bubbles", async () => {
+  await page.viewport(640, 640);
+  const longAnswer = Array.from(
+    { length: 10 },
+    (_, i) => `- Point ${i + 1}: detailed summary item for scrolling verification.`
+  ).join("\n");
+  const { container, getByTestId } = render(
+    <PointToAskPanel
+      appName="Slack"
+      summary="Long conversation summary"
+      messages={[
+        { id: "u1", role: "user", text: "Summarize" },
+        { id: "a1", role: "assistant", text: longAnswer },
+      ]}
+      status="answered"
+      draftText=""
+      onSubmit={vi.fn()}
+      onRetry={vi.fn()}
+      onOpenMain={vi.fn()}
+      onClose={vi.fn()}
+    />
+  );
+  const card = getByTestId("point-to-ask-card").getBoundingClientRect();
+  const viewport = container
+    .querySelector('[data-slot="scroll-area-viewport"]')!
+    .getBoundingClientRect();
+  const userBubble = container
+    .querySelector('[data-bubble-tail="right"]')!
+    .getBoundingClientRect();
+  const composer = container
+    .querySelector('[data-testid="ai-input-shell"]')!
+    .getBoundingClientRect();
+
+  // ScrollArea viewport spans flush to the card's inner edges (1px border each side).
+  expect(Math.abs(viewport.left - card.left)).toBeLessThanOrEqual(2);
+  expect(Math.abs(card.right - viewport.right)).toBeLessThanOrEqual(2);
+
+  // Content bubbles and composer retain 16px horizontal padding inside the card.
+  expect(card.right - userBubble.right).toBeGreaterThanOrEqual(15);
+  expect(card.right - composer.right).toBeGreaterThanOrEqual(15);
+  expect(composer.left - card.left).toBeGreaterThanOrEqual(15);
+
+  const scrollbar = container.querySelector<HTMLElement>(
+    '[data-slot="scroll-area-scrollbar"][data-axis="vertical"]'
+  );
+  expect(scrollbar).not.toBeNull();
+  const sb = scrollbar!.getBoundingClientRect();
+  // Scrollbar sits flush against the card right edge (1px border + 2px scrollbar inset).
+  expect(card.right - sb.right).toBeLessThanOrEqual(4);
+  expect(userBubble.right).toBeLessThanOrEqual(sb.left);
+});

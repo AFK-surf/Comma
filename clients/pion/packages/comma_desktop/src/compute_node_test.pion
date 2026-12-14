@@ -1,0 +1,744 @@
+// This Mac's compute node with a made-up helper, files and cloud (no Agent VMM here): every path index.ts takes, the
+// receipts and records it refuses, and the Host maintenance records. A port that calls back into the service models
+// one of Electron's calls interleaving with another.
+
+import "comma_app"
+
+// (the made-up Mac: the helper answers each command as `answer` says and everything it ran is logged; the cloud answers
+// as its fields say; files in memory, `writable` false makes every write fail)
+struct CnRig {
+  files : Map[String, String]
+  log : Array[String]
+  cloud : Array[String]
+  mut now : Int64
+  mut ids : Int
+  mut writable : Bool
+  mut write_ok : (String) -> Bool
+  mut answer : (String, Array[String]) -> Result[String, ComputeCommandError]
+  mut remote : ComputeRemote
+  mut authorize : (String, String) -> Result[(String, String), ComputeCommandError]
+  mut revoke_status : String
+  mut cancel : Result[(String, Bool), ComputeCommandError]
+  mut ensure : () -> Result[Unit, ComputeCommandError]
+  mut installation : String
+  mut gen : String
+}
+
+fn cn_remote(status : String) -> ComputeRemote {
+  ComputeRemote::{ status, host_bound: Some(true), device_id: "dev-1", connected: Some(true), work_activity: "idle", error_code: "" }
+}
+
+fn cn_rig() -> CnRig {
+  CnRig::{
+    files: Map::new(), log: [], cloud: [], now: 1000L, ids: 0, writable: true, write_ok: fn(_t) { true }, answer: fn(_c, _a) { Ok("null") },
+    remote: cn_remote("processing"), authorize: fn(_r, _w) { Ok(("reg-1", "{\"registration_id\":\"reg-1\"}")) }, revoke_status: "removed",
+    cancel: Ok(("reg-1", false)), ensure: fn() { Ok(()) }, installation: "installed", gen: "g1",
+  }
+}
+
+fn cn_ok[T](r : Result[T, String]) -> T { match r { Ok(v) => v; Err(e) => panic(e) } }
+fn cn_some[T](o : Option[T]) -> T { match o { Some(v) => v; None => panic("none") } }
+fn cn_count(xs : Array[String], prefix : String) -> Int { let mut n = 0; for x in xs { if x.starts_with(prefix) { n += 1 } }; n }
+fn cn_arg(args : Array[String], name : String) -> String { for i in 0..<args.length() - 1 { if args[i] == name { return args[i + 1] } }; "" }
+fn cn_receipt(id : String, kind : String, outcome : String, reg~ : String = "reg-1") -> String {
+  "{\"requestId\":\"" + id + "\",\"kind\":\"" + kind + "\",\"outcome\":\"" + outcome + "\",\"targetRegistrationId\":\"" + reg + "\"}"
+}
+fn cn_fail(code : String, reason~ : String = "operation_failed", id~ : String = "", why~ : String = "command_failed") -> ComputeCommandError {
+  ComputeCommandError::{ reason: why, message: code, code, native_reason: reason, request_id: id }
+}
+let cn_status_present : String = "{\"hostLoaded\":true,\"hostReadable\":true,\"hostHealthy\":true,\"hostInstalled\":true,\"connectorLoaded\":true,\"registrationRead\":\"present\",\"deviceId\":\"dev-1\",\"deviceIdentityState\":\"ready\",\"contractVersion\":1}"
+let cn_status_absent : String = "{\"hostLoaded\":true,\"hostReadable\":true,\"hostHealthy\":true,\"registrationRead\":\"absent\",\"deviceId\":\"dev-2\",\"deviceIdentityState\":\"ready\",\"contractVersion\":1}"
+
+fn CnRig::ports(self : CnRig) -> ComputeHostPorts {
+  ComputeHostPorts::{
+    run: fn(file, args, _stdin, _t) {
+      debug_assert(file == "/helper" && args[1] == "--service-type" && args[2] == "agent", "every command names the agent service")
+      self.log.push(args[0])
+      (self.answer)(args[0], args)
+    },
+    read: fn(p) { match self.files.get(p) { Some(t) => if t == "<unreadable>" { Err(false) } else { Ok(t) }; None => Err(true) } },
+    write: fn(p, t) { let ok = self.writable && (self.write_ok)(t); if ok { self.files.set(p, t) }; ok },
+    remove: fn(p) { self.files.remove(p); true },
+    now: fn() { self.now },
+    new_id: fn() { self.ids += 1; "req-" + self.ids.to_string() },
+  }
+}
+
+fn CnRig::authority(self : CnRig) -> ComputeAuthority {
+  ComputeAuthority::{
+    authorize: fn(req, ws) { self.cloud.push("authorize " + req + " " + ws); (self.authorize)(req, ws) },
+    retry: fn(ws, reg) { self.cloud.push("retry " + ws + " " + reg); Ok((reg, "{\"registration_id\":\"" + reg + "\"}")) },
+    configure: fn(ws, reg, on) { self.cloud.push("configure " + ws + " " + reg + " " + on.to_string()); Ok(if on { "processing" } else { "stopped" }) },
+    revoke: fn(ws, reg) { self.cloud.push("revoke " + ws + " " + reg); Ok(self.revoke_status) },
+    // (a Registration the cloud revoked reads as removed; another reads as `remote` says)
+    inspect: fn(ws, reg) { Ok(if self.cloud.contains("revoke " + ws + " " + reg) && self.revoke_status == "removed" { { ..self.remote, status: "removed" } } else { self.remote }) },
+    cancel_request: fn(ws, req) { self.cloud.push("cancel " + ws + " " + req); self.cancel },
+    recovery_descriptor: fn(ws, reg) { self.cloud.push("descriptor " + ws + " " + reg); Ok("{\"registration_id\":\"" + reg + "\"}") },
+  }
+}
+
+fn cn_ensure(r : CnRig) -> Result[Unit, ComputeCommandError] {
+  r.log.push("ensure")
+  (r.ensure)()
+}
+
+fn cn_options(r : CnRig, preparation~ : Bool = false) -> ComputeNodeOptions {
+  ComputeNodeOptions::{
+    path: "/intent.json", helper: "/helper", ports: r.ports(), authority: r.authority(), eligible: true,
+    preparation: if preparation { Some(ComputePreparation::{ ensure: fn(_d) { cn_ensure(r) }, rebuild: fn() { Ok(()) }, phase: fn() { "ready" } }) } else { None },
+    update_host: None, reinstall_host: None, host_installation: Some(fn() { r.installation }), generation: Some(fn() { r.gen }),
+    account_owner: Some(("https://salix.example", "lin")),
+  }
+}
+
+// (a healthy Host whose Registration is present; every request's receipt as `outcome` once a command ran it)
+fn cn_healthy(r : CnRig, outcome : String) -> Unit {
+  r.answer = fn(cmd, args) {
+    match cmd {
+      "status" => Ok(cn_status_present)
+      "operation" => Ok(if cn_count(r.log, "registration-") == 0 { "null" } else { cn_receipt(cn_arg(args, "--request-id"), "registration-claim", outcome) })
+      "registration-claim" | "registration-enable" | "registration-recover" => Ok(cn_receipt(cn_arg(args, "--request-id"), cmd, outcome))
+      _ => Ok("{}")
+    }
+  }
+}
+
+fn cn_opened(r : CnRig, preparation~ : Bool = false) -> ComputeNodeService {
+  ComputeNodeService::open(cn_options(r, preparation~))
+}
+
+fn cn_expect(s : ComputeNodeService) -> Option[comma_app::ComputeExpectedBinding] {
+  comma_app::expected_binding(Some(s.state()))
+}
+
+test "enable: authorized under its own request, claimed with its ticket, ready once the cloud and the Host say so" {
+  let r = cn_rig()
+  cn_healthy(r, "pending")
+  let s = cn_opened(r)
+  let st = cn_ok(s.configure("ws-1"))
+  debug_assert(r.cloud[0] == "authorize req-1 ws-1" && r.log.contains("registration-claim"), "authorized and claimed: " + r.log.join(", "))
+  debug_assert(st.status == "processing" && st.binding_registration_id == "reg-1" && s.due_at() > 0L, "processing, kept going: " + st.status)
+  r.remote = cn_remote("ready")
+  r.now = s.due_at()
+  let st2 = cn_ok(s.wake())
+  debug_assert(st2.status == "ready", "ready: " + st2.status + " " + st2.problem)
+  let saved = cn_ok(parse_compute_intent(cn_some(r.files.get("/intent.json"))))
+  debug_assert(saved.workspace_id == "ws-1" && saved.deadline_at == 0L && saved.account_owner == Some(("https://salix.example", "lin")), "saved with its owner")
+  debug_assert(s.configure("ws-2").is_err(), "a second workspace needs a disconnect first")
+}
+
+test "P0: a newer Comma's intent is read only: never written, even as its disconnect completes" {
+  let r = cn_rig()
+  let text = "{\"version\":6,\"desiredEnabled\":false,\"revision\":4,\"registrationId\":\"reg-1\",\"workspaceId\":\"ws-1\",\"request\":{\"requestId\":\"req-9\",\"kind\":\"remove\"},\"continuation\":{\"deadlineAt\":99999999},\"futureField\":{\"x\":1}}"
+  r.files.set("/intent.json", text)
+  r.remote = { ..cn_remote("removed"), host_bound: Some(false) }
+  r.answer = fn(cmd, args) { match cmd { "operation" => Ok(cn_receipt(cn_arg(args, "--request-id"), "registration-remove", "succeeded")); _ => Ok(cn_status_absent) } }
+  let s = cn_opened(r)
+  debug_assert(s.state().status == "removed", "its removal is read: " + s.state().status)
+  debug_assert(s.configure("ws-1").is_err() && s.remove(None).is_err() && s.resume().is_err(), "every change refused")
+  let _ = s.host_data_reset()
+  let _ = s.refresh()
+  debug_assert(s.writes() == 0 && cn_some(r.files.get("/intent.json")) == text, "not one write; the record as it was")
+}
+
+test "P1: a write that fails stops the step: nothing is authorized or claimed on an unsaved request" {
+  let r = cn_rig()
+  cn_healthy(r, "pending")
+  r.writable = false
+  let s = cn_opened(r)
+  debug_assert(s.configure("ws-1").is_err(), "the failed save is said")
+  debug_assert(r.cloud.length() == 0 && cn_count(r.log, "registration-") == 0, "nothing authorized or claimed: " + r.cloud.join("; "))
+  // (the intent's fields are checked as index.ts's schema checks them, and its old shape migrates)
+  debug_assert(parse_compute_intent("{\"version\":5,\"desiredEnabled\":true,\"revision\":2,\"registrationId\":5}").is_err(), "an id of the wrong type")
+  debug_assert(parse_compute_intent("{\"version\":5,\"desiredEnabled\":true,\"revision\":2,\"continuation\":{\"deadlineAt\":-1}}").is_err(), "a negative deadline")
+  let old = cn_ok(parse_compute_intent("{\"version\":3,\"desiredEnabled\":true,\"revision\":2,\"operation\":{\"requestId\":\"op-1\",\"kind\":\"configure\"},\"installOperationId\":\"inst-1\"}"))
+  debug_assert(old.request == Some(("inst-1", "configure")), "the old configure keeps its install operation's id")
+  let sb = StringBuilder::new()
+  for _ in 0..<compute_record_limit { sb.write_string("a") }
+  debug_assert(parse_compute_intent("{\"x\":\"" + sb.to_string() + "\"}").is_err(), "over its limit")
+  // (another account's intent is not this one's)
+  let other = cn_rig()
+  other.files.set("/intent.json", "{\"version\":5,\"desiredEnabled\":true,\"revision\":2,\"accountOwner\":{\"audience\":\"https://salix.example\",\"subject\":\"kai\"}}")
+  let o = cn_opened(other)
+  debug_assert(o.state().problem == "intent_unreadable" && o.configure("ws-1").is_err() && o.writes() == 0, "another account's intent refused")
+}
+
+test "P1: a disconnect confirmed on a binding that changed since is refused; the binding shown is accepted" {
+  let r = cn_rig()
+  cn_healthy(r, "succeeded")
+  let s = cn_opened(r)
+  let _ = s.configure("ws-1")
+  let seen = cn_expect(s)
+  // (the binding moves on: a reset marks it for a rebind)
+  let _ = s.host_data_reset()
+  debug_assert(s.remove(seen).is_err() && cn_count(r.log, "registration-remove") == 0, "the old confirmation is refused")
+  debug_assert(s.reauthorize(cn_some(seen)).is_err(), "a recovery confirmed on the old binding too")
+  // (the session changed since the page read it)
+  let now = cn_expect(s)
+  r.gen = "g2"
+  debug_assert(s.remove(now).is_err() && cn_count(r.log, "registration-remove") == 0, "another session's confirmation")
+  r.gen = "g1"
+  let _ = s.refresh()
+  debug_assert(s.remove(cn_expect(s)).is_ok() && r.log.contains("registration-remove"), "the binding shown is disconnected")
+}
+
+test "P1: a command's own receipt must be of that command; another request's fence is read without the Registration" {
+  let r = cn_rig()
+  cn_healthy(r, "pending")
+  let s = cn_opened(r)
+  let _ = s.configure("ws-1")
+  // (the enable answers with a claim's receipt: refused, never taken as the enable's)
+  r.answer = fn(cmd, args) {
+    match cmd {
+      "status" => Ok(cn_status_present)
+      "operation" => Ok("null")
+      "registration-enable" => Ok(cn_receipt(cn_arg(args, "--request-id"), "registration-claim", "succeeded"))
+      _ => Ok("{}")
+    }
+  }
+  let _ = s.host_data_reset()
+  let st = cn_ok(s.resume())
+  debug_assert(st.problem == "setup_failed" && st.problem_detail.contains("another action"), "the claim's receipt refused: " + st.problem + " " + st.problem_detail)
+  // (another request's fence: read again without the Registration; the current request is not taken as blocked)
+  let reads : Array[String] = []
+  r.answer = fn(cmd, args) {
+    match cmd {
+      "operation" => {
+        reads.push(cn_arg(args, "--registration-id"))
+        if cn_arg(args, "--registration-id") != "" { Err(cn_fail("request_blocked", reason="local_owner_fence", id="req-other")) } else { Ok("null") }
+      }
+      _ => Ok(cn_status_present)
+    }
+  }
+  let st2 = cn_ok(s.refresh())
+  debug_assert(reads == ["reg-1", ""] && st2.problem != "request_blocked", "read again without it: " + reads.join(","))
+  // (its own fence: blocked)
+  r.answer = fn(cmd, args) { match cmd { "operation" => Err(cn_fail("request_blocked", reason="local_owner_fence", id=cn_arg(args, "--request-id"))); _ => Ok(cn_status_present) } }
+  let st3 = cn_ok(s.refresh())
+  debug_assert(st3.problem == "request_blocked" && st3.primary_action == "remove", "blocked: " + st3.problem)
+}
+
+test "P1: a first setup that failed continues to ready; a succeeded request is only observed, never run again" {
+  let r = cn_rig()
+  cn_healthy(r, "succeeded")
+  r.authorize = fn(_r, _w) { Err(cn_fail("cloud_unavailable", why="outcome_unknown")) }
+  let s = cn_opened(r, preparation=true)
+  let st = cn_ok(s.configure("ws-1"))
+  debug_assert(r.log.contains("ensure") && st.problem == "operation_unknown" && st.primary_action == "continue", "the unknown outcome said: " + st.problem)
+  r.authorize = fn(_r, _w) { Ok(("reg-1", "{\"registration_id\":\"reg-1\"}")) }
+  r.remote = cn_remote("ready")
+  let st2 = cn_ok(s.resume())
+  debug_assert(st2.status == "ready" && st2.problem == "", "the old problem gone, ready: " + st2.status + " " + st2.problem)
+  let claims = cn_count(r.log, "registration-")
+  let _ = s.resume()
+  debug_assert(cn_count(r.log, "registration-") == claims, "the succeeded request is observed only")
+  // (a preparation that fails stops before anything is authorized)
+  let p = cn_rig()
+  p.ensure = fn() { Err(cn_fail("download_failed")) }
+  let ps = cn_opened(p, preparation=true)
+  let pst = cn_ok(ps.configure("ws-1"))
+  debug_assert(pst.problem == "setup_failed" && p.cloud.length() == 0, "the preparation's failure: " + pst.problem)
+}
+
+test "P1: a pending recovery continues as a recovery; a reset device revokes the old Registration and is authorized anew" {
+  let r = cn_rig()
+  cn_healthy(r, "pending")
+  let s = cn_opened(r)
+  let _ = s.configure("ws-1")
+  // (the request's receipt is a pending recovery: it continues with registration-recover, never an enable)
+  r.answer = fn(cmd, args) {
+    match cmd {
+      "operation" | "registration-recover" => Ok(cn_receipt(cn_arg(args, "--request-id"), "registration-recover", "pending"))
+      _ => Ok(cn_status_present)
+    }
+  }
+  let _ = s.resume()
+  debug_assert(r.log.contains("registration-recover") && !r.log.contains("registration-enable"), "recovered: " + r.log.join(","))
+  // (the Host's data was reset: absent here, the cloud's device another and not connected: revoke, then authorize anew)
+  let t = cn_rig()
+  cn_healthy(t, "succeeded")
+  let ts = cn_opened(t)
+  let _ = ts.configure("ws-1")
+  t.remote = { ..cn_remote("processing"), connected: Some(false) }
+  t.authorize = fn(_r, _w) { Ok(("reg-2", "{\"registration_id\":\"reg-2\"}")) }
+  t.answer = fn(cmd, args) {
+    match cmd {
+      "status" => Ok(if cn_arg(args, "--registration-id") == "reg-2" && t.log.contains("registration-claim") { cn_status_present } else { cn_status_absent })
+      "operation" => Ok(if cn_arg(args, "--registration-id") == "reg-2" && t.log.contains("registration-claim") { cn_receipt(cn_arg(args, "--request-id"), "registration-claim", "succeeded", reg="reg-2") } else { "null" })
+      "registration-claim" => Ok(cn_receipt(cn_arg(args, "--request-id"), "registration-claim", "succeeded", reg="reg-2"))
+      _ => Ok("{}")
+    }
+  }
+  let _ = cn_ok(ts.host_data_reset())
+  let _ = cn_ok(ts.host_reinstalled())
+  debug_assert(t.cloud.contains("revoke ws-1 reg-1") && cn_count(t.cloud, "authorize") == 2, "revoked, authorized anew: " + t.cloud.join("; "))
+  t.remote = cn_remote("ready")
+  let done = cn_ok(ts.refresh())
+  debug_assert(done.status == "ready" && done.binding_registration_id == "reg-2", "ready again on the new Registration: " + done.status + " " + done.problem)
+  // (the same device bound in the cloud: recovered, not reauthorized)
+  let u = cn_rig()
+  cn_healthy(u, "succeeded")
+  let us = cn_opened(u)
+  let _ = us.configure("ws-1")
+  u.answer = fn(cmd, args) {
+    match cmd {
+      "status" => Ok("{\"hostLoaded\":true,\"registrationRead\":\"absent\",\"deviceId\":\"dev-1\",\"deviceIdentityState\":\"ready\",\"contractVersion\":1}")
+      "operation" => Ok("null")
+      "registration-recover" => Ok(cn_receipt(cn_arg(args, "--request-id"), "registration-recover", "pending"))
+      _ => Ok("{}")
+    }
+  }
+  let _ = us.host_data_reset()
+  let _ = us.resume()
+  debug_assert(u.log.contains("registration-recover") && cn_count(u.cloud, "authorize") == 1, "recovered on the same device: " + u.cloud.join("; "))
+}
+
+test "P1 #6869: an authorization never answered is cancelled by its request; an uninstalled Host lets the workspace go" {
+  // (the remove arrives while the first preparation still runs: the cloud cancels the request, nothing native ran)
+  let r = cn_rig()
+  let s = cn_opened(r, preparation=true)
+  r.ensure = fn() {
+    let _ = s.remove(None)
+    Ok(())
+  }
+  let _ = s.configure("ws-1")
+  debug_assert(r.cloud.contains("cancel ws-1 req-1") && cn_count(r.log, "registration-") == 0, "cancelled by its request: " + r.cloud.join("; "))
+  debug_assert(s.state().status == "not_set" && s.state().binding_workspace_id == "", "the workspace let go: " + s.state().status)
+  // (a Host the person uninstalled: once the cloud revoked, the binding goes)
+  let u = cn_rig()
+  cn_healthy(u, "succeeded")
+  let us = cn_opened(u)
+  let _ = us.configure("ws-1")
+  u.installation = "not_installed"
+  u.answer = fn(_c, _a) { Err(cn_fail("enoent", why="missing")) }
+  let st = cn_ok(us.remove(cn_expect(us)))
+  debug_assert(st.status == "not_set" && st.binding_workspace_id == "" && u.cloud.contains("revoke ws-1 reg-1"), "revoked, let go: " + st.status)
+  // (a helper that only failed to answer is never taken for an uninstalled one)
+  let f = cn_rig()
+  cn_healthy(f, "succeeded")
+  let fs = cn_opened(f)
+  let _ = fs.configure("ws-1")
+  f.answer = fn(_c, _a) { Err(cn_fail("io", why="outcome_unknown")) }
+  let fst = cn_ok(fs.remove(cn_expect(fs)))
+  debug_assert(fst.binding_workspace_id == "ws-1" && fst.problem != "", "still bound: " + fst.problem)
+  // (a finished disconnect: removed, and another workspace may be chosen)
+  let d = cn_rig()
+  cn_healthy(d, "succeeded")
+  let ds = cn_opened(d)
+  let _ = ds.configure("ws-1")
+  d.answer = fn(cmd, args) { match cmd { "operation" => Ok(cn_receipt(cn_arg(args, "--request-id"), "registration-remove", "succeeded")); _ => Ok(cn_status_present) } }
+  let dst = cn_ok(ds.remove(cn_expect(ds)))
+  debug_assert(dst.status == "removed", "removed: " + dst.status)
+  cn_healthy(d, "pending")
+  debug_assert(ds.configure("ws-2").is_ok() && ds.state().binding_workspace_id == "ws-2", "another workspace after it")
+}
+
+test "a failed disconnect stays a disconnect; a Host data reset during an authorization supersedes the old request" {
+  let r = cn_rig()
+  cn_healthy(r, "succeeded")
+  let s = cn_opened(r)
+  let _ = s.configure("ws-1")
+  r.answer = fn(cmd, _args) { match cmd { "registration-remove" => Err(cn_fail("owner_busy")); "operation" => Ok("null"); _ => Ok(cn_status_present) } }
+  let st = cn_ok(s.remove(cn_expect(s)))
+  debug_assert(st.problem == "removal_failed" && st.primary_action == "continue", "removal failed: " + st.problem)
+  let before = cn_count(r.cloud, "authorize")
+  let st2 = cn_ok(s.resume())
+  debug_assert(st2.request_kind == "remove" && cn_count(r.cloud, "authorize") == before, "still the disconnect")
+  // (the reset arrives while the cloud authorizes: the old request never claims)
+  let t = cn_rig()
+  cn_healthy(t, "pending")
+  let ts = cn_opened(t)
+  let _ = ts.configure("ws-1")
+  let first = cn_some(ts.saved_intent().request).0
+  t.authorize = fn(_r, _w) {
+    let _ = ts.host_data_reset()
+    Ok(("reg-1", "{\"registration_id\":\"reg-1\"}"))
+  }
+  t.answer = fn(cmd, _args) { match cmd { "operation" => Ok(cn_receipt(first, "registration-claim", "succeeded")); _ => Ok(cn_status_absent) } }
+  let _ = ts.host_data_reset()
+  let now = cn_some(ts.saved_intent().request)
+  debug_assert(now.0 != first && now.1 == "configure" && ts.saved_intent().reset_pending_rebind, "a new configure request, marked for rebind")
+  debug_assert(ts.state().problem == "operation_unknown", "the old receipt never settles it: " + ts.state().problem)
+}
+
+test "a structured helper failure: blocked by the local owner, a maintenance refusal, an old helper's text" {
+  debug_assert(native_command_error("{\"error\":{\"code\":\"request_blocked\",\"reason\":\"local_owner_fence\",\"requestId\":\"r\"}}") == ("request_blocked", "local_owner_fence", "r"), "fence")
+  debug_assert(native_command_error("{\"error\":{\"code\":\"owner_busy\"}}") == ("owner_busy", "operation_failed", ""), "refusal")
+  debug_assert(native_command_error("{\"failureCode\":\"x\",\"failureStage\":\"stop\"}") == ("x", "stop", ""), "failure code")
+  debug_assert(native_command_error("Error: no") == ("", "", ""), "plain text")
+}
+
+let cn_u1 : String = "00000000-0000-4000-8000-0000000000a1"
+let cn_f1 : String = "00000000-0000-4000-8000-0000000000f1"
+let cn_f3 : String = "00000000-0000-4000-8000-0000000000f3"
+let cn_uu : String = "00000000-0000-4000-8000-0000000000c1"
+let cn_m0 : String = "00000000-0000-4000-8000-0000000000b0"
+
+// (a maintenance helper: `version`, and `maintenance-status` answering by the request id asked)
+fn cn_maintenance(r : CnRig, receipts : Array[(String, String)], latest : String) -> HostMaintenanceRecords {
+  let ports = {
+    ..r.ports(),
+    run: fn(_f, args, stdin, _t) {
+      r.log.push(args[0])
+      if args[0] == "version" {
+        return Ok("{\"release_id\":\"2026.12.1\",\"contractVersion\":1}")
+      }
+      for k in receipts {
+        if stdin.contains("\"" + k.0 + "\"") {
+          return Ok(k.1)
+        }
+      }
+      Ok(if stdin == "{}" { latest } else { "null" })
+    },
+  }
+  HostMaintenanceRecords::new(ports, "/m", "/helper", "", "2026.12.1")
+}
+
+fn cn_mreceipt(id : String, action : String, policy : String, outcome : String, force~ : Bool = false, more~ : String = "") -> String {
+  "{\"contractVersion\":1,\"version\":1,\"requestId\":\"" + id + "\",\"action\":\"" + action + "\",\"dataPolicy\":\"" + policy + "\",\"targetApp\":\"/Agent VMM Host.app\",\"stage\":\"settled\",\"outcome\":\"" + outcome + "\"" + (if force { ",\"force\":true" } else { "" }) + more + "}"
+}
+
+fn cn_mintent(id : String, action : String, policy : String, force~ : Bool = false, more~ : String = "") -> String {
+  "{\"version\":2,\"requestId\":\"" + id + "\",\"action\":\"" + action + "\",\"dataPolicy\":\"" + policy + "\",\"targetApp\":\"/Agent VMM Host.app\",\"artifact\":{\"release_id\":\"2026.12.1\",\"path\":\"/a\",\"sha256\":\"x\",\"size\":1}" + (if force { ",\"force\":true,\"nativeConfirmed\":true" } else { "" }) + more + "}"
+}
+
+test "host maintenance: contract range, projection, a verified forced reset's superseded requests, force recovery" {
+  debug_assert(parse_maintenance_receipt("{\"version\":1,\"requestId\":\"m1\",\"action\":\"update\",\"dataPolicy\":\"preserve\",\"stage\":\"stop\",\"outcome\":\"pending\"}") == Err("too_old"), "no contract version")
+  debug_assert(parse_maintenance_receipt("{\"contractVersion\":2,\"version\":1}") == Err("too_new"), "too new")
+  debug_assert(parse_maintenance_receipt("{\"contractVersion\":1,\"version\":1,\"action\":\"update\",\"dataPolicy\":\"preserve\",\"stage\":\"stop\",\"outcome\":\"pending\"}") == Err("unreadable"), "a request id is required")
+  debug_assert(parse_maintenance_receipt("{\"contractVersion\":1,\"version\":1,\"requestId\":\"m1\",\"action\":\"update\",\"dataPolicy\":\"preserve\",\"outcome\":\"pending\"}") == Err("unreadable"), "a stage is required")
+  let m1 = cn_some(cn_ok(parse_maintenance_receipt(cn_mreceipt(cn_u1, "update", "preserve", "failed", more=",\"failureCode\":\"host_start_failed\""))))
+  let op = project_maintenance({ ..m1, stage: "replace" }, true)
+  debug_assert(op.phase == "failed" && op.failed_phase == "installing" && op.failure_code == "host_start_failed", "projected: " + op.failed_phase)
+  // (the forced reset completes: verified, its superseded requests recorded, the regular request dropped)
+  let r = cn_rig()
+  r.files.set("/m/comma.json", cn_mintent(cn_u1, "update", "preserve"))
+  r.files.set("/m/comma.force.json", cn_mintent(cn_f1, "reinstall", "reset", force=true, more=",\"supersedesRequestId\":\"" + cn_u1 + "\""))
+  let done = cn_mreceipt(cn_f1, "reinstall", "reset", "succeeded", force=true, more=",\"supersedesRequestId\":\"" + cn_u1 + "\",\"displacedActiveRequestId\":\"" + cn_m0 + "\"")
+  let recs = cn_maintenance(r, [(cn_f1, done)], done)
+  let forced = cn_some(cn_ok(recs.intent()))
+  let receipt = cn_some(cn_ok(parse_maintenance_receipt(done)))
+  debug_assert(recs.finish(forced, { ..receipt, target_app: "/Other.app" }).is_err(), "another app's receipt refused")
+  debug_assert(recs.finish(forced, { ..receipt, request_id: "00000000-0000-4000-8000-0000000000f2" }).is_err(), "another request's receipt refused")
+  debug_assert(cn_ok(recs.finish(forced, receipt)), "a confirmed data reset: the node must rebind")
+  debug_assert(cn_some(recs.completed_force()) == (cn_f1, [cn_u1, cn_m0]) && r.files.get("/m/comma.json").is_none() && r.files.get("/m/comma.force.json").is_none(), "recorded, both records gone")
+  // (an old Main writes the superseded request back after the lock: it is never shown again)
+  r.files.set("/m/comma.json", cn_mintent(cn_u1, "update", "preserve"))
+  debug_assert(cn_ok(recs.intent()).is_none(), "the superseded request stays gone")
+  // (a forced request's receipt that is not forced is unreadable)
+  r.files.set("/m/comma.force.json", cn_mintent(cn_f3, "reinstall", "reset", force=true))
+  let wrong = cn_maintenance(r, [(cn_f3, cn_mreceipt(cn_f3, "reinstall", "reset", "pending"))], "null")
+  match wrong.read_receipt(cn_ok(wrong.intent()), cn_f3) {
+    MaintenanceRead::Unreadable(_) => ()
+    _ => panic("a forced request's receipt without force must be unreadable")
+  }
+  // (a confirmed destructive request the owner never accepted: Force recovery recommended; an unreadable record said)
+  let q = cn_rig()
+  q.files.set("/m/comma.json", cn_mintent(cn_uu, "uninstall", "reset", more=",\"nativeConfirmed\":true,\"failureCode\":\"outcome_unknown\""))
+  let st = cn_maintenance(q, [], "null").state()
+  debug_assert(st.force_recovery_recommended && (match st.operation { Some(o) => o.outcome == "failed" && o.failure_code == "outcome_unknown"; None => false }), "force recovery recommended")
+  q.files.set("/m/comma.json", "<unreadable>")
+  debug_assert(cn_maintenance(q, [], "null").state().record_unreadable, "an unreadable record is said")
+}
+
+// (what a wake ran: the helper's changing commands and the cloud's calls, and the writes)
+fn cn_mutations(r : CnRig) -> Int {
+  cn_count(r.log, "registration-") + cn_count(r.log, "ensure") + cn_count(r.log, "repair") + cn_count(r.cloud, "authorize") + cn_count(r.cloud, "retry") +
+    cn_count(r.cloud, "revoke") + cn_count(r.cloud, "configure") + cn_count(r.cloud, "cancel") + cn_count(r.cloud, "descriptor")
+}
+
+test "P0: an intent this Comma may not change is never kept going: another account's disconnect, a newer Comma's configure" {
+  // (another account's remove in flight)
+  let r = cn_rig()
+  r.files.set("/intent.json", "{\"version\":5,\"desiredEnabled\":false,\"revision\":3,\"registrationId\":\"reg-1\",\"workspaceId\":\"ws-1\",\"request\":{\"requestId\":\"req-9\",\"kind\":\"remove\"},\"continuation\":{\"deadlineAt\":99999999},\"accountOwner\":{\"audience\":\"https://salix.example\",\"subject\":\"kai\"}}")
+  r.answer = fn(cmd, _a) { match cmd { "operation" => Ok("null"); _ => Ok(cn_status_present) } }
+  let s = cn_opened(r)
+  r.now = 50000L
+  let _ = s.wake()
+  let _ = s.refresh()
+  let _ = s.wake()
+  debug_assert(s.due_at() == 0L && cn_mutations(r) == 0 && s.writes() == 0, "nothing run or written for another account: " + r.log.join(","))
+  // (a newer Comma's configure in flight)
+  let v = cn_rig()
+  v.files.set("/intent.json", "{\"version\":6,\"desiredEnabled\":true,\"revision\":3,\"workspaceId\":\"ws-1\",\"request\":{\"requestId\":\"req-9\",\"kind\":\"configure\"},\"continuation\":{\"deadlineAt\":99999999}}")
+  v.answer = fn(cmd, _a) { match cmd { "operation" => Ok("null"); _ => Ok(cn_status_present) } }
+  let vs = cn_opened(v)
+  v.now = 50000L
+  let _ = vs.wake()
+  let _ = vs.refresh()
+  let _ = vs.wake()
+  debug_assert(vs.due_at() == 0L && cn_mutations(v) == 0 && vs.writes() == 0, "nothing run or written for a newer Comma: " + v.log.join(","))
+}
+
+test "P0: a wake set under another session, or past the continuation's end, runs nothing" {
+  let r = cn_rig()
+  cn_healthy(r, "pending")
+  let s = cn_opened(r)
+  let _ = s.configure("ws-1")
+  let due = s.due_at()
+  debug_assert(due > 0L, "kept going")
+  let before = cn_mutations(r)
+  let writes = s.writes()
+  r.gen = "g2"
+  r.now = due
+  let _ = s.wake()
+  debug_assert(cn_mutations(r) == before && s.writes() == writes && s.due_at() == 0L, "another session's wake dropped")
+  // (the same session, past the continuation's end: observed only)
+  let t = cn_rig()
+  cn_healthy(t, "pending")
+  let ts = cn_opened(t)
+  let _ = ts.configure("ws-1")
+  let tb = cn_mutations(t)
+  let tw = ts.writes()
+  t.now = ts.saved_intent().deadline_at + 1L
+  let _ = ts.wake()
+  debug_assert(cn_mutations(t) == tb && ts.writes() == tw && ts.state().problem == "continuation_paused", "observed only: " + ts.state().problem)
+}
+
+test "P1: a failed write holds nothing: another workspace is enabled after it, and nothing of the first is kept going" {
+  let r = cn_rig()
+  cn_healthy(r, "pending")
+  let s = cn_opened(r)
+  r.writable = false
+  debug_assert(s.configure("ws-a").is_err(), "the failed save is said")
+  r.writable = true
+  let _ = s.refresh()
+  debug_assert(s.due_at() == 0L && s.saved_intent().workspace_id == "" && s.saved_intent().request.is_none(), "nothing of ws-a held")
+  debug_assert(s.configure("ws-b").is_ok() && s.state().binding_workspace_id == "ws-b" && r.cloud[0].ends_with(" ws-b"), "ws-b enabled")
+  // (the disconnect's final write fails: the binding is kept and the failure said, never a success)
+  let u = cn_rig()
+  cn_healthy(u, "succeeded")
+  let us = cn_opened(u)
+  let _ = us.configure("ws-1")
+  u.installation = "not_installed"
+  u.answer = fn(_c, _a) { Err(cn_fail("enoent", why="missing")) }
+  u.write_ok = fn(t) { t.contains("workspaceId") }
+  let st = cn_ok(us.remove(cn_expect(us)))
+  debug_assert(st.binding_workspace_id == "ws-1" && st.problem == "removal_failed", "kept, failure said: " + st.status + " " + st.problem)
+  debug_assert(cn_ok(parse_compute_intent(cn_some(u.files.get("/intent.json")))).workspace_id == "ws-1", "the record still bound")
+}
+
+test "P1: an authorization answered late, after its request was cancelled and another workspace bound, never names a Registration there" {
+  let r = cn_rig()
+  let s = cn_opened(r)
+  let calls : Array[String] = []
+  r.cancel = Ok(("reg-a", false))
+  r.answer = fn(cmd, args) {
+    match cmd {
+      "operation" => Ok("null")
+      "registration-claim" => Ok(cn_receipt(cn_arg(args, "--request-id"), "registration-claim", "pending", reg="reg-b"))
+      _ => Ok(cn_status_absent)
+    }
+  }
+  r.remote = { ..cn_remote("removed"), host_bound: Some(false) }
+  r.authorize = fn(_req, ws) {
+    calls.push(ws)
+    if ws == "ws-a" {
+      // (meanwhile: the person cancels, the cloud says the request is removed, and they bind ws-b)
+      let _ = s.remove(None)
+      r.remote = cn_remote("processing")
+      let _ = s.configure("ws-b")
+      Ok(("reg-a", "{\"registration_id\":\"reg-a\"}"))
+    } else {
+      Ok(("reg-b", "{\"registration_id\":\"reg-b\"}"))
+    }
+  }
+  let _ = s.configure("ws-a")
+  let i = s.saved_intent()
+  debug_assert(calls == ["ws-a", "ws-b"] && i.workspace_id == "ws-b" && i.registration_id == "reg-b", "ws-b kept: " + i.workspace_id + " " + i.registration_id)
+  debug_assert(!r.cloud.contains("configure ws-b reg-a true") && cn_count(r.log, "registration-claim") == 1, "nothing of reg-a on ws-b: " + r.cloud.join("; "))
+}
+
+test "P1: a recovery or a stop that failed and then went through leaves no problem behind" {
+  let r = cn_rig()
+  cn_healthy(r, "pending")
+  let s = cn_opened(r)
+  let _ = s.configure("ws-1")
+  r.remote = cn_remote("ready")
+  let failing = [true]
+  r.answer = fn(cmd, args) {
+    match cmd {
+      "registration-recover" => if failing[0] { Err(cn_fail("busy")) } else { Ok(cn_receipt(cn_arg(args, "--request-id"), "registration-recover", "succeeded")) }
+      "operation" => Ok(if failing[0] { "null" } else { cn_receipt(cn_arg(args, "--request-id"), "registration-recover", "succeeded") })
+      "registration-drain" => if failing[0] { Err(cn_fail("busy")) } else { Ok("{}") }
+      _ => Ok(cn_status_present)
+    }
+  }
+  let st = cn_ok(s.reauthorize(cn_some(cn_expect(s))))
+  debug_assert(st.problem == "setup_failed", "the recovery failed: " + st.problem)
+  failing[0] = false
+  let st2 = cn_ok(s.resume())
+  debug_assert(st2.problem == "" && st2.status == "ready", "recovered, nothing left: " + st2.status + " " + st2.problem)
+  failing[0] = true
+  let st3 = cn_ok(s.drain(cn_expect(s)))
+  debug_assert(st3.problem == "stop_failed", "the stop failed: " + st3.problem)
+  failing[0] = false
+  r.remote = cn_remote("stopped")
+  r.answer = fn(cmd, args) { match cmd { "operation" => Ok(cn_receipt(cn_arg(args, "--request-id"), "registration-drain", "succeeded")); "registration-drain" => Ok("{}"); _ => Ok(cn_status_present) } }
+  let st4 = cn_ok(s.resume())
+  debug_assert(st4.problem == "" && st4.status == "stopped", "stopped, nothing left: " + st4.status + " " + st4.problem)
+}
+
+test "P1: a rebind refused for another workspace leaves the binding's mark as it was" {
+  let r = cn_rig()
+  cn_healthy(r, "succeeded")
+  let s = cn_opened(r)
+  let _ = s.configure("ws-1")
+  let writes = s.writes()
+  debug_assert(s.rebind_after_host_reset("ws-2").is_err(), "another workspace refused")
+  debug_assert(!s.saved_intent().reset_pending_rebind && s.writes() == writes, "nothing marked or written")
+}
+
+test "P1 #6869: a finished disconnect lets go at once; after a relaunch that no longer finds the receipt, another workspace binds" {
+  let r = cn_rig()
+  cn_healthy(r, "succeeded")
+  let s = cn_opened(r)
+  let _ = s.configure("ws-1")
+  r.answer = fn(cmd, args) { match cmd { "operation" => Ok(cn_receipt(cn_arg(args, "--request-id"), "registration-remove", "succeeded")); _ => Ok(cn_status_present) } }
+  let st = cn_ok(s.remove(cn_expect(s)))
+  debug_assert(st.status == "removed" && st.binding_workspace_id == "" && comma_app::expected_binding(Some(st)).is_none(), "let go: " + st.status)
+  // (relaunched: the receipt is gone)
+  r.answer = fn(cmd, _a) { match cmd { "operation" => Ok("null"); _ => Ok(cn_status_present) } }
+  let again = cn_opened(r)
+  debug_assert(again.state().status == "not_set", "nothing bound after the relaunch: " + again.state().status)
+  cn_healthy(r, "pending")
+  debug_assert(again.configure("ws-b").is_ok() && again.state().binding_workspace_id == "ws-b", "ws-b binds")
+}
+
+test "P1 maintenance: confirmation decided before a receipt is shown; an uninstalled Host read through its retained copy; ids checked" {
+  // (a reset never confirmed natively, whose id the owner answers with another request's success: shown as needing
+  // confirmation, never as succeeded)
+  let q = cn_rig()
+  q.files.set("/m/comma.json", cn_mintent(cn_uu, "reinstall", "reset"))
+  let other = cn_mreceipt(cn_uu, "update", "preserve", "succeeded")
+  let st = cn_maintenance(q, [(cn_uu, other)], other).state()
+  debug_assert((match st.operation { Some(o) => o.failure_code == "confirmation_required" && o.outcome == "failed"; None => false }), "confirmation required")
+  // (the installed helper is gone: the retained copy reads the receipt)
+  let k = cn_rig()
+  k.files.set("/m/comma.json", cn_mintent(cn_u1, "uninstall", "preserve", more=",\"nativeConfirmed\":true"))
+  let done = cn_mreceipt(cn_u1, "uninstall", "preserve", "succeeded")
+  let ports = {
+    ..k.ports(),
+    run: fn(file, args, _stdin, _t) {
+      k.log.push(file + " " + args[0])
+      if file == "/helper" { Err(cn_fail("enoent", why="missing")) } else { Ok(done) }
+    },
+  }
+  let recs = HostMaintenanceRecords::new(ports, "/m", "/helper", "/retained", "2026.12.1")
+  let ks = recs.state()
+  debug_assert(ks.installation == "not_installed" && (match ks.operation { Some(o) => o.outcome == "succeeded"; None => false }), "read with the retained copy: " + k.log.join(","))
+  // (ids: a maintenance id of other characters, a local request that is not a UUID, an artifact without its digest)
+  debug_assert(parse_maintenance_receipt(cn_mreceipt("bad id!", "update", "preserve", "pending")) == Err("unreadable"), "a maintenance id")
+  debug_assert(maintenance_id_ok("abc_DEF-123") && !maintenance_id_ok("") && uuid_ok(cn_u1) && !uuid_ok("m1"), "the id rules")
+  let b = cn_rig()
+  b.files.set("/m/comma.json", cn_mintent("m1", "update", "preserve"))
+  debug_assert(cn_maintenance(b, [], "null").state().record_unreadable, "a local request that is not a UUID")
+  b.files.set("/m/comma.json", "{\"version\":2,\"requestId\":\"" + cn_u1 + "\",\"action\":\"update\",\"dataPolicy\":\"preserve\",\"targetApp\":\"/Agent VMM Host.app\",\"artifact\":{\"release_id\":\"r\",\"path\":\"/a\",\"size\":1}}")
+  debug_assert(cn_maintenance(b, [], "null").state().record_unreadable, "an artifact without its digest")
+}
+
+test "P0: a read under a new session never takes over the old session's request: nothing kept going, run or written" {
+  let r = cn_rig()
+  cn_healthy(r, "pending")
+  let s = cn_opened(r)
+  let _ = s.configure("ws-1")
+  debug_assert(s.due_at() > 0L, "the g1 claim is kept going")
+  r.gen = "g2"
+  let before = cn_mutations(r)
+  let writes = s.writes()
+  let _ = s.refresh()
+  debug_assert(s.due_at() == 0L, "g2's read sets no timer for g1's request")
+  r.now = s.saved_intent().deadline_at - 1L
+  let _ = s.wake()
+  debug_assert(cn_mutations(r) == before && s.writes() == writes, "nothing run or written: " + r.log.join(","))
+}
+
+test "P1: an original authorization's late answer, after another call bound another workspace, never lets that one go" {
+  let r = cn_rig()
+  r.authorize = fn(_r, _w) { Err(cn_fail("cloud_unavailable", why="outcome_unknown")) }
+  let s = cn_opened(r)
+  let _ = s.configure("ws-a")
+  r.authorize = fn(_r, _w) { Ok(("reg-b", "{\"registration_id\":\"reg-b\"}")) }
+  r.cancel = Ok(("reg-a", false))
+  r.remote = { ..cn_remote("removed"), host_bound: Some(false) }
+  let reads = [0]
+  r.answer = fn(cmd, args) {
+    match cmd {
+      "operation" => {
+        if cn_arg(args, "--request-id") == "req-1" {
+          reads[0] = reads[0] + 1
+          // (while the disconnect's read of the original request is out: another call lets ws-a go and binds ws-b)
+          if reads[0] == 2 {
+            let _ = s.refresh()
+            let _ = s.configure("ws-b")
+          }
+        }
+        Ok("null")
+      }
+      "registration-claim" => Ok(cn_receipt(cn_arg(args, "--request-id"), "registration-claim", "pending", reg="reg-b"))
+      _ => Ok(cn_status_absent)
+    }
+  }
+  let _ = s.remove(None)
+  let i = s.saved_intent()
+  debug_assert(reads[0] >= 2 && i.workspace_id == "ws-b" && i.registration_id == "reg-b", "ws-b kept: " + i.workspace_id + " " + i.registration_id)
+  debug_assert(cn_count(r.log, "registration-remove") == 0, "nothing removed for ws-b")
+}
+
+test "P1: a wake past the continuation's end writes nothing, even with the cloud already ready" {
+  let r = cn_rig()
+  cn_healthy(r, "pending")
+  let s = cn_opened(r, preparation=true)
+  let _ = s.configure("ws-1")
+  r.remote = cn_remote("ready")
+  let before = cn_mutations(r)
+  let writes = s.writes()
+  r.now = s.saved_intent().deadline_at + 1L
+  let st = cn_ok(s.wake())
+  debug_assert(cn_mutations(r) == before && s.writes() == writes, "nothing run or written: " + st.status)
+  debug_assert(s.saved_intent().deadline_at > 0L, "the intent as it was, for a refresh to settle")
+}
+
+test "P1 maintenance: a forced reset's completion record with an id that is not a maintenance id is no record" {
+  let r = cn_rig()
+  let recs = cn_maintenance(r, [], "null")
+  r.files.set("/m/comma.force-completed.json", "{\"requestId\":\"\",\"supersededRequestIds\":[]}")
+  debug_assert(recs.completed_force().is_none(), "an empty request id")
+  r.files.set("/m/comma.force-completed.json", "{\"requestId\":\"f1\",\"supersededRequestIds\":[\"ok-1\",\"bad id\"]}")
+  debug_assert(recs.completed_force().is_none(), "a superseded id of other characters")
+  r.files.set("/m/comma.force-completed.json", "{\"requestId\":\"f1\",\"supersededRequestIds\":[\"ok-1\"]}")
+  debug_assert(recs.completed_force() == Some(("f1", ["ok-1"])), "a valid record")
+}
+
+test "P0: a Host reinstalled under a new session never takes over the old session's request" {
+  let r = cn_rig()
+  cn_healthy(r, "pending")
+  let s = cn_opened(r)
+  let _ = s.configure("ws-1")
+  r.gen = "g2"
+  r.now = s.saved_intent().deadline_at + 1L
+  let before = cn_mutations(r)
+  let writes = s.writes()
+  let _ = s.host_reinstalled()
+  debug_assert(cn_mutations(r) == before && s.writes() == writes && s.due_at() == 0L, "nothing run, written or kept going: " + r.log.join(","))
+}
+
+test "P1: a wake past the continuation's end takes a recovery's own receipt as shown, and writes nothing" {
+  let r = cn_rig()
+  cn_healthy(r, "pending")
+  let s = cn_opened(r)
+  let _ = s.configure("ws-1")
+  let id = cn_some(s.saved_intent().request).0
+  let text = cn_some(r.files.get("/intent.json"))
+  let revision = s.saved_intent().revision
+  let writes = s.writes()
+  r.answer = fn(cmd, _args) {
+    match cmd {
+      "operation" => Ok("{\"requestId\":\"rec-b\",\"correlationRequestId\":\"" + id + "\",\"kind\":\"registration-recover\",\"outcome\":\"pending\",\"targetRegistrationId\":\"reg-1\"}")
+      _ => Ok(cn_status_present)
+    }
+  }
+  r.now = s.saved_intent().deadline_at + 1L
+  let _ = s.wake()
+  debug_assert(cn_some(r.files.get("/intent.json")) == text && cn_some(s.saved_intent().request).0 == id && s.saved_intent().revision == revision && s.writes() == writes, "the intent as it was")
+}

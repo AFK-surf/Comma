@@ -2202,19 +2202,27 @@ defmodule Comma.TaskRequests do
         %TaskRequest{} = request,
         group_id,
         %{"conversation_id" => task, "status" => status},
-        content
+        content,
+        opts \\ []
       ) do
     content = String.slice(content, 0, @reply_chars)
+    check_status = Keyword.get(opts, :result_status) || status
 
     cond do
-      status not in @result_statuses ->
+      check_status not in @result_statuses ->
         {:error, :task_not_finished}
 
       true ->
         now = now()
 
         # The database decides which report is the first; another reads what won.
-        from(r in TaskRequest, where: r.id == ^request.id and is_nil(r.reported_at), select: r)
+        # A request its sender cancelled takes no reply; one sent before stays.
+        from(r in TaskRequest,
+          where:
+            r.id == ^request.id and is_nil(r.reported_at) and
+              (is_nil(r.sender_status) or r.sender_status != "cancelled"),
+          select: r
+        )
         |> Repo.update_all(
           set: [
             group_id: group_id,
@@ -2232,11 +2240,16 @@ defmodule Comma.TaskRequests do
             {:ok, updated, :new}
 
           {0, _} ->
-            first = Repo.get!(TaskRequest, request.id)
+            case Repo.get!(TaskRequest, request.id) do
+              %TaskRequest{sender_status: "cancelled", reported_at: nil} ->
+                {:error, :cancelled}
 
-            if first.task_reply == content and first.task_id == task,
-              do: {:ok, first, :repeated},
-              else: {:error, :already_reported}
+              %TaskRequest{task_reply: ^content, task_id: ^task} = first ->
+                {:ok, first, :repeated}
+
+              _other ->
+                {:error, :already_reported}
+            end
         end
     end
   end
@@ -2245,7 +2258,8 @@ defmodule Comma.TaskRequests do
   What the owner's Router reported for a request from an organization
   (`Comma.CftPersonalHandoff`): a draft for the Workspace owner to review,
   never `task_reply`. Written once (`cft_reply_status IS NULL`); the same
-  draft again changes nothing, another is `{:error, :already_reported}`.
+  draft again changes nothing, another is `{:error, :already_reported}`, and
+  a request its sender cancelled first `{:error, :cancelled}`.
   `reported_at` is set with it, so the Router is not asked again and a
   release from before reports nothing for it. `{:ok, request, :new | :repeated}`.
   """
@@ -2253,15 +2267,19 @@ defmodule Comma.TaskRequests do
         %TaskRequest{} = request,
         group_id,
         %{"conversation_id" => task, "status" => status},
-        content
+        content,
+        opts \\ []
       ) do
     content = String.slice(content, 0, @reply_chars)
+    check_status = Keyword.get(opts, :result_status) || status
 
-    if status in @result_statuses do
+    if check_status in @result_statuses do
       now = now()
 
       from(r in TaskRequest,
-        where: r.id == ^request.id and is_nil(r.cft_reply_status),
+        where:
+          r.id == ^request.id and is_nil(r.cft_reply_status) and
+            (is_nil(r.sender_status) or r.sender_status != "cancelled"),
         select: r
       )
       |> Repo.update_all(
@@ -2282,12 +2300,21 @@ defmodule Comma.TaskRequests do
           {:ok, updated, :new}
 
         {0, _} ->
-          first = Repo.get!(TaskRequest, request.id)
+          case Repo.get!(TaskRequest, request.id) do
+            %TaskRequest{sender_status: "cancelled", cft_reply_status: nil} ->
+              {:error, :cancelled}
 
-          if first.cft_reply_status == "pending_review" and first.cft_reply_draft == content and
-               first.task_id == task,
-             do: {:ok, first, :repeated},
-             else: {:error, :already_reported}
+            %TaskRequest{
+              cft_reply_status: "pending_review",
+              cft_reply_draft: ^content,
+              task_id: ^task
+            } =
+                first ->
+              {:ok, first, :repeated}
+
+            _other ->
+              {:error, :already_reported}
+          end
       end
     else
       {:error, :task_not_finished}
@@ -2622,12 +2649,18 @@ defmodule Comma.TaskRequests do
   @doc "Who sent the request, by name."
   def sent_by(%TaskRequest{sender_user_id: sender}), do: sender_name(user(sender))
 
-  @doc "The words of the latest Agent Message of the request's Task, for its owner's Router."
-  def latest_task_reply(%TaskRequest{} = request, task) do
-    with {:ok, scope} <- router_scope(request) do
-      latest_reply(scope, request.task_id, task)
-    else
-      _ -> nil
+  @doc """
+  The latest Agent Message of the request's Task: `{:ok, %{content: words,
+  seq: seq}}` (`content: nil` when it has no words, a reply of files alone),
+  `{:ok, nil}` when the Task has none (or is gone), or `{:error, reason}` when
+  it could not be read now (to try again). A Worker's report that it stopped
+  without a result (`worker_task_failure`) is no reply.
+  """
+  def latest_task_reply(%TaskRequest{} = request, task, opts \\ []) do
+    case router_scope(request) do
+      {:ok, scope} -> latest_reply(scope, request.task_id, task, opts)
+      {:error, :not_found} -> {:ok, nil}
+      {:error, _reason} = error -> error
     end
   end
 
@@ -2646,12 +2679,52 @@ defmodule Comma.TaskRequests do
     client = Comma.Salix.Client.impl()
 
     with {:ok, scope} <- client.resolve_workspace_scope(workspace),
-         {:ok, %{"kind" => "agent_task"} = task} <- client.get_group_conversation(scope, task_id) do
+         {:ok, %{"kind" => "agent_task"} = task} <- client.get_group_conversation(scope, task_id),
+         :ok <- observe_finished(request, task) do
       record_task(request, task)
     end
   end
 
   defp record_current_task(_workspace, _request), do: :ok
+
+  # A Task that already has its result before it was named here published
+  # that status to no request: its result is taken now, as the status
+  # observer would (`:task_status_observer`, which queues the check once per
+  # status version), so it goes back to the sender all the same.
+  defp observe_finished(%TaskRequest{accepted_as: "task"}, %{"status" => status} = task) do
+    first_result_seq = get_in(task, ["metadata", "task_request", "first_result_seq"])
+    has_first_result? = is_integer(first_result_seq) and first_result_seq > 0
+
+    if status in ["ready_for_review", "completed"] or has_first_result? do
+      case SystemsRuntime.get_env(:salix_im, :task_status_observer) do
+        nil ->
+          :ok
+
+        observer ->
+          effective_status =
+            if status in ["ready_for_review", "completed"],
+              do: status,
+              else: "ready_for_review"
+
+          # Without its owner: only the request's receipt reads it, never the
+          # owner's attention or the ended-Task analytics, which had it already.
+          task
+          |> Map.take(~w(agent_group_id conversation_id message_tail_seq provider_status_version))
+          |> Map.put("status", effective_status)
+          |> Map.put("task_request_task", true)
+          |> then(fn snapshot ->
+            if has_first_result?,
+              do: Map.put(snapshot, "result_seq", first_result_seq),
+              else: snapshot
+          end)
+          |> observer.task_status_changed()
+      end
+    else
+      :ok
+    end
+  end
+
+  defp observe_finished(_request, _task), do: :ok
 
   @doc "Whether a Task status gives the sender a result to read."
   def result_status?(status), do: status in @result_statuses
@@ -2707,6 +2780,7 @@ defmodule Comma.TaskRequests do
 
   defp start_task(workspace, request, edit, users, by) do
     sender = users[request.sender_user_id] || user(request.sender_user_id)
+    content_edited = is_binary(edit["content"]) and edit["content"] != request.content
 
     attrs =
       %{
@@ -2720,7 +2794,12 @@ defmodule Comma.TaskRequests do
           "sender_name" => sender_name(sender),
           # The Task shows the sender's avatar at this revision (`sender_avatar/5`).
           "sender_avatar_id" => sender && sender.avatar_id,
-          "workspace_id" => request.workspace_id
+          "workspace_id" => request.workspace_id,
+          "content_edited" => content_edited,
+          # How the Task's result goes back (`SalixIM.TaskRequestTask`): to the
+          # person's own chat, as a draft for an organization's chat, or to the sender.
+          "own_request" => is_nil(request.grant_id),
+          "cft_personal" => CftPersonalHandoff.cft_personal?(request)
         }
       }
       |> put_present("runs_on", edit["runs_on"])
@@ -2825,36 +2904,154 @@ defmodule Comma.TaskRequests do
   defp task_state(_request), do: %{}
 
   # The words of the Task's last Agent Message, as a public link shows them.
-  defp latest_reply(scope, task_id, task) do
-    tail =
-      case task["message_tail_seq"] || task["message_count"] do
-        seq when is_integer(seq) and seq > 0 -> seq
-        _ -> 0
-      end
+  # The Task's latest Messages are read back from its tail a page at a time,
+  # at most `@reply_pages` pages: a result followed by many milestones is
+  # still found, and a Task of any length costs a bounded read.
+  @reply_page 50
+  @reply_pages 10
 
-    with true <- tail > 0,
-         {:ok, %{"messages" => messages}} when is_list(messages) <-
-           Comma.Salix.Client.impl().get_group_conversation_with_messages(scope, task_id,
-             after_seq: max(tail - 20, 0),
-             limit: 20
-           ) do
-      messages
-      |> Enum.flat_map(&Comma.TaskShares.public_message/1)
-      |> Enum.filter(&(&1["role"] == "assistant"))
-      |> List.last()
-      |> case do
-        nil ->
+  defp latest_reply(scope, task_id, task, opts) do
+    through_seq = Keyword.get(opts, :through_seq)
+    task_result_seq = get_in(task, ["metadata", "task_request", "first_result_seq"])
+
+    result_seq =
+      cond do
+        is_integer(opts[:result_seq]) and opts[:result_seq] > 0 ->
+          opts[:result_seq]
+
+        is_integer(task_result_seq) and task_result_seq > 0 and
+            (not is_integer(through_seq) or task_result_seq <= through_seq) ->
+          task_result_seq
+
+        true ->
           nil
-
-        message ->
-          text =
-            for %{"type" => "text", "text" => text} <- message["content"], into: "", do: text
-
-          if text == "", do: nil, else: String.slice(text, 0, 4_000)
       end
-    else
-      _ -> nil
+
+    cond do
+      is_integer(result_seq) and result_seq > 0 ->
+        latest_reply_at(scope, task_id, result_seq)
+
+      SalixIM.TaskRequestTask.tracked?(task) ->
+        {:ok, nil}
+
+      true ->
+        tail =
+          case through_seq || task["message_tail_seq"] || task["message_count"] do
+            seq when is_integer(seq) and seq > 0 -> seq
+            _ -> 0
+          end
+
+        latest_reply_pages(scope, task_id, tail, @reply_pages)
     end
+  end
+
+  defp latest_reply_at(scope, task_id, result_seq) do
+    case Comma.Salix.Client.impl().get_group_conversation_with_messages(scope, task_id,
+           after_seq: result_seq - 1,
+           limit: 1
+         ) do
+      {:ok, %{"messages" => messages}} when is_list(messages) ->
+        case Enum.find(messages, &(&1["seq"] == result_seq)) do
+          nil ->
+            {:ok, nil}
+
+          message ->
+            case latest_words([message]) do
+              :more -> {:ok, nil}
+              found -> {:ok, found}
+            end
+        end
+
+      {:error, :not_found} ->
+        {:ok, nil}
+
+      {:error, _reason} = error ->
+        error
+
+      other ->
+        {:error, {:task_messages_unreadable, other}}
+    end
+  end
+
+  defp latest_reply_pages(_scope, _task_id, cursor, pages) when cursor <= 0 or pages == 0,
+    do: {:ok, nil}
+
+  defp latest_reply_pages(scope, task_id, cursor, pages) do
+    from = max(cursor - @reply_page, 0)
+    limit = cursor - from
+
+    case Comma.Salix.Client.impl().get_group_conversation_with_messages(scope, task_id,
+           after_seq: from,
+           limit: limit
+         ) do
+      {:ok, %{"messages" => messages}} when is_list(messages) ->
+        bounded = Enum.filter(messages, &(is_integer(&1["seq"]) and &1["seq"] <= cursor))
+
+        case latest_words(bounded) do
+          :more -> latest_reply_pages(scope, task_id, from, pages - 1)
+          found -> {:ok, found}
+        end
+
+      {:error, :not_found} ->
+        {:ok, nil}
+
+      {:error, _reason} = error ->
+        error
+
+      other ->
+        {:error, {:task_messages_unreadable, other}}
+    end
+  end
+
+  # Runtime notices of a sandbox or Cloud VM in the Task: never the Worker's reply.
+  @notice_kinds ~w(sandbox_notice cloud_vm_notice)
+
+  # The latest Agent Message of a page with its words (`nil` for a reply of
+  # files alone) and its seq, from the newest back, past notices and milestones. A Worker's report that it
+  # stopped without a result ends the search: what the Worker wrote before it
+  # (progress on the way) is no result either. `:more` when the page has none.
+  defp latest_words(messages) do
+    messages
+    |> Enum.sort_by(&(&1["seq"] || 0), :desc)
+    |> Enum.reduce_while(:more, fn raw, :more ->
+      cond do
+        # The Worker's report that it stopped, or Salix's that the sandbox
+        # ended the Task's work, or a station turn failure / stop / run block:
+        # what came before is no result.
+        get_in(raw, ["metadata", "worker_task_failure"]) == true or
+          get_in(raw, ["metadata", "message_type"]) in [
+            "task_turn_failed",
+            "task_run_blocked",
+            "task_turn_stopped"
+          ] or
+          get_in(raw, ["metadata", "station_notice"]) == "stopped" or
+            (get_in(raw, ["metadata", "kind"]) == "sandbox_notice" and
+               is_binary(get_in(raw, ["metadata", "sandbox_interruption"]))) ->
+          {:halt, nil}
+
+        # A notice, a Worker's milestones on the way, or a station post that
+        # explicitly answered no delegation (`answered_through_seq: 0`): no reply.
+        get_in(raw, ["metadata", "kind"]) in @notice_kinds or
+          get_in(raw, ["metadata", "station_notice"]) == true or
+          get_in(raw, ["metadata", "answered_through_seq"]) == 0 or
+            SalixIM.ConversationMilestone.only_milestones?(raw["content"]) ->
+          {:cont, :more}
+
+        true ->
+          case Enum.filter(Comma.TaskShares.public_message(raw), &(&1["role"] == "assistant")) do
+            [] -> {:cont, :more}
+            reply -> {:halt, words(List.last(reply), raw["seq"])}
+          end
+      end
+    end)
+  end
+
+  defp words(message, seq) do
+    text = for %{"type" => "text", "text" => text} <- message["content"], into: "", do: text
+
+    if text == "",
+      do: %{content: nil, seq: seq},
+      else: %{content: String.slice(text, 0, 4_000), seq: seq}
   end
 
   defp owner_grant_view(%TaskRequestGrant{} = grant, users) do

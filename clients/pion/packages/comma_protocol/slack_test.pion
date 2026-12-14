@@ -1,0 +1,42 @@
+// The `@` menu's Slack directory on the wire (comma/api-schemas.ts `commaSlackChannelPageSchema`,
+// `commaSlackPersonPageSchema`, `commaSlackMemberPageSchema`) and its order (slack-directory.ts `directoryOf`).
+
+import "json"
+
+fn slack_json(text : String) -> json::Json {
+  match json::parse(text) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+}
+
+test "slack: a page of channels, people and members, its next cursor; a row without its id refused" {
+  match slack_channel_page(slack_json("{\"data\":[{\"id\":\"C1\",\"name\":\"general\",\"member\":true,\"team_id\":\"T1\",\"extra\":1}],\"next_cursor\":\"abc\"}"), "$") {
+    Ok(p) => debug_assert(p.data == [SlackChannel::{ id: "C1", name: "general", member: true, team_id: "T1" }] && p.next_cursor == Some("abc"), "a channel and the next page")
+    Err(_) => debug_assert(false, "decoded")
+  }
+  match slack_person_page(slack_json("{\"data\":[{\"id\":\"U1\",\"name\":\"Mia Chen\",\"handle\":\"mia\",\"avatar_ref\":null,\"team_id\":\"T1\"}],\"next_cursor\":null}"), "$") {
+    Ok(p) => debug_assert(p.data.length() == 1 && p.data[0].avatar_ref is None && p.next_cursor is None, "a person, the list read to its end")
+    Err(_) => debug_assert(false, "decoded")
+  }
+  match slack_member_page(slack_json("{\"data\":[\"U1\",\"U2\"],\"next_cursor\":null}"), "$") {
+    Ok(p) => debug_assert(p.data == ["U1", "U2"], "members by id")
+    Err(_) => debug_assert(false, "decoded")
+  }
+  debug_assert(slack_channel_page(slack_json("{\"data\":[{\"id\":\"\",\"name\":\"x\",\"member\":false,\"team_id\":\"T1\"}],\"next_cursor\":null}"), "$") is Err(_), "an empty id is refused (`min(1)`)")
+  debug_assert(slack_channel_page(slack_json("{\"data\":[]}"), "$") is Err(_), "no cursor said: refused")
+  debug_assert(slack_list_path("ws 1", "channels", "a/b") == "/v1/comma/workspaces/ws%201/plugins/slack/channels?cursor=a%2Fb" && slack_members_path("w", "C1", "") == "/v1/comma/workspaces/w/plugins/slack/channels/C1/members", "the routes")
+}
+
+test "slack: channels the person joined first then by name, people by name, any case" {
+  let (cs, ps) = slack_directory_order(
+    [SlackChannel::{ id: "1", name: "zeta", member: false, team_id: "T" }, SlackChannel::{ id: "2", name: "Beta", member: true, team_id: "T" }, SlackChannel::{ id: "3", name: "alpha", member: false, team_id: "T" }, SlackChannel::{ id: "4", name: "gamma", member: true, team_id: "T" }],
+    [SlackPerson::{ id: "a", name: "mia", handle: "m", avatar_ref: None, team_id: "T" }, SlackPerson::{ id: "b", name: "Ada", handle: "a", avatar_ref: None, team_id: "T" }],
+  )
+  let names : Array[String] = []
+  for c in cs {
+    names.push(c.name)
+  }
+  debug_assert(names == ["Beta", "gamma", "alpha", "zeta"], "joined first, by name: \{names.join(",")}")
+  debug_assert(ps[0].name == "Ada" && ps[1].name == "mia", "people by name")
+}

@@ -524,4 +524,80 @@ describe("TaskMembers in a Team Workspace's Task that takes people after it star
       { workspace: "w_me", task: "cnv_1", people: ["u_lin"] },
     ]);
   });
+
+  it("offers Close collaboration in the host popover footer and confirms before calling onCloseCollaboration", async () => {
+    const onCloseCollaboration = vi.fn();
+    const core = createScriptedCore();
+    core.emit("workspaces", {
+      activeWorkspaceId: "w_me",
+      workspaces: [
+        {
+          id: "w_me",
+          name: "Acme",
+          group_id: "g_me",
+          kind: "team",
+          org_id: "org_1",
+        },
+      ],
+    });
+    core.emit("taskMembers", {
+      members: [
+        {
+          person: { id: "u_in0", name: "Member 0", avatar_id: null },
+          status: "active",
+        },
+      ],
+      membership: { open: true, limit: 50, count: 1 },
+      error: false,
+    });
+    core.emit("taskRequests", {
+      workspace: "w_me",
+      incoming: [],
+      grants: [],
+      targets: [],
+      sent: [],
+      links: [],
+      own: "review",
+      people: [person("u_in0", "Member 0")],
+      error: false,
+    });
+    const root = createRootRoute({
+      component: () => (
+        <CommaAuthContext.Provider value={authValue}>
+          {core.wrap(
+            <>
+              <TaskMembers
+                conversationId="cnv_1"
+                groupId="g_me"
+                onCloseCollaboration={onCloseCollaboration}
+                together
+                workspaceId="w_me"
+              />
+              <Toaster />
+            </>
+          )}
+        </CommaAuthContext.Provider>
+      ),
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({ getParentRoute: () => root, path: "/", component: () => null }),
+      ]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    render(<RouterProvider router={router} />);
+    await flush();
+
+    await user().click(screen.getByTestId("task-members-trigger"));
+    await flush();
+    await user().click(screen.getByTestId("task-members-close"));
+    await flush();
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent("Close this collaboration?");
+    await user().click(screen.getByRole("button", { name: "Close collaboration" }));
+    await flush();
+
+    expect(onCloseCollaboration).toHaveBeenCalledTimes(1);
+  });
 });

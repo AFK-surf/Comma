@@ -44,4 +44,20 @@ defmodule SalixIM.Provider.DocAccessTest do
     assert step =~ "reconnect the plugin in Comma"
     refute step =~ "oauth.request_authorization"
   end
+
+  test "99991679 filters out app-only and retired alternatives on Feishu and Lark" do
+    for {prefix, product} <- [{"feishu", "Feishu"}, {"lark", "Lark"}] do
+      refused =
+        {:error,
+         "#{product} API error 99991679 (HTTP 400): Unauthorized. required one of these privileges under the user identity: [im:message:send, im:message.history:readonly, drive:drive:readonly]."}
+
+      assert {:error, step} =
+               DocAccess.next_step(refused, prefix <> ".list_drive_files", %{
+                 "user_access_token" => "u-lin"
+               })
+
+      assert step =~ "scopes [drive:drive:readonly]"
+      refute step =~ "scopes [im:message:send"
+    end
+  end
 end

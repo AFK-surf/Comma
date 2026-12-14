@@ -3,16 +3,16 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
   Routes explicit human commands and their continuations from verified Slack
   callbacks.
 
-  Triage content callbacks are observation-only at this boundary. The ClickHouse
-  patrol is the sole producer of new Triage content receipts. This router
-  retains only the human command owner contract: a new command may establish the
-  legacy owner, while a command addressed on a thread owned by another family
-  uses a recipient-scoped command lane without rewriting that ambient owner.
+  Ambient channel messages are handed off to `SalixIM.GroupTriage.Slack` at the
+  `ProviderHTTP` boundary. This router retains the explicit human command owner
+  contract: a new command may establish the legacy owner, while a command
+  addressed on a thread owned by another family uses a recipient-scoped command
+  lane without rewriting that ambient owner.
 
   A thread this app already speaks in is the one exception for agent-authored
-  callbacks. The patrol admits bot roots but never a reply, so without this lane
-  another Slack app (a peer assistant, a relay) can post into an ongoing thread
-  and never reach the inbound agent at all. Such a reply joins the same
+  callbacks. Group triage admits bot roots but never a reply, so without this
+  lane another Slack app (a peer assistant, a relay) can post into an ongoing
+  thread and never reach the inbound agent at all. Such a reply joins the same
   recipient-scoped continuation lane an ordinary human reply uses. It stays
   ordinary input: `ProviderHTTP` withholds command authority from every
   app-authored message, so relayed text cannot run a control command.
@@ -21,11 +21,9 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
   alias SalixIM.Provider.Slack.{
     Addressee,
     InboundEvent,
-    ThreadRouteOwner,
-    TriageThreadSubscription
+    ThreadRouteOwner
   }
 
-  alias SalixIM.ProviderConnects
   alias SalixStore.SlackRouterThreadParticipations
 
   @doc "True only for an authoritative human app mention or App Home DM command callback."
@@ -120,9 +118,6 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
       participation == :participating ->
         continue_command(scope, owner, continuation)
 
-      owner in [{:ok, :triage}, {:owned_elsewhere, :triage}] ->
-        continue_triage_thread(scope, owner, continuation, ambient)
-
       true ->
         ambient.()
     end
@@ -137,34 +132,6 @@ defmodule SalixIM.Provider.Slack.TriageCallbackRouter do
       scope["channel_id"],
       scope["root_thread_ts"]
     )
-  end
-
-  # Triage subscriptions use the channel's authority generation, not the
-  # installation generation used to authenticate this callback. Keep the
-  # installation scope as the command pin and leave its credentials untouched.
-  defp continue_triage_thread(scope, owner, continuation, ambient) do
-    with {:ok, authority} <-
-           ProviderConnects.get_slack_triage_authority(
-             scope["tenant_id"],
-             scope["group_id"],
-             scope["connect_id"],
-             scope["channel_id"]
-           ),
-         triage_scope = Map.put(scope, "connect_generation", authority["connect_generation"]),
-         {:ok, :triage} <- ThreadRouteOwner.lookup(triage_scope),
-         :admit <- TriageThreadSubscription.continuation(authority, triage_scope) do
-      continue_command(scope, owner, continuation)
-    else
-      {:error, reason}
-      when reason in [:slack_triage_authority_unavailable, :unavailable] ->
-        {:error, :slack_route_unavailable}
-
-      :unavailable ->
-        {:error, :slack_route_unavailable}
-
-      _not_subscribed ->
-        ambient.()
-    end
   end
 
   defp continue_command(scope, owner, continuation) do

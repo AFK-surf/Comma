@@ -145,7 +145,7 @@ test "P2-077 share: a shared PDF is read as its pages, a shared picture shown wh
 
 test "P2-315 document window: the conversation's document by its Task Files id, the newest version; a workspace-named space finds none" {
   let f = fn(id : String, space : String, name : String, at : Int64) {
-    comma_app_state::DriveFile::{ id, space, path: [], name, folder: false, size: 10L, modified_ms: at, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "# " + id }
+    comma_app_state::DriveFile::{ id, space, path: [], name, folder: false, size: 10L, modified_ms: at, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "# " + id, mime: "" }
   }
   let files = [
     f("synch:comma-drive:b.md", "comma-drive", "b.md", 100L),

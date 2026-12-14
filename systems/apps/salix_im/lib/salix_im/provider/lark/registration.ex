@@ -102,8 +102,9 @@ defmodule SalixIM.Provider.Lark.Registration do
              %{
                "scopes" => %{
                  "tenant" => @tenant_scopes,
-                 # The member's own sign-in with the app (`member_scopes/1`).
-                 "user" => LarkDevice.member_scopes(provider)
+                 # The member's own sign-in with the app (`desired_member_scopes/1`),
+                 # including `im:message` for newly scanned/updated apps.
+                 "user" => LarkDevice.desired_member_scopes(provider)
                },
                "events" => %{
                  "items" => %{
@@ -148,6 +149,14 @@ defmodule SalixIM.Provider.Lark.Registration do
   @spec member_scopes(domain()) :: [String.t()]
   def member_scopes(provider) when is_map_key(@accounts, provider),
     do: LarkDevice.member_scopes(provider)
+
+  @doc """
+  The desired user scopes declared when creating or updating a scanned app
+  (`member_scopes/1` + `im:message`).
+  """
+  @spec desired_member_scopes(domain()) :: [String.t()]
+  def desired_member_scopes(provider) when is_map_key(@accounts, provider),
+    do: LarkDevice.desired_member_scopes(provider)
 
   @doc "The platforms a registration can begin on."
   def domains, do: Map.keys(@accounts)
@@ -293,8 +302,8 @@ defmodule SalixIM.Provider.Lark.Registration do
   end
 
   # JSON, gzipped, base64url without padding, as the link takes it. The link
-  # is shown as a QR code, which holds about 2,900 bytes: the scopes keep
-  # the whole link under 1,700.
+  # is shown as a QR code (Version 40-L holds up to 2,953 bytes): the scopes
+  # keep the whole link around ~1,726 bytes, well under the QR limit.
   defp addons(domain),
     do: @addons[domain] |> Jason.encode!() |> :zlib.gzip() |> Base.url_encode64(padding: false)
 

@@ -1349,7 +1349,7 @@ export const SettingsPanel = ({
               >
                 <p className="m-0 text-sm font-medium text-primary">{emptyTitle}</p>
                 {emptyDescription ? (
-                  <p className="m-0 max-w-md text-sm text-quaternary">
+                  <p className="m-0 max-w-(--container-sm) text-sm text-quaternary">
                     {emptyDescription}
                   </p>
                 ) : null}

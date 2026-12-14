@@ -64,7 +64,7 @@ defmodule SystemsObservability.Metrics do
         :salix ->
           [
             Salix.Telemetry,
-            SalixIM.Triage.Telemetry,
+            SalixIM.GroupTriage.Telemetry,
             SalixIM.SlackCommandSync,
             SalixSignal.Telemetry,
             BillingTelemetry

@@ -1,0 +1,421 @@
+// Personal IM: the confirmation card for a Feishu or Lark message sent as the sole owner's own account
+// (requests/AgentRequestCard.tsx `PersonalImSendRequestCard`, `PersonalImSendRequestReceipt`), the bound account's
+// identity on a personal source (plugins/PluginPersonalSources.tsx: the 4A verification badge), and the owner's
+// settings and send log on Feishu's and Lark's plugin pages (plugins/PersonalImSettingsSection.tsx).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// (`font-mono text-xs` words in `ink`, wrapping anywhere)
+fn im_mono(parent : view::View, words : String, ink : () -> Int64, max_lines~ : Int = 0) -> view::View {
+  parent.box(fn(w : view::View) -> Unit {
+    let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let look = comma_ui::words_in(comma_tokens::type_mini, wrap=max_lines == 0, max_lines~)
+    let _ = w.words_runs(view::Live::Is([text::Run::{ ..text::plain(words), mono: true }]), look~).ink(view::Live::By(ink))
+  })
+}
+
+// (the React span's `title`: its whole identity read out with what it shows, and shown as the pointer rests on it, so
+// two chats or targets of one name are told apart)
+fn im_hint(node : view::View, layer : Option[comma_ui::Layer], shown : String, title : String) -> Unit {
+  if title == "" {
+    return
+  }
+  let _ = node.says(view::Live::Is(Some(view::said(view::Role::Text, label=shown, description=title))))
+  match layer {
+    Some(l) => comma_ui::tooltip_node(l, node, fn() { title })
+    None => ()
+  }
+}
+
+// (`${targetTypeLabel} (${targetId})`)
+fn im_target_title(target_type : String, target_id : String) -> String {
+  im_target_type(target_type) + " (" + target_id + ")"
+}
+
+// (`targetTypeLabel`: a group chat or a direct message)
+fn im_target_type(target_type : String) -> String {
+  msg(if target_type == "chat_id" { "agent_request_personal_im_target_type_chat" } else { "agent_request_personal_im_target_type_user" })
+}
+
+// (`.comma-agent-card-detail`, as `ask_detail` draws it: each row its name text-tertiary, then what `value` draws)
+fn im_detail(card : view::View, rows : Array[(String, (view::View) -> Unit)]) -> Unit {
+  let _ = card.box(fn(d : view::View) -> Unit {
+    let _ = d.margin(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, 0.0))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_xs))
+    comma_ui::face(d, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+    // (`grid-template-columns: auto minmax(0, 1fr)`: the names' column as wide as the widest of them)
+    let mut names = 0.0
+    for r in rows {
+      let w = ui::measure_text_width(r.0, comma_tokens::type_small.size).ceil() + 1.0
+      if w > names {
+        names = w
+      }
+    }
+    let names_w = names
+    for r in rows {
+      let _ = d.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xl))
+        let _ = row.box(fn(n : view::View) -> Unit {
+          let _ = n.width(view::Live::Is(Some(names_w))).shrink(view::Live::Is(0.0))
+          let _ = words_node(n, fn() { r.0 }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        })
+        let _ = row.box(fn(v : view::View) -> Unit {
+          let _ = v.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          (r.1)(v)
+        })
+      })
+    }
+  })
+}
+
+// (`.comma-agent-card-note` in text-error-primary, read out at once: `role=alert`)
+fn im_alert(card : view::View, words : () -> String) -> Unit {
+  card.show(fn() { words() != "" }, fn(n : view::View) -> Unit {
+    let _ = n.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Alert))))
+    let _ = words_node(n, words, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+  })
+}
+
+// While the send waits or is being sent: who sends it, to whom (the label the server checked, else the kind of chat
+// and its id with the warning that it is not checked), what it replies to; the message itself (`max-h-56`, scrolling)
+// with its attribution; the digest refused; trusting the target from now on (only one with a checked label); what
+// failed; and its foot: Sending… or the time left, then Decline and Confirm & send (only with the digest matching).
+fn personal_im_card(card : view::View, m : comma_app_state::AppModel, a : comma_app_state::AgentAsk, im : comma_app_state::PersonalImAsk, seconds : signals::Signal[Int], local : () -> comma_app_state::AskLocal) -> Unit {
+  let ask = fn(act : comma_app_state::AskAct) { m.act(comma_app_state::AppAction::Ask(act)) }
+  let pending = a.status == "pending"
+  let sending = fn() { a.status == "executing" || (a.busy && local().last == "im_send") }
+  let busy = fn() { a.status == "executing" || a.busy }
+  let trust = signals::signal(false)
+  let layer = layer_over(card, chat_layer())
+  ask_head(card, a, "")
+  let rows : Array[(String, (view::View) -> Unit)] = []
+  rows.push((msg("agent_request_personal_im_sender_label"), fn(v : view::View) {
+    if im.sender_name != "" {
+      let name = words_node(v, fn() { im.sender_name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+      im_hint(name, layer, im.sender_name, im.sender_open_id)
+    } else if im.sender_open_id != "" {
+      let _ = im_mono(v, im.sender_open_id, fn() { comma_ui::colors().text_secondary })
+    }
+  }))
+  rows.push((msg("agent_request_personal_im_target_label"), fn(v : view::View) {
+    let _ = v.gap(view::Live::Is(comma_tokens::space_xxs))
+    if im.target_label_verified && im.target_label != "" {
+      let label = words_node(v, fn() { im.target_label }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+      im_hint(label, layer, im.target_label, im_target_title(im.target_type, im.target_id))
+    } else {
+      // (`flex flex-wrap items-baseline gap-x-sm gap-y-xxs`: the kind of chat, its id)
+      let _ = v.box(fn(w : view::View) -> Unit {
+        let _ = w.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+        let _ = words_node(w, fn() { im_target_type(im.target_type) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+        let _ = im_mono(w, im.target_id, fn() { comma_ui::colors().text_secondary })
+      })
+      let _ = words_node(v, fn() { msg("agent_request_personal_im_target_unverified_note") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
+    }
+  }))
+  if im.reply_to != "" {
+    rows.push((msg("agent_request_personal_im_reply_label"), fn(v : view::View) {
+      let words = msg(if im.reply_in_thread { "agent_request_personal_im_reply_in_thread" } else { "agent_request_personal_im_reply_to_message" })
+      let reply = words_node(v, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      im_hint(reply, layer, words, im.reply_to)
+    }))
+  }
+  im_detail(card, rows)
+  // (`mt-md px-md`, then `rounded-xl bg-secondary px-lg py-md`: the words `max-h-56 overflow-y-auto whitespace-pre-wrap
+  // break-words text-sm text-primary`, the attribution `mt-sm text-xs text-tertiary`)
+  let _ = card.box(fn(outer : view::View) -> Unit {
+    let _ = outer.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, 0.0)))
+    let _ = outer.box(fn(b : view::View) -> Unit {
+      let _ = b.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      let _ = b.box(fn(cap : view::View) -> Unit {
+        let _ = cap.max_height(view::Live::Is(Some(comma_ui::tw(56.0)))).clips(view::Live::Is(true))
+        let _ = comma_ui::scroll_area_node(cap, fn(s : view::View) {
+          let _ = words_node(s, fn() { im.text }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+        })
+      })
+      if im.attribution_applied {
+        let _ = b.box(fn(at : view::View) -> Unit {
+          let _ = at.padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
+          let words = "— " + (if im.attribution_text != "" { im.attribution_text } else { msg("agent_request_personal_im_default_attribution") })
+          let _ = words_node(at, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        })
+      }
+    })
+  })
+  if !im.digest_matches {
+    im_alert(card, fn() { msg("agent_request_personal_im_digest_mismatch") })
+  }
+  if pending && im.target_label_verified {
+    // (`px-xl pt-md`: a sm checkbox with its label)
+    let _ = card.box(fn(tr : view::View) -> Unit {
+      let _ = tr.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, 0.0)))
+      let _ = comma_ui::check_node(tr, fn() { trust.get() }, fn(on : Bool) { comma_ui::cause(fn() { trust.set(on) }) }, fn() { msg("agent_request_personal_im_trust_target") }, show_label=true, disabled=busy)
+    })
+  }
+  // (what the last answer met: a send's outcome cannot be known, a decline did not go)
+  im_alert(card, fn() {
+    if a.failure == "" {
+      ""
+    } else if local().last == "im_send" {
+      msg("agent_request_personal_im_approve_uncertain")
+    } else if local().last == "decline" {
+      msg("agent_request_personal_im_send_failed")
+    } else {
+      ""
+    }
+  })
+  ask_foot(card, fn(l : view::View) {
+    l.show(sending, fn(v : view::View) -> Unit { ask_status(v, msg("agent_request_personal_im_sending")) })
+    l.show(fn() { !sending() }, fn(v : view::View) -> Unit { ask_time(v, seconds) })
+  }, fn(f : view::View) {
+    let _ = comma_ui::button_node(f, fn() { msg("agent_request_decline") }, fn() { ask(comma_app_state::AskAct::AskImSend(a, false, false)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=busy)
+    let _ = comma_ui::button_node(f, fn() { msg(if sending() { "agent_request_personal_im_sending" } else { "agent_request_personal_im_confirm" }) }, fn() {
+      ask(comma_app_state::AskAct::AskImSend(a, true, signals::untracked(fn() { trust.get() })))
+    }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { busy() || !im.digest_matches })
+  })
+}
+
+// (PersonalImSendRequestReceipt: sent (to the checked label, else the id), declined, expired (nothing was sent),
+// cancelled, or failed (with its error; one whose delivery cannot be known says so))
+fn personal_im_receipt_words(im : comma_app_state::PersonalImAsk, end : comma_app_state::AskEnd) -> (String, String, String, Bool) {
+  match end {
+    comma_app_state::AskEnd::AskDone => (msg("agent_request_personal_im_sent", args=[("target", im.target_display())]), "", "", false)
+    comma_app_state::AskEnd::AskDeclined => (msg("agent_request_personal_im_declined"), "", "XIcon", true)
+    comma_app_state::AskEnd::AskExpired => (msg("agent_request_expired"), msg("agent_request_personal_im_expired_note"), "ClockIcon", true)
+    comma_app_state::AskEnd::AskCancelled => (msg("agent_request_cancelled"), "", "ReloadIcon", true)
+    _ => {
+      let note = if im.error == "unknown_delivery_outcome_do_not_retry" { msg("agent_request_personal_im_unknown_outcome") } else { im.error }
+      (msg("agent_request_personal_im_failed"), note, "ReloadIcon", true)
+    }
+  }
+}
+
+///|
+/// The personal IM account a source is bound to (PluginPersonalSources.tsx `plugin-source-account-identity`): its name
+/// (else its open id, mono), its workspace, and how it was verified: a directory email matched (Verified, success), or
+/// a browser sign-in (Unverified login, warning, its open id after a name). Nothing when nothing is said.
+pub fn plugin_source_identity(parent : view::View, id : comma_app_state::PluginSourceIdentity, layer : Option[comma_ui::Layer]) -> Unit {
+  if id.name == "" && id.open_id == "" && id.verification_method == "" && id.workspace_name == "" {
+    return
+  }
+  // (`mt-xxs flex flex-wrap items-center gap-x-sm gap-y-xxs text-xs`)
+  let _ = parent.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+    // (`title={openId}` on the whole line)
+    im_hint(r, layer, if id.name != "" { id.name } else { id.open_id }, id.open_id)
+    if id.name != "" {
+      let _ = words_node(r, fn() { id.name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+    } else if id.open_id != "" {
+      let _ = im_mono(r, id.open_id, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+    }
+    if id.workspace_name != "" {
+      let _ = words_node(r, fn() { id.workspace_name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+    }
+    if id.verification_method == "device_directory_email" {
+      let _ = comma_ui::badge_node(r, fn() { msg("plugins_personal_source_account_verified") }, tone=comma_ui::Tone::Success, size=comma_ui::BadgeSize::BadgeXs)
+    } else if id.verification_method == "browser_oauth" {
+      let _ = comma_ui::badge_node(r, fn() { msg("plugins_personal_source_account_browser_login") }, tone=comma_ui::Tone::Warning, size=comma_ui::BadgeSize::BadgeXs)
+      if id.name != "" && id.open_id != "" {
+        let _ = im_mono(r, id.open_id, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+      }
+    }
+  })
+}
+
+// (`formatAuditTime`: `Intl.DateTimeFormat` month short, day, hour and minute 2-digit, in the reader's language: e.g.
+// "Dec 14, 09:05 PM" / "12月14日 21:05"; the ISO words as they are when they are not a time)
+fn audit_time(iso : String) -> String {
+  match parse_iso_date(iso) {
+    Some((y, mo, d, h, mi, _)) => {
+      let _ = y
+      if locale() == comma_i18n::Locale::ZhCn {
+        mo.to_string() + "月" + d.to_string() + "日 " + pad2(h) + ":" + pad2(mi)
+      } else {
+        let h12 = if h % 12 == 0 { 12 } else { h % 12 }
+        short_month(mo) + " " + d.to_string() + ", " + pad2(h12) + ":" + pad2(mi) + " " + (if h < 12 { "AM" } else { "PM" })
+      }
+    }
+    None => iso
+  }
+}
+
+// (a list on the quiet surface, `rounded-xl bg-secondary px-lg py-xs`, its rows `py-sm` parted by a 0.5 border-secondary
+// rule)
+fn im_list(parent : view::View, count : Int, row : (view::View, Int) -> Unit) -> Unit {
+  let _ = parent.box(fn(l : view::View) -> Unit {
+    let _ = l.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+    for i in 0..<count {
+      if i > 0 {
+        let _ = l.box(fn(rule : view::View) -> Unit {
+          let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+        })
+      }
+      let _ = l.box(fn(r : view::View) -> Unit {
+        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+        row(r, i)
+      })
+    }
+  })
+}
+
+// (`h4 m-0 text-sm font-medium text-primary`, then the empty note `text-xs text-tertiary` or the list; `gap-sm`)
+fn im_group(parent : view::View, title : String, empty : String, count : Int, row : (view::View, Int) -> Unit) -> Unit {
+  let _ = parent.box(fn(g : view::View) -> Unit {
+    let _ = g.gap(view::Live::Is(comma_tokens::space_sm))
+    let _ = words_node(g, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+    if count == 0 {
+      let _ = words_node(g, fn() { empty }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    } else {
+      im_list(g, count, row)
+    }
+  })
+}
+
+///|
+/// The sole owner's personal IM settings on Feishu's or Lark's plugin page (`provider`), read in `workspace`
+/// (PersonalImSettingsSection): nothing until read, nor for anyone but the sole owner; what failed with Retry; else the
+/// attribution suffix (its language while it is on), the trusted targets of this provider and its last sends.
+pub fn personal_im_settings_section(parent : view::View, m : comma_app_state::AppModel, provider : String, workspace : String, layer : Option[comma_ui::Layer]) -> Unit {
+  let more = fn(c : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c))) }
+  if workspace == "" {
+    return
+  }
+  let _ = parent.box(fn(host : view::View) -> Unit {
+    // (read as the section comes: its effect on mount)
+    host.reacts(fn() { workspace }, fn(ws : String) -> Unit { more(comma_app_state::MoreCmd::LoadPersonalIm(ws)) })
+    host.switch_by(fn() {
+      match m.more.personal_im.get() {
+        Some(f) if f.workspace == workspace => Some(f)
+        _ => None
+      }
+    }, fn(body : view::View, feed : Option[comma_app_state::PersonalImFeed]) -> Unit {
+      let f = match feed {
+        Some(f) => f
+        None => return
+      }
+      if f.state == "error" {
+        // (`flex items-center gap-sm px-md`, role=alert: `text-sm text-error-primary`, Retry tertiary-gray sm)
+        detail_section(body, msg("personal_im_settings_title"), fn(sec : view::View) {
+          let _ = sec.box(fn(er : view::View) -> Unit {
+            let _ = er.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Alert))))
+            let _ = words_node(er, fn() { msg("personal_im_settings_load_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary })
+            let _ = comma_ui::button_node(er, fn() { msg("common_retry") }, fn() { more(comma_app_state::MoreCmd::LoadPersonalIm(workspace)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+          })
+        })
+        return
+      }
+      if f.state != "ready" {
+        return
+      }
+      let targets : Array[comma_app_state::PersonalImTargetRow] = []
+      for t in f.targets {
+        if t.provider == provider {
+          targets.push(t)
+        }
+      }
+      let audits : Array[comma_app_state::PersonalImAuditRow] = []
+      for x in f.audits {
+        if x.provider == provider {
+          audits.push(x)
+        }
+      }
+      let hint = if f.org_unavailable {
+        msg("personal_im_settings_attribution_org_unavailable")
+      } else if f.org_forced {
+        msg("personal_im_settings_attribution_org_forced")
+      } else {
+        msg("personal_im_settings_attribution_hint")
+      }
+      detail_section(body, msg("personal_im_settings_title"), fn(sec : view::View) {
+        // (`flex flex-col gap-lg px-md`)
+        let _ = sec.box(fn(col : view::View) -> Unit {
+          let _ = col.gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+          // (`flex flex-col gap-md rounded-xl bg-secondary p-lg`: the toggle, then while the suffix is on its language
+          // (`border-t-[0.5px] border-secondary pt-md`, the label `text-sm font-medium text-primary`, the two xs buttons
+          // `gap-xs`: the chosen secondary-gray, the other tertiary-gray))
+          let _ = col.box(fn(card : view::View) -> Unit {
+            let _ = card.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+            let _ = comma_ui::toggle_node(card, fn() { f.effective_suffix }, fn(on : Bool) { more(comma_app_state::MoreCmd::SetPersonalImSuffix(workspace, on)) }, fn() { msg("personal_im_settings_attribution_label") }, show_label=true, hint~, disabled=fn() { f.saving || f.org_forced }, under=fn() { comma_ui::colors().bg_secondary })
+            if f.effective_suffix {
+              let _ = card.box(fn(rule : view::View) -> Unit {
+                let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+              })
+              let _ = card.box(fn(lr : view::View) -> Unit {
+                let _ = lr.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_sm))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_sm))
+                let _ = words_node(lr, fn() { msg("personal_im_settings_locale_label") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+                let _ = lr.box(fn(bs : view::View) -> Unit {
+                  let _ = bs.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xs))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+                  for opt in [("zh_Hans", "personal_im_settings_locale_zh"), ("en", "personal_im_settings_locale_en")] {
+                    let (locale, key) = opt
+                    let chosen = f.locale == locale
+                    let _ = comma_ui::button_node(bs, fn() { msg(key) }, fn() { more(comma_app_state::MoreCmd::SetPersonalImLocale(workspace, locale)) }, hierarchy=if chosen { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::TertiaryGray }, size=comma_ui::Size::Xs, disabled=fn() { f.saving })
+                  }
+                })
+              })
+            }
+          })
+          if f.save_failed {
+            let _ = col.box(fn(er : view::View) -> Unit {
+              let _ = er.says(view::Live::Is(Some(view::said(view::Role::Alert))))
+              let _ = words_node(er, fn() { msg("personal_im_settings_save_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+            })
+          }
+          // (each trusted target: its label `min-w-0 truncate font-medium text-primary`, else its id mono xs; Remove
+          // tertiary-gray xs)
+          im_group(col, msg("personal_im_settings_trusted_title"), msg("personal_im_settings_trusted_empty"), targets.length(), fn(r : view::View, i : Int) {
+            let t = targets[i]
+            let _ = r.box(fn(n : view::View) -> Unit {
+              let _ = n.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              if t.label != "" {
+                let label = words_node(n, fn() { t.label }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+                im_hint(label, layer, t.label, im_target_title(t.target_type, t.target_id))
+              } else {
+                let id = im_mono(n, t.target_id, fn() { comma_ui::colors().text_primary }, max_lines=1)
+                im_hint(id, layer, t.target_id, im_target_type(t.target_type))
+              }
+            })
+            let _ = comma_ui::button_node(r, fn() { msg("personal_im_settings_trusted_remove") }, fn() { more(comma_app_state::MoreCmd::RemovePersonalImTarget(workspace, t.provider, t.target_type, t.target_id)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { f.saving })
+          })
+          // (each send: its status badge (sent success, declined gray, else failed error), the kind of chat
+          // text-secondary, its id mono text-tertiary, Auto (gray) when sent without asking; its time tabular
+          // text-tertiary; `text-xs`)
+          im_group(col, msg("personal_im_settings_audits_title"), msg("personal_im_settings_audits_empty"), audits.length(), fn(r : view::View, i : Int) {
+            let x = audits[i]
+            // (`title` on the whole row: the kind of chat and its whole id)
+            im_hint(r, layer, x.target_id, im_target_title(x.target_type, x.target_id))
+            let (tone, key) = if x.status == "sent" {
+              (comma_ui::Tone::Success, "personal_im_settings_audit_status_sent")
+            } else if x.status == "declined" {
+              (comma_ui::Tone::Gray, "personal_im_settings_audit_status_declined")
+            } else {
+              (comma_ui::Tone::Error, "personal_im_settings_audit_status_failed")
+            }
+            let _ = r.box(fn(lead : view::View) -> Unit {
+              let _ = lead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = comma_ui::badge_node(lead, fn() { msg(key) }, tone~, size=comma_ui::BadgeSize::BadgeXs)
+              let _ = lead.box(fn(k : view::View) -> Unit {
+                let _ = k.shrink(view::Live::Is(0.0))
+                let _ = words_node(k, fn() { im_target_type(x.target_type) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary })
+              })
+              let _ = im_mono(lead, x.target_id, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+              if x.approval_mode == "allowlist" {
+                let _ = comma_ui::badge_node(lead, fn() { msg("personal_im_settings_audit_mode_allowlist") }, tone=comma_ui::Tone::Gray, size=comma_ui::BadgeSize::BadgeXs)
+              }
+            })
+            let _ = r.box(fn(at : view::View) -> Unit {
+              let _ = at.shrink(view::Live::Is(0.0))
+              let look = view::WordsLook::{ ..comma_ui::words_in(comma_tokens::type_mini), tabular: Some(true) }
+              let when = audit_time(x.inserted_at)
+              let _ = at.words(view::Live::Is(when), look~).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+            })
+          })
+        })
+      })
+    })
+  })
+}

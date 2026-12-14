@@ -350,7 +350,7 @@ struct PhoneNewTaskChoice: Codable, Equatable {
     private(set) var environmentsLoaded = false
     private(set) var stillfailLoaded = false
     private(set) var stationProfiles: [NSDictionary] = []
-    private var profilesStation: String?
+    private(set) var profilesStation: String?
     private(set) var profilesLoaded = false
     private(set) var profilesError: String?
     private var profileGeneration = 0
@@ -373,6 +373,8 @@ struct PhoneNewTaskChoice: Codable, Equatable {
     private var repoPage = 1
     private var branchPage = 1
     private var branchGeneration = 0
+    private var autoPickedStation: String?
+    private var exhaustedAutoStations: Set<String> = []
     // Kept across an ambiguous failure. Retrying cannot create a second Task.
     private var key = UUID().uuidString
     private(set) var created: String?
@@ -691,6 +693,7 @@ struct PhoneNewTaskChoice: Codable, Equatable {
         let saved = choiceStore.read(scope.workspace.id)
         let preferred = saved?.machine
         let resolved: String
+        var autoPicked = false
         if let preferred, !preferred.isEmpty {
             if preferred == Self.salixID || preferred == Self.sandboxID {
                 resolved = preferred
@@ -699,6 +702,7 @@ struct PhoneNewTaskChoice: Codable, Equatable {
             } else if let target = Self.stillfailMachine(of: preferred) {
                 guard localMachines else {
                     environmentID = Self.salixID
+                    autoPickedStation = nil
                     return
                 }
                 guard stillfailLoaded else { return }
@@ -710,14 +714,20 @@ struct PhoneNewTaskChoice: Codable, Equatable {
                     }
                 } else {
                     resolved = firstReached
+                    autoPicked = true
                 }
+            } else if mergedStations.contains(where: { $0.id == preferred && $0.online }) {
+                resolved = preferred
             } else {
-                resolved = mergedStations.contains(where: { $0.id == preferred && $0.online }) ? preferred : firstReached
+                resolved = firstReached
+                autoPicked = true
             }
         } else {
             resolved = firstReached
+            autoPicked = true
         }
         environmentID = resolved
+        autoPickedStation = (autoPicked && scope.workspace.kind != "team" && resolved != Self.salixID) ? resolved : nil
         if let saved,
            resolved == preferred ||
            (Self.stillfailMachine(of: resolved)?.deviceId != nil &&
@@ -747,7 +757,22 @@ struct PhoneNewTaskChoice: Codable, Equatable {
     }
 
     func selectEnvironment(_ next: String) {
-        guard next != environmentID else { return }
+        if next == environmentID {
+            let probingOther = autoPickedStation != nil && autoPickedStation != next && exhaustedAutoStations.contains(next)
+            autoPickedStation = nil
+            exhaustedAutoStations.removeAll()
+            if probingOther {
+                profileGeneration += 1
+                stationProfiles = []
+                profilesStation = next
+                profilesLoaded = true
+                profilesError = nil
+            }
+            return
+        }
+        profileGeneration += 1
+        autoPickedStation = nil
+        exhaustedAutoStations.removeAll()
         environmentID = next
         let saved = choiceStore.update(scope.workspace.id) { $0.machine = next }
         restoreSelections(for: next, from: saved)
@@ -802,16 +827,49 @@ struct PhoneNewTaskChoice: Codable, Equatable {
         let generation = profileGeneration
         stationProfiles = []; profilesStation = nil; profilesLoaded = false; profilesError = nil
         guard !inCloud, !inSandbox, !inStillfail, !environmentID.isEmpty else { return }
-        let station = environmentID
-        do {
-            let answer = try await scope.call("stations.profiles", ["station": station])
-            guard generation == profileGeneration, environmentID == station else { return }
-            stationProfiles = answer.array?.compactMap { $0 as? NSDictionary } ?? []
-            profilesStation = station; profilesLoaded = true
-        } catch is CancellationError { }
-        catch {
-            guard scope.current, generation == profileGeneration else { return }
-            profilesError = error.localizedDescription; profilesLoaded = true
+        let initialStation = environmentID
+        var candidate = initialStation
+        while true {
+            do {
+                let answer = try await scope.call("stations.profiles", ["station": candidate])
+                guard generation == profileGeneration, environmentID == initialStation else { return }
+                if candidate != initialStation, autoPickedStation != candidate { return }
+                let fetched = answer.array?.compactMap { $0 as? NSDictionary } ?? []
+                let hasRuns = fetched.contains { profile in
+                    profile.string("id") != nil && !profile.strings("runtimes").isEmpty
+                }
+                let stillAutoProbing = autoPickedStation == candidate && scope.workspace.kind != "team"
+                if stillAutoProbing, !hasRuns {
+                    exhaustedAutoStations.insert(candidate)
+                    if let nextStation = mergedStations.first(where: { $0.online && $0.id != candidate && !exhaustedAutoStations.contains($0.id) }) {
+                        autoPickedStation = nextStation.id
+                        candidate = nextStation.id
+                        continue
+                    }
+                    autoPickedStation = nil
+                    environmentID = Self.salixID
+                    stationProfiles = []
+                    profilesStation = nil
+                    profilesLoaded = false
+                    profilesError = nil
+                    return
+                }
+                environmentID = candidate
+                stationProfiles = fetched
+                profilesStation = candidate
+                profilesLoaded = true
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                guard scope.current, generation == profileGeneration, environmentID == initialStation else { return }
+                if candidate != initialStation, autoPickedStation != candidate { return }
+                environmentID = candidate
+                profilesStation = candidate
+                profilesError = error.localizedDescription
+                profilesLoaded = true
+                return
+            }
         }
     }
 

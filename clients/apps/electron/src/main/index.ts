@@ -823,7 +823,12 @@ function createHybridPasskeys() {
     return undefined;
   const scanner = loadCableScannerAddon({ isPackaged: app.isPackaged, logger: log });
   return scanner.loaded
-    ? new HybridPasskeys({ clock: mainClock, logger: log, scanner })
+    ? new HybridPasskeys({
+        clock: mainClock,
+        logger: log,
+        scanner,
+        resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+      })
     : undefined;
 }
 

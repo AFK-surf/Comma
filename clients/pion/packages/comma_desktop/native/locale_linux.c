@@ -1,5 +1,4 @@
 /* Linux native OS bridges (os.pion):
- * - Preferred languages: none beyond env (LANGUAGE, LC_ALL, LC_MESSAGES, LANG), which os.pion reads itself.
  * - CSPRNG random bytes via /dev/urandom.
  * - Location & Calendar OS permissions: not gated by a unified OS prompt on Linux; report 0 (Unsupported) honestly. */
 #include <fcntl.h>
@@ -9,19 +8,6 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
-
-char *comma_os_languages(long long *len) {
-  char *out = (char *)malloc(1);
-  if (!out) {
-    *len = -1;
-    return NULL;
-  }
-  out[0] = 0;
-  *len = 0;
-  return out;
-}
-
-void comma_os_free(void *p) { free(p); }
 
 int comma_os_random_bytes(unsigned char *buf, int len) {
   if (!buf || len <= 0) return 0;

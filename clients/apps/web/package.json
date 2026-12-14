@@ -9,7 +9,6 @@
     "build:prod": "COMMA_BUILD_FLAVOR=prod vite build --configLoader runner",
     "build:staging": "COMMA_BUILD_FLAVOR=staging vite build --configLoader runner",
     "deploy": "pnpm run build:prod && wrangler deploy --config wrangler.jsonc --env \"\" --name \"$CLOUDFLARE_WORKER_NAME\"",
-    "deploy:staging": "pnpm run build:staging && wrangler deploy --config wrangler.jsonc --env staging --name \"$CLOUDFLARE_WORKER_NAME_STAGING\"",
     "preview": "vite preview --configLoader runner"
   },
   "dependencies": {

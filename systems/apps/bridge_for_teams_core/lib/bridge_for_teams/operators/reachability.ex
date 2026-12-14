@@ -7,9 +7,8 @@ defmodule BridgeForTeams.Operators.Reachability do
   A hired Swarm has no chat connect yet. Its first Slack, Feishu or Lark
   connect that is ready (`connect_ready/2`) enqueues one `"bootstrap_operator"`
   row in mode `"reachable"`. When the row applies, it first sets
-  `projects.operator_greeted_at` once (`start/2`), which also starts the
-  probation from then (its end becomes that time plus the probation days),
-  and last makes two one-shot Router schedules timed from it (`greet/2`): `"day1"` at once (it tries a private message to
+  `projects.operator_greeted_at` once (`start/1`), and last makes two
+  one-shot Router schedules timed from it (`greet/2`): `"day1"` at once (it tries a private message to
   the lead) and `"day1_report"` eight hours later (the first-month plan and one
   or two real findings). The times come from the stored column, so a second
   connect, a resync, a verify row or a replayed row makes the same
@@ -103,53 +102,20 @@ defmodule BridgeForTeams.Operators.Reachability do
   def ready?(_connect), do: false
 
   @doc """
-  Starts Day 1 of `project`, once: one statement, in a short transaction,
-  sets `operator_greeted_at` for a Swarm that is still an Operator, not
-  archived and not greeted yet, and moves a running probation's end to that
-  time plus `operator_probation_days` (the end set at hire or by a change
-  before Day 1 is provisional). Only the first row wins; another row, a
-  replay included, changes nothing. When the winning statement sets the end
-  of a running probation (also one equal to the end before), `moved` (given
-  the row as written) runs in the same transaction, and its error rolls the
-  start back.
+  Starts Day 1 of `project`, once: one statement sets `operator_greeted_at`
+  for a Swarm that is still an Operator, not archived and not greeted yet.
+  Only the first row wins; another row, a replay included, changes nothing.
   """
-  @spec start(Project.t(), (Project.t() -> :ok | {:error, term()})) :: :ok | {:error, term()}
-  def start(%Project{} = project, moved) do
-    now = SystemsClock.utc_now()
+  @spec start(Project.t()) :: :ok
+  def start(%Project{} = project) do
+    from(p in Project,
+      where:
+        p.id == ^project.id and is_nil(p.operator_greeted_at) and is_nil(p.archived_at) and
+          not is_nil(p.operator_role_template)
+    )
+    |> Repo.update_all(set: [operator_greeted_at: SystemsClock.utc_now()])
 
-    started =
-      from(p in Project,
-        where:
-          p.id == ^project.id and is_nil(p.operator_greeted_at) and is_nil(p.archived_at) and
-            not is_nil(p.operator_role_template),
-        select: p,
-        update: [
-          set: [
-            operator_greeted_at: ^now,
-            operator_probation_ends_at:
-              fragment(
-                "CASE WHEN ? IS NULL THEN NULL ELSE ?::timestamp + make_interval(days => ?) END",
-                p.operator_probation_ends_at,
-                ^now,
-                p.operator_probation_days
-              )
-          ]
-        ]
-      )
-
-    Repo.transaction(fn ->
-      case Repo.update_all(started, []) do
-        {1, [%Project{operator_probation_ends_at: %DateTime{}} = row]} ->
-          with {:error, reason} <- moved.(row), do: Repo.rollback(reason)
-
-        {_count, _rows} ->
-          :ok
-      end
-    end)
-    |> case do
-      {:ok, :ok} -> :ok
-      {:error, reason} -> {:error, reason}
-    end
+    :ok
   end
 
   @doc """

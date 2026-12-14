@@ -1,0 +1,94 @@
+// The paired-device records (device_setup_store.pion, as secure-device-store.test.ts holds Electron's) and the port's
+// session gate (device_setup_host.pion): one owner's records never another's, a device's record replaced, the pending
+// pages by device id and their cursor, a record out of shape refused, the item gone once empty; a radio call of another
+// session refused while a stop goes through.
+
+import "comma_net"
+import "comma_protocol"
+import "json"
+
+fn dst_owner(account : String, ws : String) -> String {
+  "\"audience\":\"https://api.test\",\"account\":\"" + account + "\",\"workspace\":\"" + ws + "\""
+}
+
+fn dst_row(device : String, confirmed : Bool) -> String {
+  "{\"deviceId\":\"" + device + "\",\"connectorToken\":\"salix_conn_" + device + "\",\"voiceKeyId\":\"k_" + device + "\",\"name\":\"" + device + "\",\"createdAt\":1,\"confirmed\":" + confirmed.to_string() + "}"
+}
+
+fn dst_key(owner : String) -> String {
+  match json::parse("{" + owner + "}") {
+    Ok(v) => dstore_key(v)
+    Err(_) => ""
+  }
+}
+
+fn dst_put(s : DeviceRecordStore, owner : String, device : String, confirmed : Bool) -> Result[String, String] {
+  s.call("put", "{" + owner + ",\"record\":" + dst_row(device, confirmed) + "}")
+}
+
+fn dst_ids(r : Result[String, String]) -> String {
+  match r {
+    Ok(t) =>
+      match json::parse(t) {
+        Ok(json::Json::Array(rows)) => {
+          let out : Array[String] = []
+          for v in rows {
+            out.push(dstore_str(v, "deviceId"))
+          }
+          out.join(",")
+        }
+        _ => "?"
+      }
+    Err(e) => "error: " + e
+  }
+}
+
+test "device records: each owner its own, a device's record replaced, removed, the item gone once empty" {
+  let secrets = comma_net::MemorySecretStore::new()
+  let s = DeviceRecordStore::new(secrets)
+  let a = dst_owner("u1", "ws_1")
+  let b = dst_owner("u2", "ws_1")
+  debug_assert(dst_put(s, a, "dev1", false) == Ok("null") && dst_put(s, a, "dev1", true) == Ok("null"), "put twice")
+  debug_assert(dst_ids(s.call("records", "{" + a + ",\"deviceId\":\"dev1\"}")) == "dev1", "one record of it")
+  debug_assert((match s.call("records", "{" + a + ",\"deviceId\":\"dev1\"}") { Ok(t) => t.contains("\"confirmed\":true"); _ => false }), "the later one kept")
+  debug_assert(dst_ids(s.call("records", "{" + b + ",\"deviceId\":\"dev1\"}")) == "" && dst_ids(s.call("records", "{" + dst_owner("u1", "ws_2") + ",\"deviceId\":\"dev1\"}")) == "", "another account's or workspace's: none")
+  debug_assert(s.call("remove", "{" + b + ",\"deviceId\":\"dev1\"}") == Ok("null") && dst_ids(s.call("records", "{" + a + ",\"deviceId\":\"dev1\"}")) == "dev1", "another's remove leaves it")
+  debug_assert(s.call("remove", "{" + a + ",\"deviceId\":\"dev1\"}") == Ok("null") && dst_ids(s.call("records", "{" + a + ",\"deviceId\":\"dev1\"}")) == "", "removed")
+  debug_assert(secrets.get(dst_key(a)) == Ok(None) && secrets.get(dst_key(b)) == Ok(None), "nothing kept once empty")
+}
+
+test "device records: the pending a page of 20 by device id, the next page after it, from the start once short" {
+  let s = DeviceRecordStore::new(comma_net::MemorySecretStore::new())
+  let a = dst_owner("u1", "ws_1")
+  for i in 0..<25 {
+    let id = "d" + (if i < 10 { "0" } else { "" }) + i.to_string()
+    let _ = dst_put(s, a, id, i == 3)
+  }
+  let pending = "{" + a + ",\"pending\":true,\"limit\":20}"
+  let first = dst_ids(s.call("records", pending))
+  debug_assert(first.split(",").length() == 20 && first.starts_with("d00,d01,d02,d04") && !first.contains("d03"), "20 pending in order: " + first)
+  debug_assert(dst_ids(s.call("records", pending)) == "d21,d22,d23,d24", "the rest")
+  debug_assert(dst_ids(s.call("records", pending)).starts_with("d00,"), "from the start again")
+}
+
+test "device records: a record out of shape, an owner not said or an unknown call is refused; an unreadable item fails closed" {
+  let secrets = comma_net::MemorySecretStore::new()
+  let s = DeviceRecordStore::new(secrets)
+  let a = dst_owner("u1", "ws_1")
+  debug_assert(s.call("put", "{" + a + ",\"record\":{\"deviceId\":\"dev1\"}}") is Err(_), "out of shape")
+  debug_assert(s.call("put", "{\"account\":\"u1\",\"record\":" + dst_row("dev1", false) + "}") is Err(_), "no owner")
+  debug_assert(s.call("wipe", "{" + a + "}") is Err(_), "unknown")
+  let _ = dst_put(s, a, "dev1", false)
+  debug_assert((match secrets.get(dst_key(a)) { Ok(Some(t)) => t.contains("salix_conn_dev1"); _ => false }), "kept under its owner's item")
+  let _ = secrets.set(dst_key(a), "[{\"deviceId\":1}]")
+  debug_assert(s.call("records", "{" + a + ",\"deviceId\":\"dev1\"}") is Err(_) && dst_put(s, a, "dev2", false) is Err(_), "fails closed")
+}
+
+test "device setup port: a radio call of another session is refused; a stop, a disconnect and the records always go" {
+  let lease = Some(comma_protocol::SessionLease::{ audience: "https://api.test", authority_instance_id: "a1", generation: 1, session_id: "s1" })
+  let input = "{" + dst_owner("u1", "ws_1") + ",\"session\":\"7\"}"
+  debug_assert(device_setup_same_session(input, lease, "u1"), "the same session")
+  debug_assert(!device_setup_same_session(input, lease, "u2") && !device_setup_same_session(input, None, "u1") && !device_setup_same_session("{", lease, "u1"), "another, none, out of shape")
+  debug_assert(device_setup_ungated("disconnect") && device_setup_ungated("close") && device_setup_ungated("stopScan") && !device_setup_ungated("connect") && !device_setup_ungated("start"), "the stops")
+  debug_assert(device_setup_record_op("put") && device_setup_record_op("records") && device_setup_record_op("remove") && !device_setup_record_op("write"), "the records")
+}

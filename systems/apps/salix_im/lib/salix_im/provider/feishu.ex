@@ -6,7 +6,7 @@ defmodule SalixIM.Provider.Feishu do
   import SalixIM.Provider.Util
 
   alias SalixIM.MessageRenderer.Input
-  alias SalixIM.Provider.LarkSuite.{Messages, Region}
+  alias SalixIM.Provider.LarkSuite.{Messages, Operations, Region}
 
   alias SalixIM.Provider.Feishu.{
     API,
@@ -34,9 +34,6 @@ defmodule SalixIM.Provider.Feishu do
   @max_file_upload_bytes 30 * 1024 * 1024
   @minutes_apis OperationRegistry.feishu_minutes_api_names()
   @meeting_apis OperationRegistry.feishu_meeting_api_names()
-  @account_apis OperationRegistry.feishu_account_api_names()
-  # Feishu takes these only from a person, so `account` names who.
-  @person_apis ~w(feishu.request_doc_access)
   @member_alias "feishu-member"
   @table_apis OperationRegistry.feishu_table_api_names()
   @document_apis OperationRegistry.worker_api_names("feishu") --
@@ -122,6 +119,7 @@ defmodule SalixIM.Provider.Feishu do
 
     with :ok <- ensure_connected(connect),
          params = member_params(connect, params),
+         :ok <- Operations.check_member_capability("feishu", connect, api, params),
          # Under strict Swarm governance only a lead's turn brings the bot
          # into a chat (`SalixIM.SwarmGovernance`).
          :ok <- SalixIM.SwarmGovernance.authorize_tool(connect, api),
@@ -132,31 +130,38 @@ defmodule SalixIM.Provider.Feishu do
     end
   end
 
-  # A document, table or Minutes read, a document content write, or an
-  # access request that names a signed-in account runs as that person. A
-  # meeting operation reads `account` itself. Every other operation runs as
-  # the bot and refuses an account rather than ignore it.
-  defp acting_connect(agent_id, connect, api, %{"account" => account})
-       when is_binary(account) do
-    case String.trim(account) do
-      "" ->
+  # Operation identity and `personal_im` isolation come from
+  # `SalixIM.Provider.LarkSuite.Operations`. Meeting operations read `account`
+  # themselves. User-only operations refuse app identity; app-only operations
+  # refuse an account rather than ignore it.
+  defp acting_connect(agent_id, connect, api, params) do
+    meta = Operations.metadata("feishu", api)
+    personal_im? = Operations.personal_im?("feishu", api, connect)
+    account = params |> Map.get("account") |> str()
+
+    cond do
+      api in @meeting_apis ->
         {:ok, connect}
 
-      account when api in @account_apis or api in @person_apis ->
-        Meetings.as_account(agent_id, connect, account)
+      meta.identity == :user and account in ["", "app"] ->
+        if api == "feishu.request_doc_access",
+          do: {:ok, connect},
+          else:
+            {:error, "#{api} requires a signed-in Feishu user account; it cannot run as the app"}
 
-      _account when api in @meeting_apis ->
+      meta.identity == :user ->
+        Meetings.as_account(agent_id, connect, account, personal_im: personal_im?, api: api)
+
+      account in ["", "app"] ->
         {:ok, connect}
 
-      "app" ->
-        {:ok, connect}
+      meta.identity == :both ->
+        Meetings.as_account(agent_id, connect, account, personal_im: personal_im?, api: api)
 
-      _account ->
+      true ->
         {:error, "#{api} runs as the app only; it takes no account"}
     end
   end
-
-  defp acting_connect(_agent_id, connect, _api, _params), do: {:ok, connect}
 
   # A member connect (`member_only`, `SalixIM.Provider`, which admits only
   # its operations) runs each of them as its member: whatever `account` the
@@ -388,6 +393,9 @@ defmodule SalixIM.Provider.Feishu do
       MessageSearch.search(connect, params, &normalize_message(connect, signing_key, &1))
     end
   end
+
+  defp do_call(_agent_id, connect, "feishu.search_user_messages", params),
+    do: Messages.search_user_messages(connect, params, @region)
 
   # A merged forward (msg_type merge_forward) holds the messages it carries:
   # Feishu answers with the forward and then each of them, naming its parent
@@ -815,10 +823,12 @@ defmodule SalixIM.Provider.Feishu do
   defp read_messages(connect, container_type, container_id, params) do
     case list_messages(connect, container_type, container_id, params) do
       {:error, reason} = refused ->
-        # A read as a person who is not let in stays that person's refusal.
-        if API.external_chat_rejected?(reason) and not is_binary(connect["user_access_token"]),
-          do: indexed_messages(connect, container_type, container_id, params, refused),
-          else: refused
+        # A read as a person who is not let in stays that person's refusal,
+        # and a `member_only` connect never touches the bot's local index.
+        if API.external_chat_rejected?(reason) and connect["member_only"] != true and
+             not is_binary(connect["user_access_token"]),
+           do: indexed_messages(connect, container_type, container_id, params, refused),
+           else: refused
 
       page ->
         page
@@ -893,6 +903,20 @@ defmodule SalixIM.Provider.Feishu do
           ResourceRef.decode(resource_ref, resource_ref_scope(connect), signing_key)
         end
     end
+  end
+
+  defp resource_ref_scope(%{"member_only" => true} = connect) do
+    Enum.join(
+      [
+        "feishu",
+        "member",
+        str(connect["tenant_id"]),
+        str(connect["group_id"]),
+        str(connect["connect_id"]),
+        str(connect["member_owner"])
+      ],
+      <<0>>
+    )
   end
 
   defp resource_ref_scope(connect) do

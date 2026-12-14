@@ -140,6 +140,36 @@ export type StationJob = z.output<typeof jobSchema>;
 
 export const jobsSchema = lazySchema(() => z.array(jobSchema).max(2_000));
 
+export const overviewUpdatesSchema = lazySchema(() =>
+  z
+    .array(
+      z.object({
+        id: name,
+        installed: z.boolean(),
+      })
+    )
+    .max(64)
+    .optional()
+);
+
+/**
+ * Runtimes explicitly reported as not installed in `GET /overview`'s `updates`.
+ * If `updates` has `{ id: "station", installed: false }`, the station's initial
+ * update check has not completed yet — return an empty set to avoid filtering.
+ */
+export function uninstalledRuntimesFromOverview(
+  updates: ReadonlyArray<{ id: string; installed: boolean }> | undefined
+): Set<string> {
+  if (!updates || updates.length === 0) return new Set();
+  if (updates.some((u) => u.id === "station" && u.installed === false))
+    return new Set();
+  const missing = new Set<string>();
+  for (const u of updates) {
+    if (u.id !== "station" && u.installed === false) missing.add(u.id);
+  }
+  return missing;
+}
+
 /** The profiles a new chat can run on (`GET /overview`'s `profiles`). */
 export const overviewSchema = lazySchema(() =>
   z.object({
@@ -153,6 +183,7 @@ export const overviewSchema = lazySchema(() =>
       )
       .max(200)
       .default([]),
+    updates: overviewUpdatesSchema,
   })
 );
 

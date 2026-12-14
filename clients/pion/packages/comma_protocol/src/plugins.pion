@@ -143,6 +143,9 @@ pub struct PluginPersonalSource {
   // left (`ccuBalance`, None unknown) and its VMs running (`activeVmCount`, 0 when not said).
   pub ccu_balance : Option[Double]
   pub active_vm_count : Int
+  // The bound personal IM identity (`account`, comma/schemas.ts:264): name, openId, verificationMethod, workspaceName
+  // ("" each when null or absent); None when the source says none.
+  pub account : Option[(String, String, String, String)]
 }
 
 pub fn decode_plugin_personal_sources(v : json::Json, path : String) -> Result[Array[PluginPersonalSource], DecodeError] {
@@ -193,6 +196,14 @@ pub fn decode_plugin_personal_sources(v : json::Json, path : String) -> Result[A
       missing_scopes: opt_str_array(r, "missingScopes", p)?.unwrap_or([]),
       ccu_balance,
       active_vm_count,
+      account: match (match r.get("account") { Some(json::Json::Null) => None; _ => opt_obj(r, "account", p)? }) {
+        Some(a) => {
+          let ap = p + ".account"
+          let part = fn(k : String) -> Result[String, DecodeError] { Ok(nullish_str(a, k, ap)?.unwrap_or("")) }
+          Some((part("name")?, part("openId")?, part("verificationMethod")?, part("workspaceName")?))
+        }
+        None => None
+      },
     })
   }
   Ok(out)

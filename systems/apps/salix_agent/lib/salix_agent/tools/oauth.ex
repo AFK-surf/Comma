@@ -56,9 +56,10 @@ defmodule SalixAgent.Tools.OAuth do
       `async_tool_call_started` plus `%{"type" => "wait_set", "session_id" => sid, "wait" => wait_payload}`
   """
 
-  alias SalixAgent.{CapabilityRequestStore, OAuthCredentials, OAuthStore, Waits}
+  alias SalixAgent.{CapabilityRequestStore, OAuthCredentials, OAuthStore, TeamWorkspace, Waits}
   alias SalixAgent.Tools.AsyncPolicy
   alias SalixStore.OAuth.AuthState
+  alias SalixStore.OAuth.LarkSuite.{AppScopes, OrgPolicy, ScopeCatalog}
 
   # willow request_oauth_auth.go: default 10min, max 30min.
   @default_timeout_seconds 600
@@ -103,7 +104,7 @@ defmodule SalixAgent.Tools.OAuth do
          "Before you ask for a secret, find out how the service authenticates, and ask only for what it needs. " <>
          "A service on Comma's Plugins page installs with plugin.request_install, which asks for its own credentials. " <>
          "A remote MCP server connects with mcp_manager.connect (reuse mcp_manager.definition_list before mcp_manager.definition_create); one with OAuth authorizes with mcp_manager.authorize. " <>
-         "When it takes an API key in its URL or a header, ask for that key here as a single-value secret and pass it to mcp_manager.connect in oauth_binding_refs: never have the person paste a key in the chat.",
+         "When it takes an API key in its URL or a header, ask for that key here as a single-value secret and pass it to mcp_manager.connect in oauth_binding_refs: never have the person paste a key in the chat. In a multi-member Group, pass shared: true for a credential referenced by a Group-level MCP server binding (in a sole-owner Workspace, the owner's personal credential works directly).",
        &__MODULE__.request_oauth_authorization/2, @user_interaction_auto_wait_seconds,
        @visible_request_opts},
       {"oauth.login_card", "Used by the sandbox's login tool: do not call it yourself.",
@@ -367,18 +368,40 @@ defmodule SalixAgent.Tools.OAuth do
   @doc false
   def request_oauth_authorization(args, ctx) do
     provider = args |> required_arg("provider") |> String.downcase()
-    alias_ = required_arg(args, "alias")
     required_arg(args, "reason")
 
     {tenant, group_id} = oauth_context!(ctx.agent_id)
     ensure_governed_requester!(group_id, tenant, ctx)
+    team_workspace? = team_workspace_lark_policy!(provider, group_id, args)
+    alias_ = resolve_oauth_alias!(args, provider, team_workspace?)
     owner = requested_owner!(args, ctx)
     ensure_alias_free!(group_id, provider, alias_, owner)
 
     if raw(args, "flow") == "device",
       do: request_device_authorization(args, ctx, provider, alias_, owner),
-      else: request_browser_authorization(args, ctx, provider, alias_, owner)
+      else: request_browser_authorization(args, ctx, provider, alias_, owner, team_workspace?)
   end
+
+  defp resolve_oauth_alias!(args, provider, true) when provider in ~w(feishu lark) do
+    canonical = "#{provider}-member"
+
+    case args |> arg("alias") |> String.trim() do
+      "" ->
+        canonical
+
+      ^provider ->
+        canonical
+
+      ^canonical ->
+        canonical
+
+      other ->
+        raise "In a Team Workspace, #{provider} uses the canonical alias #{canonical}; custom alias #{inspect(other)} is not allowed"
+    end
+  end
+
+  defp resolve_oauth_alias!(args, _provider, _team_workspace?),
+    do: required_arg(args, "alias")
 
   # There is no callback to wait for: the person confirms on the provider's
   # page, and oauth.complete_authorization asks the provider once per call.
@@ -444,15 +467,43 @@ defmodule SalixAgent.Tools.OAuth do
   defp int_seconds(value) when is_integer(value) and value > 0, do: value
   defp int_seconds(_value), do: nil
 
-  defp request_browser_authorization(args, ctx, provider, alias_, owner) do
+  defp request_browser_authorization(args, ctx, provider, alias_, owner, team_workspace?) do
     reason = required_arg(args, "reason")
-    scopes = clean_scopes(raw(args, "scopes"))
+    raw_scopes = clean_scopes(raw(args, "scopes"))
+    raw_capabilities = clean_scopes(raw(args, "capabilities"))
 
     {tenant, group_id} = oauth_context!(ctx.agent_id)
     surface = conversation_surface(ctx)
     redirect_uri = redirect_uri!(provider)
     fields = requested_fields!(args, provider)
-    input = request_input(args, tenant, provider, surface, redirect_uri, fields)
+
+    # Validate Feishu/Lark capabilities and scopes through the allowlist gate
+    # before inspecting apps or creating any AuthState / authorization card.
+    if provider not in ~w(feishu lark) and raw_capabilities != [] do
+      raise "capabilities is only supported for feishu and lark providers, not #{provider}"
+    end
+
+    disabled_capabilities =
+      if team_workspace? and provider in ~w(feishu lark) do
+        team_disabled_capabilities!(group_id)
+      else
+        []
+      end
+
+    if provider in ~w(feishu lark) do
+      case AppScopes.resolve_and_negotiate(provider, %{},
+             scopes: raw_scopes,
+             capabilities: raw_capabilities,
+             disabled_capabilities: disabled_capabilities,
+             skip_live_negotiation: true
+           ) do
+        {:ok, _} -> :ok
+        {:error, {_kind, msg}} -> raise msg
+      end
+    end
+
+    input =
+      request_input(args, tenant, provider, surface, redirect_uri, fields, team_workspace?)
 
     timeout_seconds =
       case raw(args, "timeout_seconds") do
@@ -460,7 +511,37 @@ defmodule SalixAgent.Tools.OAuth do
         seconds -> timeout_seconds(seconds)
       end
 
-    app = if input["kind"] == "app", do: %{}, else: provider_app!(tenant, provider)
+    {app, app_source} =
+      cond do
+        input["kind"] == "app" ->
+          {%{}, if(team_workspace?, do: %{"kind" => "tenant_oauth_app"}, else: nil)}
+
+        team_workspace? and provider in ~w(feishu lark) ->
+          {team_provider_app!(tenant, provider), %{"kind" => "tenant_oauth_app"}}
+
+        true ->
+          {provider_app!(tenant, provider), nil}
+      end
+
+    expected_open_id =
+      if team_workspace? and provider in ~w(feishu lark) and alias_ == "#{provider}-member" do
+        verified_team_member_open_id!(group_id, provider, alias_, owner)
+      else
+        nil
+      end
+
+    {scopes, exact_scopes?, negotiation_meta} =
+      negotiate_browser_scopes!(
+        provider,
+        group_id,
+        alias_,
+        owner,
+        app,
+        input["kind"] == "app",
+        raw_scopes,
+        raw_capabilities,
+        disabled_capabilities
+      )
 
     state = random_token()
     code_verifier = random_token()
@@ -481,6 +562,7 @@ defmodule SalixAgent.Tools.OAuth do
                "redirect_uri" => redirect_uri,
                "state" => state,
                "scopes" => scopes,
+               "exact_scopes" => exact_scopes?,
                "code_challenge" => code_challenge
              }) do
           {:ok, url} -> url
@@ -501,8 +583,12 @@ defmodule SalixAgent.Tools.OAuth do
       "alias" => alias_,
       "owner" => owner,
       "authorized_by" => OAuthCredentials.acting_for(ctx),
+      "expected_open_id" => expected_open_id,
+      "app_source" => app_source,
       "fields" => fields,
       "scopes" => scopes,
+      "negotiation_mode" => negotiation_meta["negotiation_mode"],
+      "requested_capabilities" => negotiation_meta["requested_capabilities"],
       "code_verifier" => code_verifier,
       "redirect_uri" => redirect_uri,
       "redirect_after" => nil,
@@ -763,7 +849,7 @@ defmodule SalixAgent.Tools.OAuth do
   # What the person's card asks them to fill in, before anything else happens.
   # Only a card asks for an app: a link in a provider chat proves no one's
   # standing in the Workspace (`CommaWeb.AgentRequestEndpoints`).
-  defp request_input(args, _tenant, "secret", surface, _redirect_uri, fields)
+  defp request_input(args, _tenant, "secret", surface, _redirect_uri, fields, _team_workspace?)
        when is_map(surface) do
     # A kind of its own: a client that does not know it offers the form's link
     # instead of one value's input.
@@ -775,11 +861,15 @@ defmodule SalixAgent.Tools.OAuth do
     |> put_present("help_url", https_url(arg_or_nil(args, "help_url")))
   end
 
-  defp request_input(args, tenant, provider, surface, redirect_uri, _fields)
+  defp request_input(_args, _tenant, provider, _surface, _redirect_uri, _fields, true)
+       when provider in ~w(feishu lark),
+       do: nil
+
+  defp request_input(args, tenant, provider, surface, redirect_uri, _fields, _team_workspace?)
        when is_map(surface) and is_map_key(@own_app_consoles, provider) do
     wanted =
       if raw(args, "own_app") == true,
-        do: not OAuthStore.own_provider_app?(tenant, provider),
+        do: not own_provider_app_configured?(tenant, provider),
         else: match?({:error, :not_configured}, OAuthStore.provider_app(tenant, provider))
 
     if wanted do
@@ -791,7 +881,178 @@ defmodule SalixAgent.Tools.OAuth do
     end
   end
 
-  defp request_input(_args, _tenant, _provider, _surface, _redirect_uri, _fields), do: nil
+  defp request_input(
+         _args,
+         _tenant,
+         _provider,
+         _surface,
+         _redirect_uri,
+         _fields,
+         _team_workspace?
+       ),
+       do: nil
+
+  defp team_workspace_lark_policy!(provider, group_id, args) when provider in ~w(feishu lark) do
+    case TeamWorkspace.team_group_status(group_id) do
+      {:ok, true} ->
+        if raw(args, "shared") == true do
+          raise "shared: true is not allowed for #{provider} in a Team Workspace; each member must connect their own account"
+        end
+
+        true
+
+      {:ok, false} ->
+        false
+
+      {:error, :unavailable} ->
+        raise "cannot verify workspace type for #{provider} authorization right now; try again"
+    end
+  end
+
+  defp team_workspace_lark_policy!(_provider, _group_id, _args), do: false
+
+  # In a Team Workspace, `<provider>-member` must first be established and
+  # verified through Settings -> Plugins (so `comma_member` provenance and
+  # `provider_account_id` are bound). Chat-initiated `oauth.request_authorization`
+  # may then expand scopes on that exact verified account by pinning
+  # `expected_open_id` in AuthState.
+  defp verified_team_member_open_id!(group_id, provider, alias_, owner) do
+    with {:ok, bindings} <- OAuthStore.bindings_for_group(group_id),
+         %{"connection_id" => conn_id} = binding
+         when is_binary(conn_id) and conn_id != "" <-
+           Enum.find(bindings, fn b ->
+             to_string(b["provider"]) == provider and to_string(b["alias"]) == alias_ and
+               b["enabled"] != false and b["owner"] == owner
+           end),
+         {:ok, %{"comma_member" => %{"user_id" => uid, "workspace_id" => wid}} = conn}
+         when is_binary(uid) and uid != "" and is_binary(wid) and wid != "" <-
+           SalixStore.OAuth.get(conn_id),
+         open_id when is_binary(open_id) and open_id != "" <-
+           non_blank(conn["provider_account_id"]) || non_blank(binding["provider_account_id"]) do
+      open_id
+    else
+      _ ->
+        raise "Connect #{provider} in Settings -> Plugins first so your organization member identity is verified; once connected, chat authorization can expand scopes on that account."
+    end
+  end
+
+  defp non_blank(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp non_blank(_value), do: nil
+
+  defp own_provider_app_configured?(tenant, provider) do
+    mod = OAuthStore.impl()
+
+    if mod && function_exported?(mod, :own_provider_app?, 2) do
+      OAuthStore.own_provider_app?(tenant, provider) == true
+    else
+      match?(
+        {:ok, %{"client_id" => cid, "client_secret" => secret}}
+        when is_binary(cid) and cid != "" and is_binary(secret) and secret != "",
+        OAuthStore.source_app(tenant, provider, %{"kind" => "tenant_oauth_app"})
+      )
+    end
+  end
+
+  defp team_provider_app!(tenant, provider) do
+    case OAuthStore.source_app(tenant, provider, %{"kind" => "tenant_oauth_app"}) do
+      {:ok, %{"client_id" => cid, "client_secret" => secret} = app}
+      when is_binary(cid) and cid != "" and is_binary(secret) and secret != "" ->
+        app
+
+      {:error, reason} when is_binary(reason) ->
+        raise reason
+
+      _ ->
+        raise "#{provider} organization app is not configured; a Team Workspace must use the organization's own #{provider} OAuth app"
+    end
+  end
+
+  defp team_disabled_capabilities!(group_id) do
+    case OrgPolicy.for_group(group_id) do
+      {:ok, :not_team} ->
+        []
+
+      {:ok, {:team, policy}} ->
+        policy.disabled_personal_im_capabilities
+
+      {:error, :org_policy_unavailable} ->
+        raise "organization member IM policy is currently unavailable; try again later"
+    end
+  end
+
+  defp negotiate_browser_scopes!(
+         provider,
+         group_id,
+         alias_,
+         owner,
+         app,
+         asking_for_app?,
+         raw_scopes,
+         raw_capabilities,
+         disabled_capabilities
+       )
+       when provider in ~w(feishu lark) do
+    existing = existing_binding_scopes(group_id, provider, alias_, owner)
+
+    case AppScopes.resolve_and_negotiate(provider, app,
+           scopes: raw_scopes,
+           capabilities: raw_capabilities,
+           disabled_capabilities: disabled_capabilities,
+           existing_scopes: existing,
+           skip_live_negotiation: asking_for_app?
+         ) do
+      {:ok, result} ->
+        {result.effective, true,
+         %{
+           "negotiation_mode" => result.negotiation_mode,
+           "requested_capabilities" => result.requested_capabilities
+         }}
+
+      {:error, {_kind, message}} ->
+        raise message
+    end
+  end
+
+  defp negotiate_browser_scopes!(
+         _provider,
+         _group_id,
+         _alias_,
+         _owner,
+         _app,
+         _asking_for_app?,
+         raw_scopes,
+         _raw_capabilities,
+         _disabled_capabilities
+       ) do
+    {raw_scopes, false, %{}}
+  end
+
+  defp existing_binding_scopes(group_id, provider, alias_, owner) do
+    case OAuthStore.bindings_for_group(group_id) do
+      {:ok, bindings} ->
+        case Enum.find(bindings, fn b ->
+               to_string(b["provider"]) == provider and to_string(b["alias"]) == alias_ and
+                 b["status"] in [nil, "", "active"] and b["owner"] == owner
+             end) do
+          %{"scopes" => scopes} when is_list(scopes) ->
+            scopes
+            |> clean_scopes()
+            |> Enum.filter(&ScopeCatalog.user_grantable?/1)
+
+          _ ->
+            []
+        end
+
+      _ ->
+        []
+    end
+  end
 
   defp https_url("https://" <> _ = url), do: url
   defp https_url(_url), do: nil

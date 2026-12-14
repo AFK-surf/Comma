@@ -2,15 +2,10 @@ defmodule BridgeForTeamsWeb.CLITriage do
   @moduledoc """
   Unified triage control-plane actions behind `/v1/cli/triage/*`.
 
-  Aggregates Slack triage (`DashboardTriage`) and group-chat triage for Feishu,
-  Lark and Telegram (`DashboardLarkSuiteTriage` / `BridgeForTeams.LarkSuiteTriage`)
-  behind one provider-neutral contract (`slack | feishu | lark | telegram`) for
-  CLI and AI-agent operators.
-
-  For an organization on Slack group triage (`SalixIM.GroupTriage.Slack`,
-  `slack_group_triage` in the group overview) `slack` is group-chat triage
-  too: every action reads and writes its Slack sources there, and the older
-  Slack triage, off for it, is neither shown nor changed.
+  Serves Slack, Feishu, Lark and Telegram through the single group-chat triage
+  surface (`DashboardLarkSuiteTriage` / `BridgeForTeams.LarkSuiteTriage`) behind
+  one provider-neutral contract (`slack | feishu | lark | telegram`) for CLI and
+  AI-agent operators.
 
   Every endpoint requires org admin/owner authorization (enforced by
   `CLIController`) and never returns un-audited message text.
@@ -18,13 +13,10 @@ defmodule BridgeForTeamsWeb.CLITriage do
 
   alias BridgeForTeams.{LarkSuiteTriage, Triage}
   alias BridgeForTeams.Schema.{Organization, Project, User}
-  alias BridgeForTeamsWeb.{DashboardLarkSuiteTriage, DashboardTriage}
+  alias BridgeForTeamsWeb.DashboardLarkSuiteTriage
 
-  @group_providers ~w(feishu lark telegram)
-  @providers ["slack" | @group_providers]
-  @slack_kinds ~w(reply reaction silence investigation)
-  @group_kinds ~w(reply reaction silence delegate)
-  @all_kinds Enum.uniq(@slack_kinds ++ @group_kinds)
+  @providers ~w(slack feishu lark telegram)
+  @kinds ~w(reply reaction silence delegate)
   @merged_limit 30
 
   @doc "Unified triage posture across Slack, Feishu, Lark, and Telegram."
@@ -41,74 +33,26 @@ defmodule BridgeForTeamsWeb.CLITriage do
         end
 
       project_by_agent = Map.new(roster, &{&1.agent_id, &1.project_id})
-
-      wants_slack? = is_nil(provider_filter) or provider_filter == "slack"
-
-      group_result =
-        if wants_slack? or provider_filter in @group_providers,
-          do: read_group_overview(org, project, roster_result),
-          else: :skipped
-
-      # Slack group triage is a tenant's: one Swarm on it puts the whole
-      # organization on it. Its Slack sources and their state are then the
-      # group overview's alone, and the older engine is not read; when no
-      # Swarm says which engine serves Slack, neither is shown.
-      slack_engine = if wants_slack?, do: slack_engine(group_result, roster_result), else: :none
-      include_slack? = slack_engine == :slack
-
-      include_group? =
-        slack_engine == :group or is_nil(provider_filter) or provider_filter in @group_providers
-
-      slack_result =
-        if include_slack?, do: read_slack_overview(org, project, roster_result), else: :skipped
-
-      {swarms_map, slack_unavailable?} =
-        merge_slack_overview(%{}, slack_result, project_by_agent, project)
+      group_result = read_group_overview(org, project, roster_result)
 
       {swarms_map, group_unavailable?} =
-        if include_group?,
-          do:
-            merge_group_overview(
-              swarms_map,
-              group_result,
-              project_by_agent,
-              provider_filter,
-              project
-            ),
-          else: {swarms_map, false}
+        merge_group_overview(%{}, group_result, project_by_agent, provider_filter)
 
       swarms =
         swarms_map
         |> Map.values()
         |> maybe_filter_project(project)
-        |> Enum.map(
-          &finalize_swarm_state(
-            &1,
-            include_slack?,
-            include_group?,
-            slack_unavailable?,
-            group_unavailable?
-          )
-        )
+        |> Enum.map(&finalize_swarm_state(&1, group_unavailable?))
         |> Enum.sort_by(&{&1["project_name"] || "", &1["agent_name"] || "", &1["agent_id"]})
 
       unavailable =
-        if(slack_engine == :unknown, do: ["slack"], else: [])
-        |> then(fn acc ->
-          if include_slack? and
-               (slack_unavailable? or any_engine_degraded?(swarms, :slack)),
-             do: acc ++ ["slack"],
-             else: acc
-        end)
-        |> then(fn acc ->
-          if include_group? and
-               (group_unavailable? or any_engine_degraded?(swarms, :group)),
-             do:
-               Enum.uniq(acc ++ [if(provider_filter == "slack", do: "slack", else: "group_chat")]),
-             else: acc
-        end)
+        if group_unavailable? or any_degraded?(swarms) do
+          [if(provider_filter == "slack", do: "slack", else: "group_chat")]
+        else
+          []
+        end
 
-      public_swarms = Enum.map(swarms, &Map.drop(&1, [:slack_state, :group_state]))
+      public_swarms = Enum.map(swarms, &Map.drop(&1, [:group_state]))
 
       {:ok,
        %{
@@ -126,63 +70,31 @@ defmodule BridgeForTeamsWeb.CLITriage do
   def chats(%Organization{} = org, project, params) do
     with {:ok, provider} <- require_provider(params["provider"]),
          {:ok, agent} <- resolve_target_agent(org, project, params),
-         {:ok, engine} <- engine(org, agent, provider),
-         {:ok, connect_id} <- resolve_connect_id(org, agent, engine, params["connect_id"]) do
-      case engine do
-        :slack ->
-          with {:ok, page} <-
-                 DashboardTriage.channels(org, %{
-                   "agent" => agent.agent_id,
-                   "_resolved_agent" => agent,
-                   "connect" => connect_id,
-                   "cursor" => params["cursor"]
-                 }) do
-            {:ok,
+         {:ok, connect_id} <- resolve_connect_id(org, agent, provider, params["connect_id"]),
+         {:ok, page} <-
+           DashboardLarkSuiteTriage.chats(org, %{
+             "agent" => agent.agent_id,
+             "_resolved_agent" => agent,
+             "connect" => connect_id,
+             "chat_id" => present(params["id"]) || present(params["place_id"])
+           }) do
+      {:ok,
+       %{
+         "mode" => "triage_chats",
+         "provider" => provider,
+         "agent_id" => agent.agent_id,
+         "connect_id" => connect_id,
+         "places" =>
+           Enum.map(page["chats"] || [], fn chat ->
              %{
-               "mode" => "triage_chats",
-               "provider" => "slack",
-               "agent_id" => agent.agent_id,
-               "connect_id" => connect_id,
-               "places" =>
-                 Enum.map(page["channels"] || [], fn ch ->
-                   %{
-                     "id" => ch["id"],
-                     "name" => ch["name"],
-                     "private" => ch["private"] == true
-                   }
-                 end),
-               "complete" => is_nil(page["next_cursor"]),
-               "next_cursor" => page["next_cursor"]
-             }}
-          end
-
-        {:group, group_provider} ->
-          with {:ok, page} <-
-                 DashboardLarkSuiteTriage.chats(org, %{
-                   "agent" => agent.agent_id,
-                   "_resolved_agent" => agent,
-                   "connect" => connect_id,
-                   "chat_id" => present(params["id"]) || present(params["place_id"])
-                 }) do
-            {:ok,
-             %{
-               "mode" => "triage_chats",
-               "provider" => group_provider,
-               "agent_id" => agent.agent_id,
-               "connect_id" => connect_id,
-               "places" =>
-                 Enum.map(page["chats"] || [], fn chat ->
-                   %{
-                     "id" => chat["id"],
-                     "name" => chat["name"],
-                     "private" => nil
-                   }
-                 end),
-               "complete" => page["complete"] == true,
-               "next_cursor" => nil
-             }}
-          end
-      end
+               "id" => chat["id"],
+               "name" => chat["name"],
+               "private" => nil
+             }
+           end),
+         "complete" => page["complete"] == true,
+         "next_cursor" => nil
+       }}
     end
   end
 
@@ -193,9 +105,13 @@ defmodule BridgeForTeamsWeb.CLITriage do
     with {:ok, provider} <- require_provider(params["provider"]),
          {:ok, enabled} <- require_boolean(params["enabled"], "enabled"),
          {:ok, agent} <- resolve_target_agent(org, project, params),
-         {:ok, engine} <- engine(org, agent, provider),
-         {:ok, connect_id} <- resolve_connect_id(org, agent, engine, params["connect_id"]),
-         {:ok, result} <- do_set_source(engine, org, user, agent, connect_id, enabled) do
+         {:ok, connect_id} <- resolve_connect_id(org, agent, provider, params["connect_id"]),
+         {:ok, result} <-
+           DashboardLarkSuiteTriage.set_source(org, user, connect_id, %{
+             "agent" => agent.agent_id,
+             "_resolved_agent" => agent,
+             "enabled" => enabled
+           }) do
       {:ok,
        %{
          "mode" => "triage_source",
@@ -215,11 +131,14 @@ defmodule BridgeForTeamsWeb.CLITriage do
     with {:ok, provider} <- require_provider(params["provider"]),
          {:ok, places} <- require_places(params["places"]),
          {:ok, agent} <- resolve_target_agent(org, project, params),
-         {:ok, engine} <- engine(org, agent, provider),
-         {:ok, connect_id} <- resolve_connect_id(org, agent, engine, params["connect_id"]) do
+         {:ok, connect_id} <- resolve_connect_id(org, agent, provider, params["connect_id"]) do
       requested_ids = Enum.map(places, & &1["id"]) |> Enum.uniq()
 
-      case do_add_chats(engine, org, user, agent, connect_id, places) do
+      case DashboardLarkSuiteTriage.add_chats(org, user, connect_id, %{
+             "agent" => agent.agent_id,
+             "_resolved_agent" => agent,
+             "chats" => places
+           }) do
         {:ok, result} ->
           added_ids = List.wrap(result["added"])
           unconfirmed_ids = List.wrap(result["unconfirmed"])
@@ -308,9 +227,13 @@ defmodule BridgeForTeamsWeb.CLITriage do
          {:ok, place_id} <- require_place_id(params),
          {:ok, enabled} <- require_boolean(params["enabled"], "enabled"),
          {:ok, agent} <- resolve_target_agent(org, project, params),
-         {:ok, engine} <- engine(org, agent, provider),
-         {:ok, connect_id} <- resolve_connect_id(org, agent, engine, params["connect_id"]),
-         {:ok, result} <- do_set_chat(engine, org, user, agent, connect_id, place_id, enabled) do
+         {:ok, connect_id} <- resolve_connect_id(org, agent, provider, params["connect_id"]),
+         {:ok, result} <-
+           DashboardLarkSuiteTriage.set_chat(org, user, connect_id, place_id, %{
+             "agent" => agent.agent_id,
+             "_resolved_agent" => agent,
+             "enabled" => enabled
+           }) do
       {:ok,
        %{
          "mode" => "triage_chat",
@@ -331,287 +254,96 @@ defmodule BridgeForTeamsWeb.CLITriage do
     with {:ok, provider_filter} <- optional_provider(params["provider"]),
          {:ok, kind_filter} <- optional_kind(params["kind"]),
          :ok <- validate_timeline_cursor(provider_filter, params["cursor"]),
-         {:ok, agent} <- resolve_target_agent(org, project, params),
-         {:ok, engine} <- timeline_engine(org, agent, provider_filter),
-         :ok <- validate_group_slack_cursor(engine, params["cursor"]) do
+         {:ok, agent} <- resolve_target_agent(org, project, params) do
       place_filter = present(params["place"]) || present(params["id"])
 
-      case engine do
-        :slack ->
-          slack_timeline(org, agent, kind_filter, place_filter, params["cursor"])
+      case provider_filter do
+        nil ->
+          merged_timeline(org, agent, kind_filter, place_filter)
 
-        {:group, group_provider} ->
-          group_timeline(org, agent, group_provider, kind_filter, place_filter, params["cursor"])
-
-        {:merged, slack_engine} ->
-          merged_timeline(org, agent, kind_filter, place_filter, slack_engine)
+        provider ->
+          group_timeline(org, agent, provider, kind_filter, place_filter, params["cursor"])
       end
     end
   end
 
-  # ---- timeline engines ----
+  defp group_timeline(org, agent, provider, kind, place_filter, cursor) do
+    with {:ok, page} <-
+           DashboardLarkSuiteTriage.activity(org, %{
+             "agent" => agent.agent_id,
+             "_resolved_agent" => agent,
+             "provider" => provider,
+             "kind" => kind,
+             "chat" => place_filter,
+             "cursor" => cursor
+           }) do
+      items =
+        (page["items"] || [])
+        |> Enum.filter(&(&1["provider"] == provider))
+        |> Enum.map(&normalize_group_item/1)
+        |> maybe_filter_place(place_filter)
 
-  defp slack_timeline(org, agent, kind, place_filter, cursor) do
-    cond do
-      not is_nil(kind) and kind not in @slack_kinds ->
-        {:ok, empty_timeline("slack", agent.agent_id)}
-
-      true ->
-        case slack_place_lookup(org, agent, place_filter) do
-          :no ->
-            {:ok, empty_timeline("slack", agent.agent_id)}
-
-          :unavailable ->
-            {:error, 503, "runtime_unavailable",
-             "Slack triage posture is temporarily unavailable.", %{"provider" => "slack"}}
-
-          :yes ->
-            with {:ok, page} <-
-                   DashboardTriage.activity(org, %{
-                     "agent" => agent.agent_id,
-                     "_resolved_agent" => agent,
-                     "kind" => kind,
-                     "channel" => place_filter,
-                     "cursor" => cursor
-                   }) do
-              items =
-                (page["items"] || [])
-                |> Enum.map(&normalize_slack_item/1)
-                |> maybe_filter_place(place_filter)
-
-              unavailable =
-                if page["intake_status"] == "unavailable", do: ["slack_intake"], else: []
-
-              {:ok,
-               %{
-                 "mode" => "triage_timeline",
-                 "provider_filter" => "slack",
-                 "agent_id" => agent.agent_id,
-                 "items" => items,
-                 "next_cursor" => page["next_cursor"],
-                 "truncated" => not is_nil(page["next_cursor"]),
-                 "unavailable" => unavailable
-               }}
-            end
-        end
+      {:ok,
+       %{
+         "mode" => "triage_timeline",
+         "provider_filter" => provider,
+         "agent_id" => agent.agent_id,
+         "items" => items,
+         "next_cursor" => page["next_cursor"],
+         "truncated" => not is_nil(page["next_cursor"]),
+         "unavailable" => []
+       }}
     end
   end
 
-  defp group_timeline(org, agent, group_provider, kind, place_filter, cursor) do
-    if not is_nil(kind) and kind not in @group_kinds do
-      {:ok, empty_timeline(group_provider, agent.agent_id)}
-    else
-      with {:ok, page} <-
-             DashboardLarkSuiteTriage.activity(org, %{
-               "agent" => agent.agent_id,
-               "_resolved_agent" => agent,
-               "provider" => group_provider,
-               "kind" => kind,
-               "chat" => place_filter,
-               "cursor" => cursor
-             }) do
-        items =
-          (page["items"] || [])
-          |> Enum.filter(&(&1["provider"] == group_provider))
+  defp merged_timeline(org, agent, kind, place_filter) do
+    case safely(fn ->
+           DashboardLarkSuiteTriage.activity(org, %{
+             "agent" => agent.agent_id,
+             "_resolved_agent" => agent,
+             "kind" => kind,
+             "chat" => place_filter
+           })
+         end) do
+      {:ok, %{"items" => items} = page} ->
+        normalized =
+          items
           |> Enum.map(&normalize_group_item/1)
           |> maybe_filter_place(place_filter)
+          |> Enum.sort_by(&{&1["at_ms"] || 0, &1["id"] || ""}, :desc)
+
+        taken = Enum.take(normalized, @merged_limit)
+        truncated = length(normalized) > @merged_limit or not is_nil(page["next_cursor"])
 
         {:ok,
          %{
            "mode" => "triage_timeline",
-           "provider_filter" => group_provider,
+           "provider_filter" => nil,
            "agent_id" => agent.agent_id,
-           "items" => items,
-           "next_cursor" => page["next_cursor"],
-           "truncated" => not is_nil(page["next_cursor"]),
+           "items" => taken,
+           "next_cursor" => nil,
+           "truncated" => truncated,
            "unavailable" => []
          }}
-      end
+
+      _ ->
+        {:ok,
+         %{
+           "mode" => "triage_timeline",
+           "provider_filter" => nil,
+           "agent_id" => agent.agent_id,
+           "items" => [],
+           "next_cursor" => nil,
+           "truncated" => false,
+           "unavailable" => ["group_chat"]
+         }}
     end
-  end
-
-  # On Slack group triage the group activity holds the Slack batches, and
-  # the older engine's activity is not read.
-  defp merged_timeline(org, agent, kind, place_filter, slack_engine) do
-    slack_kind_ok? = slack_engine == :slack and (is_nil(kind) or kind in @slack_kinds)
-
-    slack_lookup =
-      if slack_kind_ok?, do: slack_place_lookup(org, agent, place_filter), else: :no
-
-    group_applicable? = is_nil(kind) or kind in @group_kinds
-
-    {slack_items, slack_has_more?, unavailable} =
-      case slack_lookup do
-        :yes ->
-          case safely(fn ->
-                 DashboardTriage.activity(org, %{
-                   "agent" => agent.agent_id,
-                   "_resolved_agent" => agent,
-                   "kind" => kind,
-                   "channel" => place_filter
-                 })
-               end) do
-            {:ok, %{"items" => items} = page} ->
-              normalized =
-                items
-                |> Enum.map(&normalize_slack_item/1)
-                |> maybe_filter_place(place_filter)
-
-              unavail =
-                if page["intake_status"] == "unavailable", do: ["slack_intake"], else: []
-
-              {normalized, not is_nil(page["next_cursor"]), unavail}
-
-            _ ->
-              {[], false, ["slack"]}
-          end
-
-        :no ->
-          {[], false, []}
-
-        :unavailable ->
-          {[], false, ["slack"]}
-      end
-
-    {group_items, group_has_more?, unavailable} =
-      if group_applicable? do
-        case safely(fn ->
-               DashboardLarkSuiteTriage.activity(org, %{
-                 "agent" => agent.agent_id,
-                 "_resolved_agent" => agent,
-                 "kind" => kind,
-                 "chat" => place_filter
-               })
-             end) do
-          {:ok, %{"items" => items} = page} ->
-            normalized =
-              items
-              |> Enum.map(&normalize_group_item/1)
-              |> maybe_filter_place(place_filter)
-
-            {normalized, not is_nil(page["next_cursor"]), unavailable}
-
-          _ ->
-            {[], false, unavailable ++ ["group_chat"]}
-        end
-      else
-        {[], false, unavailable}
-      end
-
-    combined =
-      (slack_items ++ group_items)
-      |> Enum.sort_by(&{&1["at_ms"] || 0, &1["id"] || ""}, :desc)
-
-    items = Enum.take(combined, @merged_limit)
-    truncated = length(combined) > @merged_limit or slack_has_more? or group_has_more?
-
-    {:ok,
-     %{
-       "mode" => "triage_timeline",
-       "provider_filter" => nil,
-       "agent_id" => agent.agent_id,
-       "items" => items,
-       "next_cursor" => nil,
-       "truncated" => truncated,
-       "unavailable" =>
-         if(slack_engine == :unknown, do: ["slack" | unavailable], else: unavailable)
-     }}
-  end
-
-  defp empty_timeline(provider, agent_id) do
-    %{
-      "mode" => "triage_timeline",
-      "provider_filter" => provider,
-      "agent_id" => agent_id,
-      "items" => [],
-      "next_cursor" => nil,
-      "truncated" => false,
-      "unavailable" => []
-    }
   end
 
   defp maybe_filter_place(items, nil), do: items
 
   defp maybe_filter_place(items, place_id) do
     Enum.filter(items, &(get_in(&1, ["place", "id"]) == place_id))
-  end
-
-  defp slack_place_lookup(_org, _agent, nil), do: :yes
-
-  defp slack_place_lookup(org, agent, channel_id) do
-    case safely(fn -> Triage.connect_posture_for_project(org, agent.project_id) end) do
-      {:ok, %{connects: connects, unavailable_groups: unavailable}} ->
-        matched? =
-          Enum.any?(connects, fn connect ->
-            connect[:inbound_agent_id] == agent.salix_agent_id and
-              Enum.any?(connect[:configured_channels] || [], &(&1.channel_id == channel_id))
-          end)
-
-        agent_unavailable? =
-          Enum.any?(
-            unavailable,
-            &(&1[:project_id] == agent.project_id or &1[:group_id] == agent.group_id)
-          )
-
-        cond do
-          matched? -> :yes
-          agent_unavailable? -> :unavailable
-          true -> :no
-        end
-
-      _unavailable ->
-        :unavailable
-    end
-  end
-
-  # ---- dispatch ----
-
-  defp do_set_source(:slack, org, user, agent, connect_id, enabled) do
-    DashboardTriage.set_source(org, user, connect_id, %{
-      "agent" => agent.agent_id,
-      "_resolved_agent" => agent,
-      "enabled" => enabled
-    })
-  end
-
-  defp do_set_source(_provider, org, user, agent, connect_id, enabled) do
-    DashboardLarkSuiteTriage.set_source(org, user, connect_id, %{
-      "agent" => agent.agent_id,
-      "_resolved_agent" => agent,
-      "enabled" => enabled
-    })
-  end
-
-  defp do_add_chats(:slack, org, user, agent, connect_id, places) do
-    DashboardTriage.add_channels(org, user, connect_id, %{
-      "agent" => agent.agent_id,
-      "_resolved_agent" => agent,
-      "channel_ids" => Enum.map(places, & &1["id"])
-    })
-  end
-
-  defp do_add_chats(_provider, org, user, agent, connect_id, places) do
-    DashboardLarkSuiteTriage.add_chats(org, user, connect_id, %{
-      "agent" => agent.agent_id,
-      "_resolved_agent" => agent,
-      "chats" => places
-    })
-  end
-
-  defp do_set_chat(:slack, org, user, agent, connect_id, place_id, enabled) do
-    DashboardTriage.set_channel(org, user, connect_id, place_id, %{
-      "agent" => agent.agent_id,
-      "_resolved_agent" => agent,
-      "enabled" => enabled
-    })
-  end
-
-  defp do_set_chat(_provider, org, user, agent, connect_id, place_id, enabled) do
-    DashboardLarkSuiteTriage.set_chat(org, user, connect_id, place_id, %{
-      "agent" => agent.agent_id,
-      "_resolved_agent" => agent,
-      "enabled" => enabled
-    })
   end
 
   # ---- scoped overview aggregation ----
@@ -621,83 +353,6 @@ defmodule BridgeForTeamsWeb.CLITriage do
   defp read_roster(org, %Project{} = project),
     do: safely(fn -> Triage.router_agents_for_project(org, project) end)
 
-  defp read_slack_overview(org, nil, _roster_result) do
-    safely(fn -> DashboardTriage.overview(org) end)
-  end
-
-  defp read_slack_overview(org, %Project{} = project, {:ok, agents}) do
-    posture = safely(fn -> Triage.connect_posture_for_project(org, project) end)
-
-    entries =
-      Enum.map(agents, fn agent ->
-        {sources, incomplete?} =
-          case posture do
-            {:ok, %{connects: connects, unavailable_groups: groups}} ->
-              {connects
-               |> Enum.filter(&(&1[:inbound_agent_id] == agent.salix_agent_id))
-               |> Enum.sort_by(&{&1[:app_name] || "", &1[:workspace_name] || "", &1.connect_id}),
-               Enum.any?(
-                 groups,
-                 &(&1[:project_id] == agent.project_id or &1[:group_id] == agent.group_id)
-               )}
-
-            _unavailable ->
-              {[], true}
-          end
-
-        %{
-          "id" => agent.agent_id,
-          "name" => agent_display_name(agent),
-          "project_id" => agent.project_id,
-          "project_name" => agent.project_name,
-          "state" =>
-            cond do
-              incomplete? and sources == [] -> "unavailable"
-              incomplete? -> "partial"
-              sources == [] -> "empty"
-              true -> "ready"
-            end,
-          "sources" =>
-            Enum.map(sources, fn connect ->
-              %{
-                "connect_id" => connect.connect_id,
-                "bot_name" => present(connect[:app_name]),
-                "workspace_name" => present(connect[:workspace_name]),
-                "enabled" => connect[:triage_enabled] == true,
-                "channels" =>
-                  Enum.map(connect[:configured_channels] || [], fn channel ->
-                    %{
-                      "id" => channel.channel_id,
-                      "name" => channel[:channel_name],
-                      "enabled" => channel[:enabled] == true
-                    }
-                  end)
-              }
-            end)
-        }
-      end)
-
-    posture_status = if match?({:ok, _}, posture), do: "ok", else: "unavailable"
-
-    unavailable_projects =
-      case posture do
-        {:ok, %{unavailable_groups: groups}} -> Enum.map(groups, & &1[:project_name])
-        _ -> [project.name]
-      end
-
-    {:ok,
-     %{
-       "agents_status" => "ok",
-       "agents" => entries,
-       "posture_status" => posture_status,
-       "unavailable_projects" => unavailable_projects
-     }}
-  end
-
-  defp read_slack_overview(_org, %Project{}, _error), do: {:error, :unavailable}
-
-  # When a single project is requested, query only its group(s) instead of
-  # fanning out across every group in the organization.
   defp read_group_overview(org, nil, _roster_result) do
     safely(fn -> DashboardLarkSuiteTriage.overview(org) end)
   end
@@ -719,7 +374,7 @@ defmodule BridgeForTeamsWeb.CLITriage do
 
   defp project_group_agent_overview(
          agent,
-         {:ok, %{router_agent_id: router, connects: connects} = overview}
+         {:ok, %{router_agent_id: router, connects: connects}}
        ) do
     if router == agent.salix_agent_id do
       %{
@@ -728,7 +383,6 @@ defmodule BridgeForTeamsWeb.CLITriage do
         "project_id" => agent.project_id,
         "project_name" => agent.project_name,
         "state" => if(connects == [], do: "empty", else: "ready"),
-        "slack_group_triage" => slack_group_triage(overview),
         "sources" =>
           connects
           |> Enum.sort_by(&{&1.provider, &1.app_name || "", &1.connect_id})
@@ -758,7 +412,6 @@ defmodule BridgeForTeamsWeb.CLITriage do
 
   defp project_group_agent_overview(agent, _unavailable) do
     %{
-      "slack_group_triage" => nil,
       "id" => agent.agent_id,
       "name" => agent_display_name(agent),
       "project_id" => agent.project_id,
@@ -775,82 +428,7 @@ defmodule BridgeForTeamsWeb.CLITriage do
        else: project
   end
 
-  defp merge_slack_overview(acc, :skipped, _project_by_agent, _project), do: {acc, false}
-
-  defp merge_slack_overview(
-         acc,
-         {:ok, %{"agents" => agents} = overview},
-         project_by_agent,
-         project
-       ) do
-    unavailable_projects = List.wrap(overview["unavailable_projects"])
-
-    global_degraded? =
-      overview["agents_status"] != "ok" or
-        overview["posture_status"] != "ok" or
-        (is_nil(project) and unavailable_projects != []) or
-        (not is_nil(project) and project.name in unavailable_projects)
-
-    merged =
-      Enum.reduce(agents, acc, fn agent, map ->
-        sources =
-          Enum.map(agent["sources"] || [], fn source ->
-            %{
-              "provider" => "slack",
-              "connect_id" => source["connect_id"],
-              "name" => source["bot_name"] || source["workspace_name"] || source["connect_id"],
-              "enabled" => source["enabled"] == true,
-              "reads_all_messages" => nil,
-              "places" =>
-                Enum.map(source["channels"] || [], fn ch ->
-                  %{
-                    "id" => ch["id"],
-                    "name" => ch["name"],
-                    "enabled" => ch["enabled"] == true
-                  }
-                end)
-            }
-          end)
-
-        upsert_swarm(map, agent, project_by_agent, sources, :slack_state, agent["state"])
-      end)
-
-    {merged, global_degraded?}
-  end
-
-  defp merge_slack_overview(acc, _error, _project_by_agent, _project), do: {acc, true}
-
-  # Which engine serves the organization's Slack, from the group overview:
-  # `:group` when a Swarm says its tenant is on Slack group triage, `:slack`
-  # when one says it is not, `:unknown` when none can say (an organization
-  # without a Swarm has nothing to show either way).
-  defp slack_engine({:ok, %{"agents" => agents}}, roster_result) do
-    flags = Enum.map(agents, & &1["slack_group_triage"])
-
-    cond do
-      true in flags -> :group
-      false in flags -> :slack
-      roster_result == {:ok, []} -> :slack
-      true -> :unknown
-    end
-  end
-
-  defp slack_engine(_unavailable, {:ok, []}), do: :slack
-  defp slack_engine(_unavailable, _roster_result), do: :unknown
-
-  defp slack_group_triage(%{slack_group_triage: on?}) when is_boolean(on?), do: on?
-  defp slack_group_triage(_overview), do: nil
-
-  defp merge_group_overview(acc, :skipped, _project_by_agent, _filter, _project),
-    do: {acc, false}
-
-  defp merge_group_overview(
-         acc,
-         {:ok, %{"agents" => agents}},
-         project_by_agent,
-         provider_filter,
-         _project
-       ) do
+  defp merge_group_overview(acc, {:ok, %{"agents" => agents}}, project_by_agent, provider_filter) do
     merged =
       Enum.reduce(agents, acc, fn agent, map ->
         sources =
@@ -876,15 +454,15 @@ defmodule BridgeForTeamsWeb.CLITriage do
             }
           end)
 
-        upsert_swarm(map, agent, project_by_agent, sources, :group_state, agent["state"])
+        upsert_swarm(map, agent, project_by_agent, sources, agent["state"])
       end)
 
     {merged, false}
   end
 
-  defp merge_group_overview(acc, _error, _project_by_agent, _filter, _project), do: {acc, true}
+  defp merge_group_overview(acc, _error, _project_by_agent, _filter), do: {acc, true}
 
-  defp upsert_swarm(map, agent, project_by_agent, new_sources, state_key, engine_state) do
+  defp upsert_swarm(map, agent, project_by_agent, new_sources, engine_state) do
     agent_id = agent["id"]
     project_id = agent["project_id"] || Map.get(project_by_agent, agent_id)
 
@@ -897,39 +475,24 @@ defmodule BridgeForTeamsWeb.CLITriage do
         "project_id" => project_id,
         "project_name" => agent["project_name"],
         "sources" => new_sources,
-        state_key => engine_state || "ready"
+        :group_state => engine_state || "ready"
       },
       fn existing ->
         existing
         |> Map.put("sources", existing["sources"] ++ new_sources)
-        |> Map.put(state_key, engine_state || "ready")
+        |> Map.put(:group_state, engine_state || "ready")
       end
     )
   end
 
-  defp finalize_swarm_state(
-         swarm,
-         include_slack?,
-         include_group?,
-         slack_unavailable?,
-         group_unavailable?
-       ) do
-    slack_default = if slack_unavailable?, do: "unavailable", else: "empty"
-    group_default = if group_unavailable?, do: "unavailable", else: "empty"
-
-    states =
-      []
-      |> then(
-        &if(include_slack?, do: [Map.get(swarm, :slack_state, slack_default) | &1], else: &1)
-      )
-      |> then(
-        &if(include_group?, do: [Map.get(swarm, :group_state, group_default) | &1], else: &1)
-      )
+  defp finalize_swarm_state(swarm, group_unavailable?) do
+    group_state =
+      Map.get(swarm, :group_state, if(group_unavailable?, do: "unavailable", else: "empty"))
 
     state =
       cond do
-        states != [] and Enum.all?(states, &(&1 == "unavailable")) -> "unavailable"
-        Enum.any?(states, &(&1 in ["unavailable", "partial"])) -> "partial"
+        group_state == "unavailable" -> "unavailable"
+        group_state == "partial" -> "partial"
         swarm["sources"] == [] -> "empty"
         true -> "ready"
       end
@@ -937,10 +500,7 @@ defmodule BridgeForTeamsWeb.CLITriage do
     Map.put(swarm, "state", state)
   end
 
-  defp any_engine_degraded?(swarms, :slack),
-    do: Enum.any?(swarms, &(Map.get(&1, :slack_state) in ["unavailable", "partial"]))
-
-  defp any_engine_degraded?(swarms, :group),
+  defp any_degraded?(swarms),
     do: Enum.any?(swarms, &(Map.get(&1, :group_state) in ["unavailable", "partial"]))
 
   defp maybe_filter_project(swarms, nil), do: swarms
@@ -951,31 +511,6 @@ defmodule BridgeForTeamsWeb.CLITriage do
         do: swarm["project_id"] == project_id,
         else: swarm["project_name"] == project_name
     end)
-  end
-
-  # ---- timeline normalization (never emits ResponseSanitizer secret keys) ----
-
-  defp normalize_slack_item(item) do
-    source = item["source"] || %{}
-    communication = item["communication"] || %{}
-
-    %{
-      "id" => item["id"],
-      "provider" => "slack",
-      "place" => %{
-        "id" => source["channel_id"],
-        "name" => nil
-      },
-      "state" => item["state"] || item["kind"],
-      "kind" => communication["kind"] || item["kind"],
-      "reason_code" => communication["reason"],
-      "reaction" => communication["emoji"],
-      "task_title" => nil,
-      "task_conversation_id" => nil,
-      "error_code" => nil,
-      "at_ms" => item["at"],
-      "message_count" => source["message_count"] || length(item["messages"] || [])
-    }
   end
 
   defp normalize_group_item(item) do
@@ -999,47 +534,6 @@ defmodule BridgeForTeamsWeb.CLITriage do
   end
 
   # ---- resolution & validation ----
-
-  # Which engine serves `provider` for the Swarm: `:slack`, the older Slack
-  # triage, or `{:group, provider}`. Slack is group triage when the Swarm's
-  # tenant is on Slack group triage; a write never guesses when that cannot
-  # be read.
-  defp engine(_org, _agent, provider) when provider in @group_providers,
-    do: {:ok, {:group, provider}}
-
-  defp engine(org, agent, "slack") do
-    case safely(fn -> LarkSuiteTriage.call(org, agent.group_id, :overview, %{}) end) do
-      {:ok, %{slack_group_triage: true}} ->
-        {:ok, {:group, "slack"}}
-
-      {:ok, %{slack_group_triage: false}} ->
-        {:ok, :slack}
-
-      _unavailable_or_unsaid ->
-        {:error, 503, "runtime_unavailable", "Triage posture is temporarily unavailable.",
-         %{"provider" => "slack"}}
-    end
-  end
-
-  # When the engine of Slack cannot be read, a Slack timeline is
-  # unavailable, and a merged one leaves Slack out: the older engine is
-  # never read in its place.
-  defp timeline_engine(org, agent, "slack"), do: engine(org, agent, "slack")
-
-  defp timeline_engine(org, agent, nil) do
-    case engine(org, agent, "slack") do
-      {:ok, slack} -> {:ok, {:merged, slack}}
-      _unavailable -> {:ok, {:merged, :unknown}}
-    end
-  end
-
-  defp timeline_engine(org, agent, provider), do: engine(org, agent, provider)
-
-  # A group-chat timeline cursor, Slack's too on Slack group triage.
-  defp validate_group_slack_cursor({:group, "slack"}, cursor),
-    do: valid_group_cursor("slack", cursor)
-
-  defp validate_group_slack_cursor(_engine, _cursor), do: :ok
 
   defp resolve_target_agent(org, project, params) do
     requested_agent = present(params["agent"])
@@ -1100,50 +594,24 @@ defmodule BridgeForTeamsWeb.CLITriage do
     end
   end
 
-  # Resolves and verifies the connect against the exact target agent and
-  # requested provider — for both explicit --connect and auto-selection — and
-  # returns 503 when that agent's posture cannot be read.
-  defp resolve_connect_id(org, agent, :slack, requested) do
-    case safely(fn -> Triage.connect_posture_for_project(org, agent.project_id) end) do
-      {:ok, %{connects: connects, unavailable_groups: unavailable}} ->
-        agent_unavailable? =
-          Enum.any?(
-            unavailable,
-            &(&1[:project_id] == agent.project_id or &1[:group_id] == agent.group_id)
-          )
-
-        sources =
-          connects
-          |> Enum.filter(&(&1[:inbound_agent_id] == agent.salix_agent_id))
-          |> Enum.map(&%{"connect_id" => &1.connect_id, "provider" => "slack"})
-
-        select_verified_connect(sources, "slack", present(requested), agent_unavailable?)
-
-      _unavailable ->
-        {:error, 503, "runtime_unavailable", "Slack triage posture is temporarily unavailable.",
-         %{"provider" => "slack"}}
-    end
-  end
-
-  defp resolve_connect_id(org, agent, {:group, group_provider}, requested) do
+  defp resolve_connect_id(org, agent, provider, requested) do
     case safely(fn -> LarkSuiteTriage.call(org, agent.group_id, :overview, %{}) end) do
       {:ok, %{router_agent_id: router, connects: connects}}
       when router == agent.salix_agent_id ->
         sources =
           connects
-          |> Enum.filter(&(&1.provider == group_provider))
+          |> Enum.filter(&(&1.provider == provider))
           |> Enum.map(&%{"connect_id" => &1.connect_id, "provider" => &1.provider})
 
-        select_verified_connect(sources, group_provider, present(requested), false)
+        select_verified_connect(sources, provider, present(requested), false)
 
       {:ok, _other_router} ->
-        {:error, 404, "source_not_found",
-         "This swarm has no #{group_provider} triage connection.",
-         %{"provider" => group_provider}}
+        {:error, 404, "source_not_found", "This swarm has no #{provider} triage connection.",
+         %{"provider" => provider}}
 
       _unavailable ->
         {:error, 503, "runtime_unavailable",
-         "Group chat triage posture is temporarily unavailable.", %{"provider" => group_provider}}
+         "Group chat triage posture is temporarily unavailable.", %{"provider" => provider}}
     end
   end
 
@@ -1232,20 +700,20 @@ defmodule BridgeForTeamsWeb.CLITriage do
       normalized == "" ->
         {:ok, nil}
 
-      normalized in @all_kinds ->
+      normalized in @kinds ->
         {:ok, normalized}
 
       true ->
         {:error, 400, "invalid_kind",
-         "Unsupported triage kind. Use reply, reaction, silence, delegate, or investigation.",
-         %{"kind" => value, "supported" => @all_kinds}}
+         "Unsupported triage kind. Use reply, reaction, silence, or delegate.",
+         %{"kind" => value, "supported" => @kinds}}
     end
   end
 
   defp optional_kind(_value) do
     {:error, 400, "invalid_kind",
-     "Unsupported triage kind. Use reply, reaction, silence, delegate, or investigation.",
-     %{"supported" => @all_kinds}}
+     "Unsupported triage kind. Use reply, reaction, silence, or delegate.",
+     %{"supported" => @kinds}}
   end
 
   defp validate_timeline_cursor(nil, cursor) do
@@ -1257,10 +725,7 @@ defmodule BridgeForTeamsWeb.CLITriage do
     end
   end
 
-  defp validate_timeline_cursor(provider, cursor) when provider in @group_providers,
-    do: valid_group_cursor(provider, cursor)
-
-  defp validate_timeline_cursor(_provider, _cursor), do: :ok
+  defp validate_timeline_cursor(provider, cursor), do: valid_group_cursor(provider, cursor)
 
   defp valid_group_cursor(provider, cursor) do
     case present(cursor) do

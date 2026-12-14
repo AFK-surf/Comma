@@ -368,7 +368,8 @@ defmodule CommaWeb.ProactiveAnchorRead do
 
     defp mail(op, type, id, scope) do
       with {:ok, grant} <- grant(scope, type),
-           {:ok, mail} <- Mail.mail_thread(scope.workspace, scope.owner_id, grant, id) do
+           {:ok, mail} <-
+             Mail.mail_thread(scope.workspace, scope.owner_id, grant, id, read_opts(scope)) do
         if op == :access do
           {:ok, %{"subject" => grant.subject}}
         else
@@ -499,7 +500,8 @@ defmodule CommaWeb.ProactiveAnchorRead do
                grant.source,
                grant.identity,
                path,
-               params
+               params,
+               read_opts(scope)
              ),
            true <- Enum.all?(items, &lark_item?(&1, id)),
            [_ | _] = live <- Enum.reject(items, &(&1["deleted"] == true)) do
@@ -639,8 +641,16 @@ defmodule CommaWeb.ProactiveAnchorRead do
       number = anchor["number"]
       url = base <> "/issues/#{number}"
 
-      with {:ok, issue} <- get(scope, grant, url),
-           {:ok, comments} <- comments(op, scope, grant, url) do
+      {issue_res, comments_res} =
+        if op == :access,
+          do: {get(scope, grant, url), {:ok, []}},
+          else:
+            MemberRead.both(fn -> get(scope, grant, url) end, fn ->
+              comments(scope, grant, url)
+            end)
+
+      with {:ok, issue} <- issue_res,
+           {:ok, comments} <- comments_res do
         messages = [
           github_message(issue, "issue-#{number}") | Enum.map(comments, &github_message/1)
         ]
@@ -658,9 +668,7 @@ defmodule CommaWeb.ProactiveAnchorRead do
       end
     end
 
-    defp comments(:access, _, _, _), do: {:ok, []}
-
-    defp comments(_, scope, grant, url) do
+    defp comments(scope, grant, url) do
       url = url <> "/comments?per_page=#{@page_limit}"
       comments_list(get(scope, grant, url, kind: "github_comments"))
     end
@@ -795,10 +803,17 @@ defmodule CommaWeb.ProactiveAnchorRead do
     defp comments_list({:ok, _other}), do: {:error, :transient}
     defp comments_list(error), do: error
 
+    defp read_deadline(scope), do: scope[:read_deadline] || MemberRead.deadline()
+    defp read_retry(scope), do: Map.get(scope, :read_retry, true)
+    defp read_opts(scope), do: [deadline: read_deadline(scope), retry: read_retry(scope)]
+
     # Always the member's own token, live: never the tenant-wide Slack mirror,
     # which checks no member channel access and reports no `has_more`.
     defp get(scope, grant, url, opts \\ []) do
-      options = [expected_subject: grant.identity, allow_mirror: false] ++ opts
+      options =
+        [expected_subject: grant.identity, allow_mirror: false]
+        |> Keyword.merge(opts)
+        |> Keyword.put_new(:retry, read_retry(scope))
 
       response =
         RecommendationOAuthSource.member_get(
@@ -806,7 +821,7 @@ defmodule CommaWeb.ProactiveAnchorRead do
           scope.owner_id,
           grant.source,
           url,
-          MemberRead.deadline(),
+          read_deadline(scope),
           options
         )
 
@@ -826,8 +841,9 @@ defmodule CommaWeb.ProactiveAnchorRead do
         grant.source,
         query,
         variables,
-        MemberRead.deadline(),
-        expected_subject: grant.identity
+        read_deadline(scope),
+        expected_subject: grant.identity,
+        retry: read_retry(scope)
       )
       |> provider_result()
     end

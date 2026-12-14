@@ -1,0 +1,64 @@
+// Settings › Meeting's cloud meeting bot as personal-meetings.ts reads and changes it (Wave 4.4B): read only where it is
+// turned on in Debug, each change a `PUT .../personal-meetings/settings` of that field with the revision read, the
+// answer shown; a change refused is the key `meeting:bot`'s; the mesh setting as the app started.
+
+fn mbs_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_mb", "sess_mb", "u1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_mb\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"}]}")
+  h
+}
+
+let mbs_settings : String = "{\"enabled\":true,\"bot_name\":null,\"effective_bot_name\":\"Comma\",\"caption_language\":\"en-US\",\"calendar_autojoin_mode\":\"external_only\",\"prefer_local_when_desktop_active\":false,\"retain_audio\":true,\"revision\":4}"
+
+fn mbs_body(h : FakeHost) -> String {
+  match h.find("PUT", "/v1/comma/groups/g_1/personal-meetings/settings") {
+    Some(r) => r.req.body.unwrap_or("")
+    None => ""
+  }
+}
+
+test "cloud meeting bot settings: read only while turned on in Debug; what was read is the page's" {
+  let h = mbs_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("meeting")))
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/personal-meetings/settings"), "off in Debug: nothing read")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetPref("personalMeetingBotEnabled", "true")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("meeting")))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/personal-meetings/settings", 200, mbs_settings), "read")
+  match h.core.extra().meeting_bot {
+    Some(s) => debug_assert(s.bot_name is None && s.effective_bot_name == "Comma" && s.caption_language == "en-US" && s.autojoin == "external_only" && !s.prefer_local && s.retain_audio && s.revision == 4, "as read")
+    None => debug_assert(false, "the settings shown")
+  }
+}
+
+test "cloud meeting bot settings: a change sends its field with the revision read; refused, its key says so" {
+  let h = mbs_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetPref("personalMeetingBotEnabled", "true")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("meeting")))
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/personal-meetings/settings", 200, mbs_settings)
+  h.cmd(CoreCmd::Extra(ExtraCmd::SaveMeetingBot("calendar_autojoin_mode", "organized_by_me")))
+  let b = mbs_body(h)
+  debug_assert(b.contains("\"calendar_autojoin_mode\":\"organized_by_me\"") && b.contains("\"revision\":4"), "the field and the revision: " + b)
+  debug_assert(h.core.extra().busy.contains("meeting:bot"), "busy meanwhile")
+  let after = "{\"enabled\":true,\"bot_name\":null,\"effective_bot_name\":\"Comma\",\"caption_language\":\"en-US\",\"calendar_autojoin_mode\":\"organized_by_me\",\"prefer_local_when_desktop_active\":false,\"retain_audio\":true,\"revision\":5}"
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_1/personal-meetings/settings", 200, after), "saved")
+  debug_assert(!h.core.extra().busy.contains("meeting:bot"), "settled")
+  match h.core.extra().meeting_bot {
+    Some(s) => debug_assert(s.autojoin == "organized_by_me" && s.revision == 5, "the answer shown")
+    None => debug_assert(false, "still shown")
+  }
+  // (an empty name clears it to the default: null)
+  h.cmd(CoreCmd::Extra(ExtraCmd::SaveMeetingBot("bot_name", "  ")))
+  debug_assert(mbs_body(h).contains("\"bot_name\":null") && mbs_body(h).contains("\"revision\":5"), "cleared: " + mbs_body(h))
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_1/personal-meetings/settings", 409, "{\"error\":{\"code\":\"revision_conflict\",\"message\":\"stale\"}}"), "refused")
+  debug_assert(h.core.extra().failed == Some(("meeting:bot", "revision_conflict")), "the key's refusal")
+}
+
+test "computer mesh: the setting as the app started, a later choice not taken for it" {
+  let h = mbs_host()
+  debug_assert(h.core.extra().mesh_at_launch == "on", "on unless this device said otherwise: \{h.core.extra().mesh_at_launch}")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetPref("computerMesh", "salix")))
+  debug_assert(h.core.extra().mesh_at_launch == "on" && h.core.stations_salix_only(), "chosen now, the launch's kept")
+}

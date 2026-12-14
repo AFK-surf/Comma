@@ -1030,6 +1030,7 @@ pub fn main(world : World) -> Int {
   https_keep_alive_pool_checks(world, failures)
   web_pin_checks(world, failures)
   analytics_checks(world, failures)
+  sign_in_checks(world, failures)
   io_println("tls backend: " + comma_net::tls_backend())
   if failures.length() == 0 {
     io_println("E2E PASS")

@@ -304,6 +304,28 @@ defmodule Salix.PrivacyPersonalDocsTest do
 
         assert Enum.drop(OpenApi.requests(), before) == []
       end
+
+      test "privacy Group refuses all personal IM read operations", ctx do
+        sign_in!(ctx, ctx.alice)
+
+        for {op, params} <- [
+              {"list_chats", %{}},
+              {"search_chats", %{"query" => "team"}},
+              {"get_chat", %{"chat_id" => @chat}},
+              {"list_chat_members", %{"chat_id" => @chat}},
+              {"get_thread_replies", %{"thread_id" => "omt_1"}},
+              {"get_message", %{"message_id" => "om_1"}},
+              {"list_chat_files", %{"chat_id" => @chat}},
+              {"read_message_link",
+               %{"url" => "https://applink.feishu.cn/client/message/link/open?token=t"}},
+              {"list_reactions", %{"message_id" => "om_1"}},
+              {"list_pins", %{"chat_id" => @chat}},
+              {"search_user_messages", %{"query" => "secret"}}
+            ] do
+          assert {:error, reason} = read(ctx, ctx.alice, op, params)
+          assert reason =~ "not available to the privacy bot"
+        end
+      end
     end
   end
 

@@ -324,7 +324,7 @@ func (rt runtime) triageTimeline(args []string) int {
 	project := fs.String("project", "", "project id or slug")
 	agent := fs.String("agent", "", "router agent id (optional when --project is set)")
 	provider := fs.String("provider", "", "filter by provider: slack, feishu, lark, telegram")
-	kind := fs.String("kind", "", "filter by decision kind (reply, reaction, silence, delegate [group], investigation [slack])")
+	kind := fs.String("kind", "", "filter by decision kind (reply, reaction, silence, delegate)")
 	chat := fs.String("chat", "", "filter by chat or channel id")
 	cursor := fs.String("cursor", "", "pagination cursor (requires --provider)")
 	if err := parse(fs, args, opts); err.ExitCode != 0 {

@@ -1,0 +1,2174 @@
+// This Mac's compute node, as Electron's main/modules/compute-node keeps it (intent-file.ts, command.ts,
+// runtime-adapter.ts, host-maintenance-protocol.ts, host-maintenance.ts, index.ts):
+//
+// - The intent: what the person asked, in one record of at most 16 KiB (never Host files or secrets). A record a newer
+//   Comma wrote, or one that cannot be read, is never written over: every change is refused until it is checked.
+// - The Agent VMM Host's lifecycle helper runs every local effect (`<helper> <command> --service-type agent ...`). Its
+//   receipts own every accepted result; a receipt that does not acknowledge the current request (an old request's,
+//   another Registration's, another command's) is refused, so an older task never settles a newer one.
+// - The workspace's install authorization (the cloud) authorizes, enables, revokes and reads a Registration.
+// - Host maintenance: the helper contract range, its receipts, and a forced reset's completion record (the requests it
+//   superseded never show again).
+//
+// Electron's asynchronous calls are calls through ports here (`ComputeHostPorts`, `ComputeAuthority`, the optional
+// preparation and maintenance hooks), and its timers a due time the host wakes the service at (`wake`). A port may
+// call back into the service while it waits (as another of Electron's calls would interleave): every step after a port
+// call checks the request is still current and the session unchanged, as index.ts's `requireRequest` does.
+
+import "comma_app"
+import "json"
+
+///|
+/// Where the signed Agent VMM Host keeps its lifecycle helper (command.ts `defaultAgentVMMHostLifecyclePath`).
+pub fn agent_vmm_lifecycle_path(home : String) -> String {
+  home + "/Library/Application Support/Agent VMM Host/current/Agent VMM Host.app/Contents/Helpers/agent-vmm-lifecycle"
+}
+
+///|
+/// The most an intent or receipt record may hold (intent-file.ts).
+pub let compute_record_limit : Int = 16384
+
+///|
+/// How a command or a cloud call failed (ComputeNodeCommandError): `reason` "outcome_unknown" (timed out, killed, the
+/// service not reached), "command_failed", or "missing" (the helper is not at its path: ENOENT). `code`,
+/// `native_reason` and `request_id` are the helper's structured error (`native_command_error`); a cloud call says
+/// "not_found" (the Registration is not this session's) or "not_retryable" (no new claim ticket) in `code`.
+#derive(Eq)
+pub struct ComputeCommandError {
+  pub reason : String
+  pub message : String
+  pub code : String
+  pub native_reason : String
+  pub request_id : String
+}
+
+pub fn compute_failure(message : String, reason~ : String = "command_failed", code~ : String = "") -> ComputeCommandError {
+  ComputeCommandError::{ reason, message, code, native_reason: if code == "" { "" } else { "operation_failed" }, request_id: "" }
+}
+
+///|
+/// The helper's structured failure on its stdout (command.ts `readNativeCommandError`): `{error:{code,reason,
+/// requestId}}`, a maintenance refusal's `{error:{code}}`, or `{failureCode, failureStage}`; ("", "", "") for an old
+/// helper's plain text. The host's runner puts it in the `ComputeCommandError` it returns.
+pub fn native_command_error(stdout : String) -> (String, String, String) {
+  match json::parse(stdout) {
+    Ok(v) =>
+      match v.get("error") {
+        Some(e) =>
+          match (e.get_str("code"), e.get_str("reason")) {
+            (Some(c), Some(r)) => (c, r, e.get_str("requestId").unwrap_or(""))
+            (Some(c), None) => (c, "operation_failed", "")
+            _ => ("", "", "")
+          }
+        None =>
+          match v.get_str("failureCode") {
+            Some(c) => (c, v.get_str("failureStage").unwrap_or("operation_failed"), "")
+            None => ("", "", "")
+          }
+      }
+    Err(_) => ("", "", "")
+  }
+}
+
+///|
+/// What the service needs of this computer: run a helper (file, args, stdin, a deadline in ms) to its stdout; read a
+/// record (Err(true): there is none; Err(false): it cannot be read); write one atomically (false: not written) or
+/// remove it; the time in ms; a new request id.
+pub struct ComputeHostPorts {
+  pub run : (String, Array[String], String, Int) -> Result[String, ComputeCommandError]
+  pub read : (String) -> Result[String, Bool]
+  pub write : (String, String) -> Bool
+  pub remove : (String) -> Bool
+  pub now : () -> Int64
+  pub new_id : () -> String
+}
+
+///|
+/// The cloud's word on a Registration (ComputeNodeRegistrationValue): its status, whether a Host is bound to it and
+/// whether it is connected (None: not said), the device bound, the work it runs and an error code.
+#derive(Eq)
+pub struct ComputeRemote {
+  pub status : String // "ready" | "stopped" | "removed" | "action_required" | "processing"
+  pub host_bound : Option[Bool]
+  pub device_id : String
+  pub connected : Option[Bool]
+  pub work_activity : String // "idle" | "active" | "unknown"
+  pub error_code : String
+}
+
+///|
+/// The workspace's install authorization (install-authorization.ts): a Registration for a request and its one-time
+/// claim ticket (`descriptor`, "" when none came), a new ticket, turning it on or off and revoking it (the status it
+/// is left in), reading it, closing an install request the cloud never handed over (the Registration, whether a Host
+/// is bound), and the descriptor a recovery presents.
+pub struct ComputeAuthority {
+  pub authorize : (String, String) -> Result[(String, String), ComputeCommandError]
+  pub retry : (String, String) -> Result[(String, String), ComputeCommandError]
+  pub configure : (String, String, Bool) -> Result[String, ComputeCommandError]
+  pub revoke : (String, String) -> Result[String, ComputeCommandError]
+  pub inspect : (String, String) -> Result[ComputeRemote, ComputeCommandError]
+  pub cancel_request : (String, String) -> Result[(String, Bool), ComputeCommandError]
+  pub recovery_descriptor : (String, String) -> Result[String, ComputeCommandError]
+}
+
+///|
+/// The Host's software preparation (host-preparation.ts): make sure it is installed and current before a first claim
+/// (`ensure`, given the request's deadline), rebuild it, and its phase ("failed" once it gave up).
+pub struct ComputePreparation {
+  pub ensure : (Int64) -> Result[Unit, ComputeCommandError]
+  pub rebuild : () -> Result[Unit, ComputeCommandError]
+  pub phase : () -> String
+}
+
+///|
+/// How the service is wired (ComputeNodeServiceOptions). `generation` is the session's authority generation: a call
+/// that began under one generation stops at its next step once it changed ("" is signed out). `account_owner` is the
+/// signed-in account (audience, subject): an intent another account saved is not this one's. `update_host` repairs
+/// the Host; `reinstall_host` reinstalls an uninstalled one keeping its data (the maintenance state it reached);
+/// `host_installation` says whether the Host is "installed", "not_installed" or "unreadable".
+pub struct ComputeNodeOptions {
+  pub path : String
+  pub helper : String
+  pub ports : ComputeHostPorts
+  pub authority : ComputeAuthority
+  pub eligible : Bool
+  pub preparation : Option[ComputePreparation]
+  pub update_host : Option[() -> Result[Unit, ComputeCommandError]]
+  pub reinstall_host : Option[(Bool) -> Result[Option[comma_app::HostMaintenanceState], ComputeCommandError]]
+  pub host_installation : Option[() -> String]
+  pub generation : Option[() -> String]
+  pub account_owner : Option[(String, String)]
+}
+
+// --- The intent ----------------------------------------------------------------------------------------------------
+
+let intent_version : Int = 5
+// (index.ts WINDOW_MS: how long Main keeps a request going by itself)
+let continuation_window_ms : Int64 = 2700000L
+let request_kinds : Array[String] = ["configure", "drain", "remove", "repair", "rebuild", "recover"]
+
+///|
+/// What the person asked of this Mac (index.ts `Intent`): `request` the current native request (id, kind),
+/// `deadline_at` its continuation's end (0: none).
+pub struct ComputeIntent {
+  mut version : Int
+  mut desired_enabled : Bool
+  mut registration_id : String
+  mut workspace_id : String
+  mut authorization_request_id : String
+  mut bound_device_id : String
+  mut reset_pending_rebind : Bool
+  mut request : Option[(String, String)]
+  mut deadline_at : Int64
+  mut revision : Int
+  mut account_owner : Option[(String, String)]
+}
+
+fn intent_new() -> ComputeIntent {
+  ComputeIntent::{
+    version: intent_version, desired_enabled: false, registration_id: "", workspace_id: "", authorization_request_id: "",
+    bound_device_id: "", reset_pending_rebind: false, request: None, deadline_at: 0L, revision: 1, account_owner: None,
+  }
+}
+
+fn obj(pairs : Array[(String, json::Json)]) -> json::Json {
+  json::Json::Object(json::JsonObject::from_pairs(pairs))
+}
+
+///|
+/// The intent as saved (only the fields it has); an error where it cannot be written as JSON.
+pub fn ComputeIntent::to_json(self : ComputeIntent) -> Result[String, String] {
+  let o : Array[(String, json::Json)] = [
+    ("version", json::Json::Int(self.version.to_int64())),
+    ("desiredEnabled", json::Json::Bool(self.desired_enabled)),
+    ("revision", json::Json::Int(self.revision.to_int64())),
+  ]
+  for f in [("registrationId", self.registration_id), ("workspaceId", self.workspace_id), ("authorizationRequestId", self.authorization_request_id), ("boundDeviceId", self.bound_device_id)] {
+    if f.1 != "" {
+      o.push((f.0, json::Json::Str(f.1)))
+    }
+  }
+  if self.reset_pending_rebind {
+    o.push(("resetPendingRebind", json::Json::Bool(true)))
+  }
+  match self.request {
+    Some(r) => o.push(("request", obj([("requestId", json::Json::Str(r.0)), ("kind", json::Json::Str(r.1))])))
+    None => ()
+  }
+  if self.deadline_at > 0L {
+    o.push(("continuation", obj([("deadlineAt", json::Json::Int(self.deadline_at))])))
+  }
+  match self.account_owner {
+    Some(a) => o.push(("accountOwner", obj([("audience", json::Json::Str(a.0)), ("subject", json::Json::Str(a.1))])))
+    None => ()
+  }
+  match json::stringify(obj(o)) { Ok(t) => Ok(t); Err(_) => Err("The compute intent cannot be written.") }
+}
+
+// (an id field (`z.string().min(1).max(200)`): absent is "", any other shape is unreadable)
+fn id_field(v : json::Json, key : String) -> Result[String, String] {
+  match v.get(key) {
+    None => Ok("")
+    Some(json::Json::Str(s)) => if s.length() >= 1 && s.length() <= 200 { Ok(s) } else { Err("unreadable") }
+    _ => Err("unreadable")
+  }
+}
+
+fn positive_int(v : json::Json, key : String, allow_zero~ : Bool = false) -> Result[Int64, String] {
+  match v.get(key) { Some(json::Json::Int(n)) if n > 0L || (allow_zero && n == 0L) => Ok(n); _ => Err("unreadable") }
+}
+
+///|
+/// A saved intent (index.ts `intentSchema` and its one migration), or why it cannot be read: over the record limit,
+/// not JSON, a field of the wrong shape. A record of the old shape (`operation`, `installOperationId`) keeps its native
+/// request. Unknown fields are not kept: a record whose version is newer than this one is opened read only and never
+/// written.
+pub fn parse_compute_intent(text : String) -> Result[ComputeIntent, String] {
+  if text.length() > compute_record_limit {
+    return Err("Saved compute record exceeds its metadata limit.")
+  }
+  let v = match json::parse(text) { Ok(v) => v; Err(_) => return Err("unreadable") }
+  let version = positive_int(v, "version")?
+  let revision = positive_int(v, "revision")?
+  let desired = match v.get("desiredEnabled") { Some(json::Json::Bool(b)) => b; _ => return Err("unreadable") }
+  let ids : Array[String] = []
+  for k in ["registrationId", "workspaceId", "authorizationRequestId", "boundDeviceId"] {
+    match id_field(v, k) { Ok(s) => ids.push(s); Err(e) => return Err(e) }
+  }
+  let reset = match v.get("resetPendingRebind") {
+    None => false
+    Some(json::Json::Bool(b)) => b
+    _ => return Err("unreadable")
+  }
+  let request = match v.get("request") {
+    None => None
+    Some(r) =>
+      match (id_field(r, "requestId"), r.get_str("kind")) {
+        (Ok(id), Some(k)) if id != "" && request_kinds.contains(k) => Some((id, k))
+        _ => return Err("unreadable")
+      }
+  }
+  // (the old record's `operation`: its request kept, a configure's under its install operation's id)
+  let request = match (request, v.get("operation")) {
+    (None, Some(op)) =>
+      match (op.get_str("requestId"), op.get_str("kind")) {
+        (Some(id), Some(k)) if id != "" && request_kinds.contains(k) =>
+          Some((if k == "configure" { v.get_str("installOperationId").unwrap_or(id) } else { id }, k))
+        _ => None
+      }
+    (r, _) => r
+  }
+  let deadline = match v.get("continuation") {
+    None => 0L
+    Some(c) =>
+      match positive_int(c, "deadlineAt", allow_zero=true) { Ok(n) => n; Err(e) => return Err(e) }
+  }
+  let owner = match v.get("accountOwner") {
+    None => None
+    Some(a) =>
+      match (a.get("audience"), id_field(a, "subject")) {
+        (Some(json::Json::Str(aud)), Ok(sub)) if sub != "" => Some((aud, sub))
+        _ => return Err("unreadable")
+      }
+  }
+  Ok(ComputeIntent::{
+    version: version.to_int(), desired_enabled: desired, registration_id: ids[0], workspace_id: ids[1],
+    authorization_request_id: ids[2], bound_device_id: ids[3], reset_pending_rebind: reset, request,
+    deadline_at: deadline, revision: revision.to_int(), account_owner: owner,
+  })
+}
+
+// --- The helper's receipts and status ------------------------------------------------------------------------------
+
+///|
+/// A native request receipt (runtime-adapter.ts `NativeRequestReceipt`).
+#derive(Eq)
+pub struct ComputeReceipt {
+  pub request_id : String
+  pub kind : String
+  pub outcome : String // "pending" | "failed" | "succeeded" | "superseded"
+  pub retryable : Bool
+  pub stage : String
+  pub failure_code : String
+  pub target_registration_id : String
+  pub correlation_request_id : String
+}
+
+///|
+/// A receipt from the helper's JSON (runtime-adapter.ts `parseRequestReceipt`): None for `null` (no such request), an
+/// error for anything else that is not a receipt.
+pub fn parse_compute_receipt(text : String) -> Result[Option[ComputeReceipt], String] {
+  let bad = "The native request receipt is unreadable."
+  let v = match json::parse(text) { Ok(v) => v; Err(_) => return Err(bad) }
+  match v { json::Json::Null => return Ok(None); json::Json::Object(_) => (); _ => return Err(bad) }
+  let id = match v.get_str("requestId") { Some(s) => s; None => v.get_str("operationId").unwrap_or("") }
+  let outcome = v.get_str("outcome").unwrap_or("")
+  match v.get_str("kind") {
+    Some(kind) if id != "" && ["pending", "failed", "succeeded", "superseded"].contains(outcome) =>
+      Ok(Some(ComputeReceipt::{
+        request_id: id, kind, outcome, retryable: v.get_bool("retryable").unwrap_or(false), stage: v.get_str("stage").unwrap_or(""),
+        failure_code: v.get_str("failureCode").unwrap_or(""), target_registration_id: v.get_str("targetRegistrationId").unwrap_or(""),
+        correlation_request_id: v.get_str("correlationRequestId").unwrap_or(""),
+      }))
+    _ => Err(bad)
+  }
+}
+
+fn settled(r : ComputeReceipt) -> Bool {
+  r.outcome == "succeeded" || r.outcome == "superseded" || (r.outcome == "failed" && !r.retryable)
+}
+
+fn settled_opt(r : Option[ComputeReceipt]) -> Bool {
+  match r { Some(x) => settled(x); None => false }
+}
+
+// (index.ts `rejectedClaimTicket`: a first claim the Host refused for its ticket: a new ticket helps)
+fn rejected_claim_ticket(r : Option[ComputeReceipt]) -> Bool {
+  match r {
+    Some(x) => x.kind == "registration-claim" && x.outcome == "failed" && (x.failure_code == "invalid_ticket" || x.failure_code == "ticket_expired")
+    None => false
+  }
+}
+
+///|
+/// What `status` says of the Host and a Registration (runtime-adapter.ts `ComputeNodeRuntimeObservation`).
+#derive(Eq)
+pub struct ComputeObservation {
+  pub connector : String // "ready" | "stopped" | "degraded" | "absent"
+  pub host : String // "ready" | "degraded" | "stopped" | "absent"
+  pub readability : String // "readable" | "unreadable"
+  pub salix : String // "unregistered" | "enrolling" | "ready" | "degraded" | "revoked"
+  pub registration : String // "present" | "absent" | "unreadable" | ""
+  pub registration_state : String // "enabled" | "draining" | "revoked" | ""
+  pub device_id : String
+  pub device_identity : String // "ready" | "needs_repair" | ""
+  pub contract : String // "too_old" | "too_new" | ""
+  pub reason : String // "helper_missing" | "operator_unavailable" | "capability_missing" | ""
+}
+
+let absent_observation : ComputeObservation = ComputeObservation::{
+  connector: "absent", host: "absent", readability: "readable", salix: "unregistered", registration: "", registration_state: "",
+  device_id: "", device_identity: "", contract: "", reason: "",
+}
+
+// --- Host maintenance ----------------------------------------------------------------------------------------------
+
+let maintenance_contract_min : Int64 = 1L
+let maintenance_contract_max : Int64 = 1L
+
+///|
+/// Whether a helper speaks a maintenance contract Main reads (host-maintenance-protocol.ts `helperContractFailure`):
+/// "too_old", "too_new" or "".
+pub fn helper_contract_failure(v : json::Json) -> String {
+  match v.get("contractVersion") {
+    Some(json::Json::Int(n)) if n >= maintenance_contract_min => if n > maintenance_contract_max { "too_new" } else { "" }
+    _ => "too_old"
+  }
+}
+
+///|
+/// The native owner's maintenance receipt (host-maintenance-protocol.ts `nativeReceiptSchema`); `supersedes` the
+/// requests it names as superseded or displaced.
+#derive(Eq)
+pub struct MaintenanceReceipt {
+  pub request_id : String
+  pub action : String
+  pub data_policy : String
+  pub target_app : String
+  pub target_release_id : String
+  pub stage : String
+  pub outcome : String
+  pub failure_code : String
+  pub failure_message : String
+  pub retryable : Bool
+  pub force : Bool
+  pub supersedes : Array[String]
+}
+
+///|
+/// A maintenance receipt in a contract Main reads (host-maintenance-protocol.ts `parseNativeReceipt`): `null` is none;
+/// an error says "too_old", "too_new" or "unreadable" (a required field missing or of the wrong shape).
+pub fn parse_maintenance_receipt(text : String) -> Result[Option[MaintenanceReceipt], String] {
+  let v = match json::parse(text) { Ok(v) => v; Err(_) => return Err("unreadable") }
+  match v { json::Json::Null => return Ok(None); _ => () }
+  let side = helper_contract_failure(v)
+  if side != "" {
+    return Err(side)
+  }
+  let action = v.get_str("action").unwrap_or("")
+  let policy = v.get_str("dataPolicy").unwrap_or("")
+  let outcome = v.get_str("outcome").unwrap_or("")
+  let id = match v.get("requestId") { Some(json::Json::Str(s)) if maintenance_id_ok(s) => s; _ => return Err("unreadable") }
+  let stage = match v.get("stage") { Some(json::Json::Str(s)) => s; _ => return Err("unreadable") }
+  let version_ok = match v.get("version") { Some(json::Json::Int(n)) => n >= 1L; _ => false }
+  if !version_ok || !["update", "reinstall", "uninstall"].contains(action) || !["preserve", "reset"].contains(policy) || !["pending", "failed", "succeeded", "superseded"].contains(outcome) {
+    return Err("unreadable")
+  }
+  let failure_code = v.get_str("failureCode").unwrap_or("")
+  if failure_code.length() > 128 {
+    return Err("unreadable")
+  }
+  let supersedes : Array[String] = []
+  for k in ["supersedesRequestId", "displacedActiveRequestId"] {
+    match v.get(k) {
+      None => ()
+      Some(json::Json::Str(s)) if maintenance_id_ok(s) => supersedes.push(s)
+      _ => return Err("unreadable")
+    }
+  }
+  Ok(Some(MaintenanceReceipt::{
+    request_id: id, action, data_policy: policy, target_app: v.get_str("targetApp").unwrap_or(""),
+    target_release_id: v.get_str("targetReleaseId").unwrap_or(""), stage, outcome, failure_code,
+    failure_message: v.get_str("failureMessage").unwrap_or(""), retryable: v.get_bool("retryable").unwrap_or(false),
+    force: v.get_bool("force").unwrap_or(false), supersedes,
+  }))
+}
+
+///|
+/// A Host maintenance request id (native-bridge `hostMaintenanceRequestIdSchema`): 1 to 128 of `[A-Za-z0-9_-]`.
+pub fn maintenance_id_ok(s : String) -> Bool {
+  if s.length() < 1 || s.length() > 128 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x2D) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// A UUID as zod's `.uuid()` takes one: 8-4-4-4-12 hexadecimal digits.
+pub fn uuid_ok(s : String) -> Bool {
+  if s.length() != 36 {
+    return false
+  }
+  for i in 0..<36 {
+    let c = s.code_unit_at(i)
+    let dash = i == 8 || i == 13 || i == 18 || i == 23
+    let hex = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)
+    if (dash && c != 0x2D) || (!dash && !hex) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The step a stage belongs to (host-maintenance.ts `phaseOfStage`).
+pub fn maintenance_phase(stage : String) -> String {
+  match stage {
+    "stop" => "stopping"
+    "reset" => "removing"
+    "replace" | "restore" => "installing"
+    "settled" => "checking"
+    _ => "preparing"
+  }
+}
+
+fn clip(s : String, n : Int) -> String {
+  if s.length() > n { s.slice(0, n).to_string() } else { s }
+}
+
+///|
+/// A receipt as the page reads it (host-maintenance.ts `project`): a superseded request reads as failed, and only the
+/// two failure codes the page acts on are kept.
+pub fn project_maintenance(r : MaintenanceReceipt, can_resume : Bool) -> comma_app::ComputeOperation {
+  let phase = maintenance_phase(r.stage)
+  comma_app::ComputeOperation::{
+    request_id: r.request_id, action: r.action, data_policy: r.data_policy,
+    phase: if r.outcome == "succeeded" { "completed" } else if r.outcome == "failed" { "failed" } else { phase },
+    outcome: if r.outcome == "superseded" { "failed" } else { r.outcome },
+    failed_phase: if r.outcome == "failed" { phase } else { "" },
+    failure_code: if r.failure_code == "host_start_failed" || r.failure_code == "target_older_than_data" { r.failure_code } else { "" },
+    can_resume, problem: clip(r.failure_message, 2000),
+  }
+}
+
+fn maintenance_settled(r : MaintenanceReceipt) -> Bool {
+  r.outcome == "succeeded" || r.outcome == "superseded" || (r.outcome == "failed" && !r.retryable)
+}
+
+///|
+/// A confirmed maintenance request as Main saved it (host-maintenance.ts `Intent`): what it does to which app and
+/// release, and how it stands locally (`failure_code`: "prepare_failed" | "maintenance_rejected" | "outcome_unknown").
+#derive(Eq)
+pub struct MaintenanceIntent {
+  pub request_id : String
+  pub action : String
+  pub data_policy : String
+  pub target_app : String
+  pub release_id : String
+  pub source_app : String
+  pub target_release_id : String
+  pub supersedes_request_id : String
+  pub native_confirmed : Bool
+  pub force : Bool
+  pub failure_code : String
+  pub owner_busy : Bool
+  pub disposal_request_id : String
+  pub deadline_at : Int64
+}
+
+fn parse_maintenance_intent(text : String, forced : Bool) -> Result[MaintenanceIntent, String] {
+  let bad = Err("The saved maintenance request is unreadable.")
+  if text.length() > compute_record_limit {
+    return bad
+  }
+  let v = match json::parse(text) { Ok(v) => v; Err(_) => return bad }
+  let action = v.get_str("action").unwrap_or("")
+  let policy = v.get_str("dataPolicy").unwrap_or("")
+  let artifact = match v.get("artifact") { Some(a) => a; None => return bad }
+  // (the frozen artifact: its release, path and digest as text, its size a number)
+  let text_field = fn(o : json::Json, k : String) { match o.get(k) { Some(json::Json::Str(_)) => true; _ => false } }
+  let size_ok = match artifact.get("size") { Some(json::Json::Int(_)) | Some(json::Json::Float(_)) => true; _ => false }
+  if !text_field(artifact, "release_id") || !text_field(artifact, "path") || !text_field(artifact, "sha256") || !size_ok || !text_field(v, "targetApp") {
+    return bad
+  }
+  for k in ["sourceApp", "targetReleaseId", "disposalRequestId"] {
+    match v.get(k) { None | Some(json::Json::Str(_)) => (); _ => return bad }
+  }
+  match v.get("supersedesRequestId") { None => (); Some(json::Json::Str(x)) if maintenance_id_ok(x) => (); _ => return bad }
+  let failure = v.get_str("failureCode").unwrap_or("")
+  let i = MaintenanceIntent::{
+    request_id: v.get_str("requestId").unwrap_or(""), action, data_policy: policy, target_app: v.get_str("targetApp").unwrap_or(""),
+    release_id: artifact.get_str("release_id").unwrap_or(""), source_app: v.get_str("sourceApp").unwrap_or(""),
+    target_release_id: v.get_str("targetReleaseId").unwrap_or(""), supersedes_request_id: v.get_str("supersedesRequestId").unwrap_or(""),
+    native_confirmed: v.get_bool("nativeConfirmed").unwrap_or(false), force: v.get_bool("force").unwrap_or(false), failure_code: failure,
+    owner_busy: v.get_bool("ownerBusy").unwrap_or(false), disposal_request_id: v.get_str("disposalRequestId").unwrap_or(""),
+    deadline_at: v.get_i64("deadlineAt").unwrap_or(0L),
+  }
+  let version_ok = match v.get("version") { Some(json::Json::Int(n)) => n >= 1L; _ => false }
+  // (the forced record holds only a confirmed forced reinstall on empty data; the regular one never a forced request)
+  let shape = if forced { i.force && i.native_confirmed && action == "reinstall" && policy == "reset" } else { !i.force }
+  if !version_ok || !uuid_ok(i.request_id) || i.target_app == "" || i.release_id == "" || !["update", "reinstall", "uninstall"].contains(action) || !["preserve", "reset"].contains(policy) || !["", "prepare_failed", "maintenance_rejected", "outcome_unknown"].contains(failure) || !shape {
+    return bad
+  }
+  Ok(i)
+}
+
+fn destructive(i : MaintenanceIntent) -> Bool {
+  i.data_policy == "reset" || i.action == "uninstall"
+}
+
+///|
+/// What one read of the maintenance owner found (host-maintenance.ts `ReceiptRead`).
+pub enum MaintenanceRead {
+  Receipt(MaintenanceReceipt)
+  Absent
+  Busy
+  Unreadable(Bool) // (true: no helper to read it with)
+}
+
+///|
+/// The Agent VMM Host's maintenance records as Main keeps them (host-maintenance.ts `LocalHostMaintenance`): the
+/// confirmed request (`comma.json`), a forced reset's (`comma.force.json`) and the forced reset's verified completion
+/// (`comma.force-completed.json`: its request and the requests it superseded), read with the installed helper.
+pub struct HostMaintenanceRecords {
+  ports : ComputeHostPorts
+  dir : String
+  helper : String
+  retained : String
+  selected_release : String
+}
+
+///|
+/// The records in `dir`, read with the installed `helper` and the `retained` copy of it ("" for none).
+pub fn HostMaintenanceRecords::new(ports : ComputeHostPorts, dir : String, helper : String, retained : String, selected_release : String) -> HostMaintenanceRecords {
+  HostMaintenanceRecords::{ ports, dir, helper, retained, selected_release }
+}
+
+fn HostMaintenanceRecords::read_intent(self : HostMaintenanceRecords, name : String, forced : Bool) -> Result[Option[MaintenanceIntent], String] {
+  match (self.ports.read)(self.dir + "/" + name) {
+    Err(true) => Ok(None)
+    Err(false) => Err("The saved maintenance request is unreadable.")
+    Ok(t) =>
+      match parse_maintenance_intent(t, forced) { Ok(i) => Ok(Some(i)); Err(e) => Err(e) }
+  }
+}
+
+///|
+/// The verified completion of the last forced reset: its request and the requests it superseded.
+pub fn HostMaintenanceRecords::completed_force(self : HostMaintenanceRecords) -> Option[(String, Array[String])] {
+  match (self.ports.read)(self.dir + "/comma.force-completed.json") {
+    Ok(t) =>
+      match json::parse(t) {
+        Ok(v) =>
+          // (host-maintenance.ts `completedForceSchema`: its request and every superseded one a maintenance id, or the
+          // record is not one)
+          match (v.get_str("requestId"), v.get_array("supersededRequestIds")) {
+            (Some(id), Some(xs)) if maintenance_id_ok(id) => {
+              let ids : Array[String] = []
+              for x in xs {
+                match x { json::Json::Str(s) if maintenance_id_ok(s) => ids.push(s); _ => return None }
+              }
+              Some((id, ids))
+            }
+            _ => None
+          }
+        Err(_) => None
+      }
+    Err(_) => None
+  }
+}
+
+///|
+/// The request Main still owns (host-maintenance.ts `intent`): an unfinished forced reset first, else the confirmed
+/// request unless a completed forced reset superseded it; an error when a record cannot be read.
+pub fn HostMaintenanceRecords::intent(self : HostMaintenanceRecords) -> Result[Option[MaintenanceIntent], String] {
+  let forced = self.read_intent("comma.force.json", true)?
+  let completed = self.completed_force()
+  let done_id = match completed { Some(c) => c.0; None => "" }
+  let superseded = match completed { Some(c) => c.1; None => [] }
+  match forced { Some(f) if f.request_id != done_id => return Ok(Some(f)); _ => () }
+  match self.read_intent("comma.json", false) {
+    Ok(Some(r)) => Ok(if superseded.contains(r.request_id) { None } else { Some(r) })
+    Ok(None) => Ok(None)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// One read of the maintenance owner (host-maintenance.ts `readReceipt`): the exact request's receipt (`request_id`;
+/// "" for the newest), checked against the helper contract, a running service operation as Busy, and a forced
+/// request's receipt only when it is that very forced reset of that app and release.
+pub fn HostMaintenanceRecords::read_receipt(self : HostMaintenanceRecords, intent : Option[MaintenanceIntent], request_id : String) -> MaintenanceRead {
+  // (the helpers that can read it, in host-maintenance.ts's order: the retained copy kept outside the bundle, which an
+  // uninstall leaves, then the installed one, checked against the contract first; a helper that is not there gives way
+  // to the next, any other failure is an unreadable read)
+  let readers = if self.retained != "" && self.retained != self.helper { [self.retained, self.helper] } else { [self.helper] }
+  let ask = match json::stringify(obj(if request_id == "" { [] } else { [("requestId", json::Json::Str(request_id))] })) {
+    Ok(t) => t
+    Err(_) => return MaintenanceRead::Unreadable(false)
+  }
+  for reader in readers {
+    if reader == self.helper {
+      match (self.ports.run)(reader, ["version", "--json"], "", 5000) {
+        Ok(t) =>
+          match json::parse(t) {
+            Ok(v) => if helper_contract_failure(v) != "" { return MaintenanceRead::Unreadable(false) }
+            Err(_) => return MaintenanceRead::Unreadable(false)
+          }
+        Err(e) => if e.reason == "missing" { continue } else { return MaintenanceRead::Unreadable(false) }
+      }
+    }
+    match (self.ports.run)(reader, ["maintenance-status", "--service-type", "auto"], ask, 5000) {
+      Ok(out) => return self.read_answer(intent, request_id, out)
+      Err(e) => if e.reason == "missing" { continue } else { return MaintenanceRead::Unreadable(false) }
+    }
+  }
+  MaintenanceRead::Unreadable(true)
+}
+
+fn HostMaintenanceRecords::read_answer(self : HostMaintenanceRecords, intent : Option[MaintenanceIntent], request_id : String, out : String) -> MaintenanceRead {
+  let _ = self
+  let v = match json::parse(out) { Ok(v) => v; Err(_) => return MaintenanceRead::Unreadable(false) }
+  match v { json::Json::Null => return MaintenanceRead::Absent; _ => () }
+  if request_id != "" && v.get_str("requestId").unwrap_or("") != request_id {
+    return MaintenanceRead::Unreadable(false)
+  }
+  let action = v.get_str("action").unwrap_or("")
+  // (a service operation shares the software action's name but has no data policy)
+  if !["update", "reinstall", "uninstall"].contains(action) || (action == "update" && v.get_str("dataPolicy").unwrap_or("") == "") {
+    if helper_contract_failure(v) != "" {
+      return MaintenanceRead::Unreadable(false)
+    }
+    let outcome = v.get_str("outcome").unwrap_or("")
+    let unfinished = outcome == "pending" || outcome == "unknown" || (outcome == "failed" && v.get_bool("retryable").unwrap_or(false))
+    if unfinished && ["update", "repair", "remove", "drain"].contains(action) {
+      return MaintenanceRead::Busy
+    }
+    return if request_id == "" { MaintenanceRead::Absent } else { MaintenanceRead::Unreadable(false) }
+  }
+  let r = match parse_maintenance_receipt(out) { Ok(Some(r)) => r; _ => return MaintenanceRead::Unreadable(false) }
+  match intent {
+    Some(i) if i.force && request_id == i.request_id =>
+      if !r.force || r.action != i.action || r.data_policy != i.data_policy || r.target_app != i.target_app || (i.target_release_id != "" && r.target_release_id != i.target_release_id) {
+        return MaintenanceRead::Unreadable(false)
+      }
+    _ => ()
+  }
+  MaintenanceRead::Receipt(r)
+}
+
+fn read_settled(r : MaintenanceRead) -> Bool {
+  match r { MaintenanceRead::Receipt(x) => maintenance_settled(x); _ => false }
+}
+
+// (host-maintenance.ts `obsolete`: the owner superseded it, or it never reached the owner and its predecessor ended)
+fn HostMaintenanceRecords::obsolete(self : HostMaintenanceRecords, i : MaintenanceIntent, exact : MaintenanceRead) -> Bool {
+  match exact {
+    MaintenanceRead::Receipt(r) => r.outcome == "superseded"
+    MaintenanceRead::Absent if !i.force && i.supersedes_request_id != "" =>
+      match self.read_receipt(Some(i), i.supersedes_request_id) {
+        MaintenanceRead::Absent => true
+        MaintenanceRead::Receipt(p) => maintenance_settled(p)
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// The Host's maintenance state (host-maintenance.ts `state`): whether and which release is installed, the request
+/// Main owns projected from its own receipt (or the newest once it is obsolete or settled), whether its record cannot
+/// be read, and whether a confirmed destructive request that stopped before its owner accepted it needs Force recovery.
+pub fn HostMaintenanceRecords::state(self : HostMaintenanceRecords) -> comma_app::HostMaintenanceState {
+  let mut unreadable = false
+  let intent = match self.intent() {
+    Ok(i) => i
+    Err(_) => {
+      unreadable = true
+      None
+    }
+  }
+  let (installation, release) = match (self.ports.run)(self.helper, ["version", "--json"], "", 5000) {
+    Ok(t) =>
+      match json::parse(t) {
+        Ok(v) =>
+          match v.get_str("release_id") { Some(r) => ("installed", r); None => ("unreadable", "") }
+        Err(_) => ("unreadable", "")
+      }
+    Err(e) => (if e.reason == "missing" { "not_installed" } else { "unreadable" }, "")
+  }
+  let exact = self.read_receipt(intent, match intent { Some(i) => i.request_id; None => "" })
+  let obsolete = match intent { Some(i) => self.obsolete(i, exact); None => false }
+  let owner = match intent {
+    None => Some(exact)
+    Some(i) => if obsolete || read_settled(exact) { Some(self.read_receipt(Some(i), "")) } else { None }
+  }
+  let local = if obsolete { None } else { intent }
+  let projected = if obsolete { owner } else { Some(exact) }
+  let receipt = match projected { Some(MaintenanceRead::Receipt(r)) if r.outcome != "superseded" => Some(r); _ => None }
+  let now = (self.ports.now)()
+  // (host-maintenance.ts `requiresNativeConfirmation`, decided before any receipt is shown: a destructive request not
+  // confirmed natively needs a fresh confirmation unless the owner holds this very request (its action, data policy
+  // and app), so a receipt of another request never shows as this one's outcome)
+  let confirm = match local {
+    Some(l) =>
+      destructive(l) && !l.native_confirmed && (match exact { MaintenanceRead::Receipt(x) => x.request_id != l.request_id || x.action != l.action || x.data_policy != l.data_policy || x.target_app != l.target_app; _ => true })
+    None => false
+  }
+  let op = match (receipt, local) {
+    (Some(r), _) if !confirm => {
+      let resumable = match local { Some(l) => l.request_id == r.request_id; None => false }
+      Some(project_maintenance(r, resumable))
+    }
+    (_, Some(l)) => {
+      let expired = l.deadline_at > 0L && now >= l.deadline_at
+      let unavailable = match exact {
+        MaintenanceRead::Unreadable(missing) => !missing || l.source_app != ""
+        _ => false
+      }
+      let code = if l.failure_code != "" { l.failure_code } else if !l.owner_busy && !expired && unavailable { "outcome_unknown" } else { "" }
+      let paused = expired || code == "maintenance_rejected" || code == "outcome_unknown" || confirm
+      Some(comma_app::ComputeOperation::{
+        request_id: l.request_id, action: l.action, data_policy: l.data_policy, phase: if paused { "failed" } else { "preparing" },
+        outcome: if paused { "failed" } else { "pending" }, failed_phase: if paused { "preparing" } else { "" },
+        failure_code: if confirm { "confirmation_required" } else { code }, can_resume: !confirm, problem: "",
+      })
+    }
+    _ => None
+  }
+  let force_recommended = match (local, if confirm { None } else { receipt }) {
+    (Some(l), None) => l.native_confirmed && !l.force && destructive(l) && (l.failure_code == "maintenance_rejected" || l.failure_code == "outcome_unknown")
+    _ => false
+  }
+  comma_app::HostMaintenanceState::{
+    installation, installed_release_id: release, selected_release_id: self.selected_release,
+    update_available: installation == "installed" && self.selected_release != "" && release != self.selected_release,
+    operation: op, record_unreadable: unreadable, force_recovery_recommended: force_recommended, preparation_phase: "",
+  }
+}
+
+///|
+/// A maintenance request's receipt reached its end (host-maintenance.ts `finish`): true when it confirmed a complete
+/// data reset of this very request (the compute node must then rebind, `ComputeNodeService::host_data_reset`). A
+/// forced reset's completion is verified (its own request, forced, that app and release) before its superseded
+/// requests are recorded, and the regular request it superseded is dropped with the forced record.
+pub fn HostMaintenanceRecords::finish(self : HostMaintenanceRecords, i : MaintenanceIntent, r : MaintenanceReceipt) -> Result[Bool, String] {
+  if r.request_id != i.request_id || r.action != i.action || r.data_policy != i.data_policy || r.target_app != i.target_app {
+    return Err("The maintenance receipt belongs to another request.")
+  }
+  let reset = r.data_policy == "reset" && i.data_policy == "reset" && (!i.force || r.force)
+  if i.force && r.force && r.outcome == "succeeded" {
+    if i.target_release_id != "" && r.target_release_id != i.target_release_id {
+      return Err("The owner returned a different force recovery request.")
+    }
+    let ids = match self.completed_force() { Some(c) => c.1.copy(); None => [] }
+    for id in r.supersedes {
+      if !ids.contains(id) {
+        ids.push(id)
+      }
+    }
+    let arr : Array[json::Json] = []
+    for id in ids {
+      arr.push(json::Json::Str(id))
+    }
+    let text = match json::stringify(obj([("requestId", json::Json::Str(i.request_id)), ("supersededRequestIds", json::Json::Array(arr))])) {
+      Ok(t) => t
+      Err(_) => return Err("The forced reset's completion cannot be written.")
+    }
+    if !(self.ports.write)(self.dir + "/comma.force-completed.json", text) {
+      return Err("The forced reset's completion cannot be written.")
+    }
+    match self.read_intent("comma.json", false) {
+      Ok(Some(prev)) => if ids.contains(prev.request_id) { let _ = (self.ports.remove)(self.dir + "/comma.json") }
+      _ => ()
+    }
+    let _ = (self.ports.remove)(self.dir + "/comma.force.json")
+  }
+  Ok(reset && r.outcome == "succeeded")
+}
+
+// --- The service ---------------------------------------------------------------------------------------------------
+
+///|
+/// A Registration the person chose to recover (ComputeRecoveredBinding): its id, its workspace and its status.
+pub struct ComputeRecoveredBinding {
+  pub id : String
+  pub owner_id : String
+  pub status : String
+}
+
+// (why a step stopped: its request is no longer current, the session changed, the saved intent is not this one's to
+// change, or a command or cloud call failed)
+enum Halt {
+  Superseded
+  Session
+  Refused(String)
+  Fail(ComputeCommandError)
+}
+
+fn halt_words(h : Halt) -> String {
+  match h {
+    Halt::Superseded => "The compute request was superseded."
+    Halt::Session => "The compute node session changed. Review the current node."
+    Halt::Refused(w) => w
+    Halt::Fail(e) => e.message
+  }
+}
+
+let hard_blocked : Array[String] = [
+  "insufficient_disk", "comma_update_required", "service_update_required", "target_older_than_data", "local_data_migration",
+  "registration_revoked", "host_uninstalled", "authorization_attention", "request_blocked", "intent_unreadable",
+]
+
+///|
+/// This Mac's compute node (index.ts `ComputeNodeService`). Main owns the intent and the bounded scheduling; native
+/// receipts own every accepted local result.
+pub struct ComputeNodeService {
+  o : ComputeNodeOptions
+  mut intent : ComputeIntent
+  mut seq : Int
+  mut snapshot : comma_app::ComputeNodeState
+  mut readable : Bool
+  mut read_only : Bool
+  mut gen : String
+  // (the next wake: when, for which request, whether it only observes, and the session it was set under)
+  mut timer : Option[(Int64, Int, Bool, String)]
+  mut backoff : Int
+  mut receipt : Option[ComputeReceipt]
+  mut receipt_unreadable : Bool
+  mut host_absent : Bool
+  mut problem : String
+  mut detail : String
+  mut remote_host_bound : Option[Bool]
+  mut remote_status : String
+  mut identity_mismatch : Bool
+  mut confirmed_local_reset : Bool
+  mut work_activity : String
+  mut preparing_id : String
+  mut last_known : ComputeObservation
+  mut writes : Int
+  // (the session the current request was started or explicitly continued under: only it keeps the request going)
+  mut req_gen : String
+  // (a read that only refreshes what is shown: it writes nothing)
+  mut quiet : Bool
+}
+
+fn facets(status : String, obs : ComputeObservation, work : String) -> String {
+  let admission = if status == "ready" { "accepting" } else if status == "stopped" { "draining" } else { "closed" }
+  let connection = match obs.connector {
+    "ready" => "connected"
+    "degraded" => "degraded"
+    _ => if status == "processing" { "connecting" } else { "disconnected" }
+  }
+  let readiness = if status == "ready" { "ready" } else if status == "processing" { "starting" } else { "unavailable" }
+  connection + ", " + admission + ", " + readiness + ", work: " + work
+}
+
+///|
+/// Opens the service on the saved intent (index.ts `open`): none is nothing asked yet; a record that cannot be read,
+/// or another account's, is unreadable (every change refused); a newer version's is read only. A configure the last
+/// launch left paused continues by itself.
+pub fn ComputeNodeService::open(o : ComputeNodeOptions) -> ComputeNodeService {
+  let s = ComputeNodeService::{
+    o, intent: intent_new(), seq: 0, readable: true, read_only: false, gen: "", timer: None, backoff: 0, receipt: None,
+    receipt_unreadable: false, host_absent: false, problem: "", detail: "", remote_host_bound: None, remote_status: "",
+    identity_mismatch: false, confirmed_local_reset: false, work_activity: "unknown", preparing_id: "", last_known: absent_observation,
+    writes: 0, req_gen: "", quiet: false,
+    snapshot: comma_app::ComputeNodeState::{
+      revision: 1, status: if o.eligible { "not_set" } else { "action_required" }, eligible: o.eligible, problem: "", problem_detail: "",
+      primary_action: "", request_kind: "", deadline_at: 0L, binding_workspace_id: "", binding_registration_id: "", binding_revision: 1,
+      confirmation_id: "", observed_at: 0L, facets: facets("not_set", absent_observation, "unknown"), disk_required_bytes: 0L,
+    },
+  }
+  match (o.ports.read)(o.path) {
+    Ok(text) =>
+      match parse_compute_intent(text) {
+        Ok(i) => {
+          s.intent = i
+          s.read_only = i.version > intent_version
+          match (o.account_owner, i.account_owner) { (Some(a), Some(b)) if a != b => s.readable = false; _ => () }
+        }
+        Err(_) => s.readable = false
+      }
+    Err(missing) => if !missing { s.readable = false }
+  }
+  if s.readable && !s.read_only && o.account_owner.is_some() {
+    s.intent.account_owner = o.account_owner
+  }
+  let pending_configure = s.intent.desired_enabled && s.kind() == "configure"
+  let _ = s.run(fn() {
+    // (a request this launch found is this launch's session's to keep going)
+    s.req_gen = s.gen
+    let st = s.observe(s.succeeded())?
+    if pending_configure && s.can_auto_continue(st) { s.continue_locked(false) } else { Ok(st) }
+  })
+  s
+}
+
+///|
+/// The state last published.
+pub fn ComputeNodeService::state(self : ComputeNodeService) -> comma_app::ComputeNodeState {
+  self.snapshot
+}
+
+///|
+/// The intent as it stands (for the host's diagnostics and the tests).
+pub fn ComputeNodeService::saved_intent(self : ComputeNodeService) -> ComputeIntent {
+  self.intent
+}
+
+///|
+/// How many times the intent was written since the service opened.
+pub fn ComputeNodeService::writes(self : ComputeNodeService) -> Int {
+  self.writes
+}
+
+fn ComputeNodeService::kind(self : ComputeNodeService) -> String {
+  match self.intent.request { Some(q) => q.1; None => "" }
+}
+
+fn ComputeNodeService::request_id(self : ComputeNodeService) -> String {
+  match self.intent.request { Some(q) => q.0; None => "" }
+}
+
+fn ComputeNodeService::succeeded(self : ComputeNodeService) -> Bool {
+  match self.receipt { Some(r) => r.outcome == "succeeded"; None => false }
+}
+
+fn ComputeNodeService::now(self : ComputeNodeService) -> Int64 {
+  (self.o.ports.now)()
+}
+
+// (one call: under the session generation it began with, restored for the call it may have interleaved with)
+fn ComputeNodeService::run(self : ComputeNodeService, op : () -> Result[comma_app::ComputeNodeState, Halt]) -> Result[comma_app::ComputeNodeState, String] {
+  let outer = self.gen
+  self.gen = match self.o.generation { Some(g) => g(); None => "" }
+  let r = match self.require_authority() { Err(h) => Err(h); Ok(_) => op() }
+  self.gen = outer
+  match r { Ok(st) => Ok(st); Err(h) => Err(halt_words(h)) }
+}
+
+fn ComputeNodeService::require_authority(self : ComputeNodeService) -> Result[Unit, Halt] {
+  match self.o.generation {
+    Some(g) => {
+      let now = g()
+      if now == "" || now != self.gen { Err(Halt::Session) } else { Ok(()) }
+    }
+    None => Ok(())
+  }
+}
+
+fn ComputeNodeService::require_request(self : ComputeNodeService, seq : Int) -> Result[Unit, Halt] {
+  match self.require_authority() {
+    Err(h) => Err(h)
+    Ok(_) => if self.seq != seq || self.intent.request.is_none() { Err(Halt::Superseded) } else { Ok(()) }
+  }
+}
+
+fn ComputeNodeService::require_mutable(self : ComputeNodeService) -> Result[Unit, Halt] {
+  match self.require_authority() {
+    Err(h) => Err(h)
+    Ok(_) => if !self.readable || self.read_only { Err(Halt::Refused("The saved compute intent is unreadable or belongs to a newer Comma.")) } else { Ok(()) }
+  }
+}
+
+// (index.ts `requireBinding`: the binding the person confirmed must still be the one here)
+fn ComputeNodeService::require_binding(self : ComputeNodeService, expected : Option[comma_app::ComputeExpectedBinding]) -> Result[Unit, Halt] {
+  match expected {
+    Some(e) if e.workspace_id != self.intent.workspace_id || e.registration_id != self.intent.registration_id || e.binding_revision != self.intent.revision || e.confirmation_id != self.gen =>
+      Err(Halt::Refused("The connection changed. Review its current scope."))
+    _ => Ok(())
+  }
+}
+
+// (index.ts `save`: only a readable intent of this version is ever written, and the next intent is held only once it
+// is written: a write that fails leaves the intent, the current request and its sequence as they were. `fresh`: the
+// next intent's request is a new one, current from here on)
+fn ComputeNodeService::persist(self : ComputeNodeService, next : ComputeIntent, current~ : Bool = true, fresh~ : Bool = false) -> Result[Unit, Halt] {
+  if !self.readable || self.read_only {
+    return Err(Halt::Refused("The saved compute intent is unreadable or belongs to a newer Comma."))
+  }
+  if current {
+    self.require_authority()?
+  }
+  let candidate = { ..next, version: intent_version, revision: self.intent.revision + 1 }
+  let text = match candidate.to_json() { Ok(t) => t; Err(w) => return Err(Halt::Fail(compute_failure(w))) }
+  if !(self.o.ports.write)(self.o.path, text) {
+    return Err(Halt::Fail(compute_failure("The compute intent could not be saved.")))
+  }
+  self.writes += 1
+  self.intent = candidate
+  if fresh {
+    self.seq += 1
+  }
+  Ok(())
+}
+
+// --- The helper's commands (runtime-adapter.ts AgentVMMCommandAdapter) ---
+
+fn ComputeNodeService::command(self : ComputeNodeService, args : Array[String], stdin~ : String = "", timeout~ : Int = 15000) -> Result[String, ComputeCommandError] {
+  let full = [args[0], "--service-type", "agent"]
+  for i in 1..<args.length() {
+    full.push(args[i])
+  }
+  (self.o.ports.run)(self.o.helper, full, stdin, timeout)
+}
+
+// (runtime-adapter.ts `observe`: a missing helper is a fact of its own; one that fails keeps what was known)
+fn ComputeNodeService::adapter_observe(self : ComputeNodeService, reg : String) -> ComputeObservation {
+  let args = ["status"]
+  if reg != "" {
+    args.push("--registration-id")
+    args.push(reg)
+  }
+  let known = self.last_known
+  let unreadable = fn(reason : String) -> ComputeObservation {
+    if reg != "" {
+      { ..known, readability: "unreadable", registration: "unreadable", reason }
+    } else if reason == "helper_missing" {
+      { ..absent_observation, reason }
+    } else {
+      { ..known, readability: "unreadable" }
+    }
+  }
+  let v = match self.command(args) {
+    Ok(out) =>
+      match json::parse(out) { Ok(v) => v; Err(_) => return unreadable("operator_unavailable") }
+    Err(e) => return unreadable(if e.reason == "missing" { "helper_missing" } else { "operator_unavailable" })
+  }
+  let flag = fn(k : String) { v.get_bool(k).unwrap_or(false) }
+  let complete = v.get("hostReadable").is_some() && v.get("hostHealthy").is_some()
+  let read = v.get_str("registrationRead").unwrap_or("")
+  let registration = if reg == "" { "" } else if read == "present" || read == "absent" { read } else { "unreadable" }
+  let state = v.get_str("registrationState").unwrap_or("")
+  let device = v.get_str("deviceId").unwrap_or("")
+  let identity = v.get_str("deviceIdentityState").unwrap_or("")
+  let obs = ComputeObservation::{
+    connector: if registration == "absent" { "absent" } else if registration == "unreadable" { "degraded" } else if flag("connectorLoaded") { "ready" } else if flag("connectorInstalled") { "stopped" } else { "absent" },
+    host: if flag("hostLoaded") && complete && flag("hostReadable") && flag("hostHealthy") { "ready" } else if complete && flag("hostLoaded") { "degraded" } else if flag("hostInstalled") { "stopped" } else { "absent" },
+    readability: if registration == "unreadable" { "unreadable" } else { "readable" },
+    salix: "unregistered", registration,
+    registration_state: if reg != "" && ["enabled", "draining", "revoked"].contains(state) { state } else { "" },
+    device_id: if device.length() <= 200 { device } else { "" },
+    device_identity: if identity == "ready" || identity == "needs_repair" { identity } else { "" },
+    contract: helper_contract_failure(v),
+    reason: if reg != "" && read == "" { "capability_missing" } else { "" },
+  }
+  self.last_known = obs
+  obs
+}
+
+// (runtime-adapter.ts `receipt`: the exact request's; a fence another request holds is read again without the
+// Registration, as the helper asks)
+fn ComputeNodeService::adapter_receipt(self : ComputeNodeService, id : String, reg : String) -> Result[Option[ComputeReceipt], ComputeCommandError] {
+  let args = ["operation", "--request-id", id]
+  if reg != "" {
+    args.push("--registration-id")
+    args.push(reg)
+  }
+  let raw = match self.command(args, timeout=5000) {
+    Ok(t) => t
+    Err(e) =>
+      if reg != "" && e.reason == "command_failed" && e.code == "request_blocked" && e.native_reason == "local_owner_fence" && e.request_id != "" && e.request_id != id {
+        match self.command(["operation", "--request-id", id], timeout=5000) { Ok(t) => t; Err(e2) => return Err(e2) }
+      } else {
+        return Err(e)
+      }
+  }
+  match parse_compute_receipt(raw) {
+    Ok(Some(r)) =>
+      if r.request_id != id && (r.correlation_request_id != id || r.target_registration_id != reg || r.kind != "registration-recover") {
+        Err(compute_failure("The native receipt does not acknowledge this request."))
+      } else {
+        Ok(Some(r))
+      }
+    Ok(None) => Ok(None)
+    Err(w) => Err(compute_failure(w))
+  }
+}
+
+// (runtime-adapter.ts `tracked`: a command that answers with its own receipt, exactly of that command, Registration
+// and request)
+fn ComputeNodeService::tracked(self : ComputeNodeService, id : String, reg : String, args : Array[String], stdin~ : String = "", timeout~ : Int = 15000) -> Result[ComputeReceipt, ComputeCommandError] {
+  let out = self.command(args, stdin~, timeout~)?
+  match parse_compute_receipt(out) {
+    Ok(Some(r)) =>
+      if r.target_registration_id != reg {
+        Err(compute_failure("The native receipt belongs to another Registration."))
+      } else if r.kind != args[0] {
+        Err(compute_failure("The native receipt belongs to another action."))
+      } else if r.request_id != id && (args[0] != "registration-recover" || r.correlation_request_id != id) {
+        Err(compute_failure("The native receipt does not acknowledge this request."))
+      } else {
+        Ok(r)
+      }
+    Ok(None) => Err(compute_failure("The native receipt belongs to another Registration."))
+    Err(w) => Err(compute_failure(w))
+  }
+}
+
+fn descriptor_registration(descriptor : String) -> String {
+  match json::parse(descriptor) { Ok(v) => v.get_str("registration_id").unwrap_or(""); Err(_) => "" }
+}
+
+fn ComputeNodeService::install(self : ComputeNodeService, id : String, descriptor : String) -> Result[ComputeReceipt, ComputeCommandError] {
+  if descriptor == "" {
+    return Err(compute_failure("The native registration request and ticket are required."))
+  }
+  self.tracked(id, descriptor_registration(descriptor), ["registration-claim", "--request-id", id, "--descriptor-stdin"], stdin=descriptor, timeout=180000)
+}
+
+fn ComputeNodeService::claim_resume(self : ComputeNodeService, id : String, reg : String) -> Result[ComputeReceipt, ComputeCommandError] {
+  if reg == "" {
+    return Err(compute_failure("The registration identity is required to continue its claim."))
+  }
+  self.tracked(id, reg, ["registration-claim", "--request-id", id], timeout=180000)
+}
+
+fn ComputeNodeService::enable(self : ComputeNodeService, id : String, reg : String) -> Result[ComputeReceipt, ComputeCommandError] {
+  if reg == "" {
+    return Err(compute_failure("Compute node registration identity is unavailable."))
+  }
+  self.tracked(id, reg, ["registration-enable", "--registration-id", reg, "--request-id", id])
+}
+
+fn ComputeNodeService::recover_cmd(self : ComputeNodeService, id : String, descriptor : String) -> Result[ComputeReceipt, ComputeCommandError] {
+  self.tracked(id, descriptor_registration(descriptor), ["registration-recover", "--request-id", id, "--descriptor-stdin"], stdin=descriptor, timeout=180000)
+}
+
+// --- Requests ---
+
+fn ComputeNodeService::cancel_timer(self : ComputeNodeService) -> Unit {
+  self.timer = None
+}
+
+fn ComputeNodeService::clear_request_state(self : ComputeNodeService) -> Unit {
+  self.receipt = None
+  self.receipt_unreadable = false
+  self.problem = ""
+  self.detail = ""
+}
+
+// (index.ts `start`: a different action, or a settled one, is a new native request; the same continues it)
+// (`base` is the intent the caller asks for; it is held only once written)
+fn ComputeNodeService::start(self : ComputeNodeService, kind : String, base : ComputeIntent) -> Result[Unit, Halt] {
+  let done = match self.receipt {
+    Some(r) => r.outcome == "succeeded" || r.outcome == "superseded" || (kind == "configure" && r.outcome == "failed" && !r.retryable)
+    None => false
+  }
+  let fresh = self.kind() != kind || done
+  let id = if fresh { (self.o.ports.new_id)() } else { self.request_id() }
+  let auth = if kind == "configure" && base.registration_id == "" { id } else { base.authorization_request_id }
+  self.persist({ ..base, request: Some((id, kind)), authorization_request_id: auth, deadline_at: self.now() + continuation_window_ms }, fresh~)?
+  self.req_gen = self.gen
+  self.cancel_timer()
+  if fresh {
+    self.receipt = None
+    self.receipt_unreadable = false
+  }
+  self.backoff = 0
+  self.problem = ""
+  self.detail = ""
+  self.host_absent = false
+  let _ = self.publish("processing", self.last_known)
+  Ok(())
+}
+
+// (index.ts `acceptNativeReceipt`: the receipt of the current request, for this Registration and this action; a
+// recovery that answered under its own id keeps that id)
+fn ComputeNodeService::accept(self : ComputeNodeService, seq : Int, r : ComputeReceipt) -> Result[Unit, Halt] {
+  if self.seq != seq || self.intent.request.is_none() {
+    return Err(Halt::Superseded)
+  }
+  let kind = self.kind()
+  let id = self.request_id()
+  if self.intent.registration_id == "" || r.target_registration_id != self.intent.registration_id {
+    return Err(Halt::Fail(compute_failure("The native receipt belongs to another Registration.")))
+  }
+  let expected = match kind {
+    "recover" => ["registration-recover"]
+    "configure" => ["registration-claim", "registration-enable", "registration-recover", "install-managed"]
+    "drain" => ["registration-drain"]
+    "remove" => ["registration-remove"]
+    _ => []
+  }
+  if !expected.contains(r.kind) {
+    return Err(Halt::Fail(compute_failure("The native receipt belongs to another action.")))
+  }
+  if id != r.request_id {
+    if (kind != "recover" && kind != "configure") || r.kind != "registration-recover" || r.correlation_request_id != id {
+      return Err(Halt::Fail(compute_failure("The native receipt does not acknowledge this request.")))
+    }
+    // (a read that only refreshes what is shown takes the receipt as it is and writes nothing: a refresh keeps its id)
+    if !self.quiet {
+      self.persist({ ..self.intent, request: Some((r.request_id, kind)) }, current=false)?
+    }
+  }
+  self.require_request(seq)?
+  self.receipt = Some(r)
+  Ok(())
+}
+
+fn ComputeNodeService::accept_result(self : ComputeNodeService, seq : Int, r : Result[ComputeReceipt, ComputeCommandError]) -> Result[Unit, Halt] {
+  match r { Ok(x) => self.accept(seq, x); Err(e) => Err(Halt::Fail(e)) }
+}
+
+// (index.ts `readRequestReceipt`: the current request's receipt; None is a successful read of none)
+fn ComputeNodeService::read_request_receipt(self : ComputeNodeService, seq : Int) -> Result[Option[ComputeReceipt], Halt] {
+  let got = self.adapter_receipt(self.request_id(), self.intent.registration_id)
+  self.require_request(seq)?
+  match got {
+    Ok(Some(r)) =>
+      match self.accept(seq, r) { Ok(_) => Ok(Some(r)); Err(h) => Err(h) }
+    Ok(None) => {
+      self.receipt = None
+      Ok(None)
+    }
+    Err(e) => Err(Halt::Fail(e))
+  }
+}
+
+fn request_blocked(e : ComputeCommandError, id : String) -> Bool {
+  e.reason == "command_failed" && e.code == "request_blocked" && e.native_reason == "local_owner_fence" && e.request_id == id
+}
+
+fn ComputeNodeService::unsubmitted_preparation_failed(self : ComputeNodeService) -> Bool {
+  match self.o.preparation {
+    Some(p) => self.preparing_id != "" && self.preparing_id == self.request_id() && (p.phase)() == "failed"
+    None => false
+  }
+}
+
+fn ComputeNodeService::is_host_uninstalled(self : ComputeNodeService, sample : Option[ComputeObservation]) -> Bool {
+  let obs = match sample { Some(o) => o; None => self.adapter_observe(self.intent.registration_id) }
+  if obs.reason != "helper_missing" {
+    return false
+  }
+  match self.o.host_installation { Some(h) => h() == "not_installed"; None => false }
+}
+
+// (index.ts `execute`: the current request carried as far as it goes; a failure is the problem the page shows)
+fn ComputeNodeService::execute(self : ComputeNodeService, explicit : Bool, fresh~ : Bool = false, reset_confirmed~ : Bool = false, auto~ : Bool = false) -> Result[comma_app::ComputeNodeState, Halt] {
+  // (nothing is run for an intent this Comma may not change; a request kept going by itself only within its
+  // continuation and under the session that started it)
+  self.require_mutable()?
+  if auto && (self.intent.deadline_at == 0L || self.now() >= self.intent.deadline_at || self.req_gen != self.gen) {
+    self.quiet = true
+    let r = self.observe(true)
+    self.quiet = false
+    return r
+  }
+  if self.intent.request.is_none() {
+    return self.observe(false)
+  }
+  let seq = self.seq
+  let kind = self.kind()
+  let r = self.execute_steps(seq, kind, explicit, fresh, reset_confirmed)
+  match r {
+    Ok(Some(st)) => return Ok(st)
+    Ok(None) =>
+      // (index.ts `execute`: a request other than a configure that went through leaves no problem behind)
+      if kind != "configure" && self.seq == seq {
+        self.problem = ""
+        self.detail = ""
+      }
+    Err(Halt::Superseded) => return Ok(self.snapshot)
+    Err(Halt::Session) => return Err(Halt::Session)
+    Err(h) => {
+      if self.seq != seq {
+        return Ok(self.snapshot)
+      }
+      self.require_authority()?
+      let e = match h { Halt::Fail(e) => e; _ => compute_failure(halt_words(h)) }
+      self.problem = if request_blocked(e, self.request_id()) {
+        "request_blocked"
+      } else if e.code == "upgrade_required" || e.code == "incompatible" || e.message.contains("unknown command") || e.message.contains("unrecognized command") || e.message.contains("unknown action") {
+        "host_uninstalled"
+      } else if kind == "remove" {
+        "removal_failed"
+      } else if kind == "drain" {
+        "stop_failed"
+      } else if e.reason == "outcome_unknown" {
+        "operation_unknown"
+      } else {
+        "setup_failed"
+      }
+      self.detail = clip(e.message, 4096)
+      if self.unsubmitted_preparation_failed() {
+        self.persist({ ..self.intent, deadline_at: 0L })?
+        self.cancel_timer()
+      }
+    }
+  }
+  match self.require_request(seq) {
+    Err(Halt::Superseded) => return Ok(self.snapshot)
+    Err(h) => return Err(h)
+    Ok(_) => ()
+  }
+  self.observe(self.succeeded())
+}
+
+fn lift[T](r : Result[T, ComputeCommandError]) -> Result[T, Halt] {
+  match r { Ok(v) => Ok(v); Err(e) => Err(Halt::Fail(e)) }
+}
+
+fn done_unit(r : Result[Unit, Halt]) -> Result[Option[comma_app::ComputeNodeState], Halt] {
+  match r { Ok(_) => Ok(None); Err(h) => Err(h) }
+}
+
+fn done_state(r : Result[comma_app::ComputeNodeState, Halt]) -> Result[Option[comma_app::ComputeNodeState], Halt] {
+  match r { Ok(st) => Ok(Some(st)); Err(h) => Err(h) }
+}
+
+fn ComputeNodeService::execute_steps(self : ComputeNodeService, seq : Int, kind : String, explicit : Bool, fresh : Bool, reset_confirmed : Bool) -> Result[Option[comma_app::ComputeNodeState], Halt] {
+  self.require_request(seq)?
+  match kind {
+    "configure" => self.execute_configure(seq, explicit, fresh, reset_confirmed)
+    "drain" | "remove" => self.execute_stop(seq, kind)
+    "recover" => {
+      let ws = self.intent.workspace_id
+      let reg = self.intent.registration_id
+      if ws == "" || reg == "" {
+        return Err(Halt::Fail(compute_failure("Compute registration identity is unavailable.")))
+      }
+      match (self.o.authority.recovery_descriptor)(ws, reg) {
+        Ok(d) => done_unit(self.accept_result(seq, self.recover_cmd(self.request_id(), d)))
+        Err(e) => Err(Halt::Fail(e))
+      }
+    }
+    "repair" => {
+      match self.o.update_host {
+        Some(f) =>
+          lift(f())?
+        None => ()
+      }
+      self.require_request(seq)?
+      self.problem = ""
+      self.detail = ""
+      Ok(None)
+    }
+    _ => {
+      match self.o.preparation {
+        Some(p) =>
+          lift((p.rebuild)())?
+        None => ()
+      }
+      self.require_request(seq)?
+      self.problem = ""
+      self.detail = ""
+      Ok(None)
+    }
+  }
+}
+
+// (index.ts `execute`'s configure: a readable accepted request needs no preparation, and a read failure is never
+// taken for absence; an uninstalled Host is reinstalled keeping its data first)
+fn ComputeNodeService::execute_configure(self : ComputeNodeService, seq : Int, explicit : Bool, fresh : Bool, reset_confirmed : Bool) -> Result[Option[comma_app::ComputeNodeState], Halt] {
+  if self.intent.workspace_id == "" {
+    return Err(Halt::Fail(compute_failure("Compute authorization is unavailable.")))
+  }
+  let accepted = if fresh {
+    None
+  } else {
+    match self.read_request_receipt(seq) {
+      Ok(r) => r
+      Err(Halt::Fail(e)) => if request_blocked(e, self.request_id()) { return Err(Halt::Fail(e)) } else { None }
+      Err(h) => return Err(h)
+    }
+  }
+  self.require_request(seq)?
+  match (accepted, self.o.preparation) {
+    (None, Some(p)) => {
+      if fresh {
+        self.preparing_id = self.request_id()
+      }
+      match (p.ensure)(self.intent.deadline_at) {
+        Ok(_) => ()
+        Err(e) => {
+          let reinstall = match self.o.reinstall_host {
+            Some(f) if e.reason == "command_failed" && e.code == "host_uninstalled" && e.native_reason == "owner_uninstalled" => f
+            _ => return Err(Halt::Fail(e))
+          }
+          let reached = lift(reinstall(explicit))?
+          self.require_request(seq)?
+          let op = match reached { Some(s) => s.operation; None => None }
+          match op {
+            Some(o) if o.action == "reinstall" && o.data_policy == "preserve" =>
+              if o.outcome != "succeeded" {
+                self.problem = ""
+                self.detail = ""
+                return done_state(self.observe(false))
+              }
+            _ => return Err(Halt::Fail(e))
+          }
+          lift((p.ensure)(self.intent.deadline_at))?
+        }
+      }
+      if self.preparing_id == self.request_id() {
+        self.preparing_id = ""
+      }
+    }
+    _ => ()
+  }
+  self.require_request(seq)?
+  self.problem = ""
+  self.detail = ""
+  done_unit(self.configure_request(seq, explicit, reset_confirmed))
+}
+
+// (index.ts `execute`'s drain and remove: the cloud's revocation and the native fence are separate facts; a refused or
+// unknown cloud call never makes the native work look done, and the native step still fences the exact target. A
+// request the cloud never answered with a Registration is closed by its original authorization request.)
+fn ComputeNodeService::execute_stop(self : ComputeNodeService, seq : Int, kind : String) -> Result[Option[comma_app::ComputeNodeState], Halt] {
+  let a = self.o.authority
+  let ws = self.intent.workspace_id
+  let reg = self.intent.registration_id
+  let id = self.request_id()
+  if reg != "" {
+    let mut cloud_error : Option[ComputeCommandError] = None
+    let mut cloud_revoked = false
+    if kind == "remove" {
+      match (a.revoke)(ws, reg) {
+        Ok(st) => cloud_revoked = st == "removed"
+        Err(e) => if e.code == "not_found" { cloud_revoked = true } else { cloud_error = Some(e) }
+      }
+    } else {
+      match (a.configure)(ws, reg, false) { Ok(_) => (); Err(e) => cloud_error = Some(e) }
+    }
+    self.require_request(seq)?
+    let native = if kind == "remove" {
+      self.command(["registration-remove", "--registration-id", reg, "--request-id", id], timeout=150000)
+    } else {
+      self.command(["registration-drain", "--registration-id", reg, "--request-id", id])
+    }
+    match native {
+      Ok(_) => ()
+      Err(e) => {
+        self.require_request(seq)?
+        // (only a helper confirmed uninstalled, never a read that failed, lets the binding go)
+        if kind == "remove" && self.is_host_uninstalled(None) {
+          self.require_request(seq)?
+          if cloud_revoked {
+            return done_state(self.clear_disconnected_intent(absent_observation))
+          }
+          match cloud_error { Some(c) => return Err(Halt::Fail(c)); None => () }
+        }
+        return Err(Halt::Fail(e))
+      }
+    }
+    match cloud_error { Some(c) => return Err(Halt::Fail(c)); None => () }
+    return Ok(None)
+  }
+  let auth_id = self.intent.authorization_request_id
+  if ws == "" || auth_id == "" {
+    return Err(Halt::Fail(compute_failure("The original authorization result must be resolved before this connection can be removed or stopped.")))
+  }
+  let (canceled, host_bound) = lift((a.cancel_request)(ws, auth_id))?
+  self.require_request(seq)?
+  // (index.ts `cancelingUnsubmittedPreparation`: the configure that named this authorization still awaits its first
+  // preparation)
+  let unsubmitted = self.preparing_id != "" && self.preparing_id == auth_id
+  self.persist({ ..self.intent, registration_id: canceled })?
+  if !host_bound && unsubmitted {
+    // (this process still awaited the request's first preparation: nothing native was submitted, and the cloud's
+    // tombstone fences a late authorization; closing the intent deletes no local data)
+    return done_state(self.clear_disconnected_intent(self.last_known))
+  }
+  let local = self.adapter_observe(canceled)
+  self.require_request(seq)?
+  if kind == "remove" && self.is_host_uninstalled(Some(local)) {
+    return done_state(self.clear_disconnected_intent(absent_observation))
+  }
+  // (an original request that cannot be read is never taken for one the Host did not accept)
+  let read = self.adapter_receipt(auth_id, canceled)
+  self.require_request(seq)?
+  if self.intent.registration_id != canceled || self.intent.authorization_request_id != auth_id {
+    return Err(Halt::Superseded)
+  }
+  let original_absent = match read { Ok(None) => true; _ => false }
+  if host_bound || local.readability != "readable" || local.registration != "absent" || !original_absent {
+    lift(self.command(["registration-remove", "--registration-id", canceled, "--request-id", id], timeout=150000))?
+  }
+  Ok(None)
+}
+
+// (index.ts `configureRequest`: an accepted request continues as its receipt says; a new one is authorized and
+// claimed; a present Registration is enabled; an absent one is retried, recovered on the same device, or rebound after
+// a confirmed local reset)
+fn ComputeNodeService::configure_request(self : ComputeNodeService, seq : Int, explicit : Bool, reset_confirmed : Bool) -> Result[Unit, Halt] {
+  let a = self.o.authority
+  let ws = self.intent.workspace_id
+  let receipt = self.read_request_receipt(seq)?
+  let id = self.request_id()
+  match receipt {
+    Some(r) => {
+      if explicit && rejected_claim_ticket(Some(r)) {
+        return match (a.retry)(ws, self.intent.registration_id) {
+          Ok(t) =>
+            match self.require_request(seq) {
+              Err(h) => Err(h)
+              Ok(_) => self.accept_result(seq, self.install(id, t.1))
+            }
+          Err(e) => {
+            self.require_request(seq)?
+            if e.code != "not_retryable" {
+              return Err(Halt::Fail(e))
+            }
+            self.accept_result(seq, self.claim_resume(id, self.intent.registration_id))
+          }
+        }
+      }
+      if r.kind == "install-managed" && !settled(r) {
+        self.problem = "authorization_attention"
+        return Ok(())
+      }
+      if settled(r) {
+        return Ok(())
+      }
+      // (a pending receipt continues with its own command: a claim's, a recovery's, or an enable's)
+      return match r.kind {
+        "registration-claim" => self.accept_result(seq, self.claim_resume(id, self.intent.registration_id))
+        "registration-recover" =>
+          match (a.recovery_descriptor)(ws, self.intent.registration_id) {
+            Ok(d) => self.accept_result(seq, self.recover_cmd(id, d))
+            Err(e) => Err(Halt::Fail(e))
+          }
+        _ => self.accept_result(seq, self.enable(id, self.intent.registration_id))
+      }
+    }
+    None => ()
+  }
+  // (a successful exact read is the only evidence this request was not accepted)
+  if self.intent.registration_id == "" {
+    let auth_id = if self.intent.authorization_request_id != "" { self.intent.authorization_request_id } else { id }
+    let (reg, descriptor) = lift((a.authorize)(auth_id, ws))?
+    // (a late answer for a request no longer current, or for a binding that changed meanwhile, never names a
+    // Registration here)
+    self.require_request(seq)?
+    if self.intent.workspace_id != ws || self.request_id() != id || self.intent.registration_id != "" {
+      return Err(Halt::Superseded)
+    }
+    self.persist({ ..self.intent, registration_id: reg }, current=false)?
+    if descriptor != "" {
+      return self.accept_result(seq, self.install(id, descriptor))
+    }
+    if !explicit {
+      return Err(Halt::Fail(compute_failure("Continue this registration to renew its first claim ticket.")))
+    }
+    return match (a.retry)(ws, reg) {
+      Ok(t) =>
+        match self.require_request(seq) { Err(h) => Err(h); Ok(_) => self.accept_result(seq, self.install(id, t.1)) }
+      Err(e) => Err(Halt::Fail(e))
+    }
+  }
+  let reg = self.intent.registration_id
+  let local = self.adapter_observe(reg)
+  self.require_request(seq)?
+  if local.readability != "readable" || (local.registration != "present" && local.registration != "absent") {
+    return Err(Halt::Fail(compute_failure("The current Registration cannot be read.")))
+  }
+  if local.registration == "present" {
+    if local.device_id != "" && (self.intent.bound_device_id != local.device_id || self.intent.reset_pending_rebind) {
+      self.persist({ ..self.intent, bound_device_id: local.device_id, reset_pending_rebind: false }, current=false)?
+    }
+    lift((a.configure)(ws, reg, true))?
+    self.require_request(seq)?
+    return self.accept_result(seq, self.enable(id, reg))
+  }
+  // (absent here: the cloud's facts decide between a new ticket, a recovery on the same device and a rebind)
+  let remote = lift((a.inspect)(ws, reg))?
+  self.require_request(seq)?
+  if remote.host_bound == Some(false) && remote.status != "removed" {
+    if !explicit {
+      return Err(Halt::Fail(compute_failure("Continue this registration to renew its first claim ticket.")))
+    }
+    return match (a.retry)(ws, reg) {
+      Ok(t) =>
+        match self.require_request(seq) { Err(h) => Err(h); Ok(_) => self.accept_result(seq, self.install(id, t.1)) }
+      Err(e) => Err(Halt::Fail(e))
+    }
+  }
+  if remote.host_bound == Some(true) && local.device_identity == "ready" && remote.device_id != "" && local.device_id == remote.device_id {
+    return match (a.recovery_descriptor)(ws, reg) {
+      Ok(d) => self.accept_result(seq, self.recover_cmd(id, d))
+      Err(e) => Err(Halt::Fail(e))
+    }
+  }
+  let bound = self.intent.bound_device_id
+  let pending_rebind = self.intent.reset_pending_rebind
+  let confirmed = (remote.connected == Some(false) || (reset_confirmed && pending_rebind && (remote.device_id == "" || bound == "" || remote.device_id == bound))) &&
+    local.device_id != "" && local.device_id != remote.device_id && (pending_rebind || (bound != "" && remote.device_id == bound))
+  if !confirmed || !explicit {
+    self.problem = "authorization_attention"
+    return Ok(())
+  }
+  // (this device's data was reset: the old Registration is revoked, then this device is authorized anew)
+  if remote.status != "removed" {
+    match (a.revoke)(ws, reg) {
+      Ok("removed") => ()
+      Ok(s) => return Err(Halt::Fail(compute_failure("Compute node revocation did not complete (" + s + ").")))
+      Err(e) => if e.code != "not_found" { return Err(Halt::Fail(e)) }
+    }
+  }
+  self.require_request(seq)?
+  let auth_id = (self.o.ports.new_id)()
+  self.persist({ ..self.intent, authorization_request_id: auth_id, registration_id: "", reset_pending_rebind: false, bound_device_id: "" }, current=false)?
+  self.require_request(seq)?
+  let (new_reg, descriptor) = lift((a.authorize)(auth_id, ws))?
+  self.require_request(seq)?
+  if self.intent.workspace_id != ws || self.intent.authorization_request_id != auth_id || self.intent.registration_id != "" {
+    return Err(Halt::Superseded)
+  }
+  self.persist({ ..self.intent, registration_id: new_reg }, current=false)?
+  if descriptor != "" { self.accept_result(seq, self.install(id, descriptor)) } else { Ok(()) }
+}
+
+// (index.ts `clearDisconnectedIntent`: the connection is gone; the workspace is no longer bound, so another may be
+// chosen)
+fn ComputeNodeService::clear_disconnected_intent(self : ComputeNodeService, obs : ComputeObservation) -> Result[comma_app::ComputeNodeState, Halt] {
+  self.persist(self.unbound(), fresh=true)?
+  self.clear_request_state()
+  self.host_absent = false
+  self.confirmed_local_reset = false
+  self.remote_status = ""
+  self.remote_host_bound = None
+  self.identity_mismatch = false
+  self.work_activity = "unknown"
+  self.cancel_timer()
+  Ok(self.publish("not_set", obs))
+}
+
+// (the intent with no binding and no request left)
+fn ComputeNodeService::unbound(self : ComputeNodeService) -> ComputeIntent {
+  { ..self.intent, request: None, registration_id: "", workspace_id: "", authorization_request_id: "", bound_device_id: "", reset_pending_rebind: false, deadline_at: 0L }
+}
+
+fn ComputeNodeService::can_auto_continue(self : ComputeNodeService, st : comma_app::ComputeNodeState) -> Bool {
+  if !self.readable || self.read_only || !self.intent.desired_enabled || self.kind() != "configure" || self.confirmed_local_reset {
+    return false
+  }
+  if st.status != "action_required" || st.problem != "continuation_paused" || hard_blocked.contains(st.problem) {
+    return false
+  }
+  match self.receipt { Some(r) => !(r.outcome == "failed" && !r.retryable); None => true }
+}
+
+fn ComputeNodeService::continue_locked(self : ComputeNodeService, explicit : Bool) -> Result[comma_app::ComputeNodeState, Halt] {
+  self.require_mutable()?
+  if self.intent.request.is_none() || self.problem == "request_blocked" {
+    return self.observe(true)
+  }
+  self.persist({ ..self.intent, deadline_at: self.now() + continuation_window_ms })?
+  self.req_gen = self.gen
+  self.backoff = 0
+  // (a request whose receipt succeeded is only observed: it is never run again)
+  if self.succeeded() && (self.kind() == "configure" || self.kind() == "recover") { self.observe(true) } else { self.execute(explicit) }
+}
+
+// (index.ts `configure` and `rebindAfterHostReset`: a removed connection's old binding is let go first; a rebind's
+// mark is set only once every check passed)
+fn ComputeNodeService::bind(self : ComputeNodeService, workspace : String, rebind : Bool) -> Result[comma_app::ComputeNodeState, Halt] {
+  self.require_mutable()?
+  if workspace == "" {
+    return Err(Halt::Refused("Select a workspace before enabling this compute node."))
+  }
+  let base = if self.snapshot.status == "removed" {
+    { ..self.intent, registration_id: "", workspace_id: "", authorization_request_id: "", bound_device_id: "", reset_pending_rebind: false }
+  } else {
+    self.intent
+  }
+  if base.workspace_id != "" && base.workspace_id != workspace {
+    return Err(Halt::Refused("Remove the existing connection before changing workspace."))
+  }
+  if !self.o.eligible {
+    return Err(Halt::Refused("Compute node requires Apple silicon macOS."))
+  }
+  let before = self.seq
+  self.start("configure", { ..base, workspace_id: workspace, desired_enabled: true, reset_pending_rebind: base.reset_pending_rebind || (rebind && base.registration_id != "") })?
+  self.execute(true, fresh=before != self.seq, reset_confirmed=rebind)
+}
+
+///|
+/// Lets `workspace` run work on this Mac (index.ts `configure`). A Mac bound to another workspace is disconnected first.
+pub fn ComputeNodeService::configure(self : ComputeNodeService, workspace : String) -> Result[comma_app::ComputeNodeState, String] {
+  self.run(fn() { self.bind(workspace, false) })
+}
+
+///|
+/// Marks the previous binding reset and enables `workspace` again after a Host reset and reinstall (index.ts
+/// `rebindAfterHostReset`).
+pub fn ComputeNodeService::rebind_after_host_reset(self : ComputeNodeService, workspace : String) -> Result[comma_app::ComputeNodeState, String] {
+  self.run(fn() { self.bind(workspace, true) })
+}
+
+///|
+/// Recovers the confirmed binding's Registration (index.ts `reauthorize`).
+pub fn ComputeNodeService::reauthorize(self : ComputeNodeService, expected : comma_app::ComputeExpectedBinding) -> Result[comma_app::ComputeNodeState, String] {
+  self.run(fn() {
+    self.require_mutable()?
+    self.require_binding(Some(expected))?
+    self.start("recover", self.intent)?
+    self.execute(true)
+  })
+}
+
+///|
+/// Continues exactly the saved request (index.ts `continue`): a failed disconnect never becomes an enable.
+pub fn ComputeNodeService::resume(self : ComputeNodeService) -> Result[comma_app::ComputeNodeState, String] {
+  self.run(fn() { self.continue_locked(true) })
+}
+
+///|
+/// Stops taking work (index.ts `drain`) for the binding the person confirmed.
+pub fn ComputeNodeService::drain(self : ComputeNodeService, expected : Option[comma_app::ComputeExpectedBinding]) -> Result[comma_app::ComputeNodeState, String] {
+  self.stop_as("drain", expected)
+}
+
+///|
+/// Disconnects this Mac (index.ts `remove`) for the binding the person confirmed.
+pub fn ComputeNodeService::remove(self : ComputeNodeService, expected : Option[comma_app::ComputeExpectedBinding]) -> Result[comma_app::ComputeNodeState, String] {
+  self.stop_as("remove", expected)
+}
+
+fn ComputeNodeService::stop_as(self : ComputeNodeService, kind : String, expected : Option[comma_app::ComputeExpectedBinding]) -> Result[comma_app::ComputeNodeState, String] {
+  self.run(fn() {
+    self.require_mutable()?
+    self.require_binding(expected)?
+    self.start(kind, { ..self.intent, desired_enabled: false })?
+    self.execute(true)
+  })
+}
+
+///|
+/// Recovers a Registration the person chose (index.ts `recoverBinding`).
+pub fn ComputeNodeService::recover_binding(self : ComputeNodeService, b : ComputeRecoveredBinding) -> Result[comma_app::ComputeNodeState, String] {
+  self.run(fn() {
+    self.require_mutable()?
+    if self.intent.registration_id != "" && self.intent.registration_id != b.id {
+      return Err(Halt::Refused("Remove the current connection before selecting another Registration."))
+    }
+    self.start("recover", { ..self.intent, registration_id: b.id, workspace_id: b.owner_id, desired_enabled: b.status != "stopped" })?
+    self.execute(true)
+  })
+}
+
+///|
+/// Repairs the Host (index.ts `repair`) for the binding the person confirmed.
+pub fn ComputeNodeService::repair(self : ComputeNodeService, expected : Option[comma_app::ComputeExpectedBinding]) -> Result[comma_app::ComputeNodeState, String] {
+  self.run(fn() {
+    self.require_mutable()?
+    self.require_binding(expected)?
+    self.start("repair", self.intent)?
+    self.execute(true)
+  })
+}
+
+///|
+/// Reads everything again (index.ts `refresh`).
+pub fn ComputeNodeService::refresh(self : ComputeNodeService) -> Result[comma_app::ComputeNodeState, String] {
+  self.run(fn() { self.observe(self.succeeded()) })
+}
+
+// (a reset Host's binding: due for a rebind, and a configure in flight replaced by a new request)
+// (the intent it leaves, whether that changes anything, and whether it is a new request; held only once written)
+fn ComputeNodeService::mark_reset(self : ComputeNodeService) -> (ComputeIntent, Bool, Bool) {
+  let kind = self.kind()
+  let fresh = self.intent.desired_enabled && kind != "remove" && kind != "drain"
+  let next = if fresh {
+    { ..self.intent, reset_pending_rebind: true, request: Some(((self.o.ports.new_id)(), "configure")), deadline_at: 0L }
+  } else {
+    { ..self.intent, reset_pending_rebind: true }
+  }
+  (next, fresh || !self.intent.reset_pending_rebind, fresh)
+}
+
+fn ComputeNodeService::apply_reset(self : ComputeNodeService, current : Bool) -> Result[Unit, Halt] {
+  let (next, changed, fresh) = self.mark_reset()
+  if !changed {
+    return Ok(())
+  }
+  self.persist(next, current~, fresh~)?
+  if fresh {
+    self.req_gen = self.gen
+    self.cancel_timer()
+    self.clear_request_state()
+  }
+  Ok(())
+}
+
+///|
+/// Host maintenance reset this Mac's data (index.ts `hostDataReset`): the binding is due for a rebind, and a configure
+/// in flight gives way to a new request, so its old receipt can never settle the new one.
+pub fn ComputeNodeService::host_data_reset(self : ComputeNodeService) -> Result[comma_app::ComputeNodeState, String] {
+  self.run(fn() {
+    if self.readable && !self.read_only && self.intent.registration_id != "" {
+      self.apply_reset(true)?
+    }
+    self.observe(self.succeeded())
+  })
+}
+
+///|
+/// Marks a loaded account's saved binding for a rebind after a shared Host data reset (index.ts `markHostDataReset`),
+/// without reading anything.
+pub fn ComputeNodeService::mark_host_data_reset(self : ComputeNodeService) -> Result[Unit, String] {
+  if self.readable && !self.read_only && self.intent.registration_id != "" {
+    match self.apply_reset(false) { Err(h) => return Err(halt_words(h)); Ok(_) => () }
+  }
+  Ok(())
+}
+
+///|
+/// The Host was reinstalled (index.ts `hostReinstalled`): a binding due for a rebind, or a configure never authorized,
+/// starts again; a paused configure continues.
+pub fn ComputeNodeService::host_reinstalled(self : ComputeNodeService) -> Result[comma_app::ComputeNodeState, String] {
+  self.run(fn() {
+    let st = self.observe(self.succeeded())?
+    // (a Host notification never takes over another session's request: it is continued, or started again, only under
+    // the session it belongs to)
+    if self.intent.request.is_some() && self.req_gen != self.gen {
+      return Ok(st)
+    }
+    if self.readable && !self.read_only && self.intent.desired_enabled && self.intent.workspace_id != "" && (self.intent.reset_pending_rebind || (self.intent.registration_id == "" && self.kind() == "configure")) {
+      let before = self.seq
+      self.start("configure", self.intent)?
+      return self.execute(true, fresh=before != self.seq, reset_confirmed=true)
+    }
+    if self.can_auto_continue(st) { self.continue_locked(false) } else { Ok(st) }
+  })
+}
+
+///|
+/// The person uninstalled the Host (index.ts `hostUninstalled`). With its data reset, the Registration is revoked: once
+/// the cloud confirms, the binding is let go (a desired one starts a new authorization); otherwise it waits for a
+/// rebind.
+pub fn ComputeNodeService::host_uninstalled(self : ComputeNodeService, reset : Bool) -> Result[comma_app::ComputeNodeState, String] {
+  if !reset {
+    return self.refresh()
+  }
+  self.run(fn() {
+    if self.readable && !self.read_only && self.intent.registration_id != "" && self.intent.workspace_id != "" {
+      let revoked = match (self.o.authority.revoke)(self.intent.workspace_id, self.intent.registration_id) {
+        Ok(st) => st == "removed"
+        Err(e) => e.code == "not_found"
+      }
+      self.require_authority()?
+      if revoked {
+        let cleared = { ..self.intent, registration_id: "", reset_pending_rebind: false, bound_device_id: "", deadline_at: 0L }
+        let next = if self.intent.desired_enabled && self.intent.workspace_id != "" {
+          let id = (self.o.ports.new_id)()
+          { ..cleared, authorization_request_id: id, request: Some((id, "configure")) }
+        } else {
+          { ..cleared, workspace_id: "", authorization_request_id: "", request: None }
+        }
+        self.persist(next, fresh=true)?
+        self.req_gen = self.gen
+        self.clear_request_state()
+      } else {
+        self.apply_reset(true)?
+      }
+    }
+    self.observe(self.succeeded())
+  })
+}
+
+///|
+/// When the service wants to be woken next (0: not at all): a request it keeps going by itself.
+pub fn ComputeNodeService::due_at(self : ComputeNodeService) -> Int64 {
+  match self.timer { Some(t) => t.0; None => 0L }
+}
+
+///|
+/// The network came back: a request waiting to try again tries now (index.ts `networkRecovered`).
+pub fn ComputeNodeService::network_recovered(self : ComputeNodeService) -> Unit {
+  match self.timer { Some(t) => self.timer = Some((self.now(), t.1, t.2, t.3)); None => () }
+}
+
+///|
+/// Wakes the service once its due time has come (index.ts `schedule`'s timer): the same request continues, a
+/// succeeded one is only observed. Another request's timer, or one set under another session, does nothing; an intent
+/// this Comma may not change, or a request past its continuation's end, is only observed: nothing is run for it.
+pub fn ComputeNodeService::wake(self : ComputeNodeService) -> Result[comma_app::ComputeNodeState, String] {
+  let (due, seq, observe_only, gen) = match self.timer { Some(t) => t; None => return Ok(self.snapshot) }
+  if self.now() < due {
+    return Ok(self.snapshot)
+  }
+  self.timer = None
+  let session = match self.o.generation { Some(g) => g(); None => "" }
+  if seq != self.seq || gen != session {
+    return Ok(self.snapshot)
+  }
+  let may_run = self.readable && !self.read_only && self.intent.deadline_at > 0L && self.now() < self.intent.deadline_at
+  if !may_run {
+    // (past its continuation's end, or not this Comma's to change: what is shown is read again, and nothing is
+    // written; a refresh the person asks for settles it)
+    self.quiet = true
+    let r = self.run(fn() { self.observe(true) })
+    self.quiet = false
+    return r
+  }
+  self.run(fn() { if self.succeeded() || observe_only { self.observe(true) } else { self.execute(false, auto=true) } })
+}
+
+// (only a request this Comma may change, still within its continuation, is ever kept going, and only under the session
+// it was started or continued under: a read under another session never takes it over)
+fn ComputeNodeService::schedule(self : ComputeNodeService, ms : Int64, observe_only : Bool) -> Unit {
+  if !self.readable || self.read_only || self.quiet || self.req_gen != self.gen || self.intent.deadline_at == 0L || self.now() >= self.intent.deadline_at {
+    self.timer = None
+    return
+  }
+  self.timer = Some((self.now() + ms, self.seq, observe_only, self.gen))
+}
+
+// (index.ts `observe`: the helper, the current request's receipt and the cloud read, and the node's state published)
+fn ComputeNodeService::observe(self : ComputeNodeService, observe_only : Bool) -> Result[comma_app::ComputeNodeState, Halt] {
+  self.require_authority()?
+  if self.problem == "continuation_paused" {
+    self.problem = ""
+  }
+  let mut obs = self.adapter_observe(self.intent.registration_id)
+  self.receipt_unreadable = false
+  // (no helper and no Host: nothing local can be read until a reinstall; the saved intent stays as it is)
+  self.host_absent = obs.reason == "helper_missing" && (self.intent.registration_id != "" || self.intent.request.is_some()) &&
+    (match self.o.host_installation { Some(h) => h() == "not_installed"; None => false })
+  if self.host_absent {
+    obs = { ..obs, connector: "absent", host: "absent", readability: "readable" }
+  }
+  let seq = self.seq
+  if self.intent.request.is_some() && !self.host_absent && !self.unsubmitted_preparation_failed() {
+    match self.read_request_receipt(seq) {
+      Ok(_) => ()
+      Err(Halt::Fail(e)) => {
+        self.receipt = None
+        if request_blocked(e, self.request_id()) { self.problem = "request_blocked" } else { self.receipt_unreadable = true }
+      }
+      Err(Halt::Superseded) => return Ok(self.snapshot)
+      Err(h) => return Err(h)
+    }
+  }
+  self.remote_status = ""
+  if self.kind() == "configure" {
+    match self.receipt {
+      Some(r) if r.kind == "install-managed" && !settled(r) => self.problem = "authorization_attention"
+      _ => ()
+    }
+  }
+  if obs.readability == "readable" && obs.registration == "present" && obs.device_id != "" && self.readable && !self.read_only && !self.quiet && (self.intent.bound_device_id != obs.device_id || self.intent.reset_pending_rebind) {
+    self.persist({ ..self.intent, bound_device_id: obs.device_id, reset_pending_rebind: false })?
+  }
+  self.remote_host_bound = None
+  self.identity_mismatch = false
+  let mut remote_device = ""
+  let mut remote_connected : Option[Bool] = None
+  if self.intent.registration_id != "" && self.intent.workspace_id != "" {
+    let got = (self.o.authority.inspect)(self.intent.workspace_id, self.intent.registration_id)
+    self.require_authority()?
+    match got {
+      Ok(r) => {
+        self.remote_status = r.status
+        self.remote_host_bound = r.host_bound
+        remote_device = r.device_id
+        remote_connected = r.connected
+        self.work_activity = if r.work_activity == "" { "unknown" } else { r.work_activity }
+        if (r.error_code == "authorization_expired" || r.error_code == "credential_missing") && self.problem != "request_blocked" {
+          self.problem = "authorization_attention"
+        }
+        obs = { ..obs, salix: if r.status == "ready" { "ready" } else if r.status == "removed" { "revoked" } else if r.status == "action_required" { "degraded" } else { "enrolling" } }
+      }
+      Err(e) => {
+        obs = { ..obs, salix: "degraded" }
+        if e.code == "not_found" && self.problem != "request_blocked" {
+          self.problem = "authorization_attention"
+        }
+      }
+    }
+  }
+  self.identity_mismatch = obs.device_id != "" && remote_device != "" && obs.device_id != remote_device
+  let bound = self.intent.bound_device_id
+  let confirmed_reset = self.problem != "request_blocked" && self.intent.desired_enabled && self.intent.registration_id != "" &&
+    obs.readability == "readable" && obs.registration == "absent" && remote_connected == Some(false) && obs.device_id != "" &&
+    obs.device_id != remote_device && (self.intent.reset_pending_rebind || (bound != "" && remote_device == bound))
+  self.confirmed_local_reset = confirmed_reset
+  if confirmed_reset && self.intent.request.is_none() && self.readable && !self.read_only && !self.quiet {
+    self.persist({ ..self.intent, request: Some(((self.o.ports.new_id)(), "configure")) }, fresh=true)?
+  }
+  let kind = self.kind()
+  if self.problem != "request_blocked" && self.intent.desired_enabled && self.intent.registration_id != "" && obs.readability == "readable" && obs.registration == "absent" && (self.remote_host_bound == Some(true) || self.remote_status == "ready" || self.succeeded()) {
+    let can_auto_recover = self.remote_host_bound == Some(true) && obs.device_identity == "ready" && remote_device != "" && obs.device_id == remote_device &&
+      !observe_only && kind == "configure" && self.receipt.is_none() && self.intent.deadline_at > 0L && self.now() < self.intent.deadline_at
+    if !can_auto_recover && !confirmed_reset {
+      self.problem = "authorization_attention"
+    }
+  }
+  let mut canceled_before_acceptance = false
+  if self.remote_status == "removed" && self.remote_host_bound == Some(false) && (kind == "remove" || kind == "drain") && obs.readability == "readable" && obs.registration == "absent" && self.intent.authorization_request_id != "" {
+    // (an unreadable original request is never taken for an absent one; an answer that comes back after another call
+    // replaced the request, the session or the binding says nothing of the new one)
+    let (seq_now, auth, reg) = (self.seq, self.intent.authorization_request_id, self.intent.registration_id)
+    let read = self.adapter_receipt(auth, reg)
+    if self.seq != seq_now || self.intent.authorization_request_id != auth || self.intent.registration_id != reg {
+      return Ok(self.snapshot)
+    }
+    self.require_authority()?
+    canceled_before_acceptance = match read { Ok(None) => true; _ => false }
+  }
+  let outcome = match self.receipt { Some(r) => r.outcome; None => "" }
+  let mut status = if !self.readable || self.receipt_unreadable || obs.readability == "unreadable" {
+    "action_required"
+  } else if self.problem == "request_blocked" {
+    "action_required"
+  } else if obs.registration_state == "revoked" && kind != "remove" {
+    self.problem = "registration_revoked"
+    "action_required"
+  } else if kind == "configure" && self.remote_status == "stopped" && settled_opt(self.receipt) {
+    "stopped"
+  } else if canceled_before_acceptance {
+    "removed"
+  } else if kind == "remove" && self.remote_status == "removed" && outcome == "succeeded" {
+    "removed"
+  } else if kind == "drain" && self.remote_status == "stopped" && outcome == "succeeded" {
+    "stopped"
+  } else if self.remote_status == "removed" && kind != "remove" {
+    self.problem = "registration_revoked"
+    "action_required"
+  } else if outcome == "failed" || (kind == "configure" && outcome == "superseded") || self.problem != "" {
+    "action_required"
+  } else if !self.intent.desired_enabled {
+    if self.intent.registration_id != "" { "stopped" } else { "not_set" }
+  } else if self.remote_status == "ready" && obs.host == "ready" && obs.connector == "ready" {
+    "ready"
+  } else {
+    "processing"
+  }
+  if self.host_absent {
+    status = "action_required"
+  }
+  if status == "processing" && kind != "" && (confirmed_reset || self.intent.deadline_at == 0L || self.now() >= self.intent.deadline_at) {
+    status = "action_required"
+    self.problem = "continuation_paused"
+  }
+  if self.problem == "request_blocked" && self.intent.deadline_at > 0L && self.readable && !self.read_only && !self.quiet {
+    self.persist({ ..self.intent, deadline_at: 0L })?
+  }
+  if status == "removed" && self.readable && !self.read_only && !self.quiet && (self.intent.request.is_some() || self.intent.workspace_id != "") {
+    // (#6869: a finished disconnect lets go of the workspace, once written: the page offers Enable again, and a
+    // relaunch that no longer finds the receipt is not held to the old binding)
+    self.persist(self.unbound(), fresh=true)?
+    self.clear_request_state()
+    self.remote_host_bound = None
+    self.identity_mismatch = false
+  }
+  if status == "ready" || status == "removed" || status == "stopped" {
+    self.cancel_timer()
+    if self.intent.deadline_at > 0L && self.readable && !self.read_only && !self.quiet {
+      self.persist({ ..self.intent, deadline_at: 0L })?
+    }
+  } else {
+    let keep_going = match self.receipt {
+      None => true
+      Some(r) => r.outcome == "pending" || (r.outcome == "failed" && r.retryable)
+    }
+    let managed = match self.receipt { Some(r) => r.kind == "install-managed"; None => false }
+    if !self.host_absent && !confirmed_reset && self.problem != "request_blocked" && kind != "" && self.intent.deadline_at > 0L && self.now() < self.intent.deadline_at && !managed &&
+      ((status == "processing" && (observe_only || outcome == "succeeded")) || (!observe_only && keep_going)) {
+      let step = if self.backoff < 5 { self.backoff } else { 5 }
+      self.backoff += 1
+      let ms = 1000L * (1L << step)
+      self.schedule(if ms < 30000L { ms } else { 30000L }, observe_only || outcome == "succeeded")
+    } else {
+      self.cancel_timer()
+    }
+  }
+  Ok(self.publish(status, obs))
+}
+
+// (index.ts `publish`: the one action that helps and the problem to say)
+fn ComputeNodeService::publish(self : ComputeNodeService, status : String, obs : ComputeObservation) -> comma_app::ComputeNodeState {
+  let kind = self.kind()
+  let r = self.receipt
+  let blocked = !self.readable || self.read_only || self.receipt_unreadable
+  let uninstalled = self.host_absent && self.problem != "removal_failed"
+  let mut action = if status == "action_required" && self.receipt_unreadable {
+    if self.readable && !self.read_only && kind == "configure" { "continue" } else { "check_status" }
+  } else {
+    ""
+  }
+  if self.readable && !self.read_only && status == "action_required" && (obs.contract == "too_old" || uninstalled) {
+    action = "update_host"
+  } else if !blocked && status == "action_required" {
+    action = match self.problem {
+      "request_blocked" => if self.intent.registration_id != "" { "remove" } else { "check_status" }
+      "registration_revoked" => "remove"
+      "host_uninstalled" => "update_host"
+      "authorization_attention" => if self.identity_mismatch { "remove" } else { "recover" }
+      p =>
+        if (p == "continuation_paused" && kind != "") || (kind == "configure" && rejected_claim_ticket(r)) {
+          "continue"
+        } else {
+          match r {
+            Some(x) if (x.outcome == "failed" && !x.retryable) || (kind == "configure" && settled(x)) => "check_status"
+            _ => "continue"
+          }
+        }
+    }
+  }
+  let failed = match r { Some(x) => x.outcome == "failed"; None => false }
+  let problem = if !self.readable {
+    "intent_unreadable"
+  } else if uninstalled {
+    "host_uninstalled"
+  } else if self.receipt_unreadable {
+    "operation_unknown"
+  } else if self.problem != "" {
+    self.problem
+  } else if failed {
+    if kind == "remove" { "removal_failed" } else if kind == "drain" { "stop_failed" } else { "setup_failed" }
+  } else {
+    ""
+  }
+  self.snapshot = comma_app::ComputeNodeState::{
+    revision: self.snapshot.revision + 1, status, eligible: self.o.eligible, problem, problem_detail: self.detail,
+    primary_action: action, request_kind: kind,
+    deadline_at: if status == "processing" && self.intent.deadline_at > 0L { self.intent.deadline_at } else { 0L },
+    binding_workspace_id: self.intent.workspace_id, binding_registration_id: self.intent.registration_id,
+    binding_revision: self.intent.revision, confirmation_id: self.gen, observed_at: self.now(),
+    facets: facets(status, obs, self.work_activity), disk_required_bytes: 0L,
+  }
+  self.snapshot
+}

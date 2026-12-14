@@ -437,8 +437,68 @@ pub struct BillingSummary {
   pub team_pool_status : String
   pub team_pool_remaining : Option[Int64]
   pub team_member_remaining : Option[Int64]
+  // The organization's pool as a member's Usage & billing shows it (None: no `team_pool`).
+  pub team_pool : Option[TeamPool]
   pub subscription : Option[BillingSubscription]
   pub grants : Array[BillingGrant]
+}
+
+///|
+/// A Team Workspace's pool as the billing summary says it (`billingTeamPoolSchema`; each credits field is None when
+/// absent, null or not credits (`.catch(null)`)): the organization's name, the seats bought (None unknown), the pool's
+/// total, used, remaining and prepaid credits, whether Comma for Teams is billed apart from it (None not said), the
+/// member's cap, used and remaining credits, and the period it counts in (ISO, "" not said).
+#derive(Eq)
+pub struct TeamPool {
+  pub org_name : String
+  pub purchased_seats : Option[Int64]
+  pub pool_total : Option[Int64]
+  pub pool_used : Option[Int64]
+  pub pool_remaining : Option[Int64]
+  pub pool_prepaid : Option[Int64]
+  pub cft_billed_separately : Option[Bool]
+  pub member_cap : Option[Int64]
+  pub member_used : Option[Int64]
+  pub member_remaining : Option[Int64]
+  pub period_start : String
+  pub period_end : String
+}
+
+// (`nullableSafeCreditsIntSchema`: what is not credits is null)
+fn credits_or_none(v : json::Json, key : String, path : String) -> Option[Int64] {
+  match credits(v, key, path) {
+    Ok(c) => c
+    Err(_) => None
+  }
+}
+
+fn decode_team_pool(tp : json::Json, path : String) -> TeamPool {
+  let text = fn(key : String) -> String {
+    match tp.get(key) {
+      Some(json::Json::Str(s)) => s
+      _ => ""
+    }
+  }
+  TeamPool::{
+    org_name: text("org_name"),
+    purchased_seats: match tp.get("purchased_seats") {
+      Some(json::Json::Int(n)) if n >= 0L => Some(n)
+      _ => None
+    },
+    pool_total: credits_or_none(tp, "pool_total_credits", path),
+    pool_used: credits_or_none(tp, "pool_used_credits", path),
+    pool_remaining: credits_or_none(tp, "pool_remaining_credits", path),
+    pool_prepaid: credits_or_none(tp, "pool_prepaid_credits", path),
+    cft_billed_separately: match tp.get("cft_billed_separately") {
+      Some(json::Json::Bool(b)) => Some(b)
+      _ => None
+    },
+    member_cap: credits_or_none(tp, "member_cap_credits", path),
+    member_used: credits_or_none(tp, "member_used_credits", path),
+    member_remaining: credits_or_none(tp, "member_remaining_credits", path),
+    period_start: text("period_start"),
+    period_end: text("period_end"),
+  }
 }
 
 pub fn decode_billing_summary(v : json::Json, path : String) -> Result[BillingSummary, DecodeError] {
@@ -536,6 +596,14 @@ pub fn decode_billing_summary(v : json::Json, path : String) -> Result[BillingSu
     team_pool_status,
     team_pool_remaining,
     team_member_remaining,
+    team_pool: match v.get("team_pool") {
+      Some(tp) =>
+        match tp {
+          json::Json::Object(_) => Some(decode_team_pool(tp, path + ".team_pool"))
+          _ => None
+        }
+      None => None
+    },
     subscription,
     grants,
   })
@@ -845,6 +913,8 @@ pub struct LabelCatalog {
   // The proposals that ask for a decision or attention (LabelProposalList.tsx): pending ones, and approved creations
   // not yet applied to their Task.
   pub proposals : Array[LabelProposal]
+  // The proposals a chat shows under the reply that filed them: every one not rejected that names its chat.
+  pub chat_proposals : Array[LabelProposal]
 }
 
 ///|
@@ -865,6 +935,14 @@ pub struct LabelProposal {
   pub status : String
   pub application_status : String
   pub application_error : String
+  // Each named label's colour, as `labels` ("" none); an update's colour (`payload.color`); the labels an `apply`
+  // puts on its Task (`payload.label_ids`); the chat the Router was answering when it proposed it ("" none) and when
+  // it did (Unix s or ms, as the server said it).
+  pub label_colors : Array[String]
+  pub color : String
+  pub label_ids : Array[String]
+  pub source_conversation_id : String
+  pub created_at : Option[Double]
 }
 
 fn decode_label_proposal(v : json::Json, path : String) -> Result[LabelProposal, DecodeError] {
@@ -879,16 +957,33 @@ fn decode_label_proposal(v : json::Json, path : String) -> Result[LabelProposal,
   }
   let pp = path + ".payload"
   let labels : Array[(String, String)] = []
+  let label_colors : Array[String] = []
   match opt_array(payload, "labels", pp)? {
     Some(xs) => {
       for i, l in xs {
         let lp = pp + ".labels[" + i.to_string() + "]"
         let _ = obj_of(l, lp)?
         labels.push((req_str(l, "name", lp)?, nullish_str(l, "description", lp)?.unwrap_or("")))
+        label_colors.push(l.get_str("color").unwrap_or(""))
       }
     }
     // (taskLabelProposal.ts: a proposal saved before batches names one label in the payload itself)
-    None => labels.push((payload.get_str("name").unwrap_or(""), payload.get_str("description").unwrap_or("")))
+    None => {
+      labels.push((payload.get_str("name").unwrap_or(""), payload.get_str("description").unwrap_or("")))
+      label_colors.push(payload.get_str("color").unwrap_or(""))
+    }
+  }
+  let label_ids : Array[String] = []
+  match payload.get("label_ids") {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        match x {
+          json::Json::Str(id) => label_ids.push(id)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
   }
   Ok(LabelProposal::{
     id: req_str(v, "id", path)?,
@@ -902,6 +997,11 @@ fn decode_label_proposal(v : json::Json, path : String) -> Result[LabelProposal,
     status: req_enum(v, "status", path, ["pending", "approved", "rejected"])?,
     application_status: nullish_str(v, "application_status", path)?.unwrap_or(""),
     application_error: nullish_str(v, "application_error", path)?.unwrap_or(""),
+    label_colors,
+    color: payload.get_str("color").unwrap_or(""),
+    label_ids,
+    source_conversation_id: nullish_str(v, "source_conversation_id", path)?.unwrap_or(""),
+    created_at: nullish_num(v, "created_at", path)?,
   })
 }
 
@@ -912,8 +1012,20 @@ pub fn label_proposal_resolve_path(group : String, proposal : String) -> String 
   labels_path(group) + "/proposals/" + enc(proposal) + "/resolve"
 }
 
-pub fn label_proposal_resolve_body(approve : Bool) -> json::Json {
-  jobj([("decision", jstr(if approve { "approve" } else { "reject" }))])
+pub fn label_proposal_resolve_body(approve : Bool, auto_approve~ : Bool = false) -> json::Json {
+  let pairs = [("decision", jstr(if approve { "approve" } else { "reject" }))]
+  // (labels.ts: `autoApprove` also approves the later ones without asking; said only with an approval)
+  if approve && auto_approve {
+    pairs.push(("auto_approve", json::Json::Bool(true)))
+  }
+  jobj(pairs)
+}
+
+///|
+/// Whether Settings › Labels lists `p` (useTaskLabelsCategory.tsx `pendingProposals`): pending, or approved and still
+/// waiting on its Task.
+pub fn label_proposal_asks(p : LabelProposal) -> Bool {
+  p.status == "pending" || (p.status == "approved" && (p.application_status == "pending" || p.application_status == "conflict"))
 }
 
 pub fn decode_label_catalog(v : json::Json, path : String) -> Result[LabelCatalog, DecodeError] {
@@ -936,6 +1048,7 @@ pub fn decode_label_catalog(v : json::Json, path : String) -> Result[LabelCatalo
   }
   let mut pending = 0
   let proposals : Array[LabelProposal] = []
+  let chat_proposals : Array[LabelProposal] = []
   for i, x in opt_array(v, "proposals", path)?.unwrap_or([]) {
     if x.get_str("status") == Some("pending") {
       pending += 1
@@ -943,10 +1056,16 @@ pub fn decode_label_catalog(v : json::Json, path : String) -> Result[LabelCatalo
     // (useTaskLabelsCategory.tsx `pendingProposals`: pending ones, and approved ones still waiting on their Task; one
     // the client cannot read is only counted)
     match decode_label_proposal(x, path + ".proposals[" + i.to_string() + "]") {
-      Ok(pr) =>
-        if pr.status == "pending" || (pr.status == "approved" && (pr.application_status == "pending" || pr.application_status == "conflict")) {
+      Ok(pr) => {
+        if label_proposal_asks(pr) {
           proposals.push(pr)
         }
+        // (the chat it came from shows its receipt too, every one not rejected: ChatLabelProposals.tsx
+        // `conversationLabelProposals`)
+        if pr.status != "rejected" && pr.source_conversation_id != "" {
+          chat_proposals.push(pr)
+        }
+      }
       Err(_) => ()
     }
   }
@@ -957,6 +1076,7 @@ pub fn decode_label_catalog(v : json::Json, path : String) -> Result[LabelCatalo
     pending,
     updated_at: opt_num(v, "updated_at", path)?,
     proposals,
+    chat_proposals,
   })
 }
 
@@ -2068,6 +2188,7 @@ pub struct PersonCollab {
   pub host : Option[RequestPerson]
   pub members : Array[(RequestPerson, String)]
   pub invited_at : Option[Double]
+  pub task_status : Option[String]
 }
 
 ///|
@@ -2126,6 +2247,7 @@ pub fn decode_person_collabs(v : json::Json, path : String) -> Result[Array[Pers
       host: opt_person(r, "host", p)?,
       members,
       invited_at: nullish_num(r, "invited_at", p)?,
+      task_status: nullish_str(r, "task_status", p)?,
     })
   }
   Ok(out)
@@ -2288,6 +2410,53 @@ pub struct ModelProfile {
   pub plan : String
   pub observed_at : String
   pub windows : Array[QuotaWindow]
+  // A ChatGPT plan going on with its credits once its quota runs out (`use_credits`).
+  pub use_credits : Bool
+  // connection.endpoint ("" none): a TokenDance profile's is TokenDance's gateway.
+  pub endpoint : String
+  // quota.credits: (has_credits, unlimited, balance ("" none)).
+  pub credits : Option[(Bool, Bool, String)]
+  // quota.resets: each kind of reset the plan holds (`.catch`: a shape this client does not know reads as none).
+  pub resets : Array[QuotaResetOffer]
+  // quota.reset_credits.available_count (None unknown).
+  pub reset_credits : Option[Int]
+  // reset_attempt: (request_id, outcome); `pending` a reset whose outcome is not known yet.
+  pub reset_attempt : Option[(String, String)]
+}
+
+// One kind of reset a plan holds (`modelProfileSchema.quota.resets`): its kind (session, weekly, model, full or credit),
+// the model a model reset is of ("" none), how many are left, when each expires and whether one may be used now.
+#derive(Eq)
+pub struct QuotaResetOffer {
+  pub kind : String
+  pub model : String
+  pub left : Int
+  pub expiries : Array[String]
+  pub usable : Bool
+}
+
+pub let QUOTA_RESET_KINDS : Array[String] = ["session", "weekly", "model", "full", "credit"]
+
+// (quota.resets, read as zod's `.catch(undefined)`: one entry this client cannot read drops the list)
+fn decode_quota_resets(q : json::Json) -> Array[QuotaResetOffer] {
+  let out : Array[QuotaResetOffer] = []
+  match q.get("resets") {
+    Some(json::Json::Array(rs)) => {
+      if rs.length() > 10 {
+        return []
+      }
+      for r in rs {
+        let kind = match r.get_str("kind") { Some(k) if QUOTA_RESET_KINDS.contains(k) => k; _ => return [] }
+        let left = match opt_int(r, "left", "") { Ok(Some(n)) if n >= 0L => n.to_int(); _ => return [] }
+        let usable = match r.get("usable") { Some(json::Json::Bool(b)) => b; _ => return [] }
+        let expiries = match opt_str_array(r, "expiries", "") { Ok(e) => e.unwrap_or([]); Err(_) => return [] }
+        let model = match r.get("model") { Some(json::Json::Str(m)) => m; None | Some(json::Json::Null) => ""; _ => return [] }
+        out.push(QuotaResetOffer::{ kind, model, left, expiries, usable })
+      }
+    }
+    _ => ()
+  }
+  out
 }
 
 pub fn decode_model_profile(v : json::Json, path : String) -> Result[ModelProfile, DecodeError] {
@@ -2324,6 +2493,34 @@ pub fn decode_model_profile(v : json::Json, path : String) -> Result[ModelProfil
     plan: match quota { Some(q) => q.get_str("plan_type").unwrap_or(""); None => "" },
     observed_at: match quota { Some(q) => q.get_str("observed_at").unwrap_or(""); None => "" },
     windows,
+    use_credits: opt_bool(v, "use_credits", path)?.unwrap_or(false),
+    endpoint: match v.get("connection") { Some(c) => c.get_str("endpoint").unwrap_or(""); None => "" },
+    credits: match quota {
+      Some(q) =>
+        match q.get("credits") {
+          Some(c) if c is json::Json::Object(_) => {
+            let cp = path + ".quota.credits"
+            Some((req_bool(c, "has_credits", cp)?, req_bool(c, "unlimited", cp)?, nullish_str(c, "balance", cp)?.unwrap_or("")))
+          }
+          _ => None
+        }
+      None => None
+    },
+    resets: match quota { Some(q) => decode_quota_resets(q); None => [] },
+    reset_credits: match quota {
+      Some(q) =>
+        match q.get("reset_credits") {
+          Some(rc) if rc is json::Json::Object(_) => match opt_int(rc, "available_count", path + ".quota.reset_credits")? { Some(n) => Some(n.to_int()); None => None }
+          _ => None
+        }
+      None => None
+    },
+    reset_attempt: match v.get("reset_attempt") {
+      Some(a) if a is json::Json::Object(_) => {
+        Some((req_str(a, "request_id", path + ".reset_attempt")?, req_str(a, "outcome", path + ".reset_attempt")?))
+      }
+      _ => None
+    },
   })
 }
 
@@ -2386,6 +2583,17 @@ pub struct ModelCatalog {
   pub names : Array[(String, String)]
   pub vendors : Array[(String, String)]
   pub endpoint_required : Array[String]
+  // Each source (`modelCatalogSchema.sources`): its id, kind (api_key | subscription), whether its `base_url` is null
+  // (an endpoint of the reader's own) and the protocols it speaks.
+  pub sources : Array[CatalogSource]
+}
+
+#derive(Eq)
+pub struct CatalogSource {
+  pub id : String
+  pub kind : String
+  pub base_url_null : Bool
+  pub protocols : Array[String]
 }
 
 pub fn decode_model_catalog(v : json::Json, path : String) -> Result[ModelCatalog, DecodeError] {
@@ -2393,10 +2601,17 @@ pub fn decode_model_catalog(v : json::Json, path : String) -> Result[ModelCatalo
   let required : Array[String] = []
   let names : Array[(String, String)] = []
   let vendors : Array[(String, String)] = []
+  let sources : Array[CatalogSource] = []
   match v.get("sources") {
     Some(json::Json::Object(o)) => {
       for e in o.entries() {
         names.push((e.0, req_str(e.1, "name", path + ".sources." + e.0)?))
+        sources.push(CatalogSource::{
+          id: e.0,
+          kind: e.1.get_str("kind").unwrap_or("api_key"),
+          base_url_null: match e.1.get("base_url") { Some(json::Json::Null) => true; _ => false },
+          protocols: match opt_str_array(e.1, "protocols", path + ".sources." + e.0) { Ok(ps) => ps.unwrap_or([]); Err(_) => [] },
+        })
         match e.1.get_str("vendor") {
           Some(vendor) => vendors.push((e.0, vendor))
           None => ()
@@ -2435,7 +2650,7 @@ pub fn decode_model_catalog(v : json::Json, path : String) -> Result[ModelCatalo
     let listed = m.get_bool("listed").unwrap_or(true)
     models.push(CatalogModel::{ id: req_str(m, "id", mp)?, name: req_str(m, "name", mp)?, family: opt_str(m, "family", mp)?.unwrap_or(""), vendor: req_str(m, "vendor", mp)?, listed, efforts: opt_str_array(m, "efforts", mp)?.unwrap_or([]), in_catalog: true, routes, listed_routes })
   }
-  Ok(ModelCatalog::{ models, names, vendors, endpoint_required: required })
+  Ok(ModelCatalog::{ models, names, vendors, endpoint_required: required, sources })
 }
 
 // (a route's protocol, one of schemas.ts's `modelProtocolSchema`)
@@ -2460,10 +2675,18 @@ fn wire_protocol(p : String) -> String {
 // kept to the one protocol a plan or an own endpoint speaks; a listed-only route only for a plan whose own listing
 // (`models`) has the model, however spelled (`model_key`); a Custom endpoint serves the catalog ids it listed.
 pub fn servable(m : CatalogModel, p : ModelProfile, c : ModelCatalog) -> Bool {
+  servable_request(m, p, c) is Some(_)
+}
+
+///|
+/// The id a profile's requests name a model by, where it can serve it (model-view.ts `servableRoute(...).model`): its
+/// source's route's, a listed-only route's, or a Custom endpoint's own id.
+pub fn servable_request(m : CatalogModel, p : ModelProfile, c : ModelCatalog) -> Option[String] {
   let own = wire_protocol(p.protocol)
   if p.source == "custom" {
-    return own != "" && p.models.contains(m.id)
+    return if own != "" && p.models.contains(m.id) { Some(m.id) } else { None }
   }
+  let mut request = m.id
   let mut protocol = ""
   // (whether the route is a listed-only one, and its request id)
   let mut listed = false
@@ -2471,6 +2694,9 @@ pub fn servable(m : CatalogModel, p : ModelProfile, c : ModelCatalog) -> Bool {
   for r in m.routes {
     if protocol == "" && r.0 == p.source {
       protocol = r.2
+      if r.1 != "" {
+        request = r.1
+      }
     }
   }
   if protocol == "" {
@@ -2479,34 +2705,35 @@ pub fn servable(m : CatalogModel, p : ModelProfile, c : ModelCatalog) -> Bool {
         protocol = r.2
         listed = true
         listed_as = r.1
+        request = r.1
       }
     }
   }
   if protocol == "" {
-    return false
+    return None
   }
   if p.subscription && protocol == "responses" && p.source != "codex" && p.source != "grok" {
-    return false
+    return None
   }
   if c.endpoint_required.contains(p.source) && own != "" && own != protocol {
-    return false
+    return None
   }
   if !listed {
-    return true
+    return Some(request)
   }
   if !p.subscription {
-    return false
+    return None
   }
   if !m.in_catalog {
-    return p.models.contains(listed_as)
+    return if p.models.contains(listed_as) { Some(request) } else { None }
   }
   let key = model_key(listed_as)
   for id in p.models {
     if id == listed_as || model_key(id) == key {
-      return true
+      return Some(request)
     }
   }
-  false
+  None
 }
 
 ///|
@@ -2728,8 +2955,9 @@ pub fn choosable(c : ModelCatalog, profiles : Array[ModelProfile]) -> Array[Cata
   out
 }
 
-// A provider API key added (`models.createProfile` without discovery).
-pub fn create_profile_body(source : String, api_key : String, name : String) -> json::Json {
+// A provider API key added (models.ts `#createProfile`): its source, key and name, and for an endpoint of the reader's
+// own its address and protocol, and the model ids it listed (`model-discovery`).
+pub fn create_profile_body(source : String, api_key : String, name : String, base_url~ : String = "", protocol~ : String = "", models~ : Array[String] = []) -> json::Json {
   let pairs = [("credential_kind", jstr("provider_api_key")), ("source", jstr(source))]
   if api_key != "" {
     pairs.push(("api_key", jstr(api_key)))
@@ -2737,7 +2965,273 @@ pub fn create_profile_body(source : String, api_key : String, name : String) -> 
   if name != "" {
     pairs.push(("name", jstr(name)))
   }
+  if base_url != "" {
+    pairs.push(("base_url", jstr(base_url)))
+  }
+  if protocol != "" {
+    pairs.push(("protocol", jstr(protocol)))
+  }
+  if models.length() > 0 {
+    let ids : Array[json::Json] = []
+    for id in models {
+      ids.push(jstr(id))
+    }
+    pairs.push(("models", json::Json::Array(ids)))
+  }
   jobj(pairs)
+}
+
+// The models an endpoint lists, asked before its profile is made (models.ts `#createProfile`, `discover`).
+pub fn model_discovery_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/model-discovery"
+}
+
+pub fn model_discovery_body(base_url : String, protocol : String, api_key : String) -> json::Json {
+  let pairs = [("base_url", jstr(base_url)), ("protocol", jstr(protocol))]
+  if api_key != "" {
+    pairs.push(("api_key", jstr(api_key)))
+  }
+  jobj(pairs)
+}
+
+///|
+/// The model ids an endpoint listed (`discoveredModelsSchema`: `data`, at most 1000), as many as a profile keeps
+/// (models.ts `listedIds`): each once, in its order, none empty or over 200 bytes, at most 500.
+pub fn decode_discovered_models(v : json::Json, path : String) -> Result[Array[String], DecodeError] {
+  let _ = obj_of(v, path)?
+  let data = req_array(v, "data", path)?
+  if data.length() > 1000 {
+    return Err(DecodeError::new(path + ".data", "too many"))
+  }
+  let out : Array[String] = []
+  for i, m in data {
+    let id = req_str(m, "id", path + ".data[" + i.to_string() + "]")?
+    if id != "" && utf8_len(id) <= 200 && !out.contains(id) && out.length() < 500 {
+      out.push(id)
+    }
+  }
+  Ok(out)
+}
+
+fn utf8_len(s : String) -> Int {
+  let mut n = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i).to_int()
+    if c < 0x80 {
+      n += 1
+    } else if c < 0x800 {
+      n += 2
+    } else if c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length() {
+      n += 4
+      i += 1
+    } else {
+      n += 3
+    }
+    i += 1
+  }
+  n
+}
+
+// A plan's quota reset (models.ts `#resetQuota`): the version it was read at, the request's id (the same one again for a
+// reset whose outcome is not known) and the kind of reset ("" the plan's one kind).
+pub fn quota_reset_path(workspace : String, id : String) -> String {
+  model_profile_path(workspace, id) + "/quota/reset"
+}
+
+pub fn quota_reset_body(version : String, request_id : String, kind : String) -> json::Json {
+  let pairs = [("version", jstr(version)), ("request_id", jstr(request_id))]
+  if kind != "" {
+    pairs.push(("kind", jstr(kind)))
+  }
+  jobj(pairs)
+}
+
+pub let QUOTA_RESET_OUTCOMES : Array[String] = ["reset", "already_redeemed", "nothing_to_reset", "no_credit", "unavailable"]
+
+///|
+/// A reset's answer (`quotaResetSchema`): its outcome, the profile as it is now and whether its quota was read again.
+pub fn decode_quota_reset(v : json::Json, path : String) -> Result[(String, ModelProfile, Bool), DecodeError] {
+  let _ = obj_of(v, path)?
+  let outcome = req_enum(v, "outcome", path, QUOTA_RESET_OUTCOMES)?
+  let account = match v.get("account") { Some(a) => decode_model_profile(a, path + ".account")?; None => return Err(DecodeError::new(path + ".account", "required")) }
+  Ok((outcome, account, req_bool(v, "quota_refreshed", path)?))
+}
+
+// An Agent renamed (models.ts `#renameAgent`: `PATCH /agents/:id` with its name).
+pub fn agent_path(workspace : String, agent : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/agents/" + enc(agent)
+}
+
+// --- Add profile's tiles (model-view.ts `catalogPresets`) ------------------------------------------------------------
+
+///|
+/// A tile on the Add profile page: its id, group (labs, china, gateways, cloud, inference, local), brand mark, display
+/// name ("" its source's), the source its key is added as and the plan it signs in to ("" none), whether it asks for
+/// an address (`base_url`), whether its key may be left out, whether its key uses the plan, whether the address lists
+/// its models first (`discover`, with its one protocol ("" any of the three) and its placeholder), and whether its plan
+/// signs in with a device code.
+#derive(Eq)
+pub struct ProviderPreset {
+  pub id : String
+  pub group : String
+  pub brand : String
+  pub name : String
+  pub key_source : String
+  pub subscription_source : String
+  pub base_url : Bool
+  pub key_optional : Bool
+  pub key_uses_plan : Bool
+  pub discover : Bool
+  pub discover_protocol : String
+  pub discover_placeholder : String
+  pub device_sign_in : Bool
+}
+
+pub let provider_preset_empty : ProviderPreset = ProviderPreset::{ id: "", group: "gateways", brand: "", name: "", key_source: "", subscription_source: "", base_url: false, key_optional: false, key_uses_plan: false, discover: false, discover_protocol: "", discover_placeholder: "", device_sign_in: false }
+
+fn preset(group : String, id : String, brand : String, sub~ : String = "") -> ProviderPreset {
+  ProviderPreset::{ ..provider_preset_empty, id, group, brand, key_source: id, subscription_source: sub }
+}
+
+let preset_groups : Array[String] = ["labs", "china", "gateways", "cloud", "inference", "local"]
+
+let known_presets : Array[ProviderPreset] = [
+  preset("labs", "openai", "openai", sub="codex"),
+  preset("labs", "anthropic", "anthropic", sub="claude"),
+  preset("labs", "google", "google"),
+  preset("labs", "xai", "xai", sub="grok"),
+  preset("labs", "mistral", "mistral"),
+  preset("china", "deepseek", "deepseek"),
+  preset("china", "qwen", "qwen"),
+  preset("china", "moonshotai", "kimi", sub="kimi-code"),
+  preset("china", "zai", "zai"),
+  preset("china", "minimax", "minimax"),
+  preset("china", "xiaomi", "xiaomi"),
+  preset("china", "ant-ling", "ant-ling"),
+  preset("china", "qwen-cn", "qwen"),
+  preset("china", "moonshotai-cn", "kimi"),
+  preset("china", "zai-coding-cn", "zai"),
+  preset("china", "minimax-cn", "minimax"),
+  preset("gateways", "openrouter", "openrouter"),
+  ProviderPreset::{ ..provider_preset_empty, id: "github-copilot", group: "gateways", brand: "github-copilot", subscription_source: "github-copilot" },
+  preset("gateways", "vercel-ai-gateway", "vercel"),
+  preset("gateways", "opencode", "opencode"),
+  ProviderPreset::{ ..preset("gateways", "opencode-go", "opencode", sub="opencode-go"), key_uses_plan: true },
+  preset("gateways", "cloudflare-ai-gateway", "cloudflare"),
+  ProviderPreset::{ ..preset("cloud", "azure-openai", "azure"), base_url: true },
+  preset("inference", "groq", "groq"),
+  preset("inference", "together", "together"),
+  preset("inference", "fireworks", "fireworks"),
+  preset("inference", "cerebras", "cerebras"),
+  preset("inference", "huggingface", "huggingface"),
+  preset("inference", "nvidia", "nvidia"),
+  preset("inference", "baseten", "baseten"),
+  preset("inference", "cloudflare-workers-ai", "cloudflare"),
+  ProviderPreset::{ ..preset("local", "ollama", "ollama"), key_source: "custom", name: "Ollama", base_url: true, key_optional: true, discover: true, discover_protocol: "chat_completions", discover_placeholder: "https://ollama.example.com/v1" },
+  ProviderPreset::{ ..preset("local", "custom", "custom"), base_url: true, key_optional: true, discover: true, discover_placeholder: "https://api.example.com/v1" },
+]
+
+// (plans that sign in on the web with a device code: model-view.ts `DEVICE_SIGN_IN`)
+let device_sign_in_sources : Array[String] = ["codex", "grok", "kimi-code", "github-copilot", "opencode-go"]
+
+///|
+/// The tiles to offer for this catalog (model-view.ts `catalogPresets`): the known ones trimmed to the sources the
+/// catalog has, then any source the catalog adds that they do not know (in Gateways), in group order.
+pub fn catalog_presets(c : ModelCatalog) -> Array[ProviderPreset] {
+  let has = fn(source : String) -> Bool {
+    if source == "" {
+      return false
+    }
+    for n in c.names {
+      if n.0 == source {
+        return true
+      }
+    }
+    false
+  }
+  let source_of = fn(id : String) -> Option[CatalogSource] {
+    for src in c.sources {
+      if src.id == id {
+        return Some(src)
+      }
+    }
+    None
+  }
+  let out : Array[ProviderPreset] = []
+  let covered : Array[String] = []
+  for e in known_presets {
+    covered.push(e.key_source)
+    covered.push(e.subscription_source)
+    let key = if has(e.key_source) { e.key_source } else { "" }
+    let sub = if has(e.subscription_source) { e.subscription_source } else { "" }
+    if key == "" && sub == "" {
+      continue
+    }
+    out.push(ProviderPreset::{
+      ..e,
+      key_source: key,
+      subscription_source: sub,
+      base_url: e.base_url || (key != "" && c.endpoint_required.contains(key)),
+      device_sign_in: sub != "" && device_sign_in_sources.contains(sub),
+    })
+  }
+  for n in c.names {
+    let id = n.0
+    if covered.contains(id) {
+      continue
+    }
+    let src = source_of(id)
+    let subscription = match src { Some(x) => x.kind == "subscription"; None => false }
+    out.push(if subscription {
+      ProviderPreset::{ ..provider_preset_empty, id, brand: id, subscription_source: id, device_sign_in: device_sign_in_sources.contains(id) }
+    } else {
+      ProviderPreset::{ ..provider_preset_empty, id, brand: id, key_source: id, base_url: c.endpoint_required.contains(id) || (match src { Some(x) => x.base_url_null; None => false }) }
+    })
+  }
+  // (stable: a tile keeps its place within its group)
+  let sorted : Array[ProviderPreset] = []
+  for g in preset_groups {
+    for e in out {
+      if e.group == g {
+        sorted.push(e)
+      }
+    }
+  }
+  sorted
+}
+
+// (plans the cloud no longer serves, by the tile of the provider that offered them: model-view.ts `retiredPlans`)
+fn retired_plan(source : String) -> String {
+  if source == "gemini" { "google" } else { "" }
+}
+
+///|
+/// The tile a profile was added from (model-view.ts `presetForSource`), "" none.
+pub fn preset_for_source(presets : Array[ProviderPreset], source : String) -> String {
+  for e in presets {
+    if e.id == source {
+      return e.id
+    }
+  }
+  for e in presets {
+    if e.key_source == source || e.subscription_source == source {
+      return e.id
+    }
+  }
+  let retired = retired_plan(source)
+  for e in presets {
+    if retired != "" && e.id == retired {
+      return e.id
+    }
+  }
+  ""
+}
+
+///|
+/// Whether a profile is TokenDance's (model-view.ts `isTokenDance`): a Custom endpoint at TokenDance's gateway.
+pub fn is_token_dance(p : ModelProfile) -> Bool {
+  p.source == "custom" && p.endpoint.starts_with("https://tokendance.space/")
 }
 
 pub fn task_place_body(kind : String) -> json::Json {

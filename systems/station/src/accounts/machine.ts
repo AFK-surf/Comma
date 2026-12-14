@@ -11,6 +11,7 @@
 // the last (`changes`).
 import { runtimeLabel, type RuntimeKind } from "../agents/runtime.ts";
 import { agySignedIn } from "../agents/agy.ts";
+import { applyClaudePrivacyEnv } from "../agents/claude-privacy-env.ts";
 import { copilotSignedIn, findCopilotSdkSync } from "../agents/copilot.ts";
 import { cursorSignedIn, findCursorSdkSync } from "../agents/cursor.ts";
 import { devinEmailIn } from "../agents/devin.ts";
@@ -176,7 +177,9 @@ function run(command: string, args: string[], env: Env): Promise<{ ok: boolean; 
 async function claudeLogin(env: Env, lang: Lang): Promise<MachineLogin> {
   const rt = "claude";
   const name = label(rt);
-  const ran = await run("claude", ["auth", "status"], machineEnv(env, CLAUDE_DROP));
+  const claudeEnv = machineEnv(env, CLAUDE_DROP);
+  applyClaudePrivacyEnv(claudeEnv);
+  const ran = await run("claude", ["auth", "status"], claudeEnv);
   if (ran === undefined) return login(rt, false, false, tr(lang, "station.machine.notInstalled", { name }));
   if (ran instanceof Error) return login(rt, true, false, tr(lang, "station.machine.unreadableFor", { name }));
   // `auth status` exits non-zero when signed out, still printing its JSON.

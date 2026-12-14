@@ -247,6 +247,21 @@ defmodule SalixAgent.Decide do
   end
 
   @doc """
+  Lightweight Stage-1 ambient group chat triage classification across all IM
+  platforms. Recorded with `settlement: "record"` so the gate stays attributed
+  in metering without charging host credits, and bounded by `deadline`
+  (monotonic ms).
+  """
+  def group_triage_intake_gate_call(args, ctx, deadline) when is_integer(deadline) do
+    run(args, ctx, deadline,
+      entrypoint: "group_triage_gate",
+      actor_type: "system",
+      settlement: "record",
+      deadline: deadline
+    )
+  end
+
+  @doc """
   The Proactive file recommendation of a signed-in member
   (`POST /v1/comma/proactive/file-decide`). `opts` takes `:deadline`
   (monotonic ms) or `:remaining_budget_ms`. With less than

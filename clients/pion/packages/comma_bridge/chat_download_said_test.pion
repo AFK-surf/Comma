@@ -1,0 +1,178 @@
+// A chat file's Download on the desktop, whose host syncs the bridge inside each core command (comma_desktop's
+// `app.on_step(fn() { bridge.sync() })`): every press is answered at once (begun, refused), its button told how it
+// stands, the saved file's notice offers Show in Folder (Reveal in Finder on macOS) and Open, a refusal can be tried
+// again, and another account sees none of it.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+// (signed in on `platform`, the bridge synced inside every command as the desktop's `on_step` does)
+fn dl_synced_fake(platform : comma_app_state::Platform) -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let held : signals::Ref[Option[Bridge]] = signals::ref_new(None)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+      match held.v {
+        Some(b) => b.sync()
+        None => ()
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  held.v = Some(b)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  let _ = host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_dl\",\"expires_in\":600}")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  let _ = host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_dl\",\"token\":\"t-dl\",\"user\":{\"id\":\"u_dl\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_dl\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_personal\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  settle()
+  b.on_stream_downloads(true)
+  (host, b, settle)
+}
+
+let DL_PATH : String = "/uploads/0123456789abcdefghijkl-clip.mp4"
+
+fn dl_press(b : Bridge, key : String, name : String) -> Unit {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(key, name))))
+}
+
+fn dl_notice(b : Bridge) -> comma_app_state::Notice {
+  match b.model.ui.notice.get() {
+    Some(n) => n
+    None => abort("no notice")
+  }
+}
+
+test "a station's file refused at once is said at once, its button told, and said again at the next press" {
+  let (_host, b, _settle) = dl_synced_fake(comma_app_state::Platform::Windows)
+  let key = sf_station_file(b)
+  dl_press(b, key, "clip.mp4")
+  // (no settle: the press's own sync is all the desktop gives it)
+  let first = sf_failed_said(b)
+  debug_assert(first is Some(_), "the refusal said at the press")
+  debug_assert(b.model.chat_download_of(key) is comma_app_state::ChatDownload::DownloadRefused(_), "its button told it failed")
+  debug_assert(b.wire.streaming.length() == 0, "not followed as under way")
+  let key2 = sf_station_file(b)
+  dl_press(b, key2, "clip.mp4")
+  let again = sf_failed_said(b)
+  debug_assert(again is Some(_) && again != first, "said again at the second press")
+}
+
+test "a streamed download is said begun at the press and saved in the same notice, with Show in Folder and Open" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::Windows)
+  let key = "file:" + DL_PATH
+  dl_press(b, key, "clip.mp4")
+  let begun = dl_notice(b)
+  debug_assert(begun.said == "file_download_started_title" && begun.detail == "clip.mp4" && begun.stays && begun.key == "file-download", "said begun at once")
+  debug_assert(b.model.chat_download_of(key) == comma_app_state::ChatDownload::DownloadBusy, "its button under way")
+  // (pressed again while under way: no second request, still said)
+  let asked = host.sent.length()
+  dl_press(b, key, "clip.mp4")
+  debug_assert(host.sent.length() == asked, "no second request")
+  debug_assert(dl_notice(b).said == "file_download_started_title", "the press answered")
+  debug_assert(host.respond_bytes("GET", "/v1/comma/groups/g_p" + DL_PATH, 200, Bytes::new(4096)), "the file asked for")
+  settle()
+  let done = dl_notice(b)
+  debug_assert(done.key == "file-download" && done.said == "file_download_complete_title" && done.tone == comma_app_state::NoticeTone::NoticeDone, "saved, in the same notice")
+  debug_assert(done.detail == comma_app::msg("file_download_complete_description", args=[("fileName", "clip.mp4")]), "its words")
+  debug_assert(done.actions.length() == 2 && done.actions[0].0 == "file_download_show_in_folder" && done.actions[1].0 == "file_download_open" && done.tertiary == [1], "Show in Folder, then Open")
+  let path = match b.model.chat_download_of(key) {
+    comma_app_state::ChatDownload::DownloadSaved(p) => p
+    _ => abort("not told saved")
+  }
+  debug_assert(done.actions[0].1 == comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(path))), "Show in Folder shows it")
+  debug_assert(done.actions[1].1 == comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenPath(path))), "Open opens it")
+  // (Open goes to the host as the path itself, never a `file:` address a Windows host refuses to open)
+  let shell : Array[comma_app_state::Effect] = []
+  b.on_shell(fn(e : comma_app_state::Effect) { shell.push(e) })
+  b.act(done.actions[1].1)
+  debug_assert(shell.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::OpenPath(path))), "the host asked to open it")
+}
+
+test "a saved file's notice names Finder on macOS and the folder elsewhere, its path as it is" {
+  let win = "C:\\Users\\Lin\\Downloads\\测试 视频.mp4"
+  let w = saved_file_actions(comma_app_state::Platform::Windows, win)
+  debug_assert(w[0].0 == "file_download_show_in_folder" && w[1].1 == comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenPath(win))), "Windows")
+  debug_assert(saved_file_actions(comma_app_state::Platform::Linux, "/home/lin/Downloads/a.mp4")[0].0 == "file_download_show_in_folder", "Linux")
+  debug_assert(saved_file_actions(comma_app_state::Platform::MacOS, "/Users/lin/Downloads/a.mp4")[0].0 == "file_download_reveal_in_finder", "macOS")
+}
+
+test "a download the network fails is said failed, its button told, and a press tries again" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::Linux)
+  let key = "file:" + DL_PATH
+  dl_press(b, key, "clip.mp4")
+  debug_assert(host.fail("GET", "/v1/comma/groups/g_p" + DL_PATH, "network"), "the file asked for")
+  settle()
+  let n = dl_notice(b)
+  debug_assert(n.said == "file_download_failed_title" && n.tone == comma_app_state::NoticeTone::NoticeFailed && n.key == "file-download", "said failed")
+  debug_assert(b.model.chat_download_of(key) is comma_app_state::ChatDownload::DownloadRefused(_), "its button told it failed")
+  let asked = host.sent.length()
+  dl_press(b, key, "clip.mp4")
+  debug_assert(host.sent.length() == asked + 1, "asked again")
+  debug_assert(b.model.chat_download_of(key) == comma_app_state::ChatDownload::DownloadBusy, "under way again")
+}
+
+test "another account sees none of the downloads asked before it" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let key = "file:" + DL_PATH
+  dl_press(b, key, "clip.mp4")
+  debug_assert(host.respond_bytes("GET", "/v1/comma/groups/g_p" + DL_PATH, 200, Bytes::new(16)), "the file asked for")
+  settle()
+  debug_assert(dl_notice(b).actions[0].0 == "file_download_reveal_in_finder", "Reveal in Finder on macOS")
+  debug_assert(b.model.chat_download_of(key) is comma_app_state::ChatDownload::DownloadSaved(_), "saved")
+  b.sign_out()
+  settle()
+  debug_assert(b.model.chat_download_of(key) == comma_app_state::ChatDownload::DownloadIdle, "let go of at the sign-out")
+  debug_assert(b.wire.streaming.length() == 0, "nothing followed")
+}
+
+test "a streamed download says how far it got in the same notice: of its whole size with its bar, or its bytes alone" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::Windows)
+  let key = "file:" + DL_PATH
+  let path = "/v1/comma/groups/g_p" + DL_PATH
+  dl_press(b, key, "clip.mp4")
+  let id = match host.find("GET", path) { Some(r) => r.id; None => abort("not asked") }
+  host.download_progress(id, 19293798L, 67318579L)
+  settle()
+  let n = dl_notice(b)
+  debug_assert(n.key == "file-download" && n.said == "ui_file_downloading" && n.stays && n.actions.length() == 0, "Downloading… in the download notice, said in place")
+  debug_assert(n.file_name == "clip.mp4" && n.detail == "18.3 MB / 64.1 MB", "its file, its bytes of its whole size: \{n.detail}")
+  debug_assert(match n.progress { Some(f) => f > 0.28 && f < 0.29; None => false }, "its bar")
+  // (nothing new: not said again)
+  let serial = n.serial
+  host.download_progress(id, 19293798L, 67318579L)
+  settle()
+  debug_assert(dl_notice(b).serial == serial, "the same said once")
+  // (a whole size not said: its bytes alone, no bar)
+  host.download_progress(id, 20971520L, -1L)
+  settle()
+  let u = dl_notice(b)
+  debug_assert(u.file_name == "clip.mp4" && u.detail == "20.0 MB" && u.progress is None, "its bytes alone, no bar: \{u.detail}")
+  debug_assert(host.respond_bytes("GET", path, 200, Bytes::new(4096)), "the file asked for")
+  settle()
+  let done = dl_notice(b)
+  debug_assert(done.said == "file_download_complete_title" && done.progress is None && done.file_name == "" && done.actions.length() == 2, "saved in its place, with its buttons")
+  debug_assert(b.wire.progress_for == "" && b.wire.progress_said == "", "nothing of it followed")
+  // (a progress after its end changes nothing)
+  host.download_progress(id, 30000000L, 67318579L)
+  settle()
+  debug_assert(dl_notice(b).serial == done.serial, "the saved notice stays")
+}

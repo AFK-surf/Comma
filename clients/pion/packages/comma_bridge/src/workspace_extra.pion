@@ -54,10 +54,19 @@ pub struct ExtraBridge {
   devices : DevicesBridge
   // Settings › Models › Local model servers & host RPCs (local_models_wire.pion).
   local_models : LocalModelsBridge
+  // Settings › Voice's samples (useVoicePreview.ts): the one asked of the core (its key, "" none), the core's count of
+  // samples when it was asked (only a sample come after the ask is this one), and those this launch has heard, by key
+  // (media type, audio in base64), played again from here without asking (at most `voice_samples_most`: a voice and a
+  // language each).
+  mut voice_sample_want : String
+  mut voice_sample_seq : Int
+  voice_samples : Map[String, (String, String)]
 }
 
+let voice_samples_most : Int = 16
+
 pub fn ExtraBridge::new() -> ExtraBridge {
-  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, requests_watched: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, prefs_read_told: false, prefs_import_awaited: false, router_named: None, archiving: [], origin: "", account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new(), devices: DevicesBridge::new(), local_models: LocalModelsBridge::new() }
+  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, requests_watched: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, prefs_read_told: false, prefs_import_awaited: false, router_named: None, archiving: [], origin: "", account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new(), devices: DevicesBridge::new(), local_models: LocalModelsBridge::new(), voice_sample_want: "", voice_sample_seq: 0, voice_samples: Map::new() }
 }
 
 // The account changed or signed out: what is shown is read again for the next one.
@@ -76,6 +85,9 @@ fn ExtraBridge::forget(self : ExtraBridge) -> Unit {
   // (`accepted_seen` stays: the results are the core's, their ids counted up across accounts and workspaces, so one
   // taken before is never taken again)
   self.router_named = None
+  // (a sample asked for under the account before is not played for this one)
+  self.voice_sample_want = ""
+  self.voice_samples.clear()
   self.ver = -1
   self.tasks_ver = -1
   self.archiving.clear()
@@ -106,6 +118,7 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
       self.extra.origin = ""
     }
     comma_app_state::SettingsCmd::OpenArea(a) => send(extra(comma_core::ExtraCmd::Open(a)))
+    comma_app_state::SettingsCmd::SaveMeetingBot(field, value) => send(extra(comma_core::ExtraCmd::SaveMeetingBot(field, value)))
     comma_app_state::SettingsCmd::RevokeSession(id) => send(extra(comma_core::ExtraCmd::RevokeSession(id)))
     comma_app_state::SettingsCmd::RevokeOtherSessions => send(extra(comma_core::ExtraCmd::RevokeOtherSessions))
     comma_app_state::SettingsCmd::RequestDeletionCode => send(extra(comma_core::ExtraCmd::RequestDeletionCode))
@@ -160,7 +173,19 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::VoiceSetPin(e, pin) => send(extra(comma_core::ExtraCmd::VoiceSetPin(e, pin)))
     comma_app_state::SettingsCmd::VoiceSetPreferences(v, rc) => send(extra(comma_core::ExtraCmd::VoiceSetPreferences(v, rc)))
     comma_app_state::SettingsCmd::VoiceCreateCustom(d, n) => send(extra(comma_core::ExtraCmd::VoiceCreateCustom(d, n)))
-    comma_app_state::SettingsCmd::VoicePreview(k, n, l) => send(extra(comma_core::ExtraCmd::VoicePreview(k, n, l)))
+    // (a voice's sample heard before played again as it was; else asked of the core, played as it comes)
+    comma_app_state::SettingsCmd::VoicePreview(k, n, l) => {
+      let key = voice_sample_key(k, n, l, signals::untracked(fn() { self.model.settings_feed.get() }))
+      match self.extra.voice_samples.get(key) {
+        Some((ct, audio)) => (self.shell)(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoiceSamplePlay(ct, audio)))
+        None => {
+          self.extra.voice_sample_want = key
+          self.extra.voice_sample_seq = self.ports.core.extra().voice_preview_seq
+          send(extra(comma_core::ExtraCmd::VoicePreview(k, n, l)))
+        }
+      }
+    }
+    comma_app_state::SettingsCmd::VoiceSamplePlay(_, _) | comma_app_state::SettingsCmd::VoiceSampleStop => (self.shell)(comma_app_state::Effect::Settings(c))
     comma_app_state::SettingsCmd::VoiceCreateKey(n) => send(extra(comma_core::ExtraCmd::VoiceCreateKey(n)))
     comma_app_state::SettingsCmd::VoiceSetKeyActive(k, on) => send(extra(comma_core::ExtraCmd::VoiceSetKeyActive(k, on)))
     comma_app_state::SettingsCmd::ClearVoiceCreatedKey => send(extra(comma_core::ExtraCmd::ClearVoiceCreatedKey))
@@ -169,10 +194,24 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::SetTaskPlace(p) => send(extra(comma_core::ExtraCmd::SetTaskPlace(p)))
     comma_app_state::SettingsCmd::SetReplyStyle(s) => send(extra(comma_core::ExtraCmd::SetReplyStyle(s)))
     comma_app_state::SettingsCmd::AddProfile(s, k, n) => send(extra(comma_core::ExtraCmd::AddProfile(s, k, n)))
+    comma_app_state::SettingsCmd::AddEndpointProfile(s, k, n, url, protocol, discover) => send(extra(comma_core::ExtraCmd::AddEndpointProfile(s, k, n, url, protocol, discover)))
+    comma_app_state::SettingsCmd::OfferModels(id, ids, on) => send(extra(comma_core::ExtraCmd::OfferModels(id, ids.to_imm(), on)))
+    comma_app_state::SettingsCmd::ResetQuota(id, kind) => send(extra(comma_core::ExtraCmd::ResetQuota(id, kind)))
+    comma_app_state::SettingsCmd::ClearReset => send(extra(comma_core::ExtraCmd::ClearReset))
+    comma_app_state::SettingsCmd::RenameAgent(n) => send(extra(comma_core::ExtraCmd::RenameAgent(n)))
     comma_app_state::SettingsCmd::ChangeProfile(id, f, v) => send(extra(comma_core::ExtraCmd::ChangeProfile(id, f, v)))
     comma_app_state::SettingsCmd::DeleteProfile(id) => send(extra(comma_core::ExtraCmd::DeleteProfile(id)))
     comma_app_state::SettingsCmd::CheckProfile(id) => send(extra(comma_core::ExtraCmd::CheckProfile(id)))
-    comma_app_state::SettingsCmd::SignInBegin(p, acc, ver) => send(extra(comma_core::ExtraCmd::SignInBegin(p, acc, ver)))
+    // (on the desktop the browser comes back to the core's listener for Codex and Claude: useSubscriptionSignIn.ts)
+    comma_app_state::SettingsCmd::SignInBegin(p, acc, ver) =>
+      if (p == "codex" || p == "claude") && signals::untracked(fn() { self.model.can(comma_app_state::loopback_sign_in) }) {
+        send(extra(comma_core::ExtraCmd::LoopbackSignIn(p, acc, ver)))
+      } else {
+        send(extra(comma_core::ExtraCmd::SignInBegin(p, acc, ver)))
+      }
+    // (TokenDance's profile is named for it: useModelsCategory.tsx `tokenDanceName`)
+    comma_app_state::SettingsCmd::TokenDanceConnect => send(extra(comma_core::ExtraCmd::TokenDanceConnect("TokenDance")))
+    comma_app_state::SettingsCmd::LoopbackCancel(kind) => send(extra(comma_core::ExtraCmd::LoopbackCancel(kind)))
     comma_app_state::SettingsCmd::SignInComplete(id, code) => send(extra(comma_core::ExtraCmd::SignInComplete(id, code)))
     comma_app_state::SettingsCmd::SignInClear => send(extra(comma_core::ExtraCmd::SignInClear))
     comma_app_state::SettingsCmd::SaveInstructions(t) => send(extra(comma_core::ExtraCmd::SaveInstructions(t)))
@@ -200,9 +239,15 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::UpdateSentRequest(id, action) => send(extra(comma_core::ExtraCmd::UpdateSentRequest(id, action)))
     comma_app_state::SettingsCmd::HideSentRequest(id) => send(extra(comma_core::ExtraCmd::HideSentRequest(id)))
     comma_app_state::SettingsCmd::ArchiveIncomingRequest(id) => send(extra(comma_core::ExtraCmd::ArchiveIncomingRequest(id)))
-    // (the host's own: a sound, the system's notification settings)
-    comma_app_state::SettingsCmd::PlaySound(_) | comma_app_state::SettingsCmd::OpenNotificationSettings => (self.shell)(comma_app_state::Effect::Settings(c))
+    // (the host's own: a sound, the system's notification settings, this Mac's suggestions, the Notch's width preview)
+    comma_app_state::SettingsCmd::PlaySound(_) | comma_app_state::SettingsCmd::OpenNotificationSettings | comma_app_state::SettingsCmd::Proactivity(_) | comma_app_state::SettingsCmd::PreviewNotch(_, _) => (self.shell)(comma_app_state::Effect::Settings(c))
     comma_app_state::SettingsCmd::ResolveLabelProposal(id, ok) => send(extra(comma_core::ExtraCmd::ResolveLabelProposal(id, ok)))
+    comma_app_state::SettingsCmd::ResolveLabelProposals(ids, ok, auto) => {
+      // (each of the card's proposals in turn: only `Send` values cross to the core's thread)
+      for id in ids {
+        send(extra(comma_core::ExtraCmd::ResolveLabelProposalWith(id, ok, auto)))
+      }
+    }
     comma_app_state::SettingsCmd::CreateInvite => send(extra(comma_core::ExtraCmd::CreateInvite))
     comma_app_state::SettingsCmd::EnterInvite(t) => send(extra(comma_core::ExtraCmd::EnterInvite(t)))
     comma_app_state::SettingsCmd::AcceptEntered => send(extra(comma_core::ExtraCmd::AcceptEntered))
@@ -249,6 +294,7 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     | comma_app_state::SettingsCmd::RenameDevice(_, _)
     | comma_app_state::SettingsCmd::RemoveDevice(_)
     | comma_app_state::SettingsCmd::ClearDeviceError => self.devices_effect(c)
+    comma_app_state::SettingsCmd::DeviceSetup(kind, a, b) => self.device_setup_effect(kind, a, b)
     comma_app_state::SettingsCmd::RefreshLocalModels
     | comma_app_state::SettingsCmd::SetLocalModelEndpoint(_, _, _)
     | comma_app_state::SettingsCmd::DisableLocalModel(_)
@@ -328,6 +374,11 @@ fn Bridge::extra_from_model(self : Bridge) -> Unit {
           (self.ports.dispatch)(extra(comma_core::ExtraCmd::RequestsWatch("")))
         } else if t.area() != "" {
           (self.ports.dispatch)(extra(comma_core::ExtraCmd::Open(t.area())))
+          // (Shared tasks shows the Group's document links too: their first page read as it opens
+          // (useSharedTasksCategory.tsx `useSharedDocuments`))
+          if t.area() == "shared" {
+            self.model_do(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ListSharedDocs(false))))
+          }
         }
       None => ()
     }
@@ -471,6 +522,52 @@ fn billing_view_of(s : comma_protocol::BillingSummary, plans : Array[comma_proto
     plan_usage_ends_ms: pu_ends_ms,
     plan_usage_ends_kind: pu_ends_kind,
     read_ms,
+    team: if s.managed_by_org { Some(team_billing_of(s, workspace)) } else { None },
+  }
+}
+
+// A Team Workspace member's Usage & billing (useUsageBillingCategory.tsx `managed_by_org`): the organization named by
+// the pool, else the summary, else the workspace; the member's remaining credits the balance where the pool says none.
+fn team_billing_of(s : comma_protocol::BillingSummary, workspace : String) -> comma_app_state::TeamBillingView {
+  let org = match s.team_pool {
+    Some(tp) if tp.org_name != "" => tp.org_name
+    _ =>
+      match s.org_name {
+        Some(n) if n != "" => n
+        _ => workspace
+      }
+  }
+  match s.team_pool {
+    Some(tp) => comma_app_state::TeamBillingView::{
+      org_name: org,
+      has_pool: true,
+      period_start_ms: comma_app_state::iso_ms(tp.period_start),
+      period_end_ms: comma_app_state::iso_ms(tp.period_end),
+      member_cap: tp.member_cap.unwrap_or(0L),
+      member_used: tp.member_used.unwrap_or(0L),
+      member_remaining: tp.member_remaining.unwrap_or(s.current_credits),
+      pool_total: tp.pool_total.unwrap_or(0L),
+      pool_used: tp.pool_used.unwrap_or(0L),
+      pool_remaining: tp.pool_remaining.unwrap_or(0L),
+      pool_prepaid: tp.pool_prepaid.unwrap_or(0L),
+      purchased_seats: tp.purchased_seats.unwrap_or(0L),
+      pool_shared: tp.cft_billed_separately == Some(false),
+    }
+    None => comma_app_state::TeamBillingView::{
+      org_name: org,
+      has_pool: false,
+      period_start_ms: 0L,
+      period_end_ms: 0L,
+      member_cap: 0L,
+      member_used: 0L,
+      member_remaining: s.current_credits,
+      pool_total: 0L,
+      pool_used: 0L,
+      pool_remaining: 0L,
+      pool_prepaid: 0L,
+      purchased_seats: 0L,
+      pool_shared: false,
+    }
   }
 }
 
@@ -491,8 +588,10 @@ fn quota_row(w : comma_protocol::QuotaWindow) -> comma_app_state::QuotaRow {
   comma_app_state::QuotaRow::{ period, model: w.model.unwrap_or(""), percent, reset_at: w.reset_at.unwrap_or("") }
 }
 
-fn profile_rows_of(v : comma_core::ExtraView) -> Array[comma_app_state::ProfileRow] {
+fn profile_rows_of(v : comma_core::ExtraView, chosen~ : Array[String] = []) -> Array[comma_app_state::ProfileRow] {
   let profiles : Array[comma_app_state::ProfileRow] = []
+  let presets = match v.catalog { Some(c) => comma_protocol::catalog_presets(c); None => [] }
+  let all = match v.catalog { Some(c) => comma_protocol::choosable(c, v.profiles); None => [] }
   for p in v.profiles {
     let mut provider = p.source
     match v.catalog {
@@ -503,17 +602,108 @@ fn profile_rows_of(v : comma_core::ExtraView) -> Array[comma_app_state::ProfileR
     for w in p.windows {
       windows.push(quota_row(w))
     }
-    profiles.push(comma_app_state::ProfileRow::{ id: p.id, name: p.name, source: p.source, provider, models: if p.disabled { [] } else { p.models }, subscription: p.subscription, disabled: p.disabled, status: p.status, key_hint: p.key_hint.unwrap_or(""), plan: p.plan, observed_at: p.observed_at, windows })
+    // (every model the profile can serve, on or off, in the catalog's order; one the catalog no longer lists only while
+    // an Agent has it chosen or the profile has it turned off (useModelsCategory.tsx `servable`, #7027))
+    let servable : Array[comma_app_state::ServableModel] = []
+    match v.catalog {
+      Some(c) => {
+        for m in all {
+          match comma_protocol::servable_request(m, p, c) {
+            Some(request) => {
+              let off = p.disabled_models.contains(m.id)
+              if m.listed || off || chosen.contains(m.id) {
+                servable.push(comma_app_state::ServableModel::{ id: m.id, name: m.name, family: m.family, vendor: m.vendor, request, off })
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    let resets : Array[comma_app_state::ResetOffer] = []
+    for o in p.resets {
+      resets.push(comma_app_state::ResetOffer::{ kind: o.kind, model: o.model, left: o.left, expiries: o.expiries, usable: o.usable })
+    }
+    profiles.push(comma_app_state::ProfileRow::{
+      id: p.id,
+      name: p.name,
+      source: p.source,
+      provider: if comma_protocol::is_token_dance(p) { "TokenDance" } else { provider },
+      models: if p.disabled { [] } else { p.models },
+      subscription: p.subscription,
+      disabled: p.disabled,
+      status: p.status,
+      key_hint: p.key_hint.unwrap_or(""),
+      plan: p.plan,
+      observed_at: p.observed_at,
+      windows,
+      preset: comma_protocol::preset_for_source(presets, p.source),
+      token_dance: comma_protocol::is_token_dance(p),
+      use_credits: p.use_credits,
+      credits: p.credits,
+      resets,
+      reset_credits: p.reset_credits.unwrap_or(-1),
+      reset_attempt: match p.reset_attempt { Some((_, outcome)) => outcome; None => "" },
+      servable,
+    })
   }
   profiles
+}
+
+// The Add profile page's tiles for the catalog (model-view.ts `catalogPresets`), each with its source's protocols.
+fn preset_rows_of(c : comma_protocol::ModelCatalog) -> Array[comma_app_state::PresetRow] {
+  let out : Array[comma_app_state::PresetRow] = []
+  let named = fn(source : String) -> String {
+    for n in c.names {
+      if n.0 == source {
+        return n.1
+      }
+    }
+    if source == "gemini" { "Gemini" } else { source }
+  }
+  for e in comma_protocol::catalog_presets(c) {
+    let mut protocols : Array[String] = []
+    for src in c.sources {
+      if src.id == e.key_source {
+        protocols = src.protocols
+      }
+    }
+    let plan = if e.subscription_source != "" { named(e.subscription_source) } else { "" }
+    out.push(comma_app_state::PresetRow::{
+      id: e.id,
+      group: e.group,
+      brand: e.brand,
+      // (useModelsCategory.tsx `presetName`: Custom is the page's own word; else its own name, its source's)
+      name: if e.id == "custom" { "" } else if e.name != "" { e.name } else { named(if e.key_source != "" { e.key_source } else { e.subscription_source }) },
+      key_source: e.key_source,
+      subscription_source: e.subscription_source,
+      base_url: e.base_url,
+      key_optional: e.key_optional,
+      key_uses_plan: e.key_uses_plan,
+      discover: e.discover,
+      discover_protocol: e.discover_protocol,
+      discover_placeholder: e.discover_placeholder,
+      device_sign_in: e.device_sign_in,
+      protocols,
+      plan,
+    })
+  }
+  out
 }
 
 // Model & API from the Agents, the profiles and the catalog (model-view.ts `modelsView`): every profile, off ones
 // included, and the models with the usable profiles serving each.
 fn models_view_of(mm : comma_protocol::AgentModels, v : comma_core::ExtraView) -> comma_app_state::ModelsView {
-  let profiles = profile_rows_of(v)
   let router = choice_of(mm.router)
   let task = choice_of(mm.task)
+  let chosen : Array[String] = []
+  for id in [router.0, task.0] {
+    if id != "" {
+      chosen.push(id)
+    }
+  }
+  let profiles = profile_rows_of(v, chosen~)
   let models : Array[comma_app_state::PickModel] = []
   match v.catalog {
     Some(c) => {
@@ -527,12 +717,24 @@ fn models_view_of(mm : comma_protocol::AgentModels, v : comma_core::ExtraView) -
             serving.push(p.id)
           }
         }
-        models.push(comma_app_state::PickModel::{ id: m.id, name: m.name, family: m.family, vendor: m.vendor, efforts: m.efforts, serving })
+        models.push(comma_app_state::PickModel::{ id: m.id, name: m.name, family: m.family, vendor: m.vendor, efforts: m.efforts, serving, listed: m.listed })
       }
     }
     None => ()
   }
-  comma_app_state::ModelsView::{ router, task, place: mm.place, sandboxes: mm.sandboxes, reply_style: mm.reply_style, profiles, models, listed: v.profiles_read && v.catalog is Some(_), more_profiles: v.profiles_more }
+  comma_app_state::ModelsView::{
+    router,
+    task,
+    place: mm.place,
+    sandboxes: mm.sandboxes,
+    reply_style: mm.reply_style,
+    profiles,
+    models,
+    listed: v.profiles_read && v.catalog is Some(_),
+    more_profiles: v.profiles_more,
+    router_name: mm.router_name,
+    presets: match v.catalog { Some(c) => preset_rows_of(c); None => [] },
+  }
 }
 
 ///|
@@ -621,6 +823,7 @@ fn collabs_of(cs : Array[comma_protocol::PersonCollab]) -> Array[comma_app_state
       members,
       member_people,
       at_ms: ms_of_time(c.invited_at.unwrap_or(0.0)),
+      task_status: c.task_status.unwrap_or(""),
     })
   }
   out
@@ -678,6 +881,19 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
     },
     billing_failed: v.billing_error.unwrap_or(""),
     billing_loading: v.billing_loading,
+    meeting_bot: match v.meeting_bot {
+      Some(st) => Some(comma_app_state::MeetingBotView::{
+        bot_name: st.bot_name,
+        effective_name: st.effective_bot_name,
+        language: st.caption_language,
+        autojoin: st.autojoin,
+        prefer_local: st.prefer_local,
+        retain_audio: st.retain_audio,
+      })
+      None => None
+    },
+    meeting_bot_failed: v.meeting_bot_error,
+    mesh_at_launch: v.mesh_at_launch,
     profiles_loading: v.profiles_loading,
     redeemed: v.redeemed == "ok",
     quote: match v.preview {
@@ -705,6 +921,11 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       None => None
     },
     sign_in_error: v.sign_in_error,
+    token_dance: v.token_dance,
+    reset: match v.reset {
+      Some(r) => Some(comma_app_state::ResetView::{ id: r.id, kind: r.kind, outcome: r.outcome, refreshed: r.refreshed, settled: r.settled })
+      None => None
+    },
     instructions: v.instructions,
     instructions_failed: v.instructions_error,
     labels: match v.labels {
@@ -725,7 +946,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       Some(ts) => {
         let out : Array[comma_app_state::ArchivedRow] = []
         for t in ts {
-          out.push(comma_app_state::ArchivedRow::{ id: t.id, title: t.title, from_status: t.archived_from_status.unwrap_or("—"), archived_ms: ms_of_time(t.archived_at.unwrap_or(0.0)) })
+          out.push(comma_app_state::ArchivedRow::{ id: t.id, title: t.title, from_status: t.archived_from_status.unwrap_or(""), archived_ms: ms_of_time(t.archived_at.unwrap_or(0.0)) })
         }
         Some(out)
       }
@@ -952,17 +1173,8 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       }
       None => None
     },
-    label_proposals: {
-      let out : Array[comma_app_state::LabelProposalRow] = []
-      for p in match v.labels { Some(c) => c.proposals; None => [] } {
-        let names : Array[String] = []
-        for l in p.labels {
-          names.push(l.0)
-        }
-        out.push(comma_app_state::LabelProposalRow::{ id: p.id, op: p.op, names, task_title: p.conversation_title, summary: p.summary })
-      }
-      out
-    },
+    label_proposals: label_proposal_rows(match v.labels { Some(c) => c.proposals; None => [] }),
+    chat_label_proposals: label_proposal_rows(match v.labels { Some(c) => c.chat_proposals; None => [] }),
     invite: match v.invite {
       Some(i) => Some((i.url, match i.expires_at { Some(t) => ms_of_time(t); None => 0L }))
       None => None
@@ -1045,11 +1257,41 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
   }
 }
 
+///|
+/// A call voice's sample by what it says (useVoiceSettingsCategory.tsx's `key` and the language): a preset by its name,
+/// the default as the default, a custom voice by its description (a new voice, a new key).
+pub fn voice_sample_key(kind : String, name : String, lang : String, feed : comma_app_state::SettingsFeed) -> String {
+  let custom = match feed.voice {
+    Some(v) => v.custom_voice_desc
+    None => ""
+  }
+  let who = if kind == "custom" { "custom:" + custom } else if kind == "preset" { "preset:" + name } else { "default" }
+  who + "\n" + lang
+}
+
+// (the core's sample asked for, as it comes: kept by its key and handed to the host to play)
+fn Bridge::voice_sample_from_core(self : Bridge, v : comma_core::ExtraView) -> Unit {
+  let x = self.extra
+  match v.voice_preview {
+    None => ()
+    Some(p) =>
+      if x.voice_sample_want != "" && v.voice_preview_seq != x.voice_sample_seq {
+        if x.voice_samples.length() >= voice_samples_most {
+          x.voice_samples.clear()
+        }
+        x.voice_samples.set(x.voice_sample_want, (p.content_type, p.audio))
+        x.voice_sample_want = ""
+        (self.shell)(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoiceSamplePlay(p.content_type, p.audio)))
+      }
+  }
+}
+
 // The core's Settings and People into the model, as they change.
 fn Bridge::extra_from_core(self : Bridge) -> Unit {
   self.net_from_core()
   self.team_admin_from_core()
   self.devices_from_core()
+  self.device_setup_from_core()
   self.local_models_from_core()
   let core = self.ports.core
   let x = self.extra
@@ -1061,6 +1303,7 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
   x.ver = core.version_extra()
   x.tasks_ver = self.tasks_ver
   let v = core.extra()
+  self.voice_sample_from_core(v)
   self.archives_told(v)
   self.meeting_bot_failed_told(v)
   if !x.prefs_given {
@@ -1231,6 +1474,8 @@ pub struct DemoExtra {
   revoked : Array[String]
   unarchived : Array[String]
   unshared : Array[String]
+  // (the Group's document links stopped: their Tasks)
+  docs_unshared : Array[String]
   mut member : Bool
   mut schedule : Bool
   mut auto_sources : Bool
@@ -1260,6 +1505,7 @@ pub fn DemoExtra::new() -> DemoExtra {
     revoked: [],
     unarchived: [],
     unshared: [],
+    docs_unshared: [],
     member: true,
     schedule: true,
     auto_sources: true,
@@ -1508,10 +1754,18 @@ pub fn DemoExtra::settle(self : DemoExtra, h : comma_core::FakeHost, g : String,
     ("t-q4", "{\"conversation\":{\"id\":\"t-q4\",\"title\":\"整理 Q4 季度报告\"},\"shared_at\":1719900000,\"artifact_count\":0}"),
   ]
   answer("GET", g + "/task-shares", "{\"data\":[" + DemoExtra::without_ids(shares, self.unshared) + "],\"has_more\":false,\"next_cursor\":null}")
+  // (a document of a Task shared apart from it: Settings › Shared tasks' Documents)
+  let docs = [
+    ("t-q4", "{\"url\":\"https://comma.surf/d/demo-q4\",\"file_name\":\"Q4 report.pdf\",\"conversation\":{\"id\":\"t-q4\",\"title\":\"整理 Q4 季度报告\"},\"shared_at\":1719950000}"),
+  ]
+  answer("GET", g + "/document-shares", "{\"data\":[" + DemoExtra::without_ids(docs, self.docs_unshared) + "],\"has_more\":false,\"next_cursor\":null}")
   match h.find("DELETE", g + "/conversations/") {
     Some(r) =>
       if r.req.path.ends_with("/share") {
         self.unshared.push(id_after(r.req.path, "/conversations/"))
+        answer("DELETE", r.req.path, "{\"revoked\":true}")
+      } else if r.req.path.contains("/document-share?") {
+        self.docs_unshared.push(id_after(r.req.path, "/conversations/"))
         answer("DELETE", r.req.path, "{\"revoked\":true}")
       }
     None => ()
@@ -1700,4 +1954,34 @@ fn analytics_read_of(core : comma_core::Core) -> comma_app_state::AnalyticsRead 
       None => comma_app_state::AnalyticsRead::ReadAbsent(core.device_pref(comma_app_state::legacy_settings_done_pref) is Some(_))
     }
   }
+}
+
+// An Agent's label proposals as the pages show them (LabelProposalList.tsx, ChatLabelProposals.tsx).
+fn label_proposal_rows(ps : Array[comma_protocol::LabelProposal]) -> Array[comma_app_state::LabelProposalRow] {
+  let out : Array[comma_app_state::LabelProposalRow] = []
+  for p in ps {
+    let names : Array[String] = []
+    for l in p.labels {
+      names.push(l.0)
+    }
+    out.push(comma_app_state::LabelProposalRow::{
+      id: p.id,
+      op: p.op,
+      names,
+      task_title: p.conversation_title,
+      summary: p.summary,
+      status: p.status,
+      application_status: p.application_status,
+      application_error: p.application_error,
+      colors: p.label_colors,
+      label_id: p.label_id,
+      color: p.color,
+      label_ids: p.label_ids,
+      task_id: p.conversation_id,
+      conversation: p.source_conversation_id,
+      // (`normalizeUnixTimestampMs`: seconds below 1e12 read as seconds)
+      created_ms: match p.created_at { Some(t) => if t < 1.0e12 { (t * 1000.0).to_int64() } else { t.to_int64() }; None => 0L },
+    })
+  }
+  out
 }

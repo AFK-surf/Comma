@@ -299,7 +299,7 @@ defmodule SalixIM.GroupTriage.LarkSuite do
     |> Enum.reverse()
     |> Enum.filter(&is_map/1)
     |> Enum.reject(&(&1["deleted"] == true))
-    |> Enum.map(&normalize_context_message/1)
+    |> Enum.map(&normalize_context_message(&1, connect))
     |> Enum.reject(fn msg ->
       msg["message_id"] == "" or
         MapSet.member?(batch_ids, msg["message_id"]) or
@@ -349,7 +349,7 @@ defmodule SalixIM.GroupTriage.LarkSuite do
     end
   end
 
-  defp normalize_context_message(msg) do
+  defp normalize_context_message(msg, connect) do
     sent_at_ms =
       cond do
         is_integer(msg["sent_at_ms"]) and msg["sent_at_ms"] > 0 ->
@@ -377,9 +377,39 @@ defmodule SalixIM.GroupTriage.LarkSuite do
     %{
       "message_id" => text(msg["message_id"]),
       "sender_name" => sender_name,
+      "speaker_role" => context_speaker_role(msg, connect),
       "text" => raw_text,
       "sent_at_ms" => sent_at_ms
     }
+  end
+
+  defp context_speaker_role(msg, connect) do
+    bot_open_id = text(connect["bot_open_id"])
+    app_id = text(connect["app_id"])
+
+    sender_id =
+      case text(msg["sender_id"]) do
+        "" -> text(get_in(msg, ["sender", "id"]))
+        id -> id
+      end
+
+    sender_type =
+      case text(msg["sender_type"]) do
+        "" -> text(get_in(msg, ["sender", "sender_type"]))
+        kind -> kind
+      end
+
+    cond do
+      (bot_open_id != "" and sender_id == bot_open_id) or
+          (app_id != "" and sender_id == app_id) ->
+        "self_bot"
+
+      sender_type in ["app", "bot"] ->
+        "other_bot"
+
+      true ->
+        "human"
+    end
   end
 
   @doc false

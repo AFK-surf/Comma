@@ -1633,10 +1633,12 @@ export const ConversationView = memo(function ConversationView({
         setSettingTaskStatus((current) =>
           current === request ? { ...request, settled: true } : current
         );
+        return true;
       } catch {
         listStage.rollback();
         setSettingTaskStatus((current) => (current === request ? undefined : current));
         setTaskStatusError({ conversationId: taskConversationId, status: taskStatus });
+        return false;
       }
     },
     [
@@ -2559,6 +2561,18 @@ export const ConversationView = memo(function ConversationView({
                 changes={memberChanges}
                 conversationId={taskConversationId}
                 groupId={taskGroupId}
+                onCloseCollaboration={
+                  canSetTaskStatus && !membership
+                    ? async () => {
+                        const ok = await handleSetTaskStatus("cancelled");
+                        if (ok === true) {
+                          toast.success(messages.people_collab_closed_toast());
+                        } else if (ok === false) {
+                          toast.error(messages.task_requests_failed());
+                        }
+                      }
+                    : undefined
+                }
                 together={togetherTask}
                 done={["completed", "ready_for_review"].includes(
                   shownTaskStatus ?? presentation.status ?? ""
@@ -2740,6 +2754,7 @@ export const ConversationView = memo(function ConversationView({
     live: surfaceActive && live === true,
     groupId: threadGroupId,
     conversationId,
+    workspaceId: threadWorkspaceId || undefined,
     messages: state.messages,
   });
   const anchoredTails = useMemo(

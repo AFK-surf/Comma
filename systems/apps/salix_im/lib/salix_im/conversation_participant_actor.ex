@@ -1695,7 +1695,7 @@ defmodule SalixIM.ConversationParticipantActor do
         {:ok, status}
 
       {:missing, reason} ->
-        if provider_verification_pending?(rec) or SalixIM.Triage.Investigation.delivery?(rec) do
+        if provider_verification_pending?(rec) do
           {:resend, reason}
         else
           {:unknown, %{"status" => "stale_provider_delivery_unverified"},
@@ -1703,23 +1703,16 @@ defmodule SalixIM.ConversationParticipantActor do
         end
 
       {:unknown, reason} ->
-        cond do
-          SalixIM.Triage.Investigation.delivery?(rec) ->
-            # Retry through the existing bounded claim path. Its adapter first
-            # recovers the provider receipt and completes only the local handoff.
-            {:resend, reason}
+        if provider_verification_pending?(rec) do
+          case reason do
+            {:retry_after, delay_ms, detail} when is_integer(delay_ms) and delay_ms > 0 ->
+              {:verify_later, detail, delay_ms}
 
-          provider_verification_pending?(rec) ->
-            case reason do
-              {:retry_after, delay_ms, detail} when is_integer(delay_ms) and delay_ms > 0 ->
-                {:verify_later, detail, delay_ms}
-
-              _ ->
-                {:verify_later, reason}
-            end
-
-          true ->
-            {:unknown, %{"status" => "stale_provider_delivery_unverified"}, reason}
+            _ ->
+              {:verify_later, reason}
+          end
+        else
+          {:unknown, %{"status" => "stale_provider_delivery_unverified"}, reason}
         end
     end
   end
@@ -2623,23 +2616,14 @@ defmodule SalixIM.ConversationParticipantActor do
 
   defp activate_participant(participant, attrs) do
     cursor_seq =
-      if is_integer(attrs[:triage_join_cursor]) and
-           get_in(participant, ["notification_filter", "messages"]) == "none" do
-        # The muted cursor counted ignored messages, not delivered messages.
-        # Only the Conversation owner's first Triage join can replay this suffix.
-        attrs[:triage_join_cursor]
-      else
-        max(
-          participant_cursor_seq(participant),
-          nonnegative_integer(attrs["delivery_cursor_seq"])
-        )
-      end
+      max(
+        participant_cursor_seq(participant),
+        nonnegative_integer(attrs["delivery_cursor_seq"])
+      )
 
     participant =
       if participant["actor_type"] in ["agent", "provider"] and
-           (participant["state"] == "inactive" or is_nil(participant["source_start_seq"]) or
-              (is_integer(attrs[:triage_join_cursor]) and
-                 get_in(participant, ["notification_filter", "messages"]) == "none")) do
+           (participant["state"] == "inactive" or is_nil(participant["source_start_seq"])) do
         Map.put(participant, "source_start_seq", cursor_seq)
       else
         participant
@@ -3159,6 +3143,10 @@ defmodule SalixIM.ConversationParticipantActor do
          "conversation_id" => conversation["conversation_id"],
          "conversation_kind" => conversation["kind"],
          "conversation_source_refs" => conversation["source_refs"] || %{},
+         "conversation_owner_user_id" =>
+           if(conversation["kind"] == "agent_task", do: conversation["owner_user_id"]),
+         "conversation_task_request" =>
+           SalixIM.TaskRequestContext.from_conversation(conversation),
          # The chat scope a group triage investigation's Worker is held to
          # (`SalixAgent.GroupTriagePolicy`), as `ConversationMessage.delivery_record/4` carries it.
          "conversation_group_triage" => get_in(conversation, ["metadata", "group_triage"]),

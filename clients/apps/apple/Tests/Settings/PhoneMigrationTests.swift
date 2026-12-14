@@ -276,6 +276,229 @@ import CommaCore
         XCTAssertEqual(m.mergedStations.map(\.subtitle), ["ID 1111", "ID 2222"])
     }
 
+    func testPersonalWorkspaceAutoPickedLocalStationWithoutProfilesFallsBackToCloudWithoutPersisting() async throws {
+        // 1. Single online station with no profiles falls back to Cloud computer without persisting.
+        let h1 = try StoreHarness(); PhoneMigrationFixtures.configure(h1.core)
+        h1.core.serve("stations") { _ in
+            ["workspace": "w1", "loading": false, "stations": [["id": "st_empty", "name": "MacBook", "link": ["state": "online"]]]]
+        }
+        h1.core.on("stations.profiles") { _ in [] }
+        await h1.start()
+        let store1 = PhoneNewTaskChoiceStore.ephemeral()
+        let m1 = PhoneNewTaskModel(store: h1.store, workspace: try XCTUnwrap(h1.store.workspace), choiceStore: store1)
+        let places1 = Task { await m1.followEnvironments() }
+        defer { places1.cancel() }
+        try await ready { m1.environmentID == "st_empty" }
+        await m1.loadEnvironment()
+        XCTAssertEqual(m1.environmentID, PhoneNewTaskModel.salixID)
+        XCTAssertNil(store1.read("w1")?.machine)
+
+        // 2. Two online stations: skips empty first station and picks second online station with profiles.
+        let h2 = try StoreHarness(); PhoneMigrationFixtures.configure(h2.core)
+        h2.core.serve("stations") { _ in
+            ["workspace": "w1", "loading": false, "stations": [
+                ["id": "st_empty", "name": "MacBook", "link": ["state": "online"]],
+                ["id": "st_ready", "name": "Studio", "link": ["state": "online"]],
+            ]]
+        }
+        h2.core.on("stations.profiles") { params in
+            if (params["station"] as? String) == "st_ready" {
+                return [["id": "p1", "name": "Claude", "runtimes": ["claude"]]]
+            }
+            return []
+        }
+        await h2.start()
+        let store2 = PhoneNewTaskChoiceStore.ephemeral()
+        let m2 = PhoneNewTaskModel(store: h2.store, workspace: try XCTUnwrap(h2.store.workspace), choiceStore: store2)
+        let places2 = Task { await m2.followEnvironments() }
+        defer { places2.cancel() }
+        try await ready { m2.environmentID == "st_empty" }
+        await m2.loadEnvironment()
+        XCTAssertEqual(m2.environmentID, "st_ready")
+        XCTAssertEqual(m2.profilesStation, "st_ready")
+        XCTAssertTrue(m2.profilesLoaded)
+        XCTAssertEqual(m2.runs.count, 1)
+        XCTAssertEqual(h2.core.calls("stations.profiles").compactMap { $0["station"] as? String }, ["st_empty", "st_ready"])
+        XCTAssertNil(store2.read("w1")?.machine)
+
+        // 2b. Delayed probe: A empty -> B in flight -> user manually picks C -> B's late response does not overwrite C.
+        let hDelay = try StoreHarness(); PhoneMigrationFixtures.configure(hDelay.core)
+        hDelay.core.serve("stations") { _ in
+            ["workspace": "w1", "loading": false, "stations": [
+                ["id": "st_a", "name": "A", "link": ["state": "online"]],
+                ["id": "st_b", "name": "B", "link": ["state": "online"]],
+                ["id": "st_c", "name": "C", "link": ["state": "online"]],
+            ]]
+        }
+        actor ProbeGate {
+            private var started = false
+            private var released = false
+            private var continuation: CheckedContinuation<Void, Never>?
+            func isStarted() -> Bool { started }
+            func wait() async {
+                started = true
+                if released { return }
+                await withCheckedContinuation { continuation = $0 }
+            }
+            func release() {
+                released = true
+                continuation?.resume()
+                continuation = nil
+            }
+        }
+        let gate = ProbeGate()
+        hDelay.core.onAsync("stations.profiles") { params in
+            switch params["station"] as? String {
+            case "st_a": return []
+            case "st_b":
+                await gate.wait()
+                return [["id": "pb", "name": "Claude", "runtimes": ["claude"]]]
+            default:
+                return [["id": "pc", "name": "Codex", "runtimes": ["codex"]]]
+            }
+        }
+        await hDelay.start()
+        let mDelay = PhoneNewTaskModel(store: hDelay.store, workspace: try XCTUnwrap(hDelay.store.workspace), choiceStore: .ephemeral())
+        let placesDelay = Task { await mDelay.followEnvironments() }
+        defer { placesDelay.cancel() }
+        try await ready { mDelay.environmentID == "st_a" }
+        let probe = Task { await mDelay.loadEnvironment() }
+        defer {
+            Task { await gate.release() }
+            probe.cancel()
+        }
+        for _ in 0..<1000 {
+            if await gate.isStarted() { break }
+            await Task.yield()
+        }
+        let startedB = await gate.isStarted()
+        guard startedB else { XCTFail("timed out waiting for st_b probe"); return }
+        mDelay.selectEnvironment("st_c")
+        await gate.release()
+        await probe.value
+        XCTAssertEqual(mDelay.environmentID, "st_c")
+        XCTAssertEqual(hDelay.core.calls("stations.profiles").compactMap { $0["station"] as? String }, ["st_a", "st_b"])
+
+        // 2c. Clicking A while A is in flight settles A's result without hanging or auto-falling back to Cloud.
+        let hSameA = try StoreHarness(); PhoneMigrationFixtures.configure(hSameA.core)
+        hSameA.core.serve("stations") { _ in
+            ["workspace": "w1", "loading": false, "stations": [["id": "st_a", "name": "A", "link": ["state": "online"]]]]
+        }
+        let gateA = ProbeGate()
+        hSameA.core.onAsync("stations.profiles") { _ in
+            await gateA.wait()
+            return []
+        }
+        await hSameA.start()
+        let mSameA = PhoneNewTaskModel(store: hSameA.store, workspace: try XCTUnwrap(hSameA.store.workspace), choiceStore: .ephemeral())
+        let placesSameA = Task { await mSameA.followEnvironments() }
+        defer { placesSameA.cancel() }
+        try await ready { mSameA.environmentID == "st_a" }
+        let probeA = Task { await mSameA.loadEnvironment() }
+        defer {
+            Task { await gateA.release() }
+            probeA.cancel()
+        }
+        for _ in 0..<1000 {
+            if await gateA.isStarted() { break }
+            await Task.yield()
+        }
+        let startedA = await gateA.isStarted()
+        guard startedA else { XCTFail("timed out waiting for st_a probe"); return }
+        mSameA.selectEnvironment("st_a")
+        await gateA.release()
+        await probeA.value
+        XCTAssertEqual(mSameA.environmentID, "st_a")
+        XCTAssertEqual(mSameA.profilesStation, "st_a")
+        XCTAssertTrue(mSameA.profilesLoaded)
+        XCTAssertTrue(mSameA.runs.isEmpty)
+
+        // 2d. Clicking A after A returned empty while B is in flight immediately settles A's empty state and discards B.
+        let hSameB = try StoreHarness(); PhoneMigrationFixtures.configure(hSameB.core)
+        hSameB.core.serve("stations") { _ in
+            ["workspace": "w1", "loading": false, "stations": [
+                ["id": "st_a", "name": "A", "link": ["state": "online"]],
+                ["id": "st_b", "name": "B", "link": ["state": "online"]],
+            ]]
+        }
+        let gateB2 = ProbeGate()
+        hSameB.core.onAsync("stations.profiles") { params in
+            if (params["station"] as? String) == "st_a" { return [] }
+            await gateB2.wait()
+            return [["id": "pb", "name": "Claude", "runtimes": ["claude"]]]
+        }
+        await hSameB.start()
+        let mSameB = PhoneNewTaskModel(store: hSameB.store, workspace: try XCTUnwrap(hSameB.store.workspace), choiceStore: .ephemeral())
+        let placesSameB = Task { await mSameB.followEnvironments() }
+        defer { placesSameB.cancel() }
+        try await ready { mSameB.environmentID == "st_a" }
+        let probeB2 = Task { await mSameB.loadEnvironment() }
+        defer {
+            Task { await gateB2.release() }
+            probeB2.cancel()
+        }
+        for _ in 0..<1000 {
+            if await gateB2.isStarted() { break }
+            await Task.yield()
+        }
+        let startedB2 = await gateB2.isStarted()
+        guard startedB2 else { XCTFail("timed out waiting for st_b2 probe"); return }
+        mSameB.selectEnvironment("st_a")
+        XCTAssertEqual(mSameB.environmentID, "st_a")
+        XCTAssertEqual(mSameB.profilesStation, "st_a")
+        XCTAssertTrue(mSameB.profilesLoaded)
+        await gateB2.release()
+        await probeB2.value
+        XCTAssertEqual(mSameB.environmentID, "st_a")
+        XCTAssertEqual(mSameB.profilesStation, "st_a")
+        XCTAssertTrue(mSameB.runs.isEmpty)
+
+        // 2e. A empty, B throws: sets profilesStation == "st_b" and profilesLoaded == true so view does not re-fetch B.
+        let hErrB = try StoreHarness(); PhoneMigrationFixtures.configure(hErrB.core)
+        hErrB.core.serve("stations") { _ in
+            ["workspace": "w1", "loading": false, "stations": [
+                ["id": "st_a", "name": "A", "link": ["state": "online"]],
+                ["id": "st_b", "name": "B", "link": ["state": "online"]],
+            ]]
+        }
+        hErrB.core.on("stations.profiles") { params in
+            if (params["station"] as? String) == "st_a" { return [] }
+            throw CoreError(code: "unreachable", message: "B offline")
+        }
+        await hErrB.start()
+        let mErrB = PhoneNewTaskModel(store: hErrB.store, workspace: try XCTUnwrap(hErrB.store.workspace), choiceStore: .ephemeral())
+        let placesErrB = Task { await mErrB.followEnvironments() }
+        defer { placesErrB.cancel() }
+        try await ready { mErrB.environmentID == "st_a" }
+        await mErrB.loadEnvironment()
+        XCTAssertEqual(mErrB.environmentID, "st_b")
+        XCTAssertEqual(mErrB.profilesStation, "st_b")
+        XCTAssertTrue(mErrB.profilesLoaded)
+        XCTAssertNotNil(mErrB.profilesError)
+
+        // 3. Manual selection of an empty station stays on that station; once it recovers with runs,
+        //    selecting it again keeps its valid runs intact (exhaustedAutoStations was cleared).
+        m1.selectEnvironment("st_empty")
+        await m1.loadEnvironment()
+        XCTAssertEqual(m1.environmentID, "st_empty")
+        h1.core.on("stations.profiles") { _ in [["id": "p1", "name": "Claude", "runtimes": ["claude"]]] }
+        await m1.loadEnvironment()
+        XCTAssertEqual(m1.runs.count, 1)
+        m1.selectEnvironment("st_empty")
+        XCTAssertEqual(m1.runs.count, 1)
+        XCTAssertTrue(m1.profilesLoaded)
+
+        // 4. Remembered online station with 0 profiles is not overwritten.
+        let store4 = PhoneNewTaskChoiceStore.ephemeral()
+        store4.update("w1") { $0.machine = "st_empty" }
+        let m4 = PhoneNewTaskModel(store: h1.store, workspace: try XCTUnwrap(h1.store.workspace), choiceStore: store4)
+        let places4 = Task { await m4.followEnvironments() }
+        defer { places4.cancel() }
+        try await ready { m4.environmentID == "st_empty" }
+        await m4.loadEnvironment()
+        XCTAssertEqual(m4.environmentID, "st_empty")
+    }
+
     func testTeamWorkspaceAllowsLocalMachinesAndDefaultsToSalixWhenOnlineStationHasNoProfiles() async throws {
         let h = try StoreHarness(); PhoneMigrationFixtures.configure(h.core)
         h.core.serve("stations") { _ in

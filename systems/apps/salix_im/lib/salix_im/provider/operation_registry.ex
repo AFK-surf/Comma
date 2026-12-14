@@ -535,6 +535,24 @@ defmodule SalixIM.Provider.OperationRegistry do
       "example_params" => %{"channel" => "C123", "limit" => 100}
     },
     %{
+      "name" => "slack.triage_digest_snapshot",
+      "safety" => "read",
+      "router_only" => true,
+      "description" =>
+        "Router-only deterministic read-only digest snapshot of this Swarm's enabled Slack listening channels over the local ClickHouse message mirror (zero live Slack HTTP calls). Reads descending live state via Reader.search/2 (covering both live and backfilled messages), backfills out-of-window roots via latest_states/2, checks full-history self-bot participation via thread_participation/3, correlates Swarm Tasks via task_reply_source and thread bindings (metadata only), excludes handled/bot-only/incomplete-evidence threads by default (counts in excluded_summary; linked_tasks is empty unless include_handled=true), evaluates optional recurrence_candidates against verified live roots (>= 7200s per channel, >= 3 threshold; the model groups semantically related threads while the server verifies live enabled-channel roots and count), attaches cached permalinks, and caps output at 32 KiB. Reports partial=true, omitted_channels_count, incomplete_channels, and task_index_incomplete on bounded or degraded reads, and fails open with mirror_available=false when the mirror is unavailable.",
+      "required_params" => [],
+      "parameters" => %{
+        "since_hours" => "Optional integer 1..72, default 24.",
+        "max_channels" => "Optional integer 1..20, default 20.",
+        "max_threads" => "Optional integer 1..60, default 40.",
+        "include_handled" =>
+          "Optional boolean, default false. When false, returns only unhandled human threads with complete evidence (linked_tasks is empty; excluded counts are in excluded_summary). Pass true to inspect handled or incomplete-evidence threads.",
+        "recurrence_candidates" =>
+          "Optional list (max 10 groups, max 20 dedupe_keys each) of {label, dedupe_keys} for server-side live-root independent occurrence counting."
+      },
+      "example_params" => %{"since_hours" => 24, "max_threads" => 40, "include_handled" => false}
+    },
+    %{
       "name" => "slack.search",
       "safety" => "read",
       "description" =>
@@ -1034,6 +1052,31 @@ defmodule SalixIM.Provider.OperationRegistry do
       "example_params" => %{
         "query" => "in:oc_0123456789abcdef after:2026-01-01 deploy",
         "count" => 30
+      }
+    },
+    %{
+      "name" => "feishu.search_user_messages",
+      "method" => "POST /search/v2/message",
+      "safety" => "read",
+      "description" =>
+        "Search the signed-in person's own Feishu messages directly via Feishu OpenAPI (POST /search/v2/message, user identity only; never reads the bot's local message mirror). Pass query or at least one filter (from_ids, chat_ids, message_type, at_chatter_ids, from_type, chat_type, start_time, end_time). Returns message_ids with pagination (has_more, next_page_token); read full message text and attachments with feishu.get_message.",
+      "required_params" => [],
+      "parameters" => %{
+        "query" => "Optional keyword to match in messages.",
+        "from_ids" => "Optional list of sender open_ids (ou_...).",
+        "chat_ids" => "Optional list of chat IDs (oc_...).",
+        "message_type" => "Optional message type filter (for example file, image, media).",
+        "at_chatter_ids" => "Optional list of mentioned user open_ids (ou_...).",
+        "from_type" => "Optional sender type filter (bot or user).",
+        "chat_type" => "Optional chat type filter (group_chat or p2p_chat).",
+        "start_time" => "Optional earliest message time, Unix seconds.",
+        "end_time" => "Optional latest message time, Unix seconds.",
+        "page_size" => "Optional page size, default 20, max 50.",
+        "page_token" => "Optional Feishu page token."
+      },
+      "example_params" => %{
+        "query" => "release checklist",
+        "page_size" => 20
       }
     },
     %{
@@ -1808,22 +1851,13 @@ defmodule SalixIM.Provider.OperationRegistry do
 
   @feishu_write_account_param "Optional signed-in Feishu account (alias or open_id from feishu.list_accounts) of the person who asked, to write as that person when the app may not edit the document. Only after that person agrees: the edit history shows them as the author. Never another person's account."
 
-  # Reads that can run as a signed-in person when the request names an
-  # `account` (`SalixIM.Provider.Feishu.Meetings.as_account/3`).
-  # The bot cannot read an external chat; a member who signed in can.
-  @feishu_account_reads ~w(feishu.fetch_doc feishu.list_doc_comments feishu.fetch_doc_media
-                           feishu.get_base feishu.list_base_fields feishu.list_base_records
-                           feishu.get_sheet feishu.get_sheet_range
-                           feishu.get_minute feishu.list_minutes feishu.fetch_minute_media
-                           feishu.list_wiki_spaces feishu.list_wiki_nodes
-                           feishu.get_chat_history feishu.get_thread_replies feishu.get_message)
+  # Reads and content writes that can run as a signed-in person when the
+  # request names an `account` (`SalixIM.Provider.LarkSuite.Operations`).
+  @feishu_account_reads SalixIM.Provider.LarkSuite.Operations.account_read_api_names("feishu")
 
-  # Content writes that can run as the person who asked, when the app may
-  # not edit the document. Sharing, link and delete operations stay the app's.
-  @feishu_account_writes ~w(feishu.update_doc feishu.insert_doc_media feishu.add_doc_comment
-                            feishu.reply_doc_comment feishu.resolve_doc_comment)
+  @feishu_account_writes SalixIM.Provider.LarkSuite.Operations.account_write_api_names("feishu")
 
-  @feishu_account_apis @feishu_account_reads ++ @feishu_account_writes
+  @feishu_account_apis SalixIM.Provider.LarkSuite.Operations.account_api_names("feishu")
 
   @feishu_account_params Map.merge(
                            Map.new(@feishu_account_reads, &{&1, @feishu_account_param}),
@@ -1994,28 +2028,25 @@ defmodule SalixIM.Provider.OperationRegistry do
 
   def worker_api_names(_provider), do: nil
 
-  # What a member connect (`SalixIM.Provider`, a Team Workspace member's own
-  # sign-in with the organization's app, without a bot) may call: reads and
-  # content writes of documents, wiki, tables and Minutes, document search,
-  # the cloud space, meetings and notes, the member's own account, and an
-  # access request as the member. Chats, messages, the directory, and
-  # document creation, sharing and deletion stay out: they run as the app,
-  # or would read people's chats.
-  @member_operations ~w(fetch_doc list_doc_comments fetch_doc_media list_wiki_spaces
-                        list_wiki_nodes get_base list_base_fields list_base_records
-                        get_sheet get_sheet_range get_minute list_minutes fetch_minute_media
-                        search_docs list_drive_files search_meetings get_meeting get_note
-                        list_accounts update_doc insert_doc_media add_doc_comment
-                        reply_doc_comment resolve_doc_comment request_doc_access)
+  @router_only_slack MapSet.new(
+                       for op <- @slack_operations, op["router_only"] == true, do: op["name"]
+                     )
 
+  @doc "Whether `api` on `provider` is restricted to the Router role only."
+  @spec router_only?(String.t(), String.t()) :: boolean()
+  def router_only?("slack", api) when is_binary(api), do: MapSet.member?(@router_only_slack, api)
+  def router_only?(_provider, _api), do: false
   @doc "The operations a member connect of `provider` may call; none for any other provider."
   @spec member_api_names(String.t()) :: [String.t()]
   def member_api_names("feishu") do
-    names = api_names("feishu")
-    for operation <- @member_operations, name = "feishu." <> operation, name in names, do: name
+    names = MapSet.new(api_names("feishu"))
+
+    SalixIM.Provider.LarkSuite.Operations.member_api_names("feishu")
+    |> Enum.filter(&MapSet.member?(names, &1))
   end
 
-  # Lark names its member operations in its own manual.
+  # Lark names its member operations in its own manual (derived from the same
+  # `SalixIM.Provider.LarkSuite.Operations` source of truth).
   def member_api_names("lark"), do: SalixIM.Provider.Lark.Manual.member_api_names()
   def member_api_names(_provider), do: []
 

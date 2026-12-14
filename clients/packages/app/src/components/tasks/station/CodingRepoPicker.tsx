@@ -30,6 +30,7 @@ import { spacing } from "@comma/ui/tokens";
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -41,6 +42,7 @@ import {
   DialogTrigger,
 } from "react-aria-components";
 import { useAvatarUrl } from "../../useProfileAvatarUrl";
+import { SelectField, SelectFieldTrigger } from "./SelectField";
 
 /** Unique stable identifier for a GitHub repository (`owner/name`). */
 export const codingRepoKey = (repo: CodingRepo) => `${repo.owner}/${repo.name}`;
@@ -69,6 +71,8 @@ export interface CodingRepoPickerProps {
   disabled?: boolean;
   loading?: boolean;
   triggerClassName?: string;
+  /** A labelled form field instead of a chip, as on the chat's New task card. */
+  field?: boolean;
 }
 
 // The account's or organization's real avatar. The page loads nothing from GitHub's avatar host (the desktop's
@@ -139,7 +143,9 @@ export function CodingRepoPicker({
   disabled = false,
   loading = false,
   triggerClassName,
+  field = false,
 }: CodingRepoPickerProps) {
+  const labelId = useId();
   const call = useCall();
   const locale = useCommaLocale();
   const messages = useCommaMessages();
@@ -484,262 +490,277 @@ export function CodingRepoPicker({
   const showError = usingRemoteSearch && orgError !== null && !orgLoading;
   const showEmpty = !showInitialLoading && !showError && visibleRepos.length === 0;
 
-  return (
-    <span className="inline-flex shrink-0">
-      <DialogTrigger isOpen={open} onOpenChange={handleOpenChange}>
+  const triggerLeading =
+    loading && !value ? (
+      <LoadingCircleIcon className="animate-spin" />
+    ) : (
+      <GithubBrandIcon className="size-4" />
+    );
+  const picker = (
+    <DialogTrigger isOpen={open} onOpenChange={handleOpenChange}>
+      {field ? (
+        <SelectFieldTrigger
+          isDisabled={isDisabled}
+          labelId={labelId}
+          leading={triggerLeading}
+        >
+          {value ? codingRepoKey(value) : label}
+        </SelectFieldTrigger>
+      ) : (
         <Button
           aria-label={label}
           {...(triggerClassName ? { className: triggerClassName } : {})}
           hierarchy="secondary-gray"
-          iconLeading={
-            loading && !value ? (
-              <LoadingCircleIcon className="animate-spin" />
-            ) : (
-              <GithubBrandIcon className="size-4" />
-            )
-          }
+          iconLeading={triggerLeading}
           isDisabled={isDisabled}
           size="xs"
         >
           {value ? codingRepoKey(value) : label}
         </Button>
-        {/* Keep the panel anchored below its trigger so filtering never flips it across the chip. */}
-        <MenuPopover offset={spacing.xs} placement="bottom start" shouldFlip={false}>
-          <AriaDialog
-            aria-label={label}
-            className={cx(
-              menuSurfaceClasses,
-              "flex max-h-[inherit] w-80 max-w-[calc(100vw-(var(--spacing-lg)*2))] min-w-0 flex-col overflow-hidden bg-popup-secondary p-0 shadow-2xl"
-            )}
-            data-testid="coding-repo-picker"
+      )}
+      {/* Keep the panel anchored below its trigger so filtering never flips it across the chip. */}
+      <MenuPopover offset={spacing.xs} placement="bottom start" shouldFlip={false}>
+        <AriaDialog
+          aria-label={label}
+          className={cx(
+            menuSurfaceClasses,
+            "flex max-h-[inherit] w-80 max-w-[calc(100vw-(var(--spacing-lg)*2))] min-w-0 flex-col overflow-hidden bg-popup-secondary p-0 shadow-2xl"
+          )}
+          data-testid="coding-repo-picker"
+        >
+          <InputField
+            aria-label={searchPlaceholder}
+            autoComplete="off"
+            autoFocus
+            className="w-full"
+            fieldSize="sm"
+            leadingIcon={<SearchIcon className="size-4" />}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={handleSearchKeyDown}
+            placeholder={searchPlaceholder}
+            spellCheck={false}
+            suppressFocusRing
+            trailingIcon={
+              query !== "" ? (
+                <button
+                  aria-label={messages.coding_repo_search_clear()}
+                  className="pointer-events-auto flex size-5 cursor-pointer items-center justify-center rounded-xs text-quaternary transition-colors hover:bg-quaternary hover:text-primary"
+                  onClick={() => setQuery("")}
+                  onMouseDown={(event) => event.preventDefault()}
+                  type="button"
+                >
+                  <XIcon className="size-3.5" />
+                </button>
+              ) : undefined
+            }
+            value={query}
+            wrapperClassName={menuFilterFieldClasses}
+          />
+          <div
+            className="flex items-center justify-between gap-sm border-b-[length:var(--border-width-0-5)] border-primary px-md py-xs"
+            data-testid="coding-repo-org-bar"
           >
-            <InputField
-              aria-label={searchPlaceholder}
-              autoComplete="off"
-              autoFocus
-              className="w-full"
-              fieldSize="sm"
-              leadingIcon={<SearchIcon className="size-4" />}
-              onChange={(event) => setQuery(event.target.value)}
-              onKeyDown={handleSearchKeyDown}
-              placeholder={searchPlaceholder}
-              spellCheck={false}
-              suppressFocusRing
-              trailingIcon={
-                query !== "" ? (
-                  <button
-                    aria-label={messages.coding_repo_search_clear()}
-                    className="pointer-events-auto flex size-5 cursor-pointer items-center justify-center rounded-xs text-quaternary transition-colors hover:bg-quaternary hover:text-primary"
-                    onClick={() => setQuery("")}
-                    onMouseDown={(event) => event.preventDefault()}
-                    type="button"
-                  >
-                    <XIcon className="size-3.5" />
-                  </button>
-                ) : undefined
-              }
-              value={query}
-              wrapperClassName={menuFilterFieldClasses}
-            />
-            <div
-              className="flex items-center justify-between gap-sm border-b-[length:var(--border-width-0-5)] border-primary px-md py-xs"
-              data-testid="coding-repo-org-bar"
-            >
-              <span className="shrink-0 text-xs font-medium text-tertiary">
-                {messages.coding_repo_organization()}
-              </span>
-              <MenuTrigger>
-                <AriaButton
-                  aria-label={messages.coding_repo_organization()}
-                  className="flex h-7 max-w-[12.5rem] min-w-0 cursor-pointer items-center gap-xs rounded-sm px-sm text-xs font-medium text-primary outline-none transition-colors hover:bg-quaternary data-[focus-visible]:shadow-focus-gray data-[pressed]:bg-quaternary"
-                  data-testid="coding-repo-org-trigger"
-                >
-                  <OwnerGlyph key={selectedOwner?.login} owner={selectedOwner} />
-                  <span className="min-w-0 truncate">
-                    {selectedOwner
-                      ? selectedOwner.login
-                      : messages.coding_repo_organization_all()}
-                  </span>
-                  <ChevronDownSmallIcon className="size-4 shrink-0 text-quaternary" />
-                </AriaButton>
-                <MenuPopover
-                  offset={spacing.xs}
-                  placement="bottom end"
-                  shouldFlip={false}
-                >
-                  <div
-                    className={cx(
-                      menuSurfaceClasses,
-                      "flex max-h-[inherit] min-w-44 max-w-64 flex-col overflow-hidden bg-popup-secondary p-0 shadow-2xl"
-                    )}
-                    data-testid="coding-repo-org-menu"
-                  >
-                    <ScrollArea
-                      className="flex min-h-0 flex-1 flex-col"
-                      contentClassName="px-sm py-xs"
-                      edgeEffect="mask"
-                      viewportClassName="max-h-44 min-h-0 flex-1"
-                      viewportProps={{ tabIndex: -1 }}
-                    >
-                      <Menu
-                        aria-label={messages.coding_repo_organization()}
-                        className="flex min-w-0 flex-col gap-xxs"
-                        disallowEmptySelection
-                        onSelectionChange={(keys) => {
-                          if (keys === "all") return;
-                          const [key] = Array.from(keys);
-                          if (key === undefined) return;
-                          const next = String(key);
-                          setSelectedOwnerLogin(next === ALL_OWNERS ? null : next);
-                        }}
-                        selectedKeys={[selectedOwner?.login ?? ALL_OWNERS]}
-                        selectionMode="single"
-                        variant="embedded"
-                      >
-                        <MenuItem
-                          activeClassName="bg-secondary-hover"
-                          contentClassName="h-8"
-                          gutter="none"
-                          icon={<OwnerGlyph owner={null} />}
-                          id={ALL_OWNERS}
-                          selectionIndicator="check"
-                          textValue={messages.coding_repo_organization_all()}
-                        >
-                          <span className="text-primary">
-                            {messages.coding_repo_organization_all()}
-                          </span>
-                        </MenuItem>
-                        {ownerOptions.length > 0 ? (
-                          <MenuSeparator className="-mx-sm" />
-                        ) : null}
-                        {ownerOptions.map((owner) => (
-                          <MenuItem
-                            activeClassName="bg-secondary-hover"
-                            contentClassName="h-8"
-                            gutter="none"
-                            icon={<OwnerGlyph owner={owner} />}
-                            id={owner.login}
-                            key={owner.login}
-                            selectionIndicator="check"
-                            textValue={owner.login}
-                          >
-                            <span className="text-primary">{owner.login}</span>
-                          </MenuItem>
-                        ))}
-                      </Menu>
-                      <ScrollAreaLoadMore
-                        failed={ownersLoadMoreFailed}
-                        hasMore={moreOwners}
-                        loading={ownersLoadingMore}
-                        onLoadMore={loadMoreOwners}
-                      />
-                    </ScrollArea>
-                  </div>
-                </MenuPopover>
-              </MenuTrigger>
-            </div>
-            <div className="flex min-h-0 flex-1 flex-col" ref={listContainerRef}>
-              {showInitialLoading ? (
-                <output className="flex items-center justify-center gap-xs px-lg py-xl text-sm text-tertiary">
-                  <LoadingCircleIcon className="size-4 animate-spin" />
-                  <span>{messages.common_loading()}</span>
-                </output>
-              ) : showError ? (
+            <span className="shrink-0 text-xs font-medium text-tertiary">
+              {messages.coding_repo_organization()}
+            </span>
+            <MenuTrigger>
+              <AriaButton
+                aria-label={messages.coding_repo_organization()}
+                className="flex h-7 max-w-[12.5rem] min-w-0 cursor-pointer items-center gap-xs rounded-sm px-sm text-xs font-medium text-primary outline-none transition-colors hover:bg-quaternary data-[focus-visible]:shadow-focus-gray data-[pressed]:bg-quaternary"
+                data-testid="coding-repo-org-trigger"
+              >
+                <OwnerGlyph key={selectedOwner?.login} owner={selectedOwner} />
+                <span className="min-w-0 truncate">
+                  {selectedOwner
+                    ? selectedOwner.login
+                    : messages.coding_repo_organization_all()}
+                </span>
+                <ChevronDownSmallIcon className="size-4 shrink-0 text-quaternary" />
+              </AriaButton>
+              <MenuPopover
+                offset={spacing.xs}
+                placement="bottom end"
+                shouldFlip={false}
+              >
                 <div
-                  className="flex flex-col items-center gap-xs px-lg py-lg text-center text-sm text-tertiary"
-                  role="alert"
+                  className={cx(
+                    menuSurfaceClasses,
+                    "flex max-h-[inherit] min-w-44 max-w-64 flex-col overflow-hidden bg-popup-secondary p-0 shadow-2xl"
+                  )}
+                  data-testid="coding-repo-org-menu"
                 >
-                  <p className="m-0">{orgError || messages.coding_repo_none()}</p>
-                  <Button
-                    hierarchy="link-gray"
-                    onPress={() => setRetryCounter((n) => n + 1)}
-                    size="xs"
+                  <ScrollArea
+                    className="flex min-h-0 flex-1 flex-col"
+                    contentClassName="px-sm py-xs"
+                    edgeEffect="mask"
+                    viewportClassName="max-h-44 min-h-0 flex-1"
+                    viewportProps={{ tabIndex: -1 }}
                   >
-                    {messages.common_retry()}
-                  </Button>
-                </div>
-              ) : showEmpty ? (
-                <p className="m-0 px-lg py-xl text-center text-sm text-disabled">
-                  {trimmedQuery !== ""
-                    ? messages.coding_repo_search_empty()
-                    : messages.coding_repo_none()}
-                </p>
-              ) : (
-                <ScrollArea
-                  className="flex min-h-0 flex-1 flex-col"
-                  contentClassName="px-sm py-xs"
-                  edgeEffect="mask"
-                  viewportClassName="max-h-44 min-h-0 flex-1"
-                  viewportProps={{ tabIndex: -1 }}
-                >
-                  <Menu
-                    aria-label={label}
-                    className="flex min-w-0 flex-col gap-xxs"
-                    onSelectionChange={(keys) => {
-                      if (keys === "all") return;
-                      const [key] = Array.from(keys);
-                      if (key === undefined) {
-                        handleOpenChange(false);
-                        return;
-                      }
-                      const picked = visibleRepos.find(
-                        (item) => codingRepoKey(item) === String(key)
-                      );
-                      if (picked) {
-                        onChange(picked);
-                        handleOpenChange(false);
-                      }
-                    }}
-                    selectedKeys={value ? [codingRepoKey(value)] : []}
-                    selectionMode="single"
-                    variant="embedded"
-                  >
-                    {visibleRepos.map((item) => {
-                      const key = codingRepoKey(item);
-                      return (
+                    <Menu
+                      aria-label={messages.coding_repo_organization()}
+                      className="flex min-w-0 flex-col gap-xxs"
+                      disallowEmptySelection
+                      onSelectionChange={(keys) => {
+                        if (keys === "all") return;
+                        const [key] = Array.from(keys);
+                        if (key === undefined) return;
+                        const next = String(key);
+                        setSelectedOwnerLogin(next === ALL_OWNERS ? null : next);
+                      }}
+                      selectedKeys={[selectedOwner?.login ?? ALL_OWNERS]}
+                      selectionMode="single"
+                      variant="embedded"
+                    >
+                      <MenuItem
+                        activeClassName="bg-secondary-hover"
+                        contentClassName="h-8"
+                        gutter="none"
+                        icon={<OwnerGlyph owner={null} />}
+                        id={ALL_OWNERS}
+                        selectionIndicator="check"
+                        textValue={messages.coding_repo_organization_all()}
+                      >
+                        <span className="text-primary">
+                          {messages.coding_repo_organization_all()}
+                        </span>
+                      </MenuItem>
+                      {ownerOptions.length > 0 ? (
+                        <MenuSeparator className="-mx-sm" />
+                      ) : null}
+                      {ownerOptions.map((owner) => (
                         <MenuItem
                           activeClassName="bg-secondary-hover"
                           contentClassName="h-8"
                           gutter="none"
-                          icon={<GithubBrandIcon className="size-4" />}
-                          id={key}
-                          key={key}
+                          icon={<OwnerGlyph owner={owner} />}
+                          id={owner.login}
+                          key={owner.login}
                           selectionIndicator="check"
-                          textValue={key}
+                          textValue={owner.login}
                         >
-                          <span className="text-primary">{key}</span>
+                          <span className="text-primary">{owner.login}</span>
                         </MenuItem>
-                      );
-                    })}
-                  </Menu>
-                  {usingRemoteSearch ? (
-                    <>
-                      <ScrollAreaLoadMore
-                        failed={orgLoadMoreFailed}
-                        hasMore={orgHasMore}
-                        loading={orgLoadingMore}
-                        onLoadMore={loadMoreOrgRepos}
-                      />
-                      {orgLimited ? (
-                        <p className="m-0 px-md py-xs text-center text-xs text-tertiary">
-                          {messages.coding_repo_search_limited()}
-                        </p>
-                      ) : null}
-                    </>
-                  ) : (
+                      ))}
+                    </Menu>
                     <ScrollAreaLoadMore
-                      failed={loadMoreReposFailed}
-                      hasMore={normalizedQuery === "" && hasMoreRepos}
-                      loading={loadingMoreRepos}
-                      onLoadMore={onLoadMoreRepos}
+                      failed={ownersLoadMoreFailed}
+                      hasMore={moreOwners}
+                      loading={ownersLoadingMore}
+                      onLoadMore={loadMoreOwners}
                     />
-                  )}
-                </ScrollArea>
-              )}
-            </div>
-          </AriaDialog>
-        </MenuPopover>
-      </DialogTrigger>
-    </span>
+                  </ScrollArea>
+                </div>
+              </MenuPopover>
+            </MenuTrigger>
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col" ref={listContainerRef}>
+            {showInitialLoading ? (
+              <output className="flex items-center justify-center gap-xs px-lg py-xl text-sm text-tertiary">
+                <LoadingCircleIcon className="size-4 animate-spin" />
+                <span>{messages.common_loading()}</span>
+              </output>
+            ) : showError ? (
+              <div
+                className="flex flex-col items-center gap-xs px-lg py-lg text-center text-sm text-tertiary"
+                role="alert"
+              >
+                <p className="m-0">{orgError || messages.coding_repo_none()}</p>
+                <Button
+                  hierarchy="link-gray"
+                  onPress={() => setRetryCounter((n) => n + 1)}
+                  size="xs"
+                >
+                  {messages.common_retry()}
+                </Button>
+              </div>
+            ) : showEmpty ? (
+              <p className="m-0 px-lg py-xl text-center text-sm text-disabled">
+                {trimmedQuery !== ""
+                  ? messages.coding_repo_search_empty()
+                  : messages.coding_repo_none()}
+              </p>
+            ) : (
+              <ScrollArea
+                className="flex min-h-0 flex-1 flex-col"
+                contentClassName="px-sm py-xs"
+                edgeEffect="mask"
+                viewportClassName="max-h-44 min-h-0 flex-1"
+                viewportProps={{ tabIndex: -1 }}
+              >
+                <Menu
+                  aria-label={label}
+                  className="flex min-w-0 flex-col gap-xxs"
+                  onSelectionChange={(keys) => {
+                    if (keys === "all") return;
+                    const [key] = Array.from(keys);
+                    if (key === undefined) {
+                      handleOpenChange(false);
+                      return;
+                    }
+                    const picked = visibleRepos.find(
+                      (item) => codingRepoKey(item) === String(key)
+                    );
+                    if (picked) {
+                      onChange(picked);
+                      handleOpenChange(false);
+                    }
+                  }}
+                  selectedKeys={value ? [codingRepoKey(value)] : []}
+                  selectionMode="single"
+                  variant="embedded"
+                >
+                  {visibleRepos.map((item) => {
+                    const key = codingRepoKey(item);
+                    return (
+                      <MenuItem
+                        activeClassName="bg-secondary-hover"
+                        contentClassName="h-8"
+                        gutter="none"
+                        icon={<GithubBrandIcon className="size-4" />}
+                        id={key}
+                        key={key}
+                        selectionIndicator="check"
+                        textValue={key}
+                      >
+                        <span className="text-primary">{key}</span>
+                      </MenuItem>
+                    );
+                  })}
+                </Menu>
+                {usingRemoteSearch ? (
+                  <>
+                    <ScrollAreaLoadMore
+                      failed={orgLoadMoreFailed}
+                      hasMore={orgHasMore}
+                      loading={orgLoadingMore}
+                      onLoadMore={loadMoreOrgRepos}
+                    />
+                    {orgLimited ? (
+                      <p className="m-0 px-md py-xs text-center text-xs text-tertiary">
+                        {messages.coding_repo_search_limited()}
+                      </p>
+                    ) : null}
+                  </>
+                ) : (
+                  <ScrollAreaLoadMore
+                    failed={loadMoreReposFailed}
+                    hasMore={normalizedQuery === "" && hasMoreRepos}
+                    loading={loadingMoreRepos}
+                    onLoadMore={onLoadMoreRepos}
+                  />
+                )}
+              </ScrollArea>
+            )}
+          </div>
+        </AriaDialog>
+      </MenuPopover>
+    </DialogTrigger>
+  );
+  return field ? (
+    <SelectField label={messages.coding_repo()} labelId={labelId}>
+      {picker}
+    </SelectField>
+  ) : (
+    <span className="inline-flex shrink-0">{picker}</span>
   );
 }

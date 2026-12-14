@@ -68,6 +68,10 @@ pub struct FakeHost {
   pub mesh_asks : Array[(Int, MeshAskRequest)]
   // Station event streams asked for and not ended (id, request).
   pub mesh_streams : Array[(Int, MeshAskRequest)]
+  // Two-way streams asked for (id, request), what was written on them (id, bytes), their writing sides finished.
+  pub mesh_duplexes : Array[(Int, MeshAskRequest)]
+  pub mesh_writes : Array[(Int, Bytes)]
+  pub mesh_write_closes : Array[Int]
   pub mesh_cancels : Array[Int]
   pub mut mesh_resets : Int
   // Sockets through Salix asked for (id, url, ticket), and those closed or given up.
@@ -75,6 +79,14 @@ pub struct FakeHost {
   pub mesh_uncarries : Array[Int]
   // The idle readings the core asked for (`Effect::ReadIdle`), not answered yet, oldest first.
   pub idle_asks : Array[Int]
+  // Loopback listeners asked for (id, port, path, source), the pages their returns were shown (id, visit, page), those
+  // closed, and the pages opened in the system browser.
+  pub loop_listens : Array[(Int, Int, String, String)]
+  pub loop_replies : Array[(Int, Int, String)]
+  pub loop_closes : Array[Int]
+  pub browsers : Array[String]
+  // The Bluetooth setup's calls (id, op, input), every one in order, answered with `device_setup_answer`.
+  pub ble_calls : Array[(Int, String, String)]
 }
 
 pub fn test_host_info() -> HostInfo {
@@ -123,11 +135,19 @@ pub fn FakeHost::new(info : HostInfo) -> FakeHost {
     mesh_opens: [],
     mesh_asks: [],
     mesh_streams: [],
+    mesh_duplexes: [],
+    mesh_writes: [],
+    mesh_write_closes: [],
     mesh_cancels: [],
     mesh_resets: 0,
     mesh_carries: [],
     mesh_uncarries: [],
     idle_asks: [],
+    loop_listens: [],
+    loop_replies: [],
+    loop_closes: [],
+    browsers: [],
+    ble_calls: [],
   }
   // (a fake host reaches stations, as the desktop does: `stationMesh`)
   h.core.set_station_mesh(true)
@@ -312,6 +332,9 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
     Effect::MeshOpen(id, key, relays, policy) => self.mesh_opens.push((id, key, relays, policy))
     Effect::MeshAsk(id, req, _timeout) => self.mesh_asks.push((id, req))
     Effect::MeshStream(id, req, _timeout) => self.mesh_streams.push((id, req))
+    Effect::MeshDuplex(id, req, _timeout) => self.mesh_duplexes.push((id, req))
+    Effect::MeshWrite(id, bytes) => self.mesh_writes.push((id, bytes))
+    Effect::MeshDuplexClose(id) => self.mesh_write_closes.push(id)
     Effect::MeshCancel(id) => {
       self.mesh_cancels.push(id)
       let live : Array[(Int, MeshAskRequest)] = []
@@ -329,7 +352,25 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
     Effect::MeshCarry(id, url, ticket) => self.mesh_carries.push((id, url, ticket))
     Effect::MeshUncarry(id) => self.mesh_uncarries.push(id)
     Effect::ReadIdle(id) => self.idle_asks.push(id)
+    Effect::LoopbackListen(id, port, path, source, _) => self.loop_listens.push((id, port, path, source))
+    Effect::LoopbackReply(id, visit, page) => self.loop_replies.push((id, visit, page))
+    Effect::LoopbackClose(id) => self.loop_closes.push(id)
+    Effect::OpenBrowser(url) => self.browsers.push(url)
+    Effect::DeviceSetup(id, op, input) => self.ble_calls.push((id, op, input))
+    // (a provider's request: asked of its own address with no credential, answered by its address as a request's path)
+    Effect::ProviderFetch(id, url, headers, body, _max) => {
+      let s = SentRequest::{ id, req: HttpRequest::{ method: "POST", path: url, headers, body: Some(body), lease: None, credential: None }, authorization: None, admitted: true }
+      self.sent.push(s)
+      self.inbox.push(s)
+    }
   }
+}
+
+///|
+/// How far download `id` got, as the host tells it before its end.
+pub fn FakeHost::download_progress(self : FakeHost, id : Int, got : Int64, total : Int64) -> Unit {
+  self.inputs.push(Input::DownloadProgress(id, got, total))
+  self.pump()
 }
 
 ///|
@@ -391,6 +432,25 @@ pub fn FakeHost::mesh_head(self : FakeHost, id : Int, status : Int, headers : Ar
 /// A piece of station event stream `id`'s body.
 pub fn FakeHost::mesh_chunk(self : FakeHost, id : Int, text : String) -> Unit {
   self.inputs.push(Input::MeshChunk(id, text.to_bytes()))
+  self.pump()
+}
+
+///|
+/// A loopback listener opened (its port; the verifier, challenge and state the host made), or why not.
+pub fn FakeHost::loopback_opened(self : FakeHost, id : Int, r : Result[(Int, String, String, String), String]) -> Unit {
+  self.inputs.push(Input::LoopbackOpened(id, r))
+  self.pump()
+}
+
+///|
+/// A browser came back to listener `id` with `target` (path and query).
+pub fn FakeHost::device_setup_answer(self : FakeHost, id : Int, r : Result[String, String]) -> Unit {
+  self.inputs.push(Input::DeviceSetupDone(id, r))
+  self.pump()
+}
+
+pub fn FakeHost::loopback_visit(self : FakeHost, id : Int, visit : Int, target : String) -> Unit {
+  self.inputs.push(Input::LoopbackVisit(id, visit, target))
   self.pump()
 }
 

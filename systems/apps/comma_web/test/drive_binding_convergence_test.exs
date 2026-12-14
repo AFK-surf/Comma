@@ -21,7 +21,16 @@ defmodule CommaWeb.DriveBindingConvergenceTest do
     @behaviour Comma.Synchronicity.Client
 
     @impl true
-    def provision_workspace(_workspace_id, _name, _owner), do: {:error, :auth}
+    def provision_workspace(workspace_id, _name, _owner) do
+      {:ok,
+       %{
+         sync_org_id: "org-" <> workspace_id,
+         sync_org_slug: "comma-" <> workspace_id,
+         sync_network_id: "net-" <> workspace_id,
+         sync_user_id: "su",
+         created: false
+       }}
+    end
 
     @impl true
     def enroll_device(_workspace_id, _nk, _label, _owner), do: {:error, :not_provisioned}
@@ -142,5 +151,28 @@ defmodule CommaWeb.DriveBindingConvergenceTest do
     assert {:ok, :manual} = Synchronicity.ensure_agent_key(workspace)
     assert {:ok, %{"source" => "manual", "api_key_id" => key_id}} = DriveBindings.stored(group_id)
     assert key_id == row["api_key_id"]
+  end
+
+  test "ensure_enqueued_for_group converges a missing binding against Salix but skips disabled bindings",
+       %{workspace: workspace, group_id: group_id} do
+    Repo.update_all(
+      from(w in Workspace, where: w.id == ^workspace.id),
+      set: [status: "active"]
+    )
+
+    assert {:error, :not_found} = DriveBindings.stored(group_id)
+    assert {:ok, %Oban.Job{}} = Synchronicity.ensure_enqueued_for_group(group_id)
+    assert %{success: 1} = Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+    assert_received {:mint, _}
+
+    assert {:ok, %{"source" => "comma", "enabled" => true}} = DriveBindings.stored(group_id)
+    assert {:ok, %{"org_slug" => _}} = DriveBindings.get(group_id)
+
+    # Disabling the binding prevents automatic re-enqueuing.
+    assert {:ok, _} = DriveBindings.put(group_id, %{"source" => "manual", "enabled" => false})
+    assert {:ok, :skipped} = Synchronicity.ensure_enqueued_for_group(group_id)
+
+    assert %{success: 0, failure: 0, cancelled: 0} =
+             Oban.drain_queue(Comma.Oban, queue: :comma_drive)
   end
 end

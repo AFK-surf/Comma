@@ -1,0 +1,143 @@
+// The rail's fold (SidebarPanel.tsx, sidebar.css `.comma-sidebar-slot` / `.comma-sidebar-body`, railFoldSpring.ts):
+// ⌘B slides the rail under the content panel on motionRailFold's spring, the slot going from the rail's width to the
+// window's gutter frame by frame with the panel's left edge, the rail faded out over the fold's first 40%, then gone
+// and out of reach; ⌘B again brings it back the same way. Reduce motion, and a fold the layout makes (a narrower
+// window), land at once. The Tester holds every frame steady (no step of a size or a place, no words over words).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn rf_tester(m : comma_app_state::AppModel) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+}
+
+// (where words `w` are drawn now, the leftmost of them: their left edge and opacity; (-1, 0) where none are)
+fn rf_drawn(t : ui::Tester, w : String) -> (Double, Double) {
+  let mut out = (-1.0, 0.0)
+  for d in t.drawn() {
+    if d.words == w && (out.0 < 0.0 || d.x < out.0) {
+      out = (d.x, d.alpha)
+    }
+  }
+  out
+}
+
+fn rf_toggle(m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyB", mods="cmd"), 0.0, false))
+}
+
+// (the page's left edge as a file in Drive is drawn, frame by frame for `frames` frames)
+fn rf_track(t : ui::Tester, frames : Int) -> Array[Double] {
+  let xs : Array[Double] = []
+  for _i in 0..<frames {
+    t.run_shown(16.0)
+    xs.push(rf_drawn(t, "greet.ts").0)
+  }
+  xs
+}
+
+fn rf_between(xs : Array[Double], lo : Double, hi : Double) -> Int {
+  let mut n = 0
+  for x in xs {
+    if x > lo + 0.5 && x < hi - 0.5 {
+      n += 1
+    }
+  }
+  n
+}
+
+fn rf_most_step(start : Double, xs : Array[Double]) -> Double {
+  let mut prev = start
+  let mut most = 0.0
+  for x in xs {
+    let d = (x - prev).abs()
+    if d > most {
+      most = d
+    }
+    prev = x
+  }
+  most
+}
+
+test "rail fold: ⌘B slides the rail under the panel on its spring, the panel's left edge with it frame by frame; ⌘B brings it back" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = rf_tester(m)
+  t.run_shown(600.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_shown(600.0)
+  let rail_label = msg("nav_home")
+  let (open_x, _) = rf_drawn(t, "greet.ts")
+  let (rail_x, rail_a) = rf_drawn(t, rail_label)
+  debug_assert(open_x > 0.0 && rail_x >= 0.0 && rail_a > 0.99, "open: the page at \{open_x}, the rail's Home at \{rail_x}")
+  // (shut: the slot from the rail's width to the window's gutter, the page's left edge as far)
+  let travel = comma_app_state::left_rail_width - comma_tokens::space_xs
+  rf_toggle(m)
+  t.run_shown(16.0)
+  let (early_x, early_a) = rf_drawn(t, rail_label)
+  debug_assert(m.rail_shown() == false, "shut in the model at once")
+  debug_assert(early_a > 0.0 && early_a < 1.0 && early_x < rail_x && early_x > rail_x - comma_tokens::space_lg, "the rail fading and sliding back under the panel: \{early_x} at \{early_a}")
+  let shut = rf_track(t, 40)
+  let shut_x = shut[shut.length() - 1]
+  debug_assert((shut_x - (open_x - travel)).abs() < 1.0, "shut: the page \{travel} further left (\{open_x} → \{shut_x})")
+  let mid = rf_between(shut, shut_x, open_x)
+  debug_assert(mid >= 8, "the page's edge goes there over many frames, never in one: \{mid} frames on the way")
+  debug_assert(rf_most_step(open_x, shut) < 16.0, "no frame steps far: \{rf_most_step(open_x, shut)}")
+  debug_assert(rf_drawn(t, rail_label).0 < 0.0, "the rail gone once the fold rests")
+  debug_assert(t.query(view::Role::Button, label=rail_label) is None, "and out of reach")
+  // (open again: the same way back)
+  rf_toggle(m)
+  let back = rf_track(t, 40)
+  let back_x = back[back.length() - 1]
+  debug_assert(m.rail_shown() && (back_x - open_x).abs() < 1.0, "open again: \{back_x}")
+  debug_assert(rf_between(back, shut_x, open_x) >= 8 && rf_most_step(shut_x, back) < 16.0, "back over many frames: \{rf_between(back, shut_x, open_x)}")
+  let (end_x, end_a) = rf_drawn(t, rail_label)
+  debug_assert((end_x - rail_x).abs() < 0.5 && end_a > 0.99, "the rail where it was, whole: \{end_x} at \{end_a}")
+  t.dispose()
+}
+
+test "rail fold: turned back mid-way it goes back from where it is, never jumping to an end" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = rf_tester(m)
+  t.run_shown(600.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_shown(600.0)
+  let (open_x, _) = rf_drawn(t, "greet.ts")
+  rf_toggle(m)
+  let out = rf_track(t, 5)
+  let at = out[out.length() - 1]
+  debug_assert(at < open_x - 1.0, "on its way: \{at}")
+  rf_toggle(m)
+  let back = rf_track(t, 40)
+  debug_assert(rf_most_step(at, back) < 16.0, "turned back without a jump: \{rf_most_step(at, back)}")
+  debug_assert((back[back.length() - 1] - open_x).abs() < 1.0, "open again")
+  t.dispose()
+}
+
+test "rail fold: with Reduce motion ⌘B shuts it at once; a narrower window folds it at once" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = rf_tester(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
+  t.run_shown(600.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_shown(600.0)
+  let (open_x, _) = rf_drawn(t, "greet.ts")
+  rf_toggle(m)
+  t.run_shown(16.0)
+  let travel = comma_app_state::left_rail_width - comma_tokens::space_xs
+  debug_assert((rf_drawn(t, "greet.ts").0 - (open_x - travel)).abs() < 1.0, "shut in the next frame")
+  debug_assert(rf_drawn(t, msg("nav_home")).0 < 0.0, "the rail gone at once")
+  t.dispose()
+}
+
+test "rail fold: the slot's width goes from the rail's to the window's gutter" {
+  debug_assert(rail_slot_width(0.0) == comma_app_state::left_rail_width, "open: the rail's width")
+  debug_assert(rail_slot_width(1.0) == comma_tokens::space_xs, "shut: the gutter")
+  debug_assert(rail_slot_width(0.5) == (comma_app_state::left_rail_width + comma_tokens::space_xs) / 2.0, "half way")
+  debug_assert(rail_slot_width(1.2) == comma_tokens::space_xs && rail_slot_width(-0.2) == comma_app_state::left_rail_width, "held to its ends as a spring overshoots")
+}

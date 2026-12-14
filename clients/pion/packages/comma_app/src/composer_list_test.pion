@@ -1,0 +1,63 @@
+import "comma_app_state"
+import "ui"
+import "view"
+
+test "ordered_list_newline continues, preserves indent, splits, exits, and ignores non-items" {
+  debug_assert(ordered_list_newline("1. first", 8, 8) == Some(("1. first\n2. ", 12)), "continue basic")
+  debug_assert(ordered_list_newline("  9. item", 9, 9) == Some(("  9. item\n  10. ", 16)), "continue indent and rollover")
+  debug_assert(ordered_list_newline("1. foobar", 6, 6) == Some(("1. foo\n2. bar", 10)), "split middle")
+  debug_assert(ordered_list_newline("1. foo", 3, 3) == Some(("1. \n2. foo", 7)), "split start of content")
+  debug_assert(ordered_list_newline("1. foobar", 6, 9) == Some(("1. foo\n2. ", 10)), "replace selection")
+  debug_assert(ordered_list_newline("1. foo", 3, 6) == Some(("1. \n2. ", 7)), "replace full content")
+  debug_assert(ordered_list_newline("1. a\n2. ", 8, 8) == Some(("1. a\n", 5)), "exit second empty item")
+  debug_assert(ordered_list_newline("1. ", 3, 3) == Some(("", 0)), "exit first empty item")
+  debug_assert(ordered_list_newline("1. a\n2. \nmore", 8, 8) == Some(("1. a\n\nmore", 5)), "exit middle empty item")
+  debug_assert(ordered_list_newline("1.0", 3, 3) == None, "ignore decimal")
+  debug_assert(ordered_list_newline("v1.2", 4, 4) == None, "ignore version")
+  debug_assert(ordered_list_newline("1.foo", 5, 5) == None, "ignore missing space")
+  debug_assert(ordered_list_newline("1234567890. too long", 20, 20) == None, "ignore 10 digits")
+  debug_assert(ordered_list_newline("1. foo", 1, 1) == None, "ignore caret before dot")
+  debug_assert(ordered_list_newline("1. foo", 2, 2) == None, "ignore caret before space")
+}
+
+test "ordered_list_after_single_newline triggers only on single newline insertion" {
+  debug_assert(ordered_list_after_single_newline("1. first", "1. first\n") == Some(("1. first\n2. ", 12)), "soft newline continue")
+  debug_assert(ordered_list_after_single_newline("1. a\n2. ", "1. a\n2. \n") == Some(("1. a\n", 5)), "soft newline exit")
+  debug_assert(ordered_list_after_single_newline("1. first", "1. first\n2. ") == None, "ignore re-entrant continuation")
+  debug_assert(ordered_list_after_single_newline("1. first", "1. first\n\n") == None, "ignore multi-line paste")
+  debug_assert(ordered_list_after_single_newline("1. first\n", "1. first") == None, "ignore deletion")
+  debug_assert(ordered_list_after_single_newline("1. first\n2. second", "1. first\n\n2. second", caret=9) == Some(("1. first\n2. \n2. second", 12)), "non-final line end continue with caret")
+  debug_assert(ordered_list_after_single_newline("1. a\n", "1. a\n\n", caret=6) == None, "blank line does not continue")
+  debug_assert(ordered_list_after_single_newline("1. a\nb", "1. a\n", caret=5) == None, "backspace after newline does not continue")
+}
+
+test "compact_composer Shift+Enter continues ordered list, exits on empty item, and keeps mention tokens" {
+  let (m, fx, t) = cg_home()
+  more_fed(m, comma_app_state::MoreFeed::Mentions([
+    comma_app_state::MentionRow::{
+      kind: comma_app_state::MentionKind::MentionTask,
+      id: "t-1",
+      label: "Ship v2",
+      detail: "in_progress",
+    },
+  ]))
+  t.run_for(50.0)
+  t.type_text("1. ")
+  t.type_text("@Ship")
+  t.run_for(100.0)
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  t.key(ui::key_enter, mods=ui::mod_shift_key)
+  t.run_for(100.0)
+  debug_assert(cg_field(t).value == "1. Ship v2 \n2. ", "continued after mention token: \{cg_field(t).value}")
+
+  // Pressing Shift+Enter on empty "2. " exits the list cleanly.
+  t.key(ui::key_enter, mods=ui::mod_shift_key)
+  t.run_for(100.0)
+  debug_assert(cg_field(t).value == "1. Ship v2 \n", "exited empty item: \{cg_field(t).value}")
+
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(cg_sends(fx) == ["1. [Ship v2](comma:task/t-1) \n"], "mention wire text preserved")
+  t.dispose()
+}

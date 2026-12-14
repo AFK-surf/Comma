@@ -110,7 +110,9 @@ function paxRecord(key: string, value: string): string {
   return `${length}${body}`;
 }
 
-const padding = (size: number) => Buffer.alloc((512 - (size % 512)) % 512);
+/** Zeros for padding and the end-of-archive blocks: shared, never written to. */
+const ZEROS = Buffer.alloc(1024);
+const padding = (size: number) => ZEROS.subarray(0, (512 - (size % 512)) % 512);
 
 /** The blocks for one entry's header (with a PAX header first when a name does not fit). */
 function entryHeader(name: string, type: string, options: { mode: number; size: number; mtime: number; linkname?: string; uid?: number; gid?: number }): Buffer[] {
@@ -123,24 +125,66 @@ function entryHeader(name: string, type: string, options: { mode: number; size: 
   return [header(`PaxHeaders/${short}`.slice(0, 99), "x", { mode: 0o644, size: pax.length, mtime: options.mtime }), pax, padding(pax.length), header(short, type, { ...options, linkname: options.linkname?.slice(0, 99) })];
 }
 
-/** A writable sink that respects backpressure. */
-function writer(stream: Writable) {
-  return (chunk: Buffer): Effect.Effect<void, Error> =>
-    Effect.callback<void, Error>((resume) => {
-      if (stream.destroyed) return resume(Effect.fail(fail("archive stream closed")));
-      const ok = stream.write(chunk, (error) => error && resume(Effect.fail(error)));
-      if (ok) return resume(Effect.void);
-      const onDrain = () => {
-        stream.off("error", onError);
-        resume(Effect.void);
-      };
-      const onError = (error: Error) => {
+const BATCH = 64 * 1024;
+
+/**
+ * A writable sink that respects backpressure. Small writes (tar headers, padding, small files) are gathered into one
+ * chunk of up to 64 KiB before they reach `stream`; a larger one goes on its own after what was gathered. `put` and
+ * `flush` return a promise only when the stream asks to wait.
+ */
+function batchWriter(stream: Writable) {
+  let batch = Buffer.allocUnsafe(BATCH);
+  let used = 0;
+  const send = (chunk: Buffer): Promise<void> | undefined => {
+    if (stream.destroyed) return Promise.reject(fail("archive stream closed"));
+    let failed: Error | undefined;
+    let onFail: ((error: Error) => void) | undefined;
+    const ok = stream.write(chunk, (error) => {
+      if (!error) return;
+      failed ??= error;
+      onFail?.(error);
+    });
+    if (ok) return undefined;
+    if (failed) return Promise.reject(failed);
+    return new Promise<void>((resolve, reject) => {
+      const done = (error?: Error) => {
         stream.off("drain", onDrain);
-        resume(Effect.fail(error));
+        stream.off("error", onError);
+        onFail = undefined;
+        if (error) reject(error);
+        else resolve();
       };
+      const onDrain = () => done();
+      const onError = (error: Error) => done(error);
+      onFail = done;
       stream.once("drain", onDrain);
       stream.once("error", onError);
     });
+  };
+  const flush = (): Promise<void> | undefined => {
+    if (used === 0) return undefined;
+    const chunk = batch.subarray(0, used);
+    batch = Buffer.allocUnsafe(BATCH);
+    used = 0;
+    return send(chunk);
+  };
+  const gather = (chunk: Buffer) => {
+    chunk.copy(batch, used);
+    used += chunk.length;
+  };
+  /** Writes `chunk`: one that is `owned` may be handed to the stream as it is, any other is copied before this returns. */
+  const put = (chunk: Buffer, owned = false): Promise<void> | undefined => {
+    if (chunk.length <= BATCH - used) return void gather(chunk);
+    const waited = flush();
+    if (chunk.length < BATCH) {
+      if (!waited) return void gather(chunk);
+      const copy = owned ? chunk : Buffer.from(chunk);
+      return waited.then(() => gather(copy));
+    }
+    const whole = owned ? chunk : Buffer.from(chunk);
+    return waited ? waited.then(() => send(whole)) : send(whole);
+  };
+  return { put, flush };
 }
 
 /** Where a link's target lands in the archive: resolved through existing parents, inside one of the trees. */
@@ -192,106 +236,120 @@ export function writeTarTrees(out: Writable, trees: ArchiveTree[], options: { co
       out.once("error", resolve);
       compressor.once("error", resolve);
     });
-    const write = writer(compressor);
+    const w = batchWriter(compressor);
     const seen = new Set<string>();
     let expanded = 0;
-    const aborted = () => options.signal?.aborted === true;
-
-    const emit = (name: string, body: Buffer) =>
-      Effect.gen(function* () {
-        if (seen.has(name)) return yield* Effect.fail(fail("selected roots contain colliding archive paths"));
-        seen.add(name);
-        for (const block of entryHeader(name, "0", { mode: 0o600, size: body.length, mtime: 0 })) yield* write(block);
-        yield* write(body);
-        yield* write(padding(body.length));
+    // An interrupted step stops at its next entry or chunk, as a cancelled archive does.
+    let interrupted: AbortSignal | undefined;
+    const aborted = () => options.signal?.aborted === true || interrupted?.aborted === true;
+    // The walk is plain async code: an Effect per entry costs more than the entry (a fiber step, a callback per write).
+    const step = (body: () => Promise<void>) =>
+      Effect.tryPromise({
+        try: (signal) => {
+          interrupted = signal;
+          return body();
+        },
+        catch: (e) => e as Error,
       });
 
-    for (const entry of hooks.leading ?? []) yield* emit(entry.name, entry.body);
+    const emit = async (name: string, body: Buffer) => {
+      if (seen.has(name)) throw fail("selected roots contain colliding archive paths");
+      seen.add(name);
+      for (const block of entryHeader(name, "0", { mode: 0o600, size: body.length, mtime: 0 })) await w.put(block, true);
+      await w.put(body);
+      await w.put(padding(body.length), true);
+    };
 
-    const visit = (tree: ArchiveTree, path: string, entry: Dirent | null): Effect.Effect<void, Error> =>
-      Effect.gen(function* () {
-        if (aborted()) return yield* Effect.fail(fail("archive cancelled"));
-        const rel = relative(tree.source, path);
-        const name = toSlash(join(tree.prefix, rel)).replace(/^\.\//, "");
-        // A file a running process removed after its directory was read is gone, not an error (as GNU tar).
-        const info: Stats | null = yield* Effect.try({ try: () => lstatOrNull(path), catch: (e) => e as Error });
-        if (!info) return;
-        const isDirectory = info.isDirectory();
-        if (hooks.exclude?.(path, isDirectory)) return;
-        if (entry && skipRegenerableArchiveCache(name, isDirectory, entry.name)) return;
-        let linkname = "";
-        if (info.isSymbolicLink()) {
-          const destination = yield* Effect.try({ try: () => treeDestination(resolved, archiveLinkTarget(path)), catch: (e) => e as Error }).pipe(
-            Effect.catch((error: Error) =>
-              hooks.outsideLink && error.message === OUTSIDE_ROOTS
-                ? Effect.sync(() => (hooks.outsideLink!(rel), null))
-                : Effect.fail(new Error(`${error.message}: ${rel}`)),
-            ),
-          );
-          if (destination === null) return;
-          linkname = toSlash(relative(dirname(join(tree.prefix, rel)), destination));
-        } else if (!isDirectory && !info.isFile()) {
-          // A socket, pipe or device is a running process's endpoint, not data: nothing to carry to another machine.
-          if (info.isSocket() || info.isFIFO() || info.isBlockDevice() || info.isCharacterDevice()) return;
-          return yield* Effect.fail(fail(`unsupported archive entry: ${rel}`));
-        }
-        if (info.isFile()) {
-          if (info.size > fileLimit) return yield* Effect.fail(fail(`archive file too large: ${rel}`));
-          if (info.size > MIGRATION_BYTE_LIMIT - expanded) return yield* Effect.fail(fail("archive expanded size exceeds limit"));
-          expanded += info.size;
-        }
-        if (seen.has(name)) return yield* Effect.fail(fail("selected roots contain colliding archive paths"));
-        seen.add(name);
-        const mode = info.mode & 0o7777;
-        const mtime = info.mtimeMs / 1000;
-        if (isDirectory) {
-          for (const block of entryHeader(`${name}/`, "5", { mode, size: 0, mtime, uid: info.uid, gid: info.gid })) yield* write(block);
-          const children = yield* Effect.try({ try: () => readdirOrEmpty(path), catch: (e) => e as Error });
-          for (const child of children) yield* visit(tree, join(path, child.name), child);
+    const visit = async (tree: ArchiveTree, path: string, entry: Dirent | null): Promise<void> => {
+      if (aborted()) throw fail("archive cancelled");
+      const rel = relative(tree.source, path);
+      const name = toSlash(join(tree.prefix, rel)).replace(/^\.\//, "");
+      // A file a running process removed after its directory was read is gone, not an error (as GNU tar).
+      const info = lstatOrNull(path);
+      if (!info) return;
+      const isDirectory = info.isDirectory();
+      if (hooks.exclude?.(path, isDirectory)) return;
+      if (entry && skipRegenerableArchiveCache(name, isDirectory, entry.name)) return;
+      let linkname = "";
+      if (info.isSymbolicLink()) {
+        let destination: string;
+        try {
+          destination = treeDestination(resolved, archiveLinkTarget(path));
+        } catch (e) {
+          const error = e as Error;
+          if (!hooks.outsideLink || error.message !== OUTSIDE_ROOTS) throw new Error(`${error.message}: ${rel}`);
+          hooks.outsideLink(rel);
           return;
         }
-        if (linkname) {
-          for (const block of entryHeader(name, "2", { mode, size: 0, mtime, linkname, uid: info.uid, gid: info.gid })) yield* write(block);
-          return;
-        }
-        const fd = yield* Effect.try({ try: () => openOrNull(path), catch: (e) => e as Error });
-        if (fd === null) return;
-        yield* Effect.acquireUseRelease(
-          Effect.succeed(fd),
-          () =>
-            Effect.gen(function* () {
-              for (const block of entryHeader(name, "0", { mode, size: info.size, mtime, uid: info.uid, gid: info.gid })) yield* write(block);
-              yield* copyFile(fd, info.size, write, aborted);
-              yield* write(padding(info.size));
-            }),
-          () => Effect.sync(() => closeSync(fd)),
-        );
-      });
-
-    for (const tree of resolved) {
-      const children = yield* Effect.try({ try: () => readdirSync(tree.source, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)), catch: (e) => e as Error });
-      for (const child of children) yield* visit(tree, join(tree.source, child.name), child);
-    }
-    if (hooks.trailing) {
-      for (const entry of yield* hooks.trailing(MIGRATION_BYTE_LIMIT - expanded)) {
-        if (entry.body) {
-          yield* emit(entry.name, entry.body);
-          continue;
-        }
-        if (!entry.file) continue;
-        const size = yield* Effect.try({ try: () => lstatSync(entry.file!).size, catch: (e) => e as Error });
-        if (seen.has(entry.name)) return yield* Effect.fail(fail("selected roots contain colliding archive paths"));
-        seen.add(entry.name);
-        for (const block of entryHeader(entry.name, "0", { mode: 0o600, size, mtime: 0 })) yield* write(block);
-        yield* Effect.acquireUseRelease(
-          Effect.try({ try: () => openSync(entry.file!, constants.O_RDONLY | constants.O_NOFOLLOW), catch: (e) => e as Error }),
-          (fd) => copyFile(fd, size, write, aborted),
-          (fd) => Effect.sync(() => closeSync(fd)),
-        );
-        yield* write(padding(size));
+        linkname = toSlash(relative(dirname(join(tree.prefix, rel)), destination));
+      } else if (!isDirectory && !info.isFile()) {
+        // A socket, pipe or device is a running process's endpoint, not data: nothing to carry to another machine.
+        if (info.isSocket() || info.isFIFO() || info.isBlockDevice() || info.isCharacterDevice()) return;
+        throw fail(`unsupported archive entry: ${rel}`);
       }
+      if (info.isFile()) {
+        if (info.size > fileLimit) throw fail(`archive file too large: ${rel}`);
+        if (info.size > MIGRATION_BYTE_LIMIT - expanded) throw fail("archive expanded size exceeds limit");
+        expanded += info.size;
+      }
+      if (seen.has(name)) throw fail("selected roots contain colliding archive paths");
+      seen.add(name);
+      const mode = info.mode & 0o7777;
+      const mtime = info.mtimeMs / 1000;
+      if (isDirectory) {
+        for (const block of entryHeader(`${name}/`, "5", { mode, size: 0, mtime, uid: info.uid, gid: info.gid })) await w.put(block, true);
+        for (const child of readdirOrEmpty(path)) await visit(tree, join(path, child.name), child);
+        return;
+      }
+      if (linkname) {
+        for (const block of entryHeader(name, "2", { mode, size: 0, mtime, linkname, uid: info.uid, gid: info.gid })) await w.put(block, true);
+        return;
+      }
+      const fd = openOrNull(path);
+      if (fd === null) return;
+      try {
+        for (const block of entryHeader(name, "0", { mode, size: info.size, mtime, uid: info.uid, gid: info.gid })) await w.put(block, true);
+        await copyFile(fd, info.size, w.put, aborted);
+        await w.put(padding(info.size), true);
+      } finally {
+        closeSync(fd);
+      }
+    };
+
+    yield* step(async () => {
+      for (const entry of hooks.leading ?? []) await emit(entry.name, entry.body);
+      for (const tree of resolved) {
+        const children = readdirSync(tree.source, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        for (const child of children) await visit(tree, join(tree.source, child.name), child);
+      }
+    });
+    if (hooks.trailing) {
+      const entries = yield* hooks.trailing(MIGRATION_BYTE_LIMIT - expanded);
+      yield* step(async () => {
+        for (const entry of entries) {
+          if (entry.body) {
+            await emit(entry.name, entry.body);
+            continue;
+          }
+          if (!entry.file) continue;
+          const size = lstatSync(entry.file).size;
+          if (seen.has(entry.name)) throw fail("selected roots contain colliding archive paths");
+          seen.add(entry.name);
+          for (const block of entryHeader(entry.name, "0", { mode: 0o600, size, mtime: 0 })) await w.put(block, true);
+          const fd = openSync(entry.file, constants.O_RDONLY | constants.O_NOFOLLOW);
+          try {
+            await copyFile(fd, size, w.put, aborted);
+          } finally {
+            closeSync(fd);
+          }
+          await w.put(padding(size), true);
+        }
+      });
     }
-    yield* write(Buffer.alloc(1024));
+    yield* step(async () => {
+      await w.put(ZEROS, true);
+      await w.flush();
+    });
     yield* Effect.raceFirst(
       Effect.promise(() => new Promise<void>((resolve) => (out.writableFinished ? resolve() : (out.once("finish", () => resolve()), out.once("close", () => resolve()), compressor.end())))),
       Effect.promise(() => outError).pipe(Effect.flatMap((e) => Effect.fail(e))),
@@ -328,21 +386,20 @@ const openOrNull = (path: string): number | null => {
  * Copies `size` bytes of an open file. A running process may still write it: bytes it appended are left out, and a file
  * it truncated is padded with zeros to the size its header promised (as GNU tar).
  */
-function copyFile(fd: number, size: number, write: (chunk: Buffer) => Effect.Effect<void, Error>, aborted: () => boolean): Effect.Effect<void, Error> {
-  return Effect.gen(function* () {
-    const buffer = Buffer.alloc(256 * 1024);
-    let left = size;
-    while (left > 0) {
-      if (aborted()) return yield* Effect.fail(fail("archive cancelled"));
-      const n = readSync(fd, buffer, 0, Math.min(buffer.length, left), null);
-      if (n === 0) {
-        for (; left > 0; left -= Math.min(buffer.length, left)) yield* write(Buffer.alloc(Math.min(buffer.length, left)));
-        return;
-      }
-      left -= n;
-      yield* write(Buffer.from(buffer.subarray(0, n)));
+async function copyFile(fd: number, size: number, put: (chunk: Buffer, owned?: boolean) => Promise<void> | undefined, aborted: () => boolean): Promise<void> {
+  const buffer = Buffer.allocUnsafe(Math.min(256 * 1024, Math.max(size, 1)));
+  let left = size;
+  while (left > 0) {
+    if (aborted()) throw fail("archive cancelled");
+    const n = readSync(fd, buffer, 0, Math.min(buffer.length, left), null);
+    if (n === 0) {
+      for (; left > 0; left -= Math.min(buffer.length, left)) await put(Buffer.alloc(Math.min(buffer.length, left)), true);
+      return;
     }
-  });
+    left -= n;
+    // Not owned: copied before the next read reuses the buffer.
+    await put(buffer.subarray(0, n));
+  }
 }
 
 /** A whole tree as a gzipped tar in memory (small trees and tests). */
@@ -361,30 +418,56 @@ type Header = { name: string; type: string; mode: number; size: number; linkname
 
 /** Reads tar entries from a decompressed stream: each entry's body is read (bounded) or skipped before the next. */
 class TarReader {
+  /** Decompressed chunks not yet taken; the first is taken up to `offset`. */
   private buffered: Buffer[] = [];
+  private offset = 0;
+  /** Bytes in `buffered` past `offset`. */
   private length = 0;
   private ended = false;
   private readonly iterator: AsyncIterator<Buffer>;
   constructor(stream: Readable) {
     this.iterator = (stream as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
   }
-  private async fill(n: number): Promise<boolean> {
+  /** Whether `n` bytes are buffered, reading more when they are not (most headers are already there). */
+  private fill(n: number): boolean | Promise<boolean> {
+    return this.length >= n || this.more(n);
+  }
+  private async more(n: number): Promise<boolean> {
     while (this.length < n && !this.ended) {
       const next = await this.iterator.next();
       if (next.done) this.ended = true;
-      else {
+      else if (next.value.length) {
         this.buffered.push(next.value);
         this.length += next.value.length;
       }
     }
     return this.length >= n;
   }
+  /** The next `n` buffered bytes: a view of one chunk when they lie in it, else a copy. */
   private take(n: number): Buffer {
-    const joined = this.buffered.length === 1 ? this.buffered[0] : Buffer.concat(this.buffered);
-    const out = joined.subarray(0, n);
-    const rest = joined.subarray(n);
-    this.buffered = rest.length ? [rest] : [];
-    this.length = rest.length;
+    if (n === 0) return Buffer.alloc(0);
+    const first = this.buffered[0]!;
+    this.length -= n;
+    if (first.length - this.offset >= n) {
+      const out = first.subarray(this.offset, this.offset + n);
+      this.offset += n;
+      if (this.offset === first.length) {
+        this.buffered.shift();
+        this.offset = 0;
+      }
+      return out;
+    }
+    const out = Buffer.allocUnsafe(n);
+    for (let copied = 0; copied < n; ) {
+      const chunk = this.buffered[0]!;
+      const end = Math.min(chunk.length, this.offset + n - copied);
+      copied += chunk.copy(out, copied, this.offset, end);
+      this.offset = end;
+      if (this.offset === chunk.length) {
+        this.buffered.shift();
+        this.offset = 0;
+      }
+    }
     return out;
   }
   async read(n: number): Promise<Buffer> {
@@ -396,7 +479,8 @@ class TarReader {
     let left = n;
     while (left > 0) {
       if (!(await this.fill(1))) throw fail("unexpected EOF");
-      const chunk = this.take(Math.min(left, this.length, 1024 * 1024));
+      // What the first chunk holds: no copy.
+      const chunk = this.take(Math.min(left, this.buffered[0]!.length - this.offset, 1024 * 1024));
       sink(chunk);
       left -= chunk.length;
     }
@@ -411,7 +495,7 @@ class TarReader {
         throw fail("unexpected EOF");
       }
       const block = this.take(512);
-      if (block.every((b) => b === 0)) return null;
+      if (zeroBlock(block)) return null;
       const field = (start: number, length: number) => {
         const raw = block.subarray(start, start + length);
         const end = raw.indexOf(0);
@@ -453,8 +537,16 @@ class TarReader {
   }
   async skipPadding(size: number) {
     const pad = (512 - (size % 512)) % 512;
-    if (pad) await this.read(pad);
+    if (!pad) return;
+    if (!(await this.fill(pad))) throw fail("unexpected EOF");
+    this.take(pad);
   }
+}
+
+/** Whether a header block is all zeros (the end of the archive): a header's name makes its first byte nonzero. */
+function zeroBlock(block: Buffer): boolean {
+  for (let i = 0; i < block.length; i++) if (block[i] !== 0) return false;
+  return true;
 }
 
 function parsePax(body: Buffer): Record<string, string> {
@@ -489,12 +581,23 @@ function rejectExistingSymlink(path: string) {
   }
 }
 
-function ensureSafeArchiveParent(root: string, target: string) {
-  const rel = relative(root, dirname(target));
+/**
+ * Directories a restore found or made under its root, each with whether it is set-group-ID (a directory made in one
+ * inherits it on Linux), or `undefined` when that is not known. While entries are written nothing removes a directory
+ * (`makeWay` refuses to) and links come only after them, so a directory found once stays a directory.
+ */
+type VerifiedDirs = Map<string, boolean | undefined>;
+const S_ISGID = 0o2000;
+
+function ensureSafeArchiveParent(root: string, target: string, verified?: VerifiedDirs) {
+  const parent = dirname(target);
+  if (verified?.has(parent)) return;
+  const rel = relative(root, parent);
   if (!rel) return;
   let current = root;
   for (const part of rel.split(sep)) {
     current = join(current, part);
+    if (verified?.has(current)) continue;
     let info: Stats | null = null;
     try {
       info = lstatSync(current);
@@ -504,14 +607,18 @@ function ensureSafeArchiveParent(root: string, target: string) {
     if (info) {
       if (info.isSymbolicLink()) throw fail(`archive path crosses symlink: ${current}`);
       if (!info.isDirectory()) throw fail(`archive path parent is not a directory: ${current}`);
+      verified?.set(current, (info.mode & S_ISGID) !== 0);
       continue;
     }
+    let made = true;
     try {
       mkdirSync(current, 0o755);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      made = false;
     }
     rejectExistingSymlink(current);
+    if (made) verified?.set(current, undefined);
   }
 }
 
@@ -570,7 +677,14 @@ export function restoreTar(input: Readable, root: string, options: { codec: Arch
     yield* Effect.tryPromise({
       try: async () => {
         const links: Header[] = [];
+        // Directories whose mode is set last: those whose mode is not already the archive's.
         const directories: Header[] = [];
+        const verified: VerifiedDirs = new Map([[base, (lstatSync(base).mode & S_ISGID) !== 0]]);
+        // A directory entry sets its mode once: one named again leaves it to the first (as when every mode was set last,
+        // the first entry's last).
+        const directoryEntries = new Set<string>();
+        // The mode `mkdir(path, 0o700)` gives a directory under a parent that is not set-group-ID (the umask's part).
+        let madeMode: number | undefined;
         let expanded = 0;
         while (true) {
           const entry = await reader.next();
@@ -595,18 +709,44 @@ export function restoreTar(input: Readable, root: string, options: { codec: Arch
           const refused = hooks.refuse?.(target);
           if (refused) throw fail(refused);
           switch (entry.type) {
-            case "5":
-              ensureSafeArchiveParent(base, target);
-              makeWay(target, "directory");
-              mkdirSync(target, { recursive: true, mode: 0o700 });
-              directories.push(entry);
+            case "5": {
+              ensureSafeArchiveParent(base, target, verified);
+              // As makeWay: a directory stays, a file or link in the way is removed, never followed. Most targets are new:
+              // `mkdir` (which never follows a link either) comes first, and what is there is looked at when it fails.
+              let info: Stats | null = null;
+              try {
+                mkdirSync(target, 0o700);
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+                info = lstatSync(target);
+              }
+              if (info && !info.isDirectory()) unlinkSync(target);
+              let mode: number;
+              if (info?.isDirectory()) {
+                mode = info.mode & 0o7777;
+                verified.set(target, (info.mode & S_ISGID) !== 0);
+              } else {
+                if (info) mkdirSync(target, 0o700);
+                const inherits = verified.get(dirname(target)) !== false;
+                if (inherits || madeMode === undefined) {
+                  const made = lstatSync(target).mode & 0o7777;
+                  if (!inherits) madeMode = made;
+                  mode = made;
+                } else mode = madeMode;
+                verified.set(target, (mode & S_ISGID) !== 0);
+              }
+              if (!directoryEntries.has(target)) {
+                directoryEntries.add(target);
+                if (mode !== (entry.mode & 0o777)) directories.push(entry);
+              }
               count.entries++;
               break;
+            }
             case "0":
             case "\0":
             case "7": {
               if (entry.size > fileLimit) throw fail(`archive file too large: ${entry.name}`);
-              ensureSafeArchiveParent(base, target);
+              ensureSafeArchiveParent(base, target, verified);
               makeWay(target, "file");
               const fd = openSync(target, constants.O_CREAT | constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW, entry.mode & 0o777);
               try {

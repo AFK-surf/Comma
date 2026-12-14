@@ -218,15 +218,16 @@ fn apps_loading(parent : view::View, label : String) -> Unit {
 }
 
 // (words wrapping, each line in the middle: `text-center`)
-fn centered_words(parent : view::View, words : String, role : comma_tokens::TypeRole, ink : () -> Int64, weight~ : Int = comma_tokens::weight_regular) -> Unit {
+// (`balance`: its lines of even length, `text-balance`)
+fn centered_words(parent : view::View, words : String, role : comma_tokens::TypeRole, ink : () -> Int64, weight~ : Int = comma_tokens::weight_regular, balance~ : Bool = false) -> Unit {
   let _ = parent.box(fn(w : view::View) -> Unit {
-    let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(words), look=comma_ui::words_in(role, weight=weight, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(ink))
+    let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(words), look={ ..comma_ui::words_in(role, weight=weight, wrap=true), balance }).words_centered(view::Live::Is(true)).ink(view::Live::By(ink))
   })
 }
 
 // (AppsRoute's empty Workspace: `flex-col items-center gap-lg px-md py-7xl text-center`, a `size-12 rounded-xl
 // bg-secondary` square with its `size-6 text-fg-secondary` glyph, the title `text-md font-medium`, its words `text-sm
-// text-tertiary max-w-(--container-xs)`, then New app (primary sm))
+// text-tertiary max-w-(--container-xs) text-balance`, then New app (primary sm))
 fn apps_empty(parent : view::View, m : comma_app_state::AppModel) -> Unit {
   let _ = parent.box(fn(e : view::View) -> Unit {
     let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_7xl, comma_tokens::space_md, comma_tokens::space_7xl)))
@@ -237,7 +238,7 @@ fn apps_empty(parent : view::View, m : comma_app_state::AppModel) -> Unit {
     let _ = e.box(fn(t : view::View) -> Unit {
       let _ = t.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).max_width(view::Live::Is(Some(comma_ui::tw(80.0))))
       centered_words(t, msg("mini_apps_empty_title"), comma_tokens::type_scale_text_md, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-      centered_words(t, msg("mini_apps_empty"), comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+      centered_words(t, msg("mini_apps_empty"), comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, balance=true)
     })
     let _ = comma_ui::button_node(e, fn() { msg("mini_apps_new") }, fn() { new_app(m) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm)
   })
@@ -452,7 +453,7 @@ fn strip_tab(parent : view::View, words : () -> String, glyph : comma_icons::Ico
     let _ = words_node(tab, words, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
     // (its × under the pointer, as a sidebar tab's)
     tab.show(fn() { tab.pointed_in() || ui::pointing() == ui::Pointing::Finger }, fn(x : view::View) -> Unit {
-      let _ = comma_ui::icon_button_node(x, ic("XIcon"), fn() { en_zh("Close ", "关闭 ") + words() }, close, size=comma_ui::Size::Xs)
+      let _ = comma_ui::icon_button_node(x, ic("XIcon"), fn() { msg("common_close_named", args=[("name", words())]) }, close, size=comma_ui::Size::Xs)
     })
   })
 }
@@ -508,7 +509,7 @@ fn app_body(p : view::View, m : comma_app_state::AppModel, a : comma_app_state::
         web_slot(s, WebSlot::MiniAppSlot(a.id), fn(ph : view::View) {
           let _ = comma_ui::icon_node(ph, ic("SquareGridCircleIcon"), comma_tokens::space_4xl, fn() { comma_ui::colors().fg_quaternary })
           let _ = words_node(ph, fn() { app_name(m, a.id) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
-          let _ = words_node(ph, fn() { match apps_host.v { Some(h) => (h.status)(a.id).unwrap_or(en_zh("Runs in its own isolated web view", "运行在独立隔离的 Web 视图中")); None => en_zh("Runs in its own isolated web view", "运行在独立隔离的 Web 视图中") } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+          let _ = words_node(ph, fn() { match apps_host.v { Some(h) => (h.status)(a.id).unwrap_or(msg("mini_app_isolated_web_view")); None => msg("mini_app_isolated_web_view") } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
         })
       }
     })
@@ -566,7 +567,7 @@ pub fn apps_page(parent : view::View, f : Frame) -> Unit {
       settings_open.set(true)
     })
   }
-  let report = report_dialog(f.layer, m)
+  let report = report_dialog(f.layer, m, parent)
   // (an app opened runs beside the gallery, in the panel at the Chat Sidebar's place and width (AppsRoute's
   // `openBeside`: the sidebar's app tab), its 0.5px border-primary edge between; the gallery made once, its scroll and
   // search kept as apps open and close beside it)
@@ -614,7 +615,7 @@ pub fn apps_page(parent : view::View, f : Frame) -> Unit {
     )
   })
   app_link_page(parent, m)
-  app_settings_dialog(f.layer, m, settings_open, settings_for)
+  app_settings_dialog(f.layer, m, settings_open, settings_for, parent)
 }
 
 ///|
@@ -641,7 +642,7 @@ fn app_link_page(parent : view::View, m : comma_app_state::AppModel) -> Unit {
 // (the running app's Report (MiniAppChromeHost's dialog, `variant="input"`): titled Report <name>, its words, the
 // reason (at most 2000), Cancel and Send (destructive, off while the reason is blank); sent, the toast says so, or that
 // it could not be. How to ask for it: the app's id and name)
-fn report_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> (String, String) -> Unit {
+fn report_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, owner : view::View) -> (String, String) -> Unit {
   let open = signals::signal(false)
   let target : signals::Signal[(String, String)] = signals::signal(("", ""))
   let reason = ui::Field::new()
@@ -661,7 +662,7 @@ fn report_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> (Str
       }
     })
   }
-  comma_ui::dialog_node(layer, open, fn() { msg("mini_app_report_title", args=[("name", target.get().1)]) }, description=fn() { msg("mini_app_report_description") }, body=fn(b : view::View) {
+  comma_ui::dialog_node(layer, open, owner=owner, fn() { msg("mini_app_report_title", args=[("name", target.get().1)]) }, description=fn() { msg("mini_app_report_description") }, body=fn(b : view::View) {
     let _ = b.says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-report"))))
     let _ = comma_ui::input_node(b, reason, placeholder=msg("mini_app_report_reason"), label=msg("mini_app_report_reason"))
   }, actions=fn(f : view::View) {
@@ -940,9 +941,9 @@ fn rollback_app(m : comma_app_state::AppModel, id : String, num : Int64) -> Unit
 // (a grant's state as the host words it: allowed, denied, ask)
 fn grant_tone(value : String) -> Option[(String, comma_ui::Tone)] {
   match value {
-    "allowed" | "granted" => Some((en_zh("Allowed", "已允许"), comma_ui::Tone::Success))
-    "denied" => Some((en_zh("Not allowed", "未允许"), comma_ui::Tone::Error))
-    "ask" | "prompt" => Some((en_zh("Asks each time", "每次询问"), comma_ui::Tone::Gray))
+    "allowed" | "granted" => Some((msg("settings_permission_granted"), comma_ui::Tone::Success))
+    "denied" => Some((msg("settings_proactivity_not_allowed"), comma_ui::Tone::Error))
+    "ask" | "prompt" => Some((msg("mini_app_permission_asks"), comma_ui::Tone::Gray))
     _ => None
   }
 }
@@ -1321,7 +1322,7 @@ fn app_notice(parent : view::View, m : comma_app_state::AppModel, id : String, r
 // under it; the loader while it is read, why it could not be (`role=alert`), else its screenshots and its settings
 // (AppSettings): each a Settings card on the dialog's content edge, `gap-3xl` apart; then a secret's value asked for and
 // a delete confirmed over it. A change applies at once; refused, the toast says so)
-fn app_settings_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, open : signals::Signal[Bool], id : signals::Signal[String]) -> Unit {
+fn app_settings_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, open : signals::Signal[Bool], id : signals::Signal[String], owner : view::View) -> Unit {
   let read_host = fn() {
     match apps_source.v {
       Some(s) => (s.settings)(id.get())
@@ -1348,7 +1349,7 @@ fn app_settings_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, o
       m.act(comma_app_state::AppAction::RunApp(None))
     }
   }
-  comma_ui::dialog_node(layer, open, fn() { match read() { AppSettingsRead::SettingsReady(s) => s.name; _ => msg("mini_app_settings") } }, description=fn() { match read() { AppSettingsRead::SettingsReady(s) => s.line; _ => "" } }, width=comma_tokens::dialog_width_preview, body=fn(b : view::View) {
+  comma_ui::dialog_node(layer, open, owner=owner, fn() { match read() { AppSettingsRead::SettingsReady(s) => s.name; _ => msg("mini_app_settings") } }, description=fn() { match read() { AppSettingsRead::SettingsReady(s) => s.line; _ => "" } }, width=comma_tokens::dialog_width_preview, body=fn(b : view::View) {
     let _ = b.says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-settings"))))
     // (its dropdown's and menus' lists float in a layer of the dialog's own: the modal holds the presses, so one in the
     // window's layer could not be reached)
@@ -1381,7 +1382,7 @@ fn app_settings_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, o
     })
   })
   // (a secret's value: `type="password"`, Save off while it is empty)
-  comma_ui::dialog_node(layer, secret_open, fn() { msg("mini_app_secret_value", args=[("name", secret_name.get())]) }, body=fn(b : view::View) {
+  comma_ui::dialog_node(layer, secret_open, owner=owner, fn() { msg("mini_app_secret_value", args=[("name", secret_name.get())]) }, body=fn(b : view::View) {
     let _ = comma_ui::input_node(b, secret_value, label=msg("mini_app_secret_value", args=[("name", signals::untracked(fn() { secret_name.get() }))]), secret=true)
   }, actions=fn(f : view::View) {
     let _ = comma_ui::dialog_action_node(f, fn() { msg("mini_app_cancel") }, fn() { comma_ui::cause(fn() { secret_open.set(false) }) })
@@ -1397,7 +1398,7 @@ fn app_settings_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel, o
     }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { secret_value.text() == "" })
   })
   // (Delete confirmed: Delete <name>?, what it does, Cancel and Delete (destructive))
-  comma_ui::dialog_node(layer, deleting, fn() { msg("mini_app_delete_title", args=[("name", name_now())]) }, description=fn() { msg("mini_app_delete_description") }, actions=fn(f : view::View) {
+  comma_ui::dialog_node(layer, deleting, owner=owner, fn() { msg("mini_app_delete_title", args=[("name", name_now())]) }, description=fn() { msg("mini_app_delete_description") }, actions=fn(f : view::View) {
     let _ = comma_ui::dialog_action_node(f, fn() { msg("mini_app_cancel") }, fn() { comma_ui::cause(fn() { deleting.set(false) }) })
     let _ = comma_ui::dialog_action_node(f, fn() { msg("mini_app_delete_confirm") }, fn() {
       let app = signals::untracked(fn() { id.get() })

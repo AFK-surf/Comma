@@ -438,7 +438,7 @@ test "UX Gate 6: Monoid installed plugin detail renders Stations, Skills, Tool G
     tool_groups_error: "",
     tool_groups_busy: false,
     sources: [
-      comma_app_state::PluginSourceRow::{ connection_id: "conn-1", binding_id: "bind-1", toolkit: "monoid", kind: "managed_oauth", state: "needs_reauthorization", selected_account_id: "", account_labels: [], accounts: [], candidates: [], mcp_ids: [], missing_scopes: [], ccu_balance: None, active_vm_count: 0 },
+      comma_app_state::PluginSourceRow::{ connection_id: "conn-1", binding_id: "bind-1", toolkit: "monoid", kind: "managed_oauth", state: "needs_reauthorization", selected_account_id: "", account_labels: [], accounts: [], candidates: [], mcp_ids: [], missing_scopes: [], ccu_balance: None, active_vm_count: 0, account: None },
     ],
     sources_error: "",
     sources_busy: "",

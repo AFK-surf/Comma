@@ -258,7 +258,7 @@ defmodule SalixAgent.RoundConfig do
 
   # The `group.*` tools and their target list follow the Group's
   # `search_group_ids` and its targets' names, the `cxo.*` tools its
-  # `cxo_global_read`, and `swarm.decide_probation` its `operator` mark (set
+  # `cxo_global_read`, and `swarm.slack_lead_briefing` its `operator` mark (set
   # after the Group exists), which no agent record or catalog revision covers.
   defp group_search_fingerprint(runtime),
     do:
@@ -266,7 +266,7 @@ defmodule SalixAgent.RoundConfig do
          runtime[:tenant_id],
          runtime[:group_id]
        ), SalixAgent.Tools.CxoTaskSearch.enabled?(runtime[:tenant_id], runtime[:group_id]),
-       SalixAgent.Tools.OperatorProbation.offered_in?(runtime[:tenant_id], runtime[:group_id])}
+       SalixAgent.Tools.OperatorLeadBriefing.offered_in?(runtime[:tenant_id], runtime[:group_id])}
 
   @doc false
   def materialize_round_snapshot(agent_id, snapshot, session_context) do
@@ -588,9 +588,9 @@ defmodule SalixAgent.RoundConfig do
       # The Router of a `"standard"` CFT Swarm may ask another Swarm
       # (`SalixAgent.Tools.CrossSwarmAsk`); its turn is checked again on each call.
       cross_swarm_ask: role == "router" and SalixAgent.Tools.CrossSwarmAsk.standard_swarm?(group),
-      # Only an AI colleague's Group (marked `operator` by CFT) has a
-      # probation for its Router to record (`SalixAgent.Tools.OperatorProbation`).
-      operator_swarm: role == "router" and SalixAgent.Tools.OperatorProbation.offered?(group)
+      # Only an AI colleague's Group (marked `operator` by CFT) is offered
+      # `swarm.slack_lead_briefing` (`SalixAgent.Tools.OperatorLeadBriefing`).
+      operator_swarm: role == "router" and SalixAgent.Tools.OperatorLeadBriefing.offered?(group)
     }
   end
 

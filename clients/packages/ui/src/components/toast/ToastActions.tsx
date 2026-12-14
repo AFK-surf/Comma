@@ -16,7 +16,7 @@ export const ToastCloseButton = ({ onPress }: { onPress?: () => void }) => (
     aria-label="Dismiss notification"
     className={toastCloseButton}
   >
-    <XIcon className="size-2xl shrink-0" />
+    <XIcon className="size-4 shrink-0" />
   </AriaButton>
 );
 

@@ -15,6 +15,8 @@ import { join } from "node:path";
 import { log } from "../ops/log.ts";
 import { LiveFromClaude, chars, type ClaudeLiveState } from "./live.ts";
 import { BROWSER_MCP_NAME, browserMcp } from "./browser-mcp.ts";
+import { applyClaudePrivacyEnv, CLAUDE_PRIVACY_ENV } from "./claude-privacy-env.ts";
+export { applyClaudePrivacyEnv, CLAUDE_PRIVACY_ENV };
 import { CLAUDE_TOKEN_MARGIN_MS, machineClaudeToken, type Env, type MachineToken } from "./machine-logins.ts";
 import { fileCredentials, takeBack } from "./no-keychain.ts";
 import { AgentProcess, ackedOffset, debug, findRunner, linesBefore, outFile, runnerId } from "./process.ts";
@@ -229,6 +231,7 @@ export class ClaudeDriver implements AgentDriver {
     // Claude Code nudges a model that has gone a few turns without writing to the user to say what it is doing. Here
     // ordinary output reaches nobody, so the nudge turned into status posts in the chat; the instructions say when to post.
     env.CLAUDE_CODE_SILENT_TURN_REMINDER ??= "0";
+    applyClaudePrivacyEnv(env);
 
     const session = new ClaudeSession(this, sessionId, { busy: false, aborting: false, authFailure: null, closed: false }, machine?.expiresAt ?? null, new LiveFromClaude(), events);
     const label = `claude ${sessionId}`;

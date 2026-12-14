@@ -1,0 +1,257 @@
+// The desktop's loopback sign-ins (sign_in_loopback.pion, as sign-in-loopback.test.ts holds them): a plan's OAuth
+// and TokenDance's key, the browser's returns judged by their state, one of each kind at a time, the session's end, the
+// timeouts, and a TokenDance key never in the view.
+
+import "comma_protocol"
+
+fn lb_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_lb", "sess_lb", "u1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_lb\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"},{\"id\":\"ws_2\",\"group_id\":\"g_2\",\"name\":\"Two\",\"status\":\"ready\"}]}")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("models")))
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[],\"next\":\"\"}")
+  h
+}
+
+fn lb_listener(h : FakeHost) -> Int {
+  h.loop_listens[h.loop_listens.length() - 1].0
+}
+
+fn lb_body(h : FakeHost, method : String, path : String) -> String {
+  match h.find(method, path) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => ""
+  }
+}
+
+let LB_OAUTH : String = "/v1/comma/workspaces/ws_1/subscription-accounts/oauth"
+
+fn lb_begun(h : FakeHost, url : String) -> Unit {
+  debug_assert(h.respond("POST", LB_OAUTH, 200, "{\"id\":\"att_1\",\"url\":\"" + url + "\",\"expires_at\":\"2026-12-20T00:00:00Z\",\"mode\":\"callback\"}"), "begun")
+}
+
+let LB_CODEX_PAGE : String = "https://auth.openai.com/oauth/authorize?client_id=app&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&state=st_1"
+
+fn lb_profile(id : String, source : String) -> String {
+  "{\"id\":\"" + id + "\",\"name\":\"" + id + "\",\"credential_kind\":\"subscription_oauth\",\"source\":\"" + source + "\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\"}"
+}
+
+fn lb_replies(h : FakeHost, id : Int) -> Array[String] {
+  let out : Array[String] = []
+  for r in h.loop_replies {
+    if r.0 == id {
+      out.push(r.2)
+    }
+  }
+  out
+}
+
+test "loopback: Codex listens at 1455 first, begins with the callback mode, opens only its own page and finishes with the address the browser came back to" {
+  let h = lb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackSignIn("codex", "", "")))
+  let id = lb_listener(h)
+  debug_assert(h.loop_listens[0].1 == 1455 && h.loop_listens[0].2 == "/auth/callback" && h.loop_listens[0].3 == "subscription", "Codex's port, path and pages")
+  debug_assert(!h.has_request("POST", LB_OAUTH), "nothing begins before the listener is open")
+  match h.core.extra().sign_in {
+    Some(a) => debug_assert(a.mode == "loopback" && h.core.extra().sign_in_provider == "codex", "the page waits for the browser")
+    None => debug_assert(false, "waiting")
+  }
+  h.loopback_opened(id, Ok((1455, "ver", "chal", "st_host")))
+  let begin = lb_body(h, "POST", LB_OAUTH)
+  debug_assert(begin.contains("\"provider\":\"codex\"") && begin.contains("\"mode\":\"callback\""), "begun as a callback: " + begin)
+  lb_begun(h, LB_CODEX_PAGE)
+  debug_assert(h.browsers == [LB_CODEX_PAGE], "the provider's page opened")
+  // (another state: the invalid page, and the wait goes on)
+  h.loopback_visit(id, 1, "/auth/callback?code=c0&state=other")
+  debug_assert(lb_replies(h, id) == ["invalid"] && h.core.extra().sign_in is Some(_) && !h.loop_closes.contains(id), "a stranger's return is waited past")
+  h.loopback_visit(id, 2, "/auth/callback?code=c1&state=st_1")
+  debug_assert(lb_replies(h, id) == ["invalid", "received"] && h.loop_closes.contains(id), "received; the listener closes")
+  let finish = lb_body(h, "POST", LB_OAUTH + "/att_1")
+  debug_assert(finish.contains("http://localhost:1455/auth/callback?code=c1&state=st_1"), "finished with the return's address: " + finish)
+  debug_assert(h.respond("POST", LB_OAUTH + "/att_1", 200, lb_profile("pf_codex", "codex")), "finished")
+  let x = h.core.extra()
+  debug_assert(x.sign_in is None && x.sign_in_error == "" && x.profiles.length() == 1 && x.profiles[0].id == "pf_codex", "the account added")
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles"), "the profiles read again")
+}
+
+test "loopback: a page that is not the provider's, or sends the browser elsewhere, is never opened" {
+  for url in ["https://auth.openai.com.evil.example/x?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&state=s", "https://auth.openai.com/x?redirect_uri=http%3A%2F%2Flocalhost%3A9999%2Fauth%2Fcallback&state=s", "https://auth.openai.com/x?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback"] {
+    let h = lb_host()
+    h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackSignIn("codex", "", "")))
+    let id = lb_listener(h)
+    h.loopback_opened(id, Ok((1455, "v", "c", "s")))
+    lb_begun(h, url)
+    debug_assert(h.browsers.length() == 0 && h.loop_closes.contains(id) && h.core.extra().sign_in_error == "authorization_failed", "refused: " + url)
+  }
+}
+
+test "loopback: a denial or no single code shows the denied page and fails; a port in use is said" {
+  for target in ["/callback?error=access_denied&state=st_c", "/callback?state=st_c", "/callback?code=a&code=b&state=st_c"] {
+    let h = lb_host()
+    h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackSignIn("claude", "", "")))
+    let id = lb_listener(h)
+    debug_assert(h.loop_listens[0].1 == 54545 && h.loop_listens[0].2 == "/callback", "Claude's port and path")
+    h.loopback_opened(id, Ok((54545, "v", "c", "s")))
+    lb_begun(h, "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&state=st_c")
+    h.loopback_visit(id, 1, target)
+    debug_assert(lb_replies(h, id) == ["denied"] && h.core.extra().sign_in_error == "authorization_denied" && h.loop_closes.contains(id), "denied: " + target)
+    debug_assert(!h.has_request("POST", LB_OAUTH + "/att_1"), "nothing exchanged: " + target)
+  }
+  let h = lb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackSignIn("codex", "", "")))
+  h.loopback_opened(lb_listener(h), Err("authorization_port_in_use"))
+  debug_assert(h.core.extra().sign_in_error == "authorization_port_in_use" && !h.has_request("POST", LB_OAUTH), "port in use")
+}
+
+test "loopback: one of each kind at a time, the session's end and the wait's end close it; a page put away does not" {
+  let h = lb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackSignIn("codex", "", "")))
+  let first = lb_listener(h)
+  h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackSignIn("claude", "", "")))
+  let second = lb_listener(h)
+  debug_assert(first != second && h.loop_closes == [first] && h.core.extra().sign_in_provider == "claude", "the newer replaces the earlier, closed first")
+  // (the page put away: the sign-in goes on, told nowhere)
+  h.cmd(CoreCmd::Extra(ExtraCmd::SignInClear))
+  h.loopback_opened(second, Ok((54545, "v", "c", "s")))
+  debug_assert(h.has_request("POST", LB_OAUTH) && h.core.extra().sign_in is None, "goes on unshown")
+  h.advance(900001L)
+  debug_assert(h.loop_closes.contains(second) && h.core.extra().sign_in_error == "", "15 minutes: ended, said nowhere")
+  // (TokenDance waits 10 minutes; an explicit cancel closes at once)
+  h.cmd(CoreCmd::Extra(ExtraCmd::TokenDanceConnect("TokenDance")))
+  let td = lb_listener(h)
+  h.advance(600001L)
+  debug_assert(h.loop_closes.contains(td) && h.core.extra().token_dance == "authorization_expired", "10 minutes")
+  h.cmd(CoreCmd::Extra(ExtraCmd::TokenDanceConnect("TokenDance")))
+  let td2 = lb_listener(h)
+  h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackCancel("tokenDance")))
+  debug_assert(h.loop_closes.contains(td2) && h.core.extra().token_dance == "", "cancelled")
+  // (signed out: what is under way ends)
+  h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackSignIn("codex", "", "")))
+  let last = lb_listener(h)
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.loop_closes.contains(last), "the session's end closes it")
+  h.loopback_visit(last, 1, "/auth/callback?code=c&state=s")
+  debug_assert(lb_replies(h, last) == ["invalid"], "a late return is no one's")
+}
+
+test "loopback: TokenDance's PKCE page, its key exchanged once and kept out of the view, its chat models saved as one profile" {
+  let h = lb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::TokenDanceConnect("TokenDance")))
+  let id = lb_listener(h)
+  debug_assert(h.loop_listens[0].1 == 0 && h.loop_listens[0].2 == "/callback" && h.loop_listens[0].3 == "byok" && h.core.extra().token_dance == "pending", "a port of the system's")
+  h.loopback_opened(id, Ok((49152, "ver_td", "chal_td", "st_td")))
+  let page = h.browsers[0]
+  debug_assert(page.starts_with("https://tokendance.space/auth?callback_url=http%3A%2F%2F127.0.0.1%3A49152%2Fcallback%3Fstate%3Dst_td&code_challenge=chal_td&code_challenge_method=S256&app_url=app%3A%2F%2Fcomma-staging&key_name="), page)
+  h.loopback_visit(id, 1, "/callback?state=nope&code=x")
+  debug_assert(!h.has_request("POST", TOKENDANCE + "/portal"), "another state exchanges nothing")
+  h.loopback_visit(id, 2, "/callback?state=st_td&code=code_td")
+  let ex = lb_body(h, "POST", TOKENDANCE + "/portal/api/v1/auth/keys")
+  debug_assert(ex.contains("\"code\":\"code_td\"") && ex.contains("\"code_verifier\":\"ver_td\"") && ex.contains("\"code_challenge_method\":\"S256\""), ex)
+  debug_assert(h.respond("POST", TOKENDANCE + "/portal/api/v1/auth/keys", 200, "{\"key\":\"td-secret-key\"}"), "exchanged")
+  let disc = lb_body(h, "POST", "/v1/comma/workspaces/ws_1/model-discovery")
+  debug_assert(disc.contains("\"api_key\":\"td-secret-key\"") && disc.contains(TOKENDANCE_GATEWAY) && disc.contains("\"protocol\":\"responses\""), disc)
+  let x = h.core.extra()
+  debug_assert(!(x.token_dance + x.sign_in_error + x.sign_in_provider).contains("td-secret") && x.page is None, "the key is in no view")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/model-discovery", 200, "{\"data\":[{\"id\":\"m1\",\"supported_protocols\":[\"chat_completions\"]},{\"id\":\"m2\",\"supported_protocols\":[\"responses\"]},{\"id\":\"m3\"}]}"), "listed")
+  let made = lb_body(h, "POST", "/v1/comma/workspaces/ws_1/subscription-accounts")
+  debug_assert(made.contains("\"models\":[\"m1\",\"m3\"]") && made.contains("\"source\":\"custom\"") && made.contains("\"name\":\"TokenDance\"") && made.contains("\"protocol\":\"chat_completions\""), made)
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/subscription-accounts", 201, "{\"id\":\"pf_td\",\"name\":\"TokenDance\",\"credential_kind\":\"provider_api_key\",\"source\":\"custom\",\"disabled\":false,\"status\":\"active\",\"version\":\"v1\",\"connection\":{\"endpoint\":\"" + TOKENDANCE_GATEWAY + "\"}}"), "saved")
+  debug_assert(h.core.extra().token_dance == "" && h.core.extra().profiles.length() == 1, "saved, idle again")
+}
+
+test "loopback: TokenDance's exchange refused, over its bound or late is authorization_failed; no chat model is said" {
+  let run = fn(answer : (FakeHost) -> Unit) -> FakeHost {
+    let h = lb_host()
+    h.cmd(CoreCmd::Extra(ExtraCmd::TokenDanceConnect("TokenDance")))
+    let id = lb_listener(h)
+    h.loopback_opened(id, Ok((49152, "v", "c", "s")))
+    h.loopback_visit(id, 1, "/callback?state=s&code=k")
+    answer(h)
+    h
+  }
+  let a = run(fn(h : FakeHost) { let _ = h.respond("POST", TOKENDANCE + "/portal", 400, "{\"key\":\"td-x\"}") })
+  debug_assert(a.core.extra().token_dance == "authorization_failed" && !a.has_request("POST", "/v1/comma/workspaces/ws_1/model-discovery"), "refused")
+  let b = run(fn(h : FakeHost) { let _ = h.fail("POST", TOKENDANCE + "/portal", "too_large") })
+  debug_assert(b.core.extra().token_dance == "authorization_failed", "over 16 KiB")
+  let c = run(fn(h : FakeHost) { h.advance(15001L) })
+  debug_assert(c.core.extra().token_dance == "authorization_failed", "15 s")
+  let d = run(fn(h : FakeHost) {
+    let _ = h.respond("POST", TOKENDANCE + "/portal", 200, "{\"key\":\"td-y\"}")
+    let _ = h.respond("POST", "/v1/comma/workspaces/ws_1/model-discovery", 200, "{\"data\":[{\"id\":\"m2\",\"supported_protocols\":[\"responses\"]}]}")
+  })
+  debug_assert(d.core.extra().token_dance == "invalid_model_configuration" && !d.has_request("POST", "/v1/comma/workspaces/ws_1/subscription-accounts"), "no chat model")
+}
+
+fn lb_answered(h : FakeHost, method : String, path : String) -> Bool {
+  // (asked and still waiting: an answer would reach it)
+  h.find(method, path) is Some(_)
+}
+
+test "loopback: another workspace keeps the sign-in under way (its port held, never leaked), shown nowhere, finished for its own workspace" {
+  let h = lb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackSignIn("codex", "", "")))
+  let id = lb_listener(h)
+  h.loopback_opened(id, Ok((1455, "v", "c", "s")))
+  lb_begun(h, LB_CODEX_PAGE)
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("models")))
+  debug_assert(!h.loop_closes.contains(id) && h.core.extra().sign_in is None, "kept, unshown")
+  // (another plan's sign-in in the new workspace replaces it: its listener closed first, so the port is free)
+  h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackSignIn("claude", "", "")))
+  let next = lb_listener(h)
+  debug_assert(h.loop_closes == [id] && next != id, "the earlier one closed before the next listens")
+  h.loopback_opened(next, Ok((54545, "v", "c", "s")))
+  debug_assert(lb_body(h, "POST", "/v1/comma/workspaces/ws_2/subscription-accounts/oauth").contains("\"provider\":\"claude\""), "the new one is the new workspace's")
+  h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackCancel("subscription")))
+  debug_assert(h.loop_closes.contains(next), "cancelled")
+}
+
+test "loopback: a plan's earlier sign-in answering late never covers the browser's wait; the wait ends when the browser comes back" {
+  let h = lb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::SignInBegin("codex", "", "")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SignInClear))
+  h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackSignIn("codex", "", "")))
+  let id = lb_listener(h)
+  // (the earlier, device code's begin answers now)
+  debug_assert(h.respond("POST", LB_OAUTH, 200, "{\"id\":\"att_dev\",\"url\":\"https://auth.example.test/device\",\"expires_at\":\"2026-12-20T00:00:00Z\",\"mode\":\"device\",\"user_code\":\"WXYZ-1\",\"interval\":3}"), "late")
+  match h.core.extra().sign_in {
+    Some(a) => debug_assert(a.mode == "loopback", "still waiting for the browser: " + a.mode)
+    None => debug_assert(false, "waiting")
+  }
+  h.advance(4000L)
+  debug_assert(!h.has_request("POST", LB_OAUTH + "/att_dev"), "its polls never start")
+  h.loopback_opened(id, Ok((1455, "v", "c", "s")))
+  lb_begun(h, LB_CODEX_PAGE)
+  h.loopback_visit(id, 1, "/auth/callback?code=c1&state=st_1")
+  // (the browser came back: the 15 minutes no longer count; the finish has its own bound)
+  h.advance(900001L)
+  debug_assert(h.core.extra().sign_in_error != "authorization_expired", "no expiry after the return: " + h.core.extra().sign_in_error)
+}
+
+test "loopback: an empty code is a denial; a page with two states is refused; cancelling stops the steps under way" {
+  let h = lb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::LoopbackSignIn("codex", "", "")))
+  let id = lb_listener(h)
+  h.loopback_opened(id, Ok((1455, "v", "c", "s")))
+  lb_begun(h, LB_CODEX_PAGE)
+  h.loopback_visit(id, 1, "/auth/callback?code=&state=st_1")
+  debug_assert(lb_replies(h, id) == ["denied"] && h.core.extra().sign_in_error == "authorization_denied", "empty code")
+  let h2 = lb_host()
+  h2.cmd(CoreCmd::Extra(ExtraCmd::LoopbackSignIn("codex", "", "")))
+  let id2 = lb_listener(h2)
+  h2.loopback_opened(id2, Ok((1455, "v", "c", "s")))
+  lb_begun(h2, LB_CODEX_PAGE + "&state=st_2")
+  debug_assert(h2.browsers.length() == 0 && h2.core.extra().sign_in_error == "authorization_failed", "two states")
+  // (TokenDance cancelled while its models are listed: that request is stopped, the key with it)
+  let h3 = lb_host()
+  h3.cmd(CoreCmd::Extra(ExtraCmd::TokenDanceConnect("TokenDance")))
+  let id3 = lb_listener(h3)
+  h3.loopback_opened(id3, Ok((40000, "v", "c", "s")))
+  h3.loopback_visit(id3, 1, "/callback?state=s&code=k")
+  debug_assert(h3.respond("POST", TOKENDANCE + "/portal", 200, "{\"key\":\"td-z\"}"), "exchanged")
+  debug_assert(lb_answered(h3, "POST", "/v1/comma/workspaces/ws_1/model-discovery"), "listing")
+  h3.cmd(CoreCmd::Extra(ExtraCmd::LoopbackCancel("tokenDance")))
+  debug_assert(!lb_answered(h3, "POST", "/v1/comma/workspaces/ws_1/model-discovery") && h3.core.extra().token_dance == "", "stopped")
+}

@@ -16,6 +16,7 @@ import { useTaskArchive } from "../../tasks/useTaskArchive";
 import type { InlineTaskLinkAdapter } from "../thread/inline/MessageInlineElements";
 import { ChatTaskPanel, type ChatTaskOpenTarget } from "./ChatTaskPanel";
 import {
+  usePanelTaskBatchDismissal,
   usePanelTaskDismissal,
   useRefreshPanelDismissalsWhenAttended,
 } from "./chatTaskPanelDismissals";
@@ -106,6 +107,7 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   });
   const archive = useTaskArchive();
   const dismissPanelTask = usePanelTaskDismissal();
+  const dismissPanelTasks = usePanelTaskBatchDismissal();
   // A Dismiss made on another device clears its row here once the reader is back.
   useRefreshPanelDismissalsWhenAttended();
 
@@ -124,6 +126,13 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   const handleDismiss = useCallback(
     (task: ChatCreatedTask) => dismissPanelTask(task.conversationId, task.version),
     [dismissPanelTask]
+  );
+  const handleDismissAll = useCallback(
+    (tasks: readonly ChatCreatedTask[]) =>
+      dismissPanelTasks(
+        tasks.map((task) => [task.conversationId, task.version] as const)
+      ),
+    [dismissPanelTasks]
   );
   const handleOpen = useCallback(
     (task: ChatCreatedTask, target: ChatTaskOpenTarget) => {
@@ -246,6 +255,7 @@ export const ChatTaskDock = memo(function ChatTaskDock({
       items={items}
       onArchive={handleArchive}
       onDismiss={handleDismiss}
+      onDismissAll={handleDismissAll}
       onOpen={handleOpen}
       onReveal={handleReveal}
       onRevealCard={handleRevealCard}

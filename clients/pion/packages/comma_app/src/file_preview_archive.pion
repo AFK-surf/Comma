@@ -1,0 +1,877 @@
+// What an archive holds, read as archive.ts reads it (ArchiveFilePreview.tsx): a ZIP's central directory (ZIP64
+// sizes, the Info-ZIP Unicode path, DOS times) without taking anything out, so a ZIP bomb lists as its directory says;
+// a TAR's 512-byte headers (USTAR prefix, GNU long names, PAX paths); a .tar.gz or .tgz gunzipped first, at most
+// `archive_max_unpacked` bytes; a .gz of one file by its header alone. At most `archive_max_entries` entries are kept,
+// the rest counted. Then the tree the preview shows: folders first, each folder's size and file count its files',
+// its time its newest file's, siblings in Intl.Collator's numeric order.
+
+import "comma_app_state"
+
+///|
+/// The largest archive read whole (a TAR, a gzip) and the largest ZIP central directory (archive.ts
+/// `archivePreviewMaxBytes`: 64 MB).
+pub let archive_max_bytes : Int = 67108864
+
+///|
+/// The most a .tar.gz unpacks to before it is turned away (`archiveMaxDecompressedBytes`: 64 MB).
+pub let archive_max_unpacked : Int = 67108864
+
+///|
+/// The most entries the tree keeps (`archiveMaxEntries`).
+pub let archive_max_entries : Int = 2000
+
+///|
+/// An archive's format as read.
+#derive(Eq)
+pub enum ArchiveFormat {
+  FormatZip
+  FormatTar
+  FormatTarGz
+  FormatGz
+}
+
+///|
+/// An entry as the archive lists it: its path (no leading or trailing slash), whether a folder, its size taken out,
+/// its packed size where the format says it, and when it last changed (ms since 1970; a ZIP's wall-clock time read as
+/// UTC; -1 unknown).
+#derive(Eq)
+pub struct ArchiveItem {
+  path : String
+  folder : Bool
+  size : Int64
+  packed : Int64
+  modified : Int64
+}
+
+///|
+/// What an archive holds: its entries (the first `archive_max_entries`), how many files and folders (every folder on
+/// a path counted, as most ZIPs do not list them), their sizes, and whether entries were left out.
+pub struct ParsedArchive {
+  format : ArchiveFormat
+  entries : Array[ArchiveItem]
+  files : Int
+  folders : Int
+  unpacked : Int64
+  packed : Int64
+  truncated : Bool
+}
+
+///|
+/// Why an archive could not be read: too large to read, or no archive of a kind this reads.
+#derive(Eq)
+pub enum ArchiveError {
+  ArchiveTooLarge
+  ArchiveUnread
+}
+
+// --- Bytes ------------------------------------------------------------------------------------------------------
+
+fn le16(b : Bytes, at : Int) -> Int {
+  b[at].to_int() | (b[at + 1].to_int() << 8)
+}
+
+fn le32(b : Bytes, at : Int) -> Int64 {
+  b[at].to_int().to_int64() | (b[at + 1].to_int().to_int64() << 8) | (b[at + 2].to_int().to_int64() << 16) | (b[at + 3].to_int().to_int64() << 24)
+}
+
+fn le64(b : Bytes, at : Int) -> Int64 {
+  le32(b, at) | (le32(b, at + 4) << 32)
+}
+
+// (the bytes from `start` to `end` as text: UTF-8, a broken sequence as U+FFFD)
+fn bytes_text(b : Bytes, start : Int, end : Int) -> String {
+  b.slice(start, end).to_string()
+}
+
+// (a path as the tree keeps it: forward slashes, no leading `/` or `./`, no trailing `/`)
+fn entry_path(raw : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<raw.length() {
+    let c = raw.code_unit_at(i)
+    sb.write_byte((if c == 0x5C { 0x2F } else { c }).to_byte())
+  }
+  let mut s = sb.to_string()
+  let mut start = 0
+  while start < s.length() && s.code_unit_at(start) == 0x2F {
+    start += 1
+  }
+  s = s.slice(start, s.length())
+  if s.length() >= 2 && s.code_unit_at(0) == 0x2E && s.code_unit_at(1) == 0x2F {
+    s = s.slice(2, s.length())
+  }
+  let mut end = s.length()
+  while end > 0 && s.code_unit_at(end - 1) == 0x2F {
+    end -= 1
+  }
+  s.slice(0, end)
+}
+
+// (a DOS date and time as ms, read as UTC (`Date.UTC`); -1 where both are zero or out of range)
+fn dos_time(date : Int, time : Int) -> Int64 {
+  if date == 0 && time == 0 {
+    return -1L
+  }
+  let year = ((date >> 9) & 0x7F) + 1980
+  let month = (date >> 5) & 0x0F
+  let day = date & 0x1F
+  if month < 1 || month > 12 || day < 1 || day > 31 {
+    return -1L
+  }
+  let h = (time >> 11) & 0x1F
+  let mi = (time >> 5) & 0x3F
+  let s = (time & 0x1F) * 2
+  archive_days(year, month, day) * 86400000L + h.to_int64() * 3600000L + mi.to_int64() * 60000L + s.to_int64() * 1000L
+}
+
+// (days since 1970-01-01 of a date, Howard Hinnant's algorithm; `Date.UTC` lets a day past the month's end run on)
+fn archive_days(y0 : Int, m : Int, d : Int) -> Int64 {
+  let y = (if m <= 2 { y0 - 1 } else { y0 }).to_int64()
+  let era = (if y >= 0L { y } else { y - 399L }) / 400L
+  let yoe = y - era * 400L
+  let mp = (if m > 2 { m - 3 } else { m + 9 }).to_int64()
+  let doy = (153L * mp + 2L) / 5L + d.to_int64() - 1L
+  let doe = yoe * 365L + yoe / 4L - yoe / 100L + doy
+  era * 146097L + doe - 719468L
+}
+
+// (every folder an entry stands for: itself where it is one, and each folder on its path)
+// (how many it added)
+fn add_folders(folders : Map[String, Bool], path : String, folder : Bool) -> Int {
+  let mut end = if folder { path.length() } else { last_slash(path, path.length()) }
+  let mut added = 0
+  while end > 0 {
+    let f = path.slice(0, end)
+    if folders.contains(f) {
+      return added
+    }
+    folders.set(f, true)
+    added += 1
+    end = last_slash(f, f.length())
+  }
+  added
+}
+
+// (where the last `/` before `before` is; -1 none)
+fn last_slash(s : String, before : Int) -> Int {
+  let mut i = before - 1
+  while i >= 0 {
+    if s.code_unit_at(i) == 0x2F {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+// --- CRC-32 (the Unicode path's check) --------------------------------------------------------------------------
+
+fn crc32(b : Bytes, start : Int, end : Int) -> Int64 {
+  let mut crc = 0xFFFFFFFFL
+  for i in start..<end {
+    crc = crc ^ b[i].to_int().to_int64()
+    for _k in 0..<8 {
+      crc = if (crc & 1L) != 0L { 0xEDB88320L ^ (crc >> 1) } else { crc >> 1 }
+    }
+  }
+  crc ^ 0xFFFFFFFFL
+}
+
+// --- ZIP --------------------------------------------------------------------------------------------------------
+
+// (where the End of Central Directory record is in `b`: the one whose comment runs to the end, else the last seen;
+// -1 none)
+fn eocd_at(b : Bytes) -> Int {
+  if b.length() < 22 {
+    return -1
+  }
+  let stop = if b.length() - 65557 > 0 { b.length() - 65557 } else { 0 }
+  let mut fallback = -1
+  let mut pos = b.length() - 22
+  while pos >= stop {
+    if le32(b, pos) == 0x06054B50L {
+      let comment = le16(b, pos + 20)
+      if pos + 22 + comment == b.length() {
+        return pos
+      }
+      if fallback == -1 {
+        fallback = pos
+      }
+    }
+    pos -= 1
+  }
+  fallback
+}
+
+// (an entry's name: UTF-8 where its flag says so, the Unicode path where it has one, ASCII as is, UTF-8 where it is
+// well formed, else as UTF-8 with what it cannot read replaced (archive.ts falls back to GB18030 there))
+fn zip_name(b : Bytes, start : Int, end : Int, flags : Int, unicode : Option[String]) -> String {
+  if (flags & 0x0800) != 0 {
+    return bytes_text(b, start, end)
+  }
+  match unicode {
+    Some(u) => return u
+    None => ()
+  }
+  bytes_text(b, start, end)
+}
+
+// (the entries of a central directory `cd`, at most `entries` of them)
+fn zip_directory(cd : Bytes, entries : Int64, most : Int) -> ParsedArchive {
+  let out : Array[ArchiveItem] = []
+  let folders : Map[String, Bool] = Map::new()
+  let mut files = 0
+  let mut folder_count = 0
+  let mut unpacked = 0L
+  let mut packed = 0L
+  let mut truncated = false
+  let mut at = 0
+  let mut i = 0L
+  while i < entries && at + 46 <= cd.length() {
+    if le32(cd, at) != 0x02014B50L {
+      break
+    }
+    let flags = le16(cd, at + 8)
+    let time = le16(cd, at + 12)
+    let date = le16(cd, at + 14)
+    let mut comp = le32(cd, at + 20)
+    let mut size = le32(cd, at + 24)
+    let name_len = le16(cd, at + 28)
+    let extra_len = le16(cd, at + 30)
+    let comment_len = le16(cd, at + 32)
+    let next = at + 46 + name_len + extra_len + comment_len
+    if next > cd.length() {
+      break
+    }
+    let name_start = at + 46
+    let name_end = name_start + name_len
+    let mut unicode : Option[String] = None
+    // (its extra fields: ZIP64 sizes (0x0001) and the Info-ZIP Unicode path (0x7075))
+    if extra_len >= 4 {
+      let mut ex = name_end
+      let ex_end = ex + extra_len
+      while ex + 4 <= ex_end {
+        let id = le16(cd, ex)
+        let n = le16(cd, ex + 2)
+        if ex + 4 + n > ex_end {
+          break
+        }
+        if id == 0x0001 && (size == 0xFFFFFFFFL || comp == 0xFFFFFFFFL) {
+          let mut pos = ex + 4
+          if size == 0xFFFFFFFFL && pos + 8 <= ex + 4 + n {
+            size = le64(cd, pos)
+            pos += 8
+          }
+          if comp == 0xFFFFFFFFL && pos + 8 <= ex + 4 + n {
+            comp = le64(cd, pos)
+          }
+        } else if id == 0x7075 && n > 5 && cd[ex + 4].to_int() == 1 {
+          if le32(cd, ex + 5) == crc32(cd, name_start, name_end) {
+            unicode = Some(bytes_text(cd, ex + 9, ex + 4 + n))
+          }
+        }
+        ex += 4 + n
+      }
+    }
+    let raw = zip_name(cd, name_start, name_end, flags, unicode)
+    at = next
+    i = i + 1L
+    let folder = raw.ends_with("/")
+    let path = entry_path(raw)
+    if path == "" {
+      continue
+    }
+    folder_count += add_folders(folders, path, folder)
+    if !folder {
+      files += 1
+      unpacked = unpacked + size
+      packed = packed + comp
+    }
+    if out.length() < most {
+      out.push(ArchiveItem::{ path, folder, size, packed: comp, modified: dos_time(date, time) })
+    } else {
+      truncated = true
+    }
+  }
+  ParsedArchive::{ format: ArchiveFormat::FormatZip, entries: out, files, folders: folder_count, unpacked, packed, truncated }
+}
+
+///|
+/// A ZIP's entries from its central directory alone (archive.ts `parseZipDirectory`): nothing taken out, so a ZIP
+/// bomb lists as its directory says. Err where it has none, it is damaged, or the directory is past
+/// `archive_max_bytes`.
+pub fn zip_entries(b : Bytes, most~ : Int = archive_max_entries) -> Result[ParsedArchive, ArchiveError] {
+  if b.length() < 22 {
+    return Err(ArchiveError::ArchiveUnread)
+  }
+  let eocd = eocd_at(b)
+  if eocd < 0 {
+    return Err(ArchiveError::ArchiveUnread)
+  }
+  let mut count = le16(b, eocd + 10).to_int64()
+  let mut cd_size = le32(b, eocd + 12)
+  let mut cd_at = le32(b, eocd + 16)
+  // (a ZIP64 locator just before the record: its own record holds the counts)
+  if (count == 0xFFFFL || cd_size == 0xFFFFFFFFL || cd_at == 0xFFFFFFFFL) && eocd >= 20 && le32(b, eocd - 20) == 0x07064B50L {
+    let z = le64(b, eocd - 12)
+    // (compared without adding: a forged offset must not wrap)
+    if z >= 0L && z <= eocd.to_int64() - 56L && le32(b, z.to_int()) == 0x06064B50L {
+      count = le64(b, z.to_int() + 32)
+      cd_size = le64(b, z.to_int() + 40)
+      cd_at = le64(b, z.to_int() + 48)
+    }
+  }
+  let blen = b.length().to_int64()
+  if cd_at < 0L || cd_size < 0L || cd_at > blen || cd_size > blen - cd_at {
+    return Err(ArchiveError::ArchiveUnread)
+  }
+  if cd_size > archive_max_bytes.to_int64() {
+    return Err(ArchiveError::ArchiveTooLarge)
+  }
+  Ok(zip_directory(b.slice(cd_at.to_int(), (cd_at + cd_size).to_int()), count, most))
+}
+
+// --- TAR --------------------------------------------------------------------------------------------------------
+
+// (a NUL-ended field)
+fn tar_text(b : Bytes, start : Int, len : Int) -> String {
+  let max = if start + len < b.length() { start + len } else { b.length() }
+  let mut end = start
+  while end < max && b[end].to_int() != 0 {
+    end += 1
+  }
+  bytes_text(b, start, end)
+}
+
+// (an octal field, or GNU's base-256 for a large one; 0 where it says nothing)
+fn tar_number(b : Bytes, start : Int, len : Int) -> Int64 {
+  let first = b[start].to_int()
+  if (first & 0x80) != 0 {
+    let mut v = (first & 0x7F).to_int64()
+    for i in 1..<len {
+      v = v * 256L + b[start + i].to_int().to_int64()
+    }
+    return v
+  }
+  let s = tar_text(b, start, len)
+  let mut v = 0L
+  let mut seen = false
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x30 && c <= 0x37 {
+      v = v * 8L + (c - 0x30).to_int64()
+      seen = true
+    } else if c == 0x20 && !seen {
+      continue
+    } else {
+      break
+    }
+  }
+  v
+}
+
+// (a PAX header's `path=`)
+fn pax_path(b : Bytes, start : Int, end : Int) -> Option[String] {
+  let text = bytes_text(b, start, end)
+  let mut pos = 0
+  while pos < text.length() {
+    let mut space = pos
+    while space < text.length() && text.code_unit_at(space) != 0x20 {
+      space += 1
+    }
+    if space >= text.length() {
+      break
+    }
+    let mut len = 0
+    for i in pos..<space {
+      let c = text.code_unit_at(i)
+      if c < 0x30 || c > 0x39 {
+        return None
+      }
+      len = len * 10 + (c - 0x30)
+      // (a length past the text: no record, and no overflow)
+      if len > text.length() - pos {
+        return None
+      }
+    }
+    if len <= 0 || pos + len > text.length() || pos + len <= space + 1 {
+      break
+    }
+    let mut record = text.slice(space + 1, pos + len)
+    if record.ends_with("\n") {
+      record = record.slice(0, record.length() - 1)
+    }
+    if record.starts_with("path=") {
+      return Some(record.slice(5, record.length()))
+    }
+    pos += len
+  }
+  None
+}
+
+///|
+/// A TAR's entries from its headers (archive.ts `parseTarDirectory`): USTAR's prefix, GNU's long name (`L`), PAX's
+/// path (`x`), global headers skipped; nothing copied. Err where it holds no header.
+pub fn tar_entries(b : Bytes, format~ : ArchiveFormat = ArchiveFormat::FormatTar, packed? : Int64, most~ : Int = archive_max_entries) -> Result[ParsedArchive, ArchiveError] {
+  let out : Array[ArchiveItem] = []
+  let folders : Map[String, Bool] = Map::new()
+  let mut files = 0
+  let mut folder_count = 0
+  let mut unpacked = 0L
+  let mut truncated = false
+  let mut at = 0
+  let mut long_name : Option[String] = None
+  let mut headers = 0
+  while at + 512 <= b.length() {
+    let mut zero = true
+    for i in 0..<512 {
+      if b[at + i].to_int() != 0 {
+        zero = false
+        break
+      }
+    }
+    if zero {
+      break
+    }
+    let name = tar_text(b, at, 100)
+    let size = tar_number(b, at + 124, 12)
+    let mtime = tar_number(b, at + 136, 12)
+    let kind = b[at + 156].to_int()
+    let prefix = tar_text(b, at + 345, 155)
+    let data = at + 512
+    // (a size past what is left (GNU base-256 can say any): no entry; compared without adding, so nothing wraps)
+    if size < 0L || size > (b.length() - data).to_int64() {
+      break
+    }
+    let n = size.to_int()
+    let padded = (n + 511) / 512 * 512
+    // (each header moves the read on, never back)
+    if padded < 0 || data + padded < data {
+      break
+    }
+    headers += 1
+    if kind == 0x4C {
+      long_name = Some(tar_text(b, data, n))
+      at = data + padded
+      continue
+    }
+    if kind == 0x78 {
+      match pax_path(b, data, data + n) {
+        Some(p) => long_name = Some(p)
+        None => ()
+      }
+      at = data + padded
+      continue
+    }
+    if kind == 0x67 {
+      at = data + padded
+      continue
+    }
+    let full = match long_name {
+      Some(l) => l
+      None => if prefix != "" { prefix + "/" + name } else { name }
+    }
+    long_name = None
+    at = data + padded
+    let folder = kind == 0x35 || full.ends_with("/")
+    let path = entry_path(full)
+    if path == "" {
+      continue
+    }
+    folder_count += add_folders(folders, path, folder)
+    if !folder {
+      files += 1
+      unpacked = unpacked + size
+    }
+    if out.length() < most {
+      out.push(ArchiveItem::{ path, folder, size, packed: -1L, modified: if mtime > 0L { mtime * 1000L } else { -1L } })
+    } else {
+      truncated = true
+    }
+  }
+  if headers == 0 {
+    return Err(ArchiveError::ArchiveUnread)
+  }
+  Ok(ParsedArchive::{ format, entries: out, files, folders: folder_count, unpacked, packed: packed.unwrap_or(b.length().to_int64()), truncated })
+}
+
+// --- gzip -------------------------------------------------------------------------------------------------------
+
+// (a gzip member's header: the file's name where it says one, its time (ms; -1 none), its size taken out (ISIZE), and
+// where its deflated data starts)
+fn gzip_header(b : Bytes) -> Option[(String, Int64, Int64, Int)] {
+  if b.length() < 18 || b[0].to_int() != 0x1F || b[1].to_int() != 0x8B {
+    return None
+  }
+  let flg = b[3].to_int()
+  let mtime = le32(b, 4)
+  let mut pos = 10
+  if (flg & 0x04) != 0 {
+    if pos + 2 > b.length() {
+      return None
+    }
+    pos += 2 + le16(b, pos)
+  }
+  let mut name = ""
+  if (flg & 0x08) != 0 {
+    let start = pos
+    while pos < b.length() && b[pos].to_int() != 0 {
+      pos += 1
+    }
+    name = bytes_text(b, start, pos)
+    pos += 1
+  }
+  if (flg & 0x10) != 0 {
+    while pos < b.length() && b[pos].to_int() != 0 {
+      pos += 1
+    }
+    pos += 1
+  }
+  if (flg & 0x02) != 0 {
+    pos += 2
+  }
+  // (its deflated data and the 8-byte trailer after it both inside)
+  if pos > b.length() - 8 {
+    return None
+  }
+  Some((name, if mtime > 0L { mtime * 1000L } else { -1L }, le32(b, b.length() - 4), pos))
+}
+
+// (a gzip member's bytes taken out, at most `archive_max_unpacked`: Err too large past it, or unread where damaged)
+fn gunzip(b : Bytes) -> Result[Bytes, ArchiveError] {
+  match gzip_header(b) {
+    None => Err(ArchiveError::ArchiveUnread)
+    Some((_, _, _, start)) =>
+      match inflate_start(b, start, b.length() - 8, archive_max_unpacked + 1) {
+        Some(out) => if out.length() > archive_max_unpacked { Err(ArchiveError::ArchiveTooLarge) } else { Ok(out) }
+        None => Err(ArchiveError::ArchiveUnread)
+      }
+  }
+}
+
+// (a name's last part, lower case)
+fn base_lower(name : String) -> String {
+  let at = last_slash(name, name.length())
+  comma_app_state::ascii_lower(name.slice(at + 1, name.length()))
+}
+
+///|
+/// What `.zip`, `.tar`, `.tar.gz`, `.tgz` or `.gz` bytes hold (archive.ts `parseArchive`): by the name, the media type
+/// and the bytes' own magic. A `.gz` of one file is that file from its header alone; one of a TAR is unpacked.
+pub fn archive_read_all(b : Bytes, name : String, mime~ : String = "") -> Result[ParsedArchive, ArchiveError] {
+  if b.length() > archive_max_bytes {
+    // (a ZIP is read from its directory however large; the rest is read whole)
+    if !(b.length() >= 4 && b[0].to_int() == 0x50 && b[1].to_int() == 0x4B) {
+      return Err(ArchiveError::ArchiveTooLarge)
+    }
+  }
+  let lower = base_lower(name)
+  let media = comma_app_state::ascii_lower(mime)
+  let zip_magic = b.length() >= 4 && b[0].to_int() == 0x50 && b[1].to_int() == 0x4B && (b[2].to_int() == 0x03 || b[2].to_int() == 0x05)
+  let gzip_magic = b.length() >= 2 && b[0].to_int() == 0x1F && b[1].to_int() == 0x8B
+  if lower.ends_with(".zip") || media.starts_with("application/zip") || zip_magic {
+    return zip_entries(b)
+  }
+  if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+    return match gunzip(b) {
+      Ok(t) => tar_entries(t, format=ArchiveFormat::FormatTarGz, packed=b.length().to_int64())
+      Err(e) => Err(e)
+    }
+  }
+  if lower.ends_with(".gz") || media.starts_with("application/gzip") || media.starts_with("application/x-gzip") || gzip_magic {
+    match gzip_header(b) {
+      None => return Err(ArchiveError::ArchiveUnread)
+      Some((inner, mtime, isize, _)) => {
+        let inner_name = if inner != "" { inner } else if lower.length() > 3 { lower.slice(0, lower.length() - 3) } else { "file" }
+        if comma_app_state::ascii_lower(inner_name).ends_with(".tar") {
+          return match gunzip(b) {
+            Ok(t) => tar_entries(t, format=ArchiveFormat::FormatTarGz, packed=b.length().to_int64())
+            Err(e) => Err(e)
+          }
+        }
+        return Ok(ParsedArchive::{
+          format: ArchiveFormat::FormatGz,
+          entries: [ArchiveItem::{ path: entry_path(inner_name), folder: false, size: isize, packed: b.length().to_int64(), modified: mtime }],
+          files: 1,
+          folders: 0,
+          unpacked: isize,
+          packed: b.length().to_int64(),
+          truncated: false,
+        })
+      }
+    }
+  }
+  tar_entries(b)
+}
+
+// --- The tree ---------------------------------------------------------------------------------------------------
+
+///|
+/// A node of the tree: its name and path, whether a folder, its size (a folder's: its files'), how many files (a
+/// folder's: all under it), when it changed (a folder's: its newest file's; -1 unknown), and what it holds.
+pub struct ArchiveNode {
+  name : String
+  path : String
+  folder : Bool
+  mut size : Int64
+  mut file_count : Int
+  mut modified : Int64
+  children : Array[ArchiveNode]
+}
+
+// (`a` before `b` as the tree orders them: folders first, then by name as `localeCompare(…, { numeric: true,
+// sensitivity: "base" })`: digits by their number, letters in either case alike)
+fn node_before(a : ArchiveNode, b : ArchiveNode) -> Bool {
+  if a.folder != b.folder {
+    return a.folder
+  }
+  comma_app_state::natural_cmp(comma_app_state::ascii_lower(a.name), comma_app_state::ascii_lower(b.name)) < 0
+}
+
+// (a stable merge sort by `before`)
+fn sort_nodes(xs : Array[ArchiveNode]) -> Unit {
+  if xs.length() < 2 {
+    return
+  }
+  let mid = xs.length() / 2
+  let left : Array[ArchiveNode] = []
+  let right : Array[ArchiveNode] = []
+  for i, x in xs {
+    if i < mid { left.push(x) } else { right.push(x) }
+  }
+  sort_nodes(left)
+  sort_nodes(right)
+  let mut i = 0
+  let mut j = 0
+  let mut k = 0
+  while i < left.length() && j < right.length() {
+    if node_before(right[j], left[i]) {
+      xs[k] = right[j]
+      j += 1
+    } else {
+      xs[k] = left[i]
+      i += 1
+    }
+    k += 1
+  }
+  while i < left.length() {
+    xs[k] = left[i]
+    i += 1
+    k += 1
+  }
+  while j < right.length() {
+    xs[k] = right[j]
+    j += 1
+    k += 1
+  }
+}
+
+// (each folder's size, file count and newest time from what it holds, and every level sorted)
+fn total_up(nodes : Array[ArchiveNode]) -> (Int64, Int, Int64) {
+  let mut size = 0L
+  let mut files = 0
+  let mut folder_count = 0
+  let mut latest = -1L
+  for n in nodes {
+    if n.folder {
+      let (s, f, t) = total_up(n.children)
+      n.size = s
+      n.file_count = f
+      if t >= 0L {
+        n.modified = t
+      }
+      size = size + s
+      files += f
+    } else {
+      size = size + n.size
+      files += 1
+    }
+    if n.modified >= 0L && n.modified > latest {
+      latest = n.modified
+    }
+  }
+  sort_nodes(nodes)
+  (size, files, latest)
+}
+
+fn split_path(p : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..=p.length() {
+    if i == p.length() || p.code_unit_at(i) == 0x2F {
+      if i > start {
+        out.push(p.slice(start, i))
+      }
+      start = i + 1
+    }
+  }
+  out
+}
+
+///|
+/// The tree of `entries` (archive.ts `buildArchiveTree`): a folder for every one a path goes through, folders first.
+pub fn archive_tree(entries : Array[ArchiveItem]) -> Array[ArchiveNode] {
+  let root : Array[ArchiveNode] = []
+  let by_path : Map[String, ArchiveNode] = Map::new()
+  for e in entries {
+    let segs = split_path(e.path)
+    if segs.length() == 0 {
+      continue
+    }
+    if e.folder {
+      let f = folder_of(segs, segs.length() - 1, root, by_path)
+      if f.modified < 0L {
+        f.modified = e.modified
+      }
+      continue
+    }
+    let path = segs.join("/")
+    if by_path.contains(path) {
+      continue
+    }
+    let leaf = ArchiveNode::{ name: segs[segs.length() - 1], path, folder: false, size: e.size, file_count: 1, modified: e.modified, children: [] }
+    by_path.set(path, leaf)
+    if segs.length() == 1 {
+      root.push(leaf)
+    } else {
+      folder_of(segs, segs.length() - 2, root, by_path).children.push(leaf)
+    }
+  }
+  let _ = total_up(root)
+  root
+}
+
+// (the folder of the first `upto + 1` parts, made where it is not yet, in the folder above it)
+fn folder_of(segs : Array[String], upto : Int, root : Array[ArchiveNode], by_path : Map[String, ArchiveNode]) -> ArchiveNode {
+  let parts : Array[String] = []
+  for i in 0..=upto {
+    parts.push(segs[i])
+  }
+  let path = parts.join("/")
+  match by_path.get(path) {
+    Some(n) => n
+    None => {
+      let n = ArchiveNode::{ name: segs[upto], path, folder: true, size: 0L, file_count: 0, modified: -1L, children: [] }
+      by_path.set(path, n)
+      if upto == 0 {
+        root.push(n)
+      } else {
+        folder_of(segs, upto - 1, root, by_path).children.push(n)
+      }
+      n
+    }
+  }
+}
+
+///|
+/// Every folder's path in the tree, outermost first.
+pub fn archive_folders(nodes : Array[ArchiveNode]) -> Array[String] {
+  let out : Array[String] = []
+  folders_into(nodes, out)
+  out
+}
+
+fn folders_into(ns : Array[ArchiveNode], out : Array[String]) -> Unit {
+  for n in ns {
+    if n.folder {
+      out.push(n.path)
+      folders_into(n.children, out)
+    }
+  }
+}
+
+///|
+/// The folders a tree opens closed (archive.ts `initiallyCollapsedArchiveFolders`): none for a small one (200 rows or
+/// fewer); a larger one opens its wrapper folders (a lone top folder and a lone folder in that) and the level under
+/// them, everything deeper closed.
+pub fn archive_closed_at_first(tree : Array[ArchiveNode]) -> Array[String] {
+  let limit = 200
+  if rows_up_to(tree, 0, limit) <= limit {
+    return []
+  }
+  let mut level = tree
+  while level.length() == 1 && level[0].folder {
+    level = level[0].children
+  }
+  let out : Array[String] = []
+  for n in level {
+    if n.folder {
+      for p in archive_folders([n]) {
+        out.push(p)
+      }
+    }
+  }
+  out
+}
+
+// (how many rows the whole tree has, counted from `rows`, stopping once past `limit`)
+fn rows_up_to(ns : Array[ArchiveNode], rows : Int, limit : Int) -> Int {
+  let mut r = rows
+  for n in ns {
+    r += 1
+    if r > limit {
+      return r
+    }
+    r = rows_up_to(n.children, r, limit)
+    if r > limit {
+      return r
+    }
+  }
+  r
+}
+
+///|
+/// A row the tree shows: its node, how deep (0 at the top), and the folder that holds it ("" at the top).
+pub struct ArchiveRow {
+  node : ArchiveNode
+  depth : Int
+  parent : String
+}
+
+///|
+/// The rows the tree shows, in order: each entry whose folders are all open (archive.ts `visibleArchiveRows`).
+pub fn archive_rows(nodes : Array[ArchiveNode], closed : Map[String, Bool]) -> Array[ArchiveRow] {
+  let out : Array[ArchiveRow] = []
+  rows_into(nodes, closed, 0, "", out)
+  out
+}
+
+fn rows_into(ns : Array[ArchiveNode], closed : Map[String, Bool], depth : Int, parent : String, out : Array[ArchiveRow]) -> Unit {
+  for n in ns {
+    out.push(ArchiveRow::{ node: n, depth, parent })
+    if n.folder && !closed.contains(n.path) {
+      rows_into(n.children, closed, depth + 1, n.path, out)
+    }
+  }
+}
+
+///|
+/// When an entry changed as the tree says it (`Intl.DateTimeFormat(locale, { year: "numeric", month: "short", day:
+/// "numeric", hour: "2-digit", minute: "2-digit" })`): "Dec 13, 2026, 09:30 AM", or in Chinese "2026年12月13日
+/// 09:30"; a ZIP's time as written (`timeZone: "UTC"`), a TAR's or gzip's on this machine's clock; "" unknown.
+pub fn archive_stamp(ms : Int64, zip : Bool, zh : Bool) -> String {
+  if ms < 0L {
+    return ""
+  }
+  let local = if zip { ms } else { ms + comma_app_state::local_offset_min(ms).to_int64() * 60000L }
+  let day = if local >= 0L { local / 86400000L } else { (local - 86399999L) / 86400000L }
+  let z = day + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = if mp < 10L { mp + 3L } else { mp - 9L }
+  let y = yoe + era * 400L + (if m <= 2L { 1L } else { 0L })
+  let minutes = (local - day * 86400000L) / 60000L
+  let h24 = (minutes / 60L).to_int()
+  let mm = (minutes % 60L).to_int()
+  let two = fn(n : Int) -> String { if n < 10 { "0\{n}" } else { "\{n}" } }
+  if zh {
+    "\{y}年\{m}月\{d}日 " + two(h24) + ":" + two(mm)
+  } else {
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
+    "\{names[m.to_int() - 1]} \{d}, \{y}, " + two(h12) + ":" + two(mm) + (if h24 < 12 { " AM" } else { " PM" })
+  }
+}

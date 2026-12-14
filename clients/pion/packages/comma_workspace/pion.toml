@@ -1,0 +1,7 @@
+# What a workspace of each kind offers this client (clients/packages/core/src/workspace-capabilities.ts), the one place
+# a workspace's kind is read: the core, the bridge and the pages ask it, never the kind's string. Pure, no dependencies:
+# comma_core and comma_app_state both use it, and neither depends on the other.
+[package]
+name = "comma_workspace"
+version = "0.1.0"
+license = "UNLICENSED"

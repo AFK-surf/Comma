@@ -11,16 +11,18 @@ said in its own sources' head comments; read them there. Never add a per-file in
 to this file.
 
 - `comma_tokens`, `comma_icons`, `comma_i18n`: design tokens, icons and logos, message catalogs. Their `*_made.pion` files are generated from `clients/shared/tokens`, `clients/shared/i18n`, and the icon/logo sources in `clients/packages/ui` (see Rules and Commands).
+- `comma_workspace`: a workspace's kind and grants (`workspace-capabilities.ts`), the only place a kind's string is
+  read; the core, the bridge and the pages ask it (`scripts/check-i18n-usage.mjs` holds it so).
 - `comma_ui`: the component library: Comma's look over Invar's headless controls, view tree and motion.
 - `comma_app_state`: the app's state without IO. `AppModel` (signals) changes only through `AppModel::dispatch(AppAction)`, which returns the `Effect`s the host carries out; a capability the host lacks (`MoreFeed::Abilities`) is said, never waited on. Fixture data is made up (`lin@example.com`).
 - `comma_app`: the pages, command palette, Chat Sidebar and cards over `comma_ui` and `AppModel`; `app_root` is the whole app. Web views (PDF, Mini Apps, security check, the sidebar's browser) are the host's, mounted in their slots.
 - `comma_ui_shots`: offscreen pictures named as the React parity baselines are.
-- `comma_protocol`, `comma_core`, `comma_store`, `comma_tls`, `comma_net`: the wire protocol, the headless sans-IO core, the cache, TLS and the native host; each has its own `pion.toml` outside the workspace. A Mini App's identity is the session's, never the frame's.
+- `comma_protocol`, `comma_core`, `comma_store`, `comma_tls`, `comma_net`: the wire protocol, the headless sans-IO core, the cache, TLS and the native host. A Mini App's identity is the session's, never the frame's.
 - `comma_bridge`: what the desktop, browser and phone apps share without IO: keeps `AppModel` in step with `comma_core`. The bridge syncs before a frame when the model's `rev` changes, never inside the dispatch that made it. Each app gives what differs through `BridgePorts`.
 - `comma_desktop`: the desktop app. The render thread runs Invar's window and the core; one worker thread runs `comma_net::NetHost`; only `Send` values cross (`HostCall`, `NetEvent`), and a bearer never does. The OS integration goes through Invar's `hostapi` only. Optional helpers are found where they are, never pretended. On Windows the net worker starts once the window is up, so a second launch handing over never opens the vault or the cache. It needs Invar's native host: build it on its own, never in the pure packages' test run.
-- `comma_web`: the app in the browser on Invar's Web host (no DOM widgets). The bearer stays in the page's memory; nothing goes to the browser's storage.
+- `comma_web`: the app in the browser on Invar's Web host (no DOM widgets). Sessions use HttpOnly cookies and any in-memory bearer stays in `VaultBook`; zero session credentials or device private keys (e.g. `stations.endpointKey`) are ever written to browser storage. Non-credential preferences and per-account UI caches persist in IndexedDB (`comma-web-store-v1`) under an explicit key allowlist (`comma_web/src/store.pion` + `web/store-bridge.mjs`). Standalone `/c/<token>` external email guest sessions keep their scoped guest token only in browser `sessionStorage` (`comma:collab-guest:v1:*`), use `credentials: "omit"` + `referrerPolicy: "no-referrer"`, and never touch account `VaultBook` or cookies.
 - `comma_mobile`: the phone app (iOS and Android, one code) laid out as the native iOS app; no IO and no native host in the package (`app/` is the entry). Secrets are kept by the platform (Keychain, Android Keystore-sealed file).
-- `comma_mesh`: this device's endpoint on the mesh: the clients' iroh (`clients/packages/mesh/native`), never rewritten in Pion, loaded at run time where the package carries it (a build without it reaches no station, and says so), and `comma/mesh/1` on it. Outside the workspace: it has native code.
+- `comma_mesh`: this device's endpoint on the mesh: the clients' iroh (`clients/packages/mesh/native`), never rewritten in Pion, loaded at run time where the package carries it (a build without it reaches no station, and says so), and `comma/mesh/1` on it.
 - `comma_host`: what the native apps share around the core: the net worker, the Mini App host (bundle served from memory under a strict CSP, calls only through comma_core's broker), the file picker and the desktop's window book.
 
 ## Rules
@@ -41,7 +43,7 @@ to this file.
   signal set in a handler through `comma_ui::cause`. The Tester (`Tester::tree`) moves only for one too, so the tests
   see what the app does. Containers move as `comma_ui`'s `presence.pion` and the phone's `motion.pion` say (the React
   and iOS sources' tokens and springs); a floating surface shows its ground before its words (`ground_share`,
-  `words_share`), never words over words.
+  `words_share`) or fades as one group (`group_alpha`, as Settings' and New task's cards do), never words over words.
 - Comma's surfaces are solid on the desktop and in the browser (`comma_ui`, `comma_app`, as the React components):
   never glass there. The phone app (`comma_mobile`, iOS and Android) follows the iOS app: what floats over its content
   (the tab bar and the router's circle, Home's status switcher and task header's capsule, the composer, the bars'
@@ -51,9 +53,9 @@ to this file.
   `lg::liquid_bar_pill_group_node`, `lg::liquid_pill_group_node`, `lg::liquid_panel_shell_node`, and
   `lg::liquid_scroll_edge_node`); its content (pages, rows, cards, bubbles) stays solid. Never call
   `paint::Glass::liquid` or `lg::liquid_capsule_decorate` directly, and never put glass in glass.
-- Pure packages (`comma_tokens`, `comma_icons`, `comma_i18n`, `comma_ui`, `comma_app_state`, `comma_app`) depend only
-  on Invar's pure packages, so `pionc test packages/<p>` runs on Linux without a GPU. Only `comma_ui_shots` depends on `host` and `film`. Test the
-  packages one by one; never run a workspace-wide `pionc test .`.
+- Pure packages (`comma_tokens`, `comma_icons`, `comma_i18n`, `comma_workspace`, `comma_ui`, `comma_app_state`, `comma_app`) depend only
+  on Invar's pure packages, so `pionc test packages/<p>` runs on Linux without a GPU. Only `comma_ui_shots` depends on `host` and `film`. `pionc test .`
+  runs the workspace's `default-members` (the packages without native code or a GPU); never `pionc test --workspace`.
 
 ## Commands
 
@@ -79,12 +81,12 @@ DOTNET_ROOT=<.NET> VPK=<vpk 1.2.0> bash clients/pion/packages/comma_desktop/scri
 python3 clients/pion/packages/comma_desktop/scripts/stub_api.py   # prints PORT <n>; then:
 <dir>/comma_desktop --smoke-test http://127.0.0.1:<n>  # the whole app chain, no window; JSON, exit 0 if it held
 <dir>/comma_desktop --probe https://salix-staging.comma.surf  # one unauthenticated HTTPS exchange
-PIONC=<pionc2> clients/pion/packages/comma_web/scripts/build-web.sh <dir> [--serve <port>]  # wasm32 site, sizes
+PIONC=<pionc2> clients/pion/packages/comma_web/scripts/build-web.sh <dir> [--channel staging|prod|dev] [--serve <port>] [--no-compress-report]  # wasm32 site, sizes (wrangler.staging.jsonc + PION_SPA=1 deployed via comma-pion-web-staging.yml)
 PIONC=<pionc2> PION_SRC=<pion src> clients/pion/packages/comma_mobile/scripts/build-mobile.sh <dir> [--shots]  # phone builds, sizes, simulator shots
 ```
 
-The Invar pin is one `rev` in `pion.toml`. Change all of its lines together, with the same `rev` in the `pion.toml` of the
-packages outside the workspace (`comma_core`, `comma_bridge`, `comma_host`, `comma_desktop`, `comma_web`, `comma_mobile` and
-its `app`) and the `INVAR_REV` of `comma-pion-windows.yml` and `comma-pion-desktop-staging.yml`. The Pion compiler is one
-`PION_SHA` in `comma-pion-ci.yml`, `comma-pion-windows.yml` and `comma-pion-desktop-staging.yml`. `comma-pion-ci.yml` checks
-both.
+Every package is a member of the workspace (`pion.toml`) and takes each dependency from its `[workspace.dependencies]`
+(`{ workspace = true }`), never a `git` source of its own. The Invar pin is one `rev` there: change all of its lines
+together; the workflows read it from there. The Pion compiler is one
+`PION_SHA` in `comma-pion-ci.yml`, `comma-pion-windows.yml`, `comma-pion-macos.yml`, `comma-pion-desktop-staging.yml` and `comma-pion-web-staging.yml`.
+`comma-pion-ci.yml` checks both.

@@ -466,12 +466,7 @@ defmodule PromptAbEval do
       get_in(state.kase, ["tool_stubs", "im_api.internal.triage.read_source", "source_snapshot"])
 
     valid_decision? =
-      if Code.ensure_loaded?(SalixIM.Triage.Investigation) and
-           function_exported?(SalixIM.Triage.Investigation, :valid_decision?, 1) do
-        apply(SalixIM.Triage.Investigation, :valid_decision?, [cleaned["decision"]])
-      else
-        is_map(cleaned["decision"]) and cleaned["decision"]["kind"] in ~w(reply reaction silence)
-      end
+      is_map(cleaned["decision"]) and cleaned["decision"]["kind"] in ~w(reply reaction silence)
 
     cond do
       Enum.sort(Map.keys(cleaned)) != ["decision", "source_snapshot"] ->

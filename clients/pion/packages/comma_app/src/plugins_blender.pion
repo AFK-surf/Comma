@@ -1,0 +1,72 @@
+// Blender's own part of its page (Blender.tsx `BlenderDetail`) where this computer serves Blender: This computer, with
+// Choose Blender… and Open Blender, the plugin's row with what Agents can do here and the switch, the connected windows,
+// the one opened before the bridge, and whose switch it is. Its MCP row is left out: the switch is that MCP.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "view"
+
+/// Whether `id`'s page is Blender's own here.
+pub fn blender_page(m : comma_app_state::AppModel, id : String) -> Bool {
+  id == comma_app_state::blender_plugin_id && signals::untracked(fn() { m.blender.available() })
+}
+fn blender_do(m : comma_app_state::AppModel, a : comma_app_state::BlenderAct) -> Unit { m.act(comma_app_state::AppAction::Blender(a)) }
+
+/// This computer's section of Blender's page for `p`, installed in the workspace or not.
+pub fn blender_section(body : view::View, m : comma_app_state::AppModel, p : comma_app_state::Plugin, installed : Bool) -> Unit {
+  let b = m.blender
+  let snap = fn() { b.snapshot.get() }
+  let actions = fn(h : view::View) {
+    // (`flex items-center gap-xs pr-md`: Choose Blender… tertiary-gray sm, Open Blender secondary-gray sm, `h-7 px-lg py-xs`)
+    h.switch_by(fn() { match snap() { Some(s) => if !installed || s.enabled { Some(s.installs.length() > 0) } else { None }; None => None } }, fn(v : view::View, shown : Option[Bool]) -> Unit {
+      let found = match shown { Some(x) => x; None => return }
+      let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0)))
+      let button = fn(words : String, hierarchy : comma_ui::Hierarchy, act : comma_app_state::BlenderAct) {
+        let x = comma_ui::button_node(v, fn() { words }, fn() { blender_do(m, act) }, hierarchy~, size=comma_ui::Size::Sm, disabled=fn() { b.pending.get() })
+        let _ = x.height(view::Live::Is(Some(comma_ui::tw(7.0)))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs)))
+      }
+      button(msg("plugins_blender_choose"), comma_ui::Hierarchy::TertiaryGray, comma_app_state::BlenderAct::BlenderChoose)
+      if found { button(msg("plugins_blender_open"), comma_ui::Hierarchy::SecondaryGray, comma_app_state::BlenderAct::BlenderOpen) }
+    })
+  }
+  detail_section(body, msg("plugins_blender_computer"), fn(sec : view::View) {
+    let _ = sec.box(fn(l : view::View) -> Unit {
+      let _ = l.gap(view::Live::Is(comma_tokens::space_xs))
+      // (the plugin's row: its artwork and name, what Agents can do here under it; installed, the switch)
+      let _ = l.box(fn(r : view::View) -> Unit {
+        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_xl))
+        let _ = plugin_artwork(r, p.icon, comma_tokens::space_3xl, comma_ui::tw(3.5), fallback=p.name)
+        let _ = r.box(fn(w : view::View) -> Unit {
+          // (`flex min-w-0 flex-1 flex-col gap-xxs text-sm`: the name `truncate text-secondary`, the line `text-quaternary`)
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+          let _ = words_node(w, fn() { p.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+          let _ = words_node(w, fn() { match snap() { Some(s) => { let (k, args) = comma_app_state::blender_status(s, installed); msg(k, args~) }; None => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+        })
+        if installed {
+          let _ = comma_ui::toggle_node(r, fn() { match snap() { Some(s) => s.enabled; None => false } }, fn(_on : Bool) { blender_do(m, comma_app_state::BlenderAct::BlenderSetEnabled(!(match b.snapshot.get() { Some(s) => s.enabled; None => false }))) }, fn() { msg("plugins_blender_switch") }, disabled=fn() { b.pending.get() || snap() is None })
+        }
+      })
+      // (the connected windows while on: the file's name, else Unsaved file; `shrink-0 text-sm text-quaternary` its version, and Unsaved changes)
+      l.switch_by(fn() { match snap() { Some(s) if installed && s.enabled => s.instances; _ => [] } }, fn(v : view::View, wins : Array[comma_app_state::BlenderWindow]) -> Unit {
+        let _ = v.gap(view::Live::Is(comma_tokens::space_xs))
+        for x in wins {
+          let name = if x.file == "" { msg("plugins_blender_untitled") } else { comma_app_state::blender_window_name(x.file) }
+          resource_row(v, fn(r : view::View) { icon_artwork(r, "FileIcon") }, name, trailing=fn(r : view::View) {
+            let _ = words_node(r, fn() { if x.dirty == Some(true) { x.version + " · " + msg("plugins_blender_unsaved") } else { x.version } }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+          })
+        }
+      })
+    })
+    sec.show(fn() { match snap() { Some(s) => installed && s.enabled && s.waiting > 0; None => false } }, fn(o : view::View) -> Unit {
+      detail_output(o, msg("plugins_blender_waiting"))
+    })
+    if installed {
+      let _ = sec.box(fn(n : view::View) -> Unit {
+        let _ = n.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+        let _ = words_node(n, fn() { msg("plugins_blender_switch_note") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+      })
+    }
+  }, action=actions)
+}

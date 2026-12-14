@@ -572,7 +572,7 @@ defmodule SalixAgent.ActivationSourceLedgerTest do
       assert SalixAgent.PlatformCapabilities.capabilities(ctx) == %{}
     end
 
-    test "the Router's own Task and a Triage delegation need no person" do
+    test "the Router's own Task needs no person" do
       own_work_call = %{
         name: "im_api.internal.task.create",
         args: %{"own_work" => true, "title" => "t"}
@@ -581,13 +581,6 @@ defmodule SalixAgent.ActivationSourceLedgerTest do
       assert {:ok, own_work_ctx} = ToolCallProvenance.bind_person(own_work_call, people_context())
       assert SalixStore.ActingPerson.get(own_work_ctx) == :none
       assert SalixAgent.Principal.creator(own_work_ctx) == nil
-
-      triage_call = %{
-        name: "im_api.internal.task.create",
-        args: %{"triage_delegation_ref" => "ref-1", "title" => "t"}
-      }
-
-      assert {:ok, _ctx} = ToolCallProvenance.bind_person(triage_call, people_context())
 
       assert {:error, "acting_source_required"} =
                ToolCallProvenance.bind_person(

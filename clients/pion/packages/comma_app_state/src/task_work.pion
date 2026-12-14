@@ -502,6 +502,8 @@ pub struct TaskPerson {
   at_sign : Bool
   guest : Bool
   role : String
+  // Media key of the person's avatar ("" none: `MoreCmd::LoadMedia`).
+  avatar : String
 }
 
 ///|
@@ -1038,7 +1040,7 @@ fn AppModel::work_ended(self : AppModel, e : WorkEnd) -> Array[Effect] {
     "terminal" => if e.ok { return self.open_terminal(e.task, e.said("url")) } else { bad("coding_terminal_unavailable", [], "") }
     "screen" =>
       if e.ok {
-        return self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ device: e.said("device"), task: e.task }))
+        return self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ device: e.said("device"), task: e.task, screen: "display" }))
       } else {
         bad(match e.code {
           "forbidden" => "coding_screen_owner_only"

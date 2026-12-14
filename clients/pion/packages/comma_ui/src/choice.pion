@@ -75,7 +75,8 @@ fn choice_row_look(r : view::View, o : ChoiceOption, index : Int, picked : () ->
     }
   })
   let _ = r.box(fn(body : view::View) -> Unit {
-    let _ = body.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+    // (`min-w-0 flex-1`: it gives up room rather than run past the row's edge)
+    let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
     let _ = body.box(fn(l : view::View) -> Unit {
       let _ = l.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
       let _ = l.box(fn(w : view::View) -> Unit {

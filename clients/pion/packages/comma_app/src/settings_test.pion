@@ -475,7 +475,7 @@ test "Wave 7: Voice Settings full flow (voice picker, ability-gated preview, cus
   let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, voice: Some(vf) }
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Voice, feed~)
   ui::words_over_known([("", 16)])
-  debug_assert(shows(t, "nova") && shows(t, "+14155550199") && shows(t, "Desk phone"), "Voice renders preset, number, and key")
+  debug_assert(shows(t, "Nova") && shows(t, "+14155550199") && shows(t, "Desk phone"), "Voice renders preset, number, and key")
   // P2 #1: readiness reflects `ready` (phone line), NOT `call_ready`, and maps `twilio_not_configured`.
   debug_assert(shows(t, msg("settings_voice_status_not_ready")) && shows(t, msg("settings_voice_not_ready_not_configured")), "Readiness reflects phone line ready only")
   // P1-b: Voice preview button is hidden when host lacks `voice_preview_audio` ability, and appears when advertised.
@@ -803,7 +803,7 @@ test "Team Security: reflects live SSO status, admin details & external console 
   t.dispose()
 }
 
-test "Meeting recorder overlay: UploadFailed exposes Retry and Show in folder when local WAV is retained" {
+test "Meeting recorder overlay: UploadFailed exposes Retry and Open folder when local WAV is retained" {
   let (m, t, _fx) = opened(comma_app_state::SettingsTab::General)
   m.act(comma_app_state::AppAction::CloseSettings)
   let more_cmds : Array[comma_app_state::MoreCmd] = []
@@ -819,8 +819,9 @@ test "Meeting recorder overlay: UploadFailed exposes Retry and Show in folder wh
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath("/tmp/recording-1.wav"))))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("network"))))
   t.run_for(300.0)
-  debug_assert(shows(t, msg("ui_meeting_recorder_failed")) && shows(t, msg("tasks_archive_retry")), "failed pill offers Retry")
-  t.click(view::Role::Button, label=msg("tasks_archive_retry"))
+  // (its Task not made: the summary failed (useRecordingFileActions.ts), Open folder and Retry as MeetingRecordingBlock's)
+  debug_assert(shows(t, msg("recording_summary_failed")) && shows(t, msg("common_retry")) && shows(t, msg("ui_meeting_recorder_block_open_folder")), "failed pill offers Retry")
+  t.click(view::Role::Button, label=msg("common_retry"))
   t.run_for(150.0)
   debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::Uploading(15000L), "Retry returns recorder to Uploading")
   let mut saw_retry = false
@@ -828,10 +829,10 @@ test "Meeting recorder overlay: UploadFailed exposes Retry and Show in folder wh
     match c { comma_app_state::MoreCmd::RetryMeeting => saw_retry = true; _ => () }
   }
   debug_assert(saw_retry, "Retry dispatches MoreCmd::RetryMeeting")
-  // Oversized (>10 MB) recording hides Retry and keeps Show in folder + honest limit message.
+  // Oversized (>10 MB) recording hides Retry and keeps Open folder + honest limit message.
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("too_large"))))
   t.run_for(300.0)
-  debug_assert(!shows(t, msg("tasks_archive_retry")) && shows(t, "Show in folder"), "too_large hides Retry and retains Show in folder")
+  debug_assert(!shows(t, msg("common_retry")) && shows(t, msg("ui_meeting_recorder_block_open_folder")) && shows(t, msg("ui_meeting_recorder_failed")), "too_large hides Retry and retains Open folder")
   t.dispose()
 }
 
@@ -996,6 +997,10 @@ test "proactivity settings: standalone page after Briefing when offered, falls b
   t.run_for(400.0)
   debug_assert(m.settings.get() == Some(.Proactivity), "Proactivity opens when offered")
   debug_assert(shows(t, msg("settings_proactivity_sensor")), "sensor row shown on Proactivity page")
+  // (coding tools on this Mac only once the host reports its run scope, as useProactivitySettingsCategory.tsx's `localCli`)
+  debug_assert(!shows(t, msg("settings_proactivity_local_cli_manage_title")), "no coding tools without the host's report")
+  m.act(.Settings(.ProactivityLoaded(comma_app_state::ProactivityRuntime::{ ..comma_app_state::proactivity_runtime_none, reported: true, local_cli: Some(comma_app_state::ProactivityLocalCli::{ loaded: true, failed: false, tools: [].to_imm(), choice: None, forget_failed: false }) })))
+  t.run_for(400.0)
   debug_assert(shows(t, msg("settings_proactivity_local_cli_manage_title")), "Devices link row shown")
 
   // 3. Turning proactivity_enabled back off while viewing Proactivity falls back to General.
@@ -1006,7 +1011,7 @@ test "proactivity settings: standalone page after Briefing when offered, falls b
   t.dispose()
 }
 
-test "proactivity settings (#7536): turning suggestions on turns matching and ranking with Comma on; ranking can be turned off alone" {
+test "proactivity settings (#7536, #7575): turning suggestions on turns matching and ranking with Comma on under the one switch" {
   let (m, t, fx) = opened(.General)
   m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), proactivity_enabled: true })))
   m.act(.OpenSettings(.Proactivity))
@@ -1025,10 +1030,7 @@ test "proactivity settings (#7536): turning suggestions on turns matching and ra
     "suggestions on: matching and ranking with Comma on with them",
   )
   debug_assert(m.pref_on("proactivitySensorEnabled", false) && m.pref_on("proactivityFileLocalMatchEnabled", false) && m.pref_on("proactivityFileCloudRankEnabled", false), "all three on")
-  fx.clear()
-  t.click(view::Role::Switch, label=msg("settings_proactivity_cloud"))
-  t.run_for(300.0)
-  debug_assert(sent(fx, .SetPref("proactivityFileCloudRankEnabled", "false")) && !sent(fx, .SetPref("proactivitySensorEnabled", "false")) && !sent(fx, .SetPref("proactivityFileLocalMatchEnabled", "false")), "ranking with Comma off alone")
-  debug_assert(m.pref_on("proactivitySensorEnabled", false) && m.pref_on("proactivityFileLocalMatchEnabled", false), "suggestions and matching stay on")
+  // (#7575: no switch of their own)
+  debug_assert(!shows(t, msg("settings_proactivity_local")) && !shows(t, msg("settings_proactivity_cloud")), "no matching or ranking switches")
   t.dispose()
 }

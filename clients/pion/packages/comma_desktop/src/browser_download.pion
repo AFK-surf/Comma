@@ -211,7 +211,7 @@ fn release_download(v : BrowserView, id : Int) -> Option[(String, String)] {
 
 fn download_failed(bridge : comma_bridge::Bridge, name : String) -> Unit {
   bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-    comma_app::en_zh("This file can't be downloaded here", "无法在此下载该文件"), name, comma_app_state::NoticeTone::NoticeFailed)))
+    comma_app::msg("browser_download_unavailable"), name, comma_app_state::NoticeTone::NoticeFailed)))
 }
 
 fn BrowserDownloads::ask(self : BrowserDownloads, v : BrowserView, id : Int, suggested : String) -> Unit {
@@ -310,7 +310,7 @@ fn BrowserDownloads::on_event(self : BrowserDownloads, v : BrowserView, event : 
       Some((dir, name)) => {
         (self.saved)(dir, name)
         self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-          comma_app::en_zh("Saved to Downloads", "已保存到“下载”"), name, comma_app_state::NoticeTone::NoticeDone)))
+          comma_app::msg("browser_download_saved"), name, comma_app_state::NoticeTone::NoticeDone)))
       }
       None => ()
     }

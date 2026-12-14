@@ -20,6 +20,11 @@ function createTestApi() {
   vi.spyOn(api, "swarmGovernance").mockResolvedValue({
     strict_swarm_governance: false,
   });
+  vi.spyOn(api, "memberImPolicy").mockResolvedValue({
+    require_directory_email_match: false,
+    personal_im_attribution_suffix: false,
+    disabled_personal_im_capabilities: [],
+  });
   return api;
 }
 
@@ -998,5 +1003,217 @@ describe("Teams billing API", () => {
       scrollSpy.mockRestore();
       window.history.replaceState(null, "", "/");
     }
+  });
+});
+
+describe("MemberImPolicySection", () => {
+  it("lets org admins toggle directory email verification and attribution suffix switches", async () => {
+    const user = userEvent.setup();
+    const api = createTestApi();
+    const setSpy = vi
+      .spyOn(api, "setMemberImPolicy")
+      .mockResolvedValueOnce({
+        require_directory_email_match: true,
+        personal_im_attribution_suffix: false,
+        disabled_personal_im_capabilities: [],
+      })
+      .mockResolvedValueOnce({
+        require_directory_email_match: true,
+        personal_im_attribution_suffix: true,
+        disabled_personal_im_capabilities: [],
+      });
+
+    const adminProps = { role: "admin" as const };
+    render(
+      <ApiContext value={api}>
+        <SettingsGeneralPage
+          data={{ ...general, billing: null }}
+          onSaved={vi.fn()}
+          org="acme"
+          {...adminProps}
+        />
+      </ApiContext>
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const directorySwitch = screen.getByRole("switch", {
+      name: /Require company email match/,
+    });
+    const attributionSwitch = screen.getByRole("switch", {
+      name: /Append source attribution/,
+    });
+
+    expect(directorySwitch).not.toBeChecked();
+    expect(attributionSwitch).not.toBeChecked();
+
+    await user.click(directorySwitch);
+    expect(setSpy).not.toHaveBeenCalled();
+    const confirmDialog = screen.getByRole("dialog");
+    expect(confirmDialog).toHaveTextContent(
+      "Existing connections that were not verified with a company email will pause immediately"
+    );
+    await user.click(within(confirmDialog).getByRole("button", { name: "Turn on" }));
+    expect(setSpy).toHaveBeenCalledWith("acme", {
+      require_directory_email_match: true,
+    });
+    expect(directorySwitch).toBeChecked();
+
+    await user.click(attributionSwitch);
+    expect(setSpy).toHaveBeenCalledWith("acme", {
+      personal_im_attribution_suffix: true,
+    });
+    expect(attributionSwitch).toBeChecked();
+  });
+
+  it("disables member IM policy switches for non-admin members", async () => {
+    const api = createTestApi();
+    const memberProps = { role: "member" as const };
+    render(
+      <ApiContext value={api}>
+        <SettingsGeneralPage
+          data={{ ...general, billing: null }}
+          onSaved={vi.fn()}
+          org="acme"
+          {...memberProps}
+        />
+      </ApiContext>
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const directorySwitch = screen.getByRole("switch", {
+      name: /Require company email match/,
+    });
+    const attributionSwitch = screen.getByRole("switch", {
+      name: /Append source attribution/,
+    });
+
+    expect(directorySwitch).toBeDisabled();
+    expect(attributionSwitch).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Check permissions" })).toBeDisabled();
+    expect(
+      screen.getByText("Only organization owners and admins can change this.")
+    ).toBeVisible();
+  });
+
+  it("toggles member capability packs and runs app permissions health check strictly on demand", async () => {
+    const user = userEvent.setup();
+    const api = createTestApi();
+    const setSpy = vi.spyOn(api, "setMemberImPolicy").mockResolvedValueOnce({
+      require_directory_email_match: false,
+      personal_im_attribution_suffix: false,
+      disabled_personal_im_capabilities: ["im_speak"],
+    });
+    const healthSpy = vi
+      .spyOn(api, "memberImPolicyHealth")
+      .mockResolvedValueOnce({
+        providers: [
+          {
+            provider: "feishu",
+            configured: true,
+            probe_status: "ok",
+            client_id: "cli_feishu",
+            all_ok: false,
+            capabilities: [
+              {
+                id: "im_speak",
+                enabled: true,
+                status: "missing",
+                granted_count: 0,
+                required_count: 2,
+                missing_scopes: ["im:message", "im:message.send_as_user"],
+              },
+            ],
+            directory_lookup: {
+              scope: "contact:user.id:readonly",
+              granted: false,
+              required_by_policy: false,
+            },
+            missing_batch_import_json:
+              '{"scopes":{"tenant":["contact:user.id:readonly"],"user":["im:message","im:message.send_as_user"]}}',
+          },
+          {
+            provider: "lark",
+            configured: false,
+            probe_status: "not_configured",
+            client_id: null,
+            all_ok: false,
+            capabilities: [],
+            directory_lookup: null,
+            missing_batch_import_json: null,
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        providers: [
+          {
+            provider: "feishu",
+            configured: true,
+            probe_status: "ok",
+            client_id: "cli_feishu",
+            all_ok: true,
+            capabilities: [],
+            directory_lookup: {
+              scope: "contact:user.id:readonly",
+              granted: true,
+              required_by_policy: false,
+            },
+            missing_batch_import_json: null,
+          },
+        ],
+      });
+
+    const adminProps = { role: "admin" as const };
+    render(
+      <ApiContext value={api}>
+        <SettingsGeneralPage
+          data={{ ...general, billing: null }}
+          onSaved={vi.fn()}
+          org="acme"
+          {...adminProps}
+        />
+      </ApiContext>
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Zero automatic health check requests on page mount.
+    expect(healthSpy).not.toHaveBeenCalled();
+    expect(screen.getByText("9 of 9 enabled")).toBeVisible();
+
+    const speakCheckbox = screen.getByRole("checkbox", {
+      name: /Send messages/,
+    });
+    expect(speakCheckbox).toBeChecked();
+    await user.click(speakCheckbox);
+    expect(setSpy).toHaveBeenCalledWith("acme", {
+      disabled_personal_im_capabilities: ["im_speak"],
+    });
+    expect(speakCheckbox).not.toBeChecked();
+    expect(screen.getByText("8 of 9 enabled")).toBeVisible();
+
+    expect(screen.getByRole("checkbox", { name: /Personal Routine/ })).toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: "Check permissions" }));
+    expect(healthSpy).toHaveBeenCalledWith("acme", { refresh: true });
+    expect(screen.getByText("3 scopes missing")).toBeVisible();
+    expect(screen.getByText("2 missing")).toBeVisible();
+    expect(screen.getByText("Company email verification")).toBeVisible();
+    expect(screen.getByText("Requires directory read scope")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Copy Feishu batch import JSON" })
+    ).toBeVisible();
+    expect(screen.getByText("Not configured")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Recheck" }));
+    expect(healthSpy).toHaveBeenCalledWith("acme", { refresh: true });
+    expect(screen.getByText("All set")).toBeVisible();
   });
 });

@@ -58,12 +58,16 @@ test "window backdrop: supported host gates UnderWindow on actual translucency, 
     app_frame(root, m, route_page)
   }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0)
   t.set_window_backdrop_supported(true)
-  // Re-open Appearance so it mounts under the supported desktop host, and toggle pref to exercise follow_device_prefs.
+  // Re-open Appearance so it mounts under the supported desktop host, and press its switch to exercise follow_device_prefs.
   m.act(comma_app_state::AppAction::CloseSettings)
   t.run_shown(400.0)
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("windowTranslucency", "false"))))
   t.run_shown(400.0)
+  // (the Window translucency switch, on by default, turned off by a press on it, as a person does)
+  debug_assert(t.query(view::Role::Switch, label=msg("settings_window_translucency"), checked=view::Check::On) is Some(_), "Window translucency starts on")
+  t.click(view::Role::Switch, label=msg("settings_window_translucency"))
+  t.run_shown(400.0)
+  debug_assert(m.pref("windowTranslucency", "true") == "false", "pressing the switch turns windowTranslucency off")
   debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::None, "turning windowTranslucency off sets WindowBackdrop::None")
   let off_drawn = shell_ground_rect_colors(t, 1280.0, 820.0)
   debug_assert(off_drawn.length() > 0 && (off_drawn[0] & 0xFFL) == 0xFFL, "rendered shell ground is opaque when translucency off")
@@ -71,8 +75,9 @@ test "window backdrop: supported host gates UnderWindow on actual translucency, 
   debug_assert(!shows(t, msg("settings_window_transparency")), "slider is hidden while Window translucency is off")
 
   // Turn translucency ON (default 50% transparency, system_dark == false, Comma theme == light -> matching appearance).
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("windowTranslucency", "true"))))
+  t.click(view::Role::Switch, label=msg("settings_window_translucency"))
   t.run_shown(400.0)
+  debug_assert(m.pref("windowTranslucency", "false") == "true", "pressing the switch again turns windowTranslucency on")
   debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::UnderWindow, "turning windowTranslucency on requests WindowBackdrop::UnderWindow")
   let d50 = shell_ground_rect_colors(t, 1280.0, 820.0)
   debug_assert(d50.length() > 0, "rendered shell ground rect present at 50%")

@@ -30,7 +30,8 @@ type event struct {
 	Data   []byte `json:"data,omitempty"`
 	Status int    `json:"status,omitempty"`
 	Code   string `json:"code,omitempty"`
-	// FailureClass names why the provider refused a call, in a closed set.
+	// FailureClass names, in a closed set, why the provider refused a call or
+	// interrupted its started stream.
 	FailureClass string `json:"failure_class,omitempty"`
 }
 type callState struct {

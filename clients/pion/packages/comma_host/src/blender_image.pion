@@ -1,0 +1,18 @@
+// A picture Blender made (a viewport capture, a render: PNG) as the JPEG an Agent is shown (the Electron app's
+// `encodeBlenderJpeg`): no longer than `max_size` on its long edge, what is not opaque over black.
+
+import "pixels"
+
+/// `png` as a JPEG no longer than `max_size` on its long edge: (bytes, width, height); None when it is not a PNG.
+pub fn blender_jpeg(png : Bytes, max_size : Int) -> Option[(Bytes, Int, Int)] {
+  let (sw, sh, rgba) = match pixels::decode_png(png) { Some(x) => x; None => return None }
+  let long = if sw > sh { sw } else { sh }
+  let k = if long > max_size && long > 0 { max_size.to_double() / long.to_double() } else { 1.0 }
+  let w = (sw.to_double() * k).round().to_int().max(1)
+  let h = (sh.to_double() * k).round().to_int().max(1)
+  let c = pixels::Canvas::new(w, h)
+  c.draw(sw, sh, rgba, (0, 0, sw, sh), (0.0, 0.0, w.to_double(), h.to_double()), premultiplied=false)
+  // (the Electron app's quality: `toJPEG(82)`)
+  let out = pixels::jpeg(w, h, c.pixels(), quality=82)
+  if out.length() == 0 { None } else { Some((out, w, h)) }
+}

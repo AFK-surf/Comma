@@ -1,0 +1,265 @@
+// A personal IM send's card (AgentRequestCard.test.tsx "personal_im_send"): who and where to, the words with their
+// attribution, Confirm & send only with the digest recomputed here matching, the target trusted only when its label was
+// checked, Sending… while the server sends it, the receipts; the dock's card; and the owner's settings on Feishu's page
+// (PersonalImSettingsSection.test.tsx).
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn pim_ask(verified~ : Bool = true, digest~ : Bool = true, status~ : String = "pending", outcome~ : String = "", error~ : String = "", failure~ : String = "", label~ : String = "Design review", target~ : String = "oc_target", id~ : String = "rq:pim") -> comma_app_state::AgentAsk {
+  let im = comma_app_state::PersonalImAsk::{
+    provider: "feishu",
+    sender_name: "Lin Chen",
+    sender_open_id: "ou_sender",
+    target_type: "chat_id",
+    target_id: target,
+    target_label: label,
+    target_label_verified: verified,
+    reply_to: "om_reply_1",
+    reply_in_thread: false,
+    text: "The review moves to Thursday.",
+    attribution_applied: true,
+    attribution_text: "",
+    content_sha256: "abc123",
+    digest_matches: digest,
+    message_id: "om_sent_1",
+    error,
+  }
+  comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask(id, comma_app_state::AskKind::AskPersonalIm(im), msg("agent_request_personal_im_title_feishu")),
+    brand: "feishu",
+    name: "Feishu",
+    status,
+    outcome,
+    failure,
+  }
+}
+
+fn pim_sent(fx : Array[comma_app_state::Effect]) -> Array[comma_app_state::AskFx] {
+  let out : Array[comma_app_state::AskFx] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Ask(a) => out.push(a)
+      _ => ()
+    }
+  }
+  out
+}
+
+test "personal IM card: the sender, the checked target, the words and their attribution; trusted and sent with the digest" {
+  let (_m, fx, t) = rp_card_page(comma_app_state::Card::Agent(pim_ask()))
+  debug_assert(shows(t, msg("agent_request_personal_im_title_feishu")), "titled by its provider")
+  debug_assert(shows(t, "Lin Chen") && shows(t, "Design review"), "the sender's name and the checked label")
+  debug_assert(!shows(t, msg("agent_request_personal_im_target_unverified_note")), "no warning for a checked target")
+  debug_assert(shows(t, "The review moves to Thursday.") && shows(t, "— " + msg("agent_request_personal_im_default_attribution")), "the words and the default attribution")
+  debug_assert(t.query(view::Role::Alert, label=msg("agent_request_personal_im_digest_mismatch")) is None && !shows(t, msg("agent_request_personal_im_digest_mismatch")), "no digest warning")
+  t.click(view::Role::Checkbox, label=msg("agent_request_personal_im_trust_target"))
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("agent_request_personal_im_confirm"))
+  t.run_for(100.0)
+  debug_assert(pim_sent(fx).contains(comma_app_state::AskFx::PersonalImSend("rq:pim", true, true, "abc123")), "approved, its target trusted, with its digest")
+}
+
+// (each of the four: the target checked or not, the digest matching or not; only a digest that does not match blocks
+// sending, only an unchecked target hides the trust and warns)
+test "personal IM card: checked or not, digest matching or not, each on its own" {
+  for verified in [true, false] {
+    for digest in [true, false] {
+      let (_m, fx, t) = rp_card_page(comma_app_state::Card::Agent(pim_ask(verified~, digest~)))
+      let what = "verified=" + (if verified { "yes" } else { "no" }) + " digest=" + (if digest { "yes" } else { "no" })
+      debug_assert(shows(t, msg("agent_request_personal_im_target_unverified_note")) == !verified, "the unchecked warning: " + what)
+      debug_assert((t.query(view::Role::Checkbox, label=msg("agent_request_personal_im_trust_target")) is Some(_)) == verified, "the trust only for a checked target: " + what)
+      debug_assert(shows(t, msg("agent_request_personal_im_digest_mismatch")) == !digest, "the digest warning: " + what)
+      debug_assert(t.get(view::Role::Button, label=msg("agent_request_personal_im_confirm")).disabled == !digest, "Confirm & send only with the digest matching: " + what)
+      if digest {
+        t.click(view::Role::Button, label=msg("agent_request_personal_im_confirm"))
+        t.run_for(100.0)
+        let sent = pim_sent(fx)
+        debug_assert(sent.length() == 1 && sent[0] == comma_app_state::AskFx::PersonalImSend("rq:pim", true, false, "abc123"), "sent once, untrusted: " + what)
+      }
+    }
+  }
+  let (_m, fx, t) = rp_card_page(comma_app_state::Card::Agent(pim_ask(verified=false, digest=false)))
+  debug_assert(shows(t, msg("agent_request_personal_im_target_type_chat")) && shows(t, "oc_target") && !shows(t, "Design review"), "the kind of chat and its id, not an unchecked label")
+  t.click(view::Role::Button, label=msg("agent_request_decline"))
+  t.run_for(100.0)
+  debug_assert(pim_sent(fx).contains(comma_app_state::AskFx::PersonalImSend("rq:pim", false, false, "")), "declined without a digest")
+}
+
+// (an answer refused: the card said what it met, its buttons free again to try once more)
+fn pim_refused_page(approved : Bool) -> (Array[comma_app_state::Effect], ui::Tester) {
+  let a = pim_ask(failure="network")
+  let msgs : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{ id: "m-agent", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::Agent(a))] },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskImSend(a, approved, false)))
+  let t = page(m, h=1400.0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  (fx, t)
+}
+
+test "personal IM card: a send refused says its outcome is uncertain; a decline refused says so; either can be tried again" {
+  let (_fx, t) = pim_refused_page(true)
+  debug_assert(t.query(view::Role::Alert, label=msg("agent_request_personal_im_approve_uncertain")) is Some(_) || shows(t, msg("agent_request_personal_im_approve_uncertain")), "the outcome uncertain")
+  debug_assert(!t.get(view::Role::Button, label=msg("agent_request_personal_im_confirm")).disabled, "Confirm & send free again")
+  let (fx, d) = pim_refused_page(false)
+  debug_assert(shows(d, msg("agent_request_personal_im_send_failed")), "the decline did not go")
+  debug_assert(!d.get(view::Role::Button, label=msg("agent_request_decline")).disabled, "Decline free again")
+  d.click(view::Role::Button, label=msg("agent_request_decline"))
+  d.run_for(100.0)
+  let mut declines = 0
+  for x in pim_sent(fx) {
+    if x == comma_app_state::AskFx::PersonalImSend("rq:pim", false, false, "") {
+      declines += 1
+    }
+  }
+  debug_assert(declines == 2, "declined again")
+}
+
+// (the full identity behind what a card shows: two chats of one name told apart)
+fn pim_titles(t : ui::Tester, shown : String) -> Array[String] {
+  let out : Array[String] = []
+  for n in t.all(view::Role::Text, label=shown) {
+    if n.description != "" {
+      out.push(n.description)
+    }
+  }
+  out
+}
+
+test "personal IM card: one name, two chats: the sender's, the target's and the reply's full ids said" {
+  let chat = msg("agent_request_personal_im_target_type_chat")
+  let (_m, _fx, t) = rp_card_page(comma_app_state::Card::Agent(pim_ask(target="oc_one")))
+  debug_assert(pim_titles(t, "Design review") == [chat + " (oc_one)"], "the target's own id: " + pim_titles(t, "Design review").join("|"))
+  debug_assert(pim_titles(t, "Lin Chen") == ["ou_sender"], "the sender's open id")
+  debug_assert(pim_titles(t, msg("agent_request_personal_im_reply_to_message")) == ["om_reply_1"], "the message replied to")
+  let (_m2, _fx2, u) = rp_card_page(comma_app_state::Card::Agent(pim_ask(target="oc_two", id="rq:pim2")))
+  debug_assert(pim_titles(u, "Design review") == [chat + " (oc_two)"], "one name, another chat: its own id")
+  let (_m3, _fx3, sent) = rp_card_page(comma_app_state::Card::Agent(pim_ask(status="completed", outcome="sent")))
+  debug_assert(pim_titles(sent, msg("agent_request_personal_im_sent", args=[("target", "Design review")])) == ["om_sent_1"], "the message sent")
+}
+
+test "personal IM card: Sending… while executing, then each receipt" {
+  let (_m, _fx, t) = rp_card_page(comma_app_state::Card::Agent(pim_ask(status="executing")))
+  debug_assert(t.get(view::Role::Button, label=msg("agent_request_personal_im_sending")).disabled, "Sending…, disabled")
+  debug_assert(t.get(view::Role::Button, label=msg("agent_request_decline")).disabled, "no decline while sending")
+  let (_m2, _fx2, sent) = rp_card_page(comma_app_state::Card::Agent(pim_ask(status="completed", outcome="sent")))
+  debug_assert(shows(sent, msg("agent_request_personal_im_sent", args=[("target", "Design review")])), "sent to the checked label")
+  let (_m3, _fx3, declined) = rp_card_page(comma_app_state::Card::Agent(pim_ask(status="completed", outcome="declined")))
+  debug_assert(shows(declined, msg("agent_request_personal_im_declined")), "declined")
+  let (_m4, _fx4, failed) = rp_card_page(comma_app_state::Card::Agent(pim_ask(verified=false, status="failed", error="unknown_delivery_outcome_do_not_retry")))
+  debug_assert(rp_says(failed, msg("agent_request_personal_im_failed")) && rp_says(failed, msg("agent_request_personal_im_unknown_outcome")), "failed, its delivery unknown")
+  let (_m5, _fx5, expired) = rp_card_page(comma_app_state::Card::Agent(pim_ask(status="expired")))
+  debug_assert(rp_says(expired, msg("agent_request_personal_im_expired_note")), "expired: nothing sent")
+}
+
+test "personal IM card: the dock names it Send message, to review" {
+  let msgs : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{ id: "m-agent", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::Agent(pim_ask()))] },
+  ]
+  let cards = chat_attention_cards(msgs, fn(_c : comma_app_state::Card) { comma_app_state::card_state_blank() }, 0L, [], [])
+  debug_assert(cards.length() == 1 && cards[0].kind == "personal_im_send", "one personal IM send")
+  debug_assert(attention_kind_label("personal_im_send") == msg("chat_dock_card_personal_im_send") && attention_action_label("personal_im_send") == msg("chat_dock_action_review"), "Send message, Review")
+  debug_assert(attention_kind_icon("personal_im_send") == ("BubbleAlertIcon", false), "the warning bubble")
+}
+
+fn pim_settings_page(feed : comma_app_state::PersonalImFeed, status~ : comma_app_state::PluginStatus = comma_app_state::PluginStatus::Connected) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+  let fx = effects_of(m)
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_lin", name: "Lin's workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_lin")))
+  let feishu = comma_app_state::Plugin::{ ..comma_app_state::fixture_plugins()[1], id: "feishu", status, installed: true }
+  let _ = m.dispatch(comma_app_state::AppAction::PluginsFed([feishu], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("feishu")))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PersonalIm(Some(feed)))))
+  let t = page(m, h=1600.0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  (m, fx, t)
+}
+
+fn pim_feed(state~ : String = "ready", forced~ : Bool = false) -> comma_app_state::PersonalImFeed {
+  comma_app_state::PersonalImFeed::{
+    workspace: "ws_lin",
+    state,
+    suffix_enabled: true,
+    org_forced: forced,
+    org_unavailable: false,
+    effective_suffix: true,
+    locale: "zh_Hans",
+    targets: [
+      comma_app_state::PersonalImTargetRow::{ provider: "feishu", target_type: "chat_id", target_id: "oc_1", label: "Design review" },
+      comma_app_state::PersonalImTargetRow::{ provider: "lark", target_type: "chat_id", target_id: "oc_lark", label: "Lark only" },
+    ],
+    audits: [comma_app_state::PersonalImAuditRow::{ id: "a1", provider: "feishu", target_type: "chat_id", target_id: "oc_1", approval_mode: "allowlist", status: "sent", inserted_at: "2026-12-14T09:05:00Z" }],
+    saving: false,
+    save_failed: false,
+  }
+}
+
+fn pim_more(fx : Array[comma_app_state::Effect]) -> Array[comma_app_state::MoreCmd] {
+  let out : Array[comma_app_state::MoreCmd] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(c) => out.push(c)
+      _ => ()
+    }
+  }
+  out
+}
+
+test "personal IM settings: read on Feishu's page; the suffix, its language, this provider's targets and sends" {
+  let (_m, fx, t) = pim_settings_page(pim_feed())
+  debug_assert(pim_more(fx).contains(comma_app_state::MoreCmd::LoadPersonalIm("ws_lin")), "read in the workspace")
+  debug_assert(shows(t, msg("personal_im_settings_title")) && shows(t, msg("personal_im_settings_attribution_hint")), "the section, the hint")
+  debug_assert(shows(t, "Design review") && !shows(t, "Lark only"), "Feishu's targets only")
+  debug_assert(shows(t, msg("personal_im_settings_audit_status_sent")) && shows(t, msg("personal_im_settings_audit_mode_allowlist")), "the send, Auto")
+  t.click(view::Role::Button, label=msg("personal_im_settings_locale_en"))
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("personal_im_settings_trusted_remove"))
+  t.run_for(100.0)
+  let asked = pim_more(fx)
+  debug_assert(asked.contains(comma_app_state::MoreCmd::SetPersonalImLocale("ws_lin", "en")), "English attribution")
+  debug_assert(asked.contains(comma_app_state::MoreCmd::RemovePersonalImTarget("ws_lin", "feishu", "chat_id", "oc_1")), "the target let go")
+}
+
+test "personal IM settings: forced by the organization the toggle is off-limits; hidden says nothing; an error retries" {
+  let (_m, _fx, forced) = pim_settings_page(pim_feed(forced=true))
+  debug_assert(shows(forced, msg("personal_im_settings_attribution_org_forced")), "forced said")
+  debug_assert(forced.get(view::Role::Switch, label=msg("personal_im_settings_attribution_label")).disabled, "the toggle disabled")
+  let (_m2, _fx2, hidden) = pim_settings_page(pim_feed(state="hidden"))
+  debug_assert(!shows(hidden, msg("personal_im_settings_title")), "not the sole owner: nothing")
+  let (_m3, fx3, failed) = pim_settings_page(pim_feed(state="error"))
+  debug_assert(shows(failed, msg("personal_im_settings_load_failed")), "what failed")
+  failed.click(view::Role::Button, label=msg("common_retry"))
+  failed.run_for(100.0)
+  let mut loads = 0
+  for c in pim_more(fx3) {
+    if c == comma_app_state::MoreCmd::LoadPersonalIm("ws_lin") {
+      loads += 1
+    }
+  }
+  debug_assert(loads == 2, "read again")
+}
+
+test "personal IM settings: two trusted targets and sends of one name each say their own id; kept while authorized again" {
+  let feed = comma_app_state::PersonalImFeed::{
+    ..pim_feed(),
+    targets: [
+      comma_app_state::PersonalImTargetRow::{ provider: "feishu", target_type: "chat_id", target_id: "oc_a", label: "Design review" },
+      comma_app_state::PersonalImTargetRow::{ provider: "feishu", target_type: "chat_id", target_id: "oc_b", label: "Design review" },
+    ],
+    audits: [
+      comma_app_state::PersonalImAuditRow::{ id: "a1", provider: "feishu", target_type: "open_id", target_id: "ou_a", approval_mode: "confirm", status: "sent", inserted_at: "2026-12-14T09:05:00Z" },
+    ],
+  }
+  let (_m, _fx, t) = pim_settings_page(feed, status=comma_app_state::PluginStatus::NeedsSetup)
+  debug_assert(shows(t, msg("personal_im_settings_title")), "installed, being authorized again: still shown")
+  let chat = msg("agent_request_personal_im_target_type_chat")
+  let titles = pim_titles(t, "Design review")
+  debug_assert(titles.length() == 2 && titles.contains(chat + " (oc_a)") && titles.contains(chat + " (oc_b)"), "each target its own id: " + titles.join("|"))
+  debug_assert(pim_titles(t, "ou_a") == [msg("agent_request_personal_im_target_type_user") + " (ou_a)"], "the send's row its whole id")
+}

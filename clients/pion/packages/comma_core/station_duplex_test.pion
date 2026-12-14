@@ -1,0 +1,177 @@
+// A computer's screen over a two-way stream with its station (station_duplex.pion, `screen-views.ts` `run`,
+// `stations.duplex`): the device's station read, the screens it lists asked first, the stream held open, what is
+// written on it before and after its head, its body's pieces, and each way it ends.
+
+import "json"
+
+let DX_ME : String = "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"],\"route_policy\":\"\"}"
+let DX_LIST : String = "{\"screens\":[{\"id\":\"app\",\"clipboard\":[\"text\"]},{\"id\":\"android:emu-1\"}]}"
+
+fn dx_view(h : FakeHost, key : String) -> StationDuplexView {
+  match h.core.station_duplex(key) {
+    Some(v) => v
+    None => abort("a view")
+  }
+}
+
+fn dx_last(h : FakeHost) -> (Int, MeshAskRequest) {
+  h.mesh_asks[h.mesh_asks.length() - 1]
+}
+
+fn dx_open(h : FakeHost, key : String, device : String, screen : String) -> Unit {
+  h.cmd(CoreCmd::OpenScreenView(key, "", device, screen, [("comma-screen", "{\"control\":true}")].to_imm()))
+}
+
+fn dx_write(h : FakeHost, key : String, s : String) -> Unit {
+  h.cmd(CoreCmd::DuplexWrite(key, s.to_bytes().to_imm()))
+}
+
+fn dx_writes(h : FakeHost) -> String {
+  let mut out = ""
+  for w in h.mesh_writes {
+    out = out + w.0.to_string() + ":" + w.1.to_string() + ";"
+  }
+  out
+}
+
+/// A screen view up to its stream asked: its station read, linked (`me`, the endpoint, a credential), its list answered.
+fn dx_asked(h : FakeHost, key : String) -> Int {
+  dx_open(h, key, "dev_1", "app")
+  debug_assert(dx_view(h, key).phase == DuplexPhase::Resolving, "the device's station read first")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"id\":\"dev_1\",\"station_id\":\"mac-1\"}"), "the device read")
+  let v = dx_view(h, key)
+  debug_assert(v.phase == DuplexPhase::Listing && v.station == "mac-1", "then its list, of the device's station")
+  if h.mesh_opens.length() == 0 {
+    debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, DX_ME), "me")
+    h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+    debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "a credential")
+  }
+  let (list, req) = dx_last(h)
+  debug_assert(req.method == "GET" && req.path == "/screens" && req.station == "mac-1", "GET /screens of the station")
+  h.mesh_done(list, MeshResult::MeshAnswered(200, [], DX_LIST.to_bytes()))
+  debug_assert(dx_view(h, key).phase == DuplexPhase::Opening, "listed: its view asked")
+  h.mesh_duplexes[h.mesh_duplexes.length() - 1].0
+}
+
+test "screen view: the device's station, its list, then a two-way stream that writes in order and hands on each piece" {
+  let h = signed_in_host()
+  let id = dx_asked(h, "v1")
+  let (_, req) = h.mesh_duplexes[0]
+  debug_assert(req.method == "POST" && req.path == "/screens/app/view" && req.credential == "cred_1", "POST its view, with the credential")
+  debug_assert(req.headers == [("comma-screen", "{\"control\":true}")] && req.body is None, "only the view's own headers, no body")
+  match dx_view(h, "v1").listed.get("clipboard") {
+    Some(json::Json::Array(types)) => debug_assert(types.length() == 1, "the screen's entry as the station listed it")
+    _ => abort("listed")
+  }
+  dx_write(h, "v1", "in1")
+  debug_assert(h.mesh_writes.length() == 0, "a write before its head waits")
+  h.mesh_head(id, 200, [("content-type", "application/octet-stream")])
+  let v = dx_view(h, "v1")
+  debug_assert(v.phase == DuplexPhase::Open && v.headers == [("content-type", "application/octet-stream")], "open, its headers")
+  debug_assert(dx_writes(h) == id.to_string() + ":in1;", "what waited goes once it opened")
+  dx_write(h, "v1", "in2")
+  debug_assert(dx_writes(h) == id.to_string() + ":in1;" + id.to_string() + ":in2;", "then each write at once, in order")
+  let before = h.core.version_duplex()
+  h.mesh_chunk(id, "f1")
+  h.mesh_chunk(id, "f2")
+  debug_assert(h.core.version_duplex() > before, "each piece moves its version")
+  let got = h.core.duplex_take("v1")
+  debug_assert(got.length() == 2 && got[0].to_string() == "f1" && got[1].to_string() == "f2", "each piece, in order")
+  debug_assert(h.core.duplex_take("v1").length() == 0, "taken once")
+  h.cmd(CoreCmd::DuplexCloseWrite("v1"))
+  debug_assert(h.mesh_write_closes == [id], "its writing side finished")
+  dx_write(h, "v1", "late")
+  debug_assert(h.mesh_writes.length() == 2, "nothing written after")
+  h.mesh_chunk(id, "f3")
+  debug_assert(h.core.duplex_take("v1").length() == 1, "its answer still comes")
+  h.mesh_done(id, MeshResult::MeshAnswered(200, [], Bytes::new(0)))
+  debug_assert(dx_view(h, "v1").phase == DuplexPhase::Ended, "the station ended it")
+  h.cmd(CoreCmd::DuplexClose("v1"))
+  debug_assert(h.core.station_duplex("v1") is None && h.mesh_cancels.length() == 0, "closed and forgotten; nothing left to give up")
+}
+
+test "screen view: its checks before the stream: no station, no screens, not listed, out of reach, a bad target, no mesh" {
+  let h = signed_in_host()
+  dx_open(h, "a", "dev_2", "app")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_2", 200, "{\"id\":\"dev_2\"}"), "a device with no station")
+  let a = dx_view(h, "a")
+  debug_assert(a.phase == DuplexPhase::Failed && a.error == "unsupported" && a.message == "That computer runs no station.", "it runs no station")
+  // (a station that lists no screens over the mesh: 404)
+  let _ = dx_asked(h, "ok")
+  dx_open(h, "b", "dev_1", "display")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"station_id\":\"mac-1\"}"), "read")
+  h.mesh_done(dx_last(h).0, MeshResult::MeshAnswered(404, [], "{\"error\":\"not found\"}".to_bytes()))
+  debug_assert(dx_view(h, "b").error == "unsupported" && dx_view(h, "b").message == "That computer's station shows no screens over the mesh.", "404: no screens")
+  dx_open(h, "c", "dev_1", "android:emu-2")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"station_id\":\"mac-1\"}"), "read")
+  debug_assert(dx_last(h).1.path == "/screens?devices=1", "a device's screen asks the list with its devices")
+  h.mesh_done(dx_last(h).0, MeshResult::MeshAnswered(200, [], DX_LIST.to_bytes()))
+  debug_assert(dx_view(h, "c").error == "unsupported" && dx_view(h, "c").message == "That computer's station shows no such screen over the mesh.", "not listed")
+  dx_open(h, "d", "dev_1", "app")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"station_id\":\"mac-1\"}"), "read")
+  h.mesh_done(dx_last(h).0, MeshResult::MeshFailed("timeout", "The station did not answer in time."))
+  debug_assert(dx_view(h, "d").error == "unreachable", "out of reach: unreachable, so the page goes another way")
+  let streams = h.mesh_duplexes.length()
+  dx_open(h, "e", "dev_1", "app/../x")
+  debug_assert(dx_view(h, "e").error == "invalid", "a target that is no screen")
+  debug_assert(h.mesh_duplexes.length() == streams, "no stream for any of them")
+  let w = signed_in_host()
+  w.core.set_station_mesh(false)
+  dx_open(w, "f", "dev_1", "app")
+  debug_assert(dx_view(w, "f").error == "unsupported" && !w.has_request("GET", "/v1/comma/workspaces/ws_1/devices/"), "a host with no mesh asks nothing")
+}
+
+test "screen view: a refusal is the station's words, the peer's going fails it, a close gives it up, and a credential refused carries the early writes" {
+  let h = signed_in_host()
+  let a = dx_asked(h, "a")
+  h.mesh_head(a, 403, [])
+  h.mesh_chunk(a, "{\"error\":\"Not yours.\"}")
+  debug_assert(h.core.duplex_take("a").length() == 0, "a refusal's body is no piece")
+  h.mesh_done(a, MeshResult::MeshAnswered(403, [], Bytes::new(0)))
+  let va = dx_view(h, "a")
+  debug_assert(va.phase == DuplexPhase::Failed && va.error == "forbidden" && va.message == "Not yours.", "forbidden, in the station's words")
+  let b = dx_asked(h, "b")
+  h.mesh_head(b, 200, [])
+  h.mesh_done(b, MeshResult::MeshFailed("disconnected", "connection lost"))
+  let vb = dx_view(h, "b")
+  debug_assert(vb.phase == DuplexPhase::Failed && vb.error == "disconnected" && vb.message == "connection lost", "the peer's going, said")
+  dx_write(h, "b", "x")
+  debug_assert(h.mesh_writes.length() == 0, "a failed stream writes nothing")
+  let c = dx_asked(h, "c")
+  h.mesh_head(c, 200, [])
+  h.cmd(CoreCmd::DuplexClose("c"))
+  debug_assert(h.mesh_cancels == [c] && h.core.station_duplex("c") is None, "closed: the stream given up, forgotten")
+  h.mesh_chunk(c, "late")
+  debug_assert(h.core.duplex_take("c").length() == 0, "a late piece goes nowhere")
+  // (the kept credential refused at hello: asked again with one issued afresh, the early writes kept for it)
+  let d = dx_asked(h, "d")
+  dx_write(h, "d", "early")
+  h.mesh_done(d, MeshResult::MeshRefused("unauthorized", "The credential was refused."))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_2\",\"expires_at\":9999999999}"), "a fresh credential")
+  let (d2, req) = h.mesh_duplexes[h.mesh_duplexes.length() - 1]
+  debug_assert(d2 != d && req.credential == "cred_2" && dx_view(h, "d").phase == DuplexPhase::Opening, "asked again with it")
+  h.mesh_head(d2, 200, [])
+  debug_assert(dx_writes(h) == d2.to_string() + ":early;", "the early write goes on the stream that opened")
+  // (the account changed: what is open fails, and asks nothing more)
+  h.core.stations_forget()
+  debug_assert(dx_view(h, "d").error == "cancelled", "cancelled with the account")
+}
+
+test "screen view: a view opened again under its key takes no late answer of the device read before it, success or failure" {
+  let h = signed_in_host()
+  dx_open(h, "v", "dev_old", "app")
+  dx_open(h, "v", "dev_new", "app")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_old", 200, "{\"station_id\":\"mac-old\"}"), "the old read answers late")
+  let v = dx_view(h, "v")
+  debug_assert(v.phase == DuplexPhase::Resolving && v.station == "", "the new view still waits for its own read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_new", 200, "{\"station_id\":\"mac-1\"}"), "its own read")
+  let v2 = dx_view(h, "v")
+  debug_assert(v2.phase == DuplexPhase::Listing && v2.station == "mac-1", "its own device's station")
+  dx_open(h, "w", "dev_x", "app")
+  dx_open(h, "w", "dev_y", "app")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_x", 500, "{\"error\":\"internal\",\"message\":\"boom\"}"), "the old read fails late")
+  let w = dx_view(h, "w")
+  debug_assert(w.phase == DuplexPhase::Resolving && w.error == "", "the new view is not failed by it")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_y", 200, "{}"), "its own read")
+  debug_assert(dx_view(h, "w").error == "unsupported", "its own answer decides")
+}

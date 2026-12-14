@@ -18,7 +18,8 @@ defmodule SalixIM.StationTaskWatchTest do
     ConversationPlacement,
     ConversationServer,
     Conversations,
-    TaskConversationInput
+    TaskConversationInput,
+    TaskWorkerWatch
   }
 
   alias SalixStore.{Ids, Keys, Repo}
@@ -81,16 +82,21 @@ defmodule SalixIM.StationTaskWatchTest do
              &{&1.standing, %{&1 | asked: &1.asked + 1}}
            ) do
         :raise -> raise "the station port fell over"
+        # Something happens while the watch asks, then it is answered.
+        meanwhile when is_function(meanwhile, 0) -> meanwhile.()
         standing -> standing
       end
     end
 
     @impl true
     def session_status(_group_id, _conversation_id) do
-      SystemsRuntime.Agent.get_and_update(
-        __MODULE__,
-        &{&1.session, %{&1 | asked_session: &1.asked_session + 1}}
-      )
+      case SystemsRuntime.Agent.get_and_update(
+             __MODULE__,
+             &{&1.session, %{&1 | asked_session: &1.asked_session + 1}}
+           ) do
+        meanwhile when is_function(meanwhile, 0) -> meanwhile.()
+        status -> status
+      end
     end
   end
 
@@ -1161,6 +1167,720 @@ defmodule SalixIM.StationTaskWatchTest do
     assert length(watch_messages(ctx, child)) == 1
   end
 
+  # A Task the owner made by accepting another person's Task Request.
+  defp requested_task(ctx, request_id) do
+    start_task(ctx, request_id, true,
+      conversation_metadata: %{
+        "origin" => %{"provider" => "task_request"},
+        "task_request" => %{"id" => "trq_" <> request_id, "sender_name" => "Lin"}
+      }
+    )
+  end
+
+  defp task_status(ctx, conversation_id) do
+    {:ok, task} = Conversations.get_group_conversation_record(ctx.group_id, conversation_id)
+    task["status"]
+  end
+
+  test "a Task from another person's request goes into review once its station is done with a result, without its Router",
+       ctx do
+    SystemsRuntime.put_env(:salix_im, :task_worker_watch_grace_ms, 1_000)
+    {conversation_id, watch, worker_pid} = requested_task(ctx, "requested-review")
+    Stations.answer(@given)
+
+    # The result is posted while the station's turn still runs: the Task stays active.
+    Stations.session({:ok, %{state: :running, pending: 0, for_ms: 0, last_failure: nil}})
+    assert {:ok, _} = station_post(ctx, conversation_id, worker_pid, "the PDF is sent", nil)
+    settle_after(2_500)
+    assert task_status(ctx, conversation_id) == "active"
+
+    # Its Session is done: the Task waits for the owner's review, and no Router is asked.
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}})
+    settle_after(1_500)
+    assert task_status(ctx, conversation_id) == "ready_for_review"
+    assert status_messages(ctx, conversation_id) == []
+    router_told_nothing(ctx, conversation_id)
+    assert %{worker_agent_id: nil} = :sys.get_state(watch, :infinity)
+  end
+
+  test "a Task from another person's request fails when its station's Worker stops without a result, and waits through a recoverable stall",
+       ctx do
+    {conversation_id, _watch, _worker_pid} = requested_task(ctx, "requested-stopped")
+    Stations.answer(@given)
+
+    # A runtime that cannot start yet may still start: the Task stays active.
+    Stations.session(
+      {:ok, %{state: :cannot_start, pending: 1, for_ms: 0, last_failure: "overloaded"}}
+    )
+
+    settle_after(3_500)
+    assert task_status(ctx, conversation_id) == "active"
+
+    # A Session that sits idle after its reminder fails the Task.
+    {other, _watch, _worker_pid} = requested_task(ctx, "requested-idle")
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 5_000, last_failure: nil}})
+    settle_after(3_000)
+    assert [{@nudge, _, _}] = watch_messages(ctx, other)
+    settle_after(1_500)
+    assert task_status(ctx, other) == "failed"
+    router_told_nothing(ctx, other)
+  end
+
+  # Salix's notice of the Task's sandbox, as `SalixWeb.StationTasks.notice/6` writes it.
+  defp sandbox_notice(ctx, conversation_id, worker_pid, key, metadata) do
+    ConversationServer.append_group_conversation_agent_message(
+      ctx.group_id,
+      conversation_id,
+      ctx.worker_id,
+      %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "agent_id" => ctx.worker_id,
+        "participant_id" => worker_pid,
+        "content" => "The sandbox could not run. Reply to try again.",
+        "client_request_id" => "sandbox-notice:#{conversation_id}:#{key}",
+        "metadata" => Map.put(metadata, "kind", "sandbox_notice")
+      }
+    )
+  end
+
+  test "a Task from another person's request fails once its sandbox failed for good, and not when it was remade",
+       ctx do
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :running, pending: 1, for_ms: 0, last_failure: nil}})
+
+    # Remade, or a notice that says nothing ended: the Task goes on.
+    {remade, _watch, worker_pid} = requested_task(ctx, "requested-sandbox-remade")
+    assert {:ok, _} = sandbox_notice(ctx, remade, worker_pid, "remade", %{})
+    settle_after(1_500)
+    assert task_status(ctx, remade) == "active"
+
+    # Failed, lost, refused for billing or not started because billing did
+    # not answer: nothing more runs, so the Task fails at once.
+    for reason <- ["sandbox_failed", "sandbox_lost", "billing", "billing_unavailable"] do
+      {failed, _watch, worker_pid} = requested_task(ctx, "requested-sandbox-" <> reason)
+
+      assert {:ok, _} =
+               sandbox_notice(ctx, failed, worker_pid, reason, %{
+                 "sandbox_interruption" => reason
+               })
+
+      settle_after(500)
+      assert task_status(ctx, failed) == "failed"
+      router_told_nothing(ctx, failed)
+    end
+  end
+
+  test "a Worker's progress before its sandbox stopped for good is no result, and is not checked on",
+       ctx do
+    SystemsRuntime.put_env(:salix_im, :task_worker_watch_grace_ms, 1_000)
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :running, pending: 1, for_ms: 0, last_failure: nil}})
+    {task, watch, worker_pid} = requested_task(ctx, "requested-progress-then-failed")
+
+    assert {:ok, _} = station_post(ctx, task, worker_pid, "Half of it is done.", nil)
+    settle_after(200)
+    assert %{review: %{result_seq: progress}} = watching = :sys.get_state(watch, :infinity)
+
+    assert {:ok, _} =
+             sandbox_notice(ctx, task, worker_pid, "failed", %{
+               "sandbox_interruption" => "sandbox_failed"
+             })
+
+    settle_after(200)
+    assert :sys.get_state(watch, :infinity).review == nil
+
+    # Read up to the notice by the Watch as it was then (as when failing the
+    # Task did not go through): the progress alone is a result, with the
+    # notice after it there is none.
+    {:ok, messages} = Conversations.list_group_conversation_messages(ctx.group_id, task, tail: 50)
+    notice = Enum.find(messages, &(get_in(&1, ["metadata", "kind"]) == "sandbox_notice"))
+    upto = Enum.filter(messages, &(&1["seq"] <= notice["seq"]))
+
+    assert {^progress, _epoch, _at} =
+             SalixIM.StationTaskWatch.pending_result(upto -- [notice], watching)
+
+    assert SalixIM.StationTaskWatch.pending_result(upto, watching) == nil
+
+    # The grace runs out: the Task stays failed, never in review.
+    settle_after(1_500)
+    assert task_status(ctx, task) == "failed"
+    router_told_nothing(ctx, task)
+  end
+
+  test "a Watch that starts after its sandbox stopped for good still fails the Task", ctx do
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :running, pending: 1, for_ms: 0, last_failure: nil}})
+    {task, watch, worker_pid} = requested_task(ctx, "requested-failed-unseen")
+    {:ok, owner} = ConversationPlacement.ensure_started(ctx.group_id, task)
+
+    # The notice is written while the Watch takes nothing in, and the Watch
+    # goes down with its owner before it reads it.
+    :ok = :sys.suspend(watch)
+
+    assert {:ok, _} =
+             sandbox_notice(ctx, task, worker_pid, "lost", %{
+               "sandbox_interruption" => "sandbox_lost"
+             })
+
+    assert task_status(ctx, task) == "active"
+    ref = Process.monitor(owner)
+    Process.exit(owner, :kill)
+    settle_receive({:DOWN, ^ref, :process, ^owner, _})
+
+    # Started again, the Watch finds the notice the Task's latest Message.
+    {:ok, owner} = ConversationPlacement.ensure_started(ctx.group_id, task)
+    assert {:ok, _watch} = ConversationActor.station_task_watch(owner)
+    settle_after(500)
+    assert task_status(ctx, task) == "failed"
+    router_told_nothing(ctx, task)
+  end
+
+  test "a Task from another person's request with 60 milestones after its result still enters review and records first_result_seq",
+       ctx do
+    SystemsRuntime.put_env(:salix_im, :task_worker_watch_grace_ms, 1_000)
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :running, pending: 0, for_ms: 0, last_failure: nil}})
+
+    # Live review_check: result A followed by 60 distinct milestones pushing A out of the 50-message tail.
+    {live_task, _watch, worker_pid} = requested_task(ctx, "requested-60-milestones-live")
+
+    assert {:ok, %{"seq" => result_seq}} =
+             station_post(ctx, live_task, worker_pid, "The answer is 42.", nil)
+
+    last_seq =
+      Enum.reduce(1..60, result_seq, fn _, _acc ->
+        assert {:ok, %{"seq" => seq}} = milestone(ctx, live_task, worker_pid)
+        seq
+      end)
+
+    assert last_seq == result_seq + 60
+
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}})
+    settle_after(2_500)
+    assert task_status(ctx, live_task) == "ready_for_review"
+
+    assert {:ok, %{"metadata" => %{"task_request" => %{"first_result_seq" => ^result_seq}}}} =
+             Conversations.get_group_conversation_record(ctx.group_id, live_task)
+
+    # Restarted Watch (observe): result A + 60 distinct milestones written while Watch was down.
+    {restart_task, watch2, worker_pid2} = requested_task(ctx, "requested-60-milestones-restart")
+    {:ok, owner2} = ConversationPlacement.ensure_started(ctx.group_id, restart_task)
+    :ok = :sys.suspend(watch2)
+
+    assert {:ok, %{"seq" => result_seq2}} =
+             station_post(ctx, restart_task, worker_pid2, "Restart answer.", nil)
+
+    last_seq2 =
+      Enum.reduce(1..60, result_seq2, fn _, _acc ->
+        assert {:ok, %{"seq" => seq}} = milestone(ctx, restart_task, worker_pid2)
+        seq
+      end)
+
+    assert last_seq2 == result_seq2 + 60
+
+    ref = Process.monitor(owner2)
+    Process.exit(owner2, :kill)
+    settle_receive({:DOWN, ^ref, :process, ^owner2, _})
+    assert task_status(ctx, restart_task) == "active"
+
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}})
+    {:ok, owner2} = ConversationPlacement.ensure_started(ctx.group_id, restart_task)
+    assert {:ok, _watch2} = ConversationActor.station_task_watch(owner2)
+    settle_after(2_500)
+    settle_until(fn -> task_status(ctx, restart_task) == "ready_for_review" end)
+    assert task_status(ctx, restart_task) == "ready_for_review"
+
+    assert {:ok, %{"metadata" => %{"task_request" => %{"first_result_seq" => ^result_seq2}}}} =
+             Conversations.get_group_conversation_record(ctx.group_id, restart_task)
+  end
+
+  test "a late review timer after terminal sandbox_notice + 60 milestones fails the Task instead of entering review",
+       ctx do
+    SystemsRuntime.put_env(:salix_im, :task_worker_watch_grace_ms, 1_000)
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :running, pending: 0, for_ms: 0, last_failure: nil}})
+
+    {task, watch, worker_pid} = requested_task(ctx, "requested-late-review-after-sandbox-fail")
+    {:ok, owner} = ConversationPlacement.ensure_started(ctx.group_id, task)
+
+    # Worker posts progress at seq=2; Watch arms its review timer for progress_seq.
+    assert {:ok, %{"seq" => progress_seq}} =
+             station_post(ctx, task, worker_pid, "Partial progress.", nil)
+
+    settle_after(200)
+    assert %{review: %{result_seq: ^progress_seq}} = :sys.get_state(watch, :infinity)
+
+    # Suspend Watch while terminal sandbox_notice + 60 distinct milestones land,
+    # pushing the notice out of the 50-message tail before the review timer runs.
+    :ok = :sys.suspend(watch)
+
+    assert {:ok, %{"seq" => notice_seq}} =
+             sandbox_notice(ctx, task, worker_pid, "late-review-failed", %{
+               "sandbox_interruption" => "sandbox_failed"
+             })
+
+    last_seq =
+      Enum.reduce(1..60, notice_seq, fn _, _acc ->
+        assert {:ok, %{"seq" => seq}} = milestone(ctx, task, worker_pid)
+        seq
+      end)
+
+    assert last_seq == notice_seq + 60
+
+    # Even a direct child_result_ready from the Watch for the old progress_seq must be rejected by ConversationActor.
+    test_pid = self()
+
+    :sys.replace_state(watch, fn watch_state ->
+      send(
+        test_pid,
+        {:direct_ready, ConversationActor.child_result_ready(owner, last_seq, progress_seq)}
+      )
+
+      watch_state
+    end)
+
+    assert_received {:direct_ready, {:ok, "active"}}
+
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}})
+    :ok = :sys.resume(watch)
+    settle_after(2_500)
+
+    assert task_status(ctx, task) == "failed"
+    router_told_nothing(ctx, task)
+  end
+
+  @tag timeout: 180_000
+  test "a restarted Watch recovers a Task result past 1,050 milestones in O(1) without paging",
+       ctx do
+    SystemsRuntime.put_env(:salix_im, :task_worker_watch_grace_ms, 1_000)
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :running, pending: 0, for_ms: 0, last_failure: nil}})
+
+    {task, watch, worker_pid} = requested_task(ctx, "requested-1060-milestones-restart")
+    {:ok, owner} = ConversationPlacement.ensure_started(ctx.group_id, task)
+    :ok = :sys.suspend(watch)
+
+    assert {:ok, %{"seq" => result_seq}} =
+             station_post(ctx, task, worker_pid, "Deep milestone answer.", nil)
+
+    last_seq =
+      Enum.reduce(1..1_060, result_seq, fn _, _acc ->
+        assert {:ok, %{"seq" => seq}} = milestone(ctx, task, worker_pid)
+        seq
+      end)
+
+    assert last_seq == result_seq + 1_060
+
+    ref = Process.monitor(owner)
+    Process.exit(owner, :kill)
+    settle_receive({:DOWN, ^ref, :process, ^owner, _})
+    assert task_status(ctx, task) == "active"
+
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}})
+    {:ok, owner} = ConversationPlacement.ensure_started(ctx.group_id, task)
+    assert {:ok, watch} = ConversationActor.station_task_watch(owner)
+    assert %{review: %{result_seq: ^result_seq}} = :sys.get_state(watch, :infinity)
+    settle_after(2_500)
+
+    assert task_status(ctx, task) == "ready_for_review"
+
+    assert {:ok, %{"metadata" => %{"task_request" => %{"first_result_seq" => ^result_seq}}}} =
+             Conversations.get_group_conversation_record(ctx.group_id, task)
+  end
+
+  test "a Task from another person's request fails when a terminal sandbox notice is followed by a milestone",
+       ctx do
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :running, pending: 1, for_ms: 0, last_failure: nil}})
+
+    # Live path: milestone lands before the Watch processes the terminal sandbox_notice,
+    # causing the initial seq-fenced stop to hit :stale; Watch re-observes and fails the Task.
+    {live_task, watch, worker_pid} = requested_task(ctx, "requested-sandbox-then-milestone-live")
+    :ok = :sys.suspend(watch)
+
+    assert {:ok, _} =
+             sandbox_notice(ctx, live_task, worker_pid, "failed-live", %{
+               "sandbox_interruption" => "sandbox_failed"
+             })
+
+    assert {:ok, _} = milestone(ctx, live_task, worker_pid)
+    :ok = :sys.resume(watch)
+    settle_after(500)
+    assert task_status(ctx, live_task) == "failed"
+
+    # Restart path: Watch starts after both terminal sandbox_notice and milestone landed.
+    {restart_task, watch2, worker_pid2} =
+      requested_task(ctx, "requested-sandbox-then-milestone-restart")
+
+    {:ok, owner2} = ConversationPlacement.ensure_started(ctx.group_id, restart_task)
+    :ok = :sys.suspend(watch2)
+
+    assert {:ok, _} =
+             sandbox_notice(ctx, restart_task, worker_pid2, "lost-restart", %{
+               "sandbox_interruption" => "sandbox_lost"
+             })
+
+    assert {:ok, _} = milestone(ctx, restart_task, worker_pid2)
+    assert task_status(ctx, restart_task) == "active"
+    ref = Process.monitor(owner2)
+    Process.exit(owner2, :kill)
+    settle_receive({:DOWN, ^ref, :process, ^owner2, _})
+
+    {:ok, owner2} = ConversationPlacement.ensure_started(ctx.group_id, restart_task)
+    assert {:ok, _watch2} = ConversationActor.station_task_watch(owner2)
+    settle_after(500)
+    assert task_status(ctx, restart_task) == "failed"
+  end
+
+  test "a cloud_vm_notice is not treated as a Worker result", _ctx do
+    at = SystemsClock.system_time(:millisecond)
+
+    state = %{
+      worker_agent_id: "agt_w",
+      worker_participant_id: "prt_w",
+      worker_participant_ids: ["prt_w"],
+      self_review?: true
+    }
+
+    messages = [
+      %{
+        "seq" => 1,
+        "message_id" => "msg_1",
+        "actor_type" => "user",
+        "participant_id" => "prt_owner",
+        "content" => [%{"type" => "text", "text" => "do the work"}],
+        "metadata" => %{"wake_targets" => ["prt_w"]},
+        "created_at" => at
+      },
+      %{
+        "seq" => 2,
+        "message_id" => "msg_2",
+        "actor_type" => "agent",
+        "agent_id" => "agt_w",
+        "participant_id" => "prt_w",
+        "content" => [%{"type" => "text", "text" => "Cloud VM cutover complete."}],
+        "metadata" => %{"kind" => "cloud_vm_notice"},
+        "created_at" => at + 1_000
+      }
+    ]
+
+    assert SalixIM.StationTaskWatch.pending_result(messages, state) == nil
+  end
+
+  test "a Worker's progress before the runtime's report that it stopped is no result for task_request Tasks, while non-task_request child Tasks keep review behavior",
+       _ctx do
+    ids = %{worker_participant_id: "prt_w", worker_agent_id: "agt_w", task_request?: true}
+    at = SystemsClock.system_time(:millisecond)
+
+    asked = fn seq ->
+      %{
+        "seq" => seq,
+        "message_id" => "msg_#{seq}",
+        "actor_type" => "user",
+        "participant_id" => "prt_owner",
+        "content" => [%{"type" => "text", "text" => "check the quote"}],
+        "metadata" => %{"wake_targets" => ["prt_w"]},
+        "created_at" => at
+      }
+    end
+
+    said = fn seq, text, metadata ->
+      %{
+        "seq" => seq,
+        "message_id" => "msg_#{seq}",
+        "actor_type" => "agent",
+        "agent_id" => "agt_w",
+        "participant_id" => "prt_w",
+        "content" => [%{"type" => "text", "text" => text}],
+        "metadata" => metadata,
+        "created_at" => at
+      }
+    end
+
+    progress = [asked.(1), said.(2, "Half of it is done.", %{})]
+    stopped = progress ++ [said.(3, "The Worker stopped.", %{"worker_task_failure" => true})]
+
+    # Progress alone is the result; once the runtime reports the stop, it is not.
+    assert {:review, 1, 2, _} = TaskWorkerWatch.decide(progress, ids, :stopped, nil, "v1")
+
+    assert {:notify, 1, "worker_task_failure"} =
+             TaskWorkerWatch.decide(stopped, ids, :stopped, nil, "v1")
+
+    # Non-task_request self-reviewing child Tasks (report_to_parent?: true, task_request?: false)
+    # keep their existing review behavior instead of being reclassified as worker_task_failure.
+    child_ids = %{
+      worker_participant_id: "prt_w",
+      worker_agent_id: "agt_w",
+      self_reviewing?: true,
+      task_request?: false
+    }
+
+    assert {:review, 1, 3, _} = TaskWorkerWatch.decide(stopped, child_ids, :stopped, nil, "v1")
+
+    # The owner asks again and the Worker answers: that answer is the result.
+    again = stopped ++ [asked.(4), said.(5, "The quote is $1,200.", %{})]
+    assert {:review, 4, 5, _} = TaskWorkerWatch.decide(again, ids, :stopped, nil, "v1")
+  end
+
+  test "a Task from another person's request accepted before its Router was made silent keeps that Router out all the same",
+       ctx do
+    SystemsRuntime.put_env(:salix_im, :task_worker_watch_grace_ms, 1_000)
+    # As a release from before made it: the Router's delegator takes every Message.
+    {conversation_id, _watch, worker_pid} = start_task(ctx, "requested-legacy")
+    router = router_of(ctx, conversation_id)
+    assert router["notification_filter"]["messages"] == "all"
+
+    assert {:ok, _} =
+             ConversationServer.update_group_conversation(ctx.group_id, conversation_id, %{
+               "metadata" => %{
+                 "origin" => %{"provider" => "task_request"},
+                 "task_request" => %{"id" => "trq_requested-legacy", "sender_name" => "Lin"}
+               }
+             })
+
+    # The release comes: the Task's owner and its watch start again.
+    SalixIM.TestSupport.Fleet.stop_all!()
+    assert {:ok, owner} = ConversationPlacement.ensure_started(ctx.group_id, conversation_id)
+    assert {:ok, watch} = ConversationActor.station_task_watch(owner)
+    settle_until(fn -> :sys.get_state(watch, :infinity).pending != nil end)
+    assert router_of(ctx, conversation_id)["notification_filter"]["messages"] == "all"
+
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}})
+    assert {:ok, _} = station_post(ctx, conversation_id, worker_pid, "the PDF is sent", nil)
+    settle_after(2_500)
+
+    assert task_status(ctx, conversation_id) == "ready_for_review"
+
+    {:ok, messages} =
+      Conversations.list_group_conversation_messages(ctx.group_id, conversation_id, limit: 20)
+
+    assert Enum.any?(messages, &(&1["actor_type"] == "agent"))
+    refute Enum.any?(messages, &ConversationMessage.targets_participant?(router, &1))
+    assert status_messages(ctx, conversation_id) == []
+  end
+
+  defp router_of(ctx, conversation_id) do
+    {:ok, %{"participants" => participants}} =
+      Conversations.list_group_conversation_participants(ctx.group_id, conversation_id)
+
+    Enum.find(participants, &(&1["agent_id"] == ctx.router_id))
+  end
+
+  test "a Task from another person's request judged stopped on Messages before the owner's latest stays active",
+       ctx do
+    {conversation_id, watch, worker_pid} = requested_task(ctx, "requested-stale-stop")
+    {:ok, owner} = ConversationPlacement.ensure_started(ctx.group_id, conversation_id)
+    {:ok, task} = Conversations.get_group_conversation_record(ctx.group_id, conversation_id)
+    judged_on = task["message_tail_seq"]
+
+    # The owner asks for more after the stop was judged.
+    assert {:ok, _} = delegate(ctx, conversation_id, worker_pid, "and the OFD too")
+
+    # The watch tells the owner the Worker stopped, as it would (only a watch may).
+    stop = fn tail ->
+      test = self()
+
+      :sys.replace_state(watch, fn watch_state ->
+        send(test, {:stopped, ConversationActor.task_request_worker_stopped(owner, tail)})
+        watch_state
+      end)
+
+      assert_received {:stopped, result}
+      result
+    end
+
+    assert {:ok, "active"} = stop.(judged_on)
+    assert task_status(ctx, conversation_id) == "active"
+
+    # Judged again, then the station's Worker replies before the Task is failed: it stays active too,
+    # even at the current tail_seq because an active pending Worker result supersedes a stop.
+    {:ok, task} = Conversations.get_group_conversation_record(ctx.group_id, conversation_id)
+    judged_again = task["message_tail_seq"]
+    assert {:ok, _} = station_post(ctx, conversation_id, worker_pid, "the OFD is sent", nil)
+    assert {:ok, status} = stop.(judged_again)
+    assert status != "failed"
+
+    {:ok, task} = Conversations.get_group_conversation_record(ctx.group_id, conversation_id)
+    assert {:ok, "active"} = stop.(task["message_tail_seq"])
+
+    # A new delegation clears the pending result; stopping at its tail fails the Task.
+    assert {:ok, _} = delegate(ctx, conversation_id, worker_pid, "confirm receipt")
+    {:ok, task} = Conversations.get_group_conversation_record(ctx.group_id, conversation_id)
+    assert {:ok, "failed"} = stop.(task["message_tail_seq"])
+  end
+
+  test "task_request_worker_stopped with a stale interruption_seq is rejected even when tail_seq matches",
+       ctx do
+    {conversation_id, watch, worker_pid} = requested_task(ctx, "requested-stale-interruption-seq")
+    {:ok, owner} = ConversationPlacement.ensure_started(ctx.group_id, conversation_id)
+    :ok = :sys.suspend(watch)
+
+    assert {:ok, %{"seq" => interruption_seq}} =
+             sandbox_notice(ctx, conversation_id, worker_pid, "stale-interruption", %{
+               "sandbox_interruption" => "sandbox_failed"
+             })
+
+    # A new delegation clears pending_interruption and advances message_tail_seq.
+    assert {:ok, %{"seq" => new_tail}} =
+             delegate(ctx, conversation_id, worker_pid, "retry with a new delegation")
+
+    test_pid = self()
+
+    :sys.replace_state(watch, fn watch_state ->
+      send(
+        test_pid,
+        {:stale_stop,
+         ConversationActor.task_request_worker_stopped(owner, new_tail, interruption_seq)}
+      )
+
+      watch_state
+    end)
+
+    assert_received {:stale_stop, {:ok, "active"}}
+    assert task_status(ctx, conversation_id) == "active"
+    :ok = :sys.resume(watch)
+  end
+
+  test "non-terminal runtime notices do not satisfy a pending delegation on a Task from another person's request",
+       ctx do
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 10_000, last_failure: nil}})
+
+    for kind <- [:none, :cloud_vm_notice, :non_terminal_sandbox_notice] do
+      {task, _watch, worker_pid} =
+        requested_task(ctx, "requested-runtime-notice-#{kind}")
+
+      case kind do
+        :none ->
+          :ok
+
+        :cloud_vm_notice ->
+          assert {:ok, _} =
+                   ConversationServer.append_group_conversation_agent_message(
+                     ctx.group_id,
+                     task,
+                     ctx.worker_id,
+                     %{
+                       "kind" => "message",
+                       "actor_type" => "agent",
+                       "agent_id" => ctx.worker_id,
+                       "participant_id" => worker_pid,
+                       "content" => "Cloud VM resumed.",
+                       "client_request_id" => "cloud-vm-notice:#{task}",
+                       "metadata" => %{"kind" => "cloud_vm_notice"}
+                     }
+                   )
+
+        :non_terminal_sandbox_notice ->
+          assert {:ok, _} =
+                   sandbox_notice(ctx, task, worker_pid, "remade", %{
+                     "sandbox_interruption" => "sandbox_remade"
+                   })
+      end
+
+      settle_after(3_000)
+      assert Enum.any?(watch_messages(ctx, task), &match?({@nudge, _, _}, &1))
+      settle_after(2_000)
+      assert task_status(ctx, task) == "failed"
+    end
+
+    # Restart recovery path: non-terminal runtime notice written while Watch was down
+    # still leaves `pending` active after restart and leads to nudge + failed.
+    {restart_task, watch2, worker_pid2} =
+      requested_task(ctx, "requested-runtime-notice-restart")
+
+    {:ok, owner2} = ConversationPlacement.ensure_started(ctx.group_id, restart_task)
+    :ok = :sys.suspend(watch2)
+
+    assert {:ok, _} =
+             sandbox_notice(ctx, restart_task, worker_pid2, "remade-restart", %{
+               "sandbox_interruption" => "sandbox_remade"
+             })
+
+    ref = Process.monitor(owner2)
+    Process.exit(owner2, :kill)
+    settle_receive({:DOWN, ^ref, :process, ^owner2, _})
+
+    {:ok, owner2} = ConversationPlacement.ensure_started(ctx.group_id, restart_task)
+    assert {:ok, watch2} = ConversationActor.station_task_watch(owner2)
+    settle_after(200)
+    assert :sys.get_state(watch2, :infinity).pending != nil
+
+    settle_after(3_000)
+    assert Enum.any?(watch_messages(ctx, restart_task), &match?({@nudge, _, _}, &1))
+    settle_after(2_000)
+    assert task_status(ctx, restart_task) == "failed"
+  end
+
+  test "a Task from another person's request told of a station that cannot start yet still fails when that station then leaves",
+       ctx do
+    {conversation_id, _watch, _worker_pid} = requested_task(ctx, "requested-stall-left")
+    Stations.answer(@given)
+
+    Stations.session(
+      {:ok, %{state: :cannot_start, pending: 1, for_ms: 0, last_failure: "overloaded"}}
+    )
+
+    settle_after(3_500)
+    assert task_status(ctx, conversation_id) == "active"
+
+    assert [{@notify, _, %{"reason" => "cannot_start", "epoch_seq" => 1}}] =
+             watch_messages(ctx, conversation_id)
+
+    # The same delegation: the station is gone.
+    Stations.answer(:not_station)
+    settle_after(2_000)
+    assert task_status(ctx, conversation_id) == "failed"
+    router_told_nothing(ctx, conversation_id)
+  end
+
+  test "a Task from another person's request told of a station that cannot start yet still fails when its Session then sits idle after a reminder",
+       ctx do
+    {conversation_id, _watch, _worker_pid} = requested_task(ctx, "requested-stall-idle")
+    Stations.answer(@given)
+
+    Stations.session(
+      {:ok, %{state: :cannot_start, pending: 1, for_ms: 0, last_failure: "overloaded"}}
+    )
+
+    settle_after(3_500)
+    assert task_status(ctx, conversation_id) == "active"
+
+    # The same delegation: its Session starts, then sits idle without a reply.
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 5_000, last_failure: nil}})
+    settle_after(1_500)
+    assert Enum.any?(watch_messages(ctx, conversation_id), &match?({@nudge, _, _}, &1))
+    assert task_status(ctx, conversation_id) == "active"
+    settle_after(1_500)
+    assert task_status(ctx, conversation_id) == "failed"
+    router_told_nothing(ctx, conversation_id)
+  end
+
+  test "a Task from another person's request whose Worker records a milestone as its stop is judged is judged again, then fails",
+       ctx do
+    {conversation_id, _watch, worker_pid} = requested_task(ctx, "requested-milestone")
+    test = self()
+
+    # The watch read the Task's Messages; as it asks where the station stands,
+    # the Worker records a milestone and the station leaves.
+    Stations.answer(fn ->
+      Stations.answer(:not_station)
+      send(test, {:milestone, milestone(ctx, conversation_id, worker_pid)})
+      :not_station
+    end)
+
+    settle_after(3_500)
+    assert_received {:milestone, {:ok, _}}
+
+    # That judgment was on Messages before the milestone: it fails nothing and
+    # tells nothing; judged again on the milestone, the Task fails.
+    settle_after(3_000)
+    assert task_status(ctx, conversation_id) == "failed"
+    router_told_nothing(ctx, conversation_id)
+  end
+
   test "a child Task whose station left tells its parent's Worker once, not its Router", ctx do
     vm = SalixStore.RuntimeIds.cloud_vm_device_id(ctx.group_id)
     {parent, child, watch} = reporting_child(%{ctx | device_id: vm}, "left-child")
@@ -1405,6 +2125,12 @@ defmodule SalixIM.StationTaskWatchTest do
         end
       end)
       |> then(fn attrs ->
+        case Keyword.get(opts, :conversation_metadata) do
+          nil -> attrs
+          metadata -> Map.put(attrs, "conversation_metadata", metadata)
+        end
+      end)
+      |> then(fn attrs ->
         case Keyword.get(opts, :worker_child_task) do
           nil -> attrs
           record -> Map.put(attrs, "worker_child_task", record)
@@ -1529,6 +2255,24 @@ defmodule SalixIM.StationTaskWatchTest do
         "client_request_id" => "#{conversation_id}:#{text}",
         "delivery_filter" => %{"participant_ids" => [worker_pid]},
         "metadata" => %{"message_type" => "task_command"}
+      }
+    )
+  end
+
+  # A step the station's Worker records: no reply, no delegation.
+  defp milestone(ctx, conversation_id, worker_pid) do
+    ConversationServer.append_group_conversation_agent_message(
+      ctx.group_id,
+      conversation_id,
+      ctx.worker_id,
+      %{
+        "kind" => "message",
+        "actor_type" => "agent",
+        "agent_id" => ctx.worker_id,
+        "participant_id" => worker_pid,
+        "content" => [%{"type" => "milestone", "title" => "Read the invoice"}],
+        "client_request_id" =>
+          "milestone:#{conversation_id}:#{SystemsRuntime.Proc.unique_integer([:positive, :monotonic])}"
       }
     )
   end
@@ -2004,6 +2748,223 @@ defmodule SalixIM.StationTaskWatchTest do
     stall_log = capture_log(fn -> settle_after(1_000) end)
     assert stall_log =~ "stage=vm_not_ready place=sandbox vm_status=starting epoch=#{new_seq}"
     assert_received {:telemetry, @stalled, _, %{phase: :vm_not_ready, kind: :sandbox}}
+  end
+
+  test "a requested station Task fails on task_turn_failed even after watch restart, keeps pending on task_run_blocked, and never freezes first_result_seq on manual completion",
+       ctx do
+    # 1. Watch restart recovery after task_turn_failed still fails the Task.
+    {conv_fail, _watch_fail, worker_fail} = requested_task(ctx, "requested-turn-fail-restart")
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}})
+
+    assert {:ok, %{"seq" => fail_seq}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conv_fail,
+               ctx.worker_id,
+               %{
+                 "participant_id" => worker_fail,
+                 "content" => "⚠️ Turn failed",
+                 "client_request_id" => "watch-restart-turn-fail",
+                 "metadata" => %{
+                   "message_type" => "task_turn_failed",
+                   "task_turn_failed" => %{"reason" => "exited"},
+                   "answered_through_seq" => 1
+                 }
+               }
+             )
+
+    assert fail_seq == 2
+
+    # Stop fleet immediately and restart owner to verify observe_tracked fails on active_interruption.
+    SalixIM.TestSupport.Fleet.stop_all!()
+    {:ok, _owner} = ConversationPlacement.ensure_started(ctx.group_id, conv_fail)
+    settle_until(fn -> task_status(ctx, conv_fail) == "failed" end)
+    assert task_status(ctx, conv_fail) == "failed"
+
+    # 2. task_run_blocked keeps pending, does not enter review, and manual completion does not freeze first_result_seq.
+    {conv_blocked, watch_blocked, worker_blocked} = requested_task(ctx, "requested-run-blocked")
+    Stations.answer(@given)
+
+    Stations.session(
+      {:ok, %{state: :cannot_start, pending: 1, for_ms: 0, last_failure: "no account"}}
+    )
+
+    assert {:ok, %{"seq" => 2}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conv_blocked,
+               ctx.worker_id,
+               %{
+                 "participant_id" => worker_blocked,
+                 "content" => "⚠️ cannot start",
+                 "client_request_id" => "watch-run-blocked",
+                 "metadata" => %{
+                   "message_type" => "task_run_blocked",
+                   "task_run_blocked" => %{"error" => "no account"},
+                   "answered_through_seq" => 0
+                 }
+               }
+             )
+
+    settle_after(2_000)
+    assert task_status(ctx, conv_blocked) == "active"
+    assert %{pending: %{epoch: 1}, review: nil} = :sys.get_state(watch_blocked, :infinity)
+
+    {:ok, blocked_conv} = Conversations.get_group_conversation(ctx.group_id, conv_blocked)
+
+    assert {:ok, %{"status" => "completed"}} =
+             ConversationServer.set_task_status(
+               ctx.group_id,
+               conv_blocked,
+               "completed",
+               blocked_conv["updated_at"],
+               "user-1"
+             )
+
+    {:ok, completed_blocked} = Conversations.get_group_conversation(ctx.group_id, conv_blocked)
+    assert get_in(completed_blocked, ["metadata", "task_request", "first_result_seq"]) == nil
+
+    # 3. Stale answered_through_seq reply after epoch 2 never freezes first_result_seq on manual completion.
+    {conv_stale, _watch_stale, worker_stale} = requested_task(ctx, "requested-stale-manual")
+    Stations.answer({:ok, %{place: :cloud_vm, connected?: true, sent: 2, vm_status: "ready"}})
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}})
+
+    assert {:ok, %{"seq" => 2}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conv_stale,
+               ctx.router_id,
+               %{
+                 "content" => "Updated delegation",
+                 "client_request_id" => "stale-manual-delegation",
+                 "delivery_filter" => %{"participant_ids" => [worker_stale]},
+                 "metadata" => %{"message_type" => "task_command"}
+               }
+             )
+
+    assert {:ok, %{"seq" => 3}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conv_stale,
+               ctx.worker_id,
+               %{
+                 "participant_id" => worker_stale,
+                 "content" => "Old answer",
+                 "client_request_id" => "stale-manual-old-answer",
+                 "metadata" => %{"answered_through_seq" => 1}
+               }
+             )
+
+    settle_after(2_000)
+    assert task_status(ctx, conv_stale) == "active"
+
+    {:ok, stale_conv} = Conversations.get_group_conversation(ctx.group_id, conv_stale)
+
+    assert {:ok, %{"status" => "completed"}} =
+             ConversationServer.set_task_status(
+               ctx.group_id,
+               conv_stale,
+               "completed",
+               stale_conv["updated_at"],
+               "user-1"
+             )
+
+    {:ok, completed_stale} = Conversations.get_group_conversation(ctx.group_id, conv_stale)
+    assert get_in(completed_stale, ["metadata", "task_request", "first_result_seq"]) == nil
+  end
+
+  test "a requested station Task fences task_request_station_interrupted by tail_seq, keeps active on :none, and stays compatible with legacy stations without last_turn_outcome",
+       ctx do
+    # 1. Stale tail_seq fencing: a new message arriving concurrently while task.status returns :aborted
+    # must NOT fail the new round.
+    {conv_fence, _watch_fence, worker_fence} = requested_task(ctx, "requested-interrupted-fence")
+    Stations.answer(@given)
+
+    Stations.session(fn ->
+      # Switch subsequent status reads to :running once the concurrent message lands.
+      Stations.session({:ok, %{state: :running, pending: 0, for_ms: 0, last_failure: nil}})
+
+      assert {:ok, %{"seq" => 3}} =
+               ConversationServer.append_group_conversation_agent_message(
+                 ctx.group_id,
+                 conv_fence,
+                 ctx.router_id,
+                 %{
+                   "content" => "New follow-up instruction",
+                   "client_request_id" => "fence-followup-1",
+                   "delivery_filter" => %{"participant_ids" => [worker_fence]},
+                   "metadata" => %{"message_type" => "task_command"}
+                 }
+               )
+
+      {:ok,
+       %{state: :idle, pending: 0, for_ms: 0, last_failure: nil, last_turn_outcome: :aborted}}
+    end)
+
+    assert {:ok, %{"seq" => 2}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conv_fence,
+               ctx.worker_id,
+               %{
+                 "participant_id" => worker_fence,
+                 "content" => "Preliminary estimate 10.",
+                 "client_request_id" => "fence-progress-1",
+                 "metadata" => %{"answered_through_seq" => 1}
+               }
+             )
+
+    settle_after(2_000)
+    assert task_status(ctx, conv_fence) == "active"
+
+    # 2. New station reporting idle + last_turn_outcome: :none never freezes progress.
+    {conv_none, _watch_none, worker_none} = requested_task(ctx, "requested-outcome-none")
+    Stations.answer(@given)
+
+    Stations.session(
+      {:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil, last_turn_outcome: :none}}
+    )
+
+    assert {:ok, %{"seq" => 2}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conv_none,
+               ctx.worker_id,
+               %{
+                 "participant_id" => worker_none,
+                 "content" => "Preliminary estimate 10.",
+                 "client_request_id" => "none-progress-1",
+                 "metadata" => %{"answered_through_seq" => 1}
+               }
+             )
+
+    settle_after(2_000)
+    assert task_status(ctx, conv_none) == "active"
+    {:ok, none_conv} = Conversations.get_group_conversation(ctx.group_id, conv_none)
+    assert get_in(none_conv, ["metadata", "task_request", "first_result_seq"]) == nil
+
+    # 3. Legacy station without last_turn_outcome still enters ready_for_review on idle.
+    {conv_legacy, _watch_legacy, worker_legacy} = requested_task(ctx, "requested-outcome-legacy")
+    Stations.answer(@given)
+    Stations.session({:ok, %{state: :idle, pending: 0, for_ms: 0, last_failure: nil}})
+
+    assert {:ok, %{"seq" => 2}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conv_legacy,
+               ctx.worker_id,
+               %{
+                 "participant_id" => worker_legacy,
+                 "content" => "Legacy final answer",
+                 "client_request_id" => "legacy-final-1",
+                 "metadata" => %{"answered_through_seq" => 1}
+               }
+             )
+
+    settle_after(2_000)
+    settle_until(fn -> task_status(ctx, conv_legacy) == "ready_for_review" end)
+    assert task_status(ctx, conv_legacy) == "ready_for_review"
   end
 end
 

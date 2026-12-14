@@ -177,7 +177,7 @@ export class BrowserTabPasskeys {
       this.#phone.logger?.warn(
         `[browser-passkeys] refused a request: ${
           !parsed.success
-            ? "invalid options"
+            ? `invalid options (${invalidFields(parsed.error.issues)})`
             : origin !== event.origin
               ? "the page changed"
               : "the tab is in the background"
@@ -268,4 +268,12 @@ export class BrowserTabPasskeys {
       )
       .catch(() => undefined);
   }
+}
+
+/** Where the options failed, as `path:code` pairs; never the values. */
+function invalidFields(issues: ReadonlyArray<{ path: PropertyKey[]; code: string }>) {
+  return issues
+    .slice(0, 5)
+    .map((issue) => `${issue.path.map(String).join(".") || "(root)"}:${issue.code}`)
+    .join(", ");
 }

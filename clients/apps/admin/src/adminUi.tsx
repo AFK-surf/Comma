@@ -1,9 +1,9 @@
 import { Badge, type BadgeColor } from "@comma/ui/components/Badge";
-import { Button } from "@comma/ui/components/Button";
+import { Button, CloseButton } from "@comma/ui/components/Button";
 import { Dialog } from "@comma/ui/components/dialog";
 import { InputField } from "@comma/ui/components/input";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
-import { CopyIcon, XIcon } from "@comma/ui/components/icons";
+import { CopyIcon } from "@comma/ui/components/icons";
 import { DateTime, Effect, Option } from "effect";
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { AdminBrowser } from "./adminBrowser";
@@ -75,14 +75,11 @@ export function AdminDrawer({
             <h2 id={titleId}>{title}</h2>
           </div>
           {isDismissable ? (
-            <Button
+            <CloseButton
               aria-label={messages.admin_close()}
               autoFocus
-              hierarchy="tertiary-gray"
-              iconLeading={<XIcon />}
-              iconOnly
               onPress={onClose}
-              size="sm"
+              size="lg"
             />
           ) : null}
         </header>

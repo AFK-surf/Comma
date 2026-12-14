@@ -186,6 +186,10 @@ for n in InterVariable GeistMono-Variable; do
   fi
 done
 cp "$clients/packages/ui/src/fonts/LICENSE.txt" "$fonts/LICENSE.txt"
+# Blender's bridge script and render job (the Electron app's own), installed into Blender by src/blender_serve.pion.
+blender="$out/blender"
+mkdir -p "$blender"
+cp "$clients/apps/electron/src/main/modules/blender/comma_bridge.py" "$clients/apps/electron/src/main/modules/blender/render_job.py" "$blender/"
 # The notification and request sounds (notificationSound.ts), played by src/desk.pion.
 sounds="$out/sounds"
 mkdir -p "$sounds"
@@ -316,6 +320,7 @@ case "$(uname -s)" in
     cp "$out/comma_desktop" "$app/Contents/MacOS/comma_desktop"
     cp -R "$fonts" "$app/Contents/Resources/fonts"
     cp -R "$sounds" "$app/Contents/Resources/sounds"
+    cp -R "$blender" "$app/Contents/Resources/blender"
     cp "$icons/icon.icns" "$app/Contents/Resources/AppIcon.icns"
     mac_apps_dst="$app/Contents/Resources/native/darwin/$mac_arch/MacAppsHost"
     mkdir -p "$(dirname "$mac_apps_dst")"
@@ -680,7 +685,8 @@ NODEENT
       echo "app $app"
       exit 0
     fi
-    hdiutil create -quiet -volname "$app_name" -srcfolder "$app" -format UDZO -ov "$dmg"
+    # ULMO: UDIF with LZMA, read natively by macOS 10.15+ (every Apple Silicon Mac); ~31% smaller than UDZO.
+    hdiutil create -quiet -volname "$app_name" -srcfolder "$app" -format ULMO -ov "$dmg"
     if [ -n "$ident" ]; then
       codesign --force --timestamp --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$dmg"
     fi
@@ -742,6 +748,7 @@ NODEENT
     cp "$out/comma_desktop" "$pkg/comma_desktop"
     cp -R "$fonts" "$pkg/resources/fonts"
     cp -R "$sounds" "$pkg/resources/sounds"
+    cp -R "$blender" "$pkg/resources/blender"
     packed_identity "$pkg/comma_desktop"
     write_build_json "$packed" "$pkg/resources/build.json"
     cp "$icons/icon.png" "$pkg/resources/comma.png"

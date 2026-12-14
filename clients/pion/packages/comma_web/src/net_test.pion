@@ -320,6 +320,50 @@ test "WebApp + real Bridge auto-fetches personal-meetings list when signed into 
   debug_assert(leave_shown && !send_shown && status_shown, "WebApp reminder immediately renders Leave and status text from auto-fetched list")
 }
 
+test "pick_kind_for maps PickUploadFolder to Folder and preserves relative path in Drive upload" {
+  debug_assert(pick_kind_for(comma_app_state::PickFor::PickUploadFolder) == hostapi::PickKind::Folder, "PickUploadFolder uses PickKind::Folder")
+  debug_assert(pick_kind_for(comma_app_state::PickFor::PickUpload) == hostapi::PickKind::Files, "PickUpload uses PickKind::Files")
+  debug_assert(pick_kind_for(comma_app_state::PickFor::PickAttach) == hostapi::PickKind::Files, "PickAttach uses PickKind::Files")
+
+  let f = fake_fetch()
+  let app = WebApp::new("https://api.example.test", 1700000000001L, comma_bridge::apply_settings, page_origin="https://api.example.test")
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  debug_assert(
+    answer(
+      app,
+      "/v1/comma/auth/session",
+      200,
+      "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}",
+    ),
+    "session signed in",
+  )
+  debug_assert(answer(app, "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(answer(app, "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal\",\"status\":\"ready\"}]}"), "workspaces")
+  debug_assert(
+    answer(
+      app,
+      "/v1/comma/me/bootstrap",
+      200,
+      "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal\"}}",
+    ),
+    "bootstrap ready",
+  )
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  debug_assert(answer(app, "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[],\"truncated\":false,\"writable\":true}"), "drive tree answered")
+  b.sync()
+
+  b.picked_for("", comma_app_state::PickFor::PickUploadFolder, [("proj/sub/a.txt", "hello".to_bytes())])
+  let mut saw_rel_path = false
+  for u in f.urls {
+    if u.contains("/drive/") && (u.contains("proj%2Fsub%2Fa.txt") || u.contains("proj/sub/a.txt")) {
+      saw_rel_path = true
+    }
+  }
+  debug_assert(saw_rel_path, "PickUploadFolder preserves relative path proj/sub/a.txt in Drive upload request")
+}
+
 // (the reviewer's) Old: a batch asked to be kept was answered kept, though the page's store is its memory and a new
 // page of the same origin starts without it. New: written for the page, answered not kept on the device.
 test "the browser host: a batch asked to be kept is written for the page and answered not kept" {

@@ -1,0 +1,342 @@
+// Label changes the Router proposed from a chat, offered under the reply that filed them (chat/tasks/labels/
+// ChatLabelProposals.tsx, settings-labels.css `.comma-chat-label-proposals`): one card per operation (a Task's
+// create-and-apply kept together with its result), its changes as a verb phrase and the labels as chips (three in a
+// batch's row, the rest behind "···" listed on hover), Approve beside Reject, and Auto approve at the actions' far end.
+// The server records the decision and the Group's standing policy together; the catalog it answers with is what every
+// card shows next.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "view"
+
+// (`BATCH_CHIPS_SHOWN`)
+let label_batch_chips_shown : Int = 3
+
+// (a card's proposals: its operation, Task, state and how its Task took it, `${op}:${taskId}:${state}:${application}`)
+struct LabelCardGroup {
+  key : String
+  op : String
+  state : String
+  items : Array[comma_app_state::LabelProposalRow]
+}
+
+fn label_card_groups(ps : Array[comma_app_state::LabelProposalRow]) -> Array[LabelCardGroup] {
+  let out : Array[LabelCardGroup] = []
+  for p in ps {
+    let task = if p.op == "create" { p.task_id } else { "" }
+    let key = p.op + ":" + task + ":" + p.status + ":" + p.application_status
+    let mut at = -1
+    for i, g in out {
+      if g.key == key {
+        at = i
+      }
+    }
+    if at >= 0 {
+      out[at].items.push(p)
+    } else {
+      out.push(LabelCardGroup::{ key, op: p.op, state: p.status, items: [p] })
+    }
+  }
+  out
+}
+
+// (each change as a verb phrase and the labels it names (`describe`): a create its own labels (and its Task's when it
+// applies them there), an update the label as it would be, a delete the label it removes, an apply the catalog's labels
+// it puts on its Task)
+fn label_proposal_chips(p : comma_app_state::LabelProposalRow, catalog : Array[comma_app_state::LabelRow]) -> Array[(String, String)] {
+  let by_id = fn(id : String) -> Option[comma_app_state::LabelRow] {
+    for l in catalog {
+      if l.id == id {
+        return Some(l)
+      }
+    }
+    None
+  }
+  let out : Array[(String, String)] = []
+  match p.op {
+    "create" => {
+      for i, n in p.names {
+        if n != "" {
+          out.push((n, if i < p.colors.length() { p.colors[i] } else { "" }))
+        }
+      }
+    }
+    "update" => {
+      let was = by_id(p.label_id)
+      let name = if p.names.length() > 0 && p.names[0] != "" { p.names[0] } else { match was { Some(l) => l.name; None => "" } }
+      let color = if p.color != "" { p.color } else { match was { Some(l) => l.color; None => "" } }
+      out.push((name, color))
+    }
+    "delete" =>
+      match by_id(p.label_id) {
+        Some(l) => out.push((l.name, l.color))
+        None => ()
+      }
+    _ => {
+      for id in p.label_ids {
+        match by_id(id) {
+          Some(l) => out.push((l.name, l.color))
+          None => ()
+        }
+      }
+    }
+  }
+  out
+}
+
+fn label_proposal_verb(p : comma_app_state::LabelProposalRow) -> String {
+  match p.op {
+    "create" => msg(if p.task_id != "" { "chat_label_proposal_create_and_apply" } else { "chat_label_proposal_create" })
+    "update" => msg("chat_label_proposal_update")
+    "delete" => msg("chat_label_proposal_delete")
+    _ => msg(if p.task_id != "" { "chat_label_proposal_apply_task" } else { "chat_label_proposal_apply" })
+  }
+}
+
+// (a label as the Task card and panel wear it: its dot and name)
+fn proposal_chip(parent : view::View, chip : (String, String)) -> Unit {
+  let (name, color) = chip
+  let _ = chip_node(parent, fn(c : view::View) { label_dot(c, color) }, name)
+}
+
+// (a Task named in the sentence: its capsule as messages show it (MessageInlineTask, no preview))
+fn proposal_task(parent : view::View, m : comma_app_state::AppModel, id : String, title : String) -> Unit {
+  let mut state = comma_app_state::TaskState::InProgress
+  for t in m.tasks.get() {
+    if t.id == id {
+      state = t.state
+    }
+  }
+  let _ = inline_task_node(parent, comma_app_state::TaskItem::{ id, title: if title != "" { title } else { msg("chat_ref_task") }, state, assignee: "", priority: 0, updated_ms: 0L, report: "" }, on_bubble=false, model=m)
+}
+
+// (a sentence's row: `.comma-chat-label-proposals-list li`, wrapping as a run, `xs` apart)
+fn proposal_line(parent : view::View, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(li : view::View) -> Unit {
+    let _ = li.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xs))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+    body(li)
+  })
+}
+
+fn proposal_words(parent : view::View, words : String) -> Unit {
+  let _ = words_node(parent, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+}
+
+// (`.comma-chat-label-proposals-more`: a chip-high borderless "···" in the quiet action's colours (text-tertiary;
+// sidebar-bg-item under sidebar-icon-primary under the pointer), its 16 glyph; hovering it lists the rest of the batch
+// on the menu surface, one chip a row (`.comma-chat-label-proposals-more-card`))
+fn proposal_more(parent : view::View, rest : Array[(String, String)]) -> Unit {
+  let n = rest.length()
+  let label = match comma_i18n::key_named("tasks_labels_more") {
+    Some(k) => comma_i18n::plural(locale(), k, n, [("count", "\{n}")])
+    None => "+\{n}"
+  }
+  let b = plain_button(parent, fn() { label }, fn() { () }, fn(mb : view::View) {
+    let lit = comma_ui::eased_by(mb, fn() { comma_ui::lit(mb, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = mb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).radius(view::Live::Is(comma_tokens::radius_xs)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, lit.shown(mb)) }))
+    let _ = comma_ui::icon_node(mb, ic("MoreHorizontalIcon"), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); comma_ui::mix(c.sidebar_icon_primary, lit.shown(mb), c.text_tertiary) })
+  }, hover_ground=false, cursor=fn() { None })
+  match chat_layer() {
+    Some(layer) =>
+      comma_ui::hover_card_node(layer, b, fn(card : view::View) {
+        let _ = card.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+        for c in rest {
+          let _ = card.box(fn(r : view::View) -> Unit {
+            let _ = r.row(view::Live::Is(true))
+            proposal_chip(r, c)
+          })
+        }
+      }, label~, delay=0.0, width=comma_ui::tw(48.0))
+    None => ()
+  }
+}
+
+///|
+/// The cards for `proposals` (one reply's share of its chat's proposals) in `parent` (`.comma-chat-label-proposals`:
+/// `sm` apart, `md` over and `sm` under).
+pub fn label_proposal_cards(parent : view::View, m : comma_app_state::AppModel, proposals : Array[comma_app_state::LabelProposalRow]) -> Unit {
+  let groups = label_card_groups(proposals)
+  if groups.length() == 0 {
+    return
+  }
+  let _ = parent.box(fn(wrap : view::View) -> Unit {
+    let _ = wrap.gap(view::Live::Is(comma_tokens::space_sm)).margin(view::Live::Is((0.0, comma_tokens::space_md, 0.0, comma_tokens::space_sm))).min_width(view::Live::Is(Some(0.0)))
+    for g in groups {
+      label_proposal_card(wrap, m, g)
+    }
+    // (a decision the server refused: `settings_labels_save_failed`, text-sm error-primary, read out as an alert)
+    wrap.show(fn() { label_decision_failed(m, proposals) }, fn(e : view::View) -> Unit {
+      let _ = e.says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("settings_labels_save_failed")))))
+      let _ = words_node(e, fn() { msg("settings_labels_save_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    })
+  })
+}
+
+fn label_decision_busy(m : comma_app_state::AppModel, items : Array[comma_app_state::LabelProposalRow]) -> Bool {
+  if m.settings_busy("label:policy") {
+    return true
+  }
+  for p in items {
+    if m.settings_busy("proposal:" + p.id) {
+      return true
+    }
+  }
+  false
+}
+
+fn label_decision_failed(m : comma_app_state::AppModel, items : Array[comma_app_state::LabelProposalRow]) -> Bool {
+  if m.settings_failed("label:policy") {
+    return true
+  }
+  for p in items {
+    if m.settings_failed("proposal:" + p.id) {
+      return true
+    }
+  }
+  false
+}
+
+// (`.comma-chat-notice-card.comma-chat-label-proposals-card`: the notice frame (44 high at least, 1px border-primary,
+// rounded-xl, bg-popup-secondary, `md md md lg` in, `lg` between), its 20 icon in text-tertiary (a request, not a
+// failure); approved and taken, the success check in fg-success-primary; a delete's the trash can)
+fn label_proposal_card(parent : view::View, m : comma_app_state::AppModel, g : LabelCardGroup) -> Unit {
+  let first = g.items[0]
+  let applied = g.state == "approved" && first.application_status != "pending" && first.application_status != "conflict"
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let _ = c
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
+    .gap(view::Live::Is(comma_tokens::space_lg))
+    .min_height(view::Live::Is(Some(44.0)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label=msg("settings_labels_proposals")))))
+    comma_ui::face(c, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+    let (icon, ink) = if applied { ("CircleCheckIcon", fn() { comma_ui::colors().fg_success_primary }) } else if g.op == "delete" { ("TrashCanIcon", fn() { comma_ui::colors().text_tertiary }) } else { ("TagLabelIcon", fn() { comma_ui::colors().text_tertiary }) }
+    let _ = comma_ui::icon_node(c, ic(icon), comma_tokens::space_2xl, ink)
+    let _ = c.box(fn(body : view::View) -> Unit {
+      let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let catalog = fn() { m.settings_feed.get().labels.unwrap_or([]) }
+      // (`.comma-chat-label-proposals-list`: the sentences `xxs` apart, `xxs` over the actions)
+      body.switch_by(catalog, fn(list : view::View, cat : Array[comma_app_state::LabelRow]) -> Unit {
+        let _ = list.gap(view::Live::Is(comma_tokens::space_xxs)).margin(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_xxs))).min_width(view::Live::Is(Some(0.0)))
+        if g.op == "apply" {
+          // (each Task its own sentence)
+          for p in g.items {
+            proposal_line(list, fn(li : view::View) {
+              proposal_words(li, label_proposal_verb(p))
+              if p.task_id != "" {
+                proposal_task(li, m, p.task_id, p.task_title)
+                proposal_words(li, msg("chat_label_proposal_apply_labels"))
+              }
+              for chip in label_proposal_chips(p, cat) {
+                proposal_chip(li, chip)
+              }
+            })
+          }
+        } else {
+          // (one verb, then the labels the batch names: three in the row, the rest behind "···")
+          let chips : Array[(String, String)] = []
+          for p in g.items {
+            for chip in label_proposal_chips(p, cat) {
+              chips.push(chip)
+            }
+          }
+          proposal_line(list, fn(li : view::View) {
+            proposal_words(li, label_proposal_verb(first))
+            let rest : Array[(String, String)] = []
+            for i, chip in chips {
+              if i < label_batch_chips_shown {
+                proposal_chip(li, chip)
+              } else {
+                rest.push(chip)
+              }
+            }
+            if rest.length() > 0 {
+              proposal_more(li, rest)
+            }
+            if g.op == "create" && first.task_id != "" {
+              proposal_words(li, msg("chat_label_proposal_to_task"))
+              proposal_task(li, m, first.task_id, first.task_title)
+            }
+          })
+        }
+      })
+      label_proposal_actions(body, m, g)
+      // (what the Task could not take: text-sm error-primary, `xs` over, read out as an alert)
+      for p in g.items {
+        if p.application_error != "" {
+          let words = p.application_error
+          let _ = body.box(fn(e : view::View) -> Unit {
+            let _ = e.padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Alert, label=words))))
+            let _ = words_node(e, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+          })
+        }
+      }
+    })
+  })
+}
+
+// (`.comma-chat-notice-card-actions`: pending, Approve beside Reject (quiet); approved, the word for where it stands
+// (`.comma-chat-label-proposals-approved`: 3xl high, medium secondary) and Retry while its Task has not taken it; Auto
+// approve at the far end (`.comma-chat-label-proposals-auto`: its word leading the box), checked while the Group's
+// policy is auto, a check on a pending card approving it with later ones)
+fn label_proposal_actions(body : view::View, m : comma_app_state::AppModel, g : LabelCardGroup) -> Unit {
+  let first = g.items[0]
+  let ids : Array[String] = []
+  for p in g.items {
+    ids.push(p.id)
+  }
+  let busy = fn() { label_decision_busy(m, g.items) }
+  let decide = fn(approve : Bool, auto : Bool) {
+    if signals::untracked(busy) {
+      return
+    }
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::ResolveLabelProposals(ids, approve, auto))))
+  }
+  let _ = body.box(fn(acts : view::View) -> Unit {
+    let _ = acts.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_md)).margin(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+    if g.state == "approved" {
+      let said = if first.application_status == "pending" {
+        "chat_label_proposal_application_pending"
+      } else if first.application_status == "conflict" {
+        "chat_label_proposal_application_conflict"
+      } else if g.op == "create" && first.application_status == "applied" {
+        "chat_label_proposal_application_applied"
+      } else {
+        "chat_label_proposal_approved"
+      }
+      let _ = acts.box(fn(w : view::View) -> Unit {
+        let _ = w.min_height(view::Live::Is(Some(comma_tokens::space_3xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).row(view::Live::Is(true))
+        let _ = words_node(w, fn() { msg(said) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+      })
+      if first.application_status == "pending" {
+        let _ = notice_action_by(acts, fn() { msg("chat_label_proposal_retry_application") }, fn() { decide(true, false) }, false, disabled=busy)
+      }
+    } else {
+      let _ = acts.box(fn(grp : view::View) -> Unit {
+        let _ = grp.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = notice_action_by(grp, fn() { msg("settings_labels_proposal_approve") }, fn() { decide(true, false) }, false, disabled=busy)
+        let _ = notice_action_by(grp, fn() { msg("settings_labels_proposal_reject") }, fn() { decide(false, false) }, true, disabled=busy)
+      })
+    }
+    let _ = acts.box(fn(auto_box : view::View) -> Unit {
+      let _ = auto_box.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(comma_tokens::space_3xl))).gap(view::Live::Is(comma_tokens::space_sm))
+      let label = msg("chat_label_proposal_auto_approve")
+      let _ = words_node(auto_box, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+      let _ = comma_ui::check_node(auto_box, fn() { m.settings_feed.get().label_auto }, fn(on : Bool) {
+        if signals::untracked(busy) {
+          return
+        }
+        if on && g.state == "pending" {
+          decide(true, true)
+        } else {
+          m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLabelPolicy(on))))
+        }
+      }, fn() { label }, disabled=busy)
+    })
+  })
+}

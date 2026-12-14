@@ -46,12 +46,17 @@ export const ALLOWED_COMPOSER_BUNDLE_IDS: ReadonlySet<string> = new Set([
   "com.tinyspeck.slackmacgap",
   "com.hnc.Discord",
   "ru.keepcoder.Telegram",
+  "org.telegram.desktop",
   "net.whatsapp.WhatsApp",
   "com.electron.lark",
   "com.larksuite.larkApp",
   "com.bytedance.macos.feishu",
   "com.larksuite.macos.lark",
   "com.tencent.xinWeChat",
+  "com.microsoft.teams2",
+  "org.whispersystems.signal-desktop",
+  "com.tencent.qq",
+  "com.alibaba.DingTalkMac",
   "com.apple.mail",
   "com.readdle.SparkDesktop",
   "com.microsoft.Outlook",
@@ -67,6 +72,17 @@ export const WEB_AREA_COMPOSER_BUNDLE_IDS: ReadonlySet<string> = new Set([
   ...MAIL_BUNDLE_IDS,
   "com.apple.Notes",
 ]);
+const FULLSCREEN_WRITING_BUNDLE_IDS: ReadonlySet<string> = new Set([
+  "notion.id",
+  "md.obsidian",
+]);
+export function allowsFullscreenBundleId(bundleId: string): boolean {
+  return (
+    ALLOWED_COMPOSER_BUNDLE_IDS.has(bundleId) ||
+    WEB_AREA_COMPOSER_BUNDLE_IDS.has(bundleId) ||
+    FULLSCREEN_WRITING_BUNDLE_IDS.has(bundleId)
+  );
+}
 const NON_DRAFT_SUBROLES = new Set(["AXSearchField", "AXSecureTextField"]);
 const EDITABLE_ROLES = new Set(["AXTextArea", "AXTextField"]);
 const WEB_AREA_ROLE = "AXWebArea";
@@ -131,7 +147,7 @@ export function hardVeto(
   if (settings.blockedAppBundleIds.includes(app.bundleId)) return "user_blocked_app";
   if (element.subrole === "AXSecureTextField" || element.role === "AXSecureTextField")
     return "secure_field";
-  if (focus.window?.fullscreen && !ALLOWED_COMPOSER_BUNDLE_IDS.has(app.bundleId))
+  if (focus.window?.fullscreen && !allowsFullscreenBundleId(app.bundleId))
     return "fullscreen";
   const title = (focus.window?.title ?? "").toLowerCase();
   if (PRIVATE_WINDOW_MARKERS.some((marker) => title.includes(marker)))
@@ -162,7 +178,12 @@ export function hardVeto(
   if (
     windowFrame &&
     frame.y - windowFrame.y < TOP_CHROME_STRIP_PT &&
-    !(element.role === "AXTextArea" && frame.height >= 100)
+    !(
+      (element.role === "AXTextArea" ||
+        (element.role === WEB_AREA_ROLE &&
+          WEB_AREA_COMPOSER_BUNDLE_IDS.has(app.bundleId))) &&
+      frame.height >= 100
+    )
   )
     return "chrome_or_tiny_field";
   return null;
@@ -180,8 +201,7 @@ export function anchorVetoed(
   if (!app) return true;
   if (isBuiltInBlockedBundleId(app.bundleId)) return true;
   if (settings.blockedAppBundleIds.includes(app.bundleId)) return true;
-  if (focus.window?.fullscreen && !ALLOWED_COMPOSER_BUNDLE_IDS.has(app.bundleId))
-    return true;
+  if (focus.window?.fullscreen && !allowsFullscreenBundleId(app.bundleId)) return true;
   const title = (focus.window?.title ?? "").toLowerCase();
   if (PRIVATE_WINDOW_MARKERS.some((marker) => title.includes(marker))) return true;
   return settings.blockedWindowPatterns.some((pattern) =>

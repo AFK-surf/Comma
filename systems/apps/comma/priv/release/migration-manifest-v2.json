@@ -8483,6 +8483,62 @@
       "postconditions": [
         "bridge_for_teams.migration-ledger/20261213130000=applied-and-schema-ready"
       ]
+    },
+    {
+      "id": "salix-20261214050000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261214050000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261214050000_cutover_slack_group_triage.exs",
+      "checksum": "sha256:25ce798be1e5ad4b3e96ae37b61e53883865b39987b3e7c371486fb2d74f283e",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 300
+      },
+      "postconditions": [
+        "postgres.table/slack_group_triage_sources=present",
+        "postgres.table/slack_group_triage_chats=present",
+        "postgres.table/slack_group_triage_tenants=present"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "bridge-20261214100000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261214100000,
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261214100000_add_member_im_policy_to_organizations.exs",
+      "checksum": "sha256:73bf628429cb7754cba3c9be14f33d8e48eb0def08986b89af84685e27fdbad8",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261214100000=applied-and-schema-ready"
+      ]
+    },
+    {
+      "id": "comma-20261214100001",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261214100001,
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261214100001_add_personal_im_settings_and_send_audits.exs",
+      "checksum": "sha256:ef949197be189a51ff43947c5cbfcf6d0dcc95182e2fa1dcade756a15fa2ef58",
+      "postconditions": [
+        "postgres.column/comma_workspaces.personal_im_settings=present-not-null",
+        "postgres.table/comma_personal_im_send_audits=present",
+        "postgres.index/comma_personal_im_send_audits_group_id_inserted_at_index=valid",
+        "postgres.index/comma_personal_im_send_audits_request_id_index=valid"
+      ]
+    },
+    {
+      "id": "bridge-20261214150000",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261214150000,
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261214150000_add_disabled_personal_im_capabilities_to_organizations.exs",
+      "checksum": "sha256:0f51c358bd7cafefc0f2c250a50c32efc22aa4f29c606ad2058f307167fc81ba",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261214150000=applied-and-schema-ready"
+      ]
     }
   ],
   "orderingConstraints": [
@@ -8637,6 +8693,10 @@
     {
       "before": "billing-20261127000101",
       "after": "billing-20261202104001"
+    },
+    {
+      "before": "salix-20261211090000",
+      "after": "salix-20261214050000"
     }
   ]
 }

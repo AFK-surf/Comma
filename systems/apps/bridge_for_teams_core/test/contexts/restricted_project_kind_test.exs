@@ -336,7 +336,7 @@ defmodule BridgeForTeams.RestrictedProjectKindTest do
       assert users.admin.email in OwnerNotifications.owner_emails(standard)
     end
 
-    test "audit trail, billing filters, Slack Triage and daily brief hide restricted Projects",
+    test "audit trail, billing filters, and daily brief hide restricted Projects",
          %{org: org, cxo: cxo, privacy: privacy} do
       shown = fn kinds ->
         org.id
@@ -375,8 +375,6 @@ defmodule BridgeForTeams.RestrictedProjectKindTest do
                BillingAudit.prepare(org, %{"project_id" => cxo.id}, "admin")
 
       assert {:ok, _query} = BillingAudit.prepare(org, %{"project_id" => cxo.id}, "owner")
-
-      assert {:error, :project_not_found} = Triage.connect_posture_for_project(org, cxo.id)
 
       for project <- [cxo, privacy] do
         assert {:error, :project_not_found} =

@@ -1075,4 +1075,72 @@ defmodule SalixIM.StationTaskReadSayTest do
     refute_received {:hosted_say, _, _, _, _, _}
     refute_received {:hosted_read, _, _}
   end
+
+  test "valid question_answer mixed with an invalid local_file block on an unanswered bound card rejects before station RPC",
+       ctx do
+    {:ok, home} = SalixIM.RouterConversationInput.ensure(ctx.group_id)
+    home_id = home["conversation_id"]
+    ref = "station:#{ctx.station_id}:mixed_invalid"
+
+    {:ok, notif} =
+      SalixIM.StationTaskQuestionSync.build_home_notification(
+        %{
+          ref: ref,
+          kind: "need",
+          card_kind: "options",
+          title: "混合无效附件校验",
+          url: "https://app.still.fail/o/test/chats/mixed_invalid",
+          note: "选哪一项？",
+          cas_supported?: true,
+          locale: "zh-CN"
+        },
+        messages: [
+          %{
+            "seq" => 91,
+            "author_kind" => "agent",
+            "text" => "请选择",
+            "card" => %{
+              "type" => "options",
+              "options" => [%{"label" => "继续"}, %{"label" => "算了", "action" => "close"}]
+            }
+          }
+        ]
+      )
+
+    {:ok, %{"message_id" => q_id}} =
+      SalixIM.ConversationServer.append_group_conversation_agent_message(
+        ctx.group_id,
+        home_id,
+        ctx.router_id,
+        %{
+          "content" => notif.content,
+          "client_request_id" => "notif-mixed-invalid-1",
+          "delivery_filter" => %{"participant_ids" => []},
+          "metadata" => notif.metadata
+        }
+      )
+
+    question_block = SalixIM.ConversationQuestion.question_block(notif.content)
+    choice_id = hd(question_block["choices"])["id"]
+
+    assert {:error, {:bad_request, _}} =
+             SalixIM.RouterConversationInput.append_user_message(ctx.group_id, %{
+               "user_id" => "usr_owner",
+               "client_request_id" => "answer-mixed-invalid-1",
+               "reply_to_message_id" => q_id,
+               "content" => [
+                 %{"type" => "text", "text" => "继续"},
+                 %{"type" => "local_file", "local_file_ref" => "invalid-ref"},
+                 %{
+                   "type" => "question_answer",
+                   "question_message_id" => q_id,
+                   "choice_ids" => [choice_id],
+                   "skipped" => false
+                 }
+               ]
+             })
+
+    refute_received {:hosted_say, _, _, _, _, _}
+    refute_received {:hosted_read, _, _}
+  end
 end

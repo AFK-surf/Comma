@@ -22,7 +22,7 @@ Router and Worker selectors are independent; a new Workspace has no Worker. The 
 
 Comma Workspaces and BFT Projects apply their own membership and product access checks.
 A hidden menu is not authorization.
-Triage selects one Worker, which decides whether and how to participate.
+Group triage watches admin-selected Slack, Feishu, Lark, and Telegram chats through `SalixIM.GroupTriage` and decides whether to stay silent, investigate, or wake the Router.
 Personal meeting preparation separates shared public research from each recipient's private context.
 The BFT daily brief sets no token budget: one model call writes the team brief each day, and one writes each member's; each run records its tokens.
 The team brief is written from the human messages since the last one in the bot's public channels, and the brief before it: the bottom line, then at most three things the team must know today, each with state and owner. An admin picks the public channel it is posted to (none: not posted) and the time, 10:20 by default, on workdays where most members are; it names people only where it matters, and only if the organization shows names (pings 3 people at most).

@@ -197,20 +197,20 @@ test "chat: a message's menu copies, replies and sends it on to a collaboration"
   debug_assert(asked_more(fx, comma_app_state::MoreCmd::ForwardTargets("m2")), "the collaborations read")
   more_fed(m, comma_app_state::MoreFeed::Targets([comma_app_state::CollabTarget::{ group: "g2", task: "c1", workspace: "ws2", title: "Launch room", people: ["Kai", "Mo"], members: 2 }]))
   t.run_for(300.0)
-  debug_assert(shows(t, "Launch room") && shows(t, "Kai, Mo"), "each with its people: \{joined(drawn_words(t))}")
-  t.tap_text("Launch room")
+  debug_assert(shows(t, "Launch room") && shows(t, msg("collab_forward_target_people", args=[("count", "2")]) + " · Kai, Mo"), "each with its people: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("collab_forward_send"))
   t.run_for(200.0)
   let mut key = ""
   for e in fx {
     match e {
-      comma_app_state::Effect::More(comma_app_state::MoreCmd::Forward("g2", "c1", "m2", k)) => key = k
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Forward("g2", "c1", "m2", k, _)) => key = k
       _ => ()
     }
   }
   debug_assert(key != "", "sent on")
   more_fed(m, comma_app_state::MoreFeed::Change(key, "sent"))
-  t.run_for(200.0)
-  debug_assert(shows(t, "Sent"), "what came of it")
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("collab_forward_sent_toast", args=[("title", "Launch room")])), "what came of it")
   t.dispose()
 }
 
@@ -218,7 +218,7 @@ test "chat sidebar: a file opens as a tab in the strip; the browser's screenshot
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")))
   let fx = effects_of(m)
   let t = page(m)
-  m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  // (its Files tab opens the sidebar on it: ⌥⌘B first would open a blank browser page beside it, toggleActive)
   m.act(comma_app_state::AppAction::SetSidebarTab(comma_app_state::SidebarTab::Files))
   t.run_for(400.0)
   t.tap_text("smoke-brief.md")

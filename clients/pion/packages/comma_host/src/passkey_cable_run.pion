@@ -1,0 +1,506 @@
+// One passkey request of a browser tab through a phone, without IO, as the Electron app's `hybrid/index.ts`
+// (`HybridPasskeys.run`) and `hybrid/tunnel.ts` (`runCableTransaction`) run it (#7555): the QR code shown while Bluetooth
+// is scanned, the phone's advert found among others', the tunnel's way (the system's proxy first), the KNpsk0
+// handshake, the phone's getInfo, the one CTAP command and its reply, and the credential or the error the page gets.
+// What it needs done goes out as `CableDo`s (`CableRun::take`); what happened comes in through its methods, the
+// clock through `tick`. A host's adapter carries them over its Bluetooth scanner and a WebSocket (`fido.cable`);
+// a test carries them to a phone of its own. Keys and the QR secret are wiped when the request ends, and never logged.
+
+import "comma_app"
+
+///|
+/// What the host is to do for a request: scan for adverts (or stop), ask the system's proxy for an `https:` URL, open
+/// the tunnel's WebSocket (its URL, its `Origin`, the proxy's origin or "" directly; subprotocol `fido.cable`), send a
+/// binary message on it, close it.
+#derive(Eq)
+pub enum CableDo {
+  Scan(Bool)
+  LookUpProxy(String)
+  Open(String, String, String)
+  Send(Bytes)
+  Close
+}
+
+///|
+/// How a request ended: the credential's JSON, or the error the page gets and whether the dialog shows that the
+/// connection failed (`failed`: Electron's `reason === "connection"`).
+#derive(Eq)
+pub enum CableEnd {
+  Credential(String)
+  Refused(CableRefusal, Bool)
+}
+
+///|
+/// The keys a request is made with: the QR code's identity key, its secret, and the handshake's ephemeral key (new
+/// for every request; a test gives fixed ones).
+pub struct CableKeys {
+  pub identity : Bytes
+  pub qr_secret : Bytes
+  pub ephemeral : Bytes
+}
+
+// (how long a QR code waits for a phone, whatever the page asks: passkeys.ts `maxPromptMs`)
+let max_prompt_ms : Int64 = 600000L
+// (the tunnel's connect and handshake: `connectTimeoutMs`; the proxy's lookup: `proxyConnectTimeoutMs`)
+let connect_ms : Int64 = 30000L
+let proxy_ms : Int64 = 10000L
+
+// (where a request is)
+#derive(Eq)
+enum Stage {
+  Scanning
+  LookingUp
+  Opening
+  Handshake
+  GetInfo
+  Phone
+  Ended
+}
+
+///|
+/// One request (`HybridPasskeys.run`).
+pub struct CableRun {
+  req : CableRequest
+  rp_id : String
+  client_data : Bytes
+  qr : CableQr
+  identity : Bytes
+  ephemeral : Bytes
+  tunnel_origin : String
+  can_look_up : Bool
+  started : Int64
+  mut now : Int64
+  mut stage : Stage
+  mut bluetooth : comma_app::BrowserPasskeyBluetooth
+  mut other_seen : Bool
+  mut advert : Option[CableAdvert]
+  mut url : String
+  mut route : TunnelRoute
+  mut deadline : Int64
+  mut handshake : Option[CableHandshake]
+  mut crypter : Option[CableCrypter]
+  mut revision : Int
+  mut info : Cbor
+  mut sent : Option[CableCommand]
+  mut connected : Bool
+  mut end : Option[CableEnd]
+  out : Array[CableDo]
+  log : Array[String]
+}
+
+///|
+/// A request of the page at `origin` (its serialized origin), made at `now_ms`: its QR code shown and Bluetooth
+/// scanned (`Scan(true)`). Err: the relying party is not the page's (SecurityError), or the keys are not keys.
+/// `can_look_up`: the host can ask the system's proxy; `tunnel_origin` replaces `wss://<tunnel server>` (tests).
+pub fn CableRun::new(origin : String, req : CableRequest, keys : CableKeys, now_ms : Int64, can_look_up~ : Bool = true, tunnel_origin~ : String = "") -> Result[CableRun, CableRefusal] {
+  let rp_id = match cable_rp_id(origin, req.rp_id) {
+    Ok(r) => r
+    Err(name) => return Err(CableRefusal::{ name, message: "The relying party id is invalid for this page." })
+  }
+  let qr = match cable_qr(if req.create { "mc" } else { "ga" }, keys.identity, keys.qr_secret, now_ms / 1000L) {
+    Ok(q) => q
+    Err(e) => return Err(cable_refused(e))
+  }
+  let run = CableRun::{
+    req,
+    rp_id,
+    client_data: cable_client_data(req.create, req.challenge, origin),
+    qr,
+    identity: sub(keys.identity, 0, keys.identity.length()),
+    ephemeral: sub(keys.ephemeral, 0, keys.ephemeral.length()),
+    tunnel_origin,
+    can_look_up,
+    started: now_ms,
+    now: now_ms,
+    stage: Stage::Scanning,
+    bluetooth: comma_app::BrowserPasskeyBluetooth::BluetoothPending,
+    other_seen: false,
+    advert: None,
+    url: "",
+    route: TunnelRoute::new("", false),
+    deadline: 0L,
+    handshake: None,
+    crypter: None,
+    revision: 1,
+    info: Cbor::Dict([]),
+    sent: None,
+    connected: false,
+    end: None,
+    out: [CableDo::Scan(true)],
+    log: ["[browser-passkeys] " + (if req.create { "create" } else { "get" }) + " for " + rp_id + ": showing the QR code"],
+  }
+  Ok(run)
+}
+
+///|
+/// What the host is to do now, taken.
+pub fn CableRun::take(self : CableRun) -> Array[CableDo] {
+  let out = self.out.copy()
+  self.out.clear()
+  out
+}
+
+///|
+/// The log lines so far, taken (steps and failures, never keys, QR contents or tunnel ids).
+pub fn CableRun::take_log(self : CableRun) -> Array[String] {
+  let out = self.log.copy()
+  for l in self.route.log() {
+    out.push(l)
+  }
+  self.route.log().clear()
+  self.log.clear()
+  out
+}
+
+///|
+/// How it ended; None while it runs.
+pub fn CableRun::end(self : CableRun) -> Option[CableEnd] {
+  self.end
+}
+
+///|
+/// The relying party (the dialog's site).
+pub fn CableRun::site(self : CableRun) -> String {
+  self.rp_id
+}
+
+///|
+/// What the dialog shows while it runs: the phase, the QR code's URI while scanning, Bluetooth.
+pub fn CableRun::phase(self : CableRun) -> (comma_app::BrowserPasskeyPhase, String, comma_app::BrowserPasskeyBluetooth) {
+  match self.stage {
+    Stage::Scanning => (comma_app::BrowserPasskeyPhase::Scan, self.qr.uri, self.bluetooth)
+    Stage::Phone => (comma_app::BrowserPasskeyPhase::Phone, "", self.bluetooth)
+    _ => (comma_app::BrowserPasskeyPhase::Connecting, "", self.bluetooth)
+  }
+}
+
+///|
+/// Bluetooth's state as the scanner says it.
+pub fn CableRun::bluetooth(self : CableRun, state : comma_app::BrowserPasskeyBluetooth) -> Unit {
+  if self.stage == Stage::Scanning && state != self.bluetooth {
+    self.bluetooth = state
+    self.log.push("[browser-passkeys] Bluetooth is " + bluetooth_word(state))
+  }
+}
+
+fn bluetooth_word(s : comma_app::BrowserPasskeyBluetooth) -> String {
+  match s {
+    comma_app::BrowserPasskeyBluetooth::BluetoothOn => "on"
+    comma_app::BrowserPasskeyBluetooth::BluetoothOff => "off"
+    comma_app::BrowserPasskeyBluetooth::BluetoothDenied => "denied"
+    comma_app::BrowserPasskeyBluetooth::BluetoothUnsupported => "unsupported"
+    comma_app::BrowserPasskeyBluetooth::BluetoothPending => "pending"
+  }
+}
+
+///|
+/// A 20-byte caBLE advert heard; another phone's (or another QR code's) is passed over.
+pub fn CableRun::advert(self : CableRun, data : Bytes) -> Unit {
+  if self.stage != Stage::Scanning {
+    return
+  }
+  let found = match cable_advert(data, self.qr.eid_key) {
+    Some(a) => a
+    None => {
+      if !self.other_seen {
+        self.other_seen = true
+        self.log.push("[browser-passkeys] saw a caBLE advert of another QR code")
+      }
+      return
+    }
+  }
+  self.out.push(CableDo::Scan(false))
+  self.log.push("[browser-passkeys] found the phone; tunnel " + found.domain)
+  self.advert = Some(found)
+  let url = cable_connect_url(self.qr, found)
+  let prefix = "wss://" + found.domain
+  self.url = if self.tunnel_origin != "" { self.tunnel_origin + url.slice(prefix.length(), url.length()) } else { url }
+  self.route = TunnelRoute::new(self.url, self.can_look_up)
+  match self.route.step() {
+    TunnelStep::LookUp(q) => {
+      self.stage = Stage::LookingUp
+      self.deadline = self.now + proxy_ms
+      self.out.push(CableDo::LookUpProxy(q))
+    }
+    _ => self.open()
+  }
+}
+
+fn CableRun::open(self : CableRun) -> Unit {
+  let origin = match self.advert {
+    Some(a) => "wss://" + a.domain
+    None => ""
+  }
+  match self.route.step() {
+    TunnelStep::ThroughProxy(p) => {
+      self.stage = Stage::Opening
+      self.deadline = self.now + connect_ms
+      self.out.push(CableDo::Open(self.url, origin, p))
+    }
+    TunnelStep::Direct => {
+      self.stage = Stage::Opening
+      self.deadline = self.now + connect_ms
+      self.out.push(CableDo::Open(self.url, origin, ""))
+    }
+    TunnelStep::Failed(e) => self.transport_failed(e)
+    _ => ()
+  }
+}
+
+///|
+/// The system's proxy for the tunnel's URL: Chromium's answer ("DIRECT", "PROXY host:port"…), None where the lookup
+/// failed.
+pub fn CableRun::looked_up(self : CableRun, answer : Option[String]) -> Unit {
+  if self.stage == Stage::LookingUp {
+    self.route.looked_up(answer)
+    self.open()
+  }
+}
+
+///|
+/// The proxy did not open the tunnel: `answered` whether it had said 200 to CONNECT (after: the tunnel's own failure;
+/// before: the tunnel is opened directly).
+pub fn CableRun::proxy_failed(self : CableRun, answered : Bool, reason : String) -> Unit {
+  if self.stage == Stage::Opening {
+    self.route.proxy_failed(answered, reason)
+    self.open()
+  }
+}
+
+///|
+/// The tunnel's WebSocket did not open (`reason`: as the page's log reads it, such as "The tunnel answered HTTP 404.").
+pub fn CableRun::open_failed(self : CableRun, reason : String) -> Unit {
+  if self.stage == Stage::Opening {
+    self.route.direct_failed(reason)
+    self.transport_failed(reason)
+  }
+}
+
+///|
+/// The tunnel's WebSocket opened with the subprotocol `protocol`: the handshake's first message goes.
+pub fn CableRun::opened(self : CableRun, protocol : String) -> Unit {
+  if self.stage != Stage::Opening {
+    return
+  }
+  if protocol != "fido.cable" {
+    self.transport_failed("The tunnel did not select the caBLE protocol.")
+    return
+  }
+  self.route.opened()
+  let plain = match self.advert {
+    Some(a) => a.plaintext
+    None => Bytes::new(0)
+  }
+  match cable_handshake(self.identity, self.qr.qr_secret, plain, self.ephemeral) {
+    Ok(h) => {
+      self.handshake = Some(h)
+      self.stage = Stage::Handshake
+      self.deadline = self.now + connect_ms
+      self.out.push(CableDo::Send(h.message))
+    }
+    Err(e) => self.transport_failed(e)
+  }
+}
+
+///|
+/// A binary message from the tunnel.
+pub fn CableRun::message(self : CableRun, data : Bytes) -> Unit {
+  match self.stage {
+    Stage::Handshake => {
+      let hs = match self.handshake {
+        Some(h) => h
+        None => return
+      }
+      self.handshake = None
+      match hs.finish(data) {
+        Ok(c) => {
+          self.crypter = Some(c)
+          self.stage = Stage::GetInfo
+        }
+        Err(e) => self.transport_failed(e)
+      }
+    }
+    Stage::GetInfo => {
+      let plain = match self.open_message(data) {
+        Some(p) => p
+        None => return
+      }
+      let post = match cable_post_handshake(plain) {
+        Ok(p) => p
+        Err(e) => return self.transport_failed(e)
+      }
+      self.revision = post.revision
+      self.info = post.info
+      // (a request the phone cannot answer fails before the person is told to look at it)
+      let cmd = match cable_command(self.req, self.rp_id, self.client_data, post.info) {
+        Ok(c) => c
+        Err(name) => return self.finish(CableEnd::Refused(CableRefusal::{ name, message: "No credential in this request can be used with a phone." }, false))
+      }
+      self.sent = Some(cmd)
+      self.connected = true
+      self.stage = Stage::Phone
+      self.deadline = 0L
+      self.log.push("[browser-passkeys] connected; waiting for the phone")
+      self.send(if self.revision == 1 { prefixed(cable_ctap, cmd.command) } else { cmd.command })
+    }
+    Stage::Phone => {
+      let plain = match self.open_message(data) {
+        Some(p) => p
+        None => return
+      }
+      let mut reply = plain
+      if self.revision == 1 {
+        let kind = if plain.length() > 0 { plain[0].to_int() } else { -1 }
+        // (phones send linking updates before the reply; they need no answer)
+        if kind == cable_update {
+          return
+        }
+        if kind != cable_ctap {
+          return self.transport_failed("The phone sent an unexpected message.")
+        }
+        reply = sub(plain, 1, plain.length())
+      }
+      if reply.length() == 0 {
+        return self.transport_failed("The phone sent an empty reply.")
+      }
+      if self.revision == 1 {
+        self.send(cable_bytes([cable_shutdown]))
+      }
+      let status = reply[0].to_int()
+      self.log.push("[browser-passkeys] the phone answered with status " + status.to_string())
+      let sent = match self.sent {
+        Some(s) => s
+        None => CableCommand::{ command: Bytes::new(0), rk: false, allow: [] }
+      }
+      let end = match cable_credential(self.req, self.rp_id, self.client_data, status, sub(reply, 1, reply.length()), sent, self.info) {
+        Ok(json) => CableEnd::Credential(json)
+        Err(r) => CableEnd::Refused(r, false)
+      }
+      self.finish(end)
+    }
+    _ => ()
+  }
+}
+
+fn CableRun::open_message(self : CableRun, data : Bytes) -> Option[Bytes] {
+  match self.crypter {
+    Some(c) =>
+    match c.decrypt(data) {
+      Ok(p) => Some(p)
+      Err(e) => {
+        self.transport_failed(e)
+        None
+      }
+    }
+    None => None
+  }
+}
+
+fn CableRun::send(self : CableRun, plain : Bytes) -> Unit {
+  match self.crypter {
+    Some(c) =>
+    match c.encrypt(plain) {
+      Ok(m) => self.out.push(CableDo::Send(m))
+      Err(e) => self.transport_failed(e)
+    }
+    None => ()
+  }
+}
+
+///|
+/// A text message from the tunnel: a failure.
+pub fn CableRun::text(self : CableRun) -> Unit {
+  if self.stage == Stage::Handshake || self.stage == Stage::GetInfo || self.stage == Stage::Phone {
+    self.transport_failed("The tunnel sent a text message.")
+  }
+}
+
+///|
+/// The tunnel failed after it opened (a socket error, a frame that is not one): `reason` as the log reads it.
+pub fn CableRun::broke(self : CableRun, reason : String) -> Unit {
+  if self.stage == Stage::Handshake || self.stage == Stage::GetInfo || self.stage == Stage::Phone {
+    self.transport_failed(reason)
+  }
+}
+
+///|
+/// The tunnel closed (a phone closes it when its person cancels).
+pub fn CableRun::closed(self : CableRun) -> Unit {
+  if self.stage == Stage::Handshake || self.stage == Stage::GetInfo || self.stage == Stage::Phone {
+    self.transport_failed("The phone closed the connection.", phone_closed=true)
+  }
+}
+
+///|
+/// The request cancelled (by the page, the person closing the dialog, the tab or the app going away): the page gets
+/// NotAllowedError with `message`.
+pub fn CableRun::cancel(self : CableRun, message : String) -> Unit {
+  if self.end is None {
+    self.log.push("[browser-passkeys] the request ended: " + message)
+    self.finish(CableEnd::Refused(cable_refused(message), false))
+  }
+}
+
+///|
+/// The clock: a stage that waited too long ends (the proxy's lookup goes on directly; the tunnel and the phone's
+/// handshake fail), and so does a request older than ten minutes.
+pub fn CableRun::tick(self : CableRun, now_ms : Int64) -> Unit {
+  self.now = now_ms
+  if self.end is Some(_) {
+    return
+  }
+  if now_ms - self.started >= max_prompt_ms {
+    self.log.push("[browser-passkeys] the request ended: it timed out")
+    return self.finish(CableEnd::Refused(cable_refused("The operation either timed out or was not allowed."), false))
+  }
+  if self.deadline > 0L && now_ms >= self.deadline {
+    match self.stage {
+      Stage::LookingUp => {
+        self.route.looked_up(None, timed_out=true)
+        self.open()
+      }
+      Stage::Opening => self.transport_failed("Opening handshake has timed out")
+      Stage::Handshake | Stage::GetInfo => self.transport_failed("The phone did not answer in time.")
+      _ => ()
+    }
+  }
+}
+
+fn CableRun::transport_failed(self : CableRun, message : String, phone_closed~ : Bool = false) -> Unit {
+  if self.end is Some(_) {
+    return
+  }
+  self.log.push("[browser-passkeys] tunnel failed: " + message)
+  // (the person already saw the outcome on the phone, such as a cancel)
+  if self.connected && phone_closed {
+    self.finish(CableEnd::Refused(cable_refused("The phone ended the request."), false))
+  } else {
+    self.finish(CableEnd::Refused(cable_refused(message), true))
+  }
+}
+
+fn CableRun::finish(self : CableRun, end : CableEnd) -> Unit {
+  if self.stage == Stage::Scanning {
+    self.out.push(CableDo::Scan(false))
+  } else if self.stage != Stage::LookingUp && self.stage != Stage::Ended {
+    self.out.push(CableDo::Close)
+  }
+  self.stage = Stage::Ended
+  self.end = Some(end)
+  self.deadline = 0L
+  cable_wipe(self.identity)
+  cable_wipe(self.ephemeral)
+  cable_wipe(self.qr.qr_secret)
+  cable_wipe(self.qr.eid_key)
+  cable_wipe(self.qr.tunnel_id)
+  match self.handshake {
+    Some(h) => h.wipe()
+    None => ()
+  }
+  match self.crypter {
+    Some(c) => c.wipe()
+    None => ()
+  }
+  self.handshake = None
+  self.crypter = None
+}

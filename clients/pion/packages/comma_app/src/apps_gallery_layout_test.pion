@@ -96,3 +96,26 @@ test "apps P2-003: beside a running app at 960 the header stays in the column; a
     t2.dispose()
   }
 }
+
+test "P-59 apps: the empty state's words wrap balanced (`text-balance`), its lines even, never one long line and a short one" {
+  let (m, t) = apps_at(1440.0, 900.0)
+  m.act(comma_app_state::AppAction::AppsLoaded([]))
+  t.run_shown(300.0)
+  let words = msg("mini_apps_empty")
+  let look = comma_ui::words_in(comma_tokens::type_small, wrap=true)
+  let (greedy, gh) = ui::host_words_measure(words, look, comma_ui::tw(80.0), 1.0)
+  let (balanced, bh) = ui::host_words_measure(words, { ..look, balance: true }, comma_ui::tw(80.0), 1.0)
+  debug_assert(bh == gh && balanced < greedy, "balanced lines are shorter: \{balanced} < \{greedy}")
+  let mut seen = false
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      seen = true
+      // (laid as drawn, in its box: lines shorter than a greedy wrap's at that width)
+      let (laid, _) = ui::host_words_measure(words, d.words_look, d.w, 1.0)
+      let (plain, _) = ui::host_words_measure(words, { ..d.words_look, balance: false }, d.w, 1.0)
+      debug_assert(d.words_look.balance && laid < plain - 4.0, "laid balanced in \{d.w}: \{laid} (greedy \{plain})")
+    }
+  }
+  debug_assert(seen, "the empty state's words drawn")
+  t.dispose()
+}

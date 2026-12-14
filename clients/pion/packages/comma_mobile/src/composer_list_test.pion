@@ -1,0 +1,36 @@
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+test "comma_mobile composer continues and exits ordered lists on Shift+Enter and soft-keyboard newline" {
+  let m = comma_app_state::AppModel::new(chat=[], tasks=[])
+  let sent : Array[String] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = composer(root, m, "Ask anything", fn(w : String) { sent.push(w) })
+  }, w=393.0, h=852.0, dark=false, theme=comma_ui::ui_theme, platform=1)
+  t.run_for(100.0)
+  t.click(view::Role::TextField, label="Ask anything")
+  t.run_for(50.0)
+
+  // Hardware Shift+Enter continues and then exits on empty item.
+  t.type_text("1. first")
+  t.run_for(50.0)
+  t.key(ui::key_enter, mods=ui::mod_shift_key)
+  t.run_for(50.0)
+  debug_assert(t.get(view::Role::TextField, label="Ask anything").value == "1. first\n2. ", "Shift+Enter continue")
+  t.key(ui::key_enter, mods=ui::mod_shift_key)
+  t.run_for(50.0)
+  debug_assert(t.get(view::Role::TextField, label="Ask anything").value == "1. first\n", "Shift+Enter exit")
+
+  // Soft-keyboard single newline via type_text("\n") continues and exits.
+  t.type_text("1. second")
+  t.run_for(50.0)
+  t.type_text("\n")
+  t.run_for(50.0)
+  debug_assert(t.get(view::Role::TextField, label="Ask anything").value == "1. first\n1. second\n2. ", "soft newline continue")
+  t.type_text("\n")
+  t.run_for(50.0)
+  debug_assert(t.get(view::Role::TextField, label="Ask anything").value == "1. first\n1. second\n", "soft newline exit")
+  t.dispose()
+}

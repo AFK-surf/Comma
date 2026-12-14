@@ -1701,4 +1701,124 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
       expect(readPeopleChats()).toEqual([]);
     });
   });
+
+  it("closes a hosted collaboration from Home, calls tasks.setStatus, and closes its right-sidebar tab", async () => {
+    const user = userEvent.setup();
+    harness.activeWorkspace = {
+      groupId: "grp_team",
+      id: "wsp_team",
+      kind: "team",
+      name: "Team",
+    };
+    harness.chatState = {
+      conversation: {
+        group_id: "grp_team",
+        id: "cnv_home",
+        kind: "user_chat",
+        messages: [],
+        status: "active",
+        title: "Home",
+      },
+      groupId: "grp_team",
+      status: "ready",
+      workspaceId: "wsp_team",
+    };
+    harness.workspaceTasks = {
+      result: { activeWorkspaceId: "wsp_team" },
+      tasks: [
+        {
+          activityStatus: "running",
+          archiveAvailability: { allowed: false, reason: "not_finished" },
+          archiveVersion: 99,
+          conversationId: "cnv_host_close",
+          groupId: "g_collab_host",
+          id: "cnv_host_close",
+          messages: [],
+          statusBucket: "in_progress",
+          title: "Hosted collab from Home",
+          together: ["u_me", "u_lin"],
+          togetherCount: 2,
+          updatedAt: 1_790_000_099_000,
+          worker: "Comma",
+          workspaceId: "wsp_team",
+        },
+      ],
+    };
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic === "workspace") {
+          return {
+            selected: true,
+            status: "ready",
+            workspace: harness.activeWorkspace,
+          };
+        }
+        if (topic.topic === "collaborations") return { items: [] };
+        return undefined;
+      },
+      calls: (method) => {
+        if (method === "tasks.setStatus") return true;
+        return null;
+      },
+    });
+
+    let openPeopleTab!: () => void;
+    let readPeopleChats!: () => readonly string[];
+    function PeopleSidebarHarness() {
+      const actions = useChatSidebarActions();
+      const sidebar = useChatSidebar();
+      openPeopleTab = () => {
+        actions.openChat(peopleSidebarHost("wsp_team"), {
+          conversationId: "cnv_host_close",
+          groupId: "g_collab_host",
+          kind: "agent_task",
+          workspaceId: "wsp_team",
+        });
+      };
+      readPeopleChats = () =>
+        (sidebar.getSessionForHost?.(peopleSidebarHost("wsp_team"))?.chats ?? []).map(
+          (chat) => chat.conversationId
+        );
+      return null;
+    }
+
+    render(
+      core.wrap(
+        <WorkspaceChatStateContext.Provider value={harness.chatState}>
+          <Toaster />
+          <ChatSidebarProvider>
+            <PeopleSidebarHarness />
+            <HomeRoute workspaceId="wsp_team" />
+          </ChatSidebarProvider>
+        </WorkspaceChatStateContext.Provider>
+      )
+    );
+
+    act(() => {
+      openPeopleTab();
+    });
+    expect(readPeopleChats()).toEqual(["cnv_host_close"]);
+
+    const actionsButton = await screen.findByTestId("fp-daily-collab-actions");
+    await user.click(actionsButton);
+    await user.click(screen.getByRole("menuitem", { name: "Close collaboration" }));
+    await user.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: "Close collaboration",
+      })
+    );
+
+    await waitFor(() => {
+      expect(core.sent).toContainEqual([
+        "tasks.setStatus",
+        {
+          group: "g_collab_host",
+          conversation: "cnv_host_close",
+          status: "cancelled",
+          version: 99,
+        },
+      ]);
+      expect(readPeopleChats()).toEqual([]);
+    });
+  });
 });

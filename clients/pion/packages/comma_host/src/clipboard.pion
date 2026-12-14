@@ -210,7 +210,7 @@ pub fn ClipboardHost::take(self : ClipboardHost, said : ClipSaid) -> Unit {
 pub fn ClipboardHost::take_for(self : ClipboardHost, thread : String, said : ClipSaid) -> Unit {
   if said.picture_problem == "too_large" && said.files.length() == 0 {
     self.refused = self.refused + 1
-    notify(self.bridge, comma_app::en_zh("The copied picture is larger than 10 MB", "复制的图片超过 10 MB"), comma_app_state::NoticeTone::NoticeFailed)
+    notify(self.bridge, comma_app::msg("clipboard_image_too_large"), comma_app_state::NoticeTone::NoticeFailed)
     return
   }
   let files = clip_files(said)
@@ -234,7 +234,7 @@ pub fn ClipboardHost::take_for(self : ClipboardHost, thread : String, said : Cli
 pub fn ClipboardHost::copy_picture(self : ClipboardHost, data : Bytes) -> Result[Unit, String] {
   let kind = picture_kind(data)
   if kind == "" {
-    return Err(comma_app::en_zh("These bytes are not a picture the clipboard takes", "这些数据不是剪贴板能接受的图片"))
+    return Err(comma_app::msg("clipboard_not_image"))
   }
   (self.port.put_picture)(data, kind)
   Ok(())

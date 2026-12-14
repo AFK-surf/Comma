@@ -1,0 +1,77 @@
+// A runtime's update on a workspace station (`clients/packages/core/src/stations/index.ts` `runtimeUpdateSchema`): the
+// station's answer to `POST /updates` (`{id}`: start updating it; the list of runtimes it updates) and the `updates` of
+// its `GET /overview` (where an update under way is).
+
+import "json"
+
+///|
+/// A runtime as the station says its update stands: its id (`claude`, `codex`, `cursor`, `copilot`), `state` (idle |
+/// updating | failed), what it says it does now (`progress`) and how far (`percent`, 0–100), the version it has and the
+/// failure's words ("" none).
+#derive(Eq)
+pub struct RuntimeUpdate {
+  pub id : String
+  pub state : String
+  pub progress : String
+  pub percent : Option[Double]
+  pub version : String
+  pub message : String
+}
+
+fn decode_runtime_update(v : json::Json, path : String) -> Result[RuntimeUpdate, DecodeError] {
+  let _ = obj_of(v, path)?
+  let percent = match opt_num(v, "percent", path)? {
+    Some(p) => if p < 0.0 || p > 100.0 { return Err(DecodeError::new(path + ".percent", "out of range")) } else { Some(p) }
+    None => None
+  }
+  Ok(RuntimeUpdate::{
+    id: req_str_bounded(v, "id", path, 1, 64)?,
+    state: req_enum(v, "state", path, ["idle", "updating", "failed"])?,
+    progress: opt_str(v, "progress", path)?.unwrap_or(""),
+    percent,
+    version: opt_str(v, "version", path)?.unwrap_or(""),
+    message: opt_str(v, "message", path)?.unwrap_or(""),
+  })
+}
+
+fn runtime_update_in(items : Array[json::Json], runtime : String, path : String) -> Result[Option[RuntimeUpdate], DecodeError] {
+  if items.length() > 32 {
+    return Err(DecodeError::new(path, "too many"))
+  }
+  let mut found : Option[RuntimeUpdate] = None
+  for i, x in items {
+    let u = decode_runtime_update(x, path + "[" + i.to_string() + "]")?
+    if u.id == runtime && found.is_none() {
+      found = Some(u)
+    }
+  }
+  Ok(found)
+}
+
+///|
+/// `runtime` in a station's answer to `POST /updates` (a list of at most 32), None when it is not in it.
+pub fn decode_runtime_updates(v : json::Json, runtime : String, path : String) -> Result[Option[RuntimeUpdate], DecodeError] {
+  match v {
+    json::Json::Array(xs) => runtime_update_in(xs, runtime, path)
+    _ => Err(DecodeError::new(path, "expected array"))
+  }
+}
+
+///|
+/// `runtime` in the `updates` of a station's `GET /overview` (none said: none), None when it is not in it.
+pub fn decode_overview_runtime_update(v : json::Json, runtime : String, path : String) -> Result[Option[RuntimeUpdate], DecodeError] {
+  let _ = obj_of(v, path)?
+  runtime_update_in(opt_array(v, "updates", path)?.unwrap_or([]), runtime, path + ".updates")
+}
+
+///|
+/// The body that starts updating `runtime` (`POST /updates`).
+pub fn runtime_update_body(runtime : String) -> json::Json {
+  jobj([("id", jstr(runtime))])
+}
+
+///|
+/// A station path asked in `lang` ("" none): `?lang=` as `ask`'s query.
+pub fn station_path_in(path : String, lang : String) -> String {
+  if lang == "" { path } else { path + "?lang=" + enc(lang) }
+}

@@ -19,10 +19,10 @@ defmodule CommaWeb.MemberSourceTriggers do
     "outlook" => "OUTLOOK_MESSAGE_TRIGGER"
   }
 
-  # A signal reads its source at most once a minute after the previous read:
-  # at most 60 signal reads an hour per source. Events in between join the
-  # waiting read.
-  @spacing_s 60
+  # A signal reads its source at most once every 15 seconds after the previous
+  # read: at most 240 signal reads an hour per source. Events in between join
+  # the waiting read.
+  @spacing_s 15
 
   @doc """
   Creates the missing trigger of each collected source that has one. Trigger

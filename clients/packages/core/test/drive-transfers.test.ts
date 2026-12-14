@@ -1,7 +1,11 @@
 import { COALESCE_MS } from "@comma/core-kernel";
 import { CoreClient } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
-import type { DriveDownloaded, DriveValue } from "../src/contract.ts";
+import type {
+  DriveBatchDownloaded,
+  DriveDownloaded,
+  DriveValue,
+} from "../src/contract.ts";
 import { HOSTED_SPACE } from "../src/drive/index.ts";
 import {
   FakeDesktop,
@@ -692,5 +696,163 @@ describe("DriveTransfers retained retry byte budget", () => {
     await Effect.runPromise(transfers.retry(rowFor("b.bin").id));
     await Effect.runPromise(transfers.retry(rowFor("c.bin").id));
     expect(uploaded).toEqual(["b.bin", "c.bin"]);
+  });
+});
+
+/** Parses central directory entry paths from a Store-mode ZIP buffer. */
+function readZipEntryPaths(zip: Uint8Array): string[] {
+  const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+  const decoder = new TextDecoder();
+  const paths: string[] = [];
+  let offset = 0;
+  while (offset + 30 <= zip.byteLength && view.getUint32(offset, true) === 0x04034b50) {
+    const nameLen = view.getUint16(offset + 26, true);
+    const extraLen = view.getUint16(offset + 28, true);
+    const dataLen = view.getUint32(offset + 18, true);
+    const nameStart = offset + 30;
+    paths.push(decoder.decode(zip.subarray(nameStart, nameStart + nameLen)));
+    offset = nameStart + nameLen + extraLen + dataLen;
+  }
+  return paths;
+}
+
+describe("Drive batch folder downloads", () => {
+  it("downloads a single selected folder into a matching folder tree in Downloads", async () => {
+    const t = setup();
+    t.drive.put("drive", [
+      file("Family iOS Oct 2026 (2)/home.png", 1, { size: 2 }),
+      file("Family iOS Oct 2026 (2)/settings/profile.png", 2, { size: 3 }),
+      file("other.txt", 3, { size: 1 }),
+    ]);
+    t.drive.contents.set(
+      "drive/Family iOS Oct 2026 (2)/home.png",
+      new Uint8Array([1, 2])
+    );
+    t.drive.contents.set(
+      "drive/Family iOS Oct 2026 (2)/settings/profile.png",
+      new Uint8Array([3, 4, 5])
+    );
+    await t.settle();
+
+    const result = await t.client.call("drive.downloadBatch", {
+      files: [t.id("home.png"), t.id("profile.png")],
+      rootFolderName: "Drive",
+    });
+
+    expect(result).toEqual({
+      saved: 2,
+      failed: 0,
+      folder: {
+        downloadRef: "download-dir:Family iOS Oct 2026 (2)",
+        folderName: "Family iOS Oct 2026 (2)",
+      },
+    });
+    expect(t.desktop.allocatedDirs).toEqual(["Family iOS Oct 2026 (2)"]);
+    expect(t.drive.downloaded).toEqual([
+      {
+        fileName: "home.png",
+        content: new Uint8Array([1, 2]),
+        relativeDir: "Family iOS Oct 2026 (2)",
+      },
+      {
+        fileName: "profile.png",
+        content: new Uint8Array([3, 4, 5]),
+        relativeDir: "Family iOS Oct 2026 (2)/settings",
+      },
+    ]);
+  });
+
+  it("groups multi-folder and loose selections under one root folder and retries into it", async () => {
+    const t = setup();
+    t.drive.put("drive", [
+      file("Family/a.png", 1, { size: 1 }),
+      file("Luma/sub/b.png", 2, { size: 1 }),
+      file("新录音.m4a", 3, { size: 1 }),
+    ]);
+    await t.settle();
+
+    const first = await t.client.call("drive.downloadBatch", {
+      files: [t.id("a.png"), t.id("b.png"), t.id("新录音.m4a")],
+      rootFolderName: "My Drive",
+    });
+    expect(first).toEqual({
+      saved: 3,
+      failed: 0,
+      folder: {
+        downloadRef: "download-dir:My Drive",
+        folderName: "My Drive",
+      },
+    });
+    expect(
+      t.drive.downloaded.map(({ fileName, relativeDir }) => ({ fileName, relativeDir }))
+    ).toEqual([
+      { fileName: "a.png", relativeDir: "My Drive/Family" },
+      { fileName: "b.png", relativeDir: "My Drive/Luma/sub" },
+      { fileName: "新录音.m4a", relativeDir: "My Drive" },
+    ]);
+
+    // A second download of the same selection allocates a unique collision-suffixed folder,
+    // and a failed file retried later lands inside that same folder.
+    t.drive.refuse.add("saveDownload");
+    const failedBatch = await t.client.call("drive.downloadBatch", {
+      files: [t.id("a.png")],
+      rootFolderName: "My Drive",
+    });
+    expect(failedBatch).toEqual({ saved: 0, failed: 1 });
+    await t.settle();
+
+    t.drive.refuse.delete("saveDownload");
+    const failedRow = t.value().transfers.find((row) => row.status === "error")!;
+    await t.client.call("drive.retryTransfer", { transfer: failedRow.id });
+    expect(t.drive.downloaded.at(-1)).toMatchObject({
+      fileName: "a.png",
+      relativeDir: "Family",
+    });
+  });
+
+  it("packs web batch downloads into a single UTF-8 .zip archive preserving folders", async () => {
+    const t = setup({ web: true });
+    t.host.api.on("GET", `/v1/comma/groups/grp_w1/system-files`, (request) =>
+      json(
+        200,
+        request.path.includes("memory")
+          ? {
+              files: [
+                { path: "/memory/index.md", size: 4, hash: "h1", modified_at: 10 },
+                {
+                  path: "/memory/notes/会议记录.md",
+                  size: 6,
+                  hash: "h2",
+                  modified_at: 11,
+                },
+              ],
+              next_cursor: null,
+            }
+          : { files: [], next_cursor: null }
+      )
+    );
+    t.host.api.on("GET", `/v1/comma/groups/grp_w1/system-files/content`, (request) => {
+      const path = new URL(request.path, "http://test").searchParams.get("path");
+      return json(200, {
+        path,
+        content: path?.includes("会议记录") ? "你好" : "note",
+        size: 4,
+        hash: "h1",
+      });
+    });
+    await t.client.call("drive.refresh", {});
+    await t.settle();
+
+    const result = (await t.client.call("drive.downloadBatch", {
+      files: [t.id("index.md"), t.id("会议记录.md")],
+      rootFolderName: "System Files",
+    })) as DriveBatchDownloaded;
+    expect(result.saved).toBe(2);
+    expect(result.failed).toBe(0);
+    expect(result.archive?.fileName).toBe("memory.zip");
+    expect(readZipEntryPaths(result.archive!.bytes)).toEqual([
+      "memory/index.md",
+      "memory/notes/会议记录.md",
+    ]);
   });
 });

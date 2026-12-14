@@ -1,0 +1,313 @@
+// A phone's passkey over caBLE v2, its encrypted channel, as the Electron app's `hybrid/cable.ts` (#7555) ports
+// Chromium's `device/fido/cable/v2_handshake.cc`: the Noise KNpsk0 handshake of a QR-initiated connection (P-256,
+// AES-256-GCM, SHA-256; the phone learned the identity key from the QR code, the PSK binds it to the advert), the
+// transport's AES-256-GCM per direction with Chromium's padding and big-endian counter, and the phone's first message
+// (its getInfo, and the protocol revision). Every primitive is the `crypto` package's; keys are wiped once spent.
+
+import "crypto"
+
+///|
+/// A caBLE message's first byte (protocol revision 1): the end, a CTAP message, a linking update, JSON.
+pub let cable_shutdown : Int = 0
+
+///|
+pub let cable_ctap : Int = 1
+
+///|
+pub let cable_update : Int = 2
+
+// (the phone's handshake reply: its ephemeral key, uncompressed, and an empty AES-GCM message's tag)
+let handshake_reply_length : Int = 65 + 16
+// (`kMaxSequence`: the counter is 24 bits)
+let max_sequence : Int = 16777215
+
+///|
+/// `b`'s bytes set to zero.
+pub fn cable_wipe(b : Bytes) -> Unit {
+  for i in 0..<b.length() {
+    b[i] = (0).to_byte()
+  }
+}
+
+fn joined(a : Bytes, b : Bytes) -> Bytes {
+  let out = Bytes::new(a.length() + b.length())
+  a.blit_to(out, 0, 0, a.length())
+  b.blit_to(out, 0, a.length(), b.length())
+  out
+}
+
+// (HKDF-SHA256 with the chaining key as its salt and no info: Noise's HKDF)
+fn from_chaining_key(ck : Bytes, input : Bytes, n : Int) -> Result[Bytes, String] {
+  match crypto::hkdf_sha256(ck, input, Bytes::new(0), n) {
+    Ok(b) => Ok(b)
+    Err(_) => Err("the handshake's keys could not be derived")
+  }
+}
+
+// The symmetric state of Noise (chaining key, hash, cipher key).
+struct Noise {
+  mut ck : Bytes
+  mut h : Bytes
+  mut k : Bytes
+}
+
+fn Noise::new(name : String) -> Noise {
+  let ck = Bytes::new(32)
+  ck.copy_from_string(0, name, 0, name.length())
+  Noise::{ ck, h: sub(ck, 0, 32), k: Bytes::new(32) }
+}
+
+fn Noise::mix_hash(self : Noise, data : Bytes) -> Unit {
+  self.h = crypto::sha256(joined(self.h, data))
+}
+
+fn Noise::mix_key(self : Noise, input : Bytes) -> Result[Unit, String] {
+  let out = from_chaining_key(self.ck, input, 64)?
+  cable_wipe(self.ck)
+  self.ck = sub(out, 0, 32)
+  self.k = sub(out, 32, 64)
+  cable_wipe(out)
+  Ok(())
+}
+
+fn Noise::mix_key_and_hash(self : Noise, input : Bytes) -> Result[Unit, String] {
+  let out = from_chaining_key(self.ck, input, 96)?
+  cable_wipe(self.ck)
+  self.ck = sub(out, 0, 32)
+  self.mix_hash(sub(out, 32, 64))
+  self.k = sub(out, 64, 96)
+  cable_wipe(out)
+  Ok(())
+}
+
+// (every handshake encryption follows a MixKey, so its nonce is zero)
+fn Noise::encrypt_and_hash(self : Noise, plain : Bytes) -> Result[Bytes, String] {
+  match crypto::aes256_gcm_seal(self.k, Bytes::new(12), self.h, plain) {
+    Ok(c) => {
+      self.mix_hash(c)
+      Ok(c)
+    }
+    Err(_) => Err("the handshake could not be encrypted")
+  }
+}
+
+fn Noise::decrypt_and_hash(self : Noise, cipher : Bytes) -> Result[Bytes, String] {
+  match crypto::aes256_gcm_open(self.k, Bytes::new(12), self.h, cipher) {
+    Ok(p) => {
+      self.mix_hash(cipher)
+      Ok(p)
+    }
+    Err(_) => Err("The phone sent an invalid handshake reply.")
+  }
+}
+
+fn Noise::wipe(self : Noise) -> Unit {
+  cable_wipe(self.ck)
+  cable_wipe(self.k)
+}
+
+///|
+/// The handshake of one connection: the message to send first, and what reads the phone's reply.
+pub struct CableHandshake {
+  pub message : Bytes
+  noise : Noise
+  ephemeral : Bytes
+  identity : Bytes
+}
+
+///|
+/// The KNpsk0 handshake's first message for the QR code's identity key `identity` (32-byte P-256 secret) and
+/// `qr_secret`, the phone's decrypted advert `advert_plain`, and a new ephemeral key `ephemeral` (32-byte P-256 secret).
+pub fn cable_handshake(identity : Bytes, qr_secret : Bytes, advert_plain : Bytes, ephemeral : Bytes) -> Result[CableHandshake, String] {
+  let identity_public = match crypto::p256_public_key(identity) {
+    Ok(p) => p
+    Err(_) => return Err("the identity key is not a P-256 key")
+  }
+  let ephemeral_public = match crypto::p256_public_key(ephemeral) {
+    Ok(p) => p
+    Err(_) => return Err("the ephemeral key is not a P-256 key")
+  }
+  // (`deriveCableValue(32, qrSecret, advert.plaintext, psk)`: the advert is the salt)
+  let psk = match crypto::hkdf_sha256(advert_plain, qr_secret, cable_bytes([3, 0, 0, 0]), 32) {
+    Ok(b) => b
+    Err(_) => return Err("the handshake's keys could not be derived")
+  }
+  let noise = Noise::new("Noise_KNpsk0_P256_AESGCM_SHA256")
+  noise.mix_hash(cable_bytes([1]))
+  noise.mix_hash(identity_public)
+  let mixed = noise.mix_key_and_hash(psk)
+  cable_wipe(psk)
+  mixed?
+  noise.mix_hash(ephemeral_public)
+  noise.mix_key(ephemeral_public)?
+  let tag = noise.encrypt_and_hash(Bytes::new(0))?
+  Ok(CableHandshake::{ message: joined(ephemeral_public, tag), noise, ephemeral: sub(ephemeral, 0, 32), identity: sub(identity, 0, 32) })
+}
+
+///|
+/// The phone's reply read: the transport's encryption, or why not (a transport failure). The handshake's keys are
+/// wiped either way.
+pub fn CableHandshake::finish(self : CableHandshake, response : Bytes) -> Result[CableCrypter, String] {
+  let r = self.finish_inner(response)
+  self.wipe()
+  r
+}
+
+fn CableHandshake::finish_inner(self : CableHandshake, response : Bytes) -> Result[CableCrypter, String] {
+  if response.length() != handshake_reply_length {
+    return Err("The phone sent a handshake reply of the wrong length.")
+  }
+  let theirs = sub(response, 0, 65)
+  let ee = match crypto::p256_ecdh(self.ephemeral, theirs) {
+    Ok(s) => s
+    Err(_) => return Err("The phone sent an invalid handshake reply.")
+  }
+  let se = match crypto::p256_ecdh(self.identity, theirs) {
+    Ok(s) => s
+    Err(_) => return Err("The phone sent an invalid handshake reply.")
+  }
+  self.noise.mix_hash(theirs)
+  self.noise.mix_key(theirs)?
+  let a = self.noise.mix_key(ee)
+  cable_wipe(ee)
+  a?
+  let b = self.noise.mix_key(se)
+  cable_wipe(se)
+  b?
+  let plain = self.noise.decrypt_and_hash(sub(response, 65, response.length()))?
+  if plain.length() != 0 {
+    return Err("The phone sent an invalid handshake reply.")
+  }
+  let keys = from_chaining_key(self.noise.ck, Bytes::new(0), 64)?
+  let c = CableCrypter::new(sub(keys, 32, 64), sub(keys, 0, 32))
+  cable_wipe(keys)
+  Ok(c)
+}
+
+///|
+/// The handshake's secrets set to zero (a connection that ends before the reply).
+pub fn CableHandshake::wipe(self : CableHandshake) -> Unit {
+  self.noise.wipe()
+  cable_wipe(self.ephemeral)
+  cable_wipe(self.identity)
+}
+
+///|
+/// AES-256-GCM per direction, a message padded to 32 bytes (its last byte the padding's length), its nonce the
+/// big-endian count of messages before it that way.
+pub struct CableCrypter {
+  read_key : Bytes
+  write_key : Bytes
+  mut read_seq : Int
+  mut write_seq : Int
+}
+
+///|
+pub fn CableCrypter::new(read_key : Bytes, write_key : Bytes) -> CableCrypter {
+  CableCrypter::{ read_key, write_key, read_seq: 0, write_seq: 0 }
+}
+
+fn nonce(seq : Int) -> Bytes {
+  let n = Bytes::new(12)
+  n[9] = ((seq >> 16) & 255).to_byte()
+  n[10] = ((seq >> 8) & 255).to_byte()
+  n[11] = (seq & 255).to_byte()
+  n
+}
+
+///|
+/// `message` sealed for the phone.
+pub fn CableCrypter::encrypt(self : CableCrypter, message : Bytes) -> Result[Bytes, String] {
+  if self.write_seq > max_sequence {
+    return Err("The caBLE message counter is exhausted.")
+  }
+  let padded = Bytes::new((message.length() + 32) / 32 * 32)
+  message.blit_to(padded, 0, 0, message.length())
+  padded[padded.length() - 1] = (padded.length() - message.length() - 1).to_byte()
+  let sealed = crypto::aes256_gcm_seal(self.write_key, nonce(self.write_seq), Bytes::new(0), padded)
+  cable_wipe(padded)
+  self.write_seq = self.write_seq + 1
+  match sealed {
+    Ok(c) => Ok(c)
+    Err(_) => Err("a message could not be encrypted")
+  }
+}
+
+///|
+/// A message from the phone opened, its padding taken off; Err a transport failure.
+pub fn CableCrypter::decrypt(self : CableCrypter, cipher : Bytes) -> Result[Bytes, String] {
+  if cipher.length() < 16 {
+    return Err("The phone sent a short message.")
+  }
+  if self.read_seq > max_sequence {
+    return Err("The caBLE message counter is exhausted.")
+  }
+  let padded = match crypto::aes256_gcm_open(self.read_key, nonce(self.read_seq), Bytes::new(0), cipher) {
+    Ok(p) => p
+    Err(_) => return Err("The phone sent a message that does not decrypt.")
+  }
+  self.read_seq = self.read_seq + 1
+  if padded.length() == 0 || padded[padded.length() - 1].to_int() + 1 > padded.length() {
+    return Err("The phone sent a message with invalid padding.")
+  }
+  Ok(sub(padded, 0, padded.length() - padded[padded.length() - 1].to_int() - 1))
+}
+
+///|
+/// The keys set to zero.
+pub fn CableCrypter::wipe(self : CableCrypter) -> Unit {
+  cable_wipe(self.read_key)
+  cable_wipe(self.write_key)
+}
+
+///|
+/// The phone's first message: the protocol revision (1: every later message starts with a type byte; 0: raw CTAP, very
+/// old phones) and its getInfo.
+pub struct CablePostHandshake {
+  pub revision : Int
+  pub info : Cbor
+}
+
+///|
+/// The first message read (`parsePostHandshake`): plain CBOR is revision 1, padded CBOR (a little-endian uint16 at its
+/// end gives the padding) revision 0. Err: a transport failure.
+pub fn cable_post_handshake(plain : Bytes) -> Result[CablePostHandshake, String] {
+  let (message, revision) = match cbor_decode(plain) {
+    Some(m) => (m, 1)
+    None => {
+      if plain.length() < 2 {
+        return Err("The phone sent a short message.")
+      }
+      let padding = plain[plain.length() - 2].to_int() + plain[plain.length() - 1].to_int() * 256
+      if padding + 2 > plain.length() {
+        return Err("The phone sent invalid padding.")
+      }
+      match cbor_decode(sub(plain, 0, plain.length() - 2 - padding)) {
+        Some(m) => (m, 0)
+        None => return Err("The phone sent an invalid post-handshake message.")
+      }
+    }
+  }
+  if !(message is Cbor::Dict(_)) {
+    return Err("The phone sent an invalid post-handshake message.")
+  }
+  let ctap = match cbor_get(message, 3L) {
+    None => true
+    Some(Cbor::List(fs)) => {
+      let mut has = false
+      for f in fs {
+        has = has || cbor_eq(f, Cbor::Text("ctap"))
+      }
+      has
+    }
+    Some(_) => false
+  }
+  let raw = match cbor_get(message, 1L) {
+    Some(Cbor::Bin(b)) if ctap => b
+    _ => return Err("The phone does not offer WebAuthn over this connection.")
+  }
+  match cbor_decode(raw) {
+    Some(Cbor::Dict(es)) => Ok(CablePostHandshake::{ revision, info: Cbor::Dict(es) })
+    _ => Err("The phone sent an invalid getInfo.")
+  }
+}

@@ -1,0 +1,53 @@
+// A download of several Drive files in the browser as one archive (drive/zip.ts `buildZipArchive`): each file stored
+// whole (no compression) at its path in the folder tree, its name in UTF-8 (the archive's UTF-8 flag where a name
+// needs it) and the archive's fixed date, so the same files give the same bytes. A path given twice gets ` (1)`,
+// ` (2)`… before its extension.
+
+import "ooxml_zip"
+
+// (a path not yet in `seen`, taken: `dir/name (n).ext` for the first `n` free)
+fn zip_path_free(path : String, seen : Map[String, Bool]) -> String {
+  if seen.get(path) is None {
+    seen.set(path, true)
+    return path
+  }
+  let mut slash = -1
+  let mut dot = -1
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c == 0x2F {
+      slash = i
+      dot = -1
+    } else if c == 0x2E && i > slash + 1 {
+      dot = i
+    }
+  }
+  let stem = if dot > 0 { path.slice(0, dot).to_string() } else { path }
+  let ext = if dot > 0 { path.slice(dot, path.length()).to_string() } else { "" }
+  for n in 1..<10000 {
+    let candidate = stem + " (\{n})" + ext
+    if seen.get(candidate) is None {
+      seen.set(candidate, true)
+      return candidate
+    }
+  }
+  path
+}
+
+///|
+/// The archive of `entries` (each its path in the archive, `/` between folders, and its bytes), in their order; None
+/// where it could not be made.
+pub fn drive_zip(entries : Array[(String, Bytes)]) -> Option[Bytes] {
+  let z = ooxml_zip::ZipWriter::new()
+  let seen : Map[String, Bool] = Map::new()
+  for e in entries {
+    let (path, bytes) = e
+    if z.add_file_stored(zip_path_free(path, seen), bytes) is Err(_) {
+      return None
+    }
+  }
+  match z.finish() {
+    Ok(b) => Some(b)
+    Err(_) => None
+  }
+}

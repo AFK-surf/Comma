@@ -113,6 +113,33 @@ export function useTaskArchive() {
   );
 }
 
+/**
+ * Ends an open hosted collaborative Task as `cancelled` through the core (`tasks.setStatus`).
+ */
+export function useTaskClose() {
+  const call = useCall();
+  const messages = useCommaMessages();
+  return useCallback(
+    async (task: Pick<TaskSummary, "id" | "group_id" | "updated_at">) => {
+      try {
+        if (!task.updated_at) throw new Error(messages.task_requests_failed());
+        const changed = await call("tasks.setStatus", {
+          group: task.group_id,
+          conversation: task.id,
+          status: "cancelled",
+          version: task.updated_at,
+        });
+        if (!changed) return;
+        toast.success(messages.people_collab_closed_toast());
+      } catch (error) {
+        toast.error(messages.task_requests_failed());
+        throw error;
+      }
+    },
+    [call, messages]
+  );
+}
+
 export function archiveDisabledReason(
   reason: string | null | undefined,
   messages: ReturnType<typeof useCommaMessages>

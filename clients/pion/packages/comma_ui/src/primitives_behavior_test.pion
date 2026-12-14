@@ -225,3 +225,32 @@ test "toast: 5s default auto-close, hover pauses timer, leading avatar, inline a
   debug_assert(t.find("82%") is Some(_) && signals::untracked(fn() { toaster.shown.get() }).length() == 1, "progress updates in place without duplicating toast")
   t.dispose()
 }
+
+test "toast: a download said begun takes its bar in place (same toast), then its outcome takes its place" {
+  let toaster = Toaster::new()
+  let t = layered(fn(_p : view::View, layer : Layer) { toaster_node(layer, toaster) })
+  let ids = fn() -> Array[Int] {
+    let out : Array[Int] = []
+    for s in signals::untracked(fn() { toaster.shown.get() }) {
+      out.push(s.id)
+    }
+    out
+  }
+  cause(fn() { toaster.show("Download started", description="clip.mp4", stays=toast_stays_on, key="file-download") })
+  t.run_shown(400.0)
+  let begun = ids()
+  debug_assert(begun.length() == 1 && t.find("clip.mp4") is Some(_), "begun")
+  cause(fn() { toaster.show("Downloading…", description="27.0 MB / 64.2 MB", stays=toast_stays_on, key="file-download", file_name="clip.mp4", progress=0.42) })
+  t.run_shown(100.0)
+  debug_assert(ids() == begun, "the same toast, neither gone nor come again")
+  debug_assert(t.find("42%") is Some(_) && t.find("27.0 MB / 64.2 MB") is Some(_) && t.find("clip.mp4") is Some(_), "its bar, its bytes and its file")
+  // (a size not said: its bytes alone, its bar gone)
+  cause(fn() { toaster.show("Downloading…", description="30.0 MB", stays=toast_stays_on, key="file-download", file_name="clip.mp4") })
+  t.run_shown(100.0)
+  debug_assert(ids() == begun && t.find("42%") is None, "no bar for a size not said")
+  cause(fn() { toaster.show("Download complete", intent=Intent::Success, actions=[("Open", fn() { () })], key="file-download") })
+  t.run_shown(400.0)
+  let done = ids()
+  debug_assert(done.length() == 1 && done != begun && t.find("Download complete") is Some(_), "its outcome in its place")
+  t.dispose()
+}

@@ -1,15 +1,14 @@
 import { Dropdown } from "@comma/ui/components/dropdown";
 import { InputField } from "@comma/ui/components/input";
-import { useState } from "react";
-import type { BftTriageAgent, BftTriageKnowledge, BftTriageReveal } from "./api";
+import { useRef, useState } from "react";
+import type { BftLarkTriageOverview, BftTriageKnowledge } from "./api";
 import { writeErrorMessage } from "./dialogs";
 import { formatDateTime, formatInteger } from "./format";
-import { DetailDialog } from "./MeetingsPage";
+import { DetailDialog, NoSwarms, useSwarmChoice } from "./MeetingsPage";
 import { messages } from "./messages";
 import { MetricCards } from "./MetricCards";
-import { SlackText } from "./TriageTimeline";
 import { useApi, useResource } from "./resource";
-import { FormSection } from "./settingsForm";
+import { FormSection, SettingsPage } from "./settingsForm";
 import { Skeleton } from "./states";
 import {
   evidenceText,
@@ -24,6 +23,57 @@ const tk = messages.triage.knowledge;
 const kinds = ["all", "person", "project", "decision", "context"] as const;
 type Assertion = BftTriageKnowledge["assertions"][number];
 
+const groupOrder = ["ready", "empty", "unavailable"];
+
+/** Standalone Knowledge page backed by the unified group-triage roster. */
+export function TriageKnowledgePage({ org }: { org: string }) {
+  const api = useApi();
+  const [resource, reload] = useResource(`lark-triage:${org}`, (signal) =>
+    api.larkTriage(org, signal)
+  );
+  const last = useRef<BftLarkTriageOverview | undefined>(undefined);
+  if (resource.state === "ready") last.current = resource.data;
+  const data = resource.state === "ready" ? resource.data : last.current;
+  const agents = (data?.agents ?? []).toSorted(
+    (a, b) => groupOrder.indexOf(a.state) - groupOrder.indexOf(b.state)
+  );
+  const [agent, choose] = useSwarmChoice(org, agents, "agent");
+
+  return (
+    <SettingsPage
+      actions={
+        agents.length > 1 ? (
+          <Dropdown
+            ariaLabel={messages.larkTriage.agent}
+            items={agents.map((item) => ({
+              id: item.id,
+              label: item.name,
+              ...(item.project_name ? { subtitle: item.project_name } : {}),
+            }))}
+            onChange={choose}
+            size="sm"
+            width="content"
+            {...(agent ? { value: agent.id } : {})}
+          />
+        ) : null
+      }
+      description={t.knowledgeDescription}
+      onRetry={reload}
+      resource={data ? { state: "ready", data } : resource}
+      title={t.knowledgeTitle}
+      wide
+    >
+      {() =>
+        !agent ? (
+          <NoSwarms body={messages.larkTriage.noAgents} />
+        ) : (
+          <TriageKnowledge agent={agent} key={agent.id} org={org} />
+        )
+      }
+    </SettingsPage>
+  );
+}
+
 /**
  * People, projects, decisions and context the selected Agent's project keeps,
  * each with its source, and the sourced assertions by day.
@@ -33,7 +83,7 @@ export function TriageKnowledge({
   agent,
 }: {
   org: string;
-  agent: BftTriageAgent;
+  agent: { id: string; name: string };
 }) {
   const api = useApi();
   const [knowledge] = useResource(`triage-knowledge:${org}:${agent.id}`, (signal) =>
@@ -272,10 +322,8 @@ export function TriageKnowledge({
       </div>
       {open ? (
         <AssertionDialog
-          agent={agent.id}
           assertion={open}
           onClose={() => setOpen(null)}
-          org={org}
           usageUnavailable={usageUnavailable}
         />
       ) : null}
@@ -307,32 +355,18 @@ function Uses({
   );
 }
 
-/** How one assertion was formed and used; its Slack text opens only on request. */
+/** How one assertion was formed and used. */
 function AssertionDialog({
-  org,
-  agent,
   assertion,
   usageUnavailable,
   onClose,
 }: {
-  org: string;
-  agent: string;
   assertion: Assertion;
   usageUnavailable: boolean;
   onClose: () => void;
 }) {
-  const api = useApi();
-  const [text, setText] = useState<BftTriageReveal[string] | { error: string }>();
   const ref = assertion.source.ref;
   const slack = assertion.source.type === "slack_receipt" && ref;
-
-  const reveal = () => {
-    if (!ref) return;
-    api.revealTriageText(org, agent, [ref], null).then(
-      (shown) => setText(shown[ref] ?? { error: t.timeline.messageGone }),
-      (error: unknown) => setText({ error: writeErrorMessage(error) ?? "" })
-    );
-  };
 
   return (
     <DetailDialog
@@ -350,15 +384,6 @@ function AssertionDialog({
         <p className="bft-dialog-note">
           {slack ? tk.slackSource : tk.otherSource(assertion.source.type ?? "")}
         </p>
-        {text && "parts" in text ? (
-          <SlackText parts={text.parts} />
-        ) : text ? (
-          <p className="bft-dialog-error">{text.error}</p>
-        ) : slack ? (
-          <button className="bft-btn bft-btn-sm" onClick={reveal} type="button">
-            {t.timeline.reveal}
-          </button>
-        ) : null}
         <p className="bft-mono-ref">{ref ?? "—"}</p>
       </section>
       <section>

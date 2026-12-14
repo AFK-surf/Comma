@@ -78,6 +78,7 @@ fn tray_test_extras() -> TrayMenuExtras {
     product_name: "Comma",
     open_keys: "Alt+,",
     point_to_ask_enabled: false,
+    point_to_ask_hint: "",
     quick_chat_enabled: true,
     quick_chat_hint: tray_shortcut_display("tap:meta", comma_app_state::Platform::MacOS),
     usage_refreshing: false,
@@ -753,6 +754,7 @@ test "windows tray skin: light and dark tokens, system theme overrides in-app da
     product_name: "Comma Staging",
     open_keys: "Alt+,",
     point_to_ask_enabled: false,
+    point_to_ask_hint: "",
     quick_chat_enabled: true,
     quick_chat_hint: tray_shortcut_display("tap:control", comma_app_state::Platform::Windows),
     usage_refreshing: false,
@@ -852,4 +854,34 @@ test "windows tray skin: light and dark tokens, system theme overrides in-app da
   t_full.run_shown(100.0)
   debug_assert(fired.contains(TrayMenuAction::Quit), "tapping Quit Comma Staging fires Quit")
   t_full.dispose()
+}
+
+test "P-59 tray: Point to Ask shows its keys as status-tray.ts does (⌥⌘ Space); the card widens so a usage row's title and figure fit whole" {
+  set_locale(comma_i18n::Locale::En)
+  // (the window's faces in place, as the menu's are when it measures)
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, theme=comma_ui::ui_theme)
+  debug_assert(tray_shortcut_display("Alt+Cmd+Space", comma_app_state::Platform::MacOS) == "⌥⌘ Space", "⌥⌘ Space: " + tray_shortcut_display("Alt+Cmd+Space", comma_app_state::Platform::MacOS))
+  debug_assert(tray_shortcut_display("Cmd+Shift+K", comma_app_state::Platform::MacOS) == "⇧⌘ K" && tray_shortcut_display("Alt+,", comma_app_state::Platform::MacOS) == "⌥ ,", "⌃⌥⇧⌘ order, run together")
+  let m = tray_test_model()
+  let on = TrayMenuExtras::{ ..tray_test_extras(), point_to_ask_enabled: true, point_to_ask_hint: "⌥⌘ Space" }
+  let snap = tray_menu_snapshot(m, on)
+  match snap.rows[2] {
+    TrayRowKind::ActionRow(t, h, TrayMenuAction::PointAsk, _, _, _, _, _, _) => debug_assert(t == msg("electron_tray_point_to_ask") && h == "⌥⌘ Space", "Point to Ask row: \{t} / \{h}")
+    _ => debug_assert(false, "Point to Ask third")
+  }
+  // (nothing long: the menu's own 260)
+  let short = TrayMenuSnapshot::{ rows: [TrayRowKind::ActionRow("Open Comma", "⌥ ,", TrayMenuAction::OpenComma, false, false, false, false, "", false)], row_ids: ["action:open"], signed_in: true, recording: false }
+  debug_assert(tray_menu_content_width(short) == TRAY_MENU_WIDTH, "260 at least")
+  // (a usage row whose title and figure 260 cuts: the card as wide as they need, as StatusMenuController.swift moves its edge)
+  let title = "Fable · Weekly · all models"
+  let detail = "100% · resets 19d 1h"
+  let long = TrayMenuSnapshot::{ rows: [TrayRowKind::MeterRow(title, detail, 1.0, true)], row_ids: ["usage:fable"], signed_in: true, recording: false }
+  let words = fn(s : String, l : view::WordsLook) { let (w, _) = ui::host_words_measure(s, l, -1.0, 1.0); w }
+  let need = 2.0 * comma_tokens::space_xl + words(title, comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_regular, max_lines=1)) + comma_tokens::space_sm + words(detail, tray_tabular_look(comma_tokens::type_micro))
+  let w = tray_menu_content_width(long)
+  debug_assert(w >= need && w > TRAY_MENU_WIDTH, "wide enough: \{w} for \{need}")
+  // (a Task's long title is cut at the edge instead: no wider)
+  let task = TrayMenuSnapshot::{ rows: [TrayRowKind::ActionRow("A very long In progress Task title that runs far past the menu's edge and on", "", TrayMenuAction::OpenTask("t"), false, false, false, false, "", false)], row_ids: ["task:t"], signed_in: true, recording: false }
+  debug_assert(tray_menu_content_width(task) == TRAY_MENU_WIDTH, "a Task title cut, not widening")
+  t.dispose()
 }

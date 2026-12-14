@@ -1,0 +1,72 @@
+// Model & API, Wave 4.4A, in the app alone: #7027's `@` list keeps a model the catalog no longer lists out even while
+// an Agent has it chosen (useComposerMentionSources.ts:387); a server on this computer is among the profiles, and a new
+// one's form asks for its Agent and says it replaces this computer's sign-in (`local_model_agent`, `replaces_local`).
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn w4_models(listed_old : Bool) -> comma_app_state::ModelsView {
+  comma_app_state::ModelsView::{
+    ..comma_app_state::models_view_empty,
+    listed: true,
+    router: ("gpt-old", "", "", false),
+    profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Lin ChatGPT", source: "codex", subscription: true }],
+    models: [
+      comma_app_state::PickModel::{ id: "gpt-new", name: "GPT New", family: "GPT", vendor: "openai", efforts: [], serving: ["p1"], listed: true },
+      comma_app_state::PickModel::{ id: "gpt-old", name: "GPT Old", family: "GPT", vendor: "openai", efforts: [], serving: ["p1"], listed: listed_old },
+    ],
+  }
+}
+
+fn w4_entries(m : comma_app_state::AppModel, q : String) -> Array[String] {
+  let out : Array[String] = []
+  for sec in composer_sections(m, "home", ("@", q), "", fn(_l : String, _w : String, _d : String) { () }, fn(_w : String) { () }, fn(_l : String) { () }) {
+    for e in sec.1 {
+      out.push(e.label)
+    }
+  }
+  out
+}
+
+test "#7027 `@` list: a model the catalog no longer lists stays out, even chosen and served; a listed one is there" {
+  let m = comma_app_state::AppModel::new(chat=[], tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(w4_models(false)) })))
+  let found = w4_entries(m, "gpt")
+  debug_assert(found.contains("GPT New") && !found.contains("GPT Old"), "the unlisted chosen model is not offered: " + found.join(" | "))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(w4_models(true)) })))
+  debug_assert(w4_entries(m, "gpt").contains("GPT Old"), "listed again, offered again")
+}
+
+fn w4_local(source : String) -> comma_app_state::LocalModelsFeed {
+  comma_app_state::LocalModelsFeed::{
+    ..comma_app_state::local_models_feed_empty,
+    available: true,
+    runtimes: [
+      comma_app_state::LocalModelRuntimeView::{ runtime: "codex", source: "endpoint", local: Some(comma_app_state::LocalModelEndpointView::{ base_url: "http://localhost:11434", has_api_key: false, models: ["llama3"], status: "ok", error: "", checked_at: "" }) },
+      comma_app_state::LocalModelRuntimeView::{ runtime: "claude", source, local: None },
+    ],
+  }
+}
+
+test "local models: a server in use is among the profiles; a new one's form asks for its Agent and says what it replaces" {
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0, tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(w4_models(true)) })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalModelsLoaded(w4_local("local"))))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  let t = page(m)
+  t.run_for(200.0)
+  let codex = msg("settings_providers_local_model_named", args=[("agent", "Codex")])
+  debug_assert(t.find(codex) is Some(_), "Codex's server among the profiles")
+  debug_assert(t.find(msg("settings_providers_profiles")) is Some(_), "under Profiles")
+  // (Add profile, then Local model: the form opens on Claude Code, the Agent without a server)
+  t.click(view::Role::Button, label=msg("settings_providers_add_profile"))
+  t.run_for(200.0)
+  debug_assert(t.find(msg("settings_providers_group_popular")) is Some(_), "the Add profile page")
+  t.click(view::Role::Button, label=msg("settings_providers_local_model"))
+  t.run_for(200.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::LocalModelConnect("claude"), "Claude Code, the one without a server")
+  debug_assert(t.find(msg("settings_providers_local_model_agent")) is Some(_) && t.find(msg("settings_providers_local_model_agent_hint")) is Some(_), "its Agent asked")
+  debug_assert(t.find(msg("settings_providers_local_model_replaces_local_title", args=[("agent", "Claude Code")])) is Some(_), "it replaces this computer's Claude Code sign-in")
+  t.dispose()
+}

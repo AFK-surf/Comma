@@ -1,5 +1,4 @@
-import { Button } from "@comma/ui/components/Button";
-import { XIcon } from "@comma/ui/components/icons";
+import { Button, CloseButton } from "@comma/ui/components/Button";
 import { InputField } from "@comma/ui/components/input";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
 import { confirmationBusy } from "./adminModel";
@@ -91,14 +90,11 @@ export function FreeRouterModelsView({ model }: { model: FreeRouterModelsModel }
                       key={name}
                       title={<code>{name}</code>}
                     >
-                      <Button
+                      <CloseButton
                         aria-label={messages.admin_remove_named({ name: entry.sku })}
-                        hierarchy="tertiary-gray"
-                        iconLeading={<XIcon />}
-                        iconOnly
                         isDisabled={busy}
                         onPress={() => run(model.removeModel(index))}
-                        size="sm"
+                        size="lg"
                       />
                     </AdminRow>
                   );

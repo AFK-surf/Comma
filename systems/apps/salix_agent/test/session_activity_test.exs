@@ -151,6 +151,29 @@ defmodule SalixAgent.SessionActivityTest do
     end
   end
 
+  test "project_session_activity atomically includes _conversation_sources from the committed session" do
+    sources = %{
+      "ptp1_worker" => %{"conversation_id" => "cnv1_task", "seq" => 2}
+    }
+
+    state = %SalixAgent.InternalSession.State{
+      agent_id: "agt1_test",
+      session_id: "ses1_sources",
+      status: "idle",
+      storage_format: 2,
+      conversation_sources: sources,
+      last_activity_at: 456
+    }
+
+    projected =
+      SalixAgent.InternalAgentRuntime.project_session_activity(
+        "agt1_test",
+        SalixAgent.InternalSession.open(state)
+      )
+
+    assert projected["_conversation_sources"] == sources
+  end
+
   defp internal(status, activity_status) do
     %{
       "runtime_kind" => "internal",

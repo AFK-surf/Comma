@@ -1,0 +1,678 @@
+// The Bluetooth setup of a Comma device (device_setup_flow.pion, device_setup.pion), as device-setup.test.ts and
+// device-setup-e2e.test.ts hold it: the flow's order (mint only after the chosen Wi-Fi joined, the record kept before
+// the write, confirmed only once online), late credentials revoked, the name's UTF-8 bound, the codecs, and the whole
+// setup through a mock Bluetooth host with no secret in the topic, a cancel's cleanup and an unsupported host.
+
+import "comma_protocol"
+import "json"
+
+fn ds_creds() -> DeviceCredentials {
+  DeviceCredentials::{ device_id: "dev1", connector_token: "salix_conn_test", connect_url: "wss://connect.test/v1/connect", voice_key_id: "key1", voice_key: "salix_vk_test", voice_server: "https://voice.test", voice_group: "group" }
+}
+
+fn ds_rep(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+fn ds_board() -> FoundDevice {
+  FoundDevice::{ id: "session-only", name: "Comma-6AD8", rssi: -50 }
+}
+
+fn ds_flow_at_wifi() -> SetupFlow {
+  let f = SetupFlow::new()
+  let _ = f.start()
+  let _ = f.handle(SetupEvent::Found(ds_board()))
+  let _ = f.handle(SetupEvent::Pick("session-only"))
+  let _ = f.handle(SetupEvent::Connected)
+  let _ = f.handle(SetupEvent::Paired("Comma-6AD8"))
+  let _ = f.handle(SetupEvent::Networks([WifiNetwork::{ ssid: "Home", rssi: -40, secure: true }]))
+  f
+}
+
+fn ds_kinds(fx : Array[SetupEffect]) -> String {
+  let out : Array[String] = []
+  for e in fx {
+    out.push(match e {
+      SetupEffect::JoinWifi(_, _) => "join"
+      SetupEffect::Arm(_, _) => "arm"
+      SetupEffect::Mint(_, _) => "mint"
+      SetupEffect::Remember(_, _, _) => "remember"
+      SetupEffect::Write(_, _) => "write"
+      SetupEffect::Watch(_) => "watch"
+      SetupEffect::Confirm(_) => "confirm"
+      SetupEffect::Revoke(_) => "revoke"
+      SetupEffect::StopScan => "stopScan"
+      SetupEffect::StopWatching => "stopWatching"
+      SetupEffect::Disconnect => "disconnect"
+      SetupEffect::RenameDevice(_, _) => "rename"
+      _ => "other"
+    })
+  }
+  out.join(",")
+}
+
+fn ds_status(state : String, ssid~ : String = "", error~ : String = "") -> SetupEvent {
+  SetupEvent::Status(DeviceStatus::{ state, ssid, error })
+}
+
+test "device setup: mints only after the chosen Wi-Fi joins, keeps the record before writing, confirms once online" {
+  let f = ds_flow_at_wifi()
+  debug_assert(ds_kinds(f.handle(SetupEvent::Join("Home", "1234567"))) == "", "a short password joins nothing")
+  debug_assert(ds_kinds(f.handle(SetupEvent::Join("Home", "12345678"))) == "join,arm", "joins")
+  debug_assert(ds_kinds(f.handle(ds_status("wifi_up", ssid="Old"))) == "", "another network's up is not ours")
+  debug_assert(ds_kinds(f.handle(ds_status("wifi_up", ssid="Home"))) == "mint", "minted only now")
+  debug_assert(ds_kinds(f.handle(SetupEvent::Minted(ds_creds(), 1))) == "remember", "kept before written")
+  debug_assert(ds_kinds(f.handle(SetupEvent::Remembered(1))) == "write,arm", "written")
+  debug_assert(ds_kinds(f.handle(ds_status("saved"))) == "watch,arm", "watched")
+  debug_assert(ds_kinds(f.handle(SetupEvent::Online)) == "confirm,stopWatching,disconnect,rename", "confirmed")
+  debug_assert(f.state == SetupState::Done("Comma-6AD8", "dev1", true), "done online")
+}
+
+test "device setup: a wrong password returns to Wi-Fi; late or retried credentials are revoked; a stale timer is ignored" {
+  let f = ds_flow_at_wifi()
+  let _ = f.handle(SetupEvent::Join("Home", "12345678"))
+  debug_assert(ds_kinds(f.handle(ds_status("wifi_failed", error="wrong_password"))) == "", "no mint")
+  match f.state {
+    SetupState::Wifi(_, _, _, _, failure) => debug_assert(failure == "wrong_password", "said")
+    _ => debug_assert(false, "back to Wi-Fi")
+  }
+  debug_assert(ds_kinds(f.handle(SetupEvent::Timeout(SetupTimer::Connect, 2))) == "", "a stale timer")
+  let _ = f.handle(SetupEvent::Join("Home", "12345678"))
+  let _ = f.handle(ds_status("wifi_up"))
+  let _ = f.handle(SetupEvent::Minted(ds_creds(), 1))
+  debug_assert(ds_kinds(f.handle(SetupEvent::Cancel)) == "stopScan,stopWatching,disconnect,revoke", "a cancel revokes")
+  debug_assert(ds_kinds(f.handle(SetupEvent::Minted(ds_creds(), 1))) == "revoke", "late credentials revoked")
+  // (an uncertain write is kept; a refused connector revokes)
+  let g = ds_flow_at_wifi()
+  let _ = g.handle(SetupEvent::Join("Home", "12345678"))
+  let _ = g.handle(ds_status("wifi_up"))
+  let _ = g.handle(SetupEvent::Minted(ds_creds(), 1))
+  let _ = g.handle(SetupEvent::Remembered(1))
+  debug_assert(ds_kinds(g.handle(SetupEvent::Lost)) == "watch,arm", "lost while saving: watched")
+  debug_assert(ds_kinds(g.handle(ds_status("connector_failed"))) == "stopScan,stopWatching,disconnect,revoke", "refused: revoked")
+}
+
+test "device setup: names are at most 63 UTF-8 bytes; codecs bound what is written" {
+  debug_assert(valid_device_name(ds_rep("a", 63)) && !valid_device_name(ds_rep("a", 64)) && !valid_device_name("   "), "63 ASCII bytes")
+  // (中 is 3 bytes: 21 fit, 22 do not)
+  debug_assert(valid_device_name(ds_rep("中", 21)) && !valid_device_name(ds_rep("中", 22)), "UTF-8 bytes, not characters")
+  let f = ds_flow_at_wifi()
+  let _ = f.handle(SetupEvent::Rename(ds_rep("中", 22)))
+  let _ = f.handle(SetupEvent::Rename("  Kitchen  "))
+  match f.state {
+    SetupState::Wifi(_, name, _, _, _) => debug_assert(name == "Kitchen", "trimmed, the long one refused: " + name)
+    _ => debug_assert(false, "wifi")
+  }
+  debug_assert(setup_advertisement([255, 255, 1, 1, 1, 0x6a, 0xd8]) == Some(("Comma-6AD8", false)) && setup_advertisement([1, 1, 1, 0x6a, 0xd8]) is None, "advertisement")
+  let p = WifiPages::new()
+  let home = "{\"ssid\":\"Home\",\"rssi\":-40,\"secure\":true}"
+  let parse = fn(s : String) { match json::parse(s) { Ok(v) => v; Err(_) => json::Json::Null } }
+  debug_assert(p.accept(parse("{\"page\":1,\"pages\":2,\"aps\":[" + home + "]}")) is None, "one page of two")
+  match p.accept(parse("{\"page\":0,\"pages\":2,\"aps\":[{\"ssid\":\"Home\",\"rssi\":-80,\"secure\":true}]}")) {
+    Some(Ok(ns)) => debug_assert(ns.length() == 1 && ns[0].rssi == -40, "the strongest kept")
+    _ => debug_assert(false, "complete")
+  }
+  debug_assert(p.accept(parse("{\"error\":\"busy\"}")) is Some(Err(_)), "failed")
+  debug_assert(credentials_json(ds_creds(), "wsp", "Kitchen") is Some(_) && credentials_json(ds_creds(), "wsp", ds_rep("中", 22)) is None, "the name bound")
+  let big = DeviceCredentials::{ ..ds_creds(), connector_token: "salix_conn_" + ds_rep("a", 145), voice_key: "salix_vk_" + ds_rep("b", 145) }
+  debug_assert(credentials_json(big, ds_rep("w", 90), "Kitchen") is None, "512 bytes at most")
+  debug_assert(device_voice_server("https://voice.test/v1/agent-groups/g1/voice") == Some(("https://voice.test", "g1")) && device_voice_server("https://voice.test/v1/x/g1/voice") is None, "voice server")
+  debug_assert(device_voice_server("https://voice.test/v1/agent-groups/g%201/voice?x=1#y") == Some(("https://voice.test", "g 1")), "its path alone, the Group decoded")
+  // (a password is counted in UTF-16 units: 8 emoji are 16, 4 are 8; é is one)
+  let secured = WifiNetwork::{ ssid: "Home", rssi: -40, secure: true }
+  debug_assert(valid_wifi_password(secured, ds_rep("😀", 4)) && !valid_wifi_password(secured, ds_rep("😀", 3) + "a") && valid_wifi_password(secured, ds_rep("é", 8)) && !valid_wifi_password(secured, ds_rep("😀", 32) + "a"), "UTF-16 units")
+  // (the device's info: a name of 63 UTF-16 units, a mac of 64 at most, optional fields strings where said)
+  let info = fn(s : String) { match json::parse(s) { Ok(v) => ds_info_name(v); Err(_) => "?" } }
+  debug_assert(info("{\"mac\":\"aa\",\"name\":\"" + ds_rep("中", 63) + "\",\"provisioned\":false}") != "" && info("{\"mac\":\"aa\",\"name\":\"" + ds_rep("中", 64) + "\",\"provisioned\":false}") == "", "63 units")
+  debug_assert(info("{\"mac\":\"" + ds_rep("a", 65) + "\",\"name\":\"n\",\"provisioned\":false}") == "" && info("{\"mac\":\"a\",\"name\":\"n\",\"model\":1,\"provisioned\":false}") == "", "mac bound, model a string")
+}
+
+// --- Through the core and a mock Bluetooth host ------------------------------------------------------------------
+
+let DS_SESSION : String = "{\"expires_at\":2000000000,\"session_id\":\"sess_ds\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"
+
+// (signed in with two workspaces, ws_1 current)
+fn ds_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_ds", "sess_ds", "u1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, DS_SESSION)
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"},{\"id\":\"ws_2\",\"group_id\":\"g_2\",\"name\":\"Two\",\"status\":\"ready\"}]}")
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, DS_SESSION)
+  h
+}
+
+// (the oldest unanswered Bluetooth call of `op`, answered)
+fn ds_answer(h : FakeHost, done : Array[Int], op : String, r : Result[String, String]) -> String {
+  for c in h.ble_calls {
+    if c.1 == op && !done.contains(c.0) {
+      done.push(c.0)
+      h.device_setup_answer(c.0, r)
+      return c.2
+    }
+  }
+  debug_assert(false, "no call " + op)
+  ""
+}
+
+fn ds_waiting(h : FakeHost, done : Array[Int], op : String) -> Int {
+  let mut n = 0
+  for c in h.ble_calls {
+    if c.1 == op && !done.contains(c.0) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn ds_event(h : FakeHost, done : Array[Int], ev : String) -> Unit {
+  let _ = ds_answer(h, done, "next", Ok(ev))
+}
+
+fn ds_called(h : FakeHost, p : ((Int, String, String)) -> Bool) -> Bool {
+  for c in h.ble_calls {
+    if p(c) {
+      return true
+    }
+  }
+  false
+}
+
+fn ds_value(ch : String, v : String) -> String {
+  comma_protocol::encode(comma_protocol::jobj([("type", comma_protocol::jstr("value")), ("characteristic", comma_protocol::jstr(ch)), ("value", comma_protocol::jstr(v))]))
+}
+
+fn ds_step(h : FakeHost) -> SetupState {
+  h.core.device_setup().state
+}
+
+fn ds_cmd(h : FakeHost, c : DeviceSetupCmd) -> Unit {
+  h.cmd(CoreCmd::DeviceSetup(c))
+}
+
+// (the setup's Wi-Fi joining, then up: it mints, through the core's own step)
+fn ds_minting(h : FakeHost, done : Array[Int]) -> Unit {
+  let _ = ds_answer(h, done, "start", Ok("null"))
+  h.core.dsetup.flow.state = SetupState::Setup(ds_board(), "Kitchen", "Home", None, "joining")
+  ds_event(h, done, ds_value(GATT_STATUS, "{\"state\":\"wifi_up\",\"ssid\":\"Home\"}"))
+}
+
+fn ds_token(device : String) -> String {
+  "{\"token\":\"salix_conn_" + device + "\",\"server\":\"https://s\",\"device_id\":\"" + device + "\",\"connect_url\":\"wss://c/" + device + "\"}"
+}
+
+fn ds_key(id : String) -> String {
+  "{\"key_id\":\"" + id + "\",\"name\":\"n\",\"prefix\":\"p\",\"key\":\"salix_vk_" + id + "\",\"sessions_url\":\"wss://v\",\"readiness_url\":\"https://voice.test/v1/agent-groups/g/voice\"}"
+}
+
+test "device setup e2e: the whole setup through the host, kept before written, confirmed for its own workspace, its reader ended" {
+  let h = ds_host()
+  let done : Array[Int] = []
+  ds_cmd(h, DeviceSetupCmd::Start(""))
+  debug_assert(h.ble_calls.length() == 0 && ds_step(h) == SetupState::Failed("bluetooth"), "unsupported: said, nothing asked")
+  ds_cmd(h, DeviceSetupCmd::Supported(true))
+  ds_cmd(h, DeviceSetupCmd::Start(""))
+  let start = ds_answer(h, done, "start", Ok("null"))
+  debug_assert(start.contains("\"workspace\":\"ws_1\"") && start.contains("\"account\":\"u1\""), "scoped: " + start)
+  ds_event(h, done, "{\"type\":\"state\",\"state\":\"on\"}")
+  ds_event(h, done, "{\"type\":\"found\",\"peripheral\":\"p1\",\"name\":\"\",\"rssi\":-50,\"manufacturer\":[255,255,1,1,1,106,216]}")
+  debug_assert(h.core.device_setup().bluetooth == "on" && ds_step(h) == SetupState::Scanning([FoundDevice::{ id: "p1", name: "Comma-6AD8", rssi: -50 }], false), "found")
+  ds_cmd(h, DeviceSetupCmd::Pick("p1"))
+  let _ = ds_answer(h, done, "stopScan", Ok("null"))
+  debug_assert(ds_answer(h, done, "connect", Ok("null")).contains("\"peripheral\":\"p1\""), "connects the one picked")
+  let _ = ds_answer(h, done, "read", Ok(comma_protocol::encode(comma_protocol::jstr("{\"mac\":\"aa\",\"name\":\"Comma-6AD8\",\"provisioned\":false}"))))
+  let _ = ds_answer(h, done, "notify", Ok("null"))
+  let _ = ds_answer(h, done, "notify", Ok("null"))
+  debug_assert(ds_answer(h, done, "write", Ok("null")).contains(GATT_WIFI_SCAN), "Wi-Fi scanned")
+  ds_event(h, done, ds_value(GATT_WIFI_SCAN, "{\"page\":0,\"pages\":1,\"aps\":[{\"ssid\":\"Home\",\"rssi\":-40,\"secure\":true}]}"))
+  ds_cmd(h, DeviceSetupCmd::Rename("Kitchen"))
+  ds_cmd(h, DeviceSetupCmd::Join("Home", "12345678"))
+  debug_assert(ds_answer(h, done, "write", Ok("null")).contains(GATT_WIFI_CREDENTIALS), "the Wi-Fi written")
+  debug_assert(!h.has_request("POST", "/v1/comma/workspaces/ws_1/connector-token"), "nothing minted before the network is up")
+  ds_event(h, done, ds_value(GATT_STATUS, "{\"state\":\"wifi_up\",\"ssid\":\"Home\"}"))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/connector-token", 200, ds_token("dev1")), "token")
+  debug_assert((match h.find("POST", "/v1/comma/workspaces/ws_1/voice-api-keys") { Some(r) => r.req.body.unwrap_or(""); None => "" }).contains("Kitchen (dev1)"), "the key named after the device")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/voice-api-keys", 200, ds_key("k1")), "key")
+  debug_assert(!ds_called(h, fn(c : (Int, String, String)) { c.1 == "write" && c.2.contains(GATT_CREDENTIALS) }), "not written before kept")
+  debug_assert(ds_answer(h, done, "put", Ok("null")).contains("\"confirmed\":false"), "kept unconfirmed")
+  let written = ds_answer(h, done, "write", Ok("null"))
+  debug_assert(written.contains(GATT_CREDENTIALS) && written.contains("salix_conn_dev1") && written.contains("ws_1"), "the device's credentials")
+  ds_event(h, done, ds_value(GATT_STATUS, "{\"state\":\"saved\"}"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev1", 200, "{\"device_id\":\"dev1\",\"name\":\"Kitchen\",\"status\":\"disconnected\",\"allows_operations\":true}"), "not yet")
+  h.advance(2000L)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev1", 200, "{\"device_id\":\"dev1\",\"name\":\"Kitchen\",\"status\":\"connected\",\"allows_operations\":true}"), "online")
+  debug_assert(ds_step(h) == SetupState::Done("Kitchen", "dev1", true), "done")
+  // (its reader ended with the link: the event it waited on comes to nothing, and none is asked again)
+  let _ = ds_answer(h, done, "next", Err("Setup session ended"))
+  debug_assert(ds_waiting(h, done, "next") == 0 && ds_step(h) == SetupState::Done("Kitchen", "dev1", true), "no reader after the end")
+  // (another workspace before the record is read: it is confirmed in its own)
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(ds_answer(h, done, "records", Ok("[{\"deviceId\":\"dev1\",\"connectorToken\":\"salix_conn_dev1\",\"voiceKeyId\":\"k1\",\"name\":\"Kitchen\",\"createdAt\":1,\"confirmed\":false}]")).contains("\"workspace\":\"ws_1\""), "read in ws_1")
+  let back = ds_answer(h, done, "put", Ok("null"))
+  debug_assert(back.contains("\"confirmed\":true") && back.contains("\"workspace\":\"ws_1\"") && back.contains("salix_conn_dev1"), "confirmed in ws_1: " + back)
+  debug_assert(ds_called(h, fn(c : (Int, String, String)) { c.1 == "disconnect" }), "disconnected")
+  debug_assert(h.has_request("PUT", "/v1/comma/workspaces/ws_1/devices/dev1"), "renamed")
+}
+
+test "device setup e2e: a record read once its account signed out is not written back; another device's is not either" {
+  for case in [0, 1] {
+    let h = ds_host()
+    let done : Array[Int] = []
+    ds_cmd(h, DeviceSetupCmd::Supported(true))
+    ds_cmd(h, DeviceSetupCmd::Start(""))
+    let _ = ds_answer(h, done, "start", Ok("null"))
+    // (online with its credentials kept: confirmed)
+    h.core.dsetup.flow.state = SetupState::Setup(ds_board(), "Kitchen", "Home", None, "joining")
+    ds_event(h, done, ds_value(GATT_STATUS, "{\"state\":\"wifi_up\"}"))
+    debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/connector-token", 200, ds_token("dev1")) && h.respond("POST", "/v1/comma/workspaces/ws_1/voice-api-keys", 200, ds_key("k1")), "minted")
+    let _ = ds_answer(h, done, "put", Ok("null"))
+    let _ = ds_answer(h, done, "write", Ok("null"))
+    ds_event(h, done, ds_value(GATT_STATUS, "{\"state\":\"saved\"}"))
+    debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev1", 200, "{\"device_id\":\"dev1\",\"name\":\"Kitchen\",\"status\":\"connected\",\"allows_operations\":true}"), "online")
+    let puts = ds_waiting(h, done, "put")
+    if case == 0 {
+      h.cmd(CoreCmd::SignOut)
+      let _ = ds_answer(h, done, "records", Ok("[{\"deviceId\":\"dev1\",\"connectorToken\":\"t\",\"voiceKeyId\":\"k1\",\"name\":\"Kitchen\",\"createdAt\":1,\"confirmed\":false}]"))
+    } else {
+      let _ = ds_answer(h, done, "records", Ok("[{\"deviceId\":\"dev2\",\"connectorToken\":\"t\",\"voiceKeyId\":\"k1\",\"name\":\"Kitchen\",\"createdAt\":1,\"confirmed\":false}]"))
+    }
+    debug_assert(ds_waiting(h, done, "put") == puts, "nothing written back: " + case.to_string())
+  }
+}
+
+test "device setup e2e: a lost link fails the pairing, the reader stops; Retry scans again and hears what is found" {
+  let h = ds_host()
+  let done : Array[Int] = []
+  ds_cmd(h, DeviceSetupCmd::Supported(true))
+  ds_cmd(h, DeviceSetupCmd::Start(""))
+  let _ = ds_answer(h, done, "start", Ok("null"))
+  ds_event(h, done, "{\"type\":\"found\",\"peripheral\":\"p1\",\"name\":\"Comma-0001\",\"rssi\":-60}")
+  ds_cmd(h, DeviceSetupCmd::Pick("p1"))
+  let _ = ds_answer(h, done, "connect", Ok("null"))
+  // (connected: its info is asked, and the link drops before the answer)
+  debug_assert(ds_waiting(h, done, "read") == 1, "info asked")
+  ds_event(h, done, "{\"type\":\"lost\"}")
+  debug_assert(ds_step(h) == SetupState::Failed("pairing_failed"), "lost while pairing")
+  debug_assert(ds_called(h, fn(c : (Int, String, String)) { c.1 == "disconnect" }) && ds_waiting(h, done, "next") == 0, "disconnected, no reader")
+  ds_cmd(h, DeviceSetupCmd::Retry)
+  let _ = ds_answer(h, done, "start", Ok("null"))
+  ds_event(h, done, "{\"type\":\"found\",\"peripheral\":\"p2\",\"name\":\"Comma-0002\",\"rssi\":-55}")
+  debug_assert(ds_step(h) == SetupState::Scanning([FoundDevice::{ id: "p2", name: "Comma-0002", rssi: -55 }], false), "the second round hears it")
+  // (the first round's info comes late: passed over, nothing asked after it)
+  let notifies = ds_waiting(h, done, "notify")
+  let _ = ds_answer(h, done, "read", Ok(comma_protocol::encode(comma_protocol::jstr("{\"mac\":\"aa\",\"name\":\"Comma-0001\",\"provisioned\":false}"))))
+  debug_assert(ds_step(h) == SetupState::Scanning([FoundDevice::{ id: "p2", name: "Comma-0002", rssi: -55 }], false) && ds_waiting(h, done, "notify") == notifies && ds_waiting(h, done, "next") == 1, "the stale answer ignored; one reader")
+}
+
+test "device setup e2e: a cancel after minting marks the record first, then revokes both; the record goes only once both went" {
+  for key_status in [404, 500] {
+    let h = ds_host()
+    let done : Array[Int] = []
+    ds_cmd(h, DeviceSetupCmd::Supported(true))
+    ds_cmd(h, DeviceSetupCmd::Start(""))
+    ds_minting(h, done)
+    debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/connector-token", 200, ds_token("dev9")) && h.respond("POST", "/v1/comma/workspaces/ws_1/voice-api-keys", 200, ds_key("k9")), "minted")
+    // (its record being kept: the cancel's revocation waits for it)
+    ds_cmd(h, DeviceSetupCmd::Cancel)
+    debug_assert(ds_step(h) == SetupState::Cancelled && ds_waiting(h, done, "put") == 1, "one record job at a time")
+    let _ = ds_answer(h, done, "put", Ok("null"))
+    debug_assert(ds_waiting(h, done, "put") == 1 && !h.has_request("DELETE", "/v1/comma/workspaces/ws_1/"), "the mark asked; nothing deleted before it is written")
+    debug_assert(ds_answer(h, done, "put", Ok("null")).contains("\"revoking\":true"), "marked revoking")
+    // (the key's answer first, the token's after)
+    debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/voice-api-keys/k9", key_status, "{\"error\":{\"code\":\"x\",\"message\":\"x\"}}"), "the key")
+    debug_assert(!ds_called(h, fn(c : (Int, String, String)) { c.1 == "remove" }), "waits for both")
+    debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/connector-token", 200, "{}"), "the token")
+    let removed = ds_called(h, fn(c : (Int, String, String)) { c.1 == "remove" && c.2.contains("dev9") })
+    debug_assert(removed == (key_status == 404), "a key already gone is no failure; a refused one keeps the record: " + key_status.to_string())
+  }
+}
+
+test "device setup e2e: an ended setup's mint never fails the next one, and its late credentials go in its own workspace" {
+  let h = ds_host()
+  let done : Array[Int] = []
+  ds_cmd(h, DeviceSetupCmd::Supported(true))
+  // (A in ws_1 mints; B starts in ws_2 at the same attempt; A's token fails late)
+  ds_cmd(h, DeviceSetupCmd::Start(""))
+  ds_minting(h, done)
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  ds_cmd(h, DeviceSetupCmd::Start(""))
+  // (A's reader ends with its session, as the host's does)
+  let _ = ds_answer(h, done, "next", Err("Setup session ended"))
+  ds_minting(h, done)
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/connector-token", 500, "{\"error\":{\"code\":\"internal\",\"message\":\"x\"}}"), "A's token fails")
+  debug_assert(ds_step(h) == SetupState::Setup(ds_board(), "Kitchen", "Home", None, "minting"), "B goes on")
+  // (B's token comes, its key is asked in ws_2; C starts in ws_1; B's key comes late)
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_2/connector-token", 200, ds_token("devb")), "B's token")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  ds_cmd(h, DeviceSetupCmd::Start(""))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_2/voice-api-keys", 200, ds_key("kb")), "B's key")
+  debug_assert(ds_step(h) == SetupState::Scanning([], false), "C goes on")
+  let mark = ds_answer(h, done, "put", Ok("null"))
+  debug_assert(mark.contains("\"revoking\":true") && mark.contains("\"workspace\":\"ws_2\""), "B's record marked in ws_2")
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_2/connector-token", 200, "{}") && h.respond("DELETE", "/v1/comma/workspaces/ws_2/voice-api-keys/kb", 200, "{}"), "revoked in ws_2")
+  debug_assert(!h.has_request("DELETE", "/v1/comma/workspaces/ws_1/"), "nothing revoked in ws_1")
+  debug_assert(ds_called(h, fn(c : (Int, String, String)) { c.1 == "remove" && c.2.contains("devb") && c.2.contains("\"workspace\":\"ws_2\"") }), "B's record removed in ws_2")
+}
+
+test "device setup e2e: a start with no workspace yet fails, said, nothing sent; Retry starts it once there is one" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_ds", "sess_ds", "u1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, DS_SESSION)
+  ds_cmd(h, DeviceSetupCmd::Start(""))
+  debug_assert(ds_step(h) == SetupState::Failed("bluetooth") && h.ble_calls.length() == 0, "no Bluetooth setup: failed, nothing asked")
+  ds_cmd(h, DeviceSetupCmd::Supported(true))
+  ds_cmd(h, DeviceSetupCmd::Retry)
+  debug_assert(ds_step(h) == SetupState::Failed("network") && h.ble_calls.length() == 0, "no workspace yet: failed, nothing to stop")
+  // (the workspaces read now, on the same host)
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"}]}")
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, DS_SESSION)
+  ds_cmd(h, DeviceSetupCmd::Retry)
+  debug_assert(h.ble_calls.length() == 1 && h.ble_calls[0].1 == "start" && h.ble_calls[0].2.contains("\"workspace\":\"ws_1\""), "started, nothing stopped first")
+  debug_assert(ds_step(h) == SetupState::Scanning([], false), "scanning")
+}
+
+test "device setup e2e: a sign-out stops the host's scan and link, scanning or connected" {
+  for connected in [false, true] {
+    let h = ds_host()
+    let done : Array[Int] = []
+    ds_cmd(h, DeviceSetupCmd::Supported(true))
+    ds_cmd(h, DeviceSetupCmd::Start(""))
+    let _ = ds_answer(h, done, "start", Ok("null"))
+    if connected {
+      ds_event(h, done, "{\"type\":\"found\",\"peripheral\":\"p1\",\"name\":\"Comma-0001\",\"rssi\":-60}")
+      ds_cmd(h, DeviceSetupCmd::Pick("p1"))
+      let _ = ds_answer(h, done, "connect", Ok("null"))
+    }
+    let before = h.ble_calls.length()
+    h.cmd(CoreCmd::SignOut)
+    let after : Array[String] = []
+    for i in before..<h.ble_calls.length() {
+      after.push(h.ble_calls[i].1)
+    }
+    debug_assert(ds_step(h) == SetupState::Cancelled && after.contains("stopScan") && after.contains("disconnect"), "stopped and disconnected: " + after.join(","))
+  }
+}
+
+test "device setup e2e: a revocation whose account signed out or changed deletes nothing, keeps its mark, and lets the next job go" {
+  for case in ["signed out", "another account"] {
+    let h = ds_host()
+    let done : Array[Int] = []
+    ds_cmd(h, DeviceSetupCmd::Supported(true))
+    ds_cmd(h, DeviceSetupCmd::Start(""))
+    ds_minting(h, done)
+    debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/connector-token", 200, ds_token("dev9")) && h.respond("POST", "/v1/comma/workspaces/ws_1/voice-api-keys", 200, ds_key("k9")), "minted")
+    if case == "another account" {
+      // (the setup minted as u0; u1 is signed in when its revocation runs: the session is open, under another account)
+      h.core.dsetup.owner = DsOwner::{ ..h.core.dsetup.owner, account: "u0" }
+    }
+    // (kept, then cancelled: the revocation waits behind the record's write)
+    ds_cmd(h, DeviceSetupCmd::Cancel)
+    if case == "signed out" {
+      h.cmd(CoreCmd::SignOut)
+    }
+    let _ = ds_answer(h, done, "put", Ok("null"))
+    debug_assert(ds_answer(h, done, "put", Ok("null")).contains("\"revoking\":true"), "marked: " + case)
+    debug_assert(!h.has_request("DELETE", "/v1/comma/workspaces/"), "nothing deleted: " + case)
+    debug_assert(!ds_called(h, fn(c : (Int, String, String)) { c.1 == "remove" }), "the mark kept: " + case)
+    debug_assert(h.core.dsetup.job is None && h.core.dsetup.jobs.length() == 0, "the queue went on: " + case)
+  }
+}
+
+// --- Reconcile and remove (controller.ts `reconcile`, `deviceSetup.remove`) ---------------------------------------
+
+let DS_WS1 : String = "/v1/comma/workspaces/ws_1"
+
+fn ds_kept_row(device : String, created : Int64, revoking~ : Bool = false) -> String {
+  "{\"deviceId\":\"" + device + "\",\"connectorToken\":\"salix_conn_" + device + "\",\"voiceKeyId\":\"k_" + device + "\",\"name\":\"" + device + "\",\"createdAt\":" + created.to_string() + ",\"confirmed\":false" + (if revoking { ",\"revoking\":true" } else { "" }) + "}"
+}
+
+fn ds_page_cmd(h : FakeHost, c : DevicesCmd) -> Unit {
+  h.cmd(CoreCmd::Extra(ExtraCmd::Devices(c)))
+}
+
+// (Settings › Devices' first page answered, with these rows)
+fn ds_page_read(h : FakeHost, ws~ : String = DS_WS1, rows~ : String = "") -> Unit {
+  debug_assert(h.respond("GET", ws + "/devices?limit=20", 200, "{\"devices\":[" + rows + "],\"cloud_vm\":null,\"next_cursor\":null}"), "the first page")
+}
+
+// (the oldest unanswered call of `op` whose input says `has`, answered)
+fn ds_answer_with(h : FakeHost, done : Array[Int], op : String, has : String, r : Result[String, String]) -> String {
+  for c in h.ble_calls {
+    if c.1 == op && c.2.contains(has) && !done.contains(c.0) {
+      done.push(c.0)
+      h.device_setup_answer(c.0, r)
+      return c.2
+    }
+  }
+  debug_assert(false, "no call " + op + " with " + has)
+  ""
+}
+
+test "device setup reconcile: the first page's read settles the pending records one at a time: marked revoked, online confirmed, stale revoked" {
+  let h = ds_host()
+  let done : Array[Int] = []
+  // (no Bluetooth setup here: nothing kept to settle, nothing asked)
+  ds_page_cmd(h, DevicesCmd::Open(""))
+  ds_page_read(h)
+  debug_assert(h.ble_calls.length() == 0, "unsupported: no records read")
+  ds_cmd(h, DeviceSetupCmd::Supported(true))
+  ds_page_cmd(h, DevicesCmd::Refresh)
+  ds_page_read(h)
+  // (a pass under way is not started again by the next read)
+  ds_page_cmd(h, DevicesCmd::Refresh)
+  ds_page_read(h)
+  debug_assert(ds_waiting(h, done, "records") == 1, "one pass")
+  let now = h.core.now
+  let page = "[" + ds_kept_row("devA", now, revoking=true) + "," + ds_kept_row("devB", now) + "," + ds_kept_row("devC", now - DS_RECON_STALE_MS - 1L) + "," + ds_kept_row("devD", now - 1000L) + "]"
+  let asked = ds_answer(h, done, "records", Ok(page))
+  debug_assert(asked.contains("\"pending\":true") && asked.contains("\"limit\":20") && asked.contains("\"account\":\"u1\"") && asked.contains("\"workspace\":\"ws_1\""), "a page of the account's pending in ws_1: " + asked)
+  // (the marked one revoked at once, its record read again first; the next read on the server, the one after it not yet)
+  debug_assert(ds_waiting(h, done, "put") == 0 && ds_called(h, fn(c : (Int, String, String)) { c.1 == "records" && c.2.contains("\"deviceId\":\"devA\"") }) && h.has_request("GET", DS_WS1 + "/devices/devB") && !h.has_request("GET", DS_WS1 + "/devices/devC"), "one at a time")
+  debug_assert(h.respond("GET", DS_WS1 + "/devices/devB", 200, "{\"device_id\":\"devB\",\"name\":\"B\",\"status\":\"disconnected\",\"allows_operations\":false,\"system_info\":{\"client_source\":\"t-circle\"}}"), "B reported itself")
+  debug_assert(h.respond("GET", DS_WS1 + "/devices/devC", 404, "{\"error\":{\"code\":\"not_found\",\"message\":\"x\"}}"), "C absent")
+  debug_assert(h.respond("GET", DS_WS1 + "/devices/devD", 200, "{\"device_id\":\"devD\",\"name\":\"D\",\"status\":\"disconnected\",\"allows_operations\":false}"), "D not yet")
+  debug_assert(!h.has_request("GET", DS_WS1 + "/devices/dev") && h.core.dsetup.recons.length() == 0, "the pass ended")
+  // (A: read again, marked, its token and key deleted, its record removed)
+  let _ = ds_answer_with(h, done, "records", "\"deviceId\":\"devA\"", Ok("[" + ds_kept_row("devA", now, revoking=true) + "]"))
+  debug_assert(ds_answer(h, done, "put", Ok("null")).contains("\"revoking\":true"), "A marked")
+  debug_assert(h.respond("DELETE", DS_WS1 + "/connector-token", 200, "{}") && h.respond("DELETE", DS_WS1 + "/voice-api-keys/k_devA", 200, "{}"), "A revoked")
+  debug_assert(ds_answer(h, done, "remove", Ok("null")).contains("devA"), "A's record removed")
+  // (B read again when its turn comes, then confirmed as it was kept)
+  let _ = ds_answer_with(h, done, "records", "\"deviceId\":\"devB\"", Ok("[" + ds_kept_row("devB", now) + "]"))
+  let b = ds_answer(h, done, "put", Ok("null"))
+  debug_assert(b.contains("devB") && b.contains("\"confirmed\":true") && b.contains("salix_conn_devB") && !b.contains("revoking"), "B confirmed: " + b)
+  // (C read again, revoked)
+  let _ = ds_answer_with(h, done, "records", "\"deviceId\":\"devC\"", Ok("[" + ds_kept_row("devC", now - DS_RECON_STALE_MS - 1L) + "]"))
+  debug_assert(ds_answer(h, done, "put", Ok("null")).contains("devC"), "C marked")
+  debug_assert(h.respond("DELETE", DS_WS1 + "/connector-token", 200, "{}") && h.respond("DELETE", DS_WS1 + "/voice-api-keys/k_devC", 200, "{}"), "C revoked")
+  debug_assert(ds_answer(h, done, "remove", Ok("null")).contains("devC"), "C's record removed")
+  debug_assert(!ds_called(h, fn(c : (Int, String, String)) { c.2.contains("devD") && (c.1 == "put" || c.1 == "remove") }), "D left pending")
+  // (the pass over: the next first page reads a page again)
+  ds_page_cmd(h, DevicesCmd::Refresh)
+  debug_assert(ds_waiting(h, done, "records") == 1, "a new pass")
+}
+
+test "device setup reconcile: a page out of shape or a server failure ends the pass; a setup under way in the workspace is passed over" {
+  let h = ds_host()
+  let done : Array[Int] = []
+  ds_cmd(h, DeviceSetupCmd::Supported(true))
+  ds_page_cmd(h, DevicesCmd::Open(""))
+  ds_page_read(h)
+  let _ = ds_answer(h, done, "records", Ok("[{\"deviceId\":\"devB\"}]"))
+  debug_assert(!h.has_request("GET", DS_WS1 + "/devices/devB") && h.core.dsetup.recons.length() == 0, "out of shape: ended")
+  ds_page_cmd(h, DevicesCmd::Refresh)
+  ds_page_read(h)
+  let now = h.core.now
+  let _ = ds_answer(h, done, "records", Ok("[" + ds_kept_row("devB", now - DS_RECON_STALE_MS - 1L) + "," + ds_kept_row("devC", now - DS_RECON_STALE_MS - 1L) + "]"))
+  debug_assert(h.respond("GET", DS_WS1 + "/devices/devB", 500, "{\"error\":{\"code\":\"internal\",\"message\":\"x\"}}"), "B failed")
+  debug_assert(!h.has_request("GET", DS_WS1 + "/devices/devC") && ds_waiting(h, done, "put") == 0 && h.core.dsetup.recons.length() == 0, "the pass ended, nothing revoked")
+  // (a setup saving in ws_1: its own pending record is not judged)
+  ds_cmd(h, DeviceSetupCmd::Start(""))
+  let _ = ds_answer(h, done, "start", Ok("null"))
+  h.core.dsetup.flow.state = SetupState::Setup(ds_board(), "Kitchen", "Home", None, "saving")
+  ds_page_cmd(h, DevicesCmd::Refresh)
+  ds_page_read(h)
+  let _ = ds_answer(h, done, "records", Ok("[" + ds_kept_row("devK", now - DS_RECON_STALE_MS - 1L) + "]"))
+  debug_assert(!h.has_request("GET", DS_WS1 + "/devices/devK") && ds_waiting(h, done, "put") == 0 && h.core.dsetup.recons.length() == 0, "passed over")
+}
+
+test "device setup reconcile: each account and workspace its own pass; a sign-out ends them and settles nothing" {
+  let h = ds_host()
+  let done : Array[Int] = []
+  ds_cmd(h, DeviceSetupCmd::Supported(true))
+  ds_page_cmd(h, DevicesCmd::Open(""))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  ds_page_cmd(h, DevicesCmd::Open(""))
+  let ws2 = ds_called(h, fn(c : (Int, String, String)) { c.1 == "records" && c.2.contains("\"workspace\":\"ws_2\"") && c.2.contains("\"account\":\"u1\"") })
+  debug_assert(ws2 && ds_waiting(h, done, "records") == 2, "ws_2's own pass beside ws_1's")
+  h.cmd(CoreCmd::SignOut)
+  let now = h.core.now
+  let _ = ds_answer_with(h, done, "records", "ws_1", Ok("[" + ds_kept_row("devA", now, revoking=true) + "]"))
+  let _ = ds_answer_with(h, done, "records", "ws_2", Ok("[" + ds_kept_row("devZ", now - DS_RECON_STALE_MS - 1L) + "]"))
+  debug_assert(ds_waiting(h, done, "put") == 0 && !h.has_request("GET", "/v1/comma/workspaces/ws_2/devices/") && !h.has_request("GET", DS_WS1 + "/devices/") && !h.has_request("DELETE", "/v1/comma/workspaces/"), "signed out: nothing settled")
+}
+
+let DS_DOT : String = "{\"device_id\":\"dot-5\",\"name\":\"Desk dot\",\"status\":\"connected\",\"allows_operations\":false,\"access\":\"read\",\"system_info\":{\"client_source\":\"t-circle\"}}"
+
+// (Settings › Devices shown with dot-5, a Comma device, and pc-3; the first pass found nothing)
+fn ds_devices_page(h : FakeHost, done : Array[Int]) -> Unit {
+  ds_cmd(h, DeviceSetupCmd::Supported(true))
+  ds_page_cmd(h, DevicesCmd::Open(""))
+  ds_page_read(h, rows=DS_DOT + ",{\"device_id\":\"pc-3\",\"name\":\"Desk\",\"status\":\"connected\",\"allows_operations\":false,\"access\":\"read\"}")
+  let _ = ds_answer(h, done, "records", Ok("[]"))
+}
+
+test "device setup remove: a Comma device's kept credentials revoked and its record removed before the server is asked, then the device" {
+  let h = ds_host()
+  let done : Array[Int] = []
+  ds_devices_page(h, done)
+  // (another computer: nothing kept is asked for)
+  ds_page_cmd(h, DevicesCmd::Remove("pc-3", false))
+  debug_assert(!ds_called(h, fn(c : (Int, String, String)) { c.2.contains("pc-3") }), "not a Comma device")
+  debug_assert(h.respond("DELETE", DS_WS1 + "/devices/pc-3", 200, "{\"removed\":true}"), "removed")
+  ds_page_cmd(h, DevicesCmd::Remove("dot-5", true))
+  debug_assert(!h.has_request("GET", DS_WS1 + "/voice-api-keys") && !h.has_request("DELETE", DS_WS1 + "/devices/dot-5"), "nothing asked of the server before its record is read")
+  // (kept confirmed: marked pending and revoking first, so a later pass finds it if this one stops)
+  let read = ds_answer_with(h, done, "records", "\"deviceId\":\"dot-5\"", Ok("[" + ds_kept_row("dot-5", h.core.now).replace("\"confirmed\":false", "\"confirmed\":true") + "]"))
+  debug_assert(read.contains("\"workspace\":\"ws_1\"") && read.contains("\"account\":\"u1\""), "its record read in ws_1: " + read)
+  let mark = ds_answer(h, done, "put", Ok("null"))
+  debug_assert(mark.contains("\"revoking\":true") && mark.contains("\"confirmed\":false"), "marked: " + mark)
+  let token = match h.find("DELETE", DS_WS1 + "/connector-token") { Some(r) => r.req.body.unwrap_or(""); None => "" }
+  debug_assert(token.contains("salix_conn_dot-5"), "its own token revoked: " + token)
+  debug_assert(h.respond("DELETE", DS_WS1 + "/connector-token", 200, "{}") && h.respond("DELETE", DS_WS1 + "/voice-api-keys/k_dot-5", 200, "{}"), "revoked")
+  debug_assert(!h.has_request("GET", DS_WS1 + "/voice-api-keys"), "the record removed before the device")
+  debug_assert(ds_answer(h, done, "remove", Ok("null")).contains("dot-5"), "its record removed")
+  // (then the Settings removal as it was: its listed keys, then the device)
+  debug_assert(h.respond("GET", DS_WS1 + "/voice-api-keys", 200, "{\"data\":[{\"key_id\":\"vk_1\",\"name\":\"Desk dot (dot-5)\",\"prefix\":\"cvk_\",\"status\":\"active\"}]}"), "keys")
+  debug_assert(h.respond("DELETE", DS_WS1 + "/voice-api-keys/vk_1", 200, "{}") && h.respond("DELETE", DS_WS1 + "/devices/dot-5", 200, "{\"removed\":true}"), "removed")
+  debug_assert(h.core.settings_devices().manage_done == 2 && h.core.settings_devices().manage_error == "", "done")
+}
+
+test "device setup remove: a store that cannot be read, a mark not written or a token refused fails the removal; none kept goes on" {
+  for case in ["unreadable", "mark", "token", "none"] {
+    let h = ds_host()
+    let done : Array[Int] = []
+    ds_devices_page(h, done)
+    ds_page_cmd(h, DevicesCmd::Remove("dot-5", true))
+    let row = "[" + ds_kept_row("dot-5", h.core.now) + "]"
+    let _ = ds_answer_with(h, done, "records", "\"deviceId\":\"dot-5\"", if case == "unreadable" { Err("Paired devices are unreadable") } else if case == "none" { Ok("[]") } else { Ok(row) })
+    if case == "mark" {
+      let _ = ds_answer(h, done, "put", Err("Keychain write failed"))
+    }
+    if case == "token" {
+      let _ = ds_answer(h, done, "put", Ok("null"))
+      debug_assert(h.respond("DELETE", DS_WS1 + "/connector-token", 404, "{\"error\":{\"code\":\"not_found\",\"message\":\"x\"}}") && h.respond("DELETE", DS_WS1 + "/voice-api-keys/k_dot-5", 200, "{}"), "a token 404 is a failure")
+      debug_assert(!ds_called(h, fn(c : (Int, String, String)) { c.1 == "remove" }), "the mark kept")
+    }
+    let v = h.core.settings_devices()
+    if case == "none" {
+      debug_assert(h.has_request("GET", DS_WS1 + "/voice-api-keys") && v.manage_busy == "dot-5", "none kept: the removal goes on")
+    } else {
+      debug_assert(!h.has_request("GET", DS_WS1 + "/voice-api-keys") && !h.has_request("DELETE", DS_WS1 + "/devices/dot-5") && v.manage_busy == "" && v.manage_error == "failed", "failed, the device left: " + case)
+    }
+  }
+}
+
+test "device setup reconcile: a removal while a pass reads the device: its late answer writes nothing back; a pass adds no job beside one" {
+  let h = ds_host()
+  let done : Array[Int] = []
+  ds_devices_page(h, done)
+  ds_page_cmd(h, DevicesCmd::Refresh)
+  ds_page_read(h, rows=DS_DOT)
+  let _ = ds_answer(h, done, "records", Ok("[" + ds_kept_row("dot-5", h.core.now) + "]"))
+  debug_assert(h.has_request("GET", DS_WS1 + "/devices/dot-5"), "the pass reads it")
+  // (removed meanwhile: its record revoked and removed)
+  ds_page_cmd(h, DevicesCmd::Remove("dot-5", true))
+  let _ = ds_answer_with(h, done, "records", "\"deviceId\":\"dot-5\"", Ok("[" + ds_kept_row("dot-5", h.core.now) + "]"))
+  let _ = ds_answer(h, done, "put", Ok("null"))
+  // (the pass's late answer, online, while the revocation is under way: no job beside it)
+  debug_assert(h.respond("GET", DS_WS1 + "/devices/dot-5", 200, DS_DOT), "late online")
+  debug_assert(h.respond("DELETE", DS_WS1 + "/connector-token", 200, "{}") && h.respond("DELETE", DS_WS1 + "/voice-api-keys/k_dot-5", 200, "{}"), "revoked")
+  let _ = ds_answer(h, done, "remove", Ok("null"))
+  debug_assert(ds_waiting(h, done, "put") == 0 && ds_waiting(h, done, "records") == 0, "nothing written back")
+  // (confirmed first, removed after: the confirmation reads the record again and the removal still revokes it)
+  let g = ds_host()
+  let gd : Array[Int] = []
+  ds_devices_page(g, gd)
+  ds_page_cmd(g, DevicesCmd::Refresh)
+  ds_page_read(g, rows=DS_DOT)
+  let _ = ds_answer(g, gd, "records", Ok("[" + ds_kept_row("dot-5", g.core.now) + "]"))
+  debug_assert(g.respond("GET", DS_WS1 + "/devices/dot-5", 200, DS_DOT), "online")
+  ds_page_cmd(g, DevicesCmd::Remove("dot-5", true))
+  // (the confirmation's read finds it; the removal waits behind it)
+  let _ = ds_answer_with(g, gd, "records", "\"deviceId\":\"dot-5\"", Ok("[" + ds_kept_row("dot-5", g.core.now) + "]"))
+  debug_assert(ds_answer(g, gd, "put", Ok("null")).contains("\"confirmed\":true"), "confirmed")
+  let _ = ds_answer_with(g, gd, "records", "\"deviceId\":\"dot-5\"", Ok("[" + ds_kept_row("dot-5", g.core.now).replace("\"confirmed\":false", "\"confirmed\":true") + "]"))
+  debug_assert(ds_answer(g, gd, "put", Ok("null")).contains("\"revoking\":true"), "then revoked")
+  // (a revocation under way: the next pass reading it again adds none)
+  let r = ds_host()
+  let rd : Array[Int] = []
+  ds_devices_page(r, rd)
+  ds_page_cmd(r, DevicesCmd::Refresh)
+  ds_page_read(r, rows=DS_DOT)
+  let _ = ds_answer(r, rd, "records", Ok("[" + ds_kept_row("devA", r.core.now, revoking=true) + "]"))
+  ds_page_cmd(r, DevicesCmd::Refresh)
+  ds_page_read(r, rows=DS_DOT)
+  let _ = ds_answer_with(r, rd, "records", "\"pending\":true", Ok("[" + ds_kept_row("devA", r.core.now, revoking=true) + "]"))
+  let _ = ds_answer_with(r, rd, "records", "\"deviceId\":\"devA\"", Ok("[" + ds_kept_row("devA", r.core.now, revoking=true) + "]"))
+  let _ = ds_answer(r, rd, "put", Ok("null"))
+  debug_assert(r.respond("DELETE", DS_WS1 + "/connector-token", 200, "{}") && r.respond("DELETE", DS_WS1 + "/voice-api-keys/k_devA", 200, "{}"), "revoked once")
+  let _ = ds_answer(r, rd, "remove", Ok("null"))
+  debug_assert(ds_waiting(r, rd, "put") == 0 && !r.has_request("DELETE", DS_WS1 + "/"), "one revocation")
+}
+
+test "device setup remove: a host without Bluetooth setup asks for no record" {
+  let h = ds_host()
+  ds_page_cmd(h, DevicesCmd::Open(""))
+  ds_page_read(h, rows="{\"device_id\":\"dot-5\",\"name\":\"Desk dot\",\"status\":\"connected\",\"allows_operations\":false,\"access\":\"read\"}")
+  ds_page_cmd(h, DevicesCmd::Remove("dot-5", true))
+  debug_assert(h.ble_calls.length() == 0, "nothing asked")
+}
+
+test "device setup reconcile: a stale record removed while the pass reads it: the late answer's revocation reads it again and writes nothing back" {
+  for status in [404, 200] {
+    let h = ds_host()
+    let done : Array[Int] = []
+    ds_devices_page(h, done)
+    ds_page_cmd(h, DevicesCmd::Refresh)
+    ds_page_read(h, rows=DS_DOT)
+    let old = ds_kept_row("dot-5", h.core.now - DS_RECON_STALE_MS - 1L)
+    let _ = ds_answer(h, done, "records", Ok("[" + old + "]"))
+    debug_assert(h.has_request("GET", DS_WS1 + "/devices/dot-5"), "the pass reads it")
+    // (removed meanwhile, all the way: its record gone)
+    ds_page_cmd(h, DevicesCmd::Remove("dot-5", true))
+    let _ = ds_answer_with(h, done, "records", "\"deviceId\":\"dot-5\"", Ok("[" + old + "]"))
+    let _ = ds_answer(h, done, "put", Ok("null"))
+    debug_assert(h.respond("DELETE", DS_WS1 + "/connector-token", 200, "{}") && h.respond("DELETE", DS_WS1 + "/voice-api-keys/k_dot-5", 200, "{}"), "revoked")
+    let _ = ds_answer(h, done, "remove", Ok("null"))
+    // (the pass's late answer: gone or offline; its revocation reads the record again and finds none)
+    debug_assert(h.respond("GET", DS_WS1 + "/devices/dot-5", status, if status == 404 { "{\"error\":{\"code\":\"not_found\",\"message\":\"x\"}}" } else { "{\"device_id\":\"dot-5\",\"name\":\"Desk dot\",\"status\":\"disconnected\",\"allows_operations\":false}" }), "late")
+    let _ = ds_answer_with(h, done, "records", "\"deviceId\":\"dot-5\"", Ok("[]"))
+    debug_assert(ds_waiting(h, done, "put") == 0 && !h.has_request("DELETE", DS_WS1 + "/connector-token") && !h.has_request("DELETE", DS_WS1 + "/voice-api-keys/k_dot-5"), "no record written back, nothing deleted again: " + status.to_string())
+  }
+}

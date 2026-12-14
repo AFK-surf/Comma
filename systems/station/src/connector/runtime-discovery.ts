@@ -7,6 +7,7 @@ import { Clock, Duration, Effect } from "effect";
 import { runBounded } from "./child.ts";
 import { platform } from "../platform/index.ts";
 import { agySignedIn } from "../agents/agy.ts";
+import { applyClaudePrivacyEnv } from "../agents/claude-privacy-env.ts";
 import { copilotSdkVersion, copilotSignedIn, findCopilotSdkSync } from "../agents/copilot.ts";
 import { cursorSdkVersion, cursorSignedIn, findCursorSdkSync } from "../agents/cursor.ts";
 import { dshSignedIn } from "../agents/dsh.ts";
@@ -209,8 +210,10 @@ export function commandAuth(provider: string, command: string, env: Env): Effect
     extra.KIRO_NO_AUTO_UPDATE = "1";
     extra.KIRO_DISABLE_TELEMETRY = "1";
   }
+  const runEnv = execEnvOf(machine, extra);
+  if (provider === "claude") applyClaudePrivacyEnv(runEnv);
   const combine = provider === "codex" || provider === "grok" || provider === "devin";
-  return runBounded(command, args, { env: execEnvOf(machine, extra), timeout: Duration.seconds(10), stdoutLimit: 64 * 1024, combine }).pipe(
+  return runBounded(command, args, { env: runEnv, timeout: Duration.seconds(10), stdoutLimit: 64 * 1024, combine }).pipe(
     Effect.map((run): RuntimeAuth => {
       if (run.timedOut || run.exit.error !== null) return { status: "unknown" };
       const said = run.stdout.toString("utf8");

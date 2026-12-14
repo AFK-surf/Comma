@@ -9,6 +9,7 @@ import "comma_ui"
 import "headless"
 import "paint"
 import "signals"
+import "text"
 import "view"
 
 #derive(Eq)
@@ -401,7 +402,8 @@ fn render_local_run_panel(
   cb : ProactivePreviewWindowCallbacks,
 ) -> Unit {
   let _ = parent.box(fn(card : view::View) -> Unit {
-    let _ = card.fills_across(view::Live::Is(true))
+    // (no narrower width of its own: the standard dialog width, `w-dialog-default`, #7611)
+    let _ = card.fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(comma_tokens::dialog_width_default)), within=true)
       .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
       .gap(view::Live::Is(comma_tokens::space_md))
     comma_ui::face(
@@ -435,13 +437,15 @@ fn render_local_run_panel(
     } else {
       // Tool selector row
       let _ = card.box(fn(tsec : view::View) -> Unit {
-        let _ = tsec.fills_across(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+        // (the tool's visible label as the folder's: Dropdown `label`, Label `text-sm font-medium text-secondary`,
+        // `gap-1.5`)
+        let _ = tsec.fills_across(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
         let _ = comma_ui::text_node(
           tsec,
           fn() { msg("ui_local_cli_consent_tool") },
-          role=comma_tokens::type_scale_text_xs,
+          role=comma_tokens::type_scale_text_sm,
           weight=comma_tokens::weight_medium,
-          ink=fn() { comma_ui::colors().text_tertiary },
+          ink=fn() { comma_ui::colors().text_secondary },
           one_line=true,
         )
         let _ = tsec.box(fn(tools_row : view::View) -> Unit {
@@ -501,64 +505,82 @@ fn render_local_run_panel(
           }
         })
       })
-      // Target directory row
-      let _ = card.box(fn(dir_row : view::View) -> Unit {
-        let _ = dir_row.fills_across(view::Live::Is(true))
-          .row(view::Live::Is(true))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .gap(view::Live::Is(comma_tokens::space_md))
-          .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-        comma_ui::face(
-          dir_row,
-          fn() { comma_tokens::radius_md },
-          fn() { comma_ui::colors().bg_primary },
-          edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
-        )
+      // The folder field (LocalCliConsentDialog.css `__field`, #7611): its visible label (text-sm font-medium
+      // text-secondary, `gap-sm`), then the folder in a 36px bordered box (`__path-box`: height text-sm line + md*2,
+      // `px-lg gap-md`, border-primary, `radius-md`, bg-primary, shadow-xs) with its 16 FolderIcon (fg-tertiary;
+      // fg-quaternary while none is chosen) and the path (mono text-xs; none: text-sm text-quaternary), and the
+      // secondary-gray sm picker beside it (`gap-md`)
+      let _ = card.box(fn(field : view::View) -> Unit {
+        let _ = field.fills_across(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+          .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("ui_local_cli_consent_folder")))))
         let _ = comma_ui::text_node(
-          dir_row,
+          field,
           fn() { msg("ui_local_cli_consent_folder") },
-          role=comma_tokens::type_scale_text_xs,
+          role=comma_tokens::type_scale_text_sm,
           weight=comma_tokens::weight_medium,
-          ink=fn() { comma_ui::colors().text_tertiary },
+          ink=fn() { comma_ui::colors().text_secondary },
           one_line=true,
-        ).shrink(view::Live::Is(0.0))
-        let _ = comma_ui::text_node(
-          dir_row,
-          fn() {
-            let p = model.picked_dir.get().trim().to_string()
-            if p == "" { msg("ui_local_cli_consent_no_folder") } else { proactive_short_folder(p) }
-          },
-          role=comma_tokens::type_scale_text_xs,
-          ink=fn() {
-            if model.picked_dir.get().trim().to_string() == "" {
-              comma_ui::colors().text_quaternary
-            } else {
-              comma_ui::colors().text_primary
-            }
-          },
-          one_line=true,
-        ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        let _ = comma_ui::button_node(
-          dir_row,
-          fn() {
-            if model.picked_dir.get().trim().to_string() == "" {
-              msg("ui_local_cli_consent_choose_folder")
-            } else {
-              msg("ui_local_cli_consent_change_folder")
-            }
-          },
-          fn() {
-            match (cb.on_pick_directory)() {
-              Some(dir) => {
-                model.picked_dir.set(dir)
-                model.local_error.set("")
-              }
-              None => ()
-            }
-          },
-          hierarchy=comma_ui::Hierarchy::LinkGray,
-          size=comma_ui::Size::Xs,
         )
+        let empty = fn() { model.picked_dir.get().trim().to_string() == "" }
+        let _ = field.box(fn(dir_row : view::View) -> Unit {
+          let _ = dir_row.fills_across(view::Live::Is(true))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(comma_tokens::space_md))
+          let _ = dir_row.box(fn(path_box : view::View) -> Unit {
+            let _ = path_box.row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(comma_tokens::space_md))
+              .grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              .height(view::Live::Is(Some(comma_tokens::type_scale_text_sm.line + comma_tokens::space_md * 2.0)))
+              .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+            comma_ui::face(
+              path_box,
+              fn() { comma_tokens::radius_md },
+              fn() { comma_ui::colors().bg_primary },
+              edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
+              shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+            )
+            let _ = comma_ui::icon_node(path_box, ic("FolderIcon"), comma_tokens::space_xl, fn() {
+              let c = comma_ui::colors()
+              if empty() { c.fg_quaternary } else { c.fg_tertiary }
+            })
+            let _ = path_box.box(fn(w : view::View) -> Unit {
+              let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              w.switch_by(empty, fn(t : view::View, none : Bool) -> Unit {
+                if none {
+                  let _ = comma_ui::text_node(t, fn() { msg("ui_local_cli_consent_no_folder") }, role=comma_tokens::type_scale_text_sm, ink=fn() { comma_ui::colors().text_quaternary }, one_line=true)
+                } else {
+                  let _ = t.box(fn(x : view::View) -> Unit {
+                    let look = comma_ui::words_in(comma_ui::with_line(comma_tokens::type_scale_text_xs, comma_tokens::type_scale_text_sm.line), max_lines=1)
+                    let _ = x.words_runs(view::Live::By(fn() { [text::Run::{ ..text::plain(proactive_short_folder(model.picked_dir.get().trim().to_string())), mono: true }] }), look~).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+                  })
+                }
+              })
+            })
+          })
+          let _ = comma_ui::button_node(
+            dir_row,
+            fn() {
+              if empty() {
+                msg("ui_local_cli_consent_choose_folder")
+              } else {
+                msg("ui_local_cli_consent_change_folder")
+              }
+            },
+            fn() {
+              match (cb.on_pick_directory)() {
+                Some(dir) => {
+                  model.picked_dir.set(dir)
+                  model.local_error.set("")
+                }
+                None => ()
+              }
+            },
+            hierarchy=comma_ui::Hierarchy::SecondaryGray,
+            size=comma_ui::Size::Sm,
+          )
+        })
       })
       // Account / scope note
       let _ = comma_ui::text_node(

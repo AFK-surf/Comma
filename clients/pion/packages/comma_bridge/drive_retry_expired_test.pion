@@ -1,0 +1,56 @@
+// #6931: a Drive upload tried again after its bytes were let go is refused and said as driveTransfers.ts
+// `retryDriveTransfer` says it ("Select the file again to upload …"), never left moving; one whose bytes are kept is
+// sent again.
+
+import "comma_app_state"
+
+fn dre_transfer(b : Bridge, name : String) -> Option[comma_app_state::Transfer] {
+  for t in b.model.ui.transfers.get() {
+    if t.name == name {
+      return Some(t)
+    }
+  }
+  None
+}
+
+test "#6931 Drive upload retry: bytes kept are sent again; bytes let go refuse the retry with Select the file again" {
+  let s = DrServer::{ md: ["v1"], md_at: [1719990000], refuse: Map::new(), reads: [] }
+  let (_app, b) = dr_signed_in(s)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  b.picked(comma_app_state::PickFor::PickUpload, [("plan.md", "# plan".to_bytes())])
+  let first = match dre_transfer(b, "plan.md") { Some(t) => t; None => { debug_assert(false, "a transfer for the upload"); return } }
+  debug_assert(b.surf.uploads_kept.length() == 1, "its bytes kept for a retry")
+  // (refused by the space, as a read-only Drive here refuses it: a retry is offered)
+  b.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(first.id, comma_app_state::TransferStage::Refused("refused"))))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RetryTransfer(first.id)))
+  let again = match dre_transfer(b, "plan.md") { Some(t) => t; None => { debug_assert(false, "still listed"); return } }
+  let expired_words = comma_app::msg("drive_upload_retry_expired", args=[("fileName", "plan.md")])
+  match again.stage {
+    comma_app_state::TransferStage::Refused(w) => debug_assert(w != expired_words, "sent again from the bytes kept, not said expired: \{w}")
+    _ => ()
+  }
+  // (its bytes let go, as the 128 MB bound lets the oldest go)
+  b.surf.uploads_kept.clear()
+  b.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(first.id, comma_app_state::TransferStage::Refused("refused"))))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RetryTransfer(first.id)))
+  let last = match dre_transfer(b, "plan.md") { Some(t) => t; None => { debug_assert(false, "still listed"); return } }
+  debug_assert(last.stage == comma_app_state::TransferStage::Refused(expired_words), "refused with Select the file again, never left moving")
+  match b.model.ui.notice.get() {
+    Some(n) => debug_assert(n.said == "drive_upload_failed_publish" && n.detail == expired_words && n.tone == comma_app_state::NoticeTone::NoticeFailed, "said: Couldn't upload, Select the file again: \{n.said}")
+    None => debug_assert(false, "a notice")
+  }
+}
+
+test "#6931 Drive upload retry: the bytes kept stay within 128 MB, the oldest let go first" {
+  let s = DrServer::{ md: ["v1"], md_at: [1719990000], refuse: Map::new(), reads: [] }
+  let (_app, b) = dr_signed_in(s)
+  let big = Bytes::new(50 * 1024 * 1024)
+  b.picked(comma_app_state::PickFor::PickUpload, [("a.bin", big)])
+  b.picked(comma_app_state::PickFor::PickUpload, [("b.bin", big)])
+  b.picked(comma_app_state::PickFor::PickUpload, [("c.bin", big)])
+  let mut total = 0L
+  for k in b.surf.uploads_kept {
+    total = total + k.2.length().to_int64()
+  }
+  debug_assert(total <= BYTE_BUFFER_MAX && b.surf.uploads_kept.length() == 2 && b.surf.uploads_kept[0].1 == "b.bin", "two of three kept, the oldest let go")
+}

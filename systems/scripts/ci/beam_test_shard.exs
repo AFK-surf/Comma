@@ -30,23 +30,25 @@
 # group only, so the apps that share a `mix test` VM are the apps that always
 # ran together. Each job runs up to @max_partitions shards as concurrent
 # `mix test` processes (MIX_TEST_PARTITION 1..N) on one runner, and lasts as
-# long as its longest one: a job takes shards of about the same recorded
-# time. `shards` lists each process's `INDEX COUNT TEST_DIR...` arguments,
+# long as its longest one. Every job gets an even share of each group's
+# shards, and the groups' first shards spread across the jobs.
+# `shards` lists each process's `INDEX COUNT TEST_DIR...` arguments,
 # separated by `;`.
 #
 # Refresh the timings from the logs of any Systems CI test-beam run:
 # SystemsClock.Formatter prints each test file's duration as
 # `beam-test-file apps/APP/test/FILE SECONDS`. Durations are measured as the
 # jobs run them, concurrent processes on a shared node, so @target_seconds is
-# wall time a process spends on its files. Files absent from the logs keep their
-# recorded durations:
+# wall time a process spends on its files. Pass the logs of one run only: a
+# file's durations across the logs add up. Files absent from the logs keep
+# their recorded durations; files no longer in the tree are dropped:
 #
 #   elixir scripts/ci/beam_test_shard.exs --timings JOB_LOG...
 defmodule BeamTestShard do
   @timings_path Path.join(__DIR__, "beam_test_timings.json")
   @default_seconds 1.0
-  @target_seconds 90
-  @max_partitions 12
+  @target_seconds 115
+  @max_partitions 10
   @systems_dir Path.expand("../..", __DIR__)
   @apps_dir Path.expand("../../apps", __DIR__)
   # Paths outside an umbrella app that can change a BEAM test result: the rest
@@ -84,7 +86,11 @@ defmodule BeamTestShard do
         Map.update(acc, file, seconds, &(&1 + seconds))
       end)
 
-    timings = Map.merge(recorded_timings(), recorded)
+    # Only files that still exist: a renamed or deleted test keeps no weight.
+    timings =
+      recorded_timings()
+      |> Map.merge(recorded)
+      |> Map.filter(fn {file, _} -> File.regular?(Path.join(@systems_dir, file)) end)
 
     body =
       timings
@@ -167,7 +173,7 @@ defmodule BeamTestShard do
       |> Enum.sort_by(&(-&1.load / &1.count))
       |> Enum.flat_map(fn %{group: group, dirs: dirs, files: files, load: load, count: count} ->
         IO.puts(:stderr, "#{group}: #{files} files, #{round(load)}s in #{count} shard(s)")
-        for index <- 1..count, do: Enum.join([index, count | dirs], " ")
+        for index <- 1..count, do: {group, load / count, Enum.join([index, count | dirs], " ")}
       end)
 
     include =
@@ -179,9 +185,11 @@ defmodule BeamTestShard do
           jobs = ceil(length(shards) / @max_partitions)
 
           shards
-          |> even_chunks(jobs)
+          |> pack(jobs)
           |> Enum.with_index(1)
-          |> Enum.map(fn {job_shards, index} ->
+          |> Enum.map(fn {{job_load, job_shards}, index} ->
+            IO.puts(:stderr, "job #{index}: #{length(job_shards)} shard(s), #{round(job_load)}s")
+
             %{
               index: index,
               count: jobs,
@@ -217,16 +225,48 @@ defmodule BeamTestShard do
     end
   end
 
-  # `list` in `count` consecutive chunks whose sizes differ by at most one.
-  defp even_chunks(list, count) do
-    {base, extra} = {div(length(list), count), rem(length(list), count)}
+  # `{group, seconds, shard}` triples, longest group first, into `count` jobs.
+  # Every job takes `div(k, count)` of a group's k shards; the remaining
+  # `rem(k, count)` go to as many different jobs with the fewest shards, then
+  # the least recorded time, then the lowest index. So a group's shards in two
+  # jobs differ by at most one, and so do the jobs' shard counts: `count` jobs
+  # of @max_partitions always have room. A group's first shard, its longest
+  # file, goes to the job with the fewest first shards, then the least time.
+  # A job keeps its shards in the given order. Returns `{seconds, shards}` per
+  # job.
+  defp pack(shards, count) do
+    jobs = Map.new(1..count, &{&1, %{load: 0.0, shards: [], firsts: 0}})
 
-    {chunks, []} =
-      Enum.map_reduce(0..(count - 1)//1, list, fn index, rest ->
-        Enum.split(rest, base + if(index < extra, do: 1, else: 0))
+    shards
+    |> Enum.chunk_by(&elem(&1, 0))
+    |> Enum.reduce(jobs, fn [{_, seconds, _} | _] = group, jobs ->
+      extra =
+        jobs
+        |> Enum.sort_by(fn {index, job} -> {length(job.shards), job.load, index} end)
+        |> Enum.take(rem(length(group), count))
+        |> MapSet.new(&elem(&1, 0))
+
+      quota =
+        Map.new(jobs, fn {index, _} ->
+          {index, div(length(group), count) + if(index in extra, do: 1, else: 0)}
+        end)
+
+      {first, _} =
+        jobs
+        |> Enum.filter(fn {index, _} -> quota[index] > 0 end)
+        |> Enum.min_by(fn {index, job} -> {job.firsts, job.load, length(job.shards), index} end)
+
+      others = for {index, n} <- Enum.sort(quota), _ <- 1..n//1, do: index
+      slots = [first | List.delete(others, first)]
+
+      group
+      |> Enum.zip(slots)
+      |> Enum.reduce(update_in(jobs[first].firsts, &(&1 + 1)), fn {{_, _, shard}, index}, jobs ->
+        Map.update!(jobs, index, &%{&1 | load: &1.load + seconds, shards: [shard | &1.shards]})
       end)
-
-    chunks
+    end)
+    |> Enum.sort()
+    |> Enum.map(fn {_index, job} -> {job.load, Enum.reverse(job.shards)} end)
   end
 
   # Blacksmith runners: 2 vCPUs for up to two `mix test` processes, 4 for up

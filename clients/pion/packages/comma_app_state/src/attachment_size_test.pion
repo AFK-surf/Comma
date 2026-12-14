@@ -1,0 +1,10 @@
+// A Task's files' sizes as attachmentLabels.ts `formatAttachmentSize` writes them.
+
+test "P2 attachment sizes: whole KB under 1 MB (976 KB, never 976.3 KB), MB to one decimal, grouped by thousands" {
+  debug_assert(attachment_size_label(999731L) == "976 KB", "rounded to whole KB (old behavior: \"976.3 KB\"): " + attachment_size_label(999731L))
+  debug_assert(attachment_size_label(512L) == "512 B", "bytes")
+  debug_assert(attachment_size_label(1536L) == "2 KB", "half rounds up")
+  debug_assert(attachment_size_label(1047552L) == "1,023 KB", "grouped: " + attachment_size_label(1047552L))
+  debug_assert(attachment_size_label(1048576L) == "1 MB", "a whole MB has no decimal")
+  debug_assert(attachment_size_label(1572864L) == "1.5 MB", "one decimal")
+}

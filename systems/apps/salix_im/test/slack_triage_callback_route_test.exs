@@ -5,7 +5,7 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
   alias SalixIM.Provider.Slack.ThreadRouteOwner
   alias SalixIM.TestSupport.BanditServer
   alias SalixIM.{ProviderHTTP, SlackMessageMirror}
-  alias SalixStore.{CasRecord, Ids, Keys, Repo, S3, TriageRecords, ULID}
+  alias SalixStore.{CasRecord, Ids, Keys, Repo, S3, ULID}
 
   defmodule TestAgentDelivery do
     @behaviour SalixIM.Ports.AgentDelivery
@@ -140,7 +140,6 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
   setup do
     previous = %{
       s3_backend: SystemsRuntime.get_env(:salix_store, :s3_backend),
-      triage_backend: SystemsRuntime.get_env(:salix_store, :triage_record_backend),
       delivery: SystemsRuntime.get_env(:salix_im, :agent_delivery_mod),
       mirror: SystemsRuntime.get_env(:salix_im, :slack_message_mirror_mod),
       outbox: SystemsRuntime.get_env(:salix_im, :slack_message_mirror_outbox),
@@ -149,7 +148,6 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
     }
 
     SystemsRuntime.put_env(:salix_store, :s3_backend, S3.Fake)
-    SystemsRuntime.put_env(:salix_store, :triage_record_backend, TriageRecords)
     SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, TestAgentDelivery)
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_mod, TestMirror)
     SystemsRuntime.put_env(:salix_im, :slack_message_mirror_outbox, TestOutbox)
@@ -212,7 +210,6 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
     on_exit(fn ->
       restore_projected_channel_authority!()
       restore_env(:salix_store, :s3_backend, previous.s3_backend)
-      restore_env(:salix_store, :triage_record_backend, previous.triage_backend)
       restore_env(:salix_im, :agent_delivery_mod, previous.delivery)
       restore_env(:salix_im, :slack_message_mirror_mod, previous.mirror)
       restore_env(:salix_im, :slack_message_mirror_outbox, previous.outbox)
@@ -259,25 +256,9 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
     refute_received {:triage_consumer_called, _, _}
   end
 
-  test "a tenant on Slack group triage keeps its commands; the older triage has no authority",
+  test "a tenant on Slack group triage keeps its commands",
        %{connect: connect} do
-    authority = fn ->
-      SalixIM.ProviderConnects.get_slack_triage_authority(
-        connect["tenant_id"],
-        connect["group_id"],
-        connect["connect_id"],
-        connect["approved_channel_id"]
-      )
-    end
-
-    assert {:ok, _authority} = authority.()
     on_group_slack_triage!(connect)
-    assert authority.() == {:error, :slack_triage_authority_ineligible}
-
-    # Taken off, the older triage answers for it again at once.
-    :ok = SalixIM.GroupTriage.Slack.disable_tenant(connect["tenant_id"])
-    assert {:ok, _authority} = authority.()
-    :ok = SalixIM.GroupTriage.Slack.enable_tenant(connect["tenant_id"], copy: false)
 
     # A person's @mention is the Router's command, and their reply continues it.
     root = human_mention_envelope(connect, "Ev-gt-command", "1787019040.000001")
@@ -353,92 +334,6 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
                  ]
                ]
     end
-  end
-
-  test "a tenant moved to Slack group triage keeps the channels it watched, on or paused", %{
-    connect: connect
-  } do
-    restore_projected_channel_authority!()
-
-    Repo.query!("""
-    DO $$
-    BEGIN
-      DELETE FROM slack_group_triage_batches;
-      DELETE FROM slack_group_triage_chats;
-      DELETE FROM slack_group_triage_sources;
-      DELETE FROM slack_group_triage_tenants;
-    END $$;
-    """)
-
-    on_exit(fn -> Repo.query!("DELETE FROM slack_group_triage_tenants") end)
-
-    for {channel, enabled} <- [{"C_HELP", true}, {"C_QUIET", false}] do
-      attrs = %{
-        "tenant_id" => connect["tenant_id"],
-        "group_id" => connect["group_id"],
-        "connect_id" => connect["connect_id"],
-        "channel_id" => channel,
-        "installation_generation" => connect["connect_generation"],
-        "workspace_id" => connect["workspace_id"],
-        "channel_name" => String.downcase(channel)
-      }
-
-      assert {:ok, _} = SalixStore.SlackTriageChannels.provision(attrs)
-
-      assert :ok =
-               SalixStore.SlackTriageChannels.set_enabled(
-                 connect["tenant_id"],
-                 connect["group_id"],
-                 connect["connect_id"],
-                 channel,
-                 connect["connect_generation"],
-                 enabled
-               )
-    end
-
-    :ok = SalixIM.GroupTriage.Slack.enable_tenant(connect["tenant_id"], updated_by: "usr_ops")
-
-    assert Repo.query!(
-             "SELECT connect_id, router_agent_id, enabled FROM slack_group_triage_sources"
-           ).rows == [[connect["connect_id"], connect["inbound_agent_id"], true]]
-
-    assert Repo.query!(
-             "SELECT chat_id, chat_name, enabled FROM slack_group_triage_chats ORDER BY chat_id"
-           ).rows == [["C_HELP", "c_help", true], ["C_QUIET", "c_quiet", false]]
-
-    assert {:ok, true} = SalixIM.GroupTriage.Slack.rollout_status(connect["tenant_id"])
-
-    # Taken off and moved back: the same channels, on and paused as they were;
-    # in between the older triage has its authority, and group triage takes
-    # nothing in.
-    channels = fn ->
-      Repo.query!("SELECT chat_id, enabled FROM slack_group_triage_chats ORDER BY chat_id").rows
-    end
-
-    before = channels.()
-    :ok = SalixIM.GroupTriage.Slack.disable_tenant(connect["tenant_id"])
-
-    assert {:ok, _authority} =
-             SalixIM.ProviderConnects.get_slack_triage_authority(
-               connect["tenant_id"],
-               connect["group_id"],
-               connect["connect_id"],
-               "C_HELP"
-             )
-
-    ambient =
-      root_envelope(connect, "Ev-gt-off")
-      |> put_in(["event", "channel"], "C_HELP")
-      |> put_in(["event", "ts"], "1787019070.000001")
-      |> put_in(["event", "event_ts"], "1787019070.000001")
-
-    assert {:error, :ignored} = callback(connect, ambient)
-    refute_received {:explicit_mention_delivery, _, _, _}
-    assert Repo.query!("SELECT count(*)::int FROM slack_group_triage_batches").rows == [[0]]
-
-    :ok = SalixIM.GroupTriage.Slack.enable_tenant(connect["tenant_id"])
-    assert channels.() == before
-    assert before == [["C_HELP", true], ["C_QUIET", false]]
   end
 
   test "a reply in a thread the older triage owned goes to group triage", %{connect: connect} do
@@ -773,57 +668,13 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
     refute_received {:explicit_mention_delivery, _, _, _}
   end
 
-  test "a projected Triage subscription admits a peer without Router participation", %{
-    connect: connect
-  } do
-    {root, scope, identity} = projected_triage_thread!(connect)
-    subscription_scope = Map.put(scope, "agent_id", connect["inbound_agent_id"])
-
-    assert {:ok, _} =
-             SalixStore.SlackTriageThreadSubscriptions.activate(subscription_scope, %{
-               "obligation_id" => "triage-product-" <> String.duplicate("a", 64),
-               "provider_message_ref" => "slack:1787019001.000001"
-             })
-
-    reply =
-      bot_reply_envelope(connect, "Ev-subscribed-peer", "1787019002.000001", root["event"]["ts"])
-
-    assert callback(connect, reply) == {:ok, :accepted}
-    settle_receive({:explicit_mention_delivery, _, _, _})
-    assert ThreadRouteOwner.verify_claim(scope, :triage, identity) == {:ok, :triage}
-
-    # Channel admission revocation cannot reuse the old subscription. This
-    # unmentioned input did not establish a separate human command lane.
-    assert :ok =
-             SalixStore.SlackTriageChannels.set_enabled(
-               connect["tenant_id"],
-               connect["group_id"],
-               connect["connect_id"],
-               connect["approved_channel_id"],
-               connect["connect_generation"],
-               false
-             )
-
-    later =
-      reply
-      |> Map.put("event_id", "Ev-disabled-channel-peer")
-      |> put_in(["event", "ts"], "1787019003.000001")
-
-    assert callback(connect, later) == {:error, :ignored}
-    refute_received {:explicit_mention_delivery, _, _, _}
-  end
-
-  # The older Slack triage knows no probation or pause: an AI colleague's
+  # The older Slack triage knows no pause: an AI colleague's
   # Group (`operator`) has no authority there, so it neither takes in nor
   # answers anything, and what it took in before no longer holds.
-  test "an AI colleague's Group gets nothing from the older Slack triage", %{connect: connect} do
-    assert {:ok, earlier} = older_authority(connect)
+  test "an AI colleague's Group ignores ambient messages when not on group triage", %{
+    connect: connect
+  } do
     mark_operator!(connect)
-
-    assert older_authority(connect) == {:error, :slack_triage_authority_ineligible}
-
-    assert SalixIM.ProviderConnects.verify_slack_triage_authority(earlier) ==
-             {:error, :slack_triage_authority_stale}
 
     ambient = root_envelope(connect, "Ev-operator-ambient")
     assert callback(connect, ambient) == {:error, :ignored}
@@ -836,16 +687,7 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
   # person's mention still reaches the Router.
   test "an AI colleague's thread the older triage owned answers its replies the ordinary way",
        %{connect: connect} do
-    {root, scope, _identity} = projected_triage_thread!(connect)
-
-    assert {:ok, _} =
-             SalixStore.SlackTriageThreadSubscriptions.activate(
-               Map.put(scope, "agent_id", connect["inbound_agent_id"]),
-               %{
-                 "obligation_id" => "triage-product-" <> String.duplicate("c", 64),
-                 "provider_message_ref" => "slack:1787019001.000001"
-               }
-             )
+    {root, _scope, _identity} = projected_triage_thread!(connect)
 
     mark_operator!(connect)
 
@@ -1537,12 +1379,8 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
       DELETE FROM slack_group_triage_batches;
       DELETE FROM slack_group_triage_chats;
       DELETE FROM slack_group_triage_sources;
-      DELETE FROM slack_group_triage_tenants;
     END $$;
     """)
-
-    :ok = SalixIM.GroupTriage.Slack.enable_tenant(connect["tenant_id"], copy: false)
-    on_exit(fn -> Repo.query!("DELETE FROM slack_group_triage_tenants") end)
 
     {:ok, _source} =
       SalixStore.SlackGroupTriage.upsert_source(%{
@@ -1664,27 +1502,7 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
   end
 
   defp projected_triage_thread!(connect) do
-    restore_projected_channel_authority!()
-
-    assert {:ok, _} =
-             SalixStore.SlackTriageChannels.provision(%{
-               "tenant_id" => connect["tenant_id"],
-               "group_id" => connect["group_id"],
-               "connect_id" => connect["connect_id"],
-               "channel_id" => connect["approved_channel_id"],
-               "installation_generation" => connect["connect_generation"],
-               "workspace_id" => connect["workspace_id"],
-               "channel_name" => "test-channel"
-             })
-
-    assert {:ok, authority} =
-             SalixIM.ProviderConnects.get_slack_triage_authority(
-               connect["tenant_id"],
-               connect["group_id"],
-               connect["connect_id"],
-               connect["approved_channel_id"]
-             )
-
+    authority = Map.put(connect, "connect_generation", ULID.generate())
     refute authority["connect_generation"] == connect["connect_generation"]
     root = root_envelope(connect, "Ev-projected-root")
     scope = route_scope(authority, root)
@@ -1729,261 +1547,5 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
     VALUES ('slack_triage_channels_v1', now(), '{"mode":"callback-route-test"}'::jsonb)
     ON CONFLICT (name) DO NOTHING
     """)
-  end
-
-  defp provision_channels!(connect, channels) do
-    restore_projected_channel_authority!()
-
-    Repo.query!("""
-    DO $$
-    BEGIN
-      DELETE FROM slack_group_triage_batches;
-      DELETE FROM slack_group_triage_chats;
-      DELETE FROM slack_group_triage_sources;
-      DELETE FROM slack_group_triage_tenants;
-    END $$;
-    """)
-
-    on_exit(fn -> Repo.query!("DELETE FROM slack_group_triage_tenants") end)
-
-    for {channel, enabled} <- channels do
-      assert {:ok, _} =
-               SalixStore.SlackTriageChannels.provision(%{
-                 "tenant_id" => connect["tenant_id"],
-                 "group_id" => connect["group_id"],
-                 "connect_id" => connect["connect_id"],
-                 "channel_id" => channel,
-                 "installation_generation" => connect["connect_generation"],
-                 "workspace_id" => connect["workspace_id"],
-                 "channel_name" => String.downcase(channel)
-               })
-
-      assert :ok =
-               SalixStore.SlackTriageChannels.set_enabled(
-                 connect["tenant_id"],
-                 connect["group_id"],
-                 connect["connect_id"],
-                 channel,
-                 connect["connect_generation"],
-                 enabled
-               )
-    end
-  end
-
-  defp moved_chats(tenant),
-    do:
-      Repo.query!(
-        "SELECT count(*)::int FROM slack_group_triage_chats WHERE tenant_id = $1",
-        [tenant]
-      ).rows
-
-  test "a tenant whose channel list cannot be read whole is not moved", %{connect: connect} do
-    provision_channels!(connect, Enum.map(1..201, &{"C#{&1}", true}))
-    tenant = connect["tenant_id"]
-
-    assert {:ok, %{channels: page, scan_complete: false}} =
-             SalixIM.ProviderConnects.list_configured_slack_triage_channels(
-               tenant,
-               connect["group_id"],
-               connect["connect_id"]
-             )
-
-    assert length(page) == 200
-
-    assert {:error, :incomplete_channel_scan} = SalixIM.GroupTriage.Slack.enable_tenant(tenant)
-    assert {:ok, false} = SalixIM.GroupTriage.Slack.rollout_status(tenant)
-    assert moved_chats(tenant) == [[0]]
-  end
-
-  test "a tenant whose Group cannot be read now is not moved", %{connect: connect} do
-    provision_channels!(connect, [{"C_HELP", true}, {"C_QUIET", false}])
-    tenant = connect["tenant_id"]
-    :ok = S3.Fake.set_fault({:fail, 503, :get, Keys.ctl_group(connect["group_id"])})
-
-    assert {:error, _reason} = SalixIM.GroupTriage.Slack.enable_tenant(tenant)
-    :ok = S3.Fake.reset()
-    assert {:ok, false} = SalixIM.GroupTriage.Slack.rollout_status(tenant)
-    assert moved_chats(tenant) == [[0]]
-  end
-
-  defp older_authority(connect),
-    do:
-      SalixIM.ProviderConnects.get_slack_triage_authority(
-        connect["tenant_id"],
-        connect["group_id"],
-        connect["connect_id"],
-        connect["approved_channel_id"]
-      )
-
-  defp rollout_and_moved(tenant) do
-    {:ok, on?} = SalixIM.GroupTriage.Slack.rollout_status(tenant)
-    [[moved]] = moved_chats(tenant)
-    {on?, moved}
-  end
-
-  test "a Group named for the move brings its connect's channel when it reads", %{
-    connect: connect
-  } do
-    tenant = connect["tenant_id"]
-    on_exit(fn -> Repo.query!("DELETE FROM slack_group_triage_tenants") end)
-    assert {:ok, _authority} = older_authority(connect)
-    assert {:ok, []} = SalixStore.SlackGroupTriage.older_triage_connects(tenant)
-
-    assert :ok = SalixIM.GroupTriage.Slack.enable_tenant(tenant, groups: [connect["group_id"]])
-    assert {true, 1} = rollout_and_moved(tenant)
-  end
-
-  test "a Group named for the move that cannot be read now leaves the older triage serving", %{
-    connect: connect
-  } do
-    tenant = connect["tenant_id"]
-    assert {:ok, _authority} = older_authority(connect)
-    assert {:ok, []} = SalixStore.SlackGroupTriage.older_triage_connects(tenant)
-
-    # A one-shot fault; the reset after the test clears it if it was not read.
-    on_exit(fn -> S3.Fake.reset() end)
-    :ok = S3.Fake.set_fault({:fail, 503, :get, Keys.ctl_group(connect["group_id"])})
-    outcome = SalixIM.GroupTriage.Slack.enable_tenant(tenant, groups: [connect["group_id"]])
-
-    assert {:error, _reason} = outcome
-    assert {false, 0} = rollout_and_moved(tenant)
-    assert {:ok, _authority} = older_authority(connect)
-  end
-
-  # The release task an operator runs (`SalixIM.Release.slack_group_triage/3`).
-  defp release(tenant, action, opts \\ []),
-    do:
-      SalixIM.Release.slack_group_triage(
-        tenant,
-        action,
-        [ensure_started: fn _app -> {:ok, []} end] ++ opts
-      )
-
-  test "the release task's dry runs show the move and write nothing", %{connect: connect} do
-    provision_channels!(connect, [{"C_HELP", true}, {"C_QUIET", false}])
-    tenant = connect["tenant_id"]
-    connect_id = connect["connect_id"]
-
-    assert %{
-             slack_group_triage: false,
-             copies_sources: [%{connect_id: ^connect_id, enabled: true, ai_colleague: false}],
-             copies_chats: chats
-           } = release(tenant, :enable)
-
-    assert chats |> Enum.map(&{&1.chat_id, &1.enabled}) |> Enum.sort() ==
-             [{"C_HELP", true}, {"C_QUIET", false}]
-
-    assert %{slack_group_triage: false, sources: [], ai_colleague_sources: 0} =
-             release(tenant, :disable)
-
-    assert rollout_and_moved(tenant) == {false, 0}
-    assert Repo.query!("SELECT count(*)::int FROM slack_group_triage_sources").rows == [[0]]
-  end
-
-  test "the release task moves a tenant on with its channels, and off naming its AI colleagues",
-       %{connect: connect} do
-    provision_channels!(connect, [{"C_HELP", true}, {"C_QUIET", false}])
-    tenant = connect["tenant_id"]
-
-    assert %{
-             slack_group_triage: true,
-             sources: [%{enabled: true, chats_enabled: 1, chats: 2, ai_colleague: false}],
-             unsettled_batches: 0
-           } = release(tenant, :enable, apply: true, updated_by: "ops")
-
-    mark_operator!(connect)
-
-    {:ok, :appended, _batch_id} =
-      SalixStore.SlackGroupTriage.append_ambient_message(
-        %{
-          tenant_id: tenant,
-          provider: "slack",
-          group_id: connect["group_id"],
-          connect_id: connect["connect_id"],
-          router_agent_id: connect["inbound_agent_id"],
-          chat_id: "C_HELP",
-          chat_name: "help",
-          thread_key: ""
-        },
-        %{
-          message_id: "1787019100.000001",
-          sender_id: "U1",
-          text: "is the deploy done?",
-          sent_at_ms: 1_787_019_100_000
-        }
-      )
-
-    assert %{
-             slack_group_triage: true,
-             unsettled_batches: 1,
-             ai_colleague_sources: 1,
-             sources: [%{ai_colleague: true}]
-           } = release(tenant, :disable)
-
-    assert %{slack_group_triage: true} = release(tenant, :status)
-
-    assert %{slack_group_triage: false, unsettled_batches: 0} =
-             release(tenant, :disable, apply: true)
-  end
-
-  test "the release task raises on a read it cannot make and moves nothing", %{connect: connect} do
-    provision_channels!(connect, [{"C_HELP", true}])
-    tenant = connect["tenant_id"]
-
-    # A one-shot fault; the reset after the test clears it if it was not read.
-    on_exit(fn -> S3.Fake.reset() end)
-    :ok = S3.Fake.set_fault({:fail, 503, :get, Keys.ctl_group(connect["group_id"])})
-
-    assert_raise RuntimeError, ~r/refused/, fn ->
-      release(tenant, :enable, apply: true, updated_by: "ops")
-    end
-
-    assert rollout_and_moved(tenant) == {false, 0}
-  end
-
-  test "the release task distinguishes a post-commit status read failure from a pre-switch refusal",
-       %{connect: connect} do
-    provision_channels!(connect, [{"C_HELP", true}])
-    tenant = connect["tenant_id"]
-    on_exit(fn -> S3.Fake.reset() end)
-
-    assert %{slack_group_triage: true} = release(tenant, :enable, apply: true, updated_by: "ops")
-
-    # Disable commits in Postgres without reading S3; the 503 fires only on the
-    # post-commit status read of the Group.
-    :ok = S3.Fake.set_fault({:fail, 503, :get, Keys.ctl_group(connect["group_id"])})
-
-    disable_error =
-      assert_raise RuntimeError,
-                   ~r/disable already committed.*post-commit status read failed/,
-                   fn ->
-                     release(tenant, :disable, apply: true)
-                   end
-
-    refute disable_error.message =~ "refused"
-    assert SalixIM.GroupTriage.Slack.rollout_status(tenant) == {:ok, false}
-
-    # Re-enable with no older channels to copy: enable commits in Postgres and
-    # the 503 fires only on the post-commit status read of the retained source.
-    Repo.query!("DELETE FROM slack_triage_channels WHERE tenant_id = $1", [tenant])
-    :ok = S3.Fake.set_fault({:fail, 503, :get, Keys.ctl_group(connect["group_id"])})
-
-    enable_error =
-      assert_raise RuntimeError,
-                   ~r/enable already committed.*post-commit status read failed/,
-                   fn ->
-                     release(tenant, :enable, apply: true, updated_by: "ops")
-                   end
-
-    refute enable_error.message =~ "refused"
-    assert SalixIM.GroupTriage.Slack.rollout_status(tenant) == {:ok, true}
-  end
-
-  test "the release task refuses wildcard and empty tenants on preview and status" do
-    for tenant <- ["*", ""], action <- [:status, :enable, :disable] do
-      assert_raise RuntimeError, ~r/invalid_tenant/, fn ->
-        release(tenant, action)
-      end
-    end
   end
 end

@@ -315,7 +315,7 @@ defmodule SalixAgent.CapabilityRequestStore.PG do
 
   defp surface_page(group, tenant, conversation, now, phase, cursor, limit) do
     {updated, created, request} = cursor || {nil, 0, ""}
-    active = "(status='pending' AND expires_at>to_timestamp($4::bigint))"
+    active = "(status IN ('pending','executing') AND expires_at>to_timestamp($4::bigint))"
     condition = if phase == :pending, do: active, else: "NOT " <> active
 
     case query(
@@ -474,7 +474,7 @@ defmodule SalixAgent.CapabilityRequestStore.PG do
         case kind do
           :expiry ->
             {"expires_at",
-             "status='pending' AND request_type IN ('location','channel_link','plugin_install')"}
+             "((status='pending' AND request_type IN ('location','channel_link','plugin_install','personal_im_send')) OR (status='executing' AND request_type='personal_im_send'))"}
 
           :delivery ->
             {"result_delivery_due_at",
@@ -487,7 +487,7 @@ defmodule SalixAgent.CapabilityRequestStore.PG do
              """
              SELECT group_id,request_id,#{column},#{@columns}
              FROM salix_capability_requests
-             WHERE #{condition} AND #{column} <= clock_timestamp()
+             WHERE (#{condition}) AND #{column} <= clock_timestamp()
                AND ($1::timestamptz IS NULL OR
                     (#{column},group_id,request_id)>($1,$2,$3))
              ORDER BY #{column},group_id,request_id LIMIT $4

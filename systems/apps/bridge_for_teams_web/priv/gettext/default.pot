@@ -3897,3 +3897,43 @@ msgstr ""
 #: lib/bridge_for_teams_web/controllers/dashboard_swarm_stillfail.ex
 msgid "This Monoid workspace is already connected to this Agent Swarm."
 msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+#, elixir-autogen
+msgid "That document cannot be edited."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+#, elixir-autogen
+msgid "The text is too long. Keep it under 64 KB."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+#, elixir-autogen
+msgid "is too long"
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_operators.ex
+#, elixir-autogen
+msgid "It changed since you opened it. Close, reopen and make your change again."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_skills.ex
+#, elixir-autogen
+msgid "Skill saved."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_skills.ex
+#, elixir-autogen
+msgid "Give the skill a name."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_skills.ex
+#, elixir-autogen
+msgid "Write the steps."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_skills.ex
+#, elixir-autogen
+msgid "Reload the skill and try again."
+msgstr ""

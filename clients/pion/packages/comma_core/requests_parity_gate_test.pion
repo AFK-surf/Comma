@@ -421,3 +421,26 @@ test "Sharing off in another workspace drops the cache and ignores a late refres
   h.cmd(.SelectWorkspace("ws_1"))
   debug_assert(c.pending_location_requests().length() == 1 && c.pending_location_requests()[0].id == "a", "only Personal")
 }
+
+// agent-requests.test.ts "reads a task_create request and settles it through agentRequests.completeTaskCreate": a New
+// task card is read with its prompt and title, its completion posts what was made to `task-create`, and the request
+// the server gives back takes its place with what it made.
+test "Agent requests: a task_create card is read and completed through task-create with what was made" {
+  let h = rp_requests("{\"id\":\"cap-task\",\"type\":\"task_create\",\"status\":\"pending\",\"outcome\":null,\"expires_at\":2000,\"created_at\":1400,\"source_message_id\":\"m_1\",\"task_create\":{\"prompt\":\"Fix the login page\",\"title\":\"Fix login\"}}")
+  let rs = h.core.chat_cards("t_run").requests
+  debug_assert(rs.length() == 1 && rs[0].expires_at == Some(2000000L), "the card, its deadline in ms")
+  match rs[0].kind {
+    comma_protocol::AgentRequestKind::TaskCreate(prompt, title, result) => debug_assert(prompt == "Fix the login page" && title == "Fix login" && result.is_none(), "its prompt and title, nothing made yet")
+    _ => debug_assert(false, "a task_create request")
+  }
+  h.cmd(CoreCmd::CompleteTaskCreate("g_1", "t_run", "cap-task", "task", [("conversation_id", "cnv-task-1"), ("group_id", "grp-task-1"), ("target_label", "Lin's Mac"), ("model_label", "claude-fable-5-2")].to_imm()))
+  let path = "/v1/comma/groups/g_1/conversations/t_run/requests/cap-task/task-create"
+  debug_assert(lv_body(h, "POST", path) == "{\"kind\":\"task\",\"conversation_id\":\"cnv-task-1\",\"group_id\":\"grp-task-1\",\"target_label\":\"Lin's Mac\",\"model_label\":\"claude-fable-5-2\"}", "what was made: " + lv_body(h, "POST", path))
+  let _ = h.respond("POST", path, 200, "{\"id\":\"cap-task\",\"type\":\"task_create\",\"status\":\"completed\",\"outcome\":\"created\",\"task_create\":{\"prompt\":\"Fix the login page\",\"title\":\"Fix login\",\"result\":{\"kind\":\"task\",\"conversation_id\":\"cnv-task-1\",\"group_id\":\"grp-task-1\",\"target_label\":\"Lin's Mac\",\"model_label\":\"claude-fable-5-2\"}}}")
+  let after = h.core.chat_cards("t_run").requests
+  debug_assert(after.length() == 1 && after[0].status == "completed" && after[0].outcome == Some("created"), "completed as created")
+  match after[0].kind {
+    comma_protocol::AgentRequestKind::TaskCreate(_, _, Some(r)) => debug_assert(r.kind == "task" && r.conversation_id == "cnv-task-1" && r.target_label == "Lin's Mac" && r.model_label == "claude-fable-5-2", "what it made")
+    _ => debug_assert(false, "its result")
+  }
+}

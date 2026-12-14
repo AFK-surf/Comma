@@ -5,7 +5,6 @@ defmodule SalixIM.SlackThreadRouteOwnerTest do
 
   use SalixAgent.TestSupport.Settle
   alias SalixIM.Provider.Slack.ThreadRouteOwner
-  alias SalixIM.Triage.SlackEffectAdapter
   alias SalixStore.{CasRecord, Keys, S3, ULID}
 
   setup do
@@ -275,69 +274,6 @@ defmodule SalixIM.SlackThreadRouteOwnerTest do
                String.duplicate("f", 64),
                fn _reservation -> :third_reservation_entered end
              )
-  end
-
-  defmodule RouteFreshPort do
-    def check(_claim, opts) do
-      scope = Keyword.fetch!(opts, :scope)
-      triage_identity = Keyword.fetch!(opts, :triage_identity)
-
-      case ThreadRouteOwner.verify_claim(scope, :triage, triage_identity) do
-        {:ok, :triage} ->
-          {:ok,
-           %{
-             status: :fresh,
-             authority_ref: triage_identity,
-             route_scope: scope,
-             route_claim_identity: triage_identity
-           }}
-
-        _other ->
-          {:ok, %{status: :stale, reason: :source_route_changed}}
-      end
-    end
-  end
-
-  defmodule TaskCompetingReplyPort do
-    def lookup(_claim, _opts), do: {:ok, :not_delivered}
-    def prepare(claim, _opts), do: {:ok, %{operation_ref: claim.obligation_id}}
-
-    def deliver(_claim, prepared, opts) do
-      task_claim =
-        ThreadRouteOwner.claim_task(
-          Keyword.fetch!(opts, :scope),
-          Keyword.fetch!(opts, :task_identity)
-        )
-
-      SystemsRuntime.Proc.send(
-        Keyword.fetch!(opts, :test_pid),
-        {:task_claim_during_provider_write, task_claim}
-      )
-
-      {:ok, {:confirmed, prepared.operation_ref}}
-    end
-
-    def complete(_claim, _prepared, {:confirmed, operation_ref}, opts) do
-      task_claim =
-        ThreadRouteOwner.claim_task(
-          Keyword.fetch!(opts, :scope),
-          Keyword.fetch!(opts, :task_identity)
-        )
-
-      SystemsRuntime.Proc.send(
-        Keyword.fetch!(opts, :test_pid),
-        {:task_claim_during_local_completion, task_claim}
-      )
-
-      {:ok,
-       %{
-         operation_ref: operation_ref,
-         channel_id: "C-final-effect-only",
-         message_ts: "101.000001",
-         already_delivered: false,
-         external_writes: 1
-       }}
-    end
   end
 
   defp route_scope(suffix) do

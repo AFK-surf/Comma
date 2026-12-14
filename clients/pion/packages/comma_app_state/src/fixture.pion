@@ -58,6 +58,9 @@ pub enum Part {
   Card(Card)
   // A Task's station turn that failed (`task_turn_failed`), rendered as a structured notice card.
   TurnFailed(TurnFailure)
+  // A Task together's line for its people: someone joined, left it or was taken out (status: joined, left or removed;
+  // their user id), MessageRow.tsx `memberChange`.
+  MemberChange(String, String)
 }
 
 ///|
@@ -342,6 +345,29 @@ fn time_of_day(local : Int64, zh : Bool) -> String {
   } else {
     let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
     "\{h12}:\{pad} " + (if h24 < 12 { "AM" } else { "PM" })
+  }
+}
+
+///|
+/// A moment as `new Date(ms).toLocaleString(locale)` says it on this machine's clock (`set_local_offset`): the date and
+/// the time to the second, "10/27/2025, 10:40:49 AM", in Chinese "2025/10/27 10:40:49" (Settings › Archived tasks'
+/// and Shared tasks' rows: two archived in one minute told apart); "—" for none.
+pub fn locale_date_time(ms : Int64, zh : Bool) -> String {
+  if ms <= 0L {
+    return "—"
+  }
+  let local = local_ms(ms)
+  let (y, m, d) = civil(day_of(local))
+  let secs = (local - day_of(local) * 86400000L) / 1000L
+  let h24 = (secs / 3600L).to_int()
+  let mi = ((secs / 60L) % 60L).to_int()
+  let se = (secs % 60L).to_int()
+  let two = fn(n : Int) { if n < 10 { "0\{n}" } else { "\{n}" } }
+  if zh {
+    "\{y}/\{m}/\{d} " + two(h24) + ":" + two(mi) + ":" + two(se)
+  } else {
+    let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
+    "\{m}/\{d}/\{y}, \{h12}:" + two(mi) + ":" + two(se) + (if h24 < 12 { " AM" } else { " PM" })
   }
 }
 

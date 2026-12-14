@@ -728,6 +728,17 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
 
   def list_active_org_bindings(_), do: {:error, :invalid_org_id}
 
+  @doc "Reads the organization's member personal IM policy (`BridgeForTeams.MemberImPolicy`)."
+  @spec member_im_policy(Ecto.UUID.t()) ::
+          {:ok,
+           %{
+             require_directory_email_match: boolean(),
+             personal_im_attribution_suffix: boolean(),
+             disabled_personal_im_capabilities: [String.t()]
+           }}
+          | {:error, :invalid_org_id | :not_found}
+  def member_im_policy(org_id), do: BridgeForTeams.MemberImPolicy.for_org(org_id)
+
   @doc """
   List Agent Swarms (projects) in `org_id` accessible to `bft_user_id`, strictly
   enforcing active Team Workspace binding and `Memberships.project_role/2` RBAC

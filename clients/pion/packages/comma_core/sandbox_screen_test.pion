@@ -1,0 +1,76 @@
+// A screen view of a Task's sandbox (station_duplex.pion `keep_sandbox_screen`, `screen-views.ts` `run`'s `task`): its
+// screen asked of the sandbox before the station's list, again each minute while it is open, never after its close;
+// another device named fails it.
+
+test "screen view of a Task's sandbox: asked first, again each minute, and no more once closed" {
+  let h = signed_in_host()
+  dx_open(h, "s", "dev_1", "display")
+  h.cmd(CoreCmd::KeepSandboxScreen("s", "t_1"))
+  let ask = "/sessions/t_1/screen"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"station_id\":\"mac-1\"}"), "the device's station read")
+  debug_assert(dx_view(h, "s").phase == DuplexPhase::Resolving && h.mesh_asks.length() == 0, "its list waits for the sandbox")
+  let mut asked = 0
+  for r in h.waiting() {
+    if r.req.method == "POST" && r.req.path.ends_with(ask) {
+      asked += 1
+      h.answer_id(r.id, 200, [], "{\"device_id\":\"dev_1\"}".to_bytes())
+    }
+  }
+  debug_assert(asked == 1, "the sandbox asked once")
+  debug_assert(dx_view(h, "s").phase == DuplexPhase::Listing, "then the station's list")
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, DX_ME), "me")
+  h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "a credential")
+  h.mesh_done(dx_last(h).0, MeshResult::MeshAnswered(200, [], "{\"screens\":[{\"id\":\"display\"}]}".to_bytes()))
+  let sid = h.mesh_duplexes[0].0
+  h.mesh_head(sid, 200, [])
+  debug_assert(dx_view(h, "s").phase == DuplexPhase::Open, "its view open")
+  // (a minute on, twice: asked again each time)
+  for round in 0..<2 {
+    h.advance(60000L)
+    let mut again = 0
+    for r in h.waiting() {
+      if r.req.method == "POST" && r.req.path.ends_with(ask) {
+        again += 1
+        h.answer_id(r.id, 200, [], "{\"device_id\":\"dev_1\"}".to_bytes())
+      }
+    }
+    debug_assert(again == 1, "asked again after a minute: round \{round}")
+  }
+  // (a third ask under way as it closes: given up)
+  h.advance(60000L)
+  debug_assert(sb_asks(h, ask) == 1, "a third ask under way")
+  h.cmd(CoreCmd::DuplexClose("s"))
+  h.advance(180000L)
+  let mut late = 0
+  for r in h.waiting() {
+    if r.req.path.ends_with(ask) {
+      late += 1
+    }
+  }
+  debug_assert(late == 0, "nothing asked once closed")
+}
+
+test "screen view of a Task's sandbox: another device named, or the ask refused, fails the view before its list" {
+  let h = signed_in_host()
+  dx_open(h, "a", "dev_1", "display")
+  h.cmd(CoreCmd::KeepSandboxScreen("a", "t_1"))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/coding/sessions/t_1/screen", 200, "{\"device_id\":\"dev_9\"}"), "the sandbox names another device")
+  let a = dx_view(h, "a")
+  debug_assert(a.phase == DuplexPhase::Failed && a.error == "unsupported" && a.message == "That Task's sandbox is another device now.", "another device: unsupported")
+  dx_open(h, "b", "dev_1", "display")
+  h.cmd(CoreCmd::KeepSandboxScreen("b", "t_2"))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/coding/sessions/t_2/screen", 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"Not yours.\"}}"), "refused")
+  debug_assert(dx_view(h, "b").phase == DuplexPhase::Failed && dx_view(h, "b").error == "forbidden", "refused: its code")
+  debug_assert(h.mesh_asks.length() == 0, "no list asked for either")
+}
+
+fn sb_asks(h : FakeHost, ask : String) -> Int {
+  let mut n = 0
+  for r in h.waiting() {
+    if r.req.path.ends_with(ask) {
+      n += 1
+    }
+  }
+  n
+}

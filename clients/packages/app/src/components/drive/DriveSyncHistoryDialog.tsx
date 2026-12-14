@@ -8,11 +8,9 @@ import {
   Folder1Icon,
   InboxIcon,
   ReloadIcon,
-  XIcon,
 } from "@comma/ui/components/icons";
 import { useState } from "react";
 import { Button as AriaButton } from "react-aria-components";
-import { ShellIconButtonControl } from "../ShellIconButton";
 import { panelTabButton } from "../panelTabButton";
 import { driveSecondaryButton } from "./driveButtonStyles";
 import { DriveFileName } from "./DriveFileName";
@@ -158,18 +156,9 @@ export function DriveSyncHistoryDialog({
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
+      showCloseButton
       title={messages.drive_sync_history_title()}
     >
-      {/* The panel is `relative`, so the close control sits where the built-in
-          one would; it is the transfer panel's, so one dismiss affordance
-          carries across Drive's surfaces. */}
-      <ShellIconButtonControl
-        aria-label={messages.common_close()}
-        className="absolute top-lg right-lg"
-        data-testid="drive-sync-history-close"
-        icon={<XIcon className="comma-input-icon" />}
-        onPress={onClose}
-      />
       <div
         className="flex w-full flex-col gap-lg"
         data-testid="drive-sync-history-dialog"

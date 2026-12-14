@@ -1710,8 +1710,8 @@ p.bft-health-reasons {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   padding: 0;
   border: 0;
   border-radius: 4px;
@@ -1726,8 +1726,8 @@ p.bft-health-reasons {
 }
 
 .bft-sched-search-clear svg {
-  width: 12px;
-  height: 12px;
+  width: 16px;
+  height: 16px;
 }
 
 .bft-sched-toolbar-secondary {
@@ -7641,6 +7641,17 @@ p.bft-health-reasons {
   font-weight: 400;
 }
 
+/* Where it works: the head's second hairline row, its values one button high. */
+.bft-operator-work .bft-operator-person-value {
+  min-height: 28px;
+}
+
+.bft-operator-person-count {
+  flex: none;
+  color: var(--bft-text-3);
+  font-weight: 400;
+}
+
 .bft-operator-person-note {
   color: var(--bft-text-3);
   font-size: var(--text-xs);
@@ -7663,6 +7674,10 @@ p.bft-health-reasons {
     border-top: 1px solid var(--bft-line);
     border-left: 0;
   }
+
+  .bft-operator-work .bft-operator-person-value {
+    min-height: 0;
+  }
 }
 
 .bft-operator-grid {
@@ -7676,7 +7691,8 @@ p.bft-health-reasons {
   overflow: auto;
 }
 
-.bft-operator-grid .bft-panel-body.bft-operator-schedules {
+.bft-operator-grid .bft-panel-body.bft-operator-schedules,
+.bft-operator-grid .bft-panel-body.bft-operator-tools-body {
   max-height: none;
   overflow: visible;
 }
@@ -7691,4 +7707,272 @@ p.bft-health-reasons {
   .bft-operator-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* A panel header with more than one link, kept together at its end. */
+.bft-panel-links {
+  display: flex;
+  margin-left: auto;
+  align-items: baseline;
+  gap: var(--spacing-xl);
+}
+
+.bft-panel-links .bft-panel-link {
+  margin-left: 0;
+}
+
+/* What it remembers: across the grid, three hairline columns. */
+.bft-operator-brain {
+  container-type: inline-size;
+  grid-column: 1 / -1;
+}
+
+.bft-operator-brain-intro {
+  margin: 0;
+  padding: var(--spacing-lg) var(--spacing-xl) var(--spacing-md);
+}
+
+.bft-operator-brain-latest {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.bft-operator-playbooks {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bft-operator-playbooks li {
+  display: flex;
+  min-width: 0;
+}
+
+.bft-operator-playbooks .bft-link {
+  max-width: 100%;
+  text-align: left;
+}
+
+.bft-operator-playbook-delete {
+  align-self: flex-start;
+}
+
+/* The hire's company tools: the role's data sources, the rest folded away. */
+.bft-hire-plugins {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-md);
+}
+
+.bft-hire-plugins > details[open] > summary {
+  margin-bottom: var(--spacing-md);
+}
+
+/* Personal Feishu / Lark member policy, grouped capabilities, and health check. */
+.bft-im-policy {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.bft-im-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bft-im-card {
+  overflow: hidden;
+  border: 1px solid var(--bft-line);
+  border-radius: var(--bft-radius);
+  background: var(--bft-canvas);
+}
+
+.bft-im-switch-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+}
+
+.bft-im-switch-row + .bft-im-switch-row {
+  border-top: 1px solid var(--bft-line);
+}
+
+.bft-im-switch-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.bft-im-switch-title {
+  margin: 0;
+  color: var(--bft-text);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.bft-im-switch-hint {
+  margin: 3px 0 0;
+  color: var(--bft-text-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.bft-im-switch-control {
+  flex: 0 0 auto;
+  padding-top: 1px;
+}
+
+.bft-im-admin-note {
+  margin: 0;
+  color: var(--bft-text-3);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.bft-im-subhead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bft-im-subhead-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.bft-im-subhead-title {
+  margin: 0;
+  color: var(--bft-text);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.bft-im-subhead-desc {
+  margin: 2px 0 0;
+  color: var(--bft-text-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.bft-im-subhead-meta {
+  flex: 0 0 auto;
+  padding-top: 2px;
+  color: var(--bft-text-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bft-im-cap-group {
+  padding: 12px 16px 14px;
+}
+
+.bft-im-cap-group + .bft-im-cap-group {
+  border-top: 1px solid var(--bft-line);
+}
+
+.bft-im-cap-group-label {
+  margin: 0 0 10px;
+  color: var(--bft-text-3);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.bft-im-cap-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 24px;
+}
+
+@media (max-width: 560px) {
+  .bft-im-cap-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.bft-im-health-provider + .bft-im-health-provider {
+  border-top: 1px solid var(--bft-line);
+}
+
+.bft-im-health-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+.bft-im-health-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.bft-im-health-name {
+  color: var(--bft-text);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.bft-im-health-details {
+  border-top: 1px solid var(--bft-line);
+  background: var(--bft-sidebar);
+  padding: 10px 16px 12px;
+}
+
+.bft-im-health-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bft-im-health-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.bft-im-health-row-label {
+  min-width: 0;
+  color: var(--bft-text-2);
+}
+
+.bft-im-health-row-value {
+  flex: 0 0 auto;
+  color: var(--bft-text-3);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.bft-im-health-guide {
+  margin: 8px 0 0;
+  padding-top: 8px;
+  border-top: 1px dashed var(--bft-line);
+  color: var(--bft-text-3);
+  font-size: 12px;
+  line-height: 1.5;
 }

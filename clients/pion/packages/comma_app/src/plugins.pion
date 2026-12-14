@@ -978,10 +978,15 @@ fn resource_row(parent : view::View, artwork : (view::View) -> Unit, name : Stri
 
 // (a skill's artwork: PluginArtwork sm with `<CubeIcon className="text-fg-tertiary" />`, Plugins.tsx:1637)
 fn cube_artwork(parent : view::View) -> Unit {
+  icon_artwork(parent, "CubeIcon")
+}
+
+// (PluginArtwork sm around a design-system glyph, `text-fg-tertiary`)
+fn icon_artwork(parent : view::View, icon : String) -> Unit {
   let _ = parent.box(fn(a : view::View) -> Unit {
     let _ = a.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
     comma_ui::face(a, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
-    let _ = comma_ui::icon_node(a, ic("CubeIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().fg_tertiary })
+    let _ = comma_ui::icon_node(a, ic(icon), comma_ui::tw(3.5), fn() { comma_ui::colors().fg_tertiary })
   })
 }
 
@@ -1330,6 +1335,16 @@ fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : c
           })
         }
       })
+    }
+    // (the personal IM account it is bound to, under the name: `col-span-2 col-start-2`)
+    match src.account {
+      Some(id) => {
+        let _ = li.box(fn(under : view::View) -> Unit {
+          let _ = under.padding(view::Live::Is((comma_tokens::space_3xl + comma_tokens::space_md, 0.0, 0.0, 0.0)))
+          plugin_source_identity(under, id, Some(layer))
+        })
+      }
+      None => ()
     }
     // (ConfirmationPanel, under the name and the actions: `pt-sm`, `flex flex-col gap-md rounded-2xl bg-secondary p-md`,
     // the account `text-pretty text-sm text-primary`, then Confirm (primary) and Cancel (tertiary-gray), `gap-sm`)
@@ -1810,7 +1825,7 @@ fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer
       }
       // (PluginDetail's own sections, MCPs then Skills (`gap-xs` lists of PluginResourceRow), then the installed plugin's:
       // its stations, its tool groups, its personal sources (PluginsRoute.tsx:361))
-      if p.tools.length() > 0 {
+      if p.tools.length() > 0 && !blender_page(m, p.id) {
         detail_section(body, msg("plugins_mcps"), fn(sec : view::View) {
           let _ = sec.box(fn(l : view::View) -> Unit {
             let _ = l.gap(view::Live::Is(comma_tokens::space_xs))
@@ -1831,6 +1846,9 @@ fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer
           })
         })
       }
+      if blender_page(m, p.id) {
+        blender_section(body, m, p, installed)
+      }
       if installed {
         // (nothing read yet: the stations' heading over no rows, the rest unseen until their first read)
         let d = pd.unwrap_or(no_detail(p.id))
@@ -1843,6 +1861,14 @@ fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer
         plugin_personal_sources_section(body, m, p, d, layer)
       }
     })
+    // (Feishu's and Lark's own: the owner's personal IM settings, mounted once with the installed plugin's page)
+    col.show(fn() {
+      match comma_app_state::find_plugin(m.plugins.get(), id) {
+        // (`installed`, as PluginsRoute.tsx mounts it: kept while the plugin is being authorized again)
+        Some(p) => p.installed && (p.id == "feishu" || p.id == "lark")
+        None => false
+      }
+    }, fn(sec : view::View) -> Unit { personal_im_settings_section(sec, m, id, signals::untracked(fn() { m.ui.workspace_id.get() }), Some(layer)) })
   })
 }
 

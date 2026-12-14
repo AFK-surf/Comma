@@ -15,6 +15,7 @@ import { Dialog } from "@comma/ui/components/dialog";
 import {
   CalendarIcon,
   CircleMinusOutlineIcon,
+  CircleXIcon,
   InviteIcon,
   LoaderIcon,
   MoreHorizontalIcon,
@@ -43,6 +44,13 @@ const TODOS_LIMIT = 5;
 const LOOPS_LIMIT = 5;
 const COLLABS_LIMIT = 5;
 const CONNECTED_LOGOS_LIMIT = 5;
+const CLOSED_COLLAB_TASK_STATUSES = new Set([
+  "completed",
+  "cancelled",
+  "archived",
+  "deleted",
+  "failed",
+]);
 
 const PURE_CALENDAR_APP_IDS = new Set(["googlecalendar", "calendar", "applecalendar"]);
 
@@ -666,6 +674,7 @@ export function buildHomeDailyReminders({
   }
 
   for (const item of collaborations ?? []) {
+    if (item.task_status && CLOSED_COLLAB_TASK_STATUSES.has(item.task_status)) continue;
     if (seenCollabTaskIds.has(item.task.id)) continue;
     seenCollabTaskIds.add(item.task.id);
     const invited = item.status === "invited";
@@ -752,6 +761,9 @@ export interface HomeDailyRemindersProps {
   discovering?: boolean | undefined;
   envelope?: RecommendationEnvelope | undefined;
   items: readonly HomeReviewItem[];
+  onCloseCollaboration?:
+    | ((task: TaskViewModel) => Promise<boolean> | boolean | void)
+    | undefined;
   onConnectApps?: (() => void) | undefined;
   onFocusItem?: ((itemId: string) => void) | undefined;
   onLeaveCollaboration?:
@@ -786,6 +798,7 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
   discovering = false,
   envelope,
   items,
+  onCloseCollaboration,
   onConnectApps,
   onFocusItem,
   onLeaveCollaboration,
@@ -804,6 +817,7 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
   const locale = useCommaLocale();
   const messages = useCommaMessages();
   const [leavingIds, setLeavingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [closingIds, setClosingIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const visibleCollaborations = useMemo(
     () =>
@@ -811,6 +825,35 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
         ? collaborations?.filter((item) => !leavingIds.has(item.id))
         : collaborations,
     [collaborations, leavingIds]
+  );
+
+  const visibleTasks = useMemo(
+    () =>
+      closingIds.size > 0
+        ? tasks?.filter((task) => !closingIds.has(task.conversationId))
+        : tasks,
+    [tasks, closingIds]
+  );
+
+  const handleCloseCollaboration = useCallback(
+    (task: TaskViewModel) => {
+      if (!onCloseCollaboration) return;
+      setClosingIds((prev) => {
+        const next = new Set(prev);
+        next.add(task.conversationId);
+        return next;
+      });
+      const clearClosing = () => {
+        setClosingIds((prev) => {
+          if (!prev.has(task.conversationId)) return prev;
+          const next = new Set(prev);
+          next.delete(task.conversationId);
+          return next;
+        });
+      };
+      void Promise.resolve(onCloseCollaboration(task)).then(clearClosing, clearClosing);
+    },
+    [onCloseCollaboration]
   );
 
   const handleLeaveCollaboration = useCallback(
@@ -848,7 +891,7 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
         items,
         locale,
         people,
-        tasks,
+        tasks: visibleTasks,
         upcomingMeetings,
         waitingLabel: messages.people_tasks_waiting(),
       }),
@@ -861,7 +904,7 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
       locale,
       messages,
       people,
-      tasks,
+      visibleTasks,
       upcomingMeetings,
     ]
   );
@@ -1152,6 +1195,9 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
                   <HomeDailyCollabRow
                     collab={collab}
                     key={collab.id}
+                    onCloseCollaboration={
+                      onCloseCollaboration ? handleCloseCollaboration : undefined
+                    }
                     onLeaveCollaboration={
                       onLeaveCollaboration ? handleLeaveCollaboration : undefined
                     }
@@ -1212,11 +1258,13 @@ export const HomeDailyReminders = memo(function HomeDailyReminders({
 
 function HomeDailyCollabRow({
   collab,
+  onCloseCollaboration,
   onLeaveCollaboration,
   onOpenCollaboration,
   onOpenTask,
 }: {
   collab: HomeDailyCollabReminder;
+  onCloseCollaboration?: ((task: TaskViewModel) => void) | undefined;
   onLeaveCollaboration?: ((collaboration: Collaboration) => void) | undefined;
   onOpenCollaboration?: ((collaboration: Collaboration) => void) | undefined;
   onOpenTask?: ((task: TaskViewModel) => void) | undefined;
@@ -1224,12 +1272,26 @@ function HomeDailyCollabRow({
   const messages = useCommaMessages();
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmingLeave, setConfirmingLeave] = useState(false);
+  const [confirmingClose, setConfirmingClose] = useState(false);
 
   const memberCollab =
     collab.kind === "collaboration" && collab.collaboration?.status === "active"
       ? collab.collaboration
       : undefined;
   const canLeave = Boolean(memberCollab && onLeaveCollaboration);
+
+  const hostedCollabTask =
+    collab.kind === "hosted_task" &&
+    collab.task &&
+    (collab.status === "in_progress" || collab.status === "needs_review") &&
+    typeof collab.task.archiveVersion === "number" &&
+    collab.task.archiveVersion > 0 &&
+    collab.task.runsOn?.kind !== "stillfail" &&
+    !collab.task.host
+      ? collab.task
+      : undefined;
+  const canClose = Boolean(hostedCollabTask && onCloseCollaboration);
+  const hasRowActions = canLeave || canClose;
 
   const interactive =
     collab.kind === "hosted_task"
@@ -1247,7 +1309,7 @@ function HomeDailyCollabRow({
   const button = (
     <button
       className={
-        canLeave
+        hasRowActions
           ? "comma-fp-daily-row comma-fp-daily-row--has-actions"
           : "comma-fp-daily-row"
       }
@@ -1301,7 +1363,7 @@ function HomeDailyCollabRow({
     </button>
   );
 
-  if (!canLeave || !memberCollab) {
+  if (!hasRowActions) {
     return <li className="comma-fp-daily-item">{button}</li>;
   }
 
@@ -1334,24 +1396,39 @@ function HomeDailyCollabRow({
                 onAction={(key) => {
                   if (String(key) === "leave") {
                     setConfirmingLeave(true);
+                  } else if (String(key) === "close") {
+                    setConfirmingClose(true);
                   }
                 }}
               >
-                <MenuItem
-                  contentClassName="h-8"
-                  gutter="none"
-                  icon={<CircleMinusOutlineIcon />}
-                  id="leave"
-                  tone="destructive"
-                >
-                  {messages.people_member_leave()}
-                </MenuItem>
+                {canLeave ? (
+                  <MenuItem
+                    contentClassName="h-8"
+                    gutter="none"
+                    icon={<CircleMinusOutlineIcon />}
+                    id="leave"
+                    tone="destructive"
+                  >
+                    {messages.people_member_leave()}
+                  </MenuItem>
+                ) : null}
+                {canClose ? (
+                  <MenuItem
+                    contentClassName="h-8"
+                    gutter="none"
+                    icon={<CircleXIcon />}
+                    id="close"
+                    tone="destructive"
+                  >
+                    {messages.people_collab_close()}
+                  </MenuItem>
+                ) : null}
               </Menu>
             </MenuPopover>
           </MenuTrigger>
         </div>
       </div>
-      {confirmingLeave ? (
+      {confirmingLeave && memberCollab ? (
         <Dialog
           actions={[
             {
@@ -1374,6 +1451,31 @@ function HomeDailyCollabRow({
             if (!open) setConfirmingLeave(false);
           }}
           title={messages.people_member_leave_title()}
+        />
+      ) : null}
+      {confirmingClose && hostedCollabTask ? (
+        <Dialog
+          actions={[
+            {
+              hierarchy: "secondary-gray",
+              label: messages.people_cancel(),
+              onPress: () => setConfirmingClose(false),
+            },
+            {
+              hierarchy: "destructive",
+              label: messages.people_collab_close_confirm(),
+              onPress: () => {
+                setConfirmingClose(false);
+                onCloseCollaboration?.(hostedCollabTask);
+              },
+            },
+          ]}
+          description={messages.people_collab_close_description()}
+          isOpen
+          onOpenChange={(open) => {
+            if (!open) setConfirmingClose(false);
+          }}
+          title={messages.people_collab_close_title()}
         />
       ) : null}
     </li>

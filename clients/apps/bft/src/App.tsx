@@ -28,7 +28,7 @@ import { LarkTriagePage } from "./LarkTriagePage";
 import { MeetingsPage } from "./MeetingsPage";
 import { MembersPage } from "./MembersPage";
 import { messages } from "./messages";
-import { orgHref, projectHref, settingsPaths } from "./navSpec";
+import { orgHref, projectHref, settingsPaths, triagePaths } from "./navSpec";
 import { OnboardingWizard } from "./OnboardingWizard";
 import { GroupCoveragePage } from "./GroupCoveragePage";
 import { OverviewPage } from "./OverviewPage";
@@ -73,7 +73,7 @@ import { OrgSchedulesPage } from "./OrgSchedulesPage";
 import { scheduledView, SwarmTasksPage } from "./SwarmTasksPage";
 import { AlwaysOnSandboxesPage } from "./AlwaysOnSandboxesPage";
 import { TaskDetailPage, taskTitle } from "./TaskDetailPage";
-import { TriagePage } from "./TriagePage";
+import { TriageKnowledgePage } from "./TriageKnowledge";
 import { UsagePage } from "./UsagePage";
 import {
   ErrorState,
@@ -209,25 +209,28 @@ function OrgPage({ route }: { route: OrgPageRoute }) {
       );
     case "org-lark-triage":
       return (
-        <OrgRoute key={route.view} title={messages.nav.larkTriage}>
-          {(context) =>
-            adminPage(context, "triage", route.org, () => (
-              <LarkTriagePage org={route.org} view={route.view} />
-            ))
-          }
-        </OrgRoute>
+        <Replace
+          to={`${orgHref(
+            route.org,
+            route.view === "timeline" ? triagePaths.timeline : triagePaths.overview
+          )}${window.location.search}`}
+        />
       );
     case "org-triage":
-      return (
-        <OrgRoute key={route.view} title={messages.nav.slackTriage}>
+      return route.retired ? (
+        <Replace
+          to={`${orgHref(route.org, triagePaths.overview)}${window.location.search}`}
+        />
+      ) : (
+        <OrgRoute key={route.view} title={messages.nav.triage}>
           {(context) =>
-            adminPage(context, "triage", route.org, () => (
-              <TriagePage
-                org={route.org}
-                retired={route.retired ?? false}
-                view={route.view}
-              />
-            ))
+            adminPage(context, "triage", route.org, () =>
+              route.view === "knowledge" ? (
+                <TriageKnowledgePage org={route.org} />
+              ) : (
+                <LarkTriagePage org={route.org} view={route.view} />
+              )
+            )
           }
         </OrgRoute>
       );

@@ -1,0 +1,33 @@
+// How far a download got (`NetEvent::DownloadProgress`): its whole size from its head, told at its first bytes and then
+// at most each `DOWNLOAD_PROGRESS_US`, never once given up.
+
+test "download progress: the whole size from content-length, in any case; none when unsaid, wrong or chunked" {
+  debug_assert(download_total([("Content-Type", "video/mp4"), ("Content-Length", "67318579")]) == 67318579L, "said")
+  debug_assert(download_total([("content-length", " 0 ")]) == 0L, "an empty file")
+  debug_assert(download_total([("CONTENT-LENGTH", "12")]) == 12L, "any case")
+  debug_assert(download_total([("Content-Type", "video/mp4")]) == -1L, "unsaid")
+  debug_assert(download_total([("Content-Length", "-5")]) == -1L, "negative")
+  debug_assert(download_total([("Content-Length", "12ab")]) == -1L, "not a number")
+  debug_assert(download_total([("Content-Length", "")]) == -1L, "empty")
+  debug_assert(download_total([("Content-Length", "99999999999999999999")]) == -1L, "too long")
+  debug_assert(download_total([("Transfer-Encoding", "chunked"), ("Content-Length", "12")]) == -1L, "chunked")
+}
+
+test "download progress: told at the first bytes, then at most once each interval, never once given up" {
+  let m = DownloadMeter::new()
+  debug_assert(m.due(1000000L, true), "the first bytes told")
+  debug_assert(!m.due(1000001L, true), "not again at once")
+  debug_assert(!m.due(1000000L + DOWNLOAD_PROGRESS_US - 1L, true), "not before the interval")
+  debug_assert(m.due(1000000L + DOWNLOAD_PROGRESS_US, true), "told once it passed")
+  // (a thousand pieces in one interval: told once)
+  let mut told = 0
+  for i in 0..<1000 {
+    if m.due(2000000L + i.to_int64() * 100L, true) {
+      told = told + 1
+    }
+  }
+  debug_assert(told == 1, "bounded: once in the interval, \{told}")
+  let gone = DownloadMeter::new()
+  debug_assert(!gone.due(1000000L, false), "given up or its write failed: never told")
+  debug_assert(!gone.due(9000000L, false), "still never")
+}

@@ -411,6 +411,11 @@ defmodule BridgeForTeams.Salix.Client do
               tenant_id :: String.t(),
               provider :: String.t()
             ) :: :ok | result()
+  @callback oauth_app_health(
+              tenant_id :: String.t(),
+              provider :: String.t(),
+              opts :: keyword()
+            ) :: result()
 
   # ---- Tenant Signal number (Salix.Control.Signal, app :salix_web) ----
   # The tenant's own Signal number overrides the platform number for new
@@ -843,6 +848,40 @@ defmodule BridgeForTeams.Salix.Client do
               actor :: map()
             ) :: result()
 
+  # Replace one workspace file only if it is still the version the caller
+  # read: `base_hash` is the SHA-256 (lowercase hex) of that content, or nil
+  # when the file did not exist. `{:error, :changed}` when it is another
+  # version now, and nothing is written.
+  @callback replace_agent_file(
+              agent_id :: String.t(),
+              path :: String.t(),
+              body :: binary(),
+              base_hash :: String.t() | nil
+            ) :: result()
+  @optional_callbacks replace_agent_file: 4
+
+  # Replace an editable group-level skill's SKILL.md as an authenticated human
+  # control-plane actor (`SalixAgent.SkillCatalog.update/5`). BFT authorizes
+  # the actor first; Salix enforces the group/editable boundary store-side.
+  # `base_hash` is the SHA-256 of the SKILL.md the person edited:
+  # `{:error, :skill_changed}` when it changed since.
+  @callback update_agent_skill(
+              agent_id :: String.t(),
+              tenant_id :: String.t(),
+              skill_id :: String.t(),
+              content :: binary(),
+              actor :: map(),
+              base_hash :: String.t()
+            ) :: result()
+  # The Group's own editable skills without their files, newest first
+  # (`SalixAgent.SkillCatalog.group_summaries/3`): `%{"total", "items"}`.
+  @callback list_group_skill_summaries(
+              agent_id :: String.t(),
+              tenant_id :: String.t(),
+              limit :: pos_integer()
+            ) :: result()
+  @optional_callbacks list_group_skill_summaries: 3
+
   # Publish a CXO-approved Dreaming Skill into one Group as a read-only skill
   # with source `"cxo_dreaming"` (`SalixAgent.SkillCatalog.publish_cxo_dreaming/2`).
   # `{:ok, "distributed" | "skipped_conflict"}`: a Group skill of the same id
@@ -1035,61 +1074,10 @@ defmodule BridgeForTeams.Salix.Client do
               tenant_id :: String.t()
             ) :: result()
 
-  # ---- Slack Triage Workbench (SalixIM.Triage.ReadModel, app :salix_im) ----
-  # Read-only windows over native Slack Triage durable state, backing the BFT
-  # Triage Workbench (docs/bridge-for-teams/design.md).
-  # The Salix runtime namespace is always explicit: the read model reads no
-  # configuration of its own, so BFT resolves it and passes it in.
-  #
-  # These sit on dashboard render paths and use the 3s read timeout, like the
-  # workspace and conversation-status reads: a slow Salix must degrade a card,
-  # never hang the page. `{:error, :unavailable}` stays distinct from an empty
-  # page all the way to the UI.
-
-  # A bounded scan for receipts created at or after `since_ms`, newest first.
-  # The receipt keyspace is key-ordered, not time-ordered, so `truncated: true`
-  # means the page budget ran out and the window may be missing rows — the UI
-  # renders that, never an unqualified "N events". Options: `:page_budget`.
-  @callback triage_recent_window(
-              namespace :: String.t(),
-              since_ms :: non_neg_integer(),
-              opts :: keyword()
-            ) :: result()
-  # Bounded product-facing Triage lifecycle for one exact project/Agent:
-  # reply or silence, context effects, and delegations.
-  # Raw provider/runtime evidence never crosses this callback.
-  @callback triage_product_activity(
-              project_id :: String.t(),
-              group_id :: String.t(),
-              agent_id :: String.t(),
-              opts :: keyword()
-            ) :: result()
-  # Agent-wide hourly outcome counts per Slack channel for the last 7 days.
-  @callback triage_product_heatmap(
-              project_id :: String.t(),
-              group_id :: String.t(),
-              agent_id :: String.t()
-            ) :: result()
   # The Group's Task agent (`SalixAgent.TaskAgent.ensure/2`): the Agent whose
-  # Session runs a Task that names no Worker, Triage Tasks among them.
+  # Session runs a Task that names no Worker.
   @callback ensure_task_agent(tenant_id :: String.t(), group_id :: String.t()) :: result()
-  # Whether the Group's plugins allow each Triage tool a Triage Task uses.
-  @callback triage_tools(group_id :: String.t()) :: result()
 
-  @callback triage_processing_detail(group_id :: String.t(), receipt_ref :: String.t()) ::
-              {:ok, map()} | {:error, term()}
-
-  @callback triage_source_presentation(group_id :: String.t(), receipt_refs :: [String.t()]) ::
-              result()
-  # User-requested exact lookup of one delegation's canonical Task. This does
-  # not create a Task or change the Triage obligation's stored disposition.
-  @callback triage_delegation_task(
-              project_id :: String.t(),
-              group_id :: String.t(),
-              agent_id :: String.t(),
-              obligation_id :: String.t(),
-              index :: 0 | 1
-            ) :: result()
   # Project-scoped active Triage context for the canonical Knowledge read
   # interface. The Agent id proves the selected active product identity but
   # does not filter rows by their producing Agent.
@@ -1098,40 +1086,6 @@ defmodule BridgeForTeams.Salix.Client do
               group_id :: String.t(),
               agent_id :: String.t(),
               opts :: keyword()
-            ) :: result()
-  # A hard-bounded deployment-wide Triage review-ring aggregation. The result
-  # carries top-level `evaluation_readiness: :ready | :unavailable | :unknown`;
-  # missing/failed/old-shape members and incomplete discovery are `:unknown`,
-  # never a sampled readiness claim.
-  # `salix_im` owns neither process name, so the caller supplies
-  # `%{runtime: server_ref | nil, recovery: server_ref | nil,
-  # evaluation_agent_id: String.t() | nil}`. The Agent id selects the live
-  # identity-bound provider template checked on every observed Salix node.
-  # Under
-  # `salix_web` those are the registered names
-  # `Salix.Bindings.TriageReviewRuntime` and
-  # `Salix.Bindings.TriageReceiptRecovery` — resolved on the far side at
-  # runtime, so naming them here creates no compile dependency. A missing
-  # process reports `running: false` (the runtime being off is a fact, not a
-  # fault); a present-but-silent one is `{:error, :unavailable}`.
-  @callback triage_ring_status(
-              refs :: %{
-                optional(atom()) => atom() | pid() | String.t() | nil
-              }
-            ) :: result()
-  # Per-connect Slack Triage posture for one group, display fields only — never
-  # a bot token, signing secret, or client secret.
-  @callback triage_connect_posture(tenant_id :: String.t(), group_id :: String.t()) :: result()
-
-  # One bounded, credential-free page of Slack channels visible to an exact
-  # connect. Used by the product channel picker; `cursor` is Slack's opaque
-  # continuation token and `limit` is capped by Salix.
-  @callback triage_list_slack_channels(
-              tenant_id :: String.t(),
-              group_id :: String.t(),
-              connect_id :: String.t(),
-              cursor :: String.t() | nil,
-              limit :: pos_integer()
             ) :: result()
 
   # Who may make one group's Router change memory, with the group's chat
@@ -1267,37 +1221,6 @@ defmodule BridgeForTeams.Salix.Client do
 
   @optional_callbacks daily_brief_station_tasks: 1,
                       daily_brief_jev_recall: 1
-
-  # ---- Slack Triage authority writes (SalixIM.ProviderConnects) ----
-  # The one-way provisioning door: stamps the approved channel, the router
-  # agent, a fresh connect generation, and the permanent
-  # `triage_provisioned_at` marker, leaving the connect provisioned but
-  # disabled. `{:error, :slack_triage_authority_ineligible}` when the connect
-  # or group cannot carry the authority.
-  @callback triage_provision(
-              tenant_id :: String.t(),
-              group_id :: String.t(),
-              connect_id :: String.t(),
-              approved_channel_id :: String.t()
-            ) :: result()
-  # Flip one provisioned connect's review-only enablement. Disabling rotates
-  # the connect generation, fencing in-flight admissions. Returns `:ok` (not an
-  # `{:ok, _}` tuple) on success — the Salix API answers with a bare `:ok`.
-  @callback triage_set_enabled(
-              tenant_id :: String.t(),
-              group_id :: String.t(),
-              connect_id :: String.t(),
-              enabled? :: boolean()
-            ) :: :ok | {:error, term()}
-  # Pause or resume one configured channel without changing its siblings or
-  # the connect-wide Triage switch.
-  @callback triage_set_channel_enabled(
-              tenant_id :: String.t(),
-              group_id :: String.t(),
-              connect_id :: String.t(),
-              channel_id :: String.t(),
-              enabled? :: boolean()
-            ) :: :ok | {:error, term()}
 
   @doc "The configured Salix client implementation (`{:bridge_for_teams_core, :salix_client}`)."
   @spec impl() :: module()

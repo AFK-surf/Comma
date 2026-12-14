@@ -63,6 +63,8 @@ pub enum SynchEv {
   SpaceSynced(String, String, Bool, String) // (space id, its name, synced now, its root here: "" one it replicates)
   SpaceRenamed(String, String) // (the name it had, the name it has)
   SpaceRemoved(String) // (its name)
+  KeptOffline(Bool, ImmArray[String], String) // (kept or let go, the names of the files that changed, why one could not)
+  KeptVersion(String, String, String, String) // (the file, the version kept, the file's name, why it could not be: "" kept)
 }
 
 ///|
@@ -1276,13 +1278,15 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       emit(SynchEv::Snapshot(st.encode_snapshot(w)))
     }
     SynchCmd::KeepOffline(file_ids, keep) => {
+      let changed : Array[String] = []
+      let mut refused = ""
       for fid in file_ids.to_array() {
         match SynchWorkerState::parse_file_id(fid) {
           Some((space, rel)) => {
             let target = space + "/" + rel
             let cli = if keep { ["pin", "add", target] } else { ["pin", "rm", target] }
             match st.control_run(w, cli) {
-              Ok(_) =>
+              Ok(_) => {
                 if keep {
                   if !st.pins.contains(target) {
                     st.pins.push(target)
@@ -1295,13 +1299,16 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
                   st.pins.clear()
                   for p in next { st.pins.push(p) }
                 }
-              Err(e) => emit(SynchEv::Notice(false, "Keep offline failed: " + e))
+                changed.push(file_base_name(rel))
+              }
+              Err(e) => if refused == "" { refused = e }
             }
           }
           None => ()
         }
       }
       emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+      emit(SynchEv::KeptOffline(keep, changed.to_imm(), refused))
     }
     SynchCmd::SetSpacesSynced(changes) => {
       let mut any_changed = false
@@ -1340,13 +1347,14 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
           // Real `synch v0.1.20` syntax: `synch adopt path [OPTIONS] <REFERENCE>`
           match st.control_run(w, ["adopt", "path", "--select", "origin=" + version_id, ref_str]) {
             Ok(_) => {
+              emit(SynchEv::KeptVersion(file_id, version_id, path_basename(rel), ""))
               st.set_file_versions(file_id, [])
               st.record_history(w, path_basename(rel), false, true, false, "updated", None, file_id)
               let _ = st.refresh_from_daemon(w)
             }
             Err(e) => {
               st.record_history(w, path_basename(rel), false, false, false, "updated", None, file_id, fail_stage="adopt_failed", fail_select="origin=" + version_id)
-              emit(SynchEv::Notice(false, "Could not keep version: " + e))
+              emit(SynchEv::KeptVersion(file_id, version_id, path_basename(rel), e))
             }
           }
         }
@@ -1726,10 +1734,59 @@ fn SynchHost::on_event(self : SynchHost, ev : SynchEv) -> Unit {
     // (DriveRoute.tsx `submitFolderName`)
     SynchEv::SpaceRenamed(from, to) =>
       self.bridge.model.say("", said="drive_folder_renamed_title", detail=comma_app::msg("drive_space_renamed_description", args=[("from", from), ("to", to)]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-folder-renamed")
+    // (DriveRoute.tsx `onMenuAction` "keep-offline" and `keepOfflineSelected`, a plain `toast`: one file named, several counted; a refusal
+    // said with the node's words (`nodeRejected`))
+    SynchEv::KeptOffline(keep, names, refused) => {
+      let (said, detail) = kept_offline_words(keep, names.to_array(), refused)
+      self.bridge.model.say("", said~, detail~, tone=if refused != "" { comma_app_state::NoticeTone::NoticeFailed } else { comma_app_state::NoticeTone::NoticeInfo }, key=if names.length() == 1 && refused == "" { "comma-drive-keep-offline-" + names.to_array()[0] } else { "comma-drive-keep-offline-selection" })
+    }
+    // (DrivePreviewPanel.tsx `keepVersion`: kept, the device whose copy it was named (its label, else its id) and the
+    // file; refused, Couldn't keep this version with the node's words)
+    SynchEv::KeptVersion(fid, vid, name, refused) => {
+      let loc = signals::untracked(fn() { self.bridge.model.ui.drive_local.get() })
+      let mut device = vid
+      for v in loc.versions_of(fid) {
+        if v.id == vid {
+          device = loc.device_label(v.device_id)
+        }
+      }
+      if refused != "" {
+        self.bridge.model.say("", said="drive_versions_keep_failed_title", detail=refused, tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-drive-version-" + fid)
+      } else {
+        self.bridge.model.say("", said="drive_versions_kept_title", said_args=[("device", device)], detail=comma_app::msg("drive_versions_kept_description", args=[("fileName", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-version-" + fid)
+      }
+    }
     // (DriveRoute.tsx `confirmStopSharing`)
     SynchEv::SpaceRemoved(name) =>
       self.bridge.model.say("", said="drive_stop_sharing_done_title", detail=comma_app::msg("drive_stop_sharing_done_description", args=[("name", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-stop-sharing")
   }
+}
+
+///|
+/// The toast after files were kept offline or let go (DriveRoute.tsx): its title's message key and its words: one file
+/// by its name, several by their count; where the node refused one, the failure's title and the node's words.
+pub fn kept_offline_words(keep : Bool, names : Array[String], refused : String) -> (String, String) {
+  if refused != "" {
+    return ("drive_keep_offline_failed_title", refused)
+  }
+  let said = if keep { "drive_keep_offline_on_title" } else { "drive_keep_offline_off_title" }
+  if names.length() == 1 {
+    (said, comma_app::msg(if keep { "drive_keep_offline_on_description" } else { "drive_keep_offline_off_description" }, args=[("name", names[0])]))
+  } else {
+    (said, comma_app::msg(if keep { "drive_keep_offline_on_many" } else { "drive_keep_offline_off_many" }, args=[("count", "\{names.length()}")]))
+  }
+}
+
+// (a file's name: the last part of its path in its space)
+fn file_base_name(rel : String) -> String {
+  let mut i = rel.length() - 1
+  while i >= 0 {
+    if rel.code_unit_at(i) == 0x2F {
+      return rel.slice(i + 1, rel.length())
+    }
+    i -= 1
+  }
+  rel
 }
 
 ///|
@@ -1807,6 +1864,7 @@ fn SynchHost::apply_snapshot(self : SynchHost, raw : String) -> Unit {
           versions: it.get_i64("versions").unwrap_or(1L).to_int(),
           kind: if folder { comma_app_state::FileKind::KindOther } else { comma_app_state::kind_of_name(name) },
           body: it.get_str("body").unwrap_or(""),
+          mime: it.get_str("mime").unwrap_or(""),
         })
       }
     }

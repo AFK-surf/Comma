@@ -186,7 +186,7 @@ pub fn task_file_row_node(parent : view::View, f : Frame, thread : String, task 
     let hold = signals::ref_new(row)
     let _ = row.box(fn(p : view::View) -> Unit {
       let _ = p.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      hold.v = panel_pill(p, fn(g : view::View) { let _ = file_type_icon_node(g, fl.name, mime=fl.mime, size=comma_tokens::space_2xl) }, fn() { fl.name }, press=fn() { m.open_task_row(fl) }, label=msg("task_panel_file_open", args=[("name", fl.name)]), trail=if fl.size > 0L { comma_app_state::size_label(fl.size) } else { "" })
+      hold.v = panel_pill(p, fn(g : view::View) { let _ = file_type_icon_node(g, fl.name, mime=fl.mime, size=comma_tokens::space_2xl) }, fn() { fl.name }, press=fn() { m.open_task_row(fl) }, label=msg("task_panel_file_open", args=[("name", fl.name)]), trail=if fl.size > 0L { comma_app_state::attachment_size_label(fl.size) } else { "" })
     })
     let cm = file_row_hangs(hold.v, f, thread, task, fl)
     let _ = row.box(fn(slot : view::View) -> Unit {

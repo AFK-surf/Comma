@@ -1,0 +1,77 @@
+// Add device's Bluetooth setup between comma_app's model and the core (comma_core device_setup.pion):
+// - model → core: the wizard's `SettingsCmd::DeviceSetup(kind, a, b)` as the core's `DeviceSetupCmd`;
+// - core → model: the `deviceSetup` topic as the model's `DeviceSetupFeed`, each time it changes.
+// A host with Bluetooth setup says so once (`Bridge::set_device_setup_supported`); without it the wizard is never
+// offered.
+
+import "comma_app_state"
+import "comma_core"
+
+///|
+/// Whether this host can set a Comma device up over Bluetooth (Electron: macOS only).
+pub fn Bridge::set_device_setup_supported(self : Bridge, on : Bool) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::DeviceSetup(comma_core::DeviceSetupCmd::Supported(on)))
+}
+
+///|
+/// The core's setup as the wizard shows it.
+pub fn device_setup_feed_of(v : comma_core::DeviceSetupView) -> comma_app_state::DeviceSetupFeed {
+  let f = comma_app_state::DeviceSetupFeed::{ ..comma_app_state::device_setup_empty, supported: v.supported, bluetooth: v.bluetooth }
+  let nets = fn(ns : Option[Array[comma_core::WifiNetwork]]) -> Option[Array[comma_app_state::SetupNetworkRow]] {
+    match ns {
+      Some(xs) => {
+        let out : Array[comma_app_state::SetupNetworkRow] = []
+        for n in xs {
+          out.push(comma_app_state::SetupNetworkRow::{ ssid: n.ssid, secure: n.secure })
+        }
+        Some(out)
+      }
+      None => None
+    }
+  }
+  match v.state {
+    comma_core::SetupState::Idle => f
+    comma_core::SetupState::Scanning(ds, quiet) => {
+      let rows : Array[(String, String)] = []
+      for d in ds {
+        rows.push((d.id, d.name))
+      }
+      comma_app_state::DeviceSetupFeed::{ ..f, step: "scanning", devices: rows, quiet }
+    }
+    comma_core::SetupState::Pairing(d, connected) => comma_app_state::DeviceSetupFeed::{ ..f, step: "pairing", device: d.id, name: d.name, connected }
+    comma_core::SetupState::Wifi(d, name, ns, scanning, failure) =>
+      comma_app_state::DeviceSetupFeed::{ ..f, step: "wifi", device: d.id, name, networks: nets(ns), scanning, failure }
+    comma_core::SetupState::Setup(d, name, ssid, ns, phase) =>
+      comma_app_state::DeviceSetupFeed::{ ..f, step: "setup", device: d.id, name, ssid, networks: nets(ns), phase }
+    comma_core::SetupState::Done(name, id, online) => comma_app_state::DeviceSetupFeed::{ ..f, step: "done", device: id, name, online }
+    comma_core::SetupState::Failed(problem) => comma_app_state::DeviceSetupFeed::{ ..f, step: "failed", problem }
+    comma_core::SetupState::Cancelled => comma_app_state::DeviceSetupFeed::{ ..f, step: "cancelled" }
+  }
+}
+
+fn Bridge::device_setup_from_core(self : Bridge) -> Unit {
+  let x = self.extra.devices
+  let ver = self.ports.core.version_device_setup()
+  if ver == x.setup_seen {
+    return
+  }
+  x.setup_seen = ver
+  let feed = device_setup_feed_of(self.ports.core.device_setup())
+  if feed != self.model.device_setup.untracked() {
+    self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DeviceSetupLoaded(feed)))
+  }
+}
+
+fn Bridge::device_setup_effect(self : Bridge, kind : String, a : String, b : String) -> Unit {
+  let cmd = match kind {
+    "start" => comma_core::DeviceSetupCmd::Start(a)
+    "pick" => comma_core::DeviceSetupCmd::Pick(a)
+    "rename" => comma_core::DeviceSetupCmd::Rename(a)
+    "join" => comma_core::DeviceSetupCmd::Join(a, b)
+    "rescan" => comma_core::DeviceSetupCmd::Rescan
+    "retry" => comma_core::DeviceSetupCmd::Retry
+    "cancel" => comma_core::DeviceSetupCmd::Cancel
+    _ => return
+  }
+  (self.ports.dispatch)(comma_core::CoreCmd::DeviceSetup(cmd))
+}

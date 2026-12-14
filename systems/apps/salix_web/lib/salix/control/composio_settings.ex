@@ -26,15 +26,45 @@ defmodule Salix.Control.ComposioSettings do
   alias Salix.Control.Store
   alias SalixStore.ComposioSettings, as: Data
 
+  @default_base_url "https://backend.composio.dev"
+
   @doc """
   Effective Composio settings for `tenant_id`
   (`%{"api_key" => _, "base_url" => _}`), or `{:error, :not_configured}`.
+
+  When a tenant record has no tenant `webhook_secret` but matches the
+  deployment default on constant-time `api_key` and normalized `base_url` and
+  the deployment default has webhook ingress configured, resolution inherits
+  the deployment default scope (`"scope" => "__composio_default__"`).
   """
   def get(tenant_id) do
     case complete_record(tenant_id) do
-      {:ok, settings} -> {:ok, settings}
-      :incomplete -> get_default()
-      {:error, :unavailable} -> {:error, :unavailable}
+      {:ok, %{"webhook_configured" => false} = settings} ->
+        if tenant_id == Data.default_scope() do
+          {:ok, settings}
+        else
+          case get_default() do
+            {:ok, %{"webhook_configured" => true} = default} ->
+              if same_composio_project?(settings, default),
+                do: {:ok, default},
+                else: {:ok, settings}
+
+            {:error, :unavailable} ->
+              {:error, :unavailable}
+
+            _ ->
+              {:ok, settings}
+          end
+        end
+
+      {:ok, settings} ->
+        {:ok, settings}
+
+      :incomplete ->
+        get_default()
+
+      {:error, :unavailable} ->
+        {:error, :unavailable}
     end
   end
 
@@ -104,6 +134,7 @@ defmodule Salix.Control.ComposioSettings do
     Data.locked(scope, fn ->
       with {:ok, rec} <- Data.get(scope),
            true <- complete?(rec),
+           :ok <- check_not_shared_default_webhook(scope, rec),
            secret <-
              if(attrs["rotate"] == true or is_nil(rec["webhook_secret"]),
                do: Base.url_encode64(SystemsRuntime.Proc.random_bytes(32), padding: false),
@@ -171,7 +202,9 @@ defmodule Salix.Control.ComposioSettings do
       rec = %{
         "api_key" => api_key,
         "webhook_secret" =>
-          if(api_key == current["api_key"] and base_url == current["base_url"],
+          if(
+            api_key == current["api_key"] and
+              normalize_base_url(base_url) == normalize_base_url(current["base_url"]),
             do: current["webhook_secret"],
             else: nil
           ),
@@ -224,6 +257,48 @@ defmodule Salix.Control.ComposioSettings do
     # never crashing composio tools / connect / meeting flows.
     _exception -> {:error, :unavailable}
   end
+
+  defp check_not_shared_default_webhook(scope, rec) do
+    if scope == Data.default_scope() do
+      :ok
+    else
+      case get_default() do
+        {:ok, %{"webhook_configured" => true} = default} ->
+          if same_composio_project?(rec, default),
+            do: {:error, :shared_default_webhook},
+            else: :ok
+
+        {:error, :unavailable} ->
+          {:error, :unavailable}
+
+        _ ->
+          :ok
+      end
+    end
+  end
+
+  defp same_composio_project?(settings, default) do
+    Plug.Crypto.secure_compare(
+      String.trim(to_string(settings["api_key"] || "")),
+      String.trim(to_string(default["api_key"] || ""))
+    ) and
+      normalize_base_url(settings["base_url"]) == normalize_base_url(default["base_url"])
+  end
+
+  defp normalize_base_url(url) when is_binary(url) do
+    case String.trim(url) do
+      "" ->
+        @default_base_url
+
+      configured ->
+        case String.trim_trailing(configured, "/") do
+          "" -> configured
+          trimmed -> trimmed
+        end
+    end
+  end
+
+  defp normalize_base_url(_), do: @default_base_url
 
   defp complete?(rec) when is_map(rec),
     do: String.trim(to_string(rec["api_key"] || "")) != "" and rec["enabled"] != false

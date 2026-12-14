@@ -26,6 +26,7 @@ import { Condensed } from "./condensed.ts";
 import { DeviceSetup } from "./device-setup/controller.ts";
 import { Devices } from "./devices.ts";
 import { AgentRequests } from "./agentRequests.ts";
+import { registerPersonalIm } from "./personalIm.ts";
 import { LocationSharing } from "./location-sharing.ts";
 import { Labels } from "./labels.ts";
 import { LinkPreviews } from "./link-previews.ts";
@@ -366,6 +367,7 @@ export class Core {
     this.tailnet = new Tailnet(ctx, this.workspaces);
     this.labels = new Labels(ctx);
     this.agentRequests = new AgentRequests(ctx);
+    registerPersonalIm(ctx);
     this.locationSharing = new LocationSharing(ctx, this.workspaces);
     this.agentRequests.locationAllowed = (groupId) =>
       this.locationSharing.isEnabledForGroup(groupId);

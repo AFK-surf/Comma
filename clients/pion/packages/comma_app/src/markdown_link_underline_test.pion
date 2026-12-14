@@ -1,0 +1,12 @@
+// A link in a reply is underlined, as `.markdown-stream .markdown-stream-link` is (ui styles.css: `text-decoration-line:
+// underline`), its words still the link's medium weight.
+
+import "comma_tokens"
+import "markdown"
+import "text"
+
+test "a link in a reply is underlined, as `.markdown-stream-link` is; the words round it are not" {
+  let out : Array[text::Run] = []
+  inline_runs([markdown::Inline::Text("See "), markdown::Inline::Link("https://example.com", "", [markdown::Inline::Text("the notes")])], out, 0, false, false)
+  debug_assert(out.length() == 2 && !out[0].underline && out[1].underline && out[1].link != "" && out[1].weight == comma_tokens::weight_medium, "only the link underlined")
+}

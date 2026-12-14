@@ -1,9 +1,10 @@
 import { spacedMessage } from "@comma/i18n";
 import { useCommaMessages } from "@comma/i18n/react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Button } from "../Button";
 import { Dialog } from "../dialog";
 import { Dropdown } from "../dropdown";
+import { FolderIcon } from "../icons";
 import {
   LocalCliRuntimeIcon,
   localCliNote,
@@ -76,6 +77,7 @@ export function LocalCliConsentDialog({
   onOpenSettings,
 }: LocalCliConsentDialogProps) {
   const m = useCommaMessages();
+  const folderLabelId = useId();
   const offered = Array.from(new Set(runtimes));
   // A press holds every control until its answer comes, whatever the answer is; `busy` and
   // `error` are only the parent's.
@@ -105,7 +107,6 @@ export function LocalCliConsentDialog({
   if (offered.length === 0) {
     return (
       <Dialog
-        className="comma-local-cli-consent"
         isOpen={isOpen}
         isDismissable
         onOpenChange={close}
@@ -142,7 +143,6 @@ export function LocalCliConsentDialog({
 
   return (
     <Dialog
-      className="comma-local-cli-consent"
       isOpen={isOpen}
       isDismissable={!waiting}
       onOpenChange={close}
@@ -182,7 +182,7 @@ export function LocalCliConsentDialog({
           </p>
         ) : (
           <Dropdown
-            ariaLabel={m.ui_local_cli_consent_tool()}
+            label={m.ui_local_cli_consent_tool()}
             className="w-full"
             disabled={waiting}
             items={offered.map((id) => ({
@@ -197,30 +197,48 @@ export function LocalCliConsentDialog({
             value={runtime}
           />
         )}
-        <fieldset className="comma-local-cli-consent__folder">
-          <legend className="sr-only">{m.ui_local_cli_consent_folder()}</legend>
-          {folder ? (
-            <code className="comma-local-cli-consent__path" title={targetDir}>
-              <bdi>{targetDir}</bdi>
-            </code>
-          ) : (
-            <span className="comma-local-cli-consent__path" data-empty="">
-              {m.ui_local_cli_consent_no_folder()}
-            </span>
-          )}
-          {onChangeDirectory ? (
-            <Button
-              hierarchy="link-gray"
-              size="xs"
-              className="comma-local-cli-consent__change"
-              disabled={waiting}
-              onPress={onChangeDirectory}
+        <fieldset
+          className="comma-local-cli-consent__field"
+          aria-labelledby={folderLabelId}
+        >
+          <span className="comma-local-cli-consent__label" id={folderLabelId}>
+            {m.ui_local_cli_consent_folder()}
+          </span>
+          <div className="comma-local-cli-consent__folder">
+            <div
+              className="comma-local-cli-consent__path-box"
+              data-empty={folder ? undefined : ""}
             >
-              {folder
-                ? m.ui_local_cli_consent_change_folder()
-                : m.ui_local_cli_consent_choose_folder()}
-            </Button>
-          ) : null}
+              <span
+                aria-hidden="true"
+                className="comma-icon-slot comma-local-cli-consent__folder-icon"
+              >
+                <FolderIcon />
+              </span>
+              {folder ? (
+                <code className="comma-local-cli-consent__path" title={targetDir}>
+                  <bdi>{targetDir}</bdi>
+                </code>
+              ) : (
+                <span className="comma-local-cli-consent__path" data-empty="">
+                  {m.ui_local_cli_consent_no_folder()}
+                </span>
+              )}
+            </div>
+            {onChangeDirectory ? (
+              <Button
+                hierarchy="secondary-gray"
+                size="sm"
+                className="comma-local-cli-consent__change"
+                disabled={waiting}
+                onPress={onChangeDirectory}
+              >
+                {folder
+                  ? m.ui_local_cli_consent_change_folder()
+                  : m.ui_local_cli_consent_choose_folder()}
+              </Button>
+            ) : null}
+          </div>
         </fieldset>
         <p className="comma-local-cli-consent__note" data-slot="local-cli-consent-note">
           {purpose === "choose"

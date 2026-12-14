@@ -167,6 +167,36 @@ defmodule Comma.Workspaces do
   def team_group?(_group_id), do: false
 
   @doc """
+  Returns `{:ok, owner_user_id}` when `group_id` is a Comma Workspace whose
+  owner is its sole active member, or `:none` otherwise.
+  """
+  def sole_owner_user_id(group_id) when is_binary(group_id) and group_id != "" do
+    case Repo.one(
+           from(workspace in Workspace,
+             where: workspace.salix_group_id == ^group_id,
+             select: {workspace.id, workspace.owner_user_id}
+           )
+         ) do
+      {workspace_id, owner_user_id} when is_binary(owner_user_id) and owner_user_id != "" ->
+        other_member? =
+          Repo.exists?(
+            from(m in Comma.Data.WorkspaceMembership,
+              where:
+                m.workspace_id == ^workspace_id and m.status == "active" and
+                  m.user_id != ^owner_user_id
+            )
+          )
+
+        if other_member?, do: :none, else: {:ok, owner_user_id}
+
+      _ ->
+        :none
+    end
+  end
+
+  def sole_owner_user_id(_group_id), do: :none
+
+  @doc """
   Requeues at most 100 failed Workspace provisions after rollout. Each retry
   uses a new convergence generation and preserves the prior operation and all
   provider identities. Core provisioning must succeed before readiness.

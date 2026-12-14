@@ -1,0 +1,308 @@
+// What a message forwarded into a Task together says (forwardMessage.ts `forwardedText`, as the server's
+// `Comma.CollaborationForwards.clean/2` cuts it): no Comma blocks (```comma: … ```), no file lists (their header lines
+// and `- name (workspace file: …)` lines), a Comma link's words without its address, no `comma:` addresses, and a
+// workspace path (/uploads/…, /drive/…) as its file's name; three line breaks or more as two. The dialog's preview
+// then shows it as words alone: no pictures, no `**`, `*`, `_` or backticks of its Markdown, a link as its words.
+// Every mark looked for is ASCII, so the UTF-8 bytes of any other character are copied as they are.
+
+let fw_file_list_headers : Array[String] = [
+  "Attached files in your workspace:",
+  "I've attached some files:",
+  "Attached local files on the sender's computer:",
+]
+
+let fw_internal_roots : Array[String] = ["uploads", "drive", "task", "tasks", "org", "memory", "workspace", ".runtime", ".conversation-attachments"]
+
+fn fw_at(s : String, i : Int) -> Int {
+  if i >= 0 && i < s.length() { s.code_unit_at(i) } else { -1 }
+}
+
+// (where the character at `i` ends: a UTF-8 lead byte and what follows it)
+fn fw_next(s : String, i : Int) -> Int {
+  let c = s.code_unit_at(i)
+  let e = i + (if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 })
+  if e > s.length() { s.length() } else { e }
+}
+
+fn fw_word(c : Int) -> Bool {
+  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F
+}
+
+fn fw_space(c : Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C
+}
+
+fn fw_starts_at(s : String, i : Int, w : String) -> Bool {
+  i + w.length() <= s.length() && s.slice(i, i + w.length()).to_string() == w
+}
+
+// (COMMA_FENCE: from ```comma: or ~~~comma: to the same fence's next mark, or to the end)
+fn fw_without_comma_fences(s : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    let fence = if fw_starts_at(s, i, "```comma:") { "```" } else if fw_starts_at(s, i, "~~~comma:") { "~~~" } else { "" }
+    if fence == "" {
+      let e = fw_next(s, i)
+      sb.write_string(s.slice(i, e))
+      i = e
+      continue
+    }
+    let rest = s.slice(i + 9, s.length()).to_string()
+    let at = rest.index_of(fence)
+    i = if at < 0 { s.length() } else { i + 9 + at + 3 }
+  }
+  sb.to_string()
+}
+
+// (FILE_LINE: `- name (workspace file: path)` or `(local path: …)`, a line of its own)
+fn fw_file_line(line : String) -> Bool {
+  if !line.starts_with("- ") {
+    return false
+  }
+  let t = line.trim(" \t").to_string()
+  if !t.ends_with(")") {
+    return false
+  }
+  for mark in [" (workspace file: ", " (local path: "] {
+    let at = t.index_of(mark)
+    // (`.+` before the mark and after it: a name and a path, each one character at least)
+    if at > 2 && at + mark.length() < t.length() - 1 {
+      return true
+    }
+  }
+  false
+}
+
+// (`[words](address)` with no `]` or line break in its words and no space or `)` in its address: where it ends, its
+// words' end and its address; None where `i` starts none)
+fn fw_link_at(s : String, i : Int) -> Option[(Int, Int, String)] {
+  if fw_at(s, i) != 0x5B {
+    return None
+  }
+  let mut j = i + 1
+  while j < s.length() && s.code_unit_at(j) != 0x5D {
+    if s.code_unit_at(j) == 0x0A {
+      return None
+    }
+    j += 1
+  }
+  if fw_at(s, j) != 0x5D || fw_at(s, j + 1) != 0x28 {
+    return None
+  }
+  let mut k = j + 2
+  while k < s.length() && s.code_unit_at(k) != 0x29 {
+    if fw_space(s.code_unit_at(k)) {
+      return None
+    }
+    k += 1
+  }
+  if fw_at(s, k) != 0x29 {
+    return None
+  }
+  Some((k + 1, j, s.slice(j + 2, k).to_string()))
+}
+
+fn fw_basename(path : String) -> String {
+  let mut last = ""
+  for part in path.split("/") {
+    let p = part.to_string()
+    if p != "" {
+      last = p
+    }
+  }
+  last
+}
+
+fn fw_path_stop(c : Int) -> Bool {
+  fw_space(c) || c == 0x29 || c == 0x5D || c == 0x22 || c == 0x27 || c == 0x60 || c == 0x3C || c == 0x3E
+}
+
+// (INTERNAL_LINK as its words, COMMA_URI gone, INTERNAL_PATH as its file's name, in one pass from the left)
+fn fw_inline_clean(s : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x5B {
+      match fw_link_at(s, i) {
+        Some((end, words_end, address)) if address.starts_with("comma:") || address.starts_with("/") => {
+          sb.write_string(fw_inline_clean(s.slice(i + 1, words_end).to_string()))
+          i = end
+          continue
+        }
+        _ => ()
+      }
+    }
+    // (`<?\bcomma:[^\s)\]>]*>?`)
+    let lt = if c == 0x3C { 1 } else { 0 }
+    if fw_starts_at(s, i + lt, "comma:") && !fw_word(fw_at(s, i + lt - 1)) {
+      let mut j = i + lt + 6
+      while j < s.length() {
+        let d = s.code_unit_at(j)
+        if fw_space(d) || d == 0x29 || d == 0x5D || d == 0x3E {
+          break
+        }
+        j += 1
+      }
+      if fw_at(s, j) == 0x3E {
+        j += 1
+      }
+      i = j
+      continue
+    }
+    // (`(?<![\w./~-])/(?:uploads|…)(?:/[^\s)\]"'`<>]*)?`)
+    if c == 0x2F {
+      let p = fw_at(s, i - 1)
+      if !(fw_word(p) || p == 0x2E || p == 0x2F || p == 0x7E || p == 0x2D) {
+        let mut root = ""
+        for r in fw_internal_roots {
+          if root == "" && fw_starts_at(s, i + 1, r) {
+            root = r
+          }
+        }
+        if root != "" {
+          let mut j = i + 1 + root.length()
+          if fw_at(s, j) == 0x2F {
+            j += 1
+            while j < s.length() && !fw_path_stop(s.code_unit_at(j)) {
+              j += 1
+            }
+          }
+          sb.write_string(fw_basename(s.slice(i, j).to_string()))
+          i = j
+          continue
+        }
+      }
+    }
+    let e = fw_next(s, i)
+    sb.write_string(s.slice(i, e))
+    i = e
+  }
+  sb.to_string()
+}
+
+fn fw_collapse_breaks(s : String) -> String {
+  let sb = StringBuilder()
+  let mut run = 0
+  let mut i = 0
+  while i < s.length() {
+    if s.code_unit_at(i) == 0x0A {
+      run += 1
+      if run <= 2 {
+        sb.write_string("\n")
+      }
+      i += 1
+    } else {
+      run = 0
+      let e = fw_next(s, i)
+      sb.write_string(s.slice(i, e))
+      i = e
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// `text` as a send into a Task together keeps it (forwardMessage.ts `forwardedText`).
+pub fn forwarded_text(text : String) -> String {
+  let lines : Array[String] = []
+  // (FILE_LINE before INTERNAL_LINK, COMMA_URI and the paths, as the server's order cuts: a file line is known by its
+  // path as written; none of those spans a line break, so each line is cut on its own)
+  for l in fw_without_comma_fences(text).split("\n") {
+    let line = l.to_string()
+    let kept = if fw_file_line(line) { "" } else { fw_inline_clean(line) }
+    if !fw_file_list_headers.contains(kept.trim(" \t\r\n").to_string()) {
+      lines.push(kept)
+    }
+  }
+  fw_collapse_breaks(lines.join("\n")).trim(" \t\r\n").to_string()
+}
+
+// (`![words](address)` gone, `[words](address)` as its words, from the left)
+fn fw_without_link_marks(s : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x21 && fw_at(s, i + 1) == 0x5B {
+      match fw_link_at(s, i + 1) {
+        Some((end, _, _)) => {
+          i = end
+          continue
+        }
+        None => ()
+      }
+    }
+    if c == 0x5B {
+      match fw_link_at(s, i) {
+        Some((end, words_end, _)) => {
+          sb.write_string(fw_without_link_marks(s.slice(i + 1, words_end).to_string()))
+          i = end
+          continue
+        }
+        None => ()
+      }
+    }
+    let e = fw_next(s, i)
+    sb.write_string(s.slice(i, e))
+    i = e
+  }
+  sb.to_string()
+}
+
+// (emphasis and code marks gone: every backtick and `*`; a `_` unless it joins two letters or digits (snake_case, a
+// file's name); a fence's own line (```ts) gone with it)
+fn fw_without_emphasis(s : String) -> String {
+  let lines : Array[String] = []
+  for l in s.split("\n") {
+    let line = l.to_string()
+    let t = line.trim(" \t").to_string()
+    if t.starts_with("```") || t.starts_with("~~~") {
+      continue
+    }
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < line.length() {
+      let c = line.code_unit_at(i)
+      let e = fw_next(line, i)
+      let p = fw_at(line, i - 1)
+      let n = fw_at(line, i + 1)
+      let joins = (fw_word(p) && p != 0x5F || p >= 0x80) && (fw_word(n) && n != 0x5F || n >= 0x80)
+      if !(c == 0x60 || c == 0x2A || (c == 0x5F && !joins)) {
+        sb.write_string(line.slice(i, e))
+      }
+      i = e
+    }
+    lines.push(sb.to_string())
+  }
+  lines.join("\n")
+}
+
+///|
+/// What the Send to collaboration dialog shows of `text`: its forwarded words (`forwarded_text`) as words alone, no
+/// pictures and no Markdown marks.
+pub fn forward_preview_text(text : String) -> String {
+  fw_collapse_breaks(fw_without_emphasis(fw_without_link_marks(forwarded_text(fw_without_link_marks_images_only(text))))).trim(" \t\r\n").to_string()
+}
+
+// (pictures gone first, so `![before](/uploads/a.png)` leaves no `!before` behind once the links are cut)
+fn fw_without_link_marks_images_only(s : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    if s.code_unit_at(i) == 0x21 && fw_at(s, i + 1) == 0x5B {
+      match fw_link_at(s, i + 1) {
+        Some((end, _, _)) => {
+          i = end
+          continue
+        }
+        None => ()
+      }
+    }
+    let e = fw_next(s, i)
+    sb.write_string(s.slice(i, e))
+    i = e
+  }
+  sb.to_string()
+}

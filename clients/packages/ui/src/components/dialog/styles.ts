@@ -76,11 +76,11 @@ export const dialogShortcutKeyTone = {
 } as const;
 
 /**
- * Close control — the Settings modal's own (a tertiary-gray 40px target with a
- * 24px glyph and the sidebar-item hover fill), inset md so its glyph keeps the
- * dialog's xl padding on the title row.
+ * Close control — 28×28 (`CloseButton` lg, 20px XIcon) with the sidebar-item
+ * hover fill, inset lg (12px) so its 20px icon slot aligns with the dialog's
+ * xl (16px) padding on the title row.
  */
-export const dialogCloseButton = "absolute top-md right-md [&_.comma-icon-slot]:size-6";
+export const dialogCloseButton = "absolute top-lg right-lg";
 
 /**
  * Compose shell — Linear's New issue: the default shell's surface with softer
@@ -101,11 +101,10 @@ export const dialogComposeHeader =
 export const dialogComposeTitle = "min-w-0 text-sm font-regular text-primary";
 
 /**
- * Compact close control: an xs (4xl) icon button centred on the compose title row, lg from the top. Its glyph is
- * 20px, a step up from xs's 16px, so it reads beside the title as the default dialog's does.
+ * Compose close control: the same 28×28 (`CloseButton` lg) target, aligned
+ * directly with the 28px compose title row at top-lg (12px).
  */
-export const dialogComposeCloseButton =
-  "absolute top-[calc(var(--spacing-lg)-var(--spacing-xxs))] right-md [&_.comma-icon-slot]:size-5";
+export const dialogComposeCloseButton = "absolute top-lg right-lg";
 
 /** The Settings close control's hover fill. */
 export const dialogCloseButtonStyle = {

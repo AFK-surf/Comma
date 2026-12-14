@@ -34,9 +34,17 @@ defmodule CommaWeb.ProactiveTr.Drafts do
 
   def now(ports), do: DateTime.from_unix!(ProactiveTr.now_ms(ports) * 1000, :microsecond)
 
-  def scope(c, ports, failure \\ :not_eligible) do
+  def scope(c, ports, failure \\ :not_eligible), do: scope_for(c, ports, nil, failure)
+
+  def scope_for(c, ports, anchor_type, failure \\ :not_eligible) do
     with {:ok, profile} <- Comma.Recommendations.get_runtime_profile(c.workspace_id, c.owner_id) do
-      grants = ports.sources.grants.(c.workspace, c.owner_id, profile)
+      grants =
+        if is_binary(anchor_type) and ports.sources.grants == (&ProactiveTr.default_grants/3) do
+          toolkit = ProactiveAnchorRead.toolkit(anchor_type)
+          ProactiveTr.default_grants(c.workspace, c.owner_id, profile, [toolkit])
+        else
+          ports.sources.grants.(c.workspace, c.owner_id, profile)
+        end
 
       {:ok,
        Map.merge(c, %{

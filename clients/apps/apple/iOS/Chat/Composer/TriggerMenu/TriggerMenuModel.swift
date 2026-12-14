@@ -21,6 +21,9 @@ final class TriggerMenuModel {
     /// The draft as the field, or a pick, last wrote it. Any other text came from outside the field (a send, a
     /// restored draft, a Routine), which leaves the caret where the field puts it rather than where it was.
     @ObservationIgnored private var written: String?
+    /// Whether `selection` has been reported (or written by us) for the latest text in `written`.
+    /// Guards against SwiftUI firing `.onChange(of: draftText)` before updating `selectionBinding`.
+    @ObservationIgnored private var selectionCurrentForWrite = false
 
     private struct Dismissal: Equatable {
         let trigger: ComposerTrigger
@@ -32,6 +35,7 @@ final class TriggerMenuModel {
     func textBinding(for pane: ConversationPane) -> Binding<String> {
         Binding(get: { pane.draftText }, set: { [self] in
             written = $0
+            selectionCurrentForWrite = false
             pane.draftText = $0
         })
     }
@@ -45,7 +49,10 @@ final class TriggerMenuModel {
             guard let selection, case .selection(let range) = selection.indices else { return selection }
             guard let valid = ComposerTrigger.validated(range, in: pane.draftText) else { return nil }
             return valid == range ? selection : TextSelection(range: valid)
-        }, set: { [self] in selection = $0 })
+        }, set: { [self] in
+            selection = $0
+            selectionCurrentForWrite = true
+        })
     }
 
     /// The open menu, or nil while none is: no trigger before the caret, a range or several ranges selected, or
@@ -83,6 +90,7 @@ final class TriggerMenuModel {
         dismissal = nil
         efforts = nil
         written = nil
+        selectionCurrentForWrite = false
     }
 
     /// The id of the model whose efforts the open menu shows in place of its list (`showEfforts`); nil on the list.
@@ -155,6 +163,7 @@ final class TriggerMenuModel {
         let draft = pane.draftText
         written = draft
         selection = TextSelection(insertionPoint: draft.endIndex)
+        selectionCurrentForWrite = true
     }
 
     /// A hardware keyboard's Shift-Return: a line break replaces the selection, or goes at the end while the field
@@ -162,6 +171,10 @@ final class TriggerMenuModel {
     func insertLineBreak(pane: ConversationPane) {
         let text = pane.draftText
         let range = caretRange.flatMap { ComposerTrigger.validated($0, in: text) } ?? text.endIndex..<text.endIndex
+        if let edit = OrderedListContinuation.applyNewline(in: text, replacing: range) {
+            write(edit.text, selecting: edit.caret..<edit.caret, to: pane)
+            return
+        }
         let edit = text.replacingCharacters(in: range, with: "\n")
         let caret = edit.index(edit.startIndex, offsetBy: text.distance(from: text.startIndex, to: range.lowerBound) + 1)
         write(edit, selecting: caret..<caret, to: pane)
@@ -196,6 +209,14 @@ final class TriggerMenuModel {
         guard new == written else {
             selection = nil
             written = new
+            return
+        }
+        let caretAfter: String.Index? = selectionCurrentForWrite ? caretRange.flatMap { range in
+            guard range.isEmpty else { return nil }
+            return ComposerTrigger.validated(range, in: new)?.lowerBound
+        } : nil
+        if let edit = OrderedListContinuation.continueAfterSingleNewline(from: old, to: new, caretAfter: caretAfter) {
+            write(edit.text, selecting: edit.caret..<edit.caret, to: pane)
             return
         }
         guard !pane.draftMentions.isEmpty || !pane.draftModels.isEmpty || !pane.draftCommands.isEmpty, let cut = Self.deletion(from: old, to: new),
@@ -272,6 +293,7 @@ final class TriggerMenuModel {
         pane.draftText = draft
         selection = range.isEmpty ? TextSelection(insertionPoint: moved(range.lowerBound))
             : TextSelection(range: moved(range.lowerBound)..<moved(range.upperBound))
+        selectionCurrentForWrite = true
     }
 
     /// The one character `new` lost from `old`, as its range in `old`; nil for any other edit.

@@ -1,0 +1,348 @@
+// What a conversation waits on the person for (chat/tasks/useChatAttentionCards.ts): its open question cards, its
+// Agent's requests still asked (a secret, a command-line login, an account to connect, this device's position, a
+// phone, a plugin) and the label proposals its replies filed (labels/labelProposalAnchor.ts), as the dock over its
+// composer shows them: by priority (a request with a deadline first, then questions and requests, then labels), the
+// sooner deadline first, else the newest first.
+
+import "comma_app_state"
+import "comma_i18n"
+
+///|
+/// What kind of card waits (`ChatAttentionCardKind`): question | secret | login | oauth | location | phone | plugin |
+/// task_create | personal_im_send | labels.
+pub let attention_kinds : Array[String] = ["question", "secret", "login", "oauth", "location", "phone", "plugin", "task_create", "personal_im_send", "labels"]
+
+///|
+/// A card in a conversation waiting for the person (useChatAttentionCards.ts ChatAttentionCard), as the dock over its
+/// composer names it: its id (`question:<card>`, `request:<card>`, `labels:<message or tail>`), the message holding it
+/// (brought into view as it is pressed), its title, its kind, when it expires (Unix ms) and its rank (lower first).
+#derive(Eq)
+pub struct AttentionCard {
+  id : String
+  message : String
+  title : String
+  kind : String
+  expires_at : Option[Int64]
+  priority : Int
+}
+
+///|
+/// The badge naming a card's kind (`kindLabel`).
+pub fn attention_kind_label(kind : String) -> String {
+  msg("chat_dock_card_" + kind)
+}
+
+///|
+/// The verb on its call to act (`actionLabel`).
+pub fn attention_action_label(kind : String) -> String {
+  match kind {
+    "question" => msg("chat_dock_action_answer")
+    "secret" => msg("chat_dock_action_fill")
+    "login" => msg("chat_dock_action_login")
+    "oauth" => msg("chat_dock_action_connect")
+    _ => msg("chat_dock_action_review")
+  }
+}
+
+///|
+/// Its glyph and whether it is drawn in the brand's ink (ChatTaskPanel.tsx `cardKindIcon`: labels; the rest in
+/// fg-warning-primary).
+pub fn attention_kind_icon(kind : String) -> (String, Bool) {
+  match kind {
+    "secret" => ("SignInKeyIcon", false)
+    "login" | "oauth" => ("GlobeIcon", false)
+    "location" => ("MapPinIcon", false)
+    "phone" => ("PhoneDynamicIslandIcon", false)
+    "plugin" => ("PuzzleIcon", false)
+    "task_create" => ("ListChecksIcon", true)
+    "personal_im_send" => ("BubbleAlertIcon", false)
+    "labels" => ("TagLabelIcon", true)
+    _ => ("HelpCircleIcon", false)
+  }
+}
+
+// (`classifyRequest`: a secret Comma keeps, a command-line tool's login, else an account to connect; this device's
+// position; a phone; a plugin)
+fn request_kind(a : comma_app_state::AgentAsk) -> String {
+  match a.kind {
+    comma_app_state::AskKind::AskLocation => "location"
+    comma_app_state::AskKind::AskPhone(_) => "phone"
+    comma_app_state::AskKind::AskPlugin(_, _) => "plugin"
+    comma_app_state::AskKind::AskTaskCreate(_, _, _) => "task_create"
+    comma_app_state::AskKind::AskPersonalIm(_) => "personal_im_send"
+    _ =>
+      match a.account {
+        comma_app_state::AskAccount::AccountSecret => "secret"
+        comma_app_state::AskAccount::AccountCli => "login"
+        comma_app_state::AskAccount::AccountProvider => "oauth"
+      }
+  }
+}
+
+///|
+/// The open questions in `messages`, newest first (useChatAttentionCards.ts: a question card open, or whose answer
+/// failed; within a priority the newest card leads the dock), `state` saying what became of each.
+pub fn open_question_cards(messages : Array[comma_app_state::Message], state : (comma_app_state::Card) -> comma_app_state::CardState) -> Array[AttentionCard] {
+  chat_attention_cards(messages, state, 0L, [], [])
+}
+
+///|
+/// Every card `messages` waits on the person for at `now_ms` (0: no request's deadline read), in the dock's order:
+/// its open questions, its Agent's requests still asked (`status: pending`, their deadline not passed) and the label
+/// proposals still pending among `proposals` (the conversation's own, `labels` the catalog naming their labels), one
+/// card for each reply that filed them.
+pub fn chat_attention_cards(messages : Array[comma_app_state::Message], state : (comma_app_state::Card) -> comma_app_state::CardState, now_ms : Int64, proposals : Array[comma_app_state::LabelProposalRow], labels : Array[comma_app_state::LabelRow]) -> Array[AttentionCard] {
+  let collected : Array[(AttentionCard, Int)] = []
+  let mut order = 0
+  // 1. Open or failed question cards in the transcript.
+  for m in messages {
+    for p in m.parts {
+      match p {
+        comma_app_state::Part::Card(c) =>
+          match c {
+            comma_app_state::Card::Question(id, prompt, _, _) => {
+              let st = state(c)
+              if st.answer == comma_app_state::CardAnswer::Open || st.failed {
+                collected.push((AttentionCard::{ id: "question:" + id, message: m.id, title: prompt, kind: "question", expires_at: None, priority: 2 }, order))
+                order += 1
+              }
+            }
+            _ => ()
+          }
+        _ => ()
+      }
+    }
+  }
+  // 2. The Agent's requests still asked, at the message that carries them.
+  for m in messages {
+    for p in m.parts {
+      match p {
+        comma_app_state::Part::Card(comma_app_state::Card::Agent(a)) =>
+          if a.status == "pending" && (now_ms <= 0L || a.seconds_left(now_ms) != Some(0)) {
+            collected.push((AttentionCard::{ id: "request:" + a.id, message: m.id, title: a.title, kind: request_kind(a), expires_at: a.expires_at, priority: if a.expires_at is Some(_) { 1 } else { 2 } }, order))
+            order += 1
+          }
+        _ => ()
+      }
+    }
+  }
+  // 3. The label proposals still pending, one card for each reply that filed them.
+  let pending : Array[comma_app_state::LabelProposalRow] = []
+  for p in proposals {
+    if p.status == "pending" {
+      pending.push(p)
+    }
+  }
+  if pending.length() > 0 {
+    let latest = if messages.length() > 0 { messages[messages.length() - 1].id } else { "" }
+    for g in label_proposal_groups(pending, messages) {
+      let (mid, group) = g
+      let names = proposal_label_names(group, labels)
+      let n = group.length()
+      let shown : Array[String] = []
+      for i, x in names {
+        if i < 3 {
+          shown.push(x)
+        }
+      }
+      let title = match comma_i18n::key_named(if names.length() > 0 { "chat_dock_labels_summary" } else { "chat_dock_labels_summary_no_names" }) {
+        Some(k) => comma_i18n::plural(locale(), k, n, [("count", "\{n}"), ("formattedCount", "\{n}"), ("labels", shown.join(", "))])
+        None => ""
+      }
+      collected.push((AttentionCard::{ id: "labels:" + (if mid != "" { mid } else { "tail" }), message: if mid != "" { mid } else { latest }, title, kind: "labels", expires_at: None, priority: 3 }, order))
+      order += 1
+    }
+  }
+  // (by rank; within it the sooner deadline, else the newest first)
+  let before = fn(a : (AttentionCard, Int), b : (AttentionCard, Int)) -> Bool {
+    let (x, xo) = a
+    let (y, yo) = b
+    if x.priority != y.priority {
+      return x.priority < y.priority
+    }
+    match (x.expires_at, y.expires_at) {
+      (Some(p), Some(q)) => if p != q { return p < q }
+      _ => ()
+    }
+    xo > yo
+  }
+  let sorted : Array[(AttentionCard, Int)] = []
+  for c in collected {
+    let mut at = sorted.length()
+    while at > 0 && before(c, sorted[at - 1]) {
+      at -= 1
+    }
+    sorted.push(c)
+    let mut i = sorted.length() - 1
+    while i > at {
+      sorted[i] = sorted[i - 1]
+      i -= 1
+    }
+    sorted[at] = c
+  }
+  let out : Array[AttentionCard] = []
+  for c in sorted {
+    out.push(c.0)
+  }
+  out
+}
+
+///|
+/// The soonest deadline of the requests still asked among `cards` after `now_ms` (None: none), when the dock is worked
+/// out again so a request whose time is up leaves it.
+pub fn attention_next_expiry(cards : Array[AttentionCard], now_ms : Int64) -> Option[Int64] {
+  let mut soonest : Option[Int64] = None
+  for c in cards {
+    match c.expires_at {
+      Some(at) if at > now_ms =>
+        match soonest {
+          Some(s) if s <= at => ()
+          _ => soonest = Some(at)
+        }
+      _ => ()
+    }
+  }
+  soonest
+}
+
+// (the label names a group of proposals names, each once, in order: its own labels, the label it targets and the ones
+// an `apply` puts on, by the catalog's names)
+fn proposal_label_names(group : Array[comma_app_state::LabelProposalRow], labels : Array[comma_app_state::LabelRow]) -> Array[String] {
+  let name_of = fn(id : String) -> String {
+    for l in labels {
+      if l.id == id {
+        return l.name
+      }
+    }
+    ""
+  }
+  let out : Array[String] = []
+  let add = fn(n : String) {
+    if n != "" && !out.contains(n) {
+      out.push(n)
+    }
+  }
+  for p in group {
+    for n in p.names {
+      add(n)
+    }
+    if p.label_id != "" {
+      add(name_of(p.label_id))
+    }
+    for id in p.label_ids {
+      add(name_of(id))
+    }
+  }
+  out
+}
+
+// --- Where a proposal's card sits (labels/labelProposalAnchor.ts) -----------------------------------------------------
+
+// (whether `filed_ms` is before every dated message held and the oldest of them is not a reply (or the proposal awaits a
+// decision): `filedBeforeLoadedMessages`)
+fn filed_before_held(messages : Array[comma_app_state::Message], filed_ms : Int64, awaits : Bool) -> Bool {
+  if filed_ms <= 0L {
+    return false
+  }
+  let mut oldest : Option[(Int64, Bool)] = None
+  for m in messages {
+    if m.at_ms <= 0L {
+      continue
+    }
+    match oldest {
+      Some((at, _)) if at <= m.at_ms => ()
+      _ => oldest = Some((m.at_ms, !mine(m)))
+    }
+  }
+  match oldest {
+    Some((at, reply)) => filed_ms < at && (awaits || !reply)
+    None => false
+  }
+}
+
+///|
+/// The reply that owns a proposal filed at `filed_ms` (`labelProposalAnchorMessageId`): the Agent's message nearest
+/// that time; "" when nothing dates it or it was filed before the messages held (its reply not loaded).
+pub fn label_proposal_anchor(messages : Array[comma_app_state::Message], filed_ms : Int64, awaits~ : Bool = false) -> String {
+  if filed_ms <= 0L || filed_before_held(messages, filed_ms, awaits) {
+    return ""
+  }
+  let mut owner = ""
+  let mut best = -1L
+  for m in messages {
+    // (an Agent's reply, not a person's own message)
+    if mine(m) || m.at_ms <= 0L {
+      continue
+    }
+    let d = if m.at_ms > filed_ms { m.at_ms - filed_ms } else { filed_ms - m.at_ms }
+    if best < 0L || d < best {
+      best = d
+      owner = m.id
+    }
+  }
+  owner
+}
+
+///|
+/// A conversation's proposals split by the reply that filed each (`groupLabelProposalsByAnchor`), oldest reply first,
+/// the ones no dated reply owns at the tail (""); a settled one filed before the messages held shows nowhere.
+pub fn label_proposal_groups(proposals : Array[comma_app_state::LabelProposalRow], messages : Array[comma_app_state::Message]) -> Array[(String, Array[comma_app_state::LabelProposalRow])] {
+  let groups : Array[(String, Array[comma_app_state::LabelProposalRow])] = []
+  for p in proposals {
+    let awaits = p.status == "pending"
+    if !awaits && filed_before_held(messages, p.created_ms, false) {
+      continue
+    }
+    let anchor = label_proposal_anchor(messages, p.created_ms, awaits~)
+    let mut at = -1
+    for i, g in groups {
+      if g.0 == anchor {
+        at = i
+      }
+    }
+    if at >= 0 {
+      groups[at].1.push(p)
+    } else {
+      groups.push((anchor, [p]))
+    }
+  }
+  let position = fn(id : String) -> Int {
+    if id == "" {
+      return messages.length() + 1
+    }
+    for i, m in messages {
+      if m.id == id {
+        return i
+      }
+    }
+    messages.length() + 1
+  }
+  let sorted : Array[(String, Array[comma_app_state::LabelProposalRow])] = []
+  for g in groups {
+    let mut at = sorted.length()
+    while at > 0 && position(g.0) < position(sorted[at - 1].0) {
+      at -= 1
+    }
+    sorted.push(g)
+    let mut i = sorted.length() - 1
+    while i > at {
+      sorted[i] = sorted[i - 1]
+      i -= 1
+    }
+    sorted[at] = g
+  }
+  sorted
+}
+
+///|
+/// The newest of the Agent's replies in `messages` ("" none): a new one may have filed proposals.
+pub fn latest_reply_id(messages : Array[comma_app_state::Message]) -> String {
+  let mut i = messages.length() - 1
+  while i >= 0 {
+    if !mine(messages[i]) {
+      return messages[i].id
+    }
+    i -= 1
+  }
+  ""
+}

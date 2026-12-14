@@ -58,6 +58,7 @@ export type TaskLoopStanding = {
 export type TaskSummaryViewModel = {
   archiveVersion?: number | undefined;
   archiveAction?: import("./TaskArchiveMenu").TaskArchiveAction | undefined;
+  closeAction?: import("./TaskArchiveMenu").TaskCloseAction | undefined;
   openExternalAction?: import("./TaskArchiveMenu").TaskOpenExternalAction | undefined;
   activityStatus: string;
   id: string;

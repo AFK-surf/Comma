@@ -37,9 +37,10 @@ export type Person = { name: string; email: string };
 /// carries (a post of milestones alone has no text).
 /// `cannotStart`: the post is the station's word that the Session's turn did not start, and why (the Task's host offers
 /// another model with it). `turnFailed`: the post is the station's word that the Session's turn ended without a result,
-/// and which way (the Task's host counts it).
+/// and which way (the Task's host counts it). `stationNotice`: the post is the station's own notice (`"stopped"` when a
+/// turn or wait was explicitly stopped, `true` for any other station notice), never a Worker reply.
 export type TurnFailure = "failed" | "exited" | "oom" | "auth" | "rate_limit" | "no_result";
-export type PostFrom = { session: string; declared?: string | null; milestones?: string[] | null; cannotStart?: string; turnFailed?: TurnFailure };
+export type PostFrom = { session: string; declared?: string | null; milestones?: string[] | null; cannotStart?: string; turnFailed?: TurnFailure; stationNotice?: true | "stopped" };
 
 /// A platform's event; it must finish keeping it before it resolves: the platform is acknowledged only after.
 export type Handler = (event: ChatEvent) => Promise<void>;

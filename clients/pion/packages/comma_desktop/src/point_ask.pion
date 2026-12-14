@@ -51,7 +51,7 @@ pub struct PointEv { gen : Int; picking : Bool; region : Bool; fill_back : Bool;
 
 fn pa_win_spec(what : String, role : String, rect : (Double, Double, Double, Double), hidden~ : Bool = false) -> String {
   let (x, y, w, h) = rect; let n = fn(d : Double) { d.to_string() }
-  (if hidden { "{\"visible\":false," } else { "{" }) + "\"what\":\"" + what + "\",\"role\":\"" + role + "\",\"title\":\"" + comma_app::en_zh("Point to Ask","点选问答") + "\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":false,\"excludeFromCapture\":true,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+  (if hidden { "{\"visible\":false," } else { "{" }) + "\"what\":\"" + what + "\",\"role\":\"" + role + "\",\"title\":\"" + comma_app::msg("electron_tray_point_to_ask") + "\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":false,\"excludeFromCapture\":true,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
 }
 pub fn point_ask_overlay_spec(full : (Double, Double, Double, Double)) -> String { pa_win_spec(point_ask_overlay_what, "point-ask-overlay", full) }
 pub fn point_ask_panel_spec(rect : (Double, Double, Double, Double)) -> String { pa_win_spec(point_ask_panel_what, "point-ask-panel", rect) }

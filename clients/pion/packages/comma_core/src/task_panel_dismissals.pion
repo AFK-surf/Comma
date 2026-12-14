@@ -1,0 +1,326 @@
+// The settled Tasks the reader cleared out of the chat Task panel are the account's
+// (`clients/packages/core/src/task-panel-dismissals.ts`): the server keeps them (`/v1/comma/me/task-panel-dismissals`),
+// so every device hides the same rows. Each records the run the reader acknowledged (when it started; 0 for none
+// known); the panel hides a settled Task only until it runs again. The account keeps a copy on the device, so the panel
+// shows at once and works offline; the server's list replaces it when it is read.
+//
+// - Read: when the panel first shows in a session (`PanelDismissalsRead`), and when the reader comes back to the window
+//   (`PanelDismissalsRefresh`, at most once per 30 s).
+// - Write: each dismissal goes to the server in the background. The account keeps it until the server took it, so one
+//   that fails is sent again on the next dismissal or read, after a restart too. One made while a read is out is laid
+//   over its answer.
+// - Handover: the first read of an account sends the dismissals this device kept before the server kept them; the
+//   account remembers the handover once the server took them all.
+//
+// Bounds: one request at a time, at most 300 dismissals each; at most 300 waiting; at most one refresh read per 30 s.
+
+import "comma_protocol"
+import "json"
+
+let PANEL_KEPT : String = "panelDismissed"
+let PANEL_WAITING : String = "panelDismissed:waiting"
+let PANEL_HANDED : String = "panelDismissed:handedOver"
+let PANEL_MAX_WAITING : Int = 300
+let PANEL_REFRESH_MS : Int64 = 30000L
+
+struct PanelDismissals {
+  // Task id → the run its dismissal acknowledged (the copy the panel reads).
+  marks : Map[String, Int64]
+  // The dismissals not sent yet, oldest first.
+  waiting : Array[(String, Int64)]
+  // The ids handed over and not taken yet (None: no handover under way).
+  mut handing : Option[Array[String]]
+  // The dismissals made since the read that is out (None: none out).
+  mut since_read : Option[Array[String]]
+  mut read_wanted : Bool
+  mut read_asked_at : Int64
+  mut running : Bool
+  // Whether the panel has shown in this account's session (a refresh reads only then).
+  mut live : Bool
+  mut ver : Int
+}
+
+fn new_panel_dismissals() -> PanelDismissals {
+  PanelDismissals::{ marks: Map::new(), waiting: [], handing: None, since_read: None, read_wanted: false, read_asked_at: -PANEL_REFRESH_MS, running: false, live: false, ver: 0 }
+}
+
+///|
+/// The dismissals the panel reads (`chatTaskDismissed` marks): each Task with the run it was dismissed at.
+pub fn Core::panel_dismissals(self : Core) -> Array[(String, Int64)] {
+  let out : Array[(String, Int64)] = []
+  for k in self.panel.marks.keys() {
+    match self.panel.marks.get(k) {
+      Some(v) => out.push((k, v))
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+/// Moves whenever the dismissals the panel reads change.
+pub fn Core::panel_dismissals_ver(self : Core) -> Int {
+  self.panel.ver
+}
+
+fn pairs_json(xs : Array[(String, Int64)]) -> json::Json {
+  let rows : Array[json::Json] = []
+  for x in xs {
+    rows.push(json::Json::Array([json::Json::Str(x.0), json::Json::Int(x.1)]))
+  }
+  json::Json::Array(rows)
+}
+
+fn pairs_of(v : Option[json::Json]) -> Array[(String, Int64)] {
+  let out : Array[(String, Int64)] = []
+  let rows = match v {
+    Some(json::Json::Array(rows)) => rows
+    _ => []
+  }
+  for r in rows {
+    match r {
+      json::Json::Array(pair) =>
+        if pair.length() == 2 {
+          match (pair[0], pair[1]) {
+            (json::Json::Str(id), json::Json::Int(rev)) => out.push((id, rev))
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  out
+}
+
+// (the account's copy and what waits, read back as it opens: what was under way for the account before is dropped)
+fn Core::panel_open_account(self : Core) -> Unit {
+  let p = self.panel
+  p.marks.clear()
+  for e in pairs_of(self.kept_json(PANEL_KEPT)) {
+    p.marks.set(e.0, e.1)
+  }
+  p.waiting.clear()
+  for e in pairs_of(self.kept_json(PANEL_WAITING)) {
+    p.waiting.push(e)
+  }
+  p.handing = None
+  p.since_read = None
+  p.read_wanted = false
+  p.read_asked_at = -PANEL_REFRESH_MS
+  p.running = false
+  p.live = false
+  p.ver = p.ver + 1
+}
+
+fn Core::panel_write(self : Core) -> Unit {
+  self.put_kept(PANEL_KEPT, pairs_json(self.panel_dismissals()))
+  self.panel.ver = self.panel.ver + 1
+}
+
+fn Core::panel_keep_waiting(self : Core) -> Unit {
+  self.put_kept(PANEL_WAITING, pairs_json(self.panel.waiting))
+}
+
+// (the panel is shown: the account's list read from the server)
+fn Core::panel_read(self : Core) -> Unit {
+  self.panel.live = true
+  self.panel.read_asked_at = self.now
+  self.panel.read_wanted = true
+  self.panel_pump()
+}
+
+// (the reader is back: read again unless it was read within 30 s)
+fn Core::panel_refresh(self : Core) -> Unit {
+  if !self.panel.live || self.now - self.panel.read_asked_at < PANEL_REFRESH_MS {
+    return
+  }
+  self.panel_read()
+}
+
+///|
+/// The reader dismissed these Tasks here, each at the run the panel shows: hidden at once, sent in the background.
+fn Core::panel_dismissed(self : Core, entries : Array[(String, Int64)]) -> Unit {
+  let p = self.panel
+  let mut changed = false
+  for e in entries {
+    let (id, rev) = e
+    let mut was : Option[Int64] = None
+    let mut at = -1
+    for i, w in p.waiting {
+      if w.0 == id {
+        at = i
+        was = Some(w.1)
+      }
+    }
+    if at >= 0 {
+      let _ = p.waiting.remove(at)
+    }
+    p.waiting.push((id, match was { Some(w) => if w > rev { w } else { rev }; None => rev }))
+    if p.waiting.length() > PANEL_MAX_WAITING {
+      let _ = p.waiting.remove(0)
+    }
+    match p.since_read {
+      Some(s) => if !s.contains(id) { s.push(id) }
+      None => ()
+    }
+    let shown = match p.marks.get(id) { Some(m) => m; None => -1L }
+    if rev > shown {
+      p.marks.set(id, rev)
+      changed = true
+    }
+  }
+  if changed {
+    self.panel_write()
+  }
+  self.panel_keep_waiting()
+  self.panel_pump()
+}
+
+// (what waits is sent, then the read wanted; one request at a time, stopping at the first failure until the next call)
+fn Core::panel_pump(self : Core) -> Unit {
+  let p = self.panel
+  if p.running {
+    return
+  }
+  if p.waiting.length() > 0 {
+    let sent : Array[(String, Int64)] = []
+    for i, w in p.waiting {
+      if i < comma_protocol::TASK_PANEL_DISMISSALS_BATCH {
+        sent.push(w)
+      }
+    }
+    let gen = self.lease_gen()
+    match self.api_request("POST", comma_protocol::TASK_PANEL_DISMISSALS_PATH, Some(comma_protocol::task_panel_dismissals_body(sent)), Pending::PanelDismissals(gen, sent, self.account_open)) {
+      Some(_) => p.running = true
+      None => ()
+    }
+    return
+  }
+  if !p.read_wanted {
+    return
+  }
+  p.read_wanted = false
+  p.since_read = Some([])
+  let gen = self.lease_gen()
+  match self.api_request("GET", comma_protocol::TASK_PANEL_DISMISSALS_PATH, None, Pending::PanelDismissals(gen, [], self.account_open)) {
+    Some(_) => p.running = true
+    None => p.since_read = None
+  }
+}
+
+fn Core::on_panel_dismissals(self : Core, gen : Int, sent : Array[(String, Int64)], account : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let p = self.panel
+  if account != self.account_open {
+    return
+  }
+  p.running = false
+  let posting = sent.length() > 0
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_task_panel_dismissals(v, "$") {
+      Ok(list) =>
+        if posting {
+          // (the server took them: each goes unless it was dismissed again at a later run meanwhile)
+          let left : Array[(String, Int64)] = []
+          for w in p.waiting {
+            let mut took = false
+            for x in sent {
+              if x.0 == w.0 && x.1 == w.1 {
+                took = true
+              }
+            }
+            if !took {
+              left.push(w)
+            }
+          }
+          p.waiting.clear()
+          for w in left {
+            p.waiting.push(w)
+          }
+          self.panel_keep_waiting()
+          self.panel_handed_over(sent)
+          self.panel_pump()
+        } else {
+          let since = p.since_read.unwrap_or([])
+          p.since_read = None
+          self.panel_apply(list, since)
+          self.panel_pump()
+        }
+      Err(_) => if !posting { p.since_read = None }
+    }
+  }, fn(_e : comma_protocol::ApiError) { if !posting { p.since_read = None } })
+}
+
+// (the server took `sent`: once it holds every id handed over, the account remembers the handover)
+fn Core::panel_handed_over(self : Core, sent : Array[(String, Int64)]) -> Unit {
+  let p = self.panel
+  match p.handing {
+    Some(ids) => {
+      let left : Array[String] = []
+      for id in ids {
+        let mut took = false
+        for x in sent {
+          if x.0 == id {
+            took = true
+          }
+        }
+        if !took {
+          left.push(id)
+        }
+      }
+      if left.length() > 0 {
+        p.handing = Some(left)
+      } else {
+        p.handing = None
+        self.put_kept(PANEL_HANDED, json::Json::Bool(true))
+      }
+    }
+    None => ()
+  }
+}
+
+// (the server's list becomes the copy, the dismissals made here since the read laid over it; the first read of an
+// account hands over what this device kept before the server kept them)
+fn Core::panel_apply(self : Core, list : Array[(String, Int64)], since : Array[String]) -> Unit {
+  let p = self.panel
+  let local : Map[String, Int64] = Map::new()
+  for e in self.panel_dismissals() {
+    local.set(e.0, e.1)
+  }
+  p.marks.clear()
+  for e in list {
+    p.marks.set(e.0, e.1)
+  }
+  let handed = match self.kept_json(PANEL_HANDED) { Some(json::Json::Bool(true)) => true; _ => false }
+  if !handed {
+    let kept : Array[(String, Int64)] = []
+    for k in local.keys() {
+      match local.get(k) {
+        Some(rev) => if !(p.marks.get(k) is Some(_)) && !since.contains(k) { kept.push((k, rev)) }
+        None => ()
+      }
+    }
+    for e in kept {
+      p.marks.set(e.0, e.1)
+    }
+    let ids : Array[String] = []
+    for e in kept {
+      ids.push(e.0)
+    }
+    p.handing = Some(ids)
+    if kept.length() > 0 {
+      self.panel_dismissed(kept)
+    } else {
+      self.panel_handed_over([])
+    }
+  }
+  for id in since {
+    match local.get(id) {
+      Some(rev) => {
+        let now = match p.marks.get(id) { Some(m) => m; None => 0L }
+        p.marks.set(id, if rev > now { rev } else { now })
+      }
+      None => ()
+    }
+  }
+  self.panel_write()
+}

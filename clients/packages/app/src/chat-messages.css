@@ -1135,10 +1135,13 @@ button.comma-chat-user-bubble-toggle:focus-visible {
    hover and focus ring, so the link adds none. A card is as wide as a Home
    Tasks card at rest: the rail's resting width less its list's inline
    padding. The rail property does not inherit, so a resized rail leaves the
-   chat as it is. */
+   chat as it is. Width is kept definite with max-width: 100% rather than
+   min(..., 100%) so a fit-content response body does not shrink cards to a
+   short bubble's intrinsic width. */
 .comma-chat-task-cards {
   display: flex;
-  width: min(calc(var(--comma-home-tasks-preferred) - 2 * var(--spacing-xs)), 100%);
+  width: calc(var(--comma-home-tasks-preferred) - 2 * var(--spacing-xs));
+  max-width: 100%;
   align-self: flex-start;
   flex-direction: column;
   gap: var(--spacing-md);
@@ -1147,7 +1150,8 @@ button.comma-chat-user-bubble-toggle:focus-visible {
 
 .comma-chat-task-cards--pair {
   display: grid;
-  width: min(688px, 100%);
+  width: 688px;
+  max-width: 100%;
   grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
   align-items: stretch;
 }
@@ -1167,7 +1171,8 @@ button.comma-chat-user-bubble-toggle:focus-visible {
 }
 
 .comma-chat-task-cards--list {
-  width: min(688px, 100%);
+  width: 688px;
+  max-width: 100%;
 }
 
 .comma-chat-task-card {
@@ -1242,7 +1247,8 @@ button.comma-chat-user-bubble-toggle:focus-visible {
 
 .comma-chat-ref-card {
   display: grid;
-  width: min(480px, 100%);
+  width: 480px;
+  max-width: 100%;
   min-height: 56px;
   grid-template-columns: 32px minmax(0, 1fr) 18px;
   align-items: center;

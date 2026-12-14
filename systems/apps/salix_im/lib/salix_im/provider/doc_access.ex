@@ -205,14 +205,20 @@ defmodule SalixIM.Provider.DocAccess do
     end
   end
 
-  # What a new sign-in asks for: the on-demand scopes among those named, so
-  # the sign-in adds them to the default one; else every scope named.
+  # What a new sign-in asks for: only active user-grantable scopes from
+  # `ScopeCatalog`, preferring on-demand scopes among those named so retired
+  # and app-only alternatives from platform error messages are never echoed
+  # into `oauth.request_authorization`.
   defp grant(reason, prefix) do
-    named = named_scopes(reason)
+    named =
+      reason
+      |> named_scopes()
+      |> Enum.filter(&SalixStore.OAuth.LarkSuite.ScopeCatalog.user_grantable?/1)
+
     on_demand = adapter(prefix).on_demand_scopes() |> Map.values() |> List.flatten()
 
     case Enum.filter(named, &(&1 in on_demand)) do
-      [] when named == [] -> "the scopes the error names"
+      [] when named == [] -> "the user scopes the error names"
       [] -> Enum.join(named, ", ")
       wanted -> Enum.join(wanted, ", ")
     end

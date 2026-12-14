@@ -614,6 +614,10 @@ test("package.sh --identity: build.json's identity is the program's, an inheriti
     assert.equal(buildJson().identity, "own");
     assert.equal(plistJson(join(app, "Contents/Info.plist")).CFBundleIdentifier, "surf.comma.desktop.pion.staging");
     assert.equal(delivered().length, 3, `the disk image, zip and tar: ${delivered()}`);
+    const dmg = delivered().find((f) => f.endsWith(".dmg"));
+    const info = spawnSync("hdiutil", ["imageinfo", join(out, dmg)], { encoding: "utf8" });
+    assert.equal(info.status, 0, info.stderr);
+    assert.match(info.stdout, /^Format: ULMO$/m, "the disk image is LZMA-compressed");
 
     // (in the same folder: none of the own build's files is left to be delivered with it)
     r = pack("inherit");

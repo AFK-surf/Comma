@@ -1,0 +1,37 @@
+// Wave 4.4B through the bridge: a Team Workspace member's billing summary as Usage & billing shows it
+// (useUsageBillingCategory.tsx `managed_by_org`: the organization named by the pool, the summary, then the workspace;
+// the member's remaining the balance where the pool says none).
+
+import "comma_app_state"
+import "comma_protocol"
+import "json"
+
+fn w4b_summary(raw : String) -> comma_protocol::BillingSummary {
+  let v = match json::parse(raw) { Ok(j) => j; Err(_) => json::Json::Null }
+  match comma_protocol::decode_billing_summary(v, "$") {
+    Ok(s) => s
+    Err(e) => {
+      debug_assert(false, e.to_string())
+      abort("unreadable summary")
+    }
+  }
+}
+
+test "team billing view: managed by the organization, its pool and the member's cap as the page shows them" {
+  let s = w4b_summary("{\"billing_account_id\":\"ba\",\"current_credits\":9,\"managed_by_org\":true,\"org_name\":\"Acme Inc\",\"team_pool\":{\"org_name\":\"Acme\",\"purchased_seats\":5,\"pool_total_credits\":100,\"pool_used_credits\":40,\"pool_remaining_credits\":60,\"pool_prepaid_credits\":10,\"cft_billed_separately\":false,\"member_cap_credits\":20,\"member_used_credits\":25,\"period_start\":\"2026-12-01T00:00:00Z\",\"period_end\":\"2027-01-01T00:00:00Z\"}}")
+  match billing_view_of(s, [], "Lin's workspace").team {
+    Some(t) => {
+      debug_assert(t.org_name == "Acme" && t.has_pool && t.purchased_seats == 5L && t.pool_shared, "the pool's organization, seats, one pool for both")
+      debug_assert(t.member_cap == 20L && t.member_used == 25L && t.member_remaining == 9L, "no remaining said: the balance")
+      debug_assert(t.pool_total == 100L && t.pool_used == 40L && t.pool_remaining == 60L && t.pool_prepaid == 10L, "the pool")
+      debug_assert(t.period_start_ms == comma_app_state::iso_ms("2026-12-01T00:00:00Z") && t.period_end_ms > t.period_start_ms, "the period")
+    }
+    None => debug_assert(false, "managed by the organization")
+  }
+  let bare = w4b_summary("{\"billing_account_id\":\"ba\",\"current_credits\":9,\"managed_by_org\":true}")
+  match billing_view_of(bare, [], "Lin's workspace").team {
+    Some(t) => debug_assert(t.org_name == "Lin's workspace" && !t.has_pool && t.member_remaining == 9L, "no pool: the workspace named, the balance left")
+    None => debug_assert(false, "still managed")
+  }
+  debug_assert(billing_view_of(w4b_summary("{\"billing_account_id\":\"ba\",\"current_credits\":9}"), [], "x").team is None, "a person's own billing")
+}

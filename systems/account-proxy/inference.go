@@ -49,6 +49,14 @@ func inference(ctx context.Context, c Credential, op string, payload json.RawMes
 		opts.Alt = "responses/compact"
 	}
 	wrote := false
+	// A failed emit is this worker's own result (for example
+	// response_too_large), not a provider failure.
+	emitFailed := false
+	emitPayload := func(payload []byte) error {
+		err := emit(payload)
+		emitFailed = err != nil
+		return err
+	}
 	err = func() error {
 		if !in.Stream {
 			resp, err := e.Execute(ctx, a, req, opts)
@@ -56,7 +64,7 @@ func inference(ctx context.Context, c Credential, op string, payload json.RawMes
 				return err
 			}
 			wrote = true
-			err = emit(resp.Payload)
+			err = emitPayload(resp.Payload)
 			return err
 		}
 		resp, err := e.ExecuteStream(ctx, a, req, opts)
@@ -71,7 +79,7 @@ func inference(ctx context.Context, c Credential, op string, payload json.RawMes
 				if !ok {
 					if format == "openai" {
 						wrote = true
-						return emit([]byte("data: [DONE]\n\n"))
+						return emitPayload([]byte("data: [DONE]\n\n"))
 					}
 					return nil
 				}
@@ -93,7 +101,7 @@ func inference(ctx context.Context, c Credential, op string, payload json.RawMes
 						continue
 					}
 				}
-				if err = emit(payload); err != nil {
+				if err = emitPayload(payload); err != nil {
 					return err
 				}
 			}
@@ -102,7 +110,7 @@ func inference(ctx context.Context, c Credential, op string, payload json.RawMes
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && !wrote {
 		return &operationError{504, "account_proxy_timeout"}
 	}
-	if err != nil && ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil && !emitFailed {
 		if !wrote {
 			status := 503
 			var upstream interface{ StatusCode() int }
@@ -121,7 +129,9 @@ func inference(ctx context.Context, c Credential, op string, payload json.RawMes
 			}
 			return &subscriptionFailure{operationError{status, code}, class}
 		} else if in.Stream {
-			return &operationError{503, "upstream_stream_failed"}
+			class := sdkFailureClass(err)
+			observeSDKFailure(ctx, class, 503)
+			return &subscriptionFailure{operationError{503, "upstream_stream_failed"}, class}
 		}
 	}
 	return err

@@ -2,7 +2,7 @@
 // units and its VMs running.
 
 fn pcl_colab(ccu : Option[Double], vms : Int, state~ : String = "ready") -> comma_app_state::PluginSourceRow {
-  comma_app_state::PluginSourceRow::{ connection_id: "google-colab-oauth", binding_id: "b1", toolkit: "google-colab", kind: "oauth_code_paste", state, selected_account_id: "lin@example.com", account_labels: [], accounts: [], candidates: [], mcp_ids: [], missing_scopes: [], ccu_balance: ccu, active_vm_count: vms }
+  comma_app_state::PluginSourceRow::{ connection_id: "google-colab-oauth", binding_id: "b1", toolkit: "google-colab", kind: "oauth_code_paste", state, selected_account_id: "lin@example.com", account_labels: [], accounts: [], candidates: [], mcp_ids: [], missing_scopes: [], ccu_balance: ccu, active_vm_count: vms, account: None }
 }
 
 test "plugins colab: a ready account says its compute units and VMs; with neither, Ready" {

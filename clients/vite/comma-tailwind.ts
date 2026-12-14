@@ -1,4 +1,4 @@
-import { parse } from "postcss";
+import { parse, type Rule } from "postcss";
 import { transform, type Selector } from "lightningcss";
 
 /**
@@ -48,28 +48,46 @@ export default function commaTailwind() {
   return {
     name: "comma:local-group-selectors",
     enforce: "pre" as const,
-    transform(code: string, id: string) {
-      if (!id.split("?")[0]?.endsWith(".css") || !code.includes(":where(.group")) {
-        return undefined;
-      }
-      // Preserve declarations: recompiling them can change custom property
-      // registration and animation behavior.
-      const root = parse(code, { from: id });
-      root.walkRules((rule) => {
-        if (!rule.selector.includes(":is(:where(.group")) return;
+    transform: {
+      // Rolldown skips other modules without a call into JavaScript.
+      filter: {
+        id: /\.css(?:$|\?)/,
+        code: ":where(.group",
+      },
+      handler(code: string, id: string) {
+        if (!id.split("?")[0]?.endsWith(".css") || !code.includes(":where(.group")) {
+          return undefined;
+        }
+        // Preserve declarations: recompiling them can change custom property
+        // registration and animation behavior.
+        const root = parse(code, { from: id });
+        const targets: Rule[] = [];
+        root.walkRules((rule) => {
+          if (rule.selector.includes(":is(:where(.group")) targets.push(rule);
+        });
+        if (targets.length === 0) return undefined;
+        // One Lightning CSS pass for all selectors. Each rule carries its own
+        // property, so merged, dropped or split rules cannot shift the others.
         const result = transform({
           filename: "group-selector.css",
-          code: Buffer.from(`${rule.selector} { --comma-selector: 0; }`),
+          code: Buffer.from(
+            targets
+              .map((rule, i) => `${rule.selector} { --comma-selector-${i}: 0; }`)
+              .join("\n")
+          ),
           visitor: { Selector: localGroupSubject },
         });
-        const rewritten = parse(result.code.toString()).first;
-        if (rewritten?.type === "rule") rule.selector = rewritten.selector;
-      });
-      const result = root.toResult({
-        to: id,
-        map: { inline: false, annotation: false },
-      });
-      return { code: result.css, map: result.map?.toString() };
+        parse(result.code.toString()).walkDecls(/^--comma-selector-\d+$/, (decl) => {
+          const target = targets[Number(decl.prop.slice("--comma-selector-".length))];
+          if (target && decl.parent?.type === "rule")
+            target.selector = (decl.parent as Rule).selector;
+        });
+        const output = root.toResult({
+          to: id,
+          map: { inline: false, annotation: false },
+        });
+        return { code: output.css, map: output.map?.toString() };
+      },
     },
   };
 }

@@ -2147,10 +2147,10 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
       refute admin_conn |> put(brief <> "/settings", settings) |> Map.get(:status) == 404
 
       # Triage manages every Swarm's chat connects: only the owner reaches it.
-      for path <- ["/lark-triage", "/triage"] do
-        admin_conn |> get("/dashboard/api/v1/orgs/#{org.slug}#{path}") |> json_response(404)
-        refute conn |> get("/dashboard/api/v1/orgs/#{org.slug}#{path}") |> Map.get(:status) == 404
-      end
+      admin_conn |> get("/dashboard/api/v1/orgs/#{org.slug}/lark-triage") |> json_response(404)
+
+      refute conn |> get("/dashboard/api/v1/orgs/#{org.slug}/lark-triage") |> Map.get(:status) ==
+               404
     end
   end
 

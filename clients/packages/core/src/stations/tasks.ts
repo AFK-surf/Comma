@@ -19,7 +19,11 @@ import type { Ctx } from "../ctx.ts";
 import { attachmentsOf, type ChatAt, type StationChats } from "./chat.ts";
 import { hostedId, type StationTasks } from "../station-tasks.ts";
 import type { Stations } from "./index.ts";
-import { madeSchema } from "./station-api.ts";
+import {
+  madeSchema,
+  overviewUpdatesSchema,
+  uninstalledRuntimesFromOverview,
+} from "./station-api.ts";
 
 const name = lazySchema(() => z.string().max(4_096));
 
@@ -47,6 +51,7 @@ const profilesSchema = lazySchema(() =>
       )
       .max(200)
       .default([]),
+    updates: overviewUpdatesSchema,
   })
 );
 
@@ -280,22 +285,29 @@ export function stationTaskCalls(
               return Effect.fail(
                 new CoreError("bad_response", "The station answered unexpectedly.")
               );
-            return Effect.succeed(
-              read.data.profiles.map((profile): StationProfile => {
-                const modelEfforts = profile.check?.modelEfforts;
-                return {
-                  id: profile.id,
-                  name: profile.name || profile.id,
-                  runtimes:
-                    profile.runtimes ?? (profile.runtime ? [profile.runtime] : []),
-                  model: profile.model ?? null,
-                  models: profile.models ?? [],
-                  ...(modelEfforts && Object.keys(modelEfforts).length > 0
-                    ? { modelEfforts }
-                    : {}),
-                };
-              })
-            );
+            const uninstalled = uninstalledRuntimesFromOverview(read.data.updates);
+            const profiles: StationProfile[] = [];
+            for (const profile of read.data.profiles) {
+              const rawRuntimes =
+                profile.runtimes ?? (profile.runtime ? [profile.runtime] : []);
+              const runtimes =
+                uninstalled.size > 0
+                  ? rawRuntimes.filter((rt) => !uninstalled.has(rt))
+                  : rawRuntimes;
+              if (uninstalled.size > 0 && runtimes.length === 0) continue;
+              const modelEfforts = profile.check?.modelEfforts;
+              profiles.push({
+                id: profile.id,
+                name: profile.name || profile.id,
+                runtimes,
+                model: profile.model ?? null,
+                models: profile.models ?? [],
+                ...(modelEfforts && Object.keys(modelEfforts).length > 0
+                  ? { modelEfforts }
+                  : {}),
+              });
+            }
+            return Effect.succeed(profiles);
           })
         );
       },

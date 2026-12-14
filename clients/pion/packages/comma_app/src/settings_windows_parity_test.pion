@@ -136,8 +136,8 @@ test "Team Permissions: Add model is the model picker: a search over nine models
 test "Team Permissions: Add model offers only the catalog's offered models: a model no longer offered or only a person's endpoint's is none" {
   set_locale(comma_i18n::Locale::En)
   let mv = comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, models: [
-    comma_app_state::PickModel::{ id: "old", name: "Old", family: "", vendor: "other", efforts: [], serving: [] },
-    comma_app_state::PickModel::{ id: "private-only", name: "private-only", family: "", vendor: "other", efforts: [], serving: ["p1"] },
+    comma_app_state::PickModel::{ listed: true, id: "old", name: "Old", family: "", vendor: "other", efforts: [], serving: [] },
+    comma_app_state::PickModel::{ listed: true, id: "private-only", name: "private-only", family: "", vendor: "other", efforts: [], serving: ["p1"] },
   ] }
   let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(mv), catalog: Some([comma_app_state::CatalogRow::{ id: "old", name: "Old", family: "", vendor: "other", listed: false }]) }
   let (m, t, _) = opened(comma_app_state::SettingsTab::TeamPermissions, feed~)

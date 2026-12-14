@@ -934,6 +934,36 @@ describe("TaskWorkspace", () => {
       container.querySelector('[data-slot="task-workspace-filter-empty-state"]')
     ).not.toBeNull();
   });
+
+  it("offers Close collaboration on a task card with closeAction and confirms before running", async () => {
+    const user = userEvent.setup();
+    const closeRun = vi.fn(async () => undefined);
+    render(
+      <TaskWorkspace
+        onAskComma={vi.fn()}
+        onOpenTask={vi.fn()}
+        tasks={[
+          taskFixture({
+            closeAction: { run: closeRun },
+            id: "task-collab",
+            title: "Hosted collab task",
+          }),
+        ]}
+      />
+    );
+
+    const trigger = screen.getByRole("button", { name: "Close collaboration" });
+    await user.click(trigger);
+    await user.click(screen.getByRole("menuitem", { name: "Close collaboration" }));
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent("Close this collaboration?");
+    await user.click(
+      within(dialog).getByRole("button", { name: "Close collaboration" })
+    );
+
+    expect(closeRun).toHaveBeenCalledTimes(1);
+  });
 });
 
 /** A board card by its title. */

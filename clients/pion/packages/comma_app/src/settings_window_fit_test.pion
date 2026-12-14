@@ -1,0 +1,139 @@
+// Settings in a narrow window, as a person meets it at 960 by 900: Labels' and the Inbound API's table pages lie
+// within the content they scroll in, their head, New and each row's actions in full (none cut at either edge), at the
+// narrow card's tab row (700) and the wide window (1440) too; the close button over the card's corner leaves every
+// category's head row (Keyboard shortcuts' Reset all to defaults, Devices' Add device) clear of it.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn wf_open(tab : comma_app_state::SettingsTab, w : Double, h~ : Double = 900.0, feed~ : comma_app_state::SettingsFeed = comma_app_state::settings_feed_empty) -> (comma_app_state::AppModel, ui::Tester) {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  m.act(comma_app_state::AppAction::OpenSettings(tab))
+  let t = page(m, w~, h~)
+  t.run_for(800.0)
+  (m, t)
+}
+
+fn wf_node(t : ui::Tester, role : view::Role, label : String, within? : ui::SemNode) -> ui::SemNode {
+  let found = match within {
+    Some(n) => t.query(role, label~, within=n)
+    None => t.query(role, label~)
+  }
+  match found {
+    Some(n) => n
+    None => {
+      debug_assert(false, "\{label} shown: \{joined(drawn_words(t))}")
+      panic()
+    }
+  }
+}
+
+// (where the category's content shows: its scroll area's rect, the tallest of Settings' (a narrow card's tab row
+// scrolls too))
+fn wf_seen(t : ui::Tester) -> (Double, Double, Double, Double) {
+  let mut best = (0.0, 0.0, 0.0, 0.0)
+  for n in t.all(view::Role::ScrollArea, label=msg("nav_settings")) {
+    if n.rect.3 > best.3 {
+      best = n.rect
+    }
+  }
+  debug_assert(best.3 > 0.0, "Settings' content scroll area shown")
+  best
+}
+
+// (`r` wholly within `seen`, across)
+fn wf_across(seen : (Double, Double, Double, Double), r : (Double, Double, Double, Double)) -> Bool {
+  r.2 > 0.0 && r.0 >= seen.0 - 0.5 && r.0 + r.2 <= seen.0 + seen.2 + 0.5
+}
+
+// (the words `w` drawn, their box; none (0 wide) where they are not)
+fn wf_words(t : ui::Tester, w : String) -> (Double, Double, Double, Double) {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+fn wf_r(r : (Double, Double, Double, Double)) -> String {
+  "(\{r.0}, \{r.1}, \{r.2}x\{r.3})"
+}
+
+fn wf_meet(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+  a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+fn wf_labels_feed() -> comma_app_state::SettingsFeed {
+  comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    labels: Some([comma_app_state::LabelRow::{ id: "lb1", name: "Release", color: "#3B82F6", description: "Ship notes", created_ms: 1730000000000L, task_count: Some(13) }]),
+  }
+}
+
+test "Labels at 960, 700 and 1440 by 900: its title, filter, New label and a row's actions all within the content, none cut at an edge" {
+  for w in [960.0, 700.0, 1440.0] {
+    let (_m, t) = wf_open(comma_app_state::SettingsTab::Labels, w, feed=wf_labels_feed())
+    let seen = wf_seen(t)
+    let title = wf_words(t, msg("settings_labels_title"))
+    debug_assert(wf_across(seen, title), "\{w}: Task labels at \{wf_r(title)} within \{wf_r(seen)}")
+    debug_assert(wf_across(seen, wf_node(t, view::Role::TextField, msg("settings_labels_filter_placeholder")).rect), "\{w}: the filter within \{wf_r(seen)}")
+    let add = wf_node(t, view::Role::Button, msg("settings_labels_new")).rect
+    debug_assert(wf_across(seen, add), "\{w}: New label at \{wf_r(add)} within \{wf_r(seen)}")
+    let dots = wf_node(t, view::Role::Button, msg("settings_labels_actions")).rect
+    debug_assert(wf_across(seen, dots), "\{w}: the row's ⋯ at \{wf_r(dots)} within \{wf_r(seen)}")
+    let dot = wf_words(t, "Release")
+    debug_assert(wf_across(seen, dot), "\{w}: the label's name at \{wf_r(dot)} within \{wf_r(seen)}")
+    // (the table uses the room it is given: at 1440 wider than the narrow pages' 640)
+    if w == 1440.0 {
+      debug_assert(add.0 + add.2 - title.0 > 640.0, "at 1440 the table page spans the content: \{wf_r(title)} .. \{wf_r(add)}")
+    }
+    t.dispose()
+  }
+}
+
+test "Inbound API at 960, 700 and 1440 by 900: its title, New key, a key's status and actions within the content" {
+  for w in [960.0, 700.0, 1440.0] {
+    let (m, t) = wf_open(comma_app_state::SettingsTab::InboundApi, w)
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channels(comma_app_state::ChannelsFeed::{
+      ..comma_app_state::channels_none,
+      workspace: "ws-1",
+      keys: Some([comma_app_state::InboundKey::{ id: "k1", name: "Production webhook", prefix: "crk_live_abcd", active: true, url: "", created_ms: 1719900000000L, last_used_ms: 1720000000000L, expires_ms: 1730000000000L }]),
+    }))))
+    t.run_for(300.0)
+    let seen = wf_seen(t)
+    let title = wf_words(t, msg("settings_inbound_api_title"))
+    debug_assert(wf_across(seen, title), "\{w}: the title at \{wf_r(title)} within \{wf_r(seen)}")
+    let add = wf_node(t, view::Role::Button, msg("settings_inbound_api_new")).rect
+    debug_assert(wf_across(seen, add), "\{w}: New key at \{wf_r(add)} within \{wf_r(seen)}")
+    let dots = wf_node(t, view::Role::Button, msg("settings_inbound_api_actions")).rect
+    debug_assert(wf_across(seen, dots), "\{w}: the key's ⋯ at \{wf_r(dots)} within \{wf_r(seen)}")
+    // (its name may end in an ellipsis, its status pill and its dates whole, each column under its head)
+    let pill = wf_words(t, msg("settings_inbound_api_status_active"))
+    debug_assert(wf_across(seen, pill), "\{w}: the status pill whole at \{wf_r(pill)}")
+    let head = wf_words(t, msg("settings_inbound_api_column_status"))
+    debug_assert(wf_across(seen, head) && head.0 + head.2 <= pill.0 + pill.2 + 40.0, "\{w}: Status over its pill: \{wf_r(head)} / \{wf_r(pill)}")
+    t.dispose()
+  }
+}
+
+test "the close button at 960 by 900 leaves Reset all to defaults and Add device clear, and at 1440 where they were" {
+  for w in [960.0, 1440.0] {
+    for c in [(comma_app_state::SettingsTab::KeyboardShortcuts, msg("settings_reset_shortcuts")), (comma_app_state::SettingsTab::Devices, msg("settings_devices_add"))] {
+      let (_m, t) = wf_open(c.0, w)
+      let card = wf_node(t, view::Role::Dialog, msg("nav_settings"))
+      let x = wf_node(t, view::Role::Button, msg("settings_close"), within=card).rect
+      let act = wf_node(t, view::Role::Button, c.1, within=card).rect
+      debug_assert(!wf_meet(x, act), "\{w}: the close button \{wf_r(x)} clear of \{c.1} \{wf_r(act)}")
+      let act_end = act.0 + act.2
+      let x_start = x.0
+      debug_assert(act_end <= x_start - 4.0, "\{w}: \{c.1} ends at \{act_end}, before the close button's \{x_start}")
+      debug_assert(wf_across(wf_seen(t), act), "\{w}: \{c.1} within the content")
+      t.dispose()
+    }
+  }
+}

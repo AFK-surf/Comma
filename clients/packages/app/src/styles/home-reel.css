@@ -17,6 +17,7 @@
   background: rgb(8 8 10 / 0.86);
   backdrop-filter: blur(24px) saturate(0.6);
   outline: none;
+  -webkit-app-region: no-drag;
 }
 
 .comma-ig-reel-overlay[data-entering] {
@@ -31,6 +32,7 @@
   position: absolute;
   inset: 0;
   outline: none;
+  pointer-events: none;
 }
 
 /* The sheet lets clicks through to the scrim (a click there closes the reel);
@@ -44,6 +46,18 @@
     .comma-ig-reel-tools
   ) {
   pointer-events: auto;
+}
+
+.comma-ig-reel-overlay[data-exiting]
+  :is(
+    .comma-ig-reel-card,
+    .comma-ig-reel-peer,
+    .comma-ig-reel-arrow,
+    .comma-ig-reel-close,
+    .comma-ig-reel-tools,
+    .comma-fp-settled-banner
+  ) {
+  pointer-events: none;
 }
 
 /* The deck sheet's class carries the card surface tokens; its sheet chrome goes. */
@@ -467,7 +481,7 @@
   position: absolute;
   top: var(--spacing-xl);
   right: var(--spacing-xl);
-  z-index: 1;
+  z-index: 2;
   display: flex;
   width: 40px;
   height: 40px;
@@ -479,10 +493,17 @@
   color: rgb(255 255 255 / 0.9);
   cursor: pointer;
   outline: none;
+  -webkit-app-region: no-drag;
 }
 
 .comma-ig-reel-close[data-hovered] {
   background: rgb(255 255 255 / 0.1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-ig-reel-close:hover {
+    background: rgb(255 255 255 / 0.1);
+  }
 }
 
 /* The keyboard ring on the scrim: the hover wash and a thin white edge (no
@@ -504,10 +525,11 @@
   position: absolute;
   top: var(--spacing-xl);
   right: calc(var(--spacing-xl) + 40px + var(--spacing-xs));
-  z-index: 1;
+  z-index: 2;
   display: flex;
   align-items: center;
   gap: var(--spacing-xs);
+  -webkit-app-region: no-drag;
 }
 
 .comma-ig-reel-tools .comma-fp-refresh-btn {
@@ -533,6 +555,14 @@
 
 .comma-ig-reel-tools .comma-fp-refresh-btn[data-hovered]:not([data-disabled]) {
   background: rgb(255 255 255 / 0.1);
+  color: rgb(255 255 255 / 0.9);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-ig-reel-tools .comma-fp-refresh-btn:hover:not(:disabled, [data-disabled]) {
+    background: rgb(255 255 255 / 0.1);
+    color: rgb(255 255 255 / 0.9);
+  }
 }
 
 .comma-ig-reel-tools .comma-fp-refresh-btn[data-disabled] {

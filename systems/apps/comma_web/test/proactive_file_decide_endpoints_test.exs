@@ -529,6 +529,190 @@ defmodule CommaWeb.ProactiveFileDecideEndpointsTest do
     assert [%{"text" => "3" <> _}, %{"text" => "4" <> _}] = ranked["state"]["recent_thread"]
   end
 
+  test "context read budget splits remaining budget in half while keeping 180 ms for short budgets",
+       ctx do
+    {request, _} = thread!(ctx)
+    sources!({:delay, 250, [msg("p", "发一下报告")]})
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "no_thread_context"}} =
+             req(ctx, ctx.ann, %{request | "remaining_budget_ms" => 450})
+
+    assert_received {:read, :thread}
+    refute_received {:decision_request, _, _, _}
+
+    other = %{@anchor | "key" => "slack:acme/C0FEATURE1/1796900000.000300"}
+
+    assert %{status: 200, body: %{"ok" => true, "pick" => "c0"}} =
+             req(ctx, ctx.ann, %{request | "anchor" => other, "remaining_budget_ms" => 4_500})
+
+    assert_received {:read, :thread}
+
+    assert_received {:decision_request, _, _,
+                     %{
+                       "state" => %{
+                         "input" => "",
+                         "recent_thread" => [%{"speaker" => "peer", "text" => "发一下报告"}]
+                       }
+                     }}
+  end
+
+  test "context read budget splits remaining budget in half and propagates read_deadline (with 50 ms headroom) and read_retry: false",
+       ctx do
+    {request, _} = thread!(ctx)
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+    test_pid = self()
+
+    grant = %{
+      source: %{"connectionId" => "ca_slack"},
+      identity: %{"provider_user_id" => "UOWNER01"},
+      subject: @subject
+    }
+
+    SystemsRuntime.put_env(:comma_web, :proactive_tr_ports, %{
+      sources: %{
+        grants: fn _, _, _ -> %{"slack" => grant} end,
+        read: fn op, _, scope ->
+          send(test_pid, {:read_opts, op, scope[:read_deadline], scope[:read_retry]})
+          {:ok, %{"subject" => @subject, "messages" => [msg("p", "发一下报告")], "complete" => true}}
+        end
+      }
+    })
+
+    now = SystemsClock.monotonic_time(:millisecond)
+
+    for {budget, expected_offset, idx} <- [{4_400, 2_150, 1}, {450, 175, 2}, {300, 70, 3}] do
+      anchor = %{@anchor | "key" => "slack:acme/C0FEATURE1/1796900000.00050#{idx}"}
+
+      assert %{status: 200, body: %{"ok" => true, "pick" => "c0"}} =
+               req(ctx, ctx.ann, %{request | "anchor" => anchor, "remaining_budget_ms" => budget})
+
+      assert_received {:read_opts, :thread, deadline_val, false}
+      assert deadline_val == now + expected_offset
+    end
+  end
+
+  test "parallel router_context preserves thread error priority when router is missing", ctx do
+    decision_provider!()
+    old = SystemsRuntime.get_env(:comma_web, :proactive_tr_ports, %{})
+    on_exit(fn -> SystemsRuntime.put_env(:comma_web, :proactive_tr_ports, old) end)
+
+    {:ok, _profile} =
+      Comma.Recommendations.ensure_runtime_profile(ctx.workspace.id, elem(ctx.ann, 0)["id"])
+
+    request = body(ctx.workspace, 1, %{"anchor" => @anchor, "input_text" => ""})
+    sources!([msg("UOWNER01", "先发你？")])
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "no_peer_turn"}} =
+             req(ctx, ctx.ann, request)
+
+    sources!(:revoked)
+    other = %{@anchor | "key" => "slack:acme/C0FEATURE1/1796900000.000509"}
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "no_thread_context"}} =
+             req(ctx, ctx.ann, %{request | "anchor" => other})
+  end
+
+  test "scope_for resolves only the requested anchor toolkit with default grants", ctx do
+    {ann, _} = ctx.ann
+    {:ok, profile} = Comma.Recommendations.ensure_runtime_profile(ctx.workspace.id, ann["id"])
+
+    conn_s = "oauth_sc_slack_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    conn_g = "oauth_sc_gh_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      SalixStore.OAuth.put(conn_s, %{
+        "connection_id" => conn_s,
+        "provider" => "slack",
+        "tenant" => ctx.workspace.salix_tenant_id,
+        "status" => "active",
+        "access_token" => "tok-s",
+        "scopes" => ["channels:read"],
+        "comma_member" => %{"user_id" => ann["id"], "workspace_id" => ctx.workspace.id},
+        "metadata" => %{"metadata" => %{"team_id" => "TACME001", "authed_user_id" => "UOWNER01"}}
+      })
+
+    :ok =
+      SalixStore.OAuth.put(conn_g, %{
+        "connection_id" => conn_g,
+        "provider" => "github",
+        "tenant" => ctx.workspace.salix_tenant_id,
+        "status" => "active",
+        "access_token" => "tok-g",
+        "scopes" => ["repo"],
+        "comma_member" => %{"user_id" => ann["id"], "workspace_id" => ctx.workspace.id},
+        "metadata" => %{"metadata" => %{"user_id" => 42, "login" => "member"}}
+      })
+
+    {:ok, bind_s, _} =
+      Salix.Control.OAuthBindings.put(
+        ctx.workspace.salix_tenant_id,
+        ctx.workspace.salix_group_id,
+        "slack",
+        "slack",
+        conn_s
+      )
+
+    {:ok, bind_g, _} =
+      Salix.Control.OAuthBindings.put(
+        ctx.workspace.salix_tenant_id,
+        ctx.workspace.salix_group_id,
+        "github",
+        "github",
+        conn_g
+      )
+
+    profile
+    |> Ecto.Changeset.change(
+      sources: [
+        %{
+          "kind" => "managed_oauth",
+          "appId" => "slack",
+          "enabled" => true,
+          "connectionId" => bind_s["binding_id"]
+        },
+        %{
+          "kind" => "managed_oauth",
+          "appId" => "github",
+          "enabled" => true,
+          "connectionId" => bind_g["binding_id"]
+        }
+      ]
+    )
+    |> Repo.update!()
+
+    {:ok, ws} = Comma.Workspaces.authorize(ann, elem(ctx.ann, 1), ctx.workspace.id)
+    c = %{workspace: ws, workspace_id: ctx.workspace.id, owner_id: ann["id"]}
+    ports = CommaWeb.ProactiveTr.ports(c)
+
+    assert {:ok, scope} = CommaWeb.ProactiveTr.Drafts.scope_for(c, ports, "slack")
+    assert Map.keys(scope.grants) == ["slack"]
+    assert {:ok, gh_scope} = CommaWeb.ProactiveTr.Drafts.scope_for(c, ports, "github_run")
+    assert Map.keys(gh_scope.grants) == ["github"]
+  end
+
+  test "empty composer tolerates up to 30 seconds of forward peer clock skew and rejects larger skew",
+       ctx do
+    {request, _} = thread!(ctx)
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+
+    skew_5s = DateTime.add(SystemsClock.utc_now(), 5, :second) |> DateTime.to_iso8601()
+    sources!([Map.put(msg("p", "PDF?"), "ts", skew_5s)])
+
+    assert %{status: 200, body: %{"ok" => true, "pick" => "c0"}} = req(ctx, ctx.ann, request)
+    assert_received {:decision_request, _, _, _}
+
+    other = %{@anchor | "key" => "slack:acme/C0FEATURE1/1796900000.000400"}
+    skew_31s = DateTime.add(SystemsClock.utc_now(), 31, :second) |> DateTime.to_iso8601()
+    sources!([Map.put(msg("p", "PDF?"), "ts", skew_31s)])
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "no_peer_turn"}} =
+             req(ctx, ctx.ann, %{request | "anchor" => other})
+
+    refute_received {:decision_request, _, _, _}
+  end
+
   defp thread!(ctx) do
     decision_provider!()
     workspace = router!(ctx.workspace)
@@ -569,7 +753,19 @@ defmodule CommaWeb.ProactiveFileDecideEndpointsTest do
         if turns == :revoke_during_read,
           do: Agent.update(authorized, fn _ -> false end, :infinity)
 
-        messages = if turns == :revoke_during_read, do: [msg("p", "PDF?")], else: turns
+        messages =
+          case turns do
+            :revoke_during_read ->
+              [msg("p", "PDF?")]
+
+            {:delay, ms, list} ->
+              SystemsClock.sleep(ms)
+              list
+
+            list ->
+              list
+          end
+
         {:ok, %{"subject" => @subject, "messages" => messages, "complete" => true}}
       end
     }

@@ -15,7 +15,7 @@ defmodule SalixStore.Lease do
   (acquire's mine-branch and renew's ambiguity verify compare holder only).
   """
 
-  alias SalixStore.{S3, TriageRecordStore}
+  alias SalixStore.S3
 
   @type t :: %__MODULE__{
           key: String.t(),
@@ -170,7 +170,5 @@ defmodule SalixStore.Lease do
   defp stale?(cur, now), do: is_nil(cur["lease_until"]) or cur["lease_until"] <= now
   defp now_ms, do: SystemsClock.system_time(:millisecond)
 
-  defp store(key) do
-    if TriageRecordStore.owned?(key), do: TriageRecordStore, else: S3
-  end
+  defp store(_key), do: S3
 end

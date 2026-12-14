@@ -41,14 +41,9 @@ defmodule BridgeForTeams.Salix.Erpc do
   # Readiness is deployment-wide, but a dashboard read must never create an
   # unbounded per-Pod fan-out. Above this ceiling we return `:unknown` without
   # sampling: a partial sample cannot prove readiness.
-  @triage_status_max_nodes 16
   # Candidate capability probes run concurrently only after the cardinality
   # ceiling is known to hold. The task deadline sits just outside the erpc
   # deadline so all 16 probes still share one bounded wall-clock window.
-  @triage_status_capability_probe_timeout 1_000
-  @triage_status_probe_task_timeout 1_100
-  @triage_status_directory_timeout 1_000
-  @kubernetes_dns_strategy :"Elixir.Cluster.Strategy.Kubernetes.DNS"
   @slack_history_read_timeout 30_000
   @issue_states_timeout 60_000
 
@@ -89,7 +84,7 @@ defmodule BridgeForTeams.Salix.Erpc do
   @feishu_daily_brief_surface SalixIM.FeishuDailyBriefSurface
   @lark_daily_brief_surface SalixIM.LarkDailyBriefSurface
   @lark_suite_triage_admin SalixIM.GroupTriage.Admin
-  @triage_read_model SalixIM.Triage.ReadModel
+  @group_triage_knowledge SalixIM.GroupTriage.Knowledge
   @conversation_audience SalixIM.ConversationAudience
   @memory_writers SalixIM.MemoryWriters
   @meet SalixMeet
@@ -750,176 +745,13 @@ defmodule BridgeForTeams.Salix.Erpc do
         hint: group_id
       )
 
-  # ---- Slack Triage Workbench ----
-  @impl true
-  def triage_recent_window(namespace, since_ms, opts),
-    do:
-      call(@triage_read_model, :recent_window, [namespace, since_ms, opts],
-        hint: namespace,
-        timeout: @triage_read_timeout
-      )
-
-  @impl true
-  def triage_product_activity(project_id, group_id, agent_id, opts),
-    do:
-      call(
-        @triage_read_model,
-        :product_activity,
-        [project_id, group_id, agent_id, opts],
-        hint: group_id,
-        timeout: @triage_read_timeout
-      )
-
-  @impl true
-  def triage_product_heatmap(project_id, group_id, agent_id),
-    do:
-      call(@triage_read_model, :product_heatmap, [project_id, group_id, agent_id],
-        hint: group_id,
-        timeout: @triage_read_timeout
-      )
-
-  @impl true
-  def triage_processing_detail(group_id, receipt_ref),
-    do:
-      call(@triage_read_model, :processing_detail, [group_id, receipt_ref],
-        hint: group_id,
-        timeout: @triage_read_timeout
-      )
-
-  @impl true
-  def triage_source_presentation(group_id, receipt_refs),
-    do:
-      call(SalixIM.Triage.SourcePresentation, :read, [group_id, receipt_refs],
-        hint: group_id,
-        timeout: 8_000
-      )
-
-  @impl true
-  def triage_delegation_task(project_id, group_id, agent_id, obligation_id, index),
-    do:
-      call(
-        @triage_read_model,
-        :delegation_task,
-        [
-          SalixStore.TriageKeys.default_namespace(),
-          project_id,
-          group_id,
-          agent_id,
-          obligation_id,
-          index
-        ],
-        hint: group_id,
-        timeout: @triage_read_timeout
-      )
-
   @impl true
   def triage_knowledge_context(project_id, group_id, agent_id, opts),
     do:
       call(
-        @triage_read_model,
+        @group_triage_knowledge,
         :knowledge_context,
         [project_id, group_id, agent_id, opts],
-        hint: group_id,
-        timeout: @triage_read_timeout
-      )
-
-  # Ring status is a hard-bounded deployment-wide aggregation. A visible-node
-  # list is not, by itself, proof that discovery is complete. Kubernetes DNS is
-  # the existing release-owned live-member directory; explicit test/embedded
-  # directories and a non-distributed standalone node are the other complete
-  # cases. Missing/failed/old-shape nodes therefore produce `:unknown`, never a
-  # sampled `:ready` claim. The read model's own 1000ms GenServer.call budget
-  # sits well inside this dashboard deadline.
-  @impl true
-  def triage_ring_status(refs) do
-    {nodes, discovery_complete?, membership_fence} = triage_status_nodes()
-
-    observed_call(fn ->
-      results =
-        if length(nodes) <= @triage_status_max_nodes do
-          nodes
-          |> SystemsClock.async_stream(
-            &triage_ring_status_on_node(&1, refs),
-            ordered: false,
-            max_concurrency: @triage_status_max_nodes,
-            timeout: @triage_read_timeout + 5_000,
-            on_timeout: :kill_task
-          )
-          |> Enum.map(fn
-            {:ok, result} -> result
-            {:exit, _reason} -> {:error, :unavailable}
-          end)
-        else
-          []
-        end
-
-      membership_stable? =
-        discovery_complete? and triage_status_membership_stable?(membership_fence)
-
-      aggregate_triage_ring_status(length(nodes), results,
-        discovery_complete: discovery_complete? and membership_stable?
-      )
-    end)
-  end
-
-  @doc false
-  def aggregate_triage_ring_status(expected_node_count, results, opts \\ [])
-
-  def aggregate_triage_ring_status(expected_node_count, results, opts)
-      when is_integer(expected_node_count) and expected_node_count >= 0 and is_list(results) and
-             is_list(opts) do
-    discovery_complete? = Keyword.get(opts, :discovery_complete, false) == true
-    classified = Enum.map(results, &classify_triage_ring_status/1)
-    current = for {:current, ready?, ring} <- classified, do: {ready?, ring}
-    explicit_not_ready? = Enum.any?(current, fn {ready?, _ring} -> not ready? end)
-
-    observation_complete? =
-      expected_node_count in 1..@triage_status_max_nodes and
-        length(results) == expected_node_count and length(current) == expected_node_count
-
-    evaluation_readiness =
-      cond do
-        explicit_not_ready? -> :unavailable
-        discovery_complete? and observation_complete? -> :ready
-        true -> :unknown
-      end
-
-    {:ok,
-     build_triage_ring_aggregate(
-       current,
-       evaluation_readiness,
-       %{
-         discovery_complete: discovery_complete?,
-         visible_node_count: expected_node_count,
-         observed_node_count: length(results),
-         current_node_count: length(current),
-         unavailable_node_count: Enum.count(classified, &match?({:unavailable, _reason}, &1)),
-         old_shape_node_count: Enum.count(classified, &(&1 == :old_shape)),
-         node_limit: @triage_status_max_nodes,
-         candidate_limit_exceeded: expected_node_count > @triage_status_max_nodes,
-         observation_complete: observation_complete?
-       }
-     )}
-  end
-
-  def aggregate_triage_ring_status(_expected_node_count, _results, _opts),
-    do: {:error, :invalid_triage_ring_status}
-
-  @impl true
-  def triage_connect_posture(tenant_id, group_id),
-    do:
-      call(@triage_read_model, :connect_posture, [tenant_id, group_id],
-        hint: group_id,
-        timeout: @triage_read_timeout
-      )
-
-  @impl true
-  def triage_list_slack_channels(tenant_id, group_id, connect_id, cursor, limit),
-    do:
-      call(
-        @provider_connects,
-        :list_slack_triage_channels,
-        [tenant_id, group_id, connect_id, cursor, limit],
         hint: group_id,
         timeout: @triage_read_timeout
       )
@@ -1151,45 +983,6 @@ defmodule BridgeForTeams.Salix.Erpc do
       |> unknown_before_release(SalixAgent.TaskAgent)
 
   @impl true
-  def triage_tools(group_id),
-    do:
-      call(Salix.Bindings.TriageWorker, :tools, [group_id],
-        hint: group_id,
-        timeout: @triage_read_timeout
-      )
-      |> unknown_before_release(Salix.Bindings.TriageWorker)
-
-  @impl true
-  def triage_provision(tenant_id, group_id, connect_id, approved_channel_id),
-    do:
-      call(
-        @provider_connects,
-        :provision_slack_triage_authority,
-        [tenant_id, group_id, connect_id, approved_channel_id],
-        hint: group_id
-      )
-
-  @impl true
-  def triage_set_enabled(tenant_id, group_id, connect_id, enabled?),
-    do:
-      call(
-        @provider_connects,
-        :set_slack_triage_enabled,
-        [tenant_id, group_id, connect_id, enabled?],
-        hint: group_id
-      )
-
-  @impl true
-  def triage_set_channel_enabled(tenant_id, group_id, connect_id, channel_id, enabled?),
-    do:
-      call(
-        @provider_connects,
-        :set_slack_triage_channel_enabled,
-        [tenant_id, group_id, connect_id, channel_id, enabled?],
-        hint: group_id
-      )
-
-  @impl true
   def list_oauth_provider_apps(tenant_id),
     do: call(@oauth_apps, :list, [tenant_id], hint: tenant_id)
 
@@ -1200,6 +993,10 @@ defmodule BridgeForTeams.Salix.Erpc do
   @impl true
   def delete_oauth_provider_app(tenant_id, provider),
     do: call(@oauth_apps, :delete, [tenant_id, provider], hint: tenant_id)
+
+  @impl true
+  def oauth_app_health(tenant_id, provider, opts \\ []),
+    do: call(@oauth_apps, :health_check, [tenant_id, provider, opts], hint: tenant_id)
 
   @impl true
   def get_signal_number(tenant_id),
@@ -1785,6 +1582,39 @@ defmodule BridgeForTeams.Salix.Erpc do
     do: call(@agent_workspace, :write, [agent_id, path, body], hint: agent_id)
 
   @impl true
+  def replace_agent_file(agent_id, path, body, base_hash),
+    do: replace_agent_file(agent_id, path, body, base_hash, @agent_workspace)
+
+  @doc false
+  # `workspace` is the Salix module that takes the write: an older release
+  # without `replace_if_hash/5` refuses it (`:unavailable`), never writes it
+  # without its check.
+  def replace_agent_file(agent_id, path, body, base_hash, workspace) do
+    # Each request is its own operation: one with the same body and base as
+    # an earlier one is checked again at commit, never taken as already done.
+    key = "replace:" <> (SystemsRuntime.Proc.random_bytes(16) |> Base.encode16(case: :lower))
+
+    {fun, args} =
+      if is_nil(base_hash),
+        do: {:write, [agent_id, path, body, [if_none_match: true, idempotency_key: key]]},
+        else: {:replace_if_hash, [agent_id, path, body, base_hash, [idempotency_key: key]]}
+
+    case call(workspace, fun, args, hint: agent_id) do
+      {:error, reason} when reason in [:destination_exists, :hash_mismatch] ->
+        {:error, :changed}
+
+      {:error, {:error, {:exception, :undef, [{^workspace, ^fun, _args, _location} | _stack]}}} ->
+        {:error, :unavailable}
+
+      {:error, {:error, :undef}} ->
+        {:error, :unavailable}
+
+      other ->
+        other
+    end
+  end
+
+  @impl true
   def create_agent_file(agent_id, path, body, opts \\ []) do
     case call(
            @agent_workspace,
@@ -1812,6 +1642,17 @@ defmodule BridgeForTeams.Salix.Erpc do
   @impl true
   def delete_agent_skill(agent_id, tenant_id, skill_id, actor),
     do: call(@skill_catalog, :delete, [agent_id, tenant_id, skill_id, actor], hint: agent_id)
+
+  @impl true
+  def update_agent_skill(agent_id, tenant_id, skill_id, content, actor, base_hash),
+    do:
+      call(@skill_catalog, :update, [agent_id, tenant_id, skill_id, content, actor, base_hash],
+        hint: agent_id
+      )
+
+  @impl true
+  def list_group_skill_summaries(agent_id, tenant_id, limit),
+    do: call(@skill_catalog, :group_summaries, [agent_id, tenant_id, limit], hint: agent_id)
 
   @impl true
   def publish_dreaming_skill(group_id, attrs),
@@ -2059,388 +1900,6 @@ defmodule BridgeForTeams.Salix.Erpc do
 
   @doc false
   def runtime_auth_timeout, do: @runtime_auth_timeout
-
-  defp triage_status_nodes do
-    case SystemsRuntime.get_env(:bridge_for_teams_core, :salix_nodes_override) do
-      nodes when is_list(nodes) ->
-        # An explicit directory names expected members, including members that
-        # may currently be down. Omissions therefore stay observable.
-        {nodes, complete?} = bounded_triage_status_nodes(nodes, true, fn _node -> :salix end)
-        {nodes, complete?, :static_directory}
-
-      _unset ->
-        topologies = SystemsRuntime.get_env(:salix_cluster, :topologies, [])
-        observed = triage_status_candidates()
-
-        {candidates, directory_complete?} =
-          kubernetes_dns_triage_status_directory(
-            topologies,
-            observed,
-            &:inet_res.getbyname(&1, :a)
-          )
-
-        {nodes, probes_complete?} =
-          bounded_triage_status_nodes(
-            candidates,
-            directory_complete?,
-            &triage_salix_capability/1
-          )
-
-        standalone_complete? = not Node.alive?() and nodes == [Node.self()]
-
-        membership_fence =
-          if directory_complete?,
-            do: {:kubernetes_dns, topologies, observed, candidates},
-            else: :incomplete_directory
-
-        {nodes, probes_complete? and (directory_complete? or standalone_complete?),
-         if(standalone_complete?, do: :static_directory, else: membership_fence)}
-    end
-  end
-
-  defp triage_status_membership_stable?(
-         {:kubernetes_dns, topologies, initial_observed, initial_candidates}
-       ) do
-    kubernetes_dns_triage_status_stable?(
-      topologies,
-      initial_observed,
-      initial_candidates,
-      &triage_status_candidates/0,
-      &:inet_res.getbyname(&1, :a)
-    )
-  end
-
-  defp triage_status_membership_stable?(:static_directory), do: true
-  defp triage_status_membership_stable?(:incomplete_directory), do: false
-
-  @doc false
-  def kubernetes_dns_triage_status_directory(topologies, observed_nodes, resolver)
-      when is_list(topologies) and is_list(observed_nodes) and is_function(resolver, 1) do
-    observed_nodes = observed_nodes |> Enum.filter(&is_atom/1) |> Enum.uniq() |> Enum.sort()
-
-    with {:ok, service, application_name} <- kubernetes_dns_directory_config(topologies),
-         {:ok, {:hostent, _fqdn, _aliases, :inet, _address_bytes, addresses}}
-         when is_list(addresses) <- bounded_triage_directory_lookup(resolver, service),
-         true <-
-           addresses != [] and
-             length(Enum.take(addresses, @triage_status_max_nodes + 1)) <=
-               @triage_status_max_nodes,
-         {:ok, directory_nodes} <- kubernetes_dns_nodes(addresses, application_name) do
-      nodes = Enum.sort(Enum.uniq(directory_nodes ++ observed_nodes))
-      {nodes, Enum.all?(observed_nodes, &(&1 in directory_nodes))}
-    else
-      _lookup_missing_invalid_or_over_limit -> {observed_nodes, false}
-    end
-  catch
-    _kind, _reason -> {observed_nodes, false}
-  end
-
-  def kubernetes_dns_triage_status_directory(_topologies, observed_nodes, _resolver)
-      when is_list(observed_nodes),
-      do: {observed_nodes |> Enum.filter(&is_atom/1) |> Enum.uniq() |> Enum.sort(), false}
-
-  def kubernetes_dns_triage_status_directory(_topologies, _observed_nodes, _resolver),
-    do: {[], false}
-
-  @doc false
-  # modeled: TriageEvaluatorReadiness.tla membershipStable / DriftMembership
-  def kubernetes_dns_triage_status_stable?(
-        topologies,
-        initial_observed,
-        initial_candidates,
-        observed_provider,
-        resolver
-      )
-      when is_list(topologies) and is_list(initial_observed) and
-             is_list(initial_candidates) and is_function(observed_provider, 0) and
-             is_function(resolver, 1) do
-    initial_observed = normalize_triage_status_nodes(initial_observed)
-    initial_candidates = normalize_triage_status_nodes(initial_candidates)
-    final_observed_before = normalize_triage_status_nodes(observed_provider.())
-
-    {final_candidates, final_complete?} =
-      kubernetes_dns_triage_status_directory(
-        topologies,
-        final_observed_before,
-        resolver
-      )
-
-    final_observed_after = normalize_triage_status_nodes(observed_provider.())
-
-    final_complete? and initial_observed == final_observed_before and
-      final_observed_before == final_observed_after and
-      initial_candidates == normalize_triage_status_nodes(final_candidates)
-  catch
-    _kind, _reason -> false
-  end
-
-  def kubernetes_dns_triage_status_stable?(
-        _topologies,
-        _initial_observed,
-        _initial_candidates,
-        _observed_provider,
-        _resolver
-      ),
-      do: false
-
-  defp normalize_triage_status_nodes(nodes) when is_list(nodes),
-    do: nodes |> Enum.filter(&is_atom/1) |> Enum.uniq() |> Enum.sort()
-
-  defp normalize_triage_status_nodes(_nodes), do: []
-
-  defp kubernetes_dns_directory_config(topologies) do
-    Enum.find_value(topologies, {:error, :kubernetes_dns_directory_unavailable}, fn
-      {_name, topology} when is_list(topology) ->
-        config = Keyword.get(topology, :config, [])
-
-        if Keyword.get(topology, :strategy) == @kubernetes_dns_strategy and is_list(config) do
-          service = Keyword.get(config, :service)
-          application_name = Keyword.get(config, :application_name)
-
-          if is_binary(service) and service != "" and is_binary(application_name) and
-               application_name != "",
-             do: {:ok, service, application_name},
-             else: false
-        else
-          false
-        end
-
-      _invalid ->
-        false
-    end)
-  end
-
-  defp bounded_triage_directory_lookup(resolver, service) do
-    [service]
-    |> SystemsClock.async_stream(
-      fn service -> resolver.(to_charlist(service)) end,
-      ordered: true,
-      max_concurrency: 1,
-      timeout: @triage_status_directory_timeout,
-      on_timeout: :kill_task
-    )
-    |> Enum.at(0)
-    |> case do
-      {:ok, result} -> result
-      _failed_or_timed_out -> {:error, :directory_unavailable}
-    end
-  end
-
-  defp kubernetes_dns_nodes(addresses, application_name) do
-    nodes =
-      Enum.map(addresses, fn address ->
-        with address when is_list(address) <- :inet_parse.ntoa(address) do
-          # libcluster's Kubernetes DNS strategy has already materialized node
-          # names while connecting the same bounded directory. Readiness must
-          # not create a second, cumulatively unbounded source of atoms as Pod
-          # IPs churn; an as-yet unknown name simply keeps readiness unknown.
-          String.to_existing_atom("#{application_name}@#{address}")
-        end
-      end)
-
-    if Enum.all?(nodes, &is_atom/1), do: {:ok, nodes}, else: {:error, :invalid_dns_address}
-  rescue
-    _invalid_address -> {:error, :invalid_dns_address}
-  end
-
-  @doc false
-  def bounded_triage_status_nodes(candidates, discovery_complete?, probe)
-      when is_list(candidates) and is_boolean(discovery_complete?) and is_function(probe, 1) do
-    # Take one sentinel beyond the ceiling before sorting, de-duplicating, or
-    # invoking a capability probe. Even an unexpectedly huge configured list
-    # therefore causes at most 17 candidate reads and zero network calls.
-    bounded_candidates = Enum.take(candidates, @triage_status_max_nodes + 1)
-
-    cond do
-      length(bounded_candidates) > @triage_status_max_nodes ->
-        # modeled: TriageEvaluatorReadiness.tla DiscoverIncomplete
-        {bounded_candidates, false}
-
-      not Enum.all?(bounded_candidates, &is_atom/1) ->
-        {[], false}
-
-      true ->
-        {salix_nodes, probes_complete?} =
-          bounded_candidates
-          |> Enum.uniq()
-          |> Enum.sort()
-          |> SystemsClock.async_stream(
-            fn candidate -> {candidate, probe.(candidate)} end,
-            ordered: false,
-            max_concurrency: @triage_status_max_nodes,
-            timeout: @triage_status_probe_task_timeout,
-            on_timeout: :kill_task
-          )
-          |> Enum.reduce({[], true}, fn
-            {:ok, {candidate, :salix}}, {nodes, complete?} ->
-              {[candidate | nodes], complete?}
-
-            {:ok, {_candidate, :not_salix}}, {nodes, _complete?} ->
-              {nodes, false}
-
-            _unavailable_timeout_or_invalid_probe, {nodes, _complete?} ->
-              {nodes, false}
-          end)
-
-        {Enum.sort(salix_nodes), discovery_complete? and probes_complete?}
-    end
-  end
-
-  def bounded_triage_status_nodes(_candidates, _discovery_complete?, _probe), do: {[], false}
-
-  defp triage_status_candidates do
-    local =
-      if Enum.any?(Application.started_applications(), fn {app, _description, _version} ->
-           app == :salix_web
-         end),
-         do: [Node.self()],
-         else: []
-
-    local ++ Node.list(:visible)
-  end
-
-  defp triage_salix_capability(candidate) do
-    case :erpc.call(
-           candidate,
-           :application,
-           :get_application,
-           [Salix.Control],
-           @triage_status_capability_probe_timeout
-         ) do
-      {:ok, :salix_web} -> :salix
-      {:ok, _other_app} -> :not_salix
-      :undefined -> :not_salix
-      _unavailable_or_invalid -> :unavailable
-    end
-  catch
-    _kind, _reason -> :unavailable
-  end
-
-  defp triage_ring_status_on_node(target_node, refs) do
-    context = SystemsObservability.Context.inject()
-    remote_args = [context, @triage_read_model, :ring_status, [refs]]
-
-    if target_node == node() do
-      local_call(__MODULE__, :receive_call, remote_args, @triage_read_timeout)
-    else
-      remote_call(
-        target_node,
-        @triage_read_model,
-        :ring_status,
-        [refs],
-        remote_args,
-        @triage_read_timeout
-      )
-    end
-  catch
-    :error, {:erpc, :noconnection} -> {:error, :unavailable}
-    :error, {:erpc, :timeout} -> {:error, :timeout}
-    kind, reason -> {:error, {kind, reason}}
-  end
-
-  defp classify_triage_ring_status(
-         {:ok,
-          %{
-            running: running,
-            runtime: %{
-              running: runtime_running,
-              evaluation_ready: evaluation_ready,
-              active_evaluations: active_evaluations,
-              open_buckets: open_buckets,
-              scheduled_buckets: scheduled_buckets,
-              observed_at_ms: observed_at_ms
-            },
-            recovery: %{
-              running: recovery_running,
-              pending_receipts: pending_receipts
-            }
-          } = ring}
-       )
-       when is_boolean(running) and is_boolean(runtime_running) and
-              is_boolean(evaluation_ready) and is_boolean(recovery_running) and
-              is_integer(active_evaluations) and active_evaluations >= 0 and
-              is_integer(open_buckets) and open_buckets >= 0 and
-              is_integer(scheduled_buckets) and scheduled_buckets >= 0 and
-              is_integer(observed_at_ms) and observed_at_ms >= 0 and
-              is_integer(pending_receipts) and pending_receipts >= 0,
-       do: {:current, evaluation_ready, ring}
-
-  defp classify_triage_ring_status({:ok, _old_or_invalid_shape}), do: :old_shape
-  defp classify_triage_ring_status({:error, reason}), do: {:unavailable, reason}
-  defp classify_triage_ring_status(_unexpected), do: :old_shape
-
-  defp build_triage_ring_aggregate(current, readiness, diagnostics) do
-    complete? = diagnostics.observation_complete
-    rings = Enum.map(current, &elem(&1, 1))
-
-    %{
-      running: complete_value(complete?, Enum.map(rings, & &1.running), &Enum.all?/1),
-      evaluation_readiness: readiness,
-      diagnostics: diagnostics,
-      runtime: %{
-        running: complete_value(complete?, Enum.map(rings, & &1.runtime.running), &Enum.all?/1),
-        mode: common_current_value(rings, &Map.get(&1.runtime, :mode)),
-        namespace: common_current_value(rings, &Map.get(&1.runtime, :namespace)),
-        evaluation_ready: readiness_boolean(readiness),
-        evaluation_readiness: readiness,
-        active_evaluations:
-          complete_value(
-            complete?,
-            Enum.map(rings, & &1.runtime.active_evaluations),
-            &Enum.sum/1
-          ),
-        open_buckets:
-          complete_value(complete?, Enum.map(rings, & &1.runtime.open_buckets), &Enum.sum/1),
-        scheduled_buckets:
-          complete_value(
-            complete?,
-            Enum.map(rings, & &1.runtime.scheduled_buckets),
-            &Enum.sum/1
-          ),
-        observed_at_ms: max_current_value(rings, & &1.runtime.observed_at_ms)
-      },
-      recovery: %{
-        running: complete_value(complete?, Enum.map(rings, & &1.recovery.running), &Enum.all?/1),
-        phase: common_current_value(rings, &Map.get(&1.recovery, :phase)),
-        cursor: nil,
-        holder: nil,
-        lease_held:
-          complete_value(
-            complete?,
-            Enum.map(rings, &Map.get(&1.recovery, :lease_held, false)),
-            &Enum.any?/1
-          ),
-        page_limit: common_current_value(rings, &Map.get(&1.recovery, :page_limit)),
-        batch_limit: common_current_value(rings, &Map.get(&1.recovery, :batch_limit)),
-        backoff_ms: common_current_value(rings, &Map.get(&1.recovery, :backoff_ms)),
-        pending_receipts:
-          complete_value(
-            complete?,
-            Enum.map(rings, & &1.recovery.pending_receipts),
-            &Enum.sum/1
-          )
-      }
-    }
-  end
-
-  defp complete_value(true, [_first | _rest] = values, aggregate), do: aggregate.(values)
-  defp complete_value(_complete?, _values, _aggregate), do: nil
-
-  defp common_current_value([], _getter), do: nil
-
-  defp common_current_value(rings, getter) do
-    case rings |> Enum.map(getter) |> Enum.uniq() do
-      [value] -> value
-      _different -> :mixed
-    end
-  end
-
-  defp max_current_value([], _getter), do: nil
-  defp max_current_value(rings, getter), do: rings |> Enum.map(getter) |> Enum.max()
-
-  defp readiness_boolean(:ready), do: true
-  defp readiness_boolean(:unavailable), do: false
-  defp readiness_boolean(:unknown), do: nil
 
   @impl true
   def group_coverage(tenant, operation, args)

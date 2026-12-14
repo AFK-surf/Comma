@@ -125,7 +125,7 @@ defmodule SalixVerifiedKernel.LoopHostTest do
                )
     end
 
-    test "a Task creation adds a card candidate unless it is a Triage delegation or has no card" do
+    test "a Task creation adds a card candidate unless it has no card" do
       create = fn params ->
         %{
           id: "c1",
@@ -141,15 +141,6 @@ defmodule SalixVerifiedKernel.LoopHostTest do
 
       assert [%{"conversation_id" => "task-1", "limit" => 1000}] =
                Enum.filter(events, &(&1["type"] == "provider_card_obligation_added"))
-
-      {:ok, triage, _hwm} =
-        Session.query(session(), :tool_batch_events, {
-          %{},
-          [create.(%{"triage_delegation_ref" => "t"})],
-          %{}
-        })
-
-      refute Enum.any?(triage, &(&1["type"] == "provider_card_obligation_added"))
 
       # TaskCard reports that a Slack bot or app source gets no card.
       no_card =

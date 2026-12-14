@@ -11,11 +11,8 @@ defmodule SalixIM.ProviderConnects do
   alias SalixIM.ChatPresence.InstallationCache
   alias SalixIM.Ports.ProviderAppStore
   alias SalixIM.ProviderConnects.Members
-  alias SalixIM.Provider.Slack
-  alias SalixIM.Provider.Slack.API, as: SlackAPI
   alias SalixIM.Provider.Slack.ConversationIngress, as: SlackConversationIngress
   alias SalixIM.Provider.Slack.Permalink, as: SlackPermalink
-  alias SalixIM.ExpressionContext
 
   alias SalixIM.{
     GroupDirectory,
@@ -32,7 +29,6 @@ defmodule SalixIM.ProviderConnects do
     Keys,
     ReadScope,
     S3,
-    SlackTriageChannels,
     ULID
   }
 
@@ -40,13 +36,9 @@ defmodule SalixIM.ProviderConnects do
   @socket_index_grace_ms 10 * 60_000
   @telegram_allowed_chats_max 200
   @active_connect_lookup_max_keys 1_000
-  @slack_triage_recovery_batch_max 25
-  @slack_triage_channel_page_max 200
-  @slack_triage_recovery_cursor_prefix "v1."
   @slack_bot_identity_backfill_cursor_prefix "v1."
   @slack_generation_backfill_page_max 1_000
   @legacy_app_name_max_bytes 256
-  @slack_triage_expression_modes ~w(project social)
   # `approved_channel_name` is deliberately absent: it is a presentation field
   # like `bot_username`/`workspace_name`, never part of the authority pin, and a
   # change to it must never rotate the connect generation. The pin is written
@@ -56,10 +48,6 @@ defmodule SalixIM.ProviderConnects do
     approved_channel_id inbound_agent_id app_id bot_user_id bot_id oauth_completed_at
     triage_enabled
   )
-  @slack_connect_snapshot_non_authority_keys ~w(
-    approved_channel_name bot_username workspace_name workspace_url slack_commands
-  )
-  @slack_projected_connect_snapshot_compatibility_keys ~w(approved_channel_id)
 
   # ---- connect lifecycle ----
 
@@ -274,801 +262,6 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
-  def get_slack_triage_authority(tenant_id, group_id, connect_id) do
-    with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
-         {:ok, rec} <- CasRecord.get(Keys.ctl_im_connect(group_id, trim(connect_id))),
-         true <- slack_triage_authority_eligible?(rec, group, tenant_id) do
-      get_slack_triage_authority(tenant_id, group_id, connect_id, rec["approved_channel_id"])
-    else
-      false -> {:error, :slack_triage_authority_ineligible}
-      {:error, :not_found} -> {:error, :slack_triage_authority_ineligible}
-      {:error, _reason} -> {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  @doc """
-  Reads the current authority for one exact configured Slack channel. A
-  tenant on Slack group triage (`SalixIM.GroupTriage.Slack.rollout_status/1`)
-  has none: the older Slack triage neither takes in, admits nor answers
-  anything for it, so the two engines never both speak in one organization.
-  When that cannot be read, the authority is unavailable. An AI colleague's
-  Group (`operator`) has none either: the older Slack triage knows no
-  probation or pause, so such a Swarm's Slack channels are triaged only once
-  its tenant is on Slack group triage.
-  """
-  def get_slack_triage_authority(tenant_id, group_id, connect_id, channel_id) do
-    channel_id = trim(channel_id)
-
-    with {:ok, false} <- SalixIM.GroupTriage.Slack.rollout_status(tenant_id),
-         {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
-         true <- group["operator"] != true,
-         {:ok, rec} <- CasRecord.get(Keys.ctl_im_connect(group_id, trim(connect_id))),
-         true <- slack_triage_connect_ready?(rec, group, tenant_id),
-         true <- rec["triage_enabled"] == true do
-      case cutover().mode() do
-        :legacy ->
-          legacy_slack_triage_authority(rec, group, tenant_id, channel_id)
-
-        :projected ->
-          projected_slack_triage_authority(rec, tenant_id, group_id, channel_id)
-
-        {:error, :unavailable} ->
-          {:error, :slack_triage_authority_unavailable}
-      end
-    else
-      {:ok, true} -> {:error, :slack_triage_authority_ineligible}
-      false -> {:error, :slack_triage_authority_ineligible}
-      {:error, :not_found} -> {:error, :slack_triage_authority_ineligible}
-      {:error, _reason} -> {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  @doc """
-  Lists one bounded page of Slack channels visible to an exact active connect.
-
-  This is the product picker projection for BFT Triage setup. Credentials stay
-  inside this domain; callers receive only channel identity, display name,
-  privacy, and Slack's opaque continuation cursor. Archived channels are
-  excluded at the provider boundary.
-  """
-  def list_slack_triage_channels(
-        tenant_id,
-        group_id,
-        connect_id,
-        cursor \\ nil,
-        limit \\ 100
-      )
-
-  def list_slack_triage_channels(tenant_id, group_id, connect_id, cursor, limit)
-      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and
-             group_id != "" and is_binary(connect_id) and connect_id != "" and
-             (is_binary(cursor) or is_nil(cursor)) and is_integer(limit) and
-             limit in 1..@slack_triage_channel_page_max and
-             (is_nil(cursor) or byte_size(cursor) <= 1_024) do
-    with true <- valid_page_cursor?(cursor),
-         {:ok, _group} <- GroupDirectory.get_group(group_id, tenant_id),
-         {:ok, connect} <- get_active_connect_by_id(group_id, connect_id, "slack"),
-         true <- connect["tenant_id"] == tenant_id do
-      page =
-        SlackAPI.list_conversation_page(SlackAPI.installation(connect),
-          limit: limit,
-          cursor: cursor,
-          types: ["public_channel", "private_channel"],
-          exclude_archived: true
-        )
-
-      {:ok,
-       %{
-         channels: channel_options(page["channels"]),
-         next_cursor: present_cursor(page["next_cursor"])
-       }}
-    else
-      _unavailable -> {:error, :unavailable}
-    end
-  rescue
-    _error in SlackAPI.Error -> {:error, :unavailable}
-  end
-
-  def list_slack_triage_channels(_tenant_id, _group_id, _connect_id, _cursor, _limit),
-    do: {:error, :unavailable}
-
-  @doc """
-  Returns one credential-free expression context for an exact configured Slack channel.
-
-  The provider catalog is one call through the existing `slack.list_emoji`
-  operation. Provider failures degrade to the standard fallback catalog inside
-  `ExpressionContext`; installation and channel identity mismatches fail before
-  provider I/O.
-  """
-  def triage_slack_expression_context(tenant_id, group_id, connect_id, channel_id)
-      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and
-             group_id != "" and is_binary(connect_id) and is_binary(channel_id) do
-    read_slack_triage_expression_context(
-      tenant_id,
-      group_id,
-      connect_id,
-      channel_id,
-      nil
-    )
-  end
-
-  def triage_slack_expression_context(_tenant_id, _group_id, _connect_id, _channel_id),
-    do: {:error, :slack_triage_authority_ineligible}
-
-  @doc "Reads expression context only while one captured channel authority is still current."
-  def triage_slack_expression_context(
-        tenant_id,
-        group_id,
-        connect_id,
-        channel_id,
-        expected_connect_generation
-      )
-      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and
-             group_id != "" and is_binary(connect_id) and is_binary(channel_id) and
-             is_binary(expected_connect_generation) do
-    read_slack_triage_expression_context(
-      tenant_id,
-      group_id,
-      connect_id,
-      channel_id,
-      expected_connect_generation
-    )
-  end
-
-  def triage_slack_expression_context(
-        _tenant_id,
-        _group_id,
-        _connect_id,
-        _channel_id,
-        _expected_connect_generation
-      ),
-      do: {:error, :slack_triage_authority_ineligible}
-
-  defp read_slack_triage_expression_context(
-         tenant_id,
-         group_id,
-         connect_id,
-         channel_id,
-         expected_connect_generation
-       ) do
-    connect_id = trim(connect_id)
-    channel_id = trim(channel_id)
-
-    with true <- connect_id != "" and channel_id != "",
-         {:ok, _group} <- GroupDirectory.get_group(group_id, tenant_id),
-         {:ok, connect} <- get_active_connect_by_id(group_id, connect_id, "slack"),
-         true <- connect["tenant_id"] == tenant_id,
-         {:ok, policy} <-
-           expression_context_policy(connect, tenant_id, group_id, channel_id),
-         :ok <-
-           verify_expression_context_generation(
-             expected_connect_generation,
-             policy.authority_generation
-           ),
-         {:ok, context} <-
-           ExpressionContext.build(
-             policy.expression_mode,
-             slack_emoji_catalog(tenant_id, connect)
-           ),
-         {:ok, current_policy} <-
-           expression_context_policy(connect, tenant_id, group_id, channel_id),
-         :ok <-
-           verify_expression_context_generation(
-             policy.authority_generation,
-             current_policy.authority_generation
-           ),
-         :ok <- verify_slack_triage_connect_snapshot(connect) do
-      {:ok, context}
-    else
-      false -> {:error, :slack_triage_authority_ineligible}
-      {:error, :not_found} -> {:error, :slack_triage_authority_ineligible}
-      {:error, :slack_triage_authority_ineligible} = error -> error
-      {:error, :slack_triage_authority_stale} = error -> error
-      {:error, _reason} -> {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  @doc "Re-reads and verifies one exact credential-free Slack Triage authority snapshot."
-  def verify_slack_triage_authority(authority) when is_map(authority) do
-    with true <- exact_keys?(authority, @slack_triage_authority_keys),
-         true <- valid_slack_triage_authority_snapshot?(authority),
-         {:ok, current} <-
-           get_slack_triage_authority(
-             authority["tenant_id"],
-             authority["group_id"],
-             authority["connect_id"],
-             authority["approved_channel_id"]
-           ) do
-      if current == authority,
-        do: :ok,
-        else: {:error, :slack_triage_authority_stale}
-    else
-      false ->
-        {:error, :slack_triage_authority_stale}
-
-      {:error, :slack_triage_authority_unavailable} ->
-        {:error, :slack_triage_authority_unavailable}
-
-      {:error, _ineligible_or_missing} ->
-        {:error, :slack_triage_authority_stale}
-    end
-  end
-
-  def verify_slack_triage_authority(_authority),
-    do: {:error, :slack_triage_authority_stale}
-
-  @doc "Re-reads canonical ingress authority, excluding presentation and unrelated slash-command settings."
-  def verify_slack_triage_connect_snapshot(connect) when is_map(connect) do
-    with group_id when is_binary(group_id) <- connect["group_id"],
-         connect_id when is_binary(connect_id) <- connect["connect_id"],
-         {:ok, current} <- CasRecord.get(Keys.ctl_im_connect(group_id, connect_id)),
-         {:ok, ignored_keys} <- slack_connect_snapshot_ignored_keys(),
-         true <-
-           Map.drop(current, ignored_keys) == Map.drop(connect, ignored_keys) do
-      :ok
-    else
-      {:error, :slack_triage_authority_unavailable} = error -> error
-      {:error, _reason} -> {:error, :slack_triage_authority_unavailable}
-      _stale -> {:error, :slack_triage_authority_stale}
-    end
-  end
-
-  def verify_slack_triage_connect_snapshot(_connect),
-    do: {:error, :slack_triage_authority_stale}
-
-  defp slack_connect_snapshot_ignored_keys do
-    case cutover().mode() do
-      :legacy ->
-        {:ok, @slack_connect_snapshot_non_authority_keys}
-
-      :projected ->
-        {:ok,
-         @slack_connect_snapshot_non_authority_keys ++
-           @slack_projected_connect_snapshot_compatibility_keys}
-
-      {:error, :unavailable} ->
-        {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  @doc """
-  Checks one verified ambient root's explicit mentions against sibling connects.
-
-  Returns `{:ok, true}` when another connect in the same group currently holds
-  an eligible Slack Triage authority for the same workspace and approved
-  channel whose bot user is explicitly mentioned: the ambient copy seen by
-  `authority` is that peer's explicit-mention traffic, not a triage root. The
-  scan is bounded to the group's connect records; an unreadable group or
-  connect record returns `{:error, :slack_triage_authority_unavailable}` so
-  callers fail closed and the provider retries.
-  """
-  def slack_triage_peer_mentioned?(authority, mentioned_user_ids)
-      when is_map(authority) and is_list(mentioned_user_ids) do
-    mentioned =
-      mentioned_user_ids
-      |> Enum.map(&trim/1)
-      |> Enum.reject(&(&1 == ""))
-      |> MapSet.new()
-
-    if MapSet.size(mentioned) == 0 do
-      {:ok, false}
-    else
-      with {:ok, group} <-
-             GroupDirectory.get_group(authority["group_id"], authority["tenant_id"]),
-           {:ok, records} <-
-             scan_connect_records(Keys.ctl_im_connects_prefix(authority["group_id"])) do
-        peers =
-          Enum.filter(records, fn rec ->
-            rec["connect_id"] != authority["connect_id"] and
-              slack_triage_authority_eligible?(rec, group, authority["tenant_id"]) and
-              rec["workspace_id"] == authority["workspace_id"] and
-              MapSet.member?(mentioned, trim(rec["bot_user_id"]))
-          end)
-
-        peer_mentioned_for_cutover_mode(authority, peers)
-      else
-        _missing_or_unavailable -> {:error, :slack_triage_authority_unavailable}
-      end
-    end
-  end
-
-  def slack_triage_peer_mentioned?(_authority, _mentioned_user_ids),
-    do: {:error, :slack_triage_authority_unavailable}
-
-  defp peer_mentioned_for_cutover_mode(authority, peers) do
-    case cutover().mode() do
-      :legacy ->
-        {:ok,
-         Enum.any?(peers, &(trim(&1["approved_channel_id"]) == authority["approved_channel_id"]))}
-
-      :projected ->
-        projected_peer_mentioned?(authority, peers)
-
-      {:error, :unavailable} ->
-        {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  defp projected_peer_mentioned?(authority, peers) do
-    with {:ok, %{memberships: memberships, scan_complete: true}} <-
-           SlackTriageChannels.list_channel_memberships(
-             authority["tenant_id"],
-             authority["group_id"],
-             authority["workspace_id"],
-             authority["approved_channel_id"]
-           ) do
-      projected = Map.new(memberships, &{&1["connect_id"], &1})
-
-      {:ok,
-       Enum.any?(peers, fn rec ->
-         case projected[rec["connect_id"]] do
-           membership when is_map(membership) ->
-             membership["installation_generation"] == rec["connect_generation"] and
-               membership["enabled"] == true
-
-           nil ->
-             false
-         end
-       end)}
-    else
-      _incomplete_or_unavailable -> {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  @doc "Resolves one bounded receipt page to current credential-free Triage authorities."
-  def resolve_slack_triage_recovery_authorities(connect_ids, cursor \\ nil)
-
-  def resolve_slack_triage_recovery_authorities(connect_ids, cursor)
-      when is_list(connect_ids) and (is_binary(cursor) or is_nil(cursor)) do
-    requested =
-      connect_ids
-      |> Enum.map(&trim/1)
-      |> Enum.reject(&(&1 == ""))
-      |> MapSet.new()
-
-    cond do
-      MapSet.size(requested) != length(connect_ids) ->
-        {:error, :invalid_slack_triage_recovery_authorities}
-
-      MapSet.size(requested) > @slack_triage_recovery_batch_max ->
-        {:error, :invalid_slack_triage_recovery_authorities}
-
-      MapSet.size(requested) == 0 ->
-        {:ok,
-         %{
-           authorities: %{},
-           seen_connect_ids: [],
-           unavailable_connect_ids: [],
-           next_cursor: nil,
-           scan_complete: true
-         }}
-
-      true ->
-        resolve_slack_triage_recovery_authority_page(requested, cursor)
-    end
-  end
-
-  def resolve_slack_triage_recovery_authorities(_connect_ids, _cursor),
-    do: {:error, :invalid_slack_triage_recovery_authorities}
-
-  @doc "Resolves exact connect/channel receipt identities for the recovery ring."
-  def resolve_slack_triage_recovery_authority_refs(authority_refs, cursor \\ nil)
-
-  def resolve_slack_triage_recovery_authority_refs(authority_refs, cursor)
-      when is_list(authority_refs) and (is_binary(cursor) or is_nil(cursor)) do
-    normalized =
-      Enum.map(authority_refs, fn
-        {connect_id, channel_id} -> {trim(connect_id), trim(channel_id)}
-        _invalid -> {"", ""}
-      end)
-
-    requested = Enum.group_by(normalized, &elem(&1, 0), &elem(&1, 1))
-
-    cond do
-      Enum.any?(normalized, fn {connect_id, channel_id} ->
-        connect_id == "" or channel_id == ""
-      end) ->
-        {:error, :invalid_slack_triage_recovery_authorities}
-
-      length(Enum.uniq(normalized)) != length(normalized) ->
-        {:error, :invalid_slack_triage_recovery_authorities}
-
-      length(normalized) > @slack_triage_recovery_batch_max ->
-        {:error, :invalid_slack_triage_recovery_authorities}
-
-      normalized == [] ->
-        {:ok,
-         %{
-           authorities: %{},
-           seen_connect_ids: [],
-           unavailable_connect_ids: [],
-           next_cursor: nil,
-           scan_complete: true
-         }}
-
-      true ->
-        resolve_slack_triage_recovery_authority_ref_page(requested, cursor)
-    end
-  end
-
-  def resolve_slack_triage_recovery_authority_refs(_authority_refs, _cursor),
-    do: {:error, :invalid_slack_triage_recovery_authorities}
-
-  def provision_slack_triage_authority(
-        tenant_id,
-        group_id,
-        connect_id,
-        approved_channel_id
-      ) do
-    cutover().with_authority_write(fn ->
-      approved_channel_id = trim(approved_channel_id)
-      key = Keys.ctl_im_connect(group_id, trim(connect_id))
-
-      with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
-           {:ok, current} <- get_active_connect_by_id(group_id, connect_id, "slack"),
-           true <- current["tenant_id"] == tenant_id,
-           true <- trim(group["router_agent_id"]) != "",
-           true <- slack_triage_provisionable?(current),
-           {:ok, approved_channel_name} <-
-             validate_slack_triage_channel(current, approved_channel_id),
-           mode when mode in [:legacy, :projected] <- cutover().mode(),
-           :ok <- allow_slack_triage_provision?(mode, current, approved_channel_id) do
-        with {:ok, prepared} <-
-               update_existing(key, fn rec ->
-                 if rec == current do
-                   first_channel? = not provisioned?(rec)
-
-                   router_changed? =
-                     provisioned?(rec) and
-                       trim(rec["inbound_agent_id"]) != trim(group["router_agent_id"])
-
-                   rec
-                   # Compatibility display fields only. PostgreSQL owns the
-                   # configured channel set; these retain the last provisioned
-                   # channel for old readers during the source-compatible roll.
-                   |> Map.put("approved_channel_id", approved_channel_id)
-                   |> Map.put("approved_channel_name", approved_channel_name)
-                   |> Map.put("inbound_agent_id", trim(group["router_agent_id"]))
-                   |> establish_slack_triage_generation_if_missing()
-                   |> Map.put_new("triage_activation_generation", ULID.generate())
-                   |> then(fn next ->
-                     if first_channel? or router_changed? do
-                       next
-                       |> maybe_rotate_slack_triage_activation(false)
-                       |> Map.put("triage_enabled", false)
-                     else
-                       next
-                     end
-                   end)
-                   # One-way family marker: channel rows may be stale after an
-                   # installation change, but legacy ingress never returns.
-                   |> Map.put("triage_provisioned_at", rec["triage_provisioned_at"] || now())
-                   |> Map.put("updated_at", now())
-                 else
-                   {:error, :slack_triage_authority_conflict}
-                 end
-               end),
-             :ok <-
-               maybe_provision_projected_channel(
-                 mode,
-                 prepared,
-                 tenant_id,
-                 group_id,
-                 approved_channel_id,
-                 approved_channel_name
-               ) do
-          {:ok, im_connect_public(prepared)}
-        end
-      else
-        false -> {:error, :slack_triage_authority_ineligible}
-        {:error, :not_found} -> {:error, :slack_triage_authority_ineligible}
-        {:error, :unavailable} -> {:error, :slack_triage_authority_unavailable}
-        other -> other
-      end
-    end)
-  end
-
-  defp allow_slack_triage_provision?(:projected, _current, _channel_id), do: :ok
-
-  defp allow_slack_triage_provision?(:legacy, current, channel_id) do
-    existing = trim(current["approved_channel_id"])
-
-    if existing in ["", channel_id],
-      do: :ok,
-      else: {:error, :slack_triage_channel_cutover_pending}
-  end
-
-  defp maybe_provision_projected_channel(
-         :legacy,
-         _prepared,
-         _tenant_id,
-         _group_id,
-         _channel_id,
-         _channel_name
-       ),
-       do: :ok
-
-  defp maybe_provision_projected_channel(
-         :projected,
-         prepared,
-         tenant_id,
-         group_id,
-         channel_id,
-         channel_name
-       ) do
-    case SlackTriageChannels.provision(%{
-           "tenant_id" => tenant_id,
-           "group_id" => group_id,
-           "connect_id" => trim(prepared["connect_id"]),
-           "channel_id" => channel_id,
-           "installation_generation" => prepared["connect_generation"],
-           "workspace_id" => prepared["workspace_id"],
-           "channel_name" => channel_name
-         }) do
-      {:ok, _channel} -> :ok
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  def set_slack_triage_enabled(tenant_id, group_id, connect_id, enabled?)
-      when is_boolean(enabled?) do
-    cutover().with_authority_write(fn ->
-      key = Keys.ctl_im_connect(group_id, trim(connect_id))
-
-      with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
-           {:ok, current} <- get_active_or_disabled_connect(group_id, connect_id),
-           true <- current["tenant_id"] == tenant_id and current["provider"] == "slack",
-           :ok <-
-             if(enabled?,
-               do: ensure_slack_triage_master_ready(current, group, tenant_id),
-               else: :ok
-             ) do
-        update_existing(key, fn rec ->
-          if rec == current do
-            rec
-            |> maybe_rotate_slack_triage_activation(enabled?)
-            |> Map.put("triage_enabled", enabled?)
-            |> Map.put("updated_at", now())
-          else
-            {:error, :slack_triage_authority_conflict}
-          end
-        end)
-        |> case do
-          {:ok, _rec} -> :ok
-          other -> other
-        end
-      else
-        false -> {:error, :slack_triage_authority_ineligible}
-        {:error, :not_found} -> {:error, :slack_triage_authority_ineligible}
-        {:error, :unavailable} -> {:error, :slack_triage_authority_unavailable}
-        other -> other
-      end
-    end)
-  end
-
-  @doc """
-  Projects one already-read Slack member-channel page into default listening.
-
-  Called by shared mirror discovery, never a second Slack discovery loop. The
-  installation master pause remains authoritative. Only non-archived, unshared
-  public member channels are admitted; private channels and DMs are not inferred
-  from archive visibility. A stale discovery cannot authorize a new installation:
-  rows retain its exact installation generation and current readers fence it out.
-  """
-  def observe_slack_member_channels(connect, channels)
-      when is_map(connect) and is_list(channels) and length(channels) <= 200 do
-    tenant_id = connect["tenant_id"]
-    group_id = connect["group_id"]
-
-    with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
-         {:ok, current} <- get_active_connect_by_id(group_id, connect["connect_id"], "slack"),
-         true <- current["connect_generation"] == connect["connect_generation"],
-         true <- current["workspace_id"] == connect["workspace_id"],
-         true <- current["triage_enabled"] == true,
-         true <- slack_triage_connect_ready?(current, group, tenant_id),
-         :projected <- cutover().mode() do
-      channels
-      |> Enum.filter(&default_slack_triage_channel?/1)
-      |> Enum.reduce_while(:ok, fn channel, :ok ->
-        case maybe_provision_projected_channel(
-               :projected,
-               current,
-               tenant_id,
-               group_id,
-               channel["id"],
-               channel["name"]
-             ) do
-          :ok -> {:cont, :ok}
-          {:error, _reason} = error -> {:halt, error}
-        end
-      end)
-    else
-      false -> :ok
-      :legacy -> :ok
-      {:error, _reason} = error -> error
-    end
-  end
-
-  def observe_slack_member_channels(_connect, _channels), do: {:error, :invalid_channel_page}
-
-  defp default_slack_triage_channel?(channel) when is_map(channel) do
-    # users.conversations proves membership and omits is_member. Do not reuse
-    # this predicate with conversations.list (workspace visibility is not membership).
-    trim(channel["id"]) != "" and trim(channel["name"]) != "" and
-      channel["is_member"] != false and channel["is_private"] == false and
-      channel["is_archived"] == false and channel["is_shared"] == false and
-      channel["is_im"] != true and channel["is_mpim"] != true
-  end
-
-  defp default_slack_triage_channel?(_channel), do: false
-
-  @doc "Lists the current installation's discovered/configured Triage channels."
-  def list_configured_slack_triage_channels(tenant_id, group_id, connect_id) do
-    with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
-         {:ok, rec} <- get_active_connect_by_id(group_id, connect_id, "slack"),
-         true <- rec["tenant_id"] == tenant_id do
-      configured_channels_for_cutover_mode(
-        rec,
-        tenant_id,
-        group_id,
-        slack_triage_connect_ready?(rec, group, tenant_id)
-      )
-    else
-      false -> {:error, :slack_triage_authority_ineligible}
-      {:error, :not_found} -> {:error, :slack_triage_authority_ineligible}
-      {:error, _reason} -> {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  defp configured_channels_for_cutover_mode(rec, tenant_id, group_id, connect_ready?) do
-    case cutover().mode() do
-      :legacy ->
-        channels = legacy_configured_channel_projection(rec)
-
-        {:ok,
-         %{
-           channels: channels,
-           scan_complete: true,
-           channel_controls_available?: false,
-           authority_valid?:
-             connect_ready? and channels != [] and valid_expression_modes?(channels)
-         }}
-
-      :projected ->
-        with {:ok, page} <-
-               SlackTriageChannels.list_page(tenant_id, group_id, trim(rec["connect_id"])) do
-          channels =
-            page.channels
-            |> Enum.filter(&current_slack_triage_channel?(&1, rec))
-            |> projected_configured_channel_projection()
-
-          {:ok,
-           %{
-             channels: channels,
-             scan_complete: page.scan_complete,
-             channel_controls_available?: true,
-             authority_valid?:
-               connect_ready? and page.scan_complete and channels != [] and
-                 valid_expression_modes?(channels)
-           }}
-        end
-
-      {:error, :unavailable} ->
-        {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  defp legacy_configured_channel_projection(rec) do
-    channel_id = trim(rec["approved_channel_id"])
-    channel_name = trim(rec["approved_channel_name"])
-
-    if provisioned?(rec) and channel_id != "" do
-      [
-        %{
-          channel_id: channel_id,
-          channel_name: channel_name,
-          expression_mode: "project",
-          enabled: true
-        }
-      ]
-    else
-      []
-    end
-  end
-
-  defp projected_configured_channel_projection(channels) do
-    Enum.map(channels, fn channel ->
-      %{
-        channel_id: channel["channel_id"],
-        channel_name: channel["channel_name"],
-        expression_mode: channel["expression_mode"],
-        enabled: channel["enabled"] == true
-      }
-    end)
-  end
-
-  @doc "Enables or pauses one configured channel without touching its siblings."
-  def set_slack_triage_channel_enabled(
-        tenant_id,
-        group_id,
-        connect_id,
-        channel_id,
-        enabled?
-      )
-      when is_boolean(enabled?) do
-    with {:ok, _group} <- GroupDirectory.get_group(group_id, tenant_id),
-         {:ok, rec} <- get_active_or_disabled_connect(group_id, connect_id),
-         true <- rec["tenant_id"] == tenant_id and rec["provider"] == "slack",
-         :projected <- cutover().mode(),
-         :ok <-
-           set_projected_or_legacy_channel_enabled(
-             rec,
-             tenant_id,
-             group_id,
-             trim(channel_id),
-             enabled?
-           ) do
-      :ok
-    else
-      false -> {:error, :slack_triage_authority_ineligible}
-      :legacy -> {:error, :slack_triage_channel_cutover_pending}
-      {:error, :unavailable} -> {:error, :slack_triage_authority_unavailable}
-      {:error, :not_found} -> {:error, :slack_triage_authority_ineligible}
-      {:error, _reason} -> {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  def set_slack_triage_channel_enabled(
-        _tenant_id,
-        _group_id,
-        _connect_id,
-        _channel_id,
-        _enabled?
-      ),
-      do: {:error, :slack_triage_authority_ineligible}
-
-  @doc "Updates one projected channel's explicit expression policy without enabling it."
-  def set_slack_triage_channel_expression_mode(
-        tenant_id,
-        group_id,
-        connect_id,
-        channel_id,
-        expression_mode
-      )
-      when expression_mode in @slack_triage_expression_modes do
-    with {:ok, _group} <- GroupDirectory.get_group(group_id, tenant_id),
-         {:ok, rec} <- get_active_or_disabled_connect(group_id, connect_id),
-         true <- rec["tenant_id"] == tenant_id and rec["provider"] == "slack",
-         :projected <- cutover().mode(),
-         :ok <-
-           set_projected_channel_expression_mode(
-             rec,
-             tenant_id,
-             group_id,
-             trim(channel_id),
-             expression_mode
-           ),
-         :ok <- verify_slack_triage_connect_snapshot(rec) do
-      :ok
-    else
-      false -> {:error, :slack_triage_authority_ineligible}
-      :legacy -> {:error, :slack_triage_channel_cutover_pending}
-      {:error, :unavailable} -> {:error, :slack_triage_authority_unavailable}
-      {:error, :not_found} -> {:error, :slack_triage_authority_ineligible}
-      {:error, :slack_triage_authority_stale} = error -> error
-      {:error, _reason} -> {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  def set_slack_triage_channel_expression_mode(
-        _tenant_id,
-        _group_id,
-        _connect_id,
-        _channel_id,
-        _expression_mode
-      ),
-      do: {:error, :invalid_slack_triage_expression_mode}
-
   def get_agent_visible_connect_by_id(
         %{group_id: group_id, agent_id: agent_id} = scope,
         connect_id,
@@ -1093,62 +286,6 @@ defmodule SalixIM.ProviderConnects do
     else
       false -> {:error, :not_found}
       other -> other
-    end
-  end
-
-  defp set_projected_or_legacy_channel_enabled(
-         rec,
-         tenant_id,
-         group_id,
-         channel_id,
-         enabled?
-       ) do
-    case SlackTriageChannels.get(tenant_id, group_id, trim(rec["connect_id"]), channel_id) do
-      {:ok, _channel} ->
-        SlackTriageChannels.set_enabled(
-          tenant_id,
-          group_id,
-          trim(rec["connect_id"]),
-          channel_id,
-          rec["connect_generation"],
-          enabled?
-        )
-
-      {:error, :not_found} ->
-        {:error, :not_found}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp set_projected_channel_expression_mode(
-         rec,
-         tenant_id,
-         group_id,
-         channel_id,
-         expression_mode
-       ) do
-    case SlackTriageChannels.get(tenant_id, group_id, trim(rec["connect_id"]), channel_id) do
-      {:ok, channel} ->
-        if current_slack_triage_channel?(channel, rec) do
-          SlackTriageChannels.set_expression_mode(
-            tenant_id,
-            group_id,
-            trim(rec["connect_id"]),
-            channel_id,
-            rec["connect_generation"],
-            expression_mode
-          )
-        else
-          {:error, :not_found}
-        end
-
-      {:error, :not_found} ->
-        {:error, :not_found}
-
-      {:error, reason} ->
-        {:error, reason}
     end
   end
 
@@ -1270,127 +407,123 @@ defmodule SalixIM.ProviderConnects do
   end
 
   def create_slack_im_connect(tenant_id, group_id, attrs) when is_map(attrs) do
-    cutover().with_authority_write(fn ->
-      with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
-           :ok <-
-             validate_required_attrs(attrs, [
-               "app_id",
-               "client_id",
-               "client_secret",
-               "signing_secret"
-             ]),
-           {:ok, inbound_agent, inbound_tasks} <- resolve_slack_inbound(group, attrs),
-           app_id <- trim(attrs["app_id"]),
-           :ok <- ProviderIdentity.ensure_available("slack", app_id) do
-        now = now()
-        connect_id = Ids.new_connect_id()
+    with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
+         :ok <-
+           validate_required_attrs(attrs, [
+             "app_id",
+             "client_id",
+             "client_secret",
+             "signing_secret"
+           ]),
+         {:ok, inbound_agent, inbound_tasks} <- resolve_slack_inbound(group, attrs),
+         app_id <- trim(attrs["app_id"]),
+         :ok <- ProviderIdentity.ensure_available("slack", app_id) do
+      now = now()
+      connect_id = Ids.new_connect_id()
 
-        rec =
-          %{
-            "connect_id" => connect_id,
-            "tenant_id" => tenant_id,
-            "group_id" => group_id,
-            "provider" => "slack",
-            "app_name" => nonblank(attrs["app_name"], "Comma"),
+      rec =
+        %{
+          "connect_id" => connect_id,
+          "tenant_id" => tenant_id,
+          "group_id" => group_id,
+          "provider" => "slack",
+          "app_name" => nonblank(attrs["app_name"], "Comma"),
+          "app_id" => trim(attrs["app_id"]),
+          "slack_commands" => %{
             "app_id" => trim(attrs["app_id"]),
-            "slack_commands" => %{
-              "app_id" => trim(attrs["app_id"]),
-              "revision" => 0,
-              "commands" => [],
-              "status" => "not_configured"
-            },
-            "client_id" => trim(attrs["client_id"]),
-            "client_secret" => trim(attrs["client_secret"]),
-            "signing_secret" => trim(attrs["signing_secret"]),
-            "inbound_agent_id" => inbound_agent["agent_id"],
-            "connect_generation" => ULID.generate(),
-            "triage_activation_generation" => ULID.generate(),
-            "triage_enabled" => false,
-            "oauth_state" => random_id(),
-            "oauth_completed_at" => 0,
-            "member_scope" => Members.initial_scope(attrs),
-            "created_at" => now,
-            "updated_at" => now
-          }
-          |> maybe_put_nonblank(
-            "inbound_event_not_before_ms",
-            attrs["inbound_event_not_before_ms"]
-          )
-          |> put_inbound_tasks(inbound_tasks)
-          |> maybe_put_slack_auto_join(attrs["auto_join_public_channels"])
+            "revision" => 0,
+            "commands" => [],
+            "status" => "not_configured"
+          },
+          "client_id" => trim(attrs["client_id"]),
+          "client_secret" => trim(attrs["client_secret"]),
+          "signing_secret" => trim(attrs["signing_secret"]),
+          "inbound_agent_id" => inbound_agent["agent_id"],
+          "connect_generation" => ULID.generate(),
+          "triage_activation_generation" => ULID.generate(),
+          "triage_enabled" => false,
+          "oauth_state" => random_id(),
+          "oauth_completed_at" => 0,
+          "member_scope" => Members.initial_scope(attrs),
+          "created_at" => now,
+          "updated_at" => now
+        }
+        |> maybe_put_nonblank(
+          "inbound_event_not_before_ms",
+          attrs["inbound_event_not_before_ms"]
+        )
+        |> put_inbound_tasks(inbound_tasks)
+        |> maybe_put_slack_auto_join(attrs["auto_join_public_channels"])
 
-        with :ok <-
-               ProviderIdentity.reserve_provider("slack", app_id, tenant_id, group_id, connect_id),
-             {:ok, rec} <- CasRecord.create(Keys.ctl_im_connect(group_id, connect_id), rec) do
-          InstallationCache.changed(rec)
-          observe_search_connect(rec)
-          {:ok, im_connect_public(rec)}
-        else
-          other ->
-            _ = ProviderIdentity.release_provider("slack", app_id, connect_id)
-            other
-        end
+      with :ok <-
+             ProviderIdentity.reserve_provider("slack", app_id, tenant_id, group_id, connect_id),
+           {:ok, rec} <- CasRecord.create(Keys.ctl_im_connect(group_id, connect_id), rec) do
+        InstallationCache.changed(rec)
+        observe_search_connect(rec)
+        {:ok, im_connect_public(rec)}
+      else
+        other ->
+          _ = ProviderIdentity.release_provider("slack", app_id, connect_id)
+          other
       end
-    end)
+    end
   end
 
   def update_slack_im_connect(tenant_id, group_id, connect_id, attrs) when is_map(attrs) do
-    cutover().with_authority_write(fn ->
-      with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
-           {:ok, current} <- get_active_connect_by_id(group_id, connect_id, "slack"),
-           true <- current["tenant_id"] == tenant_id,
-           next_app_id <- nonblank(attrs["app_id"], current["app_id"]),
-           {:ok, inbound_agent, inbound_tasks} <- resolve_slack_inbound(group, attrs, current),
-           :ok <- ProviderIdentity.ensure_available("slack", next_app_id, connect_id) do
-        ProviderIdentity.update(
-          "slack",
-          tenant_id,
-          group_id,
-          connect_id,
-          current["app_id"],
-          next_app_id,
-          fn ->
-            # Test pause point INSIDE the protocol's in-flight window: the
-            # NEW identity is reserved, the canonical CAS has not landed.
-            ProviderIdentityBarrier.hit(:connect_update_canonical)
+    with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
+         {:ok, current} <- get_active_connect_by_id(group_id, connect_id, "slack"),
+         true <- current["tenant_id"] == tenant_id,
+         next_app_id <- nonblank(attrs["app_id"], current["app_id"]),
+         {:ok, inbound_agent, inbound_tasks} <- resolve_slack_inbound(group, attrs, current),
+         :ok <- ProviderIdentity.ensure_available("slack", next_app_id, connect_id) do
+      ProviderIdentity.update(
+        "slack",
+        tenant_id,
+        group_id,
+        connect_id,
+        current["app_id"],
+        next_app_id,
+        fn ->
+          # Test pause point INSIDE the protocol's in-flight window: the
+          # NEW identity is reserved, the canonical CAS has not landed.
+          ProviderIdentityBarrier.hit(:connect_update_canonical)
 
-            update_existing(Keys.ctl_im_connect(group_id, connect_id), fn rec ->
-              rec
-              |> maybe_revoke_slack_triage_on_update(
-                next_app_id,
-                inbound_agent["agent_id"],
-                attrs
-              )
-              |> maybe_put_nonblank("app_name", attrs["app_name"])
-              |> then(fn record ->
-                if current["app_id"] == next_app_id,
-                  do: record,
-                  else:
-                    Map.put(record, "slack_commands", %{
-                      "app_id" => next_app_id,
-                      "revision" => 0,
-                      "commands" => [],
-                      "status" => "not_configured"
-                    })
-              end)
-              |> Map.put("app_id", next_app_id)
-              |> maybe_put_nonblank("client_id", attrs["client_id"])
-              |> maybe_put_nonblank("client_secret", attrs["client_secret"])
-              |> maybe_put_nonblank("signing_secret", attrs["signing_secret"])
-              |> Map.put("inbound_agent_id", inbound_agent["agent_id"])
-              |> put_inbound_tasks(inbound_tasks)
-              |> maybe_reset_slack_oauth(attrs["reset_oauth"] == true)
-              |> maybe_put_slack_auto_join(attrs["auto_join_public_channels"])
-              |> Map.put("updated_at", now())
+          update_existing(Keys.ctl_im_connect(group_id, connect_id), fn rec ->
+            rec
+            |> maybe_revoke_slack_triage_on_update(
+              next_app_id,
+              inbound_agent["agent_id"],
+              attrs
+            )
+            |> maybe_put_nonblank("app_name", attrs["app_name"])
+            |> then(fn record ->
+              if current["app_id"] == next_app_id,
+                do: record,
+                else:
+                  Map.put(record, "slack_commands", %{
+                    "app_id" => next_app_id,
+                    "revision" => 0,
+                    "commands" => [],
+                    "status" => "not_configured"
+                  })
             end)
-          end
-        )
-        |> public_result()
-      else
-        false -> {:error, :not_found}
-        other -> other
-      end
-    end)
+            |> Map.put("app_id", next_app_id)
+            |> maybe_put_nonblank("client_id", attrs["client_id"])
+            |> maybe_put_nonblank("client_secret", attrs["client_secret"])
+            |> maybe_put_nonblank("signing_secret", attrs["signing_secret"])
+            |> Map.put("inbound_agent_id", inbound_agent["agent_id"])
+            |> put_inbound_tasks(inbound_tasks)
+            |> maybe_reset_slack_oauth(attrs["reset_oauth"] == true)
+            |> maybe_put_slack_auto_join(attrs["auto_join_public_channels"])
+            |> Map.put("updated_at", now())
+          end)
+        end
+      )
+      |> public_result()
+    else
+      false -> {:error, :not_found}
+      other -> other
+    end
   end
 
   def create_telegram_im_connect(tenant_id, group_id, attrs) when is_map(attrs) do
@@ -2747,42 +1880,40 @@ defmodule SalixIM.ProviderConnects do
   end
 
   def complete_slack_im_connect_oauth(connect, oauth) do
-    cutover().with_authority_write(fn ->
-      key = Keys.ctl_im_connect(connect["group_id"], connect["connect_id"])
-      now = now()
+    key = Keys.ctl_im_connect(connect["group_id"], connect["connect_id"])
+    now = now()
 
-      update_existing(key, fn current ->
-        case prepare_slack_triage_oauth_completion(current, oauth) do
-          {:error, _reason} = error ->
-            error
+    update_existing(key, fn current ->
+      case prepare_slack_triage_oauth_completion(current, oauth) do
+        {:error, _reason} = error ->
+          error
 
-          rec ->
-            rec
-            |> Map.put("bot_token", oauth["bot_token"])
-            |> Map.put("bot_id", oauth["bot_id"])
-            |> Map.put("bot_user_id", oauth["bot_user_id"])
-            |> Map.put("bot_username", oauth["bot_username"])
-            |> Map.put("workspace_id", oauth["workspace_id"])
-            |> Map.put("workspace_name", oauth["workspace_name"])
-            |> put_optional_slack_workspace_url(oauth["workspace_url"])
-            |> Map.put("enterprise_id", oauth["enterprise_id"])
-            |> Map.put("owner_user_id", oauth["owner_user_id"])
-            # `oauth_completed_at` is a Triage-authority member and every captured
-            # pin compares the authority map byte-exactly, so a completion that
-            # moves the timestamp — including a plain re-completion of the SAME
-            # Slack identity — must retire those pins under a fresh generation.
-            # Fencing it here is what makes the reply-settlement model's premise
-            # true: every connect-owned change that retires a pinnable authority
-            # carries a generation rotation, so no captured pin can survive a
-            # change it cannot see.
-            |> Map.put("oauth_completed_at", now)
-            |> Map.put("updated_at", now)
-            |> fence_slack_triage_authority_change(current)
-            |> put_slack_scope_snapshot(oauth)
-        end
-      end)
-      |> public_result()
+        rec ->
+          rec
+          |> Map.put("bot_token", oauth["bot_token"])
+          |> Map.put("bot_id", oauth["bot_id"])
+          |> Map.put("bot_user_id", oauth["bot_user_id"])
+          |> Map.put("bot_username", oauth["bot_username"])
+          |> Map.put("workspace_id", oauth["workspace_id"])
+          |> Map.put("workspace_name", oauth["workspace_name"])
+          |> put_optional_slack_workspace_url(oauth["workspace_url"])
+          |> Map.put("enterprise_id", oauth["enterprise_id"])
+          |> Map.put("owner_user_id", oauth["owner_user_id"])
+          # `oauth_completed_at` is a Triage-authority member and every captured
+          # pin compares the authority map byte-exactly, so a completion that
+          # moves the timestamp — including a plain re-completion of the SAME
+          # Slack identity — must retire those pins under a fresh generation.
+          # Fencing it here is what makes the reply-settlement model's premise
+          # true: every connect-owned change that retires a pinnable authority
+          # carries a generation rotation, so no captured pin can survive a
+          # change it cannot see.
+          |> Map.put("oauth_completed_at", now)
+          |> Map.put("updated_at", now)
+          |> fence_slack_triage_authority_change(current)
+          |> put_slack_scope_snapshot(oauth)
+      end
     end)
+    |> public_result()
   end
 
   def list_slack_bot_identity_backfill_candidates(limit \\ 100, cursor \\ nil),
@@ -3148,23 +2279,21 @@ defmodule SalixIM.ProviderConnects do
   end
 
   defp establish_backfilled_slack_connect_generation(key, summary) do
-    cutover().with_authority_write(fn ->
-      update_existing(key, fn rec ->
-        # Re-checked inside the CAS: the record read during the scan may have
-        # gained a generation, or been deleted, since it was listed. The refusal
-        # returns `{:unchanged, rec}` — the CAS primitive's abort — so no PUT is
-        # issued at all. Returning `rec` here would still commit a same-body write
-        # over whatever the concurrent writer just landed, which for a racing
-        # delete means the backfill rewrites a tombstone it must never touch.
-        if rec["provider"] == "slack" and is_nil(rec["deleted_at"]) and
-             not ULID.valid?(rec["connect_generation"]) do
-          rec
-          |> establish_or_rotate_slack_triage_generation()
-          |> Map.put("updated_at", now())
-        else
-          {:unchanged, rec}
-        end
-      end)
+    update_existing(key, fn rec ->
+      # Re-checked inside the CAS: the record read during the scan may have
+      # gained a generation, or been deleted, since it was listed. The refusal
+      # returns `{:unchanged, rec}` — the CAS primitive's abort — so no PUT is
+      # issued at all. Returning `rec` here would still commit a same-body write
+      # over whatever the concurrent writer just landed, which for a racing
+      # delete means the backfill rewrites a tombstone it must never touch.
+      if rec["provider"] == "slack" and is_nil(rec["deleted_at"]) and
+           not ULID.valid?(rec["connect_generation"]) do
+        rec
+        |> establish_or_rotate_slack_triage_generation()
+        |> Map.put("updated_at", now())
+      else
+        {:unchanged, rec}
+      end
     end)
     |> case do
       {:ok, rec} ->
@@ -3307,45 +2436,43 @@ defmodule SalixIM.ProviderConnects do
     if bot_id == "" or bot_user_id == "" do
       {:error, {:bad_request, "bot_id and bot_user_id are required"}}
     else
-      cutover().with_authority_write(fn ->
-        key = Keys.ctl_im_connect(connect["group_id"], connect["connect_id"])
-        expected_token = trim(connect["bot_token"])
-        now = now()
+      key = Keys.ctl_im_connect(connect["group_id"], connect["connect_id"])
+      expected_token = trim(connect["bot_token"])
+      now = now()
 
-        update_existing(key, fn rec ->
-          if rec["provider"] == "slack" and is_nil(rec["deleted_at"]) and
-               trim(rec["bot_token"]) == expected_token do
-            # `bot_id`/`bot_user_id` are Triage-authority members, so a non-no-op
-            # rewrite must retire every captured authority pin: the reply-settlement
-            # model proves no-ABA only on a monotone epoch, and without this a
-            # B_ONE -> B_TWO -> B_ONE rewrite would leave the generation untouched
-            # and let an old captured authority re-verify field-for-field. The
-            # common identity backfill / OAuth-reuse re-write carries the same
-            # values and stays generation-stable, so in-flight callbacks are not
-            # invalidated by a no-op; `bot_username` is presentation only and
-            # never rotates.
-            rec =
-              if trim(rec["bot_id"]) == bot_id and trim(rec["bot_user_id"]) == bot_user_id,
-                do: rec,
-                else: establish_or_rotate_slack_triage_generation(rec)
+      update_existing(key, fn rec ->
+        if rec["provider"] == "slack" and is_nil(rec["deleted_at"]) and
+             trim(rec["bot_token"]) == expected_token do
+          # `bot_id`/`bot_user_id` are Triage-authority members, so a non-no-op
+          # rewrite must retire every captured authority pin: the reply-settlement
+          # model proves no-ABA only on a monotone epoch, and without this a
+          # B_ONE -> B_TWO -> B_ONE rewrite would leave the generation untouched
+          # and let an old captured authority re-verify field-for-field. The
+          # common identity backfill / OAuth-reuse re-write carries the same
+          # values and stays generation-stable, so in-flight callbacks are not
+          # invalidated by a no-op; `bot_username` is presentation only and
+          # never rotates.
+          rec =
+            if trim(rec["bot_id"]) == bot_id and trim(rec["bot_user_id"]) == bot_user_id,
+              do: rec,
+              else: establish_or_rotate_slack_triage_generation(rec)
 
-            rec
-            |> Map.put("bot_id", bot_id)
-            |> Map.put("bot_user_id", bot_user_id)
-            |> maybe_put_nonblank("bot_username", bot_username)
-            |> maybe_put_slack_workspace_url(workspace_url)
-            |> Map.put("bot_identity_resolved_at", now)
-            |> Map.put("updated_at", now)
-          else
-            rec
-          end
-        end)
-        |> case do
-          {:ok, %{"bot_id" => ^bot_id} = rec} -> {:ok, slack_connect_public(rec)}
-          {:ok, _rec} -> {:error, :stale_connect}
-          other -> other
+          rec
+          |> Map.put("bot_id", bot_id)
+          |> Map.put("bot_user_id", bot_user_id)
+          |> maybe_put_nonblank("bot_username", bot_username)
+          |> maybe_put_slack_workspace_url(workspace_url)
+          |> Map.put("bot_identity_resolved_at", now)
+          |> Map.put("updated_at", now)
+        else
+          rec
         end
       end)
+      |> case do
+        {:ok, %{"bot_id" => ^bot_id} = rec} -> {:ok, slack_connect_public(rec)}
+        {:ok, _rec} -> {:error, :stale_connect}
+        other -> other
+      end
     end
   end
 
@@ -3508,240 +2635,6 @@ defmodule SalixIM.ProviderConnects do
         nil -> {:error, :not_found}
         rec -> {:ok, rec}
       end
-    end
-  end
-
-  defp resolve_slack_triage_recovery_authority_page(requested, cursor) do
-    prefix = Keys.ctl_im_connects_all_prefix()
-
-    with {:ok, start_after} <- decode_slack_triage_recovery_cursor(cursor, prefix),
-         opts <- [max_keys: @active_connect_lookup_max_keys] |> maybe_start_after(start_after),
-         {:ok, %{objects: objects, next: next}} <- S3.list(prefix, opts),
-         :ok <- validate_slack_triage_recovery_objects(objects, start_after, next, prefix),
-         page <- collect_slack_triage_recovery_authorities(objects, requested),
-         {:ok, next_cursor} <-
-           next_slack_triage_recovery_cursor(objects, next, @slack_triage_recovery_cursor_prefix) do
-      {:ok,
-       Map.merge(page, %{
-         next_cursor: next_cursor,
-         scan_complete: is_nil(next)
-       })}
-    else
-      {:error, :invalid_slack_triage_recovery_cursor} = error -> error
-      {:error, _reason} -> {:error, :slack_triage_authority_unavailable}
-      _invalid -> {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  defp resolve_slack_triage_recovery_authority_ref_page(requested, cursor) do
-    prefix = Keys.ctl_im_connects_all_prefix()
-
-    with {:ok, start_after} <- decode_slack_triage_recovery_cursor(cursor, prefix),
-         opts <- [max_keys: @active_connect_lookup_max_keys] |> maybe_start_after(start_after),
-         {:ok, %{objects: objects, next: next}} <- S3.list(prefix, opts),
-         :ok <- validate_slack_triage_recovery_objects(objects, start_after, next, prefix),
-         page <- collect_slack_triage_recovery_authority_refs(objects, requested),
-         {:ok, next_cursor} <-
-           next_slack_triage_recovery_cursor(objects, next, @slack_triage_recovery_cursor_prefix) do
-      {:ok,
-       Map.merge(page, %{
-         next_cursor: next_cursor,
-         scan_complete: is_nil(next)
-       })}
-    else
-      {:error, :invalid_slack_triage_recovery_cursor} = error -> error
-      {:error, _reason} -> {:error, :slack_triage_authority_unavailable}
-      _invalid -> {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  defp collect_slack_triage_recovery_authority_refs(objects, requested) do
-    initial = %{
-      authorities: %{},
-      seen_connect_ids: MapSet.new(),
-      unavailable_connect_ids: MapSet.new()
-    }
-
-    Enum.reduce(objects, initial, fn %{key: key}, acc ->
-      connect_id = connect_id_from_key(key)
-
-      if Map.has_key?(requested, connect_id) do
-        if MapSet.member?(acc.seen_connect_ids, connect_id) do
-          acc
-          |> drop_recovery_authority_refs(connect_id)
-          |> update_in([:unavailable_connect_ids], &MapSet.put(&1, connect_id))
-        else
-          acc
-          |> update_in([:seen_connect_ids], &MapSet.put(&1, connect_id))
-          |> resolve_recovery_authority_ref_record(connect_id, requested[connect_id], key)
-        end
-      else
-        acc
-      end
-    end)
-    |> then(fn page ->
-      %{
-        authorities: page.authorities,
-        seen_connect_ids: page.seen_connect_ids |> MapSet.to_list() |> Enum.sort(),
-        unavailable_connect_ids: page.unavailable_connect_ids |> MapSet.to_list() |> Enum.sort()
-      }
-    end)
-  end
-
-  defp resolve_recovery_authority_ref_record(acc, connect_id, channel_ids, key) do
-    with {:ok, record} <- CasRecord.get(key),
-         true <- record["connect_id"] == connect_id,
-         true <- canonical_nonblank?(record["tenant_id"]),
-         true <- canonical_nonblank?(record["group_id"]),
-         true <- key == Keys.ctl_im_connect(record["group_id"], connect_id) do
-      Enum.reduce_while(channel_ids, acc, fn channel_id, current ->
-        case get_slack_triage_authority(
-               record["tenant_id"],
-               record["group_id"],
-               connect_id,
-               channel_id
-             ) do
-          {:ok, authority} ->
-            {:cont, put_in(current, [:authorities, {connect_id, channel_id}], authority)}
-
-          {:error, :slack_triage_authority_unavailable} ->
-            {:halt,
-             current
-             |> drop_recovery_authority_refs(connect_id)
-             |> update_in([:unavailable_connect_ids], &MapSet.put(&1, connect_id))}
-
-          {:error, _inactive} ->
-            {:cont, current}
-        end
-      end)
-    else
-      _invalid_or_unavailable ->
-        acc
-        |> drop_recovery_authority_refs(connect_id)
-        |> update_in([:unavailable_connect_ids], &MapSet.put(&1, connect_id))
-    end
-  end
-
-  defp drop_recovery_authority_refs(acc, connect_id) do
-    update_in(acc, [:authorities], fn authorities ->
-      Map.reject(authorities, fn {{candidate, _channel_id}, _authority} ->
-        candidate == connect_id
-      end)
-    end)
-  end
-
-  defp collect_slack_triage_recovery_authorities(objects, requested) do
-    initial = %{
-      authorities: %{},
-      seen_connect_ids: MapSet.new(),
-      unavailable_connect_ids: MapSet.new()
-    }
-
-    Enum.reduce(objects, initial, fn %{key: key}, acc ->
-      connect_id = connect_id_from_key(key)
-
-      if MapSet.member?(requested, connect_id) do
-        collect_slack_triage_recovery_authority(connect_id, key, acc)
-      else
-        acc
-      end
-    end)
-    |> then(fn page ->
-      %{
-        authorities: page.authorities,
-        seen_connect_ids: page.seen_connect_ids |> MapSet.to_list() |> Enum.sort(),
-        unavailable_connect_ids: page.unavailable_connect_ids |> MapSet.to_list() |> Enum.sort()
-      }
-    end)
-  end
-
-  defp collect_slack_triage_recovery_authority(connect_id, key, acc) do
-    if MapSet.member?(acc.seen_connect_ids, connect_id) do
-      acc
-      |> update_in([:authorities], &Map.delete(&1, connect_id))
-      |> update_in([:unavailable_connect_ids], &MapSet.put(&1, connect_id))
-    else
-      acc
-      |> update_in([:seen_connect_ids], &MapSet.put(&1, connect_id))
-      |> resolve_recovery_authority_record(connect_id, key)
-    end
-  end
-
-  defp resolve_recovery_authority_record(acc, connect_id, key) do
-    with {:ok, record} <- CasRecord.get(key),
-         true <- record["connect_id"] == connect_id,
-         true <- canonical_nonblank?(record["tenant_id"]),
-         true <- canonical_nonblank?(record["group_id"]),
-         true <- key == Keys.ctl_im_connect(record["group_id"], connect_id) do
-      case get_slack_triage_authority(
-             record["tenant_id"],
-             record["group_id"],
-             connect_id
-           ) do
-        {:ok, authority} ->
-          put_in(acc, [:authorities, connect_id], authority)
-
-        {:error, :slack_triage_authority_unavailable} ->
-          update_in(acc, [:unavailable_connect_ids], &MapSet.put(&1, connect_id))
-
-        {:error, _inactive} ->
-          acc
-      end
-    else
-      _invalid_or_unavailable ->
-        update_in(acc, [:unavailable_connect_ids], &MapSet.put(&1, connect_id))
-    end
-  end
-
-  defp decode_slack_triage_recovery_cursor(nil, _prefix), do: {:ok, nil}
-
-  defp decode_slack_triage_recovery_cursor(
-         @slack_triage_recovery_cursor_prefix <> encoded,
-         prefix
-       ) do
-    with {:ok, key} <- Base.url_decode64(encoded, padding: false),
-         true <- valid_slack_triage_recovery_cursor_key?(key, prefix) do
-      {:ok, key}
-    else
-      _invalid -> {:error, :invalid_slack_triage_recovery_cursor}
-    end
-  end
-
-  defp decode_slack_triage_recovery_cursor(_cursor, _prefix),
-    do: {:error, :invalid_slack_triage_recovery_cursor}
-
-  defp validate_slack_triage_recovery_objects(objects, start_after, next, prefix)
-       when is_list(objects) do
-    keys = Enum.map(objects, &Map.get(&1, :key))
-
-    valid? =
-      Enum.all?(keys, &valid_slack_triage_recovery_cursor_key?(&1, prefix)) and
-        keys == Enum.sort(keys) and keys == Enum.uniq(keys) and
-        (is_nil(start_after) or Enum.all?(keys, &(&1 > start_after))) and
-        not (objects == [] and not is_nil(next))
-
-    if valid?, do: :ok, else: {:error, :invalid_slack_triage_recovery_page}
-  end
-
-  defp validate_slack_triage_recovery_objects(_objects, _start_after, _next, _prefix),
-    do: {:error, :invalid_slack_triage_recovery_page}
-
-  # The recovery cursor is an opaque raw S3 key. Any listed object under the
-  # connect prefix — including a folder marker at exactly the prefix or a
-  # malformed/trailing-space key — must remain a valid cursor position, so
-  # one poison object is skipped by the requested-id filter instead of
-  # failing the page and pinning the authority scan forever.
-  defp valid_slack_triage_recovery_cursor_key?(key, prefix) when is_binary(key),
-    do: String.starts_with?(key, prefix)
-
-  defp valid_slack_triage_recovery_cursor_key?(_key, _prefix), do: false
-
-  defp next_slack_triage_recovery_cursor(_objects, nil, _cursor_prefix), do: {:ok, nil}
-
-  defp next_slack_triage_recovery_cursor(objects, _continuation, cursor_prefix) do
-    case List.last(objects) do
-      %{key: key} -> {:ok, cursor_prefix <> Base.url_encode64(key, padding: false)}
-      _missing -> {:error, :invalid_slack_triage_recovery_page}
     end
   end
 
@@ -4883,253 +3776,6 @@ defmodule SalixIM.ProviderConnects do
     |> Map.put("member_grants", Members.member_grants(rec))
   end
 
-  defp slack_triage_authority_eligible?(rec, group, tenant_id) do
-    rec["triage_enabled"] == true and slack_triage_authority_ready?(rec, group, tenant_id)
-  end
-
-  defp slack_triage_authority_ready?(rec, group, tenant_id) do
-    slack_triage_connect_ready?(rec, group, tenant_id) and
-      trim(rec["approved_channel_id"]) != ""
-  end
-
-  defp slack_triage_connect_ready?(rec, group, tenant_id) do
-    rec["provider"] == "slack" and rec["tenant_id"] == tenant_id and
-      rec["group_id"] == group["group_id"] and
-      ULID.valid?(rec["connect_generation"]) and
-      ULID.valid?(slack_triage_activation_generation(rec)) and
-      trim(rec["workspace_id"]) != "" and trim(rec["app_id"]) != "" and
-      trim(rec["bot_token"]) != "" and trim(rec["bot_user_id"]) != "" and
-      trim(rec["bot_id"]) != "" and
-      trim(rec["inbound_agent_id"]) == trim(group["router_agent_id"]) and
-      is_integer(rec["oauth_completed_at"]) and rec["oauth_completed_at"] > 0 and
-      is_nil(rec["disabled_at"]) and is_nil(rec["deleted_at"])
-  end
-
-  defp ensure_slack_triage_master_ready(rec, group, tenant_id) do
-    if slack_triage_connect_ready?(rec, group, tenant_id) and provisioned?(rec) do
-      ensure_slack_triage_master_authority(rec, group, tenant_id)
-    else
-      {:error, :slack_triage_authority_ineligible}
-    end
-  end
-
-  # Before the fleet marker, S3 is the sole authority and prepared PostgreSQL
-  # rows are deliberately dark. After the marker, PostgreSQL is the sole
-  # authority and an empty, stale, incomplete, or unreadable projection can
-  # never be repaired by falling back to the legacy channel.
-  defp ensure_slack_triage_master_authority(rec, group, tenant_id) do
-    case cutover().mode() do
-      :legacy ->
-        if slack_triage_authority_ready?(rec, group, tenant_id),
-          do: :ok,
-          else: {:error, :slack_triage_authority_ineligible}
-
-      :projected ->
-        case SlackTriageChannels.list_page(tenant_id, rec["group_id"], rec["connect_id"]) do
-          {:ok, %{channels: channels, scan_complete: true}} ->
-            if Enum.any?(channels, &current_slack_triage_channel?(&1, rec)),
-              do: :ok,
-              else: {:error, :slack_triage_authority_ineligible}
-
-          {:ok, _incomplete} ->
-            {:error, :unavailable}
-
-          {:error, _reason} ->
-            {:error, :unavailable}
-        end
-
-      {:error, :unavailable} ->
-        {:error, :unavailable}
-    end
-  end
-
-  defp slack_triage_provisionable?(rec) do
-    is_integer(rec["oauth_completed_at"]) and rec["oauth_completed_at"] > 0 and
-      trim(rec["bot_token"]) != "" and trim(rec["workspace_id"]) != "" and
-      is_nil(rec["disabled_at"]) and is_nil(rec["deleted_at"])
-  end
-
-  defp validate_slack_triage_channel(_rec, ""),
-    do: {:error, {:bad_request, "approved_channel_id is required"}}
-
-  # Returns the channel's display name alongside the validation verdict: the
-  # call that proves the id is reachable is also the only place the name is
-  # available, so capturing it here costs no extra Slack round trip.
-  defp validate_slack_triage_channel(rec, approved_channel_id) do
-    channel = SlackAPI.conversation_info(SlackAPI.installation(rec), approved_channel_id)
-
-    if trim(channel["id"]) == approved_channel_id do
-      {:ok, trim(channel["name"])}
-    else
-      {:error, {:bad_request, "approved_channel_id is not accessible in this Slack workspace"}}
-    end
-  rescue
-    _error in [SlackAPI.Error, ArgumentError] ->
-      {:error, {:bad_request, "approved_channel_id is not accessible in this Slack workspace"}}
-  end
-
-  defp slack_triage_authority(rec) do
-    Map.take(rec, @slack_triage_authority_keys -- ["triage_enabled"])
-    |> Map.put("connect_generation", legacy_slack_triage_generation(rec))
-    |> Map.put("triage_enabled", true)
-  end
-
-  defp legacy_slack_triage_generation(rec) do
-    case rec["triage_activation_generation"] do
-      activation when is_binary(activation) ->
-        ULID.derive("comma.slack-triage-legacy-authority.v1", [
-          rec["connect_generation"],
-          activation
-        ])
-
-      _legacy ->
-        rec["connect_generation"]
-    end
-  end
-
-  defp slack_triage_channel_authority(rec, channel) do
-    legacy_generation = legacy_slack_triage_generation(rec)
-
-    authority_generation =
-      if channel["channel_generation"] == legacy_generation do
-        legacy_generation
-      else
-        SlackTriageChannels.authority_generation(
-          rec["connect_generation"],
-          slack_triage_activation_generation(rec),
-          channel["channel_generation"]
-        )
-      end
-
-    rec
-    |> slack_triage_authority()
-    |> Map.put("approved_channel_id", channel["channel_id"])
-    |> Map.put("connect_generation", authority_generation)
-  end
-
-  defp legacy_slack_triage_authority(rec, group, tenant_id, channel_id) do
-    if slack_triage_authority_eligible?(rec, group, tenant_id) and
-         trim(rec["approved_channel_id"]) == channel_id,
-       do: {:ok, slack_triage_authority(rec)},
-       else: {:error, :slack_triage_authority_ineligible}
-  end
-
-  defp projected_slack_triage_authority(rec, tenant_id, group_id, channel_id) do
-    case SlackTriageChannels.get(tenant_id, group_id, trim(rec["connect_id"]), channel_id) do
-      {:ok, channel} ->
-        if current_slack_triage_channel?(channel, rec) and channel["enabled"] == true do
-          {:ok, slack_triage_channel_authority(rec, channel)}
-        else
-          {:error, :slack_triage_authority_ineligible}
-        end
-
-      {:error, :not_found} ->
-        {:error, :slack_triage_authority_ineligible}
-
-      {:error, _reason} ->
-        {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  defp expression_context_policy(rec, tenant_id, group_id, channel_id) do
-    case cutover().mode() do
-      :legacy ->
-        if provisioned?(rec) and trim(rec["approved_channel_id"]) == channel_id do
-          {:ok,
-           %{
-             expression_mode: "project",
-             authority_generation: legacy_slack_triage_generation(rec)
-           }}
-        else
-          {:error, :slack_triage_authority_ineligible}
-        end
-
-      :projected ->
-        case SlackTriageChannels.get(tenant_id, group_id, trim(rec["connect_id"]), channel_id) do
-          {:ok, channel} ->
-            cond do
-              not current_slack_triage_channel?(channel, rec) or channel["enabled"] != true ->
-                {:error, :slack_triage_authority_ineligible}
-
-              channel["expression_mode"] not in @slack_triage_expression_modes ->
-                {:error, :slack_triage_authority_unavailable}
-
-              true ->
-                {:ok,
-                 %{
-                   expression_mode: channel["expression_mode"],
-                   authority_generation:
-                     slack_triage_channel_authority(rec, channel)["connect_generation"]
-                 }}
-            end
-
-          {:error, :not_found} ->
-            {:error, :slack_triage_authority_ineligible}
-
-          {:error, _reason} ->
-            {:error, :slack_triage_authority_unavailable}
-        end
-
-      {:error, :unavailable} ->
-        {:error, :slack_triage_authority_unavailable}
-    end
-  end
-
-  defp verify_expression_context_generation(nil, _current_generation), do: :ok
-
-  defp verify_expression_context_generation(expected_generation, current_generation) do
-    if ULID.valid?(expected_generation) and expected_generation == current_generation,
-      do: :ok,
-      else: {:error, :slack_triage_authority_stale}
-  end
-
-  defp slack_emoji_catalog(tenant_id, connect) do
-    case Slack.call(nil, tenant_id, connect, "slack.list_emoji", %{}) do
-      {:ok, %{"emoji" => emoji}} when is_map(emoji) -> {:ok, emoji}
-      _provider_failure -> {:error, :unavailable}
-    end
-  rescue
-    _error in ArgumentError -> {:error, :unavailable}
-  catch
-    :exit, _reason -> {:error, :unavailable}
-  end
-
-  defp current_slack_triage_channel?(channel, rec) do
-    channel["installation_generation"] == rec["connect_generation"] and
-      channel["workspace_id"] == rec["workspace_id"]
-  end
-
-  defp valid_expression_modes?(channels) do
-    Enum.all?(channels, &(&1[:expression_mode] in @slack_triage_expression_modes))
-  end
-
-  defp slack_triage_activation_generation(rec),
-    do: rec["triage_activation_generation"] || rec["connect_generation"]
-
-  defp provisioned?(rec) do
-    (is_integer(rec["triage_provisioned_at"]) and rec["triage_provisioned_at"] > 0) or
-      trim(rec["approved_channel_id"]) != ""
-  end
-
-  defp exact_keys?(value, keys) when is_map(value),
-    do: Enum.sort(Map.keys(value)) == Enum.sort(keys)
-
-  defp valid_slack_triage_authority_snapshot?(authority) do
-    authority["provider"] == "slack" and authority["triage_enabled"] == true and
-      is_integer(authority["oauth_completed_at"]) and authority["oauth_completed_at"] > 0 and
-      ULID.valid?(authority["connect_generation"]) and
-      Enum.all?(
-        @slack_triage_authority_keys --
-          ["connect_generation", "oauth_completed_at", "triage_enabled"],
-        &canonical_nonblank?(authority[&1])
-      )
-  end
-
-  defp canonical_nonblank?(value),
-    do:
-      is_binary(value) and value != "" and value == String.trim(value) and
-        not String.contains?(value, <<0>>)
-
   @doc false
   def slack_oauth_url(rec) do
     scopes = SlackScopes.bot()
@@ -5566,11 +4212,6 @@ defmodule SalixIM.ProviderConnects do
       else: rec
   end
 
-  defp maybe_rotate_slack_triage_activation(rec, true), do: rec
-
-  defp maybe_with_slack_authority_write(%{"provider" => "slack"}, fun),
-    do: cutover().with_authority_write(fun)
-
   defp maybe_with_slack_authority_write(_rec, fun), do: fun.()
 
   defp public_result({:ok, rec}), do: {:ok, im_connect_public(rec)}
@@ -5840,48 +4481,6 @@ defmodule SalixIM.ProviderConnects do
 
   # ---- validation / primitives ----
 
-  defp channel_options(channels) when is_list(channels) do
-    Enum.flat_map(channels, fn
-      %{} = channel ->
-        id = trim(channel["id"])
-        name = trim(channel["name"])
-
-        shared? =
-          Enum.any?(~w(is_shared is_ext_shared is_org_shared), &(channel[&1] == true))
-
-        if id != "" and name != "" and channel["is_archived"] != true do
-          [
-            %{
-              id: id,
-              name: name,
-              private?: channel["is_private"] == true,
-              shared?: shared?,
-              member?: channel["is_member"] == true
-            }
-          ]
-        else
-          []
-        end
-
-      _invalid ->
-        []
-    end)
-  end
-
-  defp channel_options(_invalid), do: []
-
-  defp present_cursor(cursor) do
-    case trim(cursor) do
-      "" -> nil
-      cursor -> cursor
-    end
-  end
-
-  defp valid_page_cursor?(nil), do: true
-
-  defp valid_page_cursor?(cursor) when is_binary(cursor),
-    do: cursor != "" and cursor == String.trim(cursor)
-
   defp put_optional_nonblank(map, key, value) do
     case trim(value) do
       "" -> map
@@ -5929,7 +4528,4 @@ defmodule SalixIM.ProviderConnects do
 
   defp random_id, do: Base.url_encode64(SystemsRuntime.Proc.random_bytes(9), padding: false)
   defp now, do: SystemsClock.system_time(:millisecond)
-
-  # The cutover barrier, or its in-memory twin in a simulation.
-  defp cutover, do: SalixStore.SlackTriageChannelCutover
 end

@@ -1,0 +1,12 @@
+// The Notch width preview's geometry as NotchWidthSetting.tsx paints it: the shell's outer width, the view pulled
+// back so the widest shell keeps its shoulders and a margin, and the title gone below its least room.
+
+test "notch preview: outer width, pulled-back view and the title's room follow NotchWidthSetting.tsx" {
+  // (`(width + inset) · 2 + notch width`: 156 → 513, 32 → 265, 240 → 681)
+  debug_assert(notch_outer_width(156.0) == 513.0 && notch_outer_width(32.0) == 265.0 && notch_outer_width(240.0) == 681.0, "outer widths")
+  // (the resting 640 until the shell and its shoulders and margins need more: 240 → 681 + 40)
+  debug_assert(notch_view_points(156.0) == 640.0 && notch_view_points(199.0) == 640.0, "resting view")
+  debug_assert(notch_view_points(240.0) == 721.0, "pulled back for the widest")
+  // (`width - mark >= minimumTitle`)
+  debug_assert(notch_titled(66.0) && !notch_titled(65.0) && notch_titled(156.0) && !notch_titled(32.0), "title's room")
+}

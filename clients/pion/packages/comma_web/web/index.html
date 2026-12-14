@@ -10,11 +10,31 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <script>
-// Adopt path-based deep links (/im-claim/<token>, /a/<token>, /s/<43-char-token>) to hash routes BEFORE any relative ./ assets resolve.
+// Adopt path-based deep links (/im-claim/<token>, /a/<token>, /s/<43-char-token>) and CFT personal-link
+// OAuth returns (/#grant=...&state=...) BEFORE any relative ./ assets resolve.
 (function () {
   var tok = /^[A-Za-z0-9_-]{8,256}$/;
   var shareTok = /^[A-Za-z0-9_-]{43}$/;
   var p = location.pathname;
+  if (p === "/" && location.hash.indexOf("#grant=") === 0) {
+    try {
+      var frag = new URLSearchParams(location.hash.slice(1));
+      var grant = frag.get("grant");
+      var state = frag.get("state");
+      history.replaceState(history.state, "", "/" + location.search + "#/settings?category=task-requests");
+      var pending = sessionStorage.getItem("comma.cft-link");
+      if (grant && state && /^[a-f0-9]{32}$/.test(state) && pending) {
+        var idx = pending.indexOf(":");
+        var expected = idx >= 0 ? pending.slice(0, idx) : "";
+        var verifier = idx >= 0 ? pending.slice(idx + 1) : "";
+        if (state === expected && verifier) {
+          sessionStorage.removeItem("comma.cft-link");
+          window.__cftLinkReturn = JSON.stringify({ grant: grant, verifier: verifier });
+        }
+      }
+    } catch (e) {}
+    return;
+  }
   var adopt = "";
   if (p.indexOf("/im-claim/") === 0) {
     var t1 = p.slice("/im-claim/".length).split("/")[0];
@@ -25,6 +45,14 @@
   } else if (p.indexOf("/s/") === 0) {
     var t3 = p.slice("/s/".length).split("/")[0];
     if (shareTok.test(t3)) adopt = "#/s/" + t3;
+  } else if (p.indexOf("/c/") === 0) {
+    var t4 = p.slice("/c/".length).split("/")[0];
+    if (t4 && /^[^\s/?#]{1,256}$/.test(t4) && t4 !== "." && t4 !== "..") adopt = "#/c/" + t4;
+  }
+  if (!adopt && location.hash && (location.hash === "#/task-panel" || location.hash.indexOf("#/task-panel?") === 0)) {
+    var qIdx = location.hash.indexOf("?");
+    var qs = qIdx >= 0 ? location.hash.slice(qIdx) : location.search;
+    try { location.replace("/task-panel.html" + qs); } catch (e) {}
   }
   if (adopt) {
     try { history.replaceState(null, "", "/" + location.search + adopt); } catch (e) {}
@@ -33,10 +61,10 @@
 </script>
 <link rel="icon" href="data:,">
 <title>Comma</title>
-<link rel="preload" href="./comma_web.wasm" as="fetch" crossorigin>
-<link rel="preload" href="./fonts/InterVariable.woff2" as="fetch" crossorigin>
-<link rel="preload" href="./fonts/GeistMono-Variable.woff2" as="fetch" crossorigin>
-<link rel="modulepreload" href="./pion_wasm_rt_web.min.mjs">
+<link rel="preload" href="/comma_web.wasm" as="fetch" crossorigin>
+<link rel="preload" href="/fonts/InterVariable.woff2" as="fetch" crossorigin>
+<link rel="preload" href="/fonts/GeistMono-Variable.woff2" as="fetch" crossorigin>
+<link rel="modulepreload" href="/pion_wasm_rt_web.min.mjs">
 <style>
 :root{--b:#141414;--f:#fff8}
 @media(prefers-color-scheme:light){:root:not(.d){--b:#fff;--f:#0007}}
@@ -54,10 +82,15 @@ html,body{margin:0;height:100%;overflow:hidden;background:var(--b);overscroll-be
 <textarea id="ime"></textarea>
 <div id="boot">Comma</div>
 <noscript>Comma needs JavaScript and WebGL2.</noscript>
-<script src="./host.js"></script>
+<script src="/host.js"></script>
 <script type="module">
-import { createPionRuntime } from "./pion_wasm_rt_web.min.mjs";
-import { attachHostBridge } from "./pion_host_bridge.mjs";
+import { createPionRuntime } from "/pion_wasm_rt_web.min.mjs";
+import { attachHostBridge } from "/pion_host_bridge.mjs";
+import { initCommaWebBridge } from "/store-bridge.mjs";
+import { attachCollabGuestBridge } from "/collab-guest-net.mjs";
+import { installWebViews } from "/web-views.mjs";
+
+installWebViews(window.__mbhost);
 
 const q = new URLSearchParams(location.search);
 const boot = document.getElementById("boot");
@@ -193,6 +226,28 @@ if (dark === "0" || dark === "1") document.documentElement.className = dark === 
     return "1";
   };
 
+  const posthogKeyMeta = (document.querySelector('meta[name="comma-posthog-key"]')?.getAttribute("content") || "").trim();
+  const posthogKey = posthogKeyMeta && !posthogKeyMeta.startsWith("__COMMA_") ? posthogKeyMeta : "";
+  const posthogHostMeta = (document.querySelector('meta[name="comma-posthog-host"]')?.getAttribute("content") || "").trim();
+  const posthogHost = posthogHostMeta && !posthogHostMeta.startsWith("__COMMA_") ? posthogHostMeta : "";
+
+  let meshBridgePromise = null;
+  const loadMeshBridge = () => {
+    if (!meshBridgePromise) {
+      meshBridgePromise = import("/mesh-bridge.mjs")
+        .then((m) => {
+          const b = m.createMeshBridge(() => window.__mbhost);
+          window.__commaMeshBridge = b;
+          return b;
+        })
+        .catch((e) => {
+          meshBridgePromise = null;
+          throw e;
+        });
+    }
+    return meshBridgePromise;
+  };
+
   const host = window.__mbhost;
   if (host && typeof host.env === "function") {
     const origEnv = host.env.bind(host);
@@ -200,6 +255,114 @@ if (dark === "0" || dark === "1") document.documentElement.className = dark === 
       if (name === "__pathname") return location.pathname || "";
       if (name === "__hash") return location.hash || "";
       if (name === "__origin") return location.origin || "";
+      if (name === "__posthog_key") return posthogKey;
+      if (name === "__posthog_host") return posthogHost;
+      if (name === "__cft_link_return") {
+        const v = window.__cftLinkReturn || "";
+        window.__cftLinkReturn = "";
+        return v;
+      }
+      if (name === "__store_entries_json") return window.__commaBridge?.getEntriesJson?.() || "[]";
+      if (name === "__broadcast_session") return window.__commaBridge?.broadcastSession?.() || "";
+      if (name.startsWith("__store_put:")) {
+        const rest = name.slice("__store_put:".length);
+        const nl = rest.indexOf("\n");
+        if (nl <= 0) return "";
+        return window.__commaBridge?.put?.(rest.slice(0, nl), rest.slice(nl + 1)) || "";
+      }
+      if (name.startsWith("__store_del:")) {
+        return window.__commaBridge?.del?.(name.slice("__store_del:".length)) || "";
+      }
+      if (name.startsWith("__store_del_prefix:")) {
+        return window.__commaBridge?.delPrefix?.(name.slice("__store_del_prefix:".length)) || "";
+      }
+      if (name.startsWith("__store_keep:")) {
+        return window.__commaBridge?.keep?.(name.slice("__store_keep:".length)) || "";
+      }
+      if (name.startsWith("__analytics_send:")) {
+        return window.__commaBridge?.sendAnalytics?.(name.slice("__analytics_send:".length)) || "";
+      }
+      if (name.startsWith("__mesh_open:")) {
+        let spec;
+        try { spec = JSON.parse(name.slice("__mesh_open:".length)); } catch { return ""; }
+        loadMeshBridge()
+          .then((b) => b.open(spec))
+          .catch(() => {
+            host.post?.("comma.mesh", JSON.stringify({ kind: "opened", id: Number(spec?.id ?? -1), ok: false, error: "unavailable" }));
+          });
+        return "1";
+      }
+      if (name.startsWith("__mesh_ask:")) {
+        let spec;
+        try { spec = JSON.parse(name.slice("__mesh_ask:".length)); } catch { return ""; }
+        if (!meshBridgePromise) {
+          host.post?.("comma.mesh", JSON.stringify({ kind: "done", id: Number(spec?.id ?? -1), result: "failed", code: "unavailable", message: "mesh not open" }));
+          return "1";
+        }
+        meshBridgePromise
+          .then((b) => b.ask(spec))
+          .catch(() => {
+            host.post?.("comma.mesh", JSON.stringify({ kind: "done", id: Number(spec?.id ?? -1), result: "failed", code: "unavailable", message: "mesh bridge unavailable" }));
+          });
+        return "1";
+      }
+      if (name.startsWith("__mesh_stream:")) {
+        let spec;
+        try { spec = JSON.parse(name.slice("__mesh_stream:".length)); } catch { return ""; }
+        if (!meshBridgePromise) {
+          host.post?.("comma.mesh", JSON.stringify({ kind: "done", id: Number(spec?.id ?? -1), result: "failed", code: "unavailable", message: "mesh not open" }));
+          return "1";
+        }
+        meshBridgePromise
+          .then((b) => b.stream(spec))
+          .catch(() => {
+            host.post?.("comma.mesh", JSON.stringify({ kind: "done", id: Number(spec?.id ?? -1), result: "failed", code: "unavailable", message: "mesh bridge unavailable" }));
+          });
+        return "1";
+      }
+      if (name.startsWith("__mesh_cancel:")) {
+        const id = Number(name.slice("__mesh_cancel:".length));
+        if (meshBridgePromise) meshBridgePromise.then((b) => b.cancel(id)).catch(() => {});
+        return "1";
+      }
+      if (name === "__mesh_reset") {
+        if (meshBridgePromise) meshBridgePromise.then((b) => b.reset()).catch(() => {});
+        return "1";
+      }
+      if (name.startsWith("__mesh_carry:")) {
+        let spec;
+        try { spec = JSON.parse(name.slice("__mesh_carry:".length)); } catch { return ""; }
+        if (!meshBridgePromise) {
+          host.post?.("comma.mesh", JSON.stringify({ kind: "carried", id: Number(spec?.id ?? -1), ok: false, error: "endpoint_not_open" }));
+          return "1";
+        }
+        meshBridgePromise
+          .then((b) => b.carry(spec))
+          .catch(() => {
+            host.post?.("comma.mesh", JSON.stringify({ kind: "carried", id: Number(spec?.id ?? -1), ok: false, error: "unavailable" }));
+          });
+        return "1";
+      }
+      if (name.startsWith("__mesh_uncarry:")) {
+        const id = Number(name.slice("__mesh_uncarry:".length));
+        if (meshBridgePromise) meshBridgePromise.then((b) => b.uncarry(id)).catch(() => {});
+        return "1";
+      }
+      if (name === "__random_uuid") {
+        if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+        const b = new Uint8Array(16);
+        crypto.getRandomValues(b);
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        const hex = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+        return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+      }
+      if (name === "channel") {
+        const qch = q.get("channel");
+        if (qch) return qch;
+        const meta = document.querySelector('meta[name="comma-channel"]')?.getAttribute("content") || "";
+        return meta || origEnv(name);
+      }
       if (name === "__random_seed") {
         const buf = new BigUint64Array(1);
         crypto.getRandomValues(buf);
@@ -252,16 +415,30 @@ if (dark === "0" || dark === "1") document.documentElement.className = dark === 
       }
       if (name.startsWith("__guest_marker_del:")) {
         const k = name.slice("__guest_marker_del:".length);
-        if (!k.starts_with("comma.guestImportPending.v1:")) return "";
+        if (!k.startsWith("comma.guestImportPending.v1:")) return "";
         try { localStorage.removeItem(k); } catch (e) {}
         return "1";
       }
       return origEnv(name);
     };
   }
-  const repaint = () => window.__mbhost?.requestFrame?.();
+  const startedGuest = location.pathname.indexOf("/c/") === 0 || location.hash.indexOf("#/c/") === 0;
+  const repaint = () => {
+    const h = location.hash || "";
+    if (h === "#/task-panel" || h.indexOf("#/task-panel?") === 0) {
+      const qi = h.indexOf("?");
+      try { location.replace("/task-panel.html" + (qi >= 0 ? h.slice(qi) : location.search)); } catch {}
+      return;
+    }
+    if (!startedGuest && h.indexOf("#/c/") === 0) {
+      try { location.reload(); } catch {}
+      return;
+    }
+    window.__mbhost?.requestFrame?.();
+  };
   window.addEventListener("hashchange", repaint);
   window.addEventListener("popstate", repaint);
+  attachCollabGuestBridge(window.__mbhost);
 }
 
 const perf = (window.__perf = { wasmFetchMs: 0, compileInstantiateMs: 0, fontsMs: 0, firstFrameMs: 0, navToFirstFrameMs: 0, wasmBytes: 0, memoryMB: 0, frameCount: 0, frameTimesMs: [] });
@@ -293,11 +470,20 @@ const face = (id, url) =>
 (async () => {
   const t0 = now();
   let t = t0;
-  const fonts = Promise.all([face(1, "./fonts/InterVariable.woff2"), face(3, "./fonts/GeistMono-Variable.woff2")]).then((ok) => {
+  let bridgeTimedOut = false;
+  const bridgeReady = Promise.race([
+    initCommaWebBridge(() => window.__mbhost).then((b) => {
+      if (bridgeTimedOut) return null;
+      window.__commaBridge = b;
+      return b;
+    }),
+    new Promise((resolve) => setTimeout(() => { bridgeTimedOut = true; resolve(null); }, 1500)),
+  ]);
+  const fonts = Promise.all([face(1, "/fonts/InterVariable.woff2"), face(3, "/fonts/GeistMono-Variable.woff2")]).then((ok) => {
     perf.fontsMs = since(t0);
     return ok;
   });
-  const res = await fetch("./comma_web.wasm");
+  const res = await fetch("/comma_web.wasm");
   if (!res.ok) throw Error("comma_web.wasm: " + res.status);
   perf.wasmFetchMs = since(t0);
   perf.wasmBytes = +res.headers.get("content-length") || 0;
@@ -312,7 +498,7 @@ const face = (id, url) =>
     inst = (await WebAssembly.instantiate(bytes, rt.imports)).instance;
   }
   perf.compileInstantiateMs = since(t);
-  await fonts;
+  await Promise.all([fonts, bridgeReady]);
   rt.bindExports(inst.exports);
   perf.memoryMB = memoryMB();
   window.__pionInstance = inst;

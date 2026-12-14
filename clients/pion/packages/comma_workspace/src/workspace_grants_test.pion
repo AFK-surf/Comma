@@ -1,0 +1,51 @@
+// The grants of each kind, as workspace-capabilities.ts lists them: a person's own (named or not), a guest's, a Team
+// Workspace's, and a kind this client does not know.
+
+test "a person's own workspace: every personal grant and the standard ones, none of an organization's" {
+  let g = workspace_grants("standard")
+  debug_assert(workspace_kind("standard") == WorkspaceKind::Standard && is_own("standard") && !is_team("standard") && !is_guest("standard"), "standard")
+  debug_assert(g.personal_billing && g.personal_llm_accounts && g.voice && g.public_shares && g.personal_channels, "personal")
+  debug_assert(g.cft_swarm_requests && g.local_drive && g.personal_meeting_bot && g.preferred_recovery_workspace && g.inherit_location_sharing, "standard")
+  debug_assert(g.auto_recover_workspace && g.local_computers && g.personal_recommendations, "shared")
+  debug_assert(!g.org_settings && !g.org_people && !g.org_plugins && !g.isolated_browser, "no organization's")
+}
+
+test "a workspace an older server names no kind for: a person's own without Task requests to Swarms" {
+  let g = workspace_grants("")
+  debug_assert(workspace_kind("") == WorkspaceKind::Unnamed && is_own(""), "unnamed")
+  debug_assert(g == WorkspaceGrants::{ ..workspace_grants("standard"), cft_swarm_requests: false }, "legacy standard")
+}
+
+test "a guest's workspace: only the personal grants" {
+  let g = workspace_grants("guest")
+  debug_assert(is_guest("guest") && !is_team("guest") && !is_own("guest"), "guest")
+  debug_assert(g.personal_billing && g.voice && g.personal_channels && g.auto_recover_workspace && g.local_computers, "personal")
+  debug_assert(!g.cft_swarm_requests && !g.local_drive && !g.personal_meeting_bot && !g.preferred_recovery_workspace, "no standard")
+  debug_assert(!g.org_settings && !g.isolated_browser, "no organization's")
+}
+
+test "a Team Workspace: the organization's grants, none of a person's own" {
+  let g = workspace_grants("team")
+  debug_assert(is_team("team") && !is_guest("team") && !is_own("team"), "team")
+  debug_assert(g.org_settings && g.org_people && g.org_plugins && g.isolated_browser, "organization's")
+  debug_assert(g.local_computers && g.cft_swarm_requests && g.personal_recommendations, "shared")
+  debug_assert(!g.voice && !g.personal_billing && !g.personal_llm_accounts && !g.public_shares && !g.local_drive && !g.auto_recover_workspace, "no personal")
+}
+
+test "a kind this client does not know offers nothing" {
+  for k in ["Team", "personal", "org", " team"] {
+    debug_assert(workspace_kind(k) == WorkspaceKind::Other && !is_team(k) && !is_guest(k) && !is_own(k), "other: \{k}")
+    debug_assert(workspace_grants(k) == no_grants, "nothing: \{k}")
+  }
+}
+
+test "a workspace's label: a team's organization, a guest's own name, a person's own Personal" {
+  debug_assert(workspace_label("team", "Design", "Acme", "Personal") == "Acme", "team org")
+  debug_assert(workspace_label("team", "Design", "", "Personal") == "Design", "team own name")
+  debug_assert(workspace_label("team", "", "", "Personal") == "Personal", "team nameless")
+  debug_assert(workspace_label("guest", "Lin's", "Acme", "Personal") == "Lin's", "guest")
+  debug_assert(workspace_label("guest", "", "", "Personal") == "Personal", "guest nameless")
+  debug_assert(workspace_label("standard", "Mine", "Acme", "Personal") == "Personal", "own")
+  debug_assert(workspace_label("", "Mine", "", "Personal") == "Personal", "unnamed")
+  debug_assert(workspace_label("other", "X", "Y", "Personal") == "Personal", "unknown")
+}

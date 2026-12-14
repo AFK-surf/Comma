@@ -160,6 +160,7 @@ export const CHAT_APPS = [
   "com.larksuite.macos.lark",
   "com.tencent.xinWeChat",
   "ru.keepcoder.Telegram",
+  "org.telegram.desktop",
   "com.apple.MobileSMS",
   "com.hnc.Discord",
   "com.microsoft.teams2",
@@ -618,7 +619,6 @@ export class LaneFEngine {
         ? { kind: "abstain", reason: "t1_timeout", timedOut: true }
         : { kind: "abstain", reason: "t1_no_answer" };
     }
-    if (elapsedMs() > T1_BUDGET_MS) return { kind: "abstain", reason: "t1_late" };
     if (!input.isGuardCurrent(input.guard)) {
       refundScopeCall(false);
       return { kind: "abstain", reason: "context_moved" };

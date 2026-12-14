@@ -1250,6 +1250,8 @@ export async function createElectronMainContext(
             returnToApp: () => deps.authorizationReturn?.open(),
             pickAttachments: (request, signal) => pickForCore(request, signal),
             saveDownload: (input) => fileDownloads.saveDownload(input),
+            allocateDownloadDirectory: (folderName) =>
+              fileDownloads.allocateDownloadDirectory(folderName),
             saveDownloadStream: (input) => fileDownloads.saveDownloadStream(input),
             updates: deps.appUpdates,
             reset: deps.resetApp,

@@ -72,6 +72,6 @@ pub fn local_hold_failure_said(reason : String, held : String) -> Option[(String
   }
   let kind = comma_app_state::local_hold_kind(held)
   let said = msg(comma_app_state::local_hold_keys(held).0) +
-    (if kind == comma_app_state::LocalHoldKind::HoldNeedsHelp { en_zh(". ", "。") + msg("local_hold_see_devices") } else { "" })
+    (if kind == comma_app_state::LocalHoldKind::HoldNeedsHelp { msg("local_hold_sentence_break") + msg("local_hold_see_devices") } else { "" })
   Some((msg("local_hold_local_files_failed"), said))
 }

@@ -2775,7 +2775,6 @@ defmodule SalixWeb.CodingSandboxesTest do
           {"schedule", %{"cron" => "0 9 * * *", "timezone" => "UTC"}},
           {"agent_id", child_worker},
           {"mini_app", %{"app_id" => "app_1"}},
-          {"triage_delegation_ref", "ref"},
           {"execution_requests", []}
         ] do
       assert {:error, refusal} = create.(r.agent_id, Map.put(machine_work, key, value), parent)

@@ -69,24 +69,46 @@ defmodule CommaWeb.ProactiveUnreadFallback do
              is_binary(home_id) and is_binary(key) and is_integer(generation) and
              is_binary(request_id) and request_id != "" do
     with true <- eligible?(entry),
-         true <- present?(owner_id, opts),
+         true <- Keyword.get(opts, :ignore_presence, false) == true or present?(owner_id, opts),
          [_ | _] <- ready_targets(workspace, owner_id) do
-      presented_seq = presented_seq(group_id, home_id, key, generation)
+      committed = committed_entry(group_id, home_id, key, generation)
+      direct_entry = committed || entry
+      direct_home? = direct_home_entry?(direct_entry)
+
+      dedup_request_id =
+        case direct_home? && direct_entry["home_message_id"] do
+          id when is_binary(id) and id != "" -> "direct:" <> id
+          _ -> request_id
+        end
+
+      presented_seq =
+        presented_seq_from(committed) ||
+          if(direct_home?, do: direct_home_message_seq(group_id, home_id, direct_entry))
+
       tail_seq = current_tail_seq(group_id, home_id)
-      after_seq = presented_seq || tail_seq
+
+      after_seq =
+        if direct_home? do
+          base_seq = presented_seq || tail_seq
+          max(base_seq - 1, 0)
+        else
+          presented_seq || tail_seq
+        end
 
       # Establish the workspace's Router read baseline before the Router emits
       # its visible Home reply so desktop-only workspaces do not initialize
       # `read_seq` past the reminder on a later badge poll. Skip initializing an
-      # empty baseline if the Router already posted its reply before `notify`.
-      if is_integer(RouterNotifications.read_seq(workspace_id)) or
-           not visible_reply_already_posted?(
-             group_id,
-             home_id,
-             presented_seq,
-             workspace["router_agent_id"],
-             key
-           ) do
+      # empty baseline if the reminder is already posted (direct_home or an
+      # out-of-order Router reply before `notify`).
+      if not direct_home? and
+           (is_integer(RouterNotifications.read_seq(workspace_id)) or
+              not visible_reply_already_posted?(
+                group_id,
+                home_id,
+                presented_seq,
+                workspace["router_agent_id"],
+                key
+              )) do
         _ = safe_reconcile(workspace)
       end
 
@@ -99,24 +121,30 @@ defmodule CommaWeb.ProactiveUnreadFallback do
         "owner_user_id" => owner_id,
         "key" => key,
         "generation" => generation,
-        "notify_request_id" => request_id,
+        "notify_request_id" => dedup_request_id,
         "after_seq" => after_seq
       }
 
-      job =
-        new(job_args,
-          schedule_in: delay,
+      job_opts =
+        [
           unique: [
             period: @unique_period_seconds,
             fields: [:worker, :args],
             keys: [:workspace_id, :key, :generation, :notify_request_id],
             states: [:available, :scheduled, :executing, :retryable, :completed]
           ]
-        )
+        ]
+        |> then(fn list ->
+          if is_integer(delay) and delay > 0,
+            do: Keyword.put(list, :schedule_in, delay),
+            else: list
+        end)
+
+      job = new(job_args, job_opts)
 
       case Oban.insert(Comma.Oban, job) do
         {:ok, inserted} -> {:ok, inserted}
-        {:error, _reason} -> :skipped
+        {:error, reason} -> {:error, reason}
       end
     else
       _ -> :skipped
@@ -127,14 +155,14 @@ defmodule CommaWeb.ProactiveUnreadFallback do
         "proactive_unread_fallback maybe_enqueue failed key=#{inspect(key)} reason=#{Exception.message(e)}"
       )
 
-      :skipped
+      {:error, {:exception, Exception.message(e)}}
   catch
     kind, reason ->
       Logger.warning(
         "proactive_unread_fallback maybe_enqueue caught key=#{inspect(key)} kind=#{inspect(kind)} reason=#{inspect(reason, limit: 3)}"
       )
 
-      :skipped
+      {:error, {kind, reason}}
   end
 
   def maybe_enqueue(_workspace, _owner_id, _home_id, _key, _entry, _request_id, _opts),
@@ -178,16 +206,28 @@ defmodule CommaWeb.ProactiveUnreadFallback do
          %{} = entry <- MailInteraction.entries(conversation)[key],
          true <- entry["owner_id"] == owner_id and entry["generation"] == generation,
          true <- eligible?(entry),
-         {:ok, messages} <- list_messages_after(group_id, home_id, after_seq),
+         direct_home? = direct_home_entry?(entry),
+         effective_after_seq =
+           effective_direct_after_seq(direct_home?, entry, after_seq),
+         {:ok, messages} <- list_messages_after(group_id, home_id, effective_after_seq),
          {:ok, reminder_seq, text} <-
-           find_reminder_message(messages, workspace["router_agent_id"], key),
+           locate_reminder_message(
+             group_id,
+             home_id,
+             entry,
+             messages,
+             workspace["router_agent_id"],
+             key,
+             effective_after_seq
+           ),
          false <- owner_engaged_after?(messages, reminder_seq),
          false <- read_past?(workspace_id, reminder_seq),
          targets when targets != [] <-
            ready_targets(workspace, owner_id)
-           |> Enum.reject(
-             &already_sent_to_connect?(messages, &1["connect_id"], key, reminder_seq)
-           ) do
+           |> Enum.reject(fn target ->
+             not direct_home? and
+               already_sent_to_connect?(messages, target["connect_id"], key, reminder_seq)
+           end) do
       now_ms = SystemsClock.system_time(:millisecond)
 
       case ProactiveCheck.owner_quiet_hours_until_ms(
@@ -267,14 +307,73 @@ defmodule CommaWeb.ProactiveUnreadFallback do
     _, _ -> :error
   end
 
-  defp presented_seq(group_id, home_id, key, generation) do
+  defp committed_entry(group_id, home_id, key, generation) do
     with {:ok, conversation} <- Conversations.get_group_conversation_record(group_id, home_id),
-         %{"generation" => ^generation, "presented_seq" => seq}
-         when is_integer(seq) and seq > 0 <- MailInteraction.entries(conversation)[key] do
-      seq
+         %{"generation" => ^generation} = entry <- MailInteraction.entries(conversation)[key] do
+      entry
     else
       _ -> nil
     end
+  end
+
+  defp presented_seq_from(%{"presented_seq" => seq}) when is_integer(seq) and seq > 0, do: seq
+  defp presented_seq_from(_entry), do: nil
+
+  defp direct_home_entry?(%{"home_message_id" => id}) when is_binary(id) and id != "", do: true
+  defp direct_home_entry?(_entry), do: false
+
+  defp direct_home_message_seq(group_id, home_id, %{"home_message_id" => home_msg_id})
+       when is_binary(home_msg_id) and home_msg_id != "" do
+    case Conversations.get_group_conversation_message(group_id, home_id, home_msg_id) do
+      {:ok, %{"seq" => seq}} when is_integer(seq) and seq > 0 -> seq
+      _ -> nil
+    end
+  end
+
+  defp direct_home_message_seq(_group_id, _home_id, _entry), do: nil
+
+  defp effective_direct_after_seq(true, entry, after_seq) do
+    case presented_seq_from(entry) do
+      seq when is_integer(seq) and seq > 0 -> min(after_seq, seq - 1)
+      _ -> after_seq
+    end
+  end
+
+  defp effective_direct_after_seq(_direct_home?, _entry, after_seq), do: after_seq
+
+  defp locate_reminder_message(
+         group_id,
+         home_id,
+         %{"home_message_id" => home_msg_id} = entry,
+         _messages,
+         router_agent_id,
+         key,
+         after_seq
+       )
+       when is_binary(home_msg_id) and home_msg_id != "" do
+    with {:ok, msg} <-
+           Conversations.get_group_conversation_message(group_id, home_id, home_msg_id),
+         true <- visible_router_reply?(msg, router_agent_id),
+         true <- get_in(msg, ["metadata", "mail_source"]) == key,
+         true <- is_integer(msg["seq"]) and msg["seq"] > after_seq,
+         true <- is_nil(entry["presented_seq"]) or msg["seq"] == entry["presented_seq"],
+         text when is_binary(text) and text != "" <- extract_text(msg["content"]) do
+      {:ok, msg["seq"], text}
+    else
+      _ -> :not_found
+    end
+  end
+
+  defp locate_reminder_message(
+         _group_id,
+         _home_id,
+         _entry,
+         messages,
+         router_agent_id,
+         key,
+         _after_seq
+       ) do
+    find_reminder_message(messages, router_agent_id, key)
   end
 
   defp visible_reply_already_posted?(group_id, home_id, presented_seq, router_agent_id, key)
@@ -299,12 +398,14 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   end
 
   defp list_messages_after(group_id, home_id, after_seq) do
-    opts =
-      if after_seq > 0, do: [after: after_seq, limit: @page_limit], else: [limit: @page_limit]
+    opts = [after_seq: after_seq, limit: @page_limit, require_contiguous: true]
 
     case Conversations.list_group_conversation_message_page(group_id, home_id, opts) do
-      {:ok, %{"messages" => messages}} when is_list(messages) ->
+      {:ok, %{"messages" => messages, "has_newer" => false}} when is_list(messages) ->
         {:ok, Enum.filter(messages, &(is_integer(&1["seq"]) and &1["seq"] > after_seq))}
+
+      {:ok, %{"has_newer" => true}} ->
+        {:error, :window_truncated}
 
       _ ->
         {:error, :messages_unavailable}
@@ -359,7 +460,8 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   defp find_reply_after_notify(messages, router_agent_id, key) do
     Enum.reduce_while(messages, :not_found, fn msg, :not_found ->
       cond do
-        different_mail_present?(msg, key) or owner_message?(msg) ->
+        different_mail_present?(msg, key) or different_direct_home?(msg, key) or
+            owner_message?(msg) ->
           {:halt, :not_found}
 
         visible_router_reply?(msg, router_agent_id) ->
@@ -375,16 +477,16 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   end
 
   # Out-of-order reply before `mail.notify(key)` can only be attributed when no
-  # other matter's `mail.present`/`mail.notify` or human turn landed between
-  # `mail.present(key)` and `mail.notify(key)`; scan backward for the reply
-  # closest to `notify(key)`.
+  # other matter's `mail.present`/`mail.notify`, direct Home reminder, or human
+  # turn landed between `mail.present(key)` and `mail.notify(key)`; scan backward
+  # for the reply closest to `notify(key)`.
   defp find_reply_before_notify(messages, router_agent_id, key) do
     scoped = slice_after_own_present(messages, key)
 
     if Enum.any?(
          scoped,
          &(different_mail_present?(&1, key) or different_mail_notify?(&1, key) or
-             owner_message?(&1))
+             different_direct_home?(&1, key) or owner_message?(&1))
        ) do
       :not_found
     else
@@ -462,6 +564,18 @@ defmodule CommaWeb.ProactiveUnreadFallback do
 
   defp different_mail_notify?(_msg, _key), do: false
 
+  defp different_direct_home?(
+         %{
+           "actor_type" => "agent",
+           "metadata" => %{"mail_source" => source}
+         },
+         key
+       )
+       when is_binary(source) and source != "",
+       do: source != key
+
+  defp different_direct_home?(_msg, _key), do: false
+
   defp visible_router_reply?(msg, router_agent_id) do
     is_integer(msg["seq"]) and msg["seq"] > 0 and
       msg["actor_type"] == "agent" and
@@ -470,10 +584,11 @@ defmodule CommaWeb.ProactiveUnreadFallback do
       not is_map(msg["agent_input"])
   end
 
-  defp extract_text(text) when is_binary(text), do: String.trim(text)
+  defp extract_text(text) when is_binary(text), do: strip_home_notebook_footer(String.trim(text))
 
   defp extract_text(blocks) when is_list(blocks) do
     blocks
+    |> Enum.reject(&SalixIM.ConversationQuestion.fallback?/1)
     |> Enum.flat_map(fn
       %{"type" => "text", "text" => text} when is_binary(text) ->
         case String.trim(text) do
@@ -485,9 +600,34 @@ defmodule CommaWeb.ProactiveUnreadFallback do
         []
     end)
     |> Enum.join("\n\n")
+    |> strip_home_notebook_footer()
   end
 
   defp extract_text(_content), do: ""
+
+  @notebook_link_re ~r/\[Notebook\.md\]\(comma:system-file\/Comma\/Notebook\.md\)/u
+  @notebook_known_tail_re ~r/(?:(?:\r?\n\s*)+|[ \t]*)(?:其余事项见\s*\[Notebook\.md\]\(comma:system-file\/Comma\/Notebook\.md\)[。.]?|Everything else is in\s*\[Notebook\.md\]\(comma:system-file\/Comma\/Notebook\.md\)\.?)\s*\z/iu
+  @notebook_standalone_line_re ~r/(?:\r?\n\s*)+[ \t]*\[Notebook\.md\]\(comma:system-file\/Comma\/Notebook\.md\)[。.\s]*\z/u
+
+  defp strip_home_notebook_footer(text) when is_binary(text) do
+    if Regex.match?(@notebook_link_re, text) do
+      stripped =
+        cond do
+          Regex.match?(@notebook_known_tail_re, text) ->
+            Regex.replace(@notebook_known_tail_re, text, "")
+
+          Regex.match?(@notebook_standalone_line_re, text) ->
+            Regex.replace(@notebook_standalone_line_re, text, "")
+
+          true ->
+            Regex.replace(@notebook_link_re, text, "")
+        end
+
+      String.trim(stripped)
+    else
+      String.trim(text)
+    end
+  end
 
   defp read_past?(workspace_id, reminder_seq) do
     case RouterNotifications.read_seq(workspace_id) do
@@ -521,13 +661,15 @@ defmodule CommaWeb.ProactiveUnreadFallback do
           before_rem
           |> Enum.reverse()
           |> Enum.take_while(
-            &(not own_mail_notify?(&1, key) and not different_mail_present?(&1, key))
+            &(not own_mail_notify?(&1, key) and not different_mail_present?(&1, key) and
+                not different_direct_home?(&1, key))
           )
 
         right =
           Enum.take_while(
             after_rem,
-            &(not different_mail_present?(&1, key) and not different_mail_notify?(&1, key))
+            &(not different_mail_present?(&1, key) and not different_mail_notify?(&1, key) and
+                not different_direct_home?(&1, key))
           )
 
         left ++ right

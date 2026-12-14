@@ -1,8 +1,8 @@
 /* oxlint-disable jsx-a11y/prefer-tag-over-role -- The image preview must remain a canvas for PNG export. */
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
-import { Button } from "@comma/ui/components/Button";
-import { CheckIcon, CopyIcon, DownloadIcon, XIcon } from "@comma/ui/components/icons";
+import { Button, CloseButton } from "@comma/ui/components/Button";
+import { CheckIcon, CopyIcon, DownloadIcon } from "@comma/ui/components/icons";
 import { NativeSurfaceSuppressor } from "@comma/ui/components/native-surface/NativeSurfaceSuppressor";
 import { toast } from "@comma/ui/components/toast";
 import {
@@ -244,14 +244,11 @@ export function TextShareImageDialog({
                   >
                     {messages.chat_share_image_dialog_title()}
                   </h2>
-                  <Button
+                  <CloseButton
                     aria-label={messages.common_close()}
-                    className="comma-text-share-press -mr-xs shrink-0"
-                    hierarchy="tertiary-gray"
-                    iconLeading={<XIcon />}
-                    iconOnly
+                    className="comma-text-share-press -mr-xs"
                     onPress={close}
-                    size="md"
+                    size="lg"
                   />
                 </div>
               </header>

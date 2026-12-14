@@ -161,6 +161,7 @@ export interface SynchronicityNodeServiceOptions {
     | ((input: {
         chunks: AsyncIterable<Uint8Array>;
         fileName: string;
+        relativeDir?: string | undefined;
       }) => Promise<FilesSaveDownloadResult>)
     | undefined;
   /** Injectable direct-control seam for tests; production owns one gRPC client. */
@@ -636,7 +637,11 @@ export class SynchronicityNodeService implements SynchronicityProvider {
   ): Promise<FilesSaveDownloadResult> {
     const save = this.#options.saveDownload;
     if (!save) return { status: "unavailable" };
-    return save({ chunks: this.#readChunks(input), fileName: input.fileName });
+    return save({
+      chunks: this.#readChunks(input),
+      fileName: input.fileName,
+      ...(input.relativeDir ? { relativeDir: input.relativeDir } : {}),
+    });
   }
 
   async openStream(

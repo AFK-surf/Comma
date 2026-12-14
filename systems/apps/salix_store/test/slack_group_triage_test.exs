@@ -21,8 +21,6 @@ defmodule SalixStore.SlackGroupTriageTest do
     END $$;
     """)
 
-    :ok = SlackGroupTriage.enable_tenant(@tenant, %{})
-
     {:ok, _source} =
       SlackGroupTriage.upsert_source(
         %{
@@ -130,7 +128,7 @@ defmodule SalixStore.SlackGroupTriageTest do
       {:ok, :appended, _} = append(ts, 0)
     end
 
-    assert {:ok, [first]} = SlackGroupTriage.claim_due_batches("w1", 8, at(4_000))
+    assert {:ok, [first]} = SlackGroupTriage.claim_due_batches("w1", 8, at(9_000))
     assert first.target_message_id == "1795080000.000105"
 
     assert Enum.map(first.messages_json, & &1["message_id"]) ==
@@ -138,22 +136,22 @@ defmodule SalixStore.SlackGroupTriageTest do
 
     # A message of the same millisecond with a smaller ts, arriving later, is
     # older: its batch is superseded, the first is not.
-    {:ok, :appended, _} = append("1795080000.000102", 4_000)
-    assert {:ok, [late]} = SlackGroupTriage.claim_due_batches("w1", 8, at(8_000))
+    {:ok, :appended, _} = append("1795080000.000102", 9_000)
+    assert {:ok, [late]} = SlackGroupTriage.claim_due_batches("w1", 8, at(18_000))
     refute SlackGroupTriage.superseded?(first)
     assert SlackGroupTriage.superseded?(late)
 
     # And a larger one supersedes it.
-    {:ok, :appended, _} = append("1795080000.000109", 8_000)
+    {:ok, :appended, _} = append("1795080000.000109", 18_000)
     assert SlackGroupTriage.superseded?(first)
 
     # Eleven of one millisecond: the newest ten stay, the target the newest.
     for us <- [9, 1, 10, 5, 3, 11, 2, 7, 4, 8, 6] do
       {:ok, :appended, _} =
-        append("1795090000." <> String.pad_leading(Integer.to_string(us), 6, "0"), 10_000, "t11")
+        append("1795090000." <> String.pad_leading(Integer.to_string(us), 6, "0"), 20_000, "t11")
     end
 
-    assert {:ok, claimed} = SlackGroupTriage.claim_due_batches("w1", 8, at(20_000))
+    assert {:ok, claimed} = SlackGroupTriage.claim_due_batches("w1", 8, at(30_000))
     batch = Enum.find(claimed, &(&1.thread_key == "t11"))
     assert batch.target_message_id == "1795090000.000011"
 
@@ -166,10 +164,10 @@ defmodule SalixStore.SlackGroupTriageTest do
 
   test "a claim's one write is granted once; a claim that lapses after it is never sent again" do
     {:ok, :appended, _} = append("1795080000.000100", 0)
-    assert {:ok, [batch]} = SlackGroupTriage.claim_due_batches("w1", 8, at(4_000))
+    assert {:ok, [batch]} = SlackGroupTriage.claim_due_batches("w1", 8, at(9_000))
 
-    assert :ok = SlackGroupTriage.confirm_send_authority(batch, at(4_100))
-    assert :refused = SlackGroupTriage.confirm_send_authority(batch, at(4_200))
+    assert :ok = SlackGroupTriage.confirm_send_authority(batch, at(9_100))
+    assert :refused = SlackGroupTriage.confirm_send_authority(batch, at(9_200))
 
     assert %{rows: [[%NaiveDateTime{}]]} =
              Repo.query!("SELECT effect_started_at FROM slack_group_triage_batches")
@@ -183,7 +181,7 @@ defmodule SalixStore.SlackGroupTriageTest do
 
     # A lapsed claim that never started its write is claimed again.
     {:ok, :appended, _} = append("1795080001.000100", 200_000, "t2")
-    assert {:ok, [pending]} = SlackGroupTriage.claim_due_batches("w1", 8, at(204_000))
+    assert {:ok, [pending]} = SlackGroupTriage.claim_due_batches("w1", 8, at(209_000))
     assert {:ok, [again]} = SlackGroupTriage.claim_due_batches("w2", 8, at(400_000))
     assert again.id == pending.id
   end
@@ -196,7 +194,7 @@ defmodule SalixStore.SlackGroupTriageTest do
         at(0)
       )
 
-    assert {:ok, [batch]} = SlackGroupTriage.claim_due_batches("w1", 8, at(4_000))
+    assert {:ok, [batch]} = SlackGroupTriage.claim_due_batches("w1", 8, at(9_000))
     assert [%{"sender_type" => "app"} = stored] = batch.messages_json
 
     # Evaluation resolved the sender's name.
@@ -207,7 +205,7 @@ defmodule SalixStore.SlackGroupTriageTest do
         batch.id,
         "w1",
         %{state: "applied", decision_kind: "silence", messages_json: [named]},
-        at(4_100)
+        at(9_100)
       )
 
     assert %{rows: [[[%{"sender_type" => "app", "sender_name" => "GitHub"}]]]} =
@@ -216,9 +214,9 @@ defmodule SalixStore.SlackGroupTriageTest do
 
   test "an investigation's draft is a new claim with its own one write" do
     {:ok, :appended, _} = append("1795080000.000100", 0)
-    assert {:ok, [batch]} = SlackGroupTriage.claim_due_batches("w1", 8, at(4_000))
+    assert {:ok, [batch]} = SlackGroupTriage.claim_due_batches("w1", 8, at(9_000))
     # The delegation is granted, then the batch records its Task.
-    assert :ok = SlackGroupTriage.confirm_send_authority(batch, at(4_100))
+    assert :ok = SlackGroupTriage.confirm_send_authority(batch, at(9_100))
 
     :ok =
       SlackGroupTriage.complete_batch(
@@ -231,7 +229,7 @@ defmodule SalixStore.SlackGroupTriageTest do
           task_title: "Check",
           task_conversation_id: "cnv1_task"
         },
-        at(4_200)
+        at(9_200)
       )
 
     assert {:ok, [%{id: id}]} = SlackGroupTriage.take_investigations(8, at(40_000))
@@ -255,29 +253,5 @@ defmodule SalixStore.SlackGroupTriageTest do
 
     assert %{rows: [["failed", "effect_unknown"]]} =
              Repo.query!("SELECT state, error_code FROM slack_group_triage_batches")
-  end
-
-  test "the rollout is one fact: read three ways, and taking a tenant off ends its batches" do
-    assert {:ok, true} = SlackGroupTriage.rollout_status(@tenant)
-    assert {:ok, false} = SlackGroupTriage.rollout_status("tnt_other")
-
-    {:ok, :appended, _} = append("1795080000.000100", 0)
-    {:ok, :appended, _} = append("1795080001.000100", 0, "t2")
-    assert {:ok, [claimed, _other]} = SlackGroupTriage.claim_due_batches("w1", 8, at(4_000))
-
-    :ok = SlackGroupTriage.disable_tenant(@tenant, at(4_100))
-    assert {:ok, false} = SlackGroupTriage.rollout_status(@tenant)
-    assert :refused = SlackGroupTriage.confirm_send_authority(claimed, at(4_200))
-
-    assert Repo.query!("SELECT DISTINCT state, reason_code FROM slack_group_triage_batches").rows ==
-             [["stale", "rollout_disabled"]]
-
-    # No row stands for every tenant: `*` is refused and changes nobody.
-    :ok = SlackGroupTriage.enable_tenant(@tenant, %{})
-    assert {:error, :invalid_tenant} = SlackGroupTriage.enable_tenant("*", %{})
-    assert {:error, :invalid_tenant} = SlackGroupTriage.disable_tenant("*")
-    assert {:ok, false} = SlackGroupTriage.rollout_status("tnt_other")
-    assert {:ok, true} = SlackGroupTriage.rollout_status(@tenant)
-    assert Repo.query!("SELECT tenant_id FROM slack_group_triage_tenants").rows == [[@tenant]]
   end
 end

@@ -740,9 +740,21 @@ export function DriveRoute() {
   const downloadSelected = useCallback(() => {
     if (selectedFiles.length === 0) return;
     openTransfers();
-    void downloadDriveFiles(selectedFiles, transferDeps);
+    const baseFolderPath = folderPath.join("/");
+    const rootFolderName = folderPath[folderPath.length - 1] ?? selectedSpace?.name;
+    void downloadDriveFiles(selectedFiles, transferDeps, {
+      baseFolderPath: baseFolderPath || undefined,
+      rootFolderName,
+    });
     clearSelection();
-  }, [clearSelection, openTransfers, selectedFiles, transferDeps]);
+  }, [
+    clearSelection,
+    folderPath,
+    openTransfers,
+    selectedFiles,
+    selectedSpace?.name,
+    transferDeps,
+  ]);
 
   // Mixed selections pin: the action only unpins once every file is already
   // pinned, so the label always names what the press will do.

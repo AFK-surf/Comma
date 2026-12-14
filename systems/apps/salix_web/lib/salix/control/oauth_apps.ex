@@ -113,6 +113,108 @@ defmodule Salix.Control.OAuthApps do
     _exception -> {:error, :unavailable}
   end
 
+  @doc """
+  Live permission health check for the tenant's own Feishu or Lark OAuth app
+  (never falls back to the deployment default app).
+
+  Calls `/open-apis/application/v6/scopes` via `AppScopes.fetch_app_scopes/3`
+  and evaluates missing scopes against `ScopeCatalog.diagnose_app_scopes/3`.
+  Never exposes `client_secret` in any return value or error string.
+  """
+  @spec health_check(String.t(), String.t(), keyword()) ::
+          {:ok, map()} | {:error, {:bad_request, String.t()} | :unavailable}
+  def health_check(tenant_id, provider, opts \\ [])
+
+  def health_check(tenant_id, provider, opts)
+      when is_binary(tenant_id) and provider in ["feishu", "lark"] and is_list(opts) do
+    case get_own(tenant_id, provider) do
+      {:error, :not_configured} ->
+        {:ok,
+         %{
+           "provider" => provider,
+           "configured" => false,
+           "probe_status" => "not_configured",
+           "client_id" => nil,
+           "all_ok" => false,
+           "capabilities" => [],
+           "directory_lookup" => nil,
+           "missing_batch_import_json" => nil
+         }}
+
+      {:error, :unavailable} ->
+        {:error, :unavailable}
+
+      {:ok, app} ->
+        refresh? = Keyword.get(opts, :refresh, false) == true
+
+        case SalixStore.OAuth.LarkSuite.AppScopes.fetch_app_scopes(provider, app,
+               refresh: refresh?
+             ) do
+          {:ok, %{user: user_scopes, tenant: tenant_scopes}} ->
+            diag =
+              SalixStore.OAuth.LarkSuite.ScopeCatalog.diagnose_app_scopes(
+                user_scopes,
+                tenant_scopes,
+                disabled_capabilities: Keyword.get(opts, :disabled_capabilities, []),
+                require_directory_email_match:
+                  Keyword.get(opts, :require_directory_email_match, false)
+              )
+
+            {:ok,
+             %{
+               "provider" => provider,
+               "configured" => true,
+               "probe_status" => "ok",
+               "client_id" => app["client_id"],
+               "all_ok" => diag.all_ok,
+               "capabilities" =>
+                 Enum.map(diag.capabilities, fn cap ->
+                   %{
+                     "id" => cap.id,
+                     "enabled" => cap.enabled,
+                     "status" => cap.status,
+                     "granted_count" => cap.granted_count,
+                     "required_count" => cap.required_count,
+                     "missing_scopes" => cap.missing_scopes
+                   }
+                 end),
+               "directory_lookup" => %{
+                 "scope" => diag.directory_lookup.scope,
+                 "granted" => diag.directory_lookup.granted,
+                 "required_by_policy" => diag.directory_lookup.required_by_policy
+               },
+               "missing_batch_import_json" => diag.missing_batch_import_json
+             }}
+
+          {:error, reason} ->
+            {:ok,
+             %{
+               "provider" => provider,
+               "configured" => true,
+               "probe_status" => "error",
+               "error_code" => safe_health_error_code(reason),
+               "client_id" => app["client_id"],
+               "all_ok" => false,
+               "capabilities" => [],
+               "directory_lookup" => nil,
+               "missing_batch_import_json" => nil
+             }}
+        end
+    end
+  end
+
+  def health_check(_tenant_id, _provider, _opts),
+    do: {:error, {:bad_request, "provider must be feishu or lark"}}
+
+  defp safe_health_error_code({:tenant_token_failed, _status, _code}), do: "tenant_token_failed"
+  defp safe_health_error_code({:tenant_token_http, _status}), do: "tenant_token_http_error"
+  defp safe_health_error_code({:tenant_token_request, _reason}), do: "tenant_token_request_failed"
+  defp safe_health_error_code({:app_scopes_failed, _status, _code}), do: "app_scopes_failed"
+  defp safe_health_error_code({:app_scopes_http, _status}), do: "app_scopes_http_error"
+  defp safe_health_error_code({:app_scopes_request, _reason}), do: "app_scopes_request_failed"
+  defp safe_health_error_code(:missing_credentials), do: "missing_credentials"
+  defp safe_health_error_code(_other), do: "probe_failed"
+
   defp get_default_or_local_mock(provider) do
     case get_default(provider) do
       {:error, :not_configured} -> SalixWeb.LocalOAuthMock.mock_credentials(provider)
@@ -144,7 +246,21 @@ defmodule Salix.Control.OAuthApps do
     _exception -> {:error, :unavailable}
   end
 
-  def put(tenant_id, provider, attrs), do: upsert_app(tenant_id, provider, attrs)
+  def put(tenant_id, provider, attrs) do
+    case upsert_app(tenant_id, provider, attrs) do
+      {:ok, saved} = ok ->
+        normalized_provider = provider |> to_string() |> String.trim() |> String.downcase()
+
+        if normalized_provider in ~w(feishu lark) and is_binary(saved["client_id"]) do
+          SalixStore.OAuth.LarkSuite.AppScopes.invalidate(normalized_provider, saved["client_id"])
+        end
+
+        ok
+
+      other ->
+        other
+    end
+  end
 
   @doc """
   Defines the Workspace's own provider `custom.<key>`: its client and standard

@@ -1,0 +1,77 @@
+// Drive's Download all kept as one folder in Downloads (downloads.ts `allocateDownloadDirectory`, `relativeDir`; #7603)
+// on the real file system: a folder of its own each time (` (1)` where the name is taken by a folder, a file or a
+// link), each file under its folders (never through a link, never up out of it), a name taken numbered.
+
+fn dft_dir(w : World) -> String {
+  let dir = "/tmp/comma-dft-" + os_random_hex(8)
+  let _ = fs_mkdir_p(w, dir)
+  dir
+}
+
+test "P-51 folder: made fresh each time, numbered past a folder, a file or a link of its name" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dl = dft_dir(w)
+  debug_assert(drive_folder_make(w, dl, "Family", "/") == Some(dl + "/Family"), "its name")
+  debug_assert(drive_folder_make(w, dl, "Family", "/") == Some(dl + "/Family (1)"), "a folder of its name there: (1)")
+  let _ = fs_write(w, dl + "/Notes", "x")
+  debug_assert(drive_folder_make(w, dl, "Notes", "/") == Some(dl + "/Notes (1)"), "a file of its name there")
+  let _ = fs_symlink(w, "/tmp", dl + "/Linked")
+  debug_assert(drive_folder_make(w, dl, "Linked", "/") == Some(dl + "/Linked (1)"), "a link of its name is never used")
+  debug_assert(drive_folder_make(w, "", "Family", "/") is None && drive_folder_make(w, dl, "", "/") is None, "nowhere, no name: none")
+  let _ = fs_remove(w, dl + "/Linked")
+}
+
+test "P-51 folder: each file under its folders, made as needed; a name taken numbered; never through a link or up out of it" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dl = dft_dir(w)
+  let root = match drive_folder_make(w, dl, "Family", "/") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "made")
+      return
+    }
+  }
+  let data = "hello".to_bytes().to_imm()
+  debug_assert(drive_folder_keep(w, root, ["sub", "deep"], "a.txt", data, 1, "/") == Some(root + "/sub/deep/a.txt"), "under its folders")
+  debug_assert(fs_read(w, root + "/sub/deep/a.txt") == Ok("hello"), "written whole")
+  debug_assert(drive_folder_keep(w, root, ["sub", "deep"], "a.txt", "again".to_bytes().to_imm(), 2, "/") == Some(root + "/sub/deep/a (1).txt"), "a name taken: (1)")
+  debug_assert(drive_folder_keep(w, root, [], "top.md", data, 3, "/") == Some(root + "/top.md"), "at the folder's top")
+  debug_assert(!fs_exists(w, root + "/sub/deep/a.txt.1.part") && !fs_exists(w, root + "/top.md.3.part"), "nothing left beside them")
+  debug_assert(drive_folder_keep(w, root, [".."], "x.txt", data, 4, "/") is None && !fs_exists(w, dl + "/x.txt"), "never up out of it")
+  let _ = fs_symlink(w, dl, root + "/out")
+  debug_assert(drive_folder_keep(w, root, ["out"], "y.txt", data, 5, "/") is None && !fs_exists(w, dl + "/y.txt"), "never through a link")
+  let _ = fs_write(w, root + "/plain", "x")
+  debug_assert(drive_folder_keep(w, root, ["plain"], "z.txt", data, 6, "/") is None, "never under a file")
+  let _ = fs_remove(w, root + "/out")
+}
+
+test "P-51 folder: the worker makes one folder per download, its files all in it, said with the folder's path" (w : World) {
+  if desktop_os() == DesktopOs::Windows {
+    return
+  }
+  let dl = dft_dir(w)
+  let roots : Map[Int, String] = Map::new()
+  let order : Array[Int] = []
+  let said : Array[DriveFolderEv] = []
+  let step = fn(cmd : DriveFolderCmd) { drive_folder_step(w, cmd, fn(ev : DriveFolderEv) { said.push(ev) }, roots, order, dir=fn() { dl }) }
+  let data = "x".to_bytes().to_imm()
+  step(DriveFolderCmd::Keep(1, 7, "Family", ImmArray::from_array([]), "a.png", data))
+  step(DriveFolderCmd::Keep(2, 7, "Family", ImmArray::from_array(["sub"]), "b.png", data))
+  step(DriveFolderCmd::Keep(3, 8, "Family", ImmArray::from_array([]), "a.png", data))
+  let kept = fn(i : Int) -> (String, String) {
+    match said[i] {
+      DriveFolderEv::KeptIn(_, path, root) => (path, root)
+      DriveFolderEv::NotKept(_) => ("", "")
+    }
+  }
+  debug_assert(said.length() == 3, "each said")
+  debug_assert(kept(0) == (dl + "/Family/a.png", dl + "/Family") && kept(1) == (dl + "/Family/sub/b.png", dl + "/Family"), "one download, one folder")
+  debug_assert(kept(2) == (dl + "/Family (1)/a.png", dl + "/Family (1)"), "the next download a folder of its own")
+  let none : Array[DriveFolderEv] = []
+  drive_folder_step(w, DriveFolderCmd::Keep(9, 9, "X", ImmArray::from_array([]), "a.png", data), fn(ev : DriveFolderEv) { none.push(ev) }, roots, order, dir=fn() { "" })
+  debug_assert(none.length() == 1 && none[0] is DriveFolderEv::NotKept(9), "no Downloads: not kept")
+}

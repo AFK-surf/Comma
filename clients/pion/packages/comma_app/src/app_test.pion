@@ -24,7 +24,8 @@ fn page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0
 fn drawn_words(t : ui::Tester) -> Array[String] {
   let out : Array[String] = []
   for d in t.drawn() {
-    if d.words != "" && d.alpha > 0.5 {
+    // (half shown counts: an unavailable menu row is drawn at `opacity-50`)
+    if d.words != "" && d.alpha >= 0.499 {
       out.push(d.words)
     }
   }

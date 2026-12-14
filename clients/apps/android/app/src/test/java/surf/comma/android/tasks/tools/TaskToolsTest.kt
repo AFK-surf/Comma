@@ -13,6 +13,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -445,6 +446,188 @@ class TaskToolsTest {
         core.answer = { _, _ -> JSONObject().put("conversationId", "task_on_laptop") }
         assertEquals("task_on_laptop", form.start())
         assertEquals("dev_laptop", core.named("chat.startTask").single().getJSONObject("computer").getString("deviceId"))
+    }
+
+    @Test
+    fun personalWorkspaceAutoPickedLocalStationWithoutProfilesFallsBackToCloudWithoutPersisting() = runBlocking {
+        // 1. Single online station with no profiles falls back to SALIX without writing choiceStore.
+        val core1 = Core()
+        val store1 = NewTaskChoiceStore.memory()
+        val form1 = form(core1, choiceStore = store1)
+        form1.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1")
+            .put("stations", JSONArray().put(JSONObject().put("id", "st_empty").put("name", "MacBook").put("link", JSONObject().put("state", "online"))))))
+        assertEquals("st_empty", form1.environmentId)
+        core1.answer = { name, _ -> if (name == "stations.profiles") JSONArray() else null }
+        form1.loadEnvironment()
+        assertEquals(NewTaskForm.SALIX, form1.environmentId)
+        assertNull(store1.read("wsp_1")?.machine)
+
+        // 2. Two online stations: skips empty first station and picks second station with profiles.
+        val core2 = Core()
+        val store2 = NewTaskChoiceStore.memory()
+        val form2 = form(core2, choiceStore = store2)
+        form2.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1")
+            .put("stations", JSONArray()
+                .put(JSONObject().put("id", "st_empty").put("name", "MacBook").put("link", JSONObject().put("state", "online")))
+                .put(JSONObject().put("id", "st_ready").put("name", "Studio").put("link", JSONObject().put("state", "online"))))))
+        core2.answer = { name, params ->
+            if (name == "stations.profiles" && params.optString("station") == "st_ready") {
+                JSONArray().put(JSONObject().put("id", "p1").put("name", "Claude").put("runtimes", JSONArray().put("claude")))
+            } else JSONArray()
+        }
+        form2.loadEnvironment()
+        assertEquals("st_ready", form2.environmentId)
+        assertEquals("st_ready", form2.profilesStation)
+        assertTrue(form2.profilesLoaded)
+        assertEquals(1, form2.runs.size)
+        assertEquals(listOf("st_empty", "st_ready"), core2.named("stations.profiles").map { it.getString("station") })
+        assertNull(store2.read("wsp_1")?.machine)
+
+        // 2b. Delayed probe: A empty -> B in flight -> user manually picks C -> B's late response does not overwrite C.
+        val coreDelay = Core()
+        val formDelay = form(coreDelay, choiceStore = NewTaskChoiceStore.memory())
+        formDelay.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1")
+            .put("stations", JSONArray()
+                .put(JSONObject().put("id", "st_a").put("name", "A").put("link", JSONObject().put("state", "online")))
+                .put(JSONObject().put("id", "st_b").put("name", "B").put("link", JSONObject().put("state", "online")))
+                .put(JSONObject().put("id", "st_c").put("name", "C").put("link", JSONObject().put("state", "online"))))))
+        val bStarted = CompletableDeferred<Unit>()
+        val releaseB = CompletableDeferred<Unit>()
+        coreDelay.answer = { name, params ->
+            if (name == "stations.profiles") {
+                when (params.optString("station")) {
+                    "st_a" -> JSONArray()
+                    "st_b" -> {
+                        bStarted.complete(Unit)
+                        releaseB.await()
+                        JSONArray().put(JSONObject().put("id", "pb").put("name", "Claude").put("runtimes", JSONArray().put("claude")))
+                    }
+                    else -> JSONArray().put(JSONObject().put("id", "pc").put("name", "Codex").put("runtimes", JSONArray().put("codex")))
+                }
+            } else null
+        }
+        val probe = launch(Dispatchers.Unconfined) { formDelay.loadEnvironment() }
+        try {
+            assertTrue(bStarted.isCompleted)
+            formDelay.chooseEnvironment("st_c")
+            releaseB.complete(Unit)
+            probe.join()
+        } finally {
+            releaseB.complete(Unit)
+            probe.cancel()
+        }
+        assertEquals("st_c", formDelay.environmentId)
+        assertEquals(listOf("st_a", "st_b"), coreDelay.named("stations.profiles").map { it.getString("station") })
+
+        // 2c. Clicking A while A is in flight settles A's result without hanging or auto-falling back to Cloud.
+        val coreSameA = Core()
+        val formSameA = form(coreSameA, choiceStore = NewTaskChoiceStore.memory())
+        formSameA.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1")
+            .put("stations", JSONArray().put(JSONObject().put("id", "st_a").put("name", "A").put("link", JSONObject().put("state", "online"))))))
+        val aStarted = CompletableDeferred<Unit>()
+        val releaseA = CompletableDeferred<Unit>()
+        coreSameA.answer = { name, _ ->
+            if (name == "stations.profiles") {
+                aStarted.complete(Unit)
+                releaseA.await()
+                JSONArray()
+            } else null
+        }
+        val probeA = launch(Dispatchers.Unconfined) { formSameA.loadEnvironment() }
+        try {
+            assertTrue(aStarted.isCompleted)
+            formSameA.chooseEnvironment("st_a")
+            releaseA.complete(Unit)
+            probeA.join()
+        } finally {
+            releaseA.complete(Unit)
+            probeA.cancel()
+        }
+        assertEquals("st_a", formSameA.environmentId)
+        assertEquals("st_a", formSameA.profilesStation)
+        assertTrue(formSameA.profilesLoaded)
+        assertTrue(formSameA.runs.isEmpty())
+
+        // 2d. Clicking A after A returned empty while B is in flight immediately settles A's empty state and discards B.
+        val coreSameDuringB = Core()
+        val formSameDuringB = form(coreSameDuringB, choiceStore = NewTaskChoiceStore.memory())
+        formSameDuringB.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1")
+            .put("stations", JSONArray()
+                .put(JSONObject().put("id", "st_a").put("name", "A").put("link", JSONObject().put("state", "online")))
+                .put(JSONObject().put("id", "st_b").put("name", "B").put("link", JSONObject().put("state", "online"))))))
+        val b2Started = CompletableDeferred<Unit>()
+        val releaseB2 = CompletableDeferred<Unit>()
+        coreSameDuringB.answer = { name, params ->
+            if (name == "stations.profiles") {
+                if (params.optString("station") == "st_a") JSONArray()
+                else {
+                    b2Started.complete(Unit)
+                    releaseB2.await()
+                    JSONArray().put(JSONObject().put("id", "pb").put("name", "Claude").put("runtimes", JSONArray().put("claude")))
+                }
+            } else null
+        }
+        val probeB2 = launch(Dispatchers.Unconfined) { formSameDuringB.loadEnvironment() }
+        try {
+            assertTrue(b2Started.isCompleted)
+            formSameDuringB.chooseEnvironment("st_a")
+            assertEquals("st_a", formSameDuringB.environmentId)
+            assertEquals("st_a", formSameDuringB.profilesStation)
+            assertTrue(formSameDuringB.profilesLoaded)
+            releaseB2.complete(Unit)
+            probeB2.join()
+        } finally {
+            releaseB2.complete(Unit)
+            probeB2.cancel()
+        }
+        assertEquals("st_a", formSameDuringB.environmentId)
+        assertEquals("st_a", formSameDuringB.profilesStation)
+        assertTrue(formSameDuringB.runs.isEmpty())
+
+        // 2e. A empty, B throws: sets profilesStation == "st_b" and profilesLoaded == true so sheet does not re-fetch B.
+        val coreErrB = Core()
+        val formErrB = form(coreErrB, choiceStore = NewTaskChoiceStore.memory())
+        formErrB.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1")
+            .put("stations", JSONArray()
+                .put(JSONObject().put("id", "st_a").put("name", "A").put("link", JSONObject().put("state", "online")))
+                .put(JSONObject().put("id", "st_b").put("name", "B").put("link", JSONObject().put("state", "online"))))))
+        coreErrB.answer = { name, params ->
+            if (name == "stations.profiles") {
+                if (params.optString("station") == "st_a") JSONArray()
+                else throw CoreError("unreachable", "B offline")
+            } else null
+        }
+        formErrB.loadEnvironment()
+        assertEquals("st_b", formErrB.environmentId)
+        assertEquals("st_b", formErrB.profilesStation)
+        assertTrue(formErrB.profilesLoaded)
+        assertNotNull(formErrB.profilesError)
+
+        // 3. Manual selection of an empty station stays on that station; once it recovers with runs,
+        //    clicking it again keeps its valid runs intact (exhaustedAutoStations was cleared).
+        form1.chooseEnvironment("st_empty")
+        form1.loadEnvironment()
+        assertEquals("st_empty", form1.environmentId)
+        core1.answer = { name, _ ->
+            if (name == "stations.profiles") JSONArray().put(JSONObject().put("id", "p1").put("name", "Claude").put("runtimes", JSONArray().put("claude")))
+            else null
+        }
+        form1.loadEnvironment()
+        assertEquals(1, form1.runs.size)
+        form1.chooseEnvironment("st_empty")
+        assertEquals(1, form1.runs.size)
+        assertTrue(form1.profilesLoaded)
+
+        // 4. Remembered online station with 0 profiles is not overwritten.
+        val core4 = Core()
+        val store4 = NewTaskChoiceStore.memory()
+        store4.update("wsp_1") { it.copy(machine = "st_empty") }
+        val form4 = form(core4, choiceStore = store4)
+        form4.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1")
+            .put("stations", JSONArray().put(JSONObject().put("id", "st_empty").put("name", "MacBook").put("link", JSONObject().put("state", "online"))))))
+        core4.answer = { name, _ -> if (name == "stations.profiles") JSONArray() else null }
+        form4.loadEnvironment()
+        assertEquals("st_empty", form4.environmentId)
     }
 
     @Test

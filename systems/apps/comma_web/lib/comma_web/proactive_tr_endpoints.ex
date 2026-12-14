@@ -37,7 +37,7 @@ defmodule CommaWeb.ProactiveTrEndpoints do
         RecommendationMemberRead.within(RecommendationMemberRead.deadline(2_000), fn ->
           c = %{workspace: ws, workspace_id: id, owner_id: user["id"]}
 
-          with {:ok, scope} <- ProactiveTr.Drafts.scope(c, ProactiveTr.ports(c)) do
+          with {:ok, scope} <- ProactiveTr.Drafts.scope_for(c, ProactiveTr.ports(c), "slack") do
             CommaWeb.ProactiveAnchorRead.Provider.slack_channel(scope, req["team"], channel)
           end
         end)

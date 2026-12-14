@@ -442,4 +442,107 @@ describe("An Agent's requests in a conversation", () => {
       },
     ]);
   });
+
+  it("reads a task_create request and settles it through agentRequests.completeTaskCreate", async () => {
+    const t = setup();
+    const requests = t.watch({
+      topic: "agentRequests",
+      group: GROUP,
+      conversation: CONVERSATION,
+    });
+    await t.time.pass(100);
+    t.host.api.open(`${BASE}/events`)!.named("snapshot", {
+      data: [
+        {
+          id: "cap-task",
+          type: "task_create",
+          status: "pending",
+          outcome: null,
+          expires_at: 2_000,
+          created_at: 1_400,
+          source_message_id: "msg-1",
+          task_create: {
+            prompt: "Fix the login page",
+            title: "Fix login",
+          },
+        },
+      ],
+    });
+    await t.time.pass(100);
+    expect(requests()?.requests).toEqual([
+      {
+        id: "cap-task",
+        type: "task_create",
+        status: "pending",
+        outcome: null,
+        expiresAt: 2_000_000,
+        createdAt: 1_400_000,
+        sourceMessageId: "msg-1",
+        taskCreate: {
+          prompt: "Fix the login page",
+          title: "Fix login",
+          result: null,
+        },
+      },
+    ]);
+
+    let posted: unknown;
+    t.host.api.on("POST", `${BASE}/cap-task/task-create`, (req) => {
+      posted = req.body;
+      return json(200, {
+        id: "cap-task",
+        type: "task_create",
+        status: "completed",
+        outcome: "created",
+        expires_at: 2_000,
+        created_at: 1_400,
+        source_message_id: "msg-1",
+        task_create: {
+          prompt: "Fix the login page",
+          title: "Fix login",
+          result: {
+            kind: "task",
+            conversation_id: "cnv-task-1",
+            group_id: "grp-task-1",
+            target_label: "zanwei.guo",
+            model_label: "claude-fable-5-2",
+          },
+        },
+      });
+    });
+
+    await t.client.call("agentRequests.completeTaskCreate", {
+      group: GROUP,
+      conversation: CONVERSATION,
+      request: "cap-task",
+      kind: "task",
+      conversationId: "cnv-task-1",
+      groupId: "grp-task-1",
+      targetLabel: "zanwei.guo",
+      modelLabel: "claude-fable-5-2",
+    });
+    await t.time.pass(100);
+
+    expect(posted).toEqual({
+      kind: "task",
+      conversation_id: "cnv-task-1",
+      group_id: "grp-task-1",
+      target_label: "zanwei.guo",
+      model_label: "claude-fable-5-2",
+    });
+    expect(requests()?.requests[0]).toMatchObject({
+      id: "cap-task",
+      status: "completed",
+      outcome: "created",
+      taskCreate: {
+        result: {
+          kind: "task",
+          conversationId: "cnv-task-1",
+          groupId: "grp-task-1",
+          targetLabel: "zanwei.guo",
+          modelLabel: "claude-fable-5-2",
+        },
+      },
+    });
+  });
 });

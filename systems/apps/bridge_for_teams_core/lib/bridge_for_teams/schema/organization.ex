@@ -71,6 +71,14 @@ defmodule BridgeForTeams.Schema.Organization do
     # Turning it off clears it; turning it on again writes the new time. Only
     # `cxo_global_read_changeset/2` writes it.
     field :cxo_global_read_enabled_at, :utc_datetime_usec
+    # Member personal IM policies (`BridgeForTeams.MemberImPolicy`), both off
+    # by default: require Feishu/Lark directory email match (disabling browser
+    # OAuth fallback for phone-only directories), and force the attribution
+    # suffix on owner-sent personal IM messages. Only
+    # `member_im_policy_changeset/2` writes them.
+    field :require_directory_email_match, :boolean, default: false
+    field :personal_im_attribution_suffix, :boolean, default: false
+    field :disabled_personal_im_capabilities, {:array, :string}, default: []
 
     has_many :memberships, BridgeForTeams.Schema.OrgMembership, foreign_key: :org_id
     has_many :projects, BridgeForTeams.Schema.Project, foreign_key: :org_id
@@ -136,6 +144,18 @@ defmodule BridgeForTeams.Schema.Organization do
   @spec cxo_global_read_changeset(t(), DateTime.t() | nil) :: Ecto.Changeset.t()
   def cxo_global_read_changeset(org, enabled_at),
     do: change(org, cxo_global_read_enabled_at: enabled_at)
+
+  @doc "Changeset for the member personal IM policy switches (owner or admin, audited by the caller)."
+  @spec member_im_policy_changeset(t(), map()) :: Ecto.Changeset.t()
+  def member_im_policy_changeset(org, attrs) do
+    org
+    |> cast(attrs, [
+      :require_directory_email_match,
+      :personal_im_attribution_suffix,
+      :disabled_personal_im_capabilities
+    ])
+    |> validate_required([:require_directory_email_match, :personal_im_attribution_suffix])
+  end
 
   defp reject_identity_update(%Ecto.Changeset{data: %{id: nil}} = changeset, _attrs, _field),
     do: changeset

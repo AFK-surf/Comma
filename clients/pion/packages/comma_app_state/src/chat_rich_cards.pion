@@ -136,6 +136,8 @@ pub struct RichCardState {
   publishing_apps : Array[String]
   credit_warning : signals::Signal[Option[CreditWarningState]]
   mut credit_toast_key : String
+  // The workspace whose briefing was last said to want credits ("" none).
+  mut briefing_credit_ws : String
 }
 
 pub fn RichCardState::new() -> RichCardState {
@@ -149,6 +151,7 @@ pub fn RichCardState::new() -> RichCardState {
     publishing_apps: [],
     credit_warning: signals::signal(None),
     credit_toast_key: "",
+    briefing_credit_ws: "",
   }
 }
 

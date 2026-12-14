@@ -18,7 +18,7 @@ fn dpg_drawn_has(t : ui::Tester, needle : String) -> Bool {
 }
 
 fn dpg_file(id : String, name : String, kind~ : comma_app_state::FileKind = comma_app_state::FileKind::KindOther, size~ : Int64 = 2048L, body~ : String = "") -> comma_app_state::DriveFile {
-  comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind, body }
+  comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind, body, mime: "" }
 }
 
 fn dpg_reader(bytes : Map[String, Bytes]) -> Unit {

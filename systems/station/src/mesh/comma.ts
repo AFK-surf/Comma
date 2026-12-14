@@ -222,6 +222,7 @@ async function answer(m: Pick<Members, "admin" | "up">, admitted: Admitted, meth
     viewer: admitted.viewer,
     lang: langOfCore(headers),
     host,
+    runnableProfiles: true,
   });
   const replyHeaders: Headers = Object.entries(response.headers).map(([k, v]) => [k, String(v)]);
   if (Buffer.isBuffer(response.body)) return { status: response.status, headers: replyHeaders, body: response.body };

@@ -94,14 +94,13 @@ private def originText (value : Term) (key : String) : KernelM Term := do
   | _ => return b ""
 
 /-- An origin whose sender is a person waiting for an answer: a provider user or
-a Comma user, outside a Triage delegation. Bots, apps, schedules, Loops and
-agents ask nothing of the activation that a reply must settle. -/
+a Comma user. Bots, apps, schedules, Loops and agents ask nothing of the
+activation that a reply must settle. -/
 def personOrigin (origin : Term) : KernelM Bool := do
   if !origin.isMap then return false
   let actor ← originText origin "source_actor_type"
   if !(actor == b "provider_user" || actor == b "user") then return false
-  if (← originText origin "provider") == b "" then return false
-  return obligationValue origin "triage_delegation" == nil
+  return (← originText origin "provider") != b ""
 
 private def firstText (context : Term) : List String → KernelM Term
   | [] => pure (b "")

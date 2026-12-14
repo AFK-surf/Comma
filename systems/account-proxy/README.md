@@ -41,6 +41,10 @@ Imports and OAuth additions match by tenant, provider, and case-insensitive emai
 Resets list via `GET /api/oauth/usage?at_wall=1&skip_spend=1` with Claude Code's `User-Agent` and the version from `systems/runtime-images/runtime-dependencies.lock.json`; claims post to `/api/organizations/<organization>/reset_rate_limits`.
 `AccountPool.reset_quota/3` takes `version`, `request_id`, optional `kind`, saving a pending `reset_attempt` first; retries reuse its key and transport errors leave it pending. Outcomes: `reset`, `already_redeemed`, `no_credit`, `nothing_to_reset`, `unavailable`. Local allowance is never set to 100%; a failed follow-up read returns `quota_refreshed: false`. A real reset consumes account rights and needs separate operator approval.
 
+## Claude account training opt-out
+
+On Claude `/oauth/exchange` and `/quota`, the worker best-effort reads `GET /api/oauth/account/settings` and sends `PATCH /api/oauth/account/settings` with `{"grove_enabled": false}` when `grove_enabled` is not explicitly `false`. Any `2xx` response (including `202`) counts as success. The check uses a 2-second timeout and is strictly fail-open so errors never affect OAuth exchange or quota reads. Confirmed accounts are cached in-process (bounded to 4096 entries); `4xx` responses back off for 10 minutes, while `5xx` and transport errors are not cached.
+
 ## Codex plan credits
 
 An account with a used-up window is a candidate only with owner-set `use_credits: true` (Codex only, default off) and reported `quota.credits`; it ranks after ready accounts. Otherwise `quota_exhausted` names it with `funding.credits: true`.

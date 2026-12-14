@@ -262,7 +262,7 @@ defmodule CommaWeb.CmftContextBundle do
 
     role_part =
       if role == "worker" do
-        "\nYou are a Worker. This session is one Task of yours. Report the Task's result with the Task tools you were told to use (for Triage, `im_api.internal.triage.complete`); do not post to channels the Task did not name."
+        "\nYou are a Worker. This session is one Task of yours. Report the Task's result with the Task tools you were told to use; do not post to channels the Task did not name."
       else
         "\nYou are the Swarm's Router. This single session receives inputs across the Swarm."
       end

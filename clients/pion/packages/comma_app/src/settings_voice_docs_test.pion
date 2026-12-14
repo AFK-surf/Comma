@@ -1,0 +1,130 @@
+// Settings › Voice and Settings › Shared tasks as a person meets them: Voice says the Router by its own name ("Comma"
+// while it has none) and offers Preview where this computer plays samples, Play reading one, Stop while it plays, a
+// sample stopped as the page is left; Shared tasks lists the Group's document links under Documents, each stopped by
+// its own Stop sharing, and says when there are none or the read failed.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn vd_open(tab : comma_app_state::SettingsTab, can~ : Array[String] = [], name~ : String = "") -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(can))))
+  if name != "" {
+    let _ = m.dispatch(comma_app_state::AppAction::RouterNamed(name))
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    voice: Some(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, voice_kind: "preset", voice_name: "nova", voices: ["alloy", "nova"] }),
+  })))
+  m.act(comma_app_state::AppAction::OpenSettings(tab))
+  let t = page(m, reset_locale=false)
+  t.run_for(400.0)
+  (m, t, fx)
+}
+
+fn vd_fed(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f)))
+}
+
+test "Voice says the Router by its own name, Comma while it has none" {
+  let (_m, t, _fx) = vd_open(comma_app_state::SettingsTab::Voice, name="Nova")
+  debug_assert(shows(t, msg("settings_voice_calls", args=[("name", "Nova")])) && shows(t, msg("settings_voice_router_calls", args=[("name", "Nova")])), "Calls with Nova, Call Nova: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("settings_voice_calls", args=[("name", "Comma")])), "never the brand while it has a name")
+  t.dispose()
+  let (_m2, t2, _fx2) = vd_open(comma_app_state::SettingsTab::Voice)
+  debug_assert(shows(t2, msg("settings_voice_calls", args=[("name", "Comma")])), "Comma while it has none")
+  t2.dispose()
+}
+
+test "Voice: Preview where this computer plays samples; Play reads one, Stop while it plays, the page left stops it" {
+  let (_m0, t0, _fx0) = vd_open(comma_app_state::SettingsTab::Voice)
+  debug_assert(!shows(t0, msg("settings_voice_preview")), "no Preview where nothing plays samples")
+  t0.dispose()
+  let (m, t, fx) = vd_open(comma_app_state::SettingsTab::Voice, can=[comma_app_state::voice_preview_audio])
+  debug_assert(shows(t, msg("settings_voice_preview")) && shows(t, msg("settings_voice_preview_description")), "the Preview row: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("settings_voice_preview_play"))
+  t.run_for(200.0)
+  let mut asked = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoicePreview(k, n, _)) => if k == "preset" && n == "nova" { asked = true }
+      _ => ()
+    }
+  }
+  debug_assert(asked, "Play reads the chosen voice's sample")
+  vd_fed(m, comma_app_state::MoreFeed::VoiceSample(comma_app_state::VoiceSample::SamplePlaying))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_voice_preview_stop")) is Some(_), "Stop while it plays")
+  t.click(view::Role::Button, label=msg("settings_voice_preview_stop"))
+  t.run_for(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoiceSampleStop)), "Stop stops it")
+  // (the host said it ended; a sample it could not play is said under the row)
+  vd_fed(m, comma_app_state::MoreFeed::VoiceSample(comma_app_state::VoiceSample::SampleFailed))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("settings_voice_preview_failed")), "a sample this computer could not play said")
+  // (playing again, then another category: it stops)
+  vd_fed(m, comma_app_state::MoreFeed::VoiceSample(comma_app_state::VoiceSample::SamplePlaying))
+  let before = fx.length()
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let mut stopped = false
+  for i in before..<fx.length() {
+    if fx[i] == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::VoiceSampleStop) {
+      stopped = true
+    }
+  }
+  debug_assert(stopped, "the page left stops it")
+  t.dispose()
+}
+
+test "Shared tasks: Documents lists each document link, its Task and when; Stop sharing stops that one; none and a failed read said" {
+  let (m, t, fx) = vd_open(comma_app_state::SettingsTab::SharedTasks)
+  debug_assert(shows(t, msg("document_share_section")) && shows(t, msg("common_loading")), "Documents, read: \{joined(drawn_words(t))}")
+  let row = comma_app_state::SharedDocRow::{ conversation: "t-q4", file_name: "Q4 report.pdf", task: "Q4 plan", url: "https://comma.surf/d/x", shared_ms: 1719950000000L }
+  vd_fed(m, comma_app_state::MoreFeed::SharedDocs(comma_app_state::SharedDocs::{ ..comma_app_state::shared_docs_none, rows: Some([row]) }))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Q4 report.pdf"), "the document by its name: \{joined(drawn_words(t))}")
+  let about = msg("document_share_in_task", args=[("task", "Q4 plan")]) + " · " + msg("task_share_shared_on", args=[("date", comma_app_state::locale_date_time(1719950000000L, false))])
+  debug_assert(shows(t, about), "its Task and when it was shared, to the second: \{about}")
+  let stops = t.all(view::Role::Button, label=msg("task_share_stop"))
+  debug_assert(stops.length() >= 1, "Stop sharing")
+  t.click(view::Role::Button, label=msg("task_share_stop"))
+  t.run_for(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::StopSharedDoc("t-q4", "Q4 report.pdf"))), "Stop sharing stops that document's link")
+  debug_assert(shows(t, msg("task_share_stopping")), "Stopping… while it is sent")
+  vd_fed(m, comma_app_state::MoreFeed::SharedDocs(comma_app_state::SharedDocs::{ ..comma_app_state::shared_docs_none, rows: Some([]) }))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("document_share_list_empty")), "none said")
+  vd_fed(m, comma_app_state::MoreFeed::SharedDocs(comma_app_state::SharedDocs::{ ..comma_app_state::shared_docs_none, failed: true }))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("task_share_load_failed")), "a failed read said")
+  let before = fx.length()
+  t.click(view::Role::Button, label=msg("tasks_archive_retry"))
+  t.run_for(200.0)
+  let mut again = false
+  for i in before..<fx.length() {
+    if fx[i] == comma_app_state::Effect::More(comma_app_state::MoreCmd::ListSharedDocs(false)) {
+      again = true
+    }
+  }
+  debug_assert(again, "Retry reads them again")
+  t.dispose()
+}
+
+test "Archived tasks: the status as its activity says it and the moment to the second, two in one minute told apart" {
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(archived_from_words("cancelled") == msg("tasks_cancelled"), "Cancelled, never cancelled")
+  debug_assert(archived_from_words("") == msg("tasks_activity_unknown"), "unknown")
+  let a = comma_app_state::locale_date_time(1761561649000L, false)
+  let b = comma_app_state::locale_date_time(1761561623000L, false)
+  debug_assert(a != b && a.contains(":") && a.contains(", "), "\{a} / \{b}")
+  debug_assert(comma_app_state::locale_date_time(1761561649000L, true).contains("/"), "the Chinese form")
+}
+
+test "Keyboard shortcuts: Point to Ask's space bar is ␣; Quick Chat's double tap one ⌘" {
+  debug_assert(keycap_symbol("Space") == "␣" && keycap_symbol("K") == "K", "␣")
+}

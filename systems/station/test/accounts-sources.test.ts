@@ -6,7 +6,9 @@ import { request } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { after, mock, test } from "node:test";
-import { Accounts, type CheckRequest, checkConfig, Refusal } from "../src/accounts/index.ts";
+import { Accounts, type CheckRequest, checkConfig, isRuntimeInstalled, Refusal } from "../src/accounts/index.ts";
+import { overview } from "../src/api/overview.ts";
+import type { Runtime } from "../src/agents/profiles.ts";
 import { addressFile, localAdminAddress, serveLocalAdmin, tokenFile } from "../src/accounts/local-admin.ts";
 import { find as findMachineSession, roots as machineRoots } from "../src/read/machine.ts";
 import { MachineLogins } from "../src/accounts/machine.ts";
@@ -70,7 +72,7 @@ after(() => {
   syncBuiltinESMExports();
 });
 
-function accounts(data: string, o: { env: Record<string, string>; managed?: boolean; machine?: MachineLogins; clock?: Json; checkOnStart?: boolean; checked?: string[]; asked?: string[]; approval?: string; check?: (r: CheckRequest) => ProfileCheck }) {
+function accounts(data: string, o: { env: Record<string, string>; managed?: boolean; machine?: MachineLogins; clock?: Json; checkOnStart?: boolean; checked?: string[]; asked?: string[]; approval?: string; check?: (r: CheckRequest) => ProfileCheck; runtimeInstalled?: (runtime: Runtime) => boolean }) {
   const config = new ConfigFile(data);
   config.check = checkConfig;
   const fake = join(data, "fake-login");
@@ -83,6 +85,7 @@ function accounts(data: string, o: { env: Record<string, string>; managed?: bool
     managed: o.managed,
     loginCommands: { claude: exe(fake), codex: exe(fake) },
     ...(o.machine ? { machine: o.machine } : {}),
+    ...(o.runtimeInstalled ? { runtimeInstalled: o.runtimeInstalled } : {}),
     checkOnStart: o.checkOnStart ?? false,
     clock: o.clock,
     check: async (r) => (o.checked?.push(r.home), o.check?.(r) ?? { state: "ok", detail: "fake", models: [], checkedAt: 0 }),
@@ -434,11 +437,144 @@ test("enrolled station salix:device lent profiles are eligible for station-hoste
     ],
     connects: [],
   }));
-  const a = accounts(data, { env: {} });
+  const a = accounts(data, { env: {}, runtimeInstalled: () => true });
   try {
     assert.deepEqual(a.sources.eligible(a.profiles(), "claude", null, "en").map((p) => p.id), ["cloud-device"]);
     assert.deepEqual(a.sources.eligible(a.profiles(), "claude", "salix:inst-a", "en").map((p) => p.id), ["cloud-ws-a"]);
     assert.deepEqual(a.profilesView("salix:inst-a").map((p) => p.id), ["cloud-ws-a"]);
+  } finally {
+    await a.close();
+  }
+});
+
+test("profilesView filters uninstalled runtimes for salix instance hosts while keeping admin view unfiltered", async () => {
+  const data = temp("profiles-view-installed");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [
+      lentBy("lent-codex", "salix:inst-a", "codex"),
+      {
+        id: "lent-multi",
+        name: "Multi Runtime",
+        runtime: "codex",
+        credential: "api_key",
+        source: "opencode-go",
+        access: { kind: "opencode-go", key: "sk-test" },
+        home: "homes/lent-multi",
+        share: { id: "sh-lentmulti0123456789", borrowed: true, host: "salix:inst-a" },
+      },
+    ],
+    connects: [],
+  }));
+  const aClaudeOnly = accounts(data, {
+    env: {},
+    runtimeInstalled: (rt) => rt === "claude",
+  });
+  const aCodexOnly = accounts(data, {
+    env: {},
+    runtimeInstalled: (rt) => rt === "codex",
+  });
+  try {
+    assert.deepEqual(
+      aClaudeOnly.profilesView("salix:inst-a").map((p) => ({ id: p.id, runtime: p.runtime, runtimes: p.runtimes })),
+      [{ id: "lent-multi", runtime: "claude", runtimes: ["claude"] }],
+    );
+
+    assert.deepEqual(
+      aCodexOnly.profilesView("salix:inst-a").map((p) => ({ id: p.id, runtime: p.runtime, runtimes: p.runtimes })),
+      [
+        { id: "lent-codex", runtime: "codex", runtimes: ["codex"] },
+        { id: "lent-multi", runtime: "codex", runtimes: ["codex"] },
+      ],
+    );
+
+    assert.deepEqual(
+      aClaudeOnly.profilesView(null).map((p) => ({ id: p.id, runtime: p.runtime, runtimes: p.runtimes })),
+      [
+        { id: "lent-codex", runtime: "codex", runtimes: ["codex"] },
+        { id: "lent-multi", runtime: "claude", runtimes: ["claude", "codex"] },
+      ],
+    );
+  } finally {
+    await aClaudeOnly.close();
+    await aCodexOnly.close();
+  }
+});
+
+test("isRuntimeInstalled detects executables on PATH and reports missing CLIs as false", () => {
+  const data = temp("runtime-installed-path");
+  const binDir = join(data, "bin");
+  mkdirSync(binDir, { recursive: true });
+  script(join(binDir, "claude"), "echo ok");
+
+  assert.equal(isRuntimeInstalled("claude", data, { PATH: binDir }), true);
+  assert.equal(isRuntimeInstalled("codex", data, { PATH: binDir }), false);
+  assert.equal(isRuntimeInstalled("claude", data, { PATH: "" }), false);
+});
+
+test("serveComma (host=null, runnableProfiles=true) filters salix:device lent profiles and syncs overview updates with live install state", async () => {
+  const data = temp("overview-live-sync");
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [
+      lentBy("device-codex", "salix:device", "codex"),
+      lentBy("device-claude", "salix:device", "claude"),
+      lentBy("inst-codex", "salix:inst-a", "codex"),
+    ],
+    connects: [],
+  }));
+  let installedRuntimes = new Set<Runtime>(["claude"]);
+  const a = accounts(data, {
+    env: {},
+    runtimeInstalled: (rt) => installedRuntimes.has(rt),
+  });
+  const viewer = { sub: "u1", email: "u1@example.com", name: "U1", role: "owner" as const, workspace: "ws-1", device: "dev-1" };
+  const fakeDeps = {
+    store: Store.open(":memory:", null),
+    hub: { processState: () => "idle", config: () => ({ dataDir: data }) } as Json,
+    cloud: { state: null } as Json,
+    config: () => a.file.raw(),
+    accounts: a,
+    // Stale cached updates opposite to live install state (claude cached false, codex cached true).
+    updates: {
+      get: () => [
+        { id: "station", installed: true },
+        { id: "claude", installed: false },
+        { id: "codex", installed: true },
+      ],
+    } as Json,
+  };
+  try {
+    // 1. serveComma (host=null, runnableProfiles=true): filters salix:device lent profiles to installed claude
+    //    and syncs updates[].installed to live probe (claude=true, codex=false, station preserved).
+    const commaView = (await overview(fakeDeps, viewer, "en", null, true)) as Json;
+    assert.deepEqual(commaView.profiles.map((p: Json) => p.id), ["device-claude"]);
+    assert.deepEqual(commaView.updates, [
+      { id: "station", installed: true },
+      { id: "claude", installed: true },
+      { id: "codex", installed: false },
+    ]);
+
+    // 2. Newly installed codex & uninstalled claude reflected immediately despite stale updates cache.
+    installedRuntimes = new Set<Runtime>(["codex"]);
+    const commaAfterInstall = (await overview(fakeDeps, viewer, "en", null, true)) as Json;
+    assert.deepEqual(commaAfterInstall.profiles.map((p: Json) => p.id), ["device-codex"]);
+    assert.deepEqual(commaAfterInstall.updates, [
+      { id: "station", installed: true },
+      { id: "claude", installed: false },
+      { id: "codex", installed: true },
+    ]);
+
+    // 3. serveDeviceComma (host="salix:inst-a", runnableProfiles=true): isolated to inst-a and live-filtered.
+    const deviceView = (await overview(fakeDeps, viewer, "en", "salix:inst-a", true)) as Json;
+    assert.deepEqual(deviceView.profiles.map((p: Json) => p.id), ["inst-codex"]);
+
+    // 4. Standalone admin UI (host=null, runnableProfiles=false): unfiltered profiles and untouched updates.
+    const adminView = (await overview(fakeDeps, viewer, "en", null, false)) as Json;
+    assert.deepEqual(adminView.profiles.map((p: Json) => p.id), ["device-codex", "device-claude", "inst-codex"]);
+    assert.deepEqual(adminView.updates, [
+      { id: "station", installed: true },
+      { id: "claude", installed: false },
+      { id: "codex", installed: true },
+    ]);
   } finally {
     await a.close();
   }

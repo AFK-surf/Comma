@@ -454,8 +454,12 @@ test "Share: a Team Workspace's Task offers no public link as soon as the host s
 }
 
 test "Send to collaboration: New collaboration asks who it starts with; with a person picked, Send starts the Task together for this message" {
-  let m = comma_app_state::AppModel::new(tasks=[])
+  let m = comma_app_state::AppModel::new(tasks=[], threads=[("home", [comma_app_state::Message::{ id: "m-forwarded", from: "agent", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Ship notes are ready.")] }])])
   let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws_me", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws_team", name: "Acme Engineering", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ], "ws_me")))
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
   let t = page(m)
   t.set_a11y(true)
@@ -475,32 +479,45 @@ test "Send to collaboration: New collaboration asks who it starts with; with a p
     }
   }
   open_send_to(m, "m-forwarded")
+  // (no Task together yet: a new one is what there is to pick)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Targets([]))))
+  // (the Team Workspace's People as its Requests page reads them)
+  let feed = m.settings_feed.get()
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded({ ..feed, requests_pages: [("ws_team", comma_app_state::RequestsPageView::{ workspace: Some("ws_team"), people: Some(everyone) })] })))
   t.run_for(400.0)
-  // (before: New collaboration closed the dialog and opened the New task panel, the message left behind)
-  t.tap_text(msg("collab_forward_new"))
-  t.run_for(300.0)
-  debug_assert(shows(t, msg("collab_forward_new_people_label")) && shows(t, person_words(person)) && shows(t, msg("collab_forward_send")), "the dialog asks who the new Task together starts with")
+  debug_assert(shows(t, msg("collab_forward_new")) && shows(t, msg("collab_forward_new_people_label")) && shows(t, msg("collab_forward_new_pick")), "the dialog asks who the new Task together starts with: \{joined(drawn_words(t))}")
+  // (PeoplePicker, as ForwardToCollaborationDialog's NewTaskPeople: the people only in its menu, not listed inline)
+  debug_assert(!shows(t, person_words(person)), "nobody listed before the picker opens")
   t.click(view::Role::Button, label=msg("collab_forward_send"))
   t.run_for(150.0)
   let started = fn() -> Array[(String, Array[String], String)] {
     let out : Array[(String, Array[String], String)] = []
     for e in fx {
       match e {
-        comma_app_state::Effect::More(comma_app_state::MoreCmd::ForwardNew(ws, people, message, _)) => out.push((ws, people, message))
+        comma_app_state::Effect::More(comma_app_state::MoreCmd::ForwardNew(ws, people, message, _, _)) => out.push((ws, people, message))
         _ => ()
       }
     }
     out
   }
   debug_assert(started().length() == 0, "nobody picked: nothing starts")
-  t.click(view::Role::Button, label=person_words(person))
+  t.click(view::Role::Button, label=msg("people_add_people"))
+  t.run_for(300.0)
+  debug_assert(shows(t, person_words(person)), "the picker's menu lists them: \{joined(drawn_words(t))}")
+  // (the menu floats over the modal dialog in its layer, pressed where its row is drawn)
+  t.tap_text(person_words(person))
   t.run_for(150.0)
+  // (several may be picked: the menu stays open, their name said beside the faces)
+  debug_assert(shows(t, msg("people_together_with", args=[("names", person_words(person))])), "With … said: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("people_add_people"))
+  t.run_for(300.0)
   t.click(view::Role::Button, label=msg("collab_forward_send"))
   t.run_for(150.0)
-  debug_assert(started() == [("", [person.id], "m-forwarded")], "a Task together started in the workspace worked in, with the person picked, for the message")
+  debug_assert(started() == [("ws_team", [person.id], "m-forwarded")], "a Task together started in the Team Workspace, with the person picked, for the message: \{started().length()}")
   t.click(view::Role::Button, label=msg("collab_forward_send"))
   t.run_for(150.0)
   debug_assert(started().length() == 1, "one send at a time")
+  reset_chat_dialogs()
   t.dispose()
 }
 

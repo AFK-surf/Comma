@@ -85,6 +85,9 @@ defmodule SalixAgent.WorkerTaskFailureReport do
         "trusted_origin" => origin
       })
       |> SalixAgent.ToolCallProvenance.act_for(origin, source_id)
+      # The Task's message is marked as the report it is (`worker_task_failure`):
+      # a Task that goes into review by itself takes it for no result.
+      |> Map.put(:worker_task_failure, true)
 
     call = %{
       id: "worker-task-failure:#{session_id}:#{SystemsRuntime.Proc.unique_integer([:positive])}",

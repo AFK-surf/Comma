@@ -1,0 +1,1419 @@
+// Blender for Agents on this computer (the Electron app's `modules/blender` index.ts, bridge.ts and jobs.ts), on a
+// thread of its own (`blender_serve`):
+//
+// - The bridge: a loopback port each interactive Blender's `comma_bridge.py` connects to. A connection counts once its
+//   hello carries this run's token within 5 s (its frame at most 64 KiB); then each message is JSON after its 4-byte
+//   big-endian length. A Blender operation gets at most 20 s.
+// - The `blender` MCP the station reaches through `client_mcp`: `POST /v1/mcp/blender` on this app's loopback client
+//   control (named with its bearer in each connection's env). The bearer is checked as soon as a request's head is in.
+// - Render jobs: a snapshot of the scene rendered by a background Blender (`render_job.py`), each job's record in its
+//   folder (`jobs/<id>/job.json`), so a job asked about after a restart says what became of it.
+// - The switch is this computer's, for every workspace. Turning it on installs the scripts and listens first, and only
+//   then writes `enabled: true`; turns on under way share their end; turning it off answers them at once. A workspace's
+//   first `initialize` turns it on unless the person chose.
+//
+// Nothing here waits: the process list and `--version` run on a probing thread (`blender_probe`), sockets are written
+// as they take it (each reply given 30 s), workers' output is read as it comes. The render thread asks (`BlenderAsk`)
+// and is told (`BlenderSaid`): each ask of the page ends with exactly one `BlDone` of its own id, after the snapshot
+// that shows it.
+
+import "base64"
+import "comma_app_state"
+import "comma_host"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "proc"
+import "ui"
+
+/// One Blender operation's limit (`OPERATION_TIMEOUT_MS`) and a `job` wait's (`JOB_WAIT_MAX_MS`).
+pub let BLENDER_OPERATION_MS : Int64 = 20000L
+pub let BLENDER_JOB_WAIT_MS : Int64 = 20000L
+
+/// What an image may weigh after encoding (the model's own limit is 5 MB).
+pub let BLENDER_IMAGE_MAX_BYTES : Int = 4194304
+
+let BL_HELLO_MS : Int64 = 5000L
+let BL_MAX_FRAME : Int = 67108864
+// (a hello's frame, before a connection showed this run's token)
+let BL_MAX_HELLO : Int = 65536
+let BL_MAX_BODY : Int = 8388608
+let BL_MAX_HEAD : Int = 16384
+// (connections of each kind at once)
+let BL_MAX_CONNS : Int = 64
+// (the worker's last lines a failed job keeps)
+let BL_LOG_LINES : Int = 20
+
+/// What the render thread asks: a snapshot, the switch and a Blender the person picked ("" none), each with the
+/// page's ask id, Open Blender, stop.
+pub enum BlenderAsk {
+  BlRead
+  BlSwitch(Bool, Int)
+  BlStart
+  BlPicked(String, Int)
+  BlStop
+}
+
+/// What it is told: a snapshot (`blender_snapshot_json`); the end of the page's ask of that id (whether it was done),
+/// always after the snapshot that shows it; Open Blender's end (the reason it did not, "" it did; the path tried).
+pub enum BlenderSaid {
+  BlSnapshot(String)
+  BlDone(Int, Bool)
+  BlOpened(String, String)
+}
+
+/// What the probing thread is asked: the Blenders running here, or each executable's version (one a line).
+pub enum BlProbe {
+  PRunning(Int, DesktopOs)
+  PVersions(Int, String)
+}
+
+struct BlConn {
+  fd : Int
+  serial : Int
+  came : Int64
+  mut buf : String
+  mut id : String
+  mut pid : Int
+  mut version : String
+  mut binary : String
+}
+
+struct BlWait {
+  serial : Int
+  deadline : Int64
+  secs : Int64
+  done : (Result[json::Json, String]) -> Unit
+}
+
+struct BlJob {
+  id : String
+  request : String
+  instance : String
+  created : String
+  output : String
+  mut state : String
+  mut ended : String
+  mut error : String
+  mut seconds : Double
+  mut resolution : Array[Int]
+  mut log : String
+  mut child : Option[proc::Child]
+  // (stopped and not yet reaped: canceled once it is)
+  mut canceling : Bool
+  // (the worker's last lines, and the line each of its outputs is writing)
+  tail : Array[String]
+  mut out_line : String
+  mut err_line : String
+}
+
+/// The serving thread's state; made by `BlenderServe::new`, run by `blender_serve`.
+pub struct BlenderServe {
+  root : String
+  place : BlenderPlace
+  // (the package's `blender/` resources: comma_bridge.py and render_job.py)
+  scripts : String
+  token : String
+  control_fd : Int
+  control_token : String
+  emit : (BlenderSaid) -> Unit
+  mut pfd : Int
+  mut bridge_fd : Int
+  mut serial : Int
+  mut revision : Int
+  // (each turn of the switch; what a turn superseded learns it is stale)
+  mut gen : Int
+  mut stopping : Bool
+  // (how long a reply may wait for its reader)
+  mut write_ms : Int64
+  conns : Map[Int, BlConn]
+  live : Array[BlConn]
+  // (a client control request: its serial, when it came, what it sent)
+  https : Map[Int, (Int, Int64, String)]
+  // (what is still to be written to each socket, whether it closes then, and by when)
+  outbox : Map[Int, (String, Bool, Int64)]
+  waits : Map[String, BlWait]
+  jobs : Map[String, BlJob]
+  job_waits : Array[(Int, String, Int64, () -> Unit)]
+  starting : Map[String, Array[(Result[BlJob, String]) -> Unit]]
+  probes : Map[Int, (String) -> Unit]
+  mut probe_asks : Channel[BlProbe]
+  // (the turns on under way, sharing one end)
+  enabling : Array[(Bool) -> Unit]
+  // (set as stopping begins: the probing thread leaves what it runs and what is queued)
+  probe_stop : AtomicInt
+  // (how long a canceled worker is waited for here before `tick` takes it on; the sockets this service closed)
+  mut cancel_ms : Int
+  mut closed : Int
+}
+
+/// The service under `root`, the scripts' folder `scripts`, the client control's listening socket and its token.
+pub fn BlenderServe::new(root : String, place : BlenderPlace, scripts : String, control_fd : Int, control_token : String, emit : (BlenderSaid) -> Unit) -> BlenderServe {
+  BlenderServe::{
+    root, place, scripts, token: os_random_hex(32), control_fd, control_token, emit, pfd: -1, bridge_fd: -1, serial: 0, revision: 0, gen: 0,
+    stopping: false, write_ms: 30000L, conns: Map::new(), live: [], https: Map::new(), outbox: Map::new(), waits: Map::new(), jobs: Map::new(),
+    job_waits: [], starting: Map::new(), probes: Map::new(), probe_asks: Channel::new(0), enabling: [], probe_stop: AtomicInt::new(0),
+    cancel_ms: 2000, closed: 0,
+  }
+}
+
+/// A loopback port for the client control: (its socket, its port), None when none could listen.
+pub fn blender_control_listen(w : World) -> Option[(Int, Int)] {
+  let fd = tcp_listen(w, "127.0.0.1", 0)
+  if fd < 0 { None } else { Some((fd, tcp_local_port(w, fd))) }
+}
+
+/// The probing thread: the process list and `--version`, which take seconds, never hold the service's loop. Each
+/// answer is (its probe, the pids or the versions, one a line). Once `stop` is set, what is queued is left and what runs
+/// is stopped.
+pub fn blender_probe(w : World, asks : Channel[BlProbe], said : Channel[(Int, String)], stop : AtomicInt) -> Unit {
+  while stop.load() == 0 {
+    match asks.recv() {
+      Some(BlProbe::PRunning(id, os)) => { let _ = said.send((id, bl_running(w, os, stop))) }
+      Some(BlProbe::PVersions(id, paths)) => {
+        let out : Array[String] = []
+        for x in paths.split("\n") {
+          // (none started once stopping began)
+          let text = if x == "" || stop.load() != 0 { "" } else { blender_run(w, [x.to_string(), "--version"], 20000L, stop) }
+          out.push(blender_version_said(text))
+        }
+        let _ = said.send((id, out.join("\n")))
+      }
+      None => return
+    }
+  }
+}
+
+// (the process ids of the Blenders running here, one a line)
+fn bl_running(w : World, os : DesktopOs, stop : AtomicInt) -> String {
+  let win = os == DesktopOs::Windows
+  let argv = if win { ["tasklist", "/FI", "IMAGENAME eq blender.exe", "/FO", "CSV", "/NH"] } else { ["pgrep", "-x", if os == DesktopOs::MacOS { "Blender" } else { "blender" }] }
+  let text = blender_run(w, argv, 5000L, stop)
+  let out : Array[String] = []
+  for line in text.split("\n") {
+    let l = line.to_string().trim(" \r\t").to_string()
+    let cell = if win { l.split("\",\"") } else { [l] }
+    let raw = if win && cell.length() > 1 { cell[1].to_string() } else if win { "" } else { l }
+    match raw.to_int() {
+      Some(n) if n > 0 => out.push(n.to_string())
+      _ => ()
+    }
+  }
+  out.join("\n")
+}
+
+/// One message as the bridge frames it: its length (4 bytes, big-endian), then its JSON.
+pub fn blender_frame(v : json::Json) -> String {
+  let body = comma_protocol::encode(v)
+  let n = body.length()
+  let sb = StringBuilder::new()
+  for shift in [24, 16, 8, 0] { sb.write_byte(((n >> shift) & 255).to_byte()) }
+  sb.write_string(body)
+  sb.to_string()
+}
+
+/// The whole frames at the start of `buf`: (their messages, what is left); Err when one is past `max` (64 MiB; a hello's
+/// 64 KiB) or not JSON.
+pub fn blender_unframe(buf : String, max~ : Int = BL_MAX_FRAME) -> Result[(Array[json::Json], String), String] {
+  let out : Array[json::Json] = []
+  let mut at = 0
+  while buf.length() - at >= 4 {
+    let mut n = 0
+    for i in 0..<4 { n = (n << 8) | buf.code_unit_at(at + i) }
+    if n < 0 || n > max { return Err("frame too large") }
+    if buf.length() - at - 4 < n { break }
+    match json::parse(buf.slice(at + 4, at + 4 + n).to_string()) { Ok(v) => out.push(v); Err(_) => return Err("not JSON") }
+    at = at + 4 + n
+  }
+  Ok((out, buf.slice(at, buf.length()).to_string()))
+}
+
+/// A Blender's hello (`#hello`): its instance (id, pid, version, executable), None unless it is one with `token`.
+pub fn blender_hello(m : json::Json, token : String) -> Option[(String, Int, String, String)] {
+  if m.get_str("type") != Some("hello") || m.get_i64("protocol") != Some(1L) { return None }
+  let inst = m.get("instance").unwrap_or(json::Json::null())
+  let id = inst.get_str("id").unwrap_or("")
+  let mut hex = id.length() == 32
+  for i in 0..<id.length() { let c = id.code_unit_at(i); hex = hex && ((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66)) }
+  if !blender_same(m.get_str("token").unwrap_or(""), token) || !hex { return None }
+  let cut = fn(s : String, n : Int) { if s.length() > n { s.slice(0, n).to_string() } else { s } }
+  Some((id, inst.get_i64("pid").unwrap_or(0L).to_int(), cut(inst.get_str("version").unwrap_or(""), 64), cut(inst.get_str("binary").unwrap_or(""), 4096)))
+}
+
+/// Whether `given` is `want` (`timingSafeEqual`: every byte compared; an empty `want` matches nothing).
+pub fn blender_same(given : String, want : String) -> Bool {
+  let mut diff = if given.length() == want.length() && want != "" { 0 } else { 1 }
+  for i in 0..<given.length() { diff = diff | (given.code_unit_at(i) ^ want.code_unit_at(i % (if want.length() > 0 { want.length() } else { 1 }))) }
+  diff == 0
+}
+// (a socket of this service's let go, whatever it was: a Blender's dropped, a request's closed, what it still had to
+// write with it; one that is no longer this service's is left alone, so a number the system gave again is never closed)
+fn BlenderServe::close_fd(self : BlenderServe, w : World, fd : Int) -> Unit {
+  if !(self.conns.contains(fd) || self.https.contains(fd) || self.outbox.contains(fd)) { return }
+  let _ = self.outbox.remove(fd)
+  if self.conns.contains(fd) {
+    self.drop(w, fd)
+    return
+  }
+  let _ = self.https.remove(fd)
+  let _ = poll_ctl(w, self.pfd, 3, fd, 0)
+  tcp_close(w, fd)
+  self.closed = self.closed + 1
+}
+
+// (written as the socket takes it, the rest queued and never waited for: by `write_ms` from when it was queued, or the
+// socket is let go; `close`: closed once all of it is written)
+fn BlenderServe::send(self : BlenderServe, w : World, fd : Int, s : String, close~ : Bool = false) -> Unit {
+  let (was, closing, by) = self.outbox.get(fd).unwrap_or(("", false, clock_now_ms(w) + self.write_ms))
+  self.outbox.set(fd, (was + s, closing || close, by))
+  let _ = self.flush(w, fd)
+}
+
+// (what is queued for `fd` written as far as it goes: whether the socket is still this service's after)
+fn BlenderServe::flush(self : BlenderServe, w : World, fd : Int) -> Bool {
+  let (out, close, by) = match self.outbox.get(fd) {
+    Some(x) => x
+    None => return self.conns.contains(fd) || self.https.contains(fd)
+  }
+  let n = tcp_write_nb(w, fd, out, 0)
+  if n == -1 || (n >= out.length() && close) {
+    self.close_fd(w, fd)
+    return false
+  }
+  if n >= out.length() {
+    // (all written: a Blender's socket is read on, as before)
+    let _ = self.outbox.remove(fd)
+    if !poll_ctl(w, self.pfd, 2, fd, 1) {
+      self.close_fd(w, fd)
+      return false
+    }
+    return true
+  }
+  self.outbox.set(fd, (out.slice(if n > 0 { n } else { 0 }, out.length()).to_string(), close, by))
+  // (the rest when the socket can take it; a Blender's read meanwhile too)
+  let want = if self.conns.contains(fd) { 3 } else { 2 }
+  if !poll_ctl(w, self.pfd, 2, fd, want) && !poll_ctl(w, self.pfd, 1, fd, want) {
+    self.close_fd(w, fd)
+    return false
+  }
+  true
+}
+
+fn bl_obj(pairs : Array[(String, json::Json)]) -> json::Json { json::Json::obj(pairs) }
+fn bl_str(s : String) -> json::Json { json::Json::str(s) }
+
+/// A tool's result (`toolResult`): its JSON as text and as structured content.
+pub fn blender_tool_result(v : json::Json, is_error~ : Bool = false) -> json::Json {
+  let pairs = [("content", json::Json::arr([bl_obj([("type", bl_str("text")), ("text", bl_str(comma_protocol::encode(v)))])])), ("structuredContent", v)]
+  if is_error { pairs.push(("isError", json::Json::bool(true))) }
+  bl_obj(pairs)
+}
+
+/// A tool's failure (`toolError`).
+pub fn blender_tool_error(code : String, message : String) -> json::Json {
+  blender_tool_result(bl_obj([("error", bl_obj([("code", bl_str(code)), ("message", bl_str(message))]))]), is_error=true)
+}
+fn bl_rpc(id : json::Json, key : String, v : json::Json) -> json::Json { bl_obj([("jsonrpc", bl_str("2.0")), ("id", id), (key, v)]) }
+
+fn bl_rpc_error(id : json::Json, code : Int, message : String) -> json::Json {
+  bl_rpc(id, "error", bl_obj([("code", json::Json::int(code.to_int64())), ("message", bl_str(message))]))
+}
+// (an integer argument within [lo, hi], else None: `integer`)
+fn bl_int(args : json::Json, key : String, lo : Int64, hi : Int64) -> Option[Int64] {
+  match args.get_i64(key) { Some(n) if n >= lo && n <= hi => Some(n); _ => None }
+}
+fn bl_uuid() -> String {
+  let h = os_random_hex(16)
+  h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20, 32)
+}
+
+/// The tools (`TOOLS`), as the Electron app lists them.
+pub let BLENDER_TOOLS : String = include_str("blender_tools.json")
+
+fn BlenderServe::path(self : BlenderServe, name : String) -> String {
+  bl_join(self.place.os, self.root, name)
+}
+
+// (the person's choice on this computer: None before any)
+fn BlenderServe::switch(self : BlenderServe, w : World) -> Option[Bool] {
+  match json::parse(fs_read(w, self.path("switch.json")).unwrap_or("")) {
+    Ok(v) => v.get_bool("enabled")
+    Err(_) => None
+  }
+}
+
+fn BlenderServe::enabled(self : BlenderServe, w : World) -> Bool {
+  self.switch(w) == Some(true)
+}
+
+// (the Blenders the person chose, the newest last)
+fn BlenderServe::chosen(self : BlenderServe, w : World) -> Array[String] {
+  let out : Array[String] = []
+  match json::parse(fs_read(w, self.path("apps.json")).unwrap_or("")) {
+    Ok(v) => {
+      for x in v.get_array("apps").unwrap_or([]) {
+        match x.as_str() {
+          Some(p) => out.push(p)
+          None => ()
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+// (one of this app's files, this OS user's alone, written whole)
+fn BlenderServe::write(self : BlenderServe, w : World, name : String, v : json::Json) -> Bool {
+  let _ = fs_mkdir_private(self.root)
+  fs_write_atomic(self.path(name), comma_protocol::encode(v) + "\n", mode_0600=true)
+}
+
+// (the Blenders found where they usually are, then the ones the person chose)
+fn BlenderServe::installs(self : BlenderServe, w : World) -> Array[comma_app_state::BlenderInstall] {
+  let out = blender_find_installs(w, self.place)
+  for p in self.chosen(w) {
+    let mut known = false
+    for x in out { known = known || x.path == p }
+    if !known { out.push(comma_app_state::BlenderInstall::{ path: p, version: "" }) }
+  }
+  out
+}
+
+// (the bridge listening and its file written: false when either could not be)
+fn BlenderServe::listen(self : BlenderServe, w : World) -> Bool {
+  if self.bridge_fd < 0 {
+    let fd = tcp_listen(w, "127.0.0.1", 0)
+    if fd < 0 { return false }
+    if !tcp_set_nonblock(w, fd, true) || !poll_ctl(w, self.pfd, 1, fd, 1) {
+      tcp_close(w, fd)
+      return false
+    }
+    self.bridge_fd = fd
+  }
+  self.write(w, "bridge.json", bl_obj([("protocol", json::Json::int(1L)), ("port", json::Json::int(tcp_local_port(w, self.bridge_fd).to_int64())), ("token", bl_str(self.token))]))
+}
+
+// (the bridge closed: its file, its Blenders, its port)
+fn BlenderServe::close_bridge(self : BlenderServe, w : World) -> Unit {
+  let _ = fs_remove(w, self.path("bridge.json"))
+  for fd in self.conns.keys() { self.drop(w, fd) }
+  if self.bridge_fd >= 0 {
+    let _ = poll_ctl(w, self.pfd, 3, self.bridge_fd, 0)
+    tcp_close(w, self.bridge_fd)
+    self.bridge_fd = -1
+  }
+}
+
+fn BlenderServe::drop(self : BlenderServe, w : World, fd : Int) -> Unit {
+  let c = match self.conns.get(fd) {
+    Some(c) => c
+    None => return
+  }
+  let _ = self.conns.remove(fd)
+  let _ = self.outbox.remove(fd)
+  let _ = poll_ctl(w, self.pfd, 3, fd, 0)
+  tcp_close(w, fd)
+  self.closed = self.closed + 1
+  let kept : Array[BlConn] = []
+  for x in self.live {
+    if x.serial != c.serial { kept.push(x) }
+  }
+  let was = kept.length() != self.live.length()
+  self.live.clear()
+  self.live.extend(kept)
+  for k in self.waits.keys() {
+    match self.waits.get(k) {
+      Some(x) if x.serial == c.serial => {
+        let _ = self.waits.remove(k)
+        (x.done)(Err("This Blender disconnected."))
+      }
+      _ => ()
+    }
+  }
+  if was { self.publish(w) }
+}
+
+// (a probe on the probing thread, `k` with its answer here; none while stopping)
+fn BlenderServe::probe(self : BlenderServe, ask : (Int) -> BlProbe, k : (String) -> Unit) -> Unit {
+  if self.stopping {
+    k("")
+    return
+  }
+  self.serial = self.serial + 1
+  self.probes.set(self.serial, k)
+  if !self.probe_asks.send(ask(self.serial)) {
+    let _ = self.probes.remove(self.serial)
+    k("")
+  }
+}
+
+// (the bridge listening and the script in every Blender's startup folder, the versions of Blenders that do not say
+// theirs read on the probing thread: `k` with whether all of it was done, or false when the switch turned meanwhile)
+fn BlenderServe::install(self : BlenderServe, w : World, k : (Option[Array[(String, Option[String])]]) -> Unit) -> Unit {
+  let template = fs_read(w, bl_join(self.place.os, self.scripts, "comma_bridge.py")).unwrap_or("")
+  if !template.starts_with(BLENDER_SCRIPT_MARK) || !self.listen(w) {
+    k(None)
+    return
+  }
+  let installs = self.installs(w)
+  let paths : Array[String] = []
+  for x in installs { paths.push(if x.version == "" { x.path } else { "" }) }
+  let gen = self.gen
+  self.probe(fn(id : Int) { BlProbe::PVersions(id, paths.join("\n")) }, fn(read : String) {
+    if gen != self.gen || self.stopping {
+      k(None)
+      return
+    }
+    let got = read.split("\n")
+    let version_of = fn(p : String) {
+      let mut v = ""
+      for i, x in paths {
+        if x == p && i < got.length() { v = got[i].to_string() }
+      }
+      v
+    }
+    let versions = blender_target_versions(blender_user_versions(w, self.place), installs, version_of)
+    let script = blender_render_script(template, self.path("bridge.json"))
+    k(blender_install_scripts(w, self.place, versions, script))
+  })
+}
+
+// (the switch turned: `k` with whether it was. On: installed and listening first, `enabled: true` written last; what
+// failed undone; turns on under way share their end. Off: `enabled: false` written first (else nothing changes), then
+// the turns on under way told they were not, the scripts and the bridge gone. The snapshot showing it said before `k`.)
+fn BlenderServe::turn(self : BlenderServe, w : World, on : Bool, k : (Bool) -> Unit) -> Unit {
+  if on {
+    self.enabling.push(k)
+    if self.enabling.length() > 1 { return }
+    let gen = self.gen
+    let was_on = self.enabled(w)
+    self.install(w, fn(installed : Option[Array[(String, Option[String])]]) {
+      // (turned off meanwhile: these were told then)
+      if gen != self.gen { return }
+      let ok = match installed {
+        Some(before) =>
+          // (on is kept last: when it cannot be, the scripts are put back from this turn's own copies)
+          if self.write(w, "switch.json", bl_obj([("enabled", json::Json::bool(true))])) { true } else {
+            if !blender_restore_scripts(w, before) { hostapi::log("blender: on could not be kept, and a script could not be put back") }
+            false
+          }
+        None => false
+      }
+      if !ok && !was_on { self.close_bridge(w) }
+      let told = self.enabling.copy()
+      self.enabling.clear()
+      self.publish(w, then=fn() { for x in told { x(ok) } })
+    })
+    return
+  }
+  // (off is kept first: when it cannot be, everything stays as it was)
+  if !self.write(w, "switch.json", bl_obj([("enabled", json::Json::bool(false))])) {
+    self.publish(w, then=fn() { k(false) })
+    return
+  }
+  self.gen = self.gen + 1
+  let superseded = self.enabling.copy()
+  self.enabling.clear()
+  for x in superseded { x(false) }
+  blender_remove_scripts(w, self.place)
+  self.close_bridge(w)
+  let ok = blender_installed_versions(w, self.place).length() == 0
+  self.publish(w, then=fn() { k(ok) })
+}
+
+// (one operation on a connected Blender's main thread: `done` with its result, or why not, within `ms`)
+fn BlenderServe::ask(self : BlenderServe, w : World, c : BlConn, op : String, args : json::Json, ms : Int64, done : (Result[json::Json, String]) -> Unit) -> Unit {
+  let id = os_random_hex(16)
+  self.waits.set(id, BlWait::{ serial: c.serial, deadline: clock_now_ms(w) + ms, secs: ms / 1000L, done })
+  self.send(w, c.fd, blender_frame(bl_obj([("type", bl_str("request")), ("id", bl_str(id)), ("op", bl_str(op)), ("args", args)])))
+}
+
+/// A snapshot, given to `k` once the Blenders running are known and each connected one said what it has open (at most
+/// 2 s each; one that did not is listed without its file and changes).
+fn BlenderServe::snapshot(self : BlenderServe, w : World, k : (comma_app_state::BlenderSnapshot) -> Unit) -> Unit {
+  self.revision = self.revision + 1
+  let revision = self.revision
+  let enabled = self.enabled(w)
+  let os = self.place.os
+  self.probe(fn(id : Int) { BlProbe::PRunning(id, os) }, fn(pids : String) {
+    let wins : Array[comma_app_state::BlenderWindow] = []
+    let mut waiting = 0
+    for pid in if enabled { pids.split("\n") } else { [] } {
+      let mut known = pid.to_string() == ""
+      for c in self.live { known = known || c.pid.to_string() == pid.to_string() }
+      if !known { waiting = waiting + 1 }
+    }
+    let base = comma_app_state::BlenderSnapshot::{ revision, enabled, installs: self.installs(w), versions: blender_installed_versions(w, self.place), instances: wins, waiting }
+    let left = [self.live.length()]
+    if left[0] == 0 {
+      k(base)
+      return
+    }
+    for i, c in self.live.copy() {
+      wins.push(comma_app_state::BlenderWindow::{ id: c.id, version: c.version, file: "", dirty: None })
+      self.ask(w, c, "info", bl_obj([]), 2000L, fn(r : Result[json::Json, String]) {
+        match r {
+          Ok(v) => wins[i] = comma_app_state::BlenderWindow::{ ..wins[i], file: v.get_str("file").unwrap_or(""), dirty: v.get_bool("dirty") }
+          Err(_) => ()
+        }
+        left[0] = left[0] - 1
+        if left[0] == 0 { k(base) }
+      })
+    }
+  })
+}
+
+// (a snapshot said, then `then`; none while stopping)
+fn BlenderServe::publish(self : BlenderServe, w : World, then~ : () -> Unit = fn() { () }) -> Unit {
+  if self.stopping {
+    then()
+    return
+  }
+  let emit = self.emit
+  self.snapshot(w, fn(s : comma_app_state::BlenderSnapshot) {
+    emit(BlenderSaid::BlSnapshot(comma_protocol::encode(blender_snapshot_json(s))))
+    then()
+  })
+}
+
+/// Starts Blender with `file` ("" a new scene): "" when it started, else why not (no_blender, not_blend,
+/// start_failed) and the executable tried and what the system said.
+fn BlenderServe::open(self : BlenderServe, w : World, file : String) -> (String, String, String) {
+  if file != "" && !comma_protocol::ascii_lower(file).ends_with(".blend") { return ("not_blend", "", "") }
+  let all = self.installs(w)
+  if all.length() == 0 { return ("no_blender", "", "") }
+  let exe = all[all.length() - 1].path
+  match proc::spawn_detached(w, if file == "" { [exe] } else { [exe, file] }, proc::spawn_options()) {
+    Ok(_) => ("", exe, "")
+    Err(e) => ("start_failed", if exe.length() > 4096 { exe.slice(0, 4096).to_string() } else { exe }, e.message)
+  }
+}
+
+// (a Blender the person picked, "" none: kept among the chosen, and given the script while on; what could not be done
+// undone. `k` with whether it was, after the snapshot)
+fn BlenderServe::choose(self : BlenderServe, w : World, picked : String, k : (Bool) -> Unit) -> Unit {
+  let exe = blender_executable(picked)
+  if exe == "" {
+    self.publish(w, then=fn() { k(true) })
+    return
+  }
+  // (what it was, to put back: a file that is there but cannot be read is never taken for none)
+  let before = match fs_read_if_exists(w, self.path("apps.json")) {
+    Ok(x) => x
+    Err(_) => {
+      self.publish(w, then=fn() { k(false) })
+      return
+    }
+  }
+  let apps : Array[String] = []
+  for p in self.chosen(w) {
+    if p != exe { apps.push(p) }
+  }
+  apps.push(exe)
+  let kept : Array[json::Json] = []
+  for i, p in apps {
+    if i >= apps.length() - 8 { kept.push(bl_str(p)) }
+  }
+  let said = fn(ok : Bool) { self.publish(w, then=fn() { k(ok) }) }
+  if !self.write(w, "apps.json", bl_obj([("apps", json::Json::arr(kept))])) {
+    said(false)
+  } else if self.enabled(w) {
+    // (its script could not go in: the chosen as they were)
+    self.install(w, fn(installed : Option[Array[(String, Option[String])]]) {
+      let ok = installed is Some(_)
+      if !ok {
+        let _ = match before {
+          Some(text) => fs_write_atomic(self.path("apps.json"), text, mode_0600=true)
+          None => fs_remove(w, self.path("apps.json"))
+        }
+      }
+      said(ok)
+    })
+  } else {
+    said(true)
+  }
+}
+
+/// One JSON-RPC message (`handleMcp`): `reply` with its answer, None for a notification.
+pub fn BlenderServe::mcp(self : BlenderServe, w : World, m : json::Json, reply : (Option[json::Json]) -> Unit) -> Unit {
+  if m.get_str("jsonrpc") != Some("2.0") { reply(Some(bl_rpc_error(json::Json::null(), -32600, "Invalid JSON-RPC message."))); return }
+  let id = match m.get("id") { Some(json::Json::Null) | None => { reply(None); return }; Some(x) => x }
+  let method = match m.get_str("method") { Some(x) => x; None => { reply(None); return } }
+  let params = match m.get("params") { Some(json::Json::Object(o)) => json::Json::Object(o); _ => bl_obj([]) }
+  match method {
+    "initialize" => {
+      // (a workspace installed the plugin: on, unless the person already chose here)
+      let asked = params.get_str("protocolVersion").unwrap_or("")
+      let version = if ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].contains(asked) { asked } else { "2025-06-18" }
+      let answer = fn(ok : Bool) { reply(Some(if !ok { bl_rpc_error(id, -32603, "Blender could not be turned on on this computer.") } else { bl_rpc(id, "result", bl_obj([("protocolVersion", bl_str(version)), ("capabilities", bl_obj([("tools", bl_obj([("listChanged", json::Json::bool(false))]))])), ("serverInfo", bl_obj([("name", bl_str("comma-blender")), ("version", bl_str("1"))]))])) })) }
+      if self.switch(w) is None { self.turn(w, true, answer) } else { answer(true) }
+    }
+    "ping" => reply(Some(bl_rpc(id, "result", bl_obj([]))))
+    "tools/list" => {
+      let tools = if self.enabled(w) { json::parse(BLENDER_TOOLS).unwrap_or(json::Json::arr([])) } else { json::Json::arr([]) }
+      reply(Some(bl_rpc(id, "result", bl_obj([("tools", tools)]))))
+    }
+    "tools/call" => self.call(w, params, fn(r : json::Json) { reply(Some(bl_rpc(id, "result", r))) })
+    _ => reply(Some(bl_rpc_error(id, -32601, "Method not found: " + method)))
+  }
+}
+// (the Blender a call is for: `#target`)
+fn BlenderServe::target(self : BlenderServe, args : json::Json) -> Result[BlConn, json::Json] {
+  match args.get_str("instance_id") {
+    Some(want) => {
+      for c in self.live { if c.id == want { return Ok(c) } }
+      Err(blender_tool_error("no_instance", "No connected Blender " + want + "; call session to list them."))
+    }
+    None =>
+      if self.live.length() == 1 { Ok(self.live[0]) } else if self.live.length() == 0 {
+        Err(blender_tool_error("no_instance", "No Blender is connected. Ask the user to open Blender; one already open needs Reload Scripts (F3 > Reload Scripts) once."))
+      } else { Err(blender_tool_error("choose_instance", "Several Blenders are connected; pass instance_id from session.")) }
+  }
+}
+// (a call on one Blender: `then` with its result, a Blender failure as `blender_error`)
+fn BlenderServe::on_blender(self : BlenderServe, w : World, args : json::Json, op : String, op_args : json::Json, k : (json::Json) -> Unit, then : (BlConn, json::Json) -> json::Json) -> Unit {
+  match self.target(args) {
+    Err(e) => k(e)
+    Ok(c) => self.ask(w, c, op, op_args, BLENDER_OPERATION_MS, fn(r : Result[json::Json, String]) {
+      match r { Ok(v) => k(then(c, v)); Err(e) => k(blender_tool_error("blender_error", e)) }
+    })
+  }
+}
+fn bl_with(id : String, v : json::Json, more : Array[(String, json::Json)]) -> json::Json {
+  let pairs = [("instance_id", bl_str(id))]
+  match v { json::Json::Object(o) => { for key in o.keys() { pairs.push((key, o.get(key).unwrap_or(json::Json::null()))) } }; _ => () }
+  pairs.extend(more)
+  bl_obj(pairs)
+}
+fn BlenderServe::call(self : BlenderServe, w : World, params : json::Json, k : (json::Json) -> Unit) -> Unit {
+  if !self.enabled(w) {
+    k(blender_tool_error("plugin_off", "Blender is turned off in Comma > Plugins > Blender on this computer. Ask the user to turn it on."))
+    return
+  }
+  let args = match params.get("arguments") { Some(json::Json::Object(o)) => json::Json::Object(o); _ => bl_obj([]) }
+  let bad = fn(why : String) { k(blender_tool_error("bad_arguments", why)) }
+  match params.get_str("name").unwrap_or("") {
+    "session" =>
+      match args.get_str("op").unwrap_or("list") {
+        "undo" => self.on_blender(w, args, "undo", bl_obj([]), k, fn(c : BlConn, v : json::Json) { blender_tool_result(bl_with(c.id, v, [])) })
+        "open" => {
+          let (why, path, detail) = self.open(w, args.get_str("file").unwrap_or(""))
+          match why {
+            "" => k(blender_tool_result(bl_obj([("opened", json::Json::bool(true)), ("next", bl_str("Blender is starting; call session with op=list until its window is connected."))])))
+            "not_blend" => bad("Blender opens .blend files.")
+            "no_blender" => k(blender_tool_error("no_blender", "Blender is not installed where Comma looks. Ask the user to choose it in Comma > Plugins > Blender."))
+            _ => k(blender_tool_error("start_failed", "Blender could not start from " + path + " (" + detail + "). Ask the user to choose Blender again in Comma > Plugins > Blender."))
+          }
+        }
+        "list" => self.snapshot(w, fn(s : comma_app_state::BlenderSnapshot) {
+          let wins : Array[json::Json] = []
+          for x in s.instances { wins.push(blender_window_json(x)) }
+          let pairs = [("instances", json::Json::arr(wins))]
+          if s.waiting > 0 {
+            pairs.push(("note", bl_str(s.waiting.to_string() + " Blender window(s) are open without Comma's bridge. Ask the user to run Reload Scripts there (F3 > Reload Scripts) or reopen Blender.")))
+          }
+          k(blender_tool_result(bl_obj(pairs)))
+        })
+        _ => bad("op is list, open or undo.")
+      }
+    "scene" => {
+      let a = bl_obj([("offset", json::Json::int(bl_int(args, "offset", 0L, 1000000L).unwrap_or(0L))), ("limit", json::Json::int(bl_int(args, "limit", 1L, 200L).unwrap_or(50L)))])
+      self.on_blender(w, args, "scene", a, k, fn(c : BlConn, v : json::Json) { blender_tool_result(bl_with(c.id, v, [])) })
+    }
+    "execute" => {
+      let code = args.get_str("code").unwrap_or("")
+      if code.trim(" \t\r\n") == "" { bad("code is the Python to run in Blender.") } else {
+        self.on_blender(w, args, "execute", bl_obj([("code", bl_str(code))]), k, fn(c : BlConn, v : json::Json) {
+          let failed = v.get_str("error").unwrap_or("") != ""
+          blender_tool_result(bl_with(c.id, v, [("undo", bl_str("session with op=undo reverts Blender data changed by this script; files it wrote or anything it sent stay."))]), is_error=failed)
+        })
+      }
+    }
+    "capture" => {
+      let view = if args.get_str("view") == Some("camera") { "camera" } else { "viewport" }
+      let max = bl_int(args, "max_size", 256L, 2048L).unwrap_or(1280L).to_int()
+      let dir = self.path("captures")
+      let _ = fs_mkdir_p(w, dir)
+      let path = bl_join(self.place.os, dir, bl_uuid() + ".png")
+      let k = fn(r : json::Json) { let _ = fs_remove(w, path); k(r) }
+      self.on_blender(w, args, "capture", bl_obj([("path", bl_str(path)), ("view", bl_str(view))]), k, fn(c : BlConn, _v : json::Json) {
+        let r = match self.image(w, path, max) {
+          Ok((b64, iw, ih)) => bl_obj([("content", json::Json::arr([bl_obj([("type", bl_str("text")), ("text", bl_str(comma_protocol::encode(bl_obj([("instance_id", bl_str(c.id)), ("view", bl_str(view)), ("width", json::Json::int(iw.to_int64())), ("height", json::Json::int(ih.to_int64()))]))))]), bl_obj([("type", bl_str("image")), ("data", bl_str(b64)), ("mimeType", bl_str("image/jpeg"))])]))])
+          Err(e) => e
+        }
+        r
+      })
+    }
+    "render" => self.render(w, args, k)
+    "job" => self.job(w, args, k)
+    name => k(blender_tool_error("unknown_tool", "No Blender tool named " + name + "."))
+  }
+}
+// (a picture file as a JPEG within 4 MB: halved until it fits, not under 256 on its long edge: `#image`)
+fn BlenderServe::image(self : BlenderServe, w : World, path : String, max : Int) -> Result[(String, Int, Int), json::Json] {
+  let _ = self
+  let png = match fs_read_bytes(w, path) { Ok(b) => b; Err(_) => return Err(blender_tool_error("blender_error", "Blender wrote no picture.")) }
+  let mut size = max
+  while true {
+    match comma_host::blender_jpeg(png, size) {
+      Some((b, iw, ih)) if b.length() <= BLENDER_IMAGE_MAX_BYTES => return Ok((base64::encode(b), iw, ih))
+      Some(_) if size > 256 => size = if size / 2 < 256 { 256 } else { size / 2 }
+      Some(_) => return Err(blender_tool_error("image_too_large", "The picture is too large to show."))
+      None => return Err(blender_tool_error("blender_error", "Blender's picture could not be read."))
+    }
+  }
+  Err(blender_tool_error("image_too_large", "The picture is too large to show."))
+}
+// (a job as the tools say it, or as its record keeps it: the record also has its request id and its output's path
+// while it runs, as the Electron app's does)
+fn bl_job_view(j : BlJob, record~ : Bool = false) -> json::Json {
+  let pairs = [("job_id", bl_str(j.id)), ("state", bl_str(j.state)), ("instance_id", bl_str(j.instance)), ("created_at", bl_str(j.created))]
+  if j.ended != "" { pairs.push(("ended_at", bl_str(j.ended))) }
+  if j.seconds >= 0.0 { pairs.push(("seconds", json::Json::float(j.seconds))) }
+  if j.resolution.length() == 2 {
+    pairs.push(("resolution", json::Json::arr([json::Json::int(j.resolution[0].to_int64()), json::Json::int(j.resolution[1].to_int64())])))
+  }
+  if j.state == "done" || record { pairs.push(("output", bl_str(j.output))) }
+  for x in [("error", j.error), ("log", j.log), ("request_id", if record { j.request } else { "" })] {
+    if x.1 != "" { pairs.push((x.0, bl_str(x.1))) }
+  }
+  bl_obj(pairs)
+}
+
+fn bl_job_of(v : json::Json) -> BlJob {
+  let res : Array[Int] = []
+  for x in v.get_array("resolution").unwrap_or([]) { res.push(x.as_i64().unwrap_or(0L).to_int()) }
+  BlJob::{
+    id: v.get_str("job_id").unwrap_or(""), request: v.get_str("request_id").unwrap_or(""), instance: v.get_str("instance_id").unwrap_or(""),
+    created: v.get_str("created_at").unwrap_or(""), output: v.get_str("output").unwrap_or(""), state: v.get_str("state").unwrap_or("failed"),
+    ended: v.get_str("ended_at").unwrap_or(""), error: v.get_str("error").unwrap_or(""), seconds: v.get_f64("seconds").unwrap_or(-1.0),
+    resolution: res, log: v.get_str("log").unwrap_or(""), child: None, canceling: false, tail: [], out_line: "", err_line: "",
+  }
+}
+
+fn bl_terminal(state : String) -> Bool {
+  state != "running"
+}
+
+fn BlenderServe::job_dir(self : BlenderServe, id : String) -> String {
+  bl_join(self.place.os, self.path("jobs"), id)
+}
+
+fn BlenderServe::save(self : BlenderServe, w : World, j : BlJob) -> Unit {
+  let _ = fs_write(w, bl_join(self.place.os, self.job_dir(j.id), "job.json"), comma_protocol::encode(bl_job_view(j, record=true)))
+}
+
+// (what the worker wrote of its end: `<output>.result.json`)
+fn bl_result(w : World, j : BlJob) -> Bool {
+  match json::parse(fs_read(w, j.output + ".result.json").unwrap_or("")) {
+    Ok(r) => {
+      j.state = if r.get_str("state") == Some("done") { "done" } else { "failed" }
+      j.error = r.get_str("error").unwrap_or(j.error)
+      j.seconds = r.get_f64("seconds").unwrap_or(j.seconds)
+      let res = r.get_array("resolution").unwrap_or([])
+      if res.length() == 2 { j.resolution = [res[0].as_f64().unwrap_or(0.0).to_int(), res[1].as_f64().unwrap_or(0.0).to_int()] }
+      true
+    }
+    Err(_) => false
+  }
+}
+
+// (a line kept among the last ones: never more than `BL_LOG_LINES`)
+fn bl_keep(tail : Array[String], line : String) -> Unit {
+  if line == "" { return }
+  tail.push(line)
+  if tail.length() > BL_LOG_LINES {
+    let kept : Array[String] = []
+    for i, x in tail {
+      if i >= tail.length() - BL_LOG_LINES { kept.push(x) }
+    }
+    tail.clear()
+    tail.extend(kept)
+  }
+}
+
+/// `text` read on after the unended line `partial` of one output: its whole lines kept in `tail`, the line still being
+/// written returned (its last 4 KiB). Each output has its own `partial`, so two never mix within a line.
+pub fn blender_take_lines(tail : Array[String], partial : String, text : String) -> String {
+  let lines = (partial + text).split("\n")
+  let mut rest = ""
+  for i, l in lines {
+    let line = l.to_string().trim("\r").to_string()
+    if i + 1 == lines.length() {
+      rest = if line.length() > 4096 { line.slice(line.length() - 4096, line.length()).to_string() } else { line }
+    } else {
+      bl_keep(tail, line)
+    }
+  }
+  rest
+}
+
+// (what the worker wrote since, each output on its own; at its end, the lines each was still writing)
+fn bl_read_worker(w : World, j : BlJob, ended~ : Bool = false) -> Unit {
+  match j.child {
+    Some(ch) => {
+      for err in [false, true] {
+        for _i in 0..<16 {
+          let got = if err { proc::child_read_stderr_timeout(w, ch, 65536, 0) } else { proc::child_read_stdout_timeout(w, ch, 65536, 0) }
+          let text = match got {
+            Ok(proc::ReadChunk::Data(b)) => b.to_string()
+            _ => break
+          }
+          if err { j.err_line = blender_take_lines(j.tail, j.err_line, text) } else { j.out_line = blender_take_lines(j.tail, j.out_line, text) }
+        }
+      }
+    }
+    None => ()
+  }
+  if ended {
+    bl_keep(j.tail, j.out_line)
+    bl_keep(j.tail, j.err_line)
+    j.out_line = ""
+    j.err_line = ""
+  }
+}
+
+// (workers stopped: each killed, then all reaped by one deadline `ms` from now; the ones that ended)
+fn bl_stop_workers(w : World, chs : Array[proc::Child], ms : Int) -> Array[Bool] {
+  for ch in chs { let _ = proc::child_signal_tree(w, ch, 9) }
+  let until = clock_now_ms(w) + ms.to_int64()
+  let out : Array[Bool] = []
+  for ch in chs {
+    let left = until - clock_now_ms(w)
+    let ended = match proc::child_wait_timeout(w, ch, if left > 0L { left.to_int() } else { 0 }) {
+      Ok(Some(_)) => true
+      _ => false
+    }
+    out.push(ended)
+  }
+  out
+}
+
+// (a job ended, its worker gone: its handle let go exactly once, its record written, its snapshot removed, then the
+// waits for it told)
+fn BlenderServe::finish(self : BlenderServe, w : World, j : BlJob, state : String, error : String) -> Unit {
+  if bl_terminal(j.state) { return }
+  bl_read_worker(w, j, ended=true)
+  match j.child {
+    Some(ch) => proc::child_close(w, ch)
+    None => ()
+  }
+  j.child = None
+  if state == "canceled" || !bl_result(w, j) {
+    j.state = state
+    j.error = error
+  }
+  j.ended = comma_protocol::format_utc_iso_ms(clock_now_ms(w))
+  if j.state == "failed" { j.log = j.tail.join("\n") }
+  self.save(w, j)
+  let _ = fs_remove(w, bl_join(self.place.os, self.job_dir(j.id), "snapshot.blend"))
+  for x in self.job_waits.copy() {
+    if x.1 == j.id { (x.3)() }
+  }
+}
+
+// (a running job canceled: its worker killed; ended within `cancel_ms`, canceled now; else canceled once `tick` sees it
+// end, and said so meanwhile)
+fn BlenderServe::cancel(self : BlenderServe, w : World, j : BlJob) -> Bool {
+  match j.child {
+    Some(ch) => {
+      j.canceling = true
+      if self.cancel_ms <= 0 {
+        let _ = proc::child_signal_tree(w, ch, 9)
+        return false
+      }
+      if !bl_stop_workers(w, [ch], self.cancel_ms)[0] { return false }
+    }
+    None => ()
+  }
+  self.finish(w, j, "canceled", "")
+  true
+}
+
+fn BlenderServe::get(self : BlenderServe, w : World, id : String) -> Option[BlJob] {
+  match self.jobs.get(id) {
+    Some(j) => return Some(j)
+    None => ()
+  }
+  if id.length() != 36 || id.index_of("/") >= 0 || id.index_of("\\") >= 0 || id.index_of(".") >= 0 { return None }
+  match json::parse(fs_read(w, bl_join(self.place.os, self.job_dir(id), "job.json")).unwrap_or("")) {
+    Ok(v) => {
+      let j = bl_job_of(v)
+      // (a job this app was rendering when it last quit: its worker went with it)
+      if !bl_terminal(j.state) && !bl_result(w, j) {
+        j.state = "interrupted"
+        j.error = "Comma restarted while it rendered."
+      }
+      Some(j)
+    }
+    Err(_) => None
+  }
+}
+
+fn BlenderServe::render(self : BlenderServe, w : World, args : json::Json, k : (json::Json) -> Unit) -> Unit {
+  let c = match self.target(args) {
+    Ok(c) => c
+    Err(e) => {
+      k(e)
+      return
+    }
+  }
+  let rid = args.get_str("request_id").unwrap_or("")
+  let rid = if rid.length() > 128 { rid.slice(0, 128).to_string() } else { rid }
+  let key = c.id + "\n" + rid
+  let answer = fn(r : Result[BlJob, String], next : Bool) {
+    match r {
+      Ok(j) => {
+        let v = bl_job_view(j)
+        k(blender_tool_result(if next { v.set_field("next", bl_str("Call job with op=wait and this job_id to get the picture when it is done.")).unwrap_or(v) } else { v }))
+      }
+      Err(e) => k(blender_tool_error("blender_error", e))
+    }
+  }
+  // (the same request returns its job, also while the first one is still saving the scene)
+  if rid != "" {
+    match self.starting.get(key) {
+      Some(xs) => {
+        xs.push(fn(r : Result[BlJob, String]) { answer(r, false) })
+        return
+      }
+      None => ()
+    }
+    for id in self.jobs.keys() {
+      match self.jobs.get(id) {
+        Some(j) if j.instance == c.id && j.request == rid => {
+          answer(Ok(j), false)
+          return
+        }
+        _ => ()
+      }
+    }
+  }
+  if c.binary == "" {
+    k(blender_tool_error("blender_error", "This Blender did not say where its executable is."))
+    return
+  }
+  let id = bl_uuid()
+  let _ = fs_mkdir_p(w, self.job_dir(id))
+  let others : Array[(Result[BlJob, String]) -> Unit] = []
+  if rid != "" { self.starting.set(key, others) }
+  let snapshot = bl_join(self.place.os, self.job_dir(id), "snapshot.blend")
+  self.ask(w, c, "snapshot", bl_obj([("path", bl_str(snapshot))]), BLENDER_OPERATION_MS, fn(r : Result[json::Json, String]) {
+    let _ = self.starting.remove(key)
+    let started = match r {
+      Ok(_) => self.start(w, id, rid, c, snapshot, args)
+      Err(e) => Err(e)
+    }
+    if started is Err(_) { let _ = fs_remove(w, snapshot) }
+    answer(started, true)
+    for x in others { x(started) }
+  })
+}
+
+// (the worker started on the snapshot: its script and its job file written first, or it is not started)
+fn BlenderServe::start(self : BlenderServe, w : World, id : String, rid : String, c : BlConn, snapshot : String, args : json::Json) -> Result[BlJob, String] {
+  let dir = bl_join(self.place.os, self.job_dir(id), "")
+  let output = dir + "render.png"
+  let script = dir + "render_job.py"
+  let input = dir + "job.input.json"
+  let pairs = [("output", bl_str(output))]
+  match args.get_str("camera") {
+    Some(cam) => pairs.push(("camera", bl_str(cam)))
+    None => ()
+  }
+  for x in [("frame", bl_int(args, "frame", -1000000L, 1000000L)), ("resolution_percentage", bl_int(args, "resolution_percentage", 1L, 100L)), ("samples", bl_int(args, "samples", 1L, 65536L))] {
+    match x.1 {
+      Some(n) => pairs.push((x.0, json::Json::int(n)))
+      None => ()
+    }
+  }
+  let worker = fs_read(w, bl_join(self.place.os, self.scripts, "render_job.py")).unwrap_or("")
+  if worker == "" || !(fs_write(w, script, worker) is Ok(_)) || !(fs_write(w, input, comma_protocol::encode(bl_obj(pairs))) is Ok(_)) {
+    return Err("Comma could not prepare the render job.")
+  }
+  let job = BlJob::{ id, request: rid, instance: c.id, created: comma_protocol::format_utc_iso_ms(clock_now_ms(w)), output, state: "running", ended: "", error: "", seconds: -1.0, resolution: [], log: "", child: None, canceling: false, tail: [], out_line: "", err_line: "" }
+  self.jobs.set(id, job)
+  self.save(w, job)
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), stdin: proc::Stdio::Null, stdout: proc::Stdio::Pipe, stderr: proc::Stdio::Pipe }
+  match proc::start(w, [c.binary, "-b", snapshot, "--python", script, "--", input], opts) {
+    Ok(child) => job.child = Some(child)
+    Err(e) => self.finish(w, job, "failed", e.message)
+  }
+  // (finished jobs kept in memory: at most 50; older ones are read from their folder)
+  for x in self.jobs.keys() {
+    match self.jobs.get(x) {
+      Some(o) if bl_terminal(o.state) && self.jobs.length() > 50 => { let _ = self.jobs.remove(x) }
+      _ => ()
+    }
+  }
+  Ok(job)
+}
+
+fn BlenderServe::job(self : BlenderServe, w : World, args : json::Json, k : (json::Json) -> Unit) -> Unit {
+  let id = args.get_str("job_id").unwrap_or("")
+  let max = bl_int(args, "max_size", 256L, 2048L).unwrap_or(1280L).to_int()
+  let say = fn() {
+    match self.get(w, id) {
+      None => k(blender_tool_error("unknown_job", "No render job " + id + " on this computer."))
+      Some(j) if j.state != "done" => k(blender_tool_result(bl_job_view(j), is_error=j.state == "failed"))
+      Some(j) =>
+        match self.image(w, j.output, max) {
+          Ok((b64, iw, ih)) => {
+            let v = bl_job_view(j)
+            let text = v.set_field("preview", bl_obj([("width", json::Json::int(iw.to_int64())), ("height", json::Json::int(ih.to_int64()))])).unwrap_or(v)
+            k(bl_obj([("content", json::Json::arr([bl_obj([("type", bl_str("text")), ("text", bl_str(comma_protocol::encode(text)))]), bl_obj([("type", bl_str("image")), ("data", bl_str(b64)), ("mimeType", bl_str("image/jpeg"))])])), ("structuredContent", v)]))
+          }
+          Err(e) => k(e)
+        }
+    }
+  }
+  match args.get_str("op").unwrap_or("status") {
+    "status" => say()
+    "cancel" =>
+      match self.get(w, id) {
+        Some(j) if !bl_terminal(j.state) && !self.cancel(w, j) =>
+          k(blender_tool_error("cancel_pending", "The render is being stopped; call job with op=status to see it end."))
+        _ => say()
+      }
+    "wait" => {
+      let ms = bl_int(args, "wait_seconds", 1L, 20L).unwrap_or(20L) * 1000L
+      match self.get(w, id) {
+        Some(j) if !bl_terminal(j.state) => {
+          // (each wait its own: another wait for the same job ends on its own)
+          self.serial = self.serial + 1
+          let wid = self.serial
+          let said = [false]
+          let once = fn() {
+            if !said[0] {
+              said[0] = true
+              let kept : Array[(Int, String, Int64, () -> Unit)] = []
+              for x in self.job_waits {
+                if x.0 != wid { kept.push(x) }
+              }
+              self.job_waits.clear()
+              self.job_waits.extend(kept)
+              say()
+            }
+          }
+          self.job_waits.push((wid, id, clock_now_ms(w) + (if ms < BLENDER_JOB_WAIT_MS { ms } else { BLENDER_JOB_WAIT_MS }), once))
+        }
+        _ => say()
+      }
+    }
+    _ => k(blender_tool_error("bad_arguments", "op is status, wait or cancel."))
+  }
+}
+
+/// What the client control was asked (an HTTP request read so far): None while it is still coming; Err((status, why))
+/// to answer at once, checked in this order once its head is in: the bearer `token` (401, before anything else is read),
+/// the body's size (413), the route (404); Ok((the MCP server named, the body)).
+pub fn blender_control_request(raw : String, token : String) -> Option[Result[(String, String), (Int, String)]] {
+  let end = raw.index_of("\r\n\r\n")
+  if end < 0 { return if raw.length() > BL_MAX_HEAD { Some(Err((413, "Request head exceeds limit."))) } else { None } }
+  let lines = raw.slice(0, end).split("\r\n")
+  let first = lines[0].to_string().split(" ")
+  let mut want = 0
+  let mut bearer = ""
+  for l in lines {
+    let s = l.to_string()
+    let colon = s.index_of(":")
+    if colon > 0 {
+      let key = comma_protocol::ascii_lower(s.slice(0, colon).to_string())
+      let value = s.slice(colon + 1, s.length()).trim(" ").to_string()
+      if key == "content-length" { want = value.to_int().unwrap_or(-1) } else if key == "authorization" && value.starts_with("Bearer ") { bearer = value.slice(7, value.length()).to_string() }
+    }
+  }
+  if !blender_same(bearer, token) { return Some(Err((401, "Unauthorized."))) }
+  if want < 0 || want > BL_MAX_BODY { return Some(Err((413, "Request body exceeds limit."))) }
+  let path = if first.length() > 1 { first[1].to_string() } else { "" }
+  if first[0].to_string() != "POST" || !path.starts_with("/v1/mcp/") { return Some(Err((404, "Not found."))) }
+  if raw.length() - end - 4 < want { return None }
+  Some(Ok((path.slice(8, path.length()).to_string(), raw.slice(end + 4, end + 4 + want).to_string())))
+}
+fn bl_http(status : Int, body : String) -> String {
+  let reason = match status { 200 => "OK"; 202 => "Accepted"; 400 => "Bad Request"; 401 => "Unauthorized"; 404 => "Not Found"; 413 => "Payload Too Large"; _ => "Internal Server Error" }
+  "HTTP/1.1 " + status.to_string() + " " + reason + "\r\ncontent-type: application/json\r\ncontent-length: " + body.to_bytes().length().to_string() + "\r\nconnection: close\r\n\r\n" + body
+}
+fn BlenderServe::answer(self : BlenderServe, w : World, fd : Int, serial : Int, status : Int, body : String) -> Unit {
+  match self.https.get(fd) {
+    Some(x) if x.0 == serial => { let _ = self.https.remove(fd); self.send(w, fd, bl_http(status, body), close=true) }
+    _ => ()
+  }
+}
+fn BlenderServe::control(self : BlenderServe, w : World, fd : Int, x : (Int, Int64, String)) -> Unit {
+  match blender_control_request(x.2, self.control_token) {
+    None => ()
+    Some(Err((status, why))) => self.answer(w, fd, x.0, status, comma_protocol::encode(bl_obj([("error", bl_str(why))])))
+    Some(Ok((server, body))) => {
+      // (read no more: its answer may come later)
+      let _ = poll_ctl(w, self.pfd, 3, fd, 0)
+      self.https.set(fd, (x.0, x.1, ""))
+      if server != "blender" { self.answer(w, fd, x.0, 404, "{\"error\":\"Unknown MCP server.\"}") } else {
+        match json::parse(body) {
+          Ok(m) => self.mcp(w, m, fn(r : Option[json::Json]) {
+            match r { Some(v) => self.answer(w, fd, x.0, 200, comma_protocol::encode(v)); None => self.answer(w, fd, x.0, 202, "") }
+          })
+          Err(_) => self.answer(w, fd, x.0, 400, "{\"error\":\"Invalid JSON body.\"}")
+        }
+      }
+    }
+  }
+}
+fn BlenderServe::heard(self : BlenderServe, w : World, c : BlConn) -> Unit {
+  let max = if c.id == "" { BL_MAX_HELLO } else { BL_MAX_FRAME }
+  let (msgs, rest) = match blender_unframe(c.buf, max~) {
+    Ok(x) => x
+    Err(_) => {
+      self.drop(w, c.fd)
+      return
+    }
+  }
+  c.buf = rest
+  for m in msgs {
+    if c.id == "" {
+      match blender_hello(m, self.token) {
+        Some((id, pid, version, binary)) => {
+          c.id = id
+          c.pid = pid
+          c.version = version
+          c.binary = binary
+          for old in self.live.copy() {
+            if old.id == id { self.drop(w, old.fd) }
+          }
+          self.live.push(c)
+          self.publish(w)
+        }
+        None => {
+          self.drop(w, c.fd)
+          return
+        }
+      }
+    } else if m.get_str("type") == Some("reply") {
+      let id = m.get_str("id").unwrap_or("")
+      match self.waits.get(id) {
+        Some(x) if x.serial == c.serial => {
+          let _ = self.waits.remove(id)
+          (x.done)(if m.get_bool("ok") == Some(true) { Ok(m.get("result").unwrap_or(json::Json::null())) } else { Err(m.get_str("error").unwrap_or("Blender failed.")) })
+        }
+        _ => ()
+      }
+    }
+  }
+}
+
+/// What has a time: operations unanswered, waits for jobs, hellos not said, requests and replies left hanging; and the
+/// workers' output and ends.
+pub fn BlenderServe::tick(self : BlenderServe, w : World) -> Unit {
+  let now = clock_now_ms(w)
+  for id in self.waits.keys() {
+    match self.waits.get(id) {
+      Some(x) if x.deadline <= now => {
+        let _ = self.waits.remove(id)
+        (x.done)(Err("Blender did not answer in " + x.secs.to_string() + " seconds; it may be busy. The operation may still finish."))
+      }
+      _ => ()
+    }
+  }
+  for x in self.job_waits.copy() {
+    if x.2 <= now { (x.3)() }
+  }
+  for fd in self.conns.keys() {
+    match self.conns.get(fd) {
+      Some(c) if c.id == "" && now - c.came > BL_HELLO_MS => self.drop(w, fd)
+      _ => ()
+    }
+  }
+  for fd in self.https.keys() {
+    match self.https.get(fd) {
+      Some(x) if now - x.1 > 60000L => self.answer(w, fd, x.0, 500, "{\"error\":\"Client-control request failed.\"}")
+      _ => ()
+    }
+  }
+  for fd in self.outbox.keys() {
+    match self.outbox.get(fd) {
+      Some(x) if x.2 <= now => self.close_fd(w, fd)
+      _ => ()
+    }
+  }
+  for id in self.jobs.keys() {
+    match self.jobs.get(id) {
+      Some(j) =>
+        match j.child {
+          Some(ch) => {
+            bl_read_worker(w, j)
+            match proc::child_try_wait(w, ch) {
+              // (only an end the system confirmed: an error is asked again next time)
+              Ok(Some(_)) => if j.canceling { self.finish(w, j, "canceled", "") } else { self.finish(w, j, "failed", "Blender stopped before the render finished.") }
+              _ => ()
+            }
+          }
+          None => ()
+        }
+      None => ()
+    }
+  }
+}
+
+// (stopped at once: nothing more probed or said; the workers stopped and let go, their snapshots removed and their
+// records left running, so the next run says they were interrupted; every socket and the bridge file let go)
+fn BlenderServe::stop(self : BlenderServe, w : World) -> Unit {
+  self.stopping = true
+  self.probe_stop.store(1)
+  let running : Array[BlJob] = []
+  let chs : Array[proc::Child] = []
+  for id in self.jobs.keys() {
+    match self.jobs.get(id) {
+      Some(j) =>
+        match j.child {
+          Some(ch) => {
+            running.push(j)
+            chs.push(ch)
+          }
+          None => ()
+        }
+      None => ()
+    }
+  }
+  // (only a worker seen to end is let go and its snapshot removed: one still running may be writing it, and leaves
+  // with this process; its record stays running, so the next run says it was interrupted)
+  let ended = bl_stop_workers(w, chs, 2000)
+  for i, j in running {
+    if ended[i] {
+      match j.child {
+        Some(ch) => proc::child_close(w, ch)
+        None => ()
+      }
+      j.child = None
+      let _ = fs_remove(w, bl_join(self.place.os, self.job_dir(j.id), "snapshot.blend"))
+    }
+  }
+  for fd in self.conns.keys() { self.drop(w, fd) }
+  for fd in self.https.keys() { self.close_fd(w, fd) }
+  for fd in self.outbox.keys() { self.close_fd(w, fd) }
+  for fd in [self.bridge_fd, self.control_fd] {
+    if fd >= 0 { tcp_close(w, fd) }
+  }
+  let _ = fs_remove(w, self.path("bridge.json"))
+  poll_close(w, self.pfd)
+}
+
+/// The service's loop on its own thread, with its probing thread: `asks` from the render thread until `BlStop`.
+pub fn blender_serve(w : World, s : BlenderServe, asks : Channel[BlenderAsk]) -> Unit {
+  let probe_said : Channel[(Int, String)] = Channel::new(0)
+  let probe_asks : Channel[BlProbe] = Channel::new(0)
+  let probe_stop = s.probe_stop
+  s.probe_asks = probe_asks
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit { blender_probe(w, probe_asks, probe_said, probe_stop) })
+    bl_loop(w, s, asks, probe_said)
+    probe_stop.store(1)
+    probe_asks.close()
+  })
+}
+
+fn bl_loop(w : World, s : BlenderServe, asks : Channel[BlenderAsk], probe_said : Channel[(Int, String)]) -> Unit {
+  s.pfd = poll_create(w)
+  if s.control_fd >= 0 {
+    let _ = tcp_set_nonblock(w, s.control_fd, true)
+    let _ = poll_ctl(w, s.pfd, 1, s.control_fd, 1)
+  }
+  // (at the app's start, when on: listen again and refresh the scripts already there, `resume`)
+  if s.enabled(w) {
+    let template = fs_read(w, bl_join(s.place.os, s.scripts, "comma_bridge.py")).unwrap_or("")
+    if s.listen(w) && template.starts_with(BLENDER_SCRIPT_MARK) {
+      let _ = blender_install_scripts(w, s.place, blender_installed_versions(w, s.place), blender_render_script(template, s.path("bridge.json")))
+    }
+  }
+  let fds : Array[Int] = []
+  let evs : Array[Int] = []
+  let got : Array[BlenderAsk] = []
+  let answers : Array[(Int, String)] = []
+  let emit = s.emit
+  while true {
+    got.clear()
+    while asks.try_drain(got, 16) is Ok(n) && n > 0 { }
+    for a in got {
+      match a {
+        BlenderAsk::BlRead => s.publish(w)
+        BlenderAsk::BlSwitch(on, op) => s.turn(w, on, fn(ok : Bool) { emit(BlenderSaid::BlDone(op, ok)) })
+        BlenderAsk::BlStart => {
+          let (why, path, _) = s.open(w, "")
+          emit(BlenderSaid::BlOpened(why, path))
+        }
+        BlenderAsk::BlPicked(p, op) => s.choose(w, p, fn(ok : Bool) { emit(BlenderSaid::BlDone(op, ok)) })
+        BlenderAsk::BlStop => {
+          s.stop(w)
+          return
+        }
+      }
+    }
+    answers.clear()
+    while probe_said.try_drain(answers, 16) is Ok(n) && n > 0 { }
+    for x in answers {
+      match s.probes.get(x.0) {
+        Some(k) => {
+          let _ = s.probes.remove(x.0)
+          k(x.1)
+        }
+        None => ()
+      }
+    }
+    s.tick(w)
+    fds.clear()
+    evs.clear()
+    let n = poll_wait(w, s.pfd, fds, evs, 32, 50)
+    for i in 0..<n {
+      let fd = fds[i]
+      if fd == s.control_fd || fd == s.bridge_fd {
+        let mut c = tcp_accept_nb(w, fd)
+        while c >= 0 {
+          s.serial = s.serial + 1
+          let full = (if fd == s.control_fd { s.https.length() } else { s.conns.length() }) >= BL_MAX_CONNS
+          if full || !tcp_set_nonblock(w, c, true) || !poll_ctl(w, s.pfd, 1, c, 1) {
+            tcp_close(w, c)
+          } else if fd == s.control_fd {
+            s.https.set(c, (s.serial, clock_now_ms(w), ""))
+          } else {
+            s.conns.set(c, BlConn::{ fd: c, serial: s.serial, came: clock_now_ms(w), buf: "", id: "", pid: 0, version: "", binary: "" })
+          }
+          c = tcp_accept_nb(w, fd)
+        }
+        continue
+      }
+      s.event(w, fd, evs[i])
+    }
+  }
+}
+
+/// One readiness of `fd` (1 read, 2 write, 4 error or hang-up): written on first; a socket let go by that is done with,
+/// never read or closed again; one gone or broken with nothing to read let go.
+pub fn BlenderServe::event(self : BlenderServe, w : World, fd : Int, ev : Int) -> Unit {
+  if (ev & 2) != 0 && !self.flush(w, fd) { return }
+  if (ev & 1) == 0 {
+    if (ev & 4) != 0 { self.close_fd(w, fd) }
+    return
+  }
+  let sb = StringBuilder::new()
+  let r = tcp_read_nb(w, fd, sb, 1048576)
+  match (self.conns.get(fd), self.https.get(fd)) {
+    (Some(c), _) =>
+      if r == 0 || r == -1 {
+        self.drop(w, fd)
+      } else if r > 0 {
+        c.buf = c.buf + sb.to_string()
+        self.heard(w, c)
+      }
+    (_, Some(x)) =>
+      if r == 0 || r == -1 {
+        self.close_fd(w, fd)
+      } else if x.2.length() + r > BL_MAX_BODY + BL_MAX_HEAD {
+        self.answer(w, fd, x.0, 413, "{\"error\":\"Request body exceeds limit.\"}")
+      } else if r > 0 {
+        let now = (x.0, x.1, x.2 + sb.to_string())
+        self.https.set(fd, now)
+        self.control(w, fd, now)
+      }
+    _ => if r == 0 || r == -1 { self.close_fd(w, fd) }
+  }
+}

@@ -204,12 +204,12 @@ pub fn browser_import_result_message(result : BrowserImportResult, mac~ : Bool =
     "permission-required" => msg(if mac { "settings_browser_import_permission" } else { "settings_browser_import_permission_other" })
     "not-found" => msg("settings_browser_import_not_found")
     "busy" => msg("settings_browser_import_busy")
-    "unsupported-encryption" => en_zh("This browser uses an encryption format Comma cannot read yet.", "该浏览器使用了 Comma 暂不支持读取的加密格式。")
+    "unsupported-encryption" => msg("browser_import_encryption_unsupported_detail")
     _ => msg("settings_browser_import_failed")
   }
   if result.truncated {
     let sep = if locale() == comma_i18n::Locale::ZhCn { "" } else { " " }
-    base + sep + en_zh("Some cookies were skipped because the database exceeded the safety limit.", "部分 Cookie 因超出单次安全上限而未导入。")
+    base + sep + msg("browser_import_cookies_over_limit")
   } else {
     base
   }
@@ -224,7 +224,7 @@ pub fn browser_import_outcome_status(outcome : BrowserImportProfileOutcome, mac~
       "keychain-denied" => msg(if mac { "browser_import_row_keychain" } else { "browser_import_row_keychain_other" })
       "permission-required" => msg(if mac { "browser_import_needs_permission" } else { "browser_import_needs_permission_other" })
       "not-found" => msg("browser_import_row_not_found")
-      "unsupported-encryption" => en_zh("Unsupported encryption", "加密暂不支持")
+      "unsupported-encryption" => msg("browser_import_encryption_unsupported")
       _ => msg("browser_import_row_failed")
     }
     return ("warning", label)

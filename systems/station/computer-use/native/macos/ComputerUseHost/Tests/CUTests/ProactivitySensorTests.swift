@@ -1002,6 +1002,16 @@ private struct FakePasteTarget: ProactivityPasteTarget {
     @Test func aSecretOnTheClipboardIsSeenFromItsTypesAlone() {
         #expect(ProactivityClipboardSnapshot.holdsSensitive([["public.utf8-plain-text", "org.nspasteboard.ConcealedType"]]))
         #expect(!ProactivityClipboardSnapshot.holdsSensitive([["public.utf8-plain-text"], ["public.png"]]))
+        #expect(!ProactivityClipboardSnapshot.holdsSensitive([[ProactivityClipboardSnapshot.internalRestoreType, "public.utf8-plain-text"]]))
+    }
+
+    @Test func anInternalClipboardRestoreMarkerSyncsCountOnlyWhileOwnWritesIgnoreAndNormalClipboardsInspect() {
+        #expect(ProactivityClipboardSnapshot.pollAction(changeCount: 7, ownWrites: [7], types: ["public.png"]) == .ignore)
+        #expect(ProactivityClipboardSnapshot.pollAction(changeCount: 7, ownWrites: [7], types: [ProactivityClipboardSnapshot.internalRestoreType]) == .ignore)
+        #expect(ProactivityClipboardSnapshot.pollAction(changeCount: 8, ownWrites: [7], types: [ProactivityClipboardSnapshot.internalRestoreType, "public.png"]) == .syncCountOnly)
+        #expect(ProactivityClipboardSnapshot.pollAction(changeCount: 8, ownWrites: [7], types: [ProactivityClipboardSnapshot.internalRestoreType, "public.file-url"]) == .syncCountOnly)
+        #expect(ProactivityClipboardSnapshot.pollAction(changeCount: 8, ownWrites: [7], types: ["public.png", "public.file-url"]) == .inspect)
+        #expect(ProactivityClipboardSnapshot.pollAction(changeCount: 8, ownWrites: [], types: ["public.utf8-plain-text"]) == .inspect)
     }
 
     @Test func aValueReadThatFailedNeverYieldsAValue() {
@@ -1245,12 +1255,15 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         #expect(!allow(title: "Private Window"))
         #expect(!allow(title: "2026 payroll sheet"))
 
-        // Fullscreen allowlisted chat may activate, while Electron writing, non-allowlisted, browser, and blocked fullscreen never activate.
+        // Fullscreen allowlisted chat and contracted Electron writing apps (when allowAllApps=true) may activate,
+        // while non-allowlisted, browser, and blocked fullscreen apps never activate.
         var fullscreenChat = chat
         fullscreenChat.windowFullscreen = true
         #expect(allow(fullscreenChat, bundleId: "com.tinyspeck.slackmacgap"))
-        #expect(!allow(fullscreenChat, bundleId: "notion.id"))
-        #expect(!allow(fullscreenChat, bundleId: "md.obsidian"))
+        #expect(allow(fullscreenChat, bundleId: "notion.id"))
+        #expect(allow(fullscreenChat, bundleId: "md.obsidian"))
+        #expect(!allow(fullscreenChat, policy: composerPolicy, bundleId: "notion.id"))
+        #expect(!allow(fullscreenChat, policy: composerPolicy, bundleId: "md.obsidian"))
         #expect(!allow(fullscreenChat, bundleId: "com.apple.QuickTimePlayerX"))
         #expect(!allow(fullscreenChat, bundleId: "com.google.Chrome"))
 
@@ -1293,18 +1306,32 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         }
     }
 
-    @Test func fullscreenPolicyAllowsOnlyConfiguredNonBlockedChatComposers() {
+    @Test func fullscreenPolicyAllowsOnlyConfiguredNonBlockedChatAndWritingComposers() {
         var policy = composerPolicy
         policy.allowAllApps = true
+        policy.webAreaComposerBundleIds.insert("com.apple.Notes")
 
-        // Allowlisted chat/composer passes fullscreen in both policy and sample.
-        #expect(policy.allowsFullscreen("com.tinyspeck.slackmacgap"))
+        // Allowlisted chat/composer and local writing apps (Notes/Notion/Obsidian) pass fullscreen in both policy and sample.
+        for bundleId in ["com.tinyspeck.slackmacgap", "com.apple.Notes", "notion.id", "md.obsidian"] {
+            #expect(policy.allowsFullscreen(bundleId), "\(bundleId)")
+            var fullscreenCtx = ProactivitySampleContext(bundleId: bundleId, windowFullscreen: true)
+            fullscreenCtx.windowMetadataTrusted = true
+            var el = FakeElement()
+            let res = sample(&el, fullscreenCtx, policy: policy)
+            #expect(res.veto == nil, "\(bundleId)")
+            #expect(res.element?.value == "send the PDF", "\(bundleId)")
+        }
+        // Electron writing apps and non-allowlisted web-area composers require allowAllApps=true for fullscreen.
+        #expect(!composerPolicy.allowsFullscreen("notion.id"))
+        #expect(!composerPolicy.allowsFullscreen("md.obsidian"))
+        var restrictedNotesPolicy = composerPolicy
+        restrictedNotesPolicy.allowAllApps = false
+        restrictedNotesPolicy.webAreaComposerBundleIds.insert("com.apple.Notes")
+        #expect(!restrictedNotesPolicy.allowsFullscreen("com.apple.Notes"))
+        restrictedNotesPolicy.allowAllApps = true
+        #expect(restrictedNotesPolicy.allowsFullscreen("com.apple.Notes"))
         var fullscreenChat = chat
         fullscreenChat.windowFullscreen = true
-        var chatElement = FakeElement()
-        let chatResult = sample(&chatElement, fullscreenChat, policy: policy)
-        #expect(chatResult.veto == nil)
-        #expect(chatResult.element?.value == "send the PDF")
 
         // Unconfigured policy, video players, unknown apps, browsers, password managers and user-blocked apps stay vetoed.
         #expect(!ProactivityComposerPolicy(allowedBundleIds: ["com.tinyspeck.slackmacgap"]).allowsFullscreen("com.tinyspeck.slackmacgap"))
@@ -1383,5 +1410,43 @@ private struct FakePasteTarget: ProactivityPasteTarget {
             .restoreResult(requestId: "r1", restored: true, changeCount: 9)
         )) as? [String: Any])
         #expect(restoreJson["changeCount"] as? Int == 9)
+
+        // Pasteboard payload includes both fileURL and PNG bytes for private clipshots, fileOnly otherwise.
+        #expect(ProactivityClipboardScreenshot.pasteboardPayload(atPath: saved, inDir: clipDir.path) == .fileAndPNG(
+            url: URL(fileURLWithPath: saved), png: payload
+        ))
+        #expect(ProactivityClipboardScreenshot.pasteboardPayload(atPath: outside.path, inDir: clipDir.path) == .fileOnly(
+            url: URL(fileURLWithPath: outside.path)
+        ))
+        #expect(ProactivityClipboardScreenshot.pasteboardPayload(atPath: nonPng, inDir: clipDir.path) == .fileOnly(
+            url: URL(fileURLWithPath: nonPng)
+        ))
+    }
+
+    @Test func windowFallbackAndAXAttemptBitPoliciesHandleAbsentAndTransientErrors() {
+        // Fallback to kAXMainWindowAttribute only when kAXFocusedWindowAttribute is absent.
+        for absent: Int32 in [-25205, -25208, -25212] {
+            #expect(ProactivityWindowFallback.shouldFallbackToMainWindow(focusedError: absent), "\(absent)")
+        }
+        for noFallback: Int32 in [0, -25200, -25202, -25204, -25211] {
+            #expect(!ProactivityWindowFallback.shouldFallbackToMainWindow(focusedError: noFallback), "\(noFallback)")
+        }
+
+        // Only transient kAXErrorCannotComplete (-25204) clears the attempt bit (preserving other bits like Phase-B bit 2);
+        // permanent errors retain the bit without marking a transient clear.
+        let transientRead = ProactivityAXActivationPolicy.nextAttemptFlags(current: 1, fallback: false, readError: -25204, setError: nil)
+        #expect(transientRead.flags == 0 && transientRead.clearedTransient)
+        let transientSet = ProactivityAXActivationPolicy.nextAttemptFlags(current: 3, fallback: false, readError: 0, setError: -25204)
+        #expect(transientSet.flags == 2 && transientSet.clearedTransient)
+        let transientFallbackSet = ProactivityAXActivationPolicy.nextAttemptFlags(current: 6, fallback: true, readError: -25212, setError: -25204)
+        #expect(transientFallbackSet.flags == 2 && transientFallbackSet.clearedTransient)
+        for permanent: Int32 in [-25205, -25208, -25201, -25200, -25202] {
+            let r = ProactivityAXActivationPolicy.nextAttemptFlags(current: 1, fallback: false, readError: permanent, setError: nil)
+            #expect(r.flags == 1 && !r.clearedTransient, "read \(permanent)")
+            let s = ProactivityAXActivationPolicy.nextAttemptFlags(current: 1, fallback: false, readError: 0, setError: permanent)
+            #expect(s.flags == 1 && !s.clearedTransient, "set \(permanent)")
+            let fb = ProactivityAXActivationPolicy.nextAttemptFlags(current: 6, fallback: true, readError: -25212, setError: permanent)
+            #expect(fb.flags == 6 && !fb.clearedTransient, "fallback set \(permanent)")
+        }
     }
 }

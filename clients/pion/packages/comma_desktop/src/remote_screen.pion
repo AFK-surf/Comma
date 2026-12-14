@@ -1,0 +1,981 @@
+// A computer's screen in the Chat Sidebar (`comma_app::ScreenPort`), as the Electron app's
+// `clients/packages/app/src/components/remote-screen/meshScreenStream.ts` shows one: a view opened on its station
+// (`ScreenWay`: a duplex request to `/screens/<id>/view`), its frames (comma_mesh's `screen_wire.pion`) decoded by the
+// host (Invar's `ui::Stream`, its `hostapi::stream_*`) and drawn in the panel's stage, each frame shown or let go
+// acknowledged (what the station paces the next by), a key frame asked once the decoder lost its state.
+//
+// A view that goes after it showed opens again by itself after 0.5, 1, 2, 4 and 8 s, the picture staying meanwhile; a
+// refusal, an app that went, or one that never showed, fails and waits for Try again. A station that says it is alive
+// (each 2 s) and is heard from for 5 s no more is no longer live. Each view opened has a decoder of its own: what one
+// before it says, late, reaches nothing. As `screenDecoder.ts`: H.265 that breaks or holds frames back before it
+// showed one is not asked for again, the view opened again at once for H.264; three breaks in a row, 60 frames let go,
+// or 5 s of frames handed over and none done, no frame shown between, open the view again after a wait, as a view that
+// went. Watch or Control changes on the open view (a `control` frame) where the station switches so; one from before
+// keeps what the view opened with. A computer's own display and a device of it (`android:…`, `simulator:…`, whose
+// station takes its own form of input: one finger, the wheel, keys and text) are driven here; a Task's sandbox is
+// watched. While it drives, the pointer, the wheel and the keyboard go to it (`remote_screen_input.pion`), a paste of
+// text onto its clipboard where its listing carries text (else typed), and a copy made on it comes onto this device's
+// clipboard; while it watches, nothing does. What is held down on the computer is let go of
+// (`ScreenStreamStage.tsx` `letGo`) before it watches, as its keys lose the focus, as a drag is called off, and as it
+// closes. Where the station draws no pointer in the pictures, its `cursor` is drawn over them, but while this
+// pointer drives it there. Its figures (`comma_app::ScreenStats`) are counted from the first frame of the view open
+// now and said as the station says them; its picture is read back for Ask Comma. Its panel let go, everything goes
+// with it: the view closed, the decoder closed, its timers off.
+
+import "comma_app"
+import "comma_core"
+import "comma_mesh"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+import "ui_svg"
+import "view"
+
+///|
+/// The way a view's bytes go to and from a station (`ScreenViewOpen`, the core's `devices.openScreenView`):
+/// `open(device, task, screen, ask, bytes, ended)` opens a view of `device`'s `screen` (`display`, `android:…`,
+/// `simulator:…`; of Task `task`'s sandbox where it is one) with `ask` (the `x-comma-screen` header) and gives its id;
+/// the station's bytes come to `bytes` as they come, then once `ended(code, why)` (code "" it finished, else why it
+/// failed: `unreachable`, `forbidden`, …), both on the render thread. `write(id, bytes)` sends frames on it,
+/// `close(id)` ends it, then nothing more is said of it. `listed(id)` is the screen as the station listed it for the
+/// view (its `clipboard` types), null where it is not known.
+pub struct ScreenWay {
+  open : (String, String, String, String, (Bytes) -> Unit, (String, String) -> Unit) -> Int
+  write : (Int, Bytes) -> Unit
+  close : (Int) -> Unit
+  listed : (Int) -> json::Json
+}
+
+// The station's clipboard frame (`clipboard`, kind 4): a copy made on the screen, to a view that drives it.
+let station_clipboard : Int = 4
+// After a view that showed went, it opens again after each of these (`AGAIN_AFTER_MS`).
+let again_after_ms : Array[Double] = [500.0, 1000.0, 2000.0, 4000.0, 8000.0]
+// Seconds of hearing nothing from a station that says it is alive before what shows is no longer live.
+let silent_after_s : Int = 5
+// Breaks of the decoder in a row, no frame shown between, before the view opens again (`DECODER_FAILURES`).
+let decoder_failures : Int = 3
+// Frames let go in a row, none shown, before that counts as the decoder failing.
+let frames_let_go : Int = 60
+// Seconds of frames handed to the decoder with none done before that counts as the decoder failing.
+let stalled_after_s : Int = 5
+
+///|
+/// One open screen in its panel.
+pub struct ScreenView {
+  device : String
+  task : String
+  screen : String
+  way : ScreenWay
+  codecs : Array[String]
+  pub now : signals::Signal[comma_app::ScreenNow]
+  pub control : signals::Signal[Bool]
+  pub refused : signals::Signal[String]
+  pub again : signals::Signal[Bool]
+  cursor : signals::Signal[Option[(Double, Double, String)]]
+  size : signals::Signal[(Double, Double)]
+  // A device of the computer, driven by a finger (`deviceInput`).
+  touch : Bool
+  // The view's figures as the station and its config say them; its frames and their bytes counted beside them.
+  figures : signals::Signal[comma_app::ScreenStats]
+  mut frames : Int
+  mut frame_bytes : Int64
+  // When the frames and their bytes were last read (the frame clock, ms) and what they were, and the rate since the
+  // reading before (`streamRate`): read each second while it is live.
+  mut counted : Option[(Double, Int, Int64)]
+  mut rate : Option[(Double, Double)]
+  // Copies made on the screen put on this device's clipboard, and whether the last was text.
+  copies : signals::Signal[(Int, Bool)]
+  // The node its picture is drawn in.
+  mut pic : Option[view::View]
+  // The decoder of the view open now (`stream`), by the number of the view it is for.
+  stream_no : signals::Signal[Int]
+  mut stream : Option[ui::Stream]
+  mut node : Option[view::View]
+  mut call : Int
+  mut gen : Int
+  mut reader : comma_mesh::ScreenFrameReader
+  mut picture : (Int, Int)
+  mut shown : Bool
+  mut live : Bool
+  mut tries : Int
+  mut says : Bool
+  mut quiet : Int
+  mut silent : Bool
+  mut switches : Option[Bool]
+  mut opened : Bool
+  mut ended_said : Option[(String, String)]
+  mut closed : Bool
+  mut cancel_wait : () -> Unit
+  mut cancel_tick : () -> Unit
+  mut input : Option[InputFrame]
+  // What undoes each key and button held down on the computer, by what it is.
+  held : Array[(String, json::Json)]
+  // The frames of the view open now handed to its decoder and not done yet, and for how many seconds none was; its
+  // codec, whether it showed one, its breaks and the frames let go in a row since.
+  mut pending : Int
+  mut stalled : Int
+  mut codec : String
+  mut played : Bool
+  mut failures : Int
+  mut let_go : Int
+}
+
+///|
+/// A view of `device`'s `screen` on `way`, not open yet (`mount`); `codecs` what this host decodes, the one it would
+/// rather have first.
+pub fn ScreenView::new(way : ScreenWay, device : String, task : String, screen : String, codecs : Array[String]) -> ScreenView {
+  ScreenView::{
+    device, task, screen, way, codecs,
+    now: signals::signal(if codecs.length() == 0 { comma_app::ScreenNow::ScreenFailed(comma_app::screen_decoder_unsupported) } else { comma_app::ScreenNow::ScreenConnecting }),
+    control: signals::signal(false),
+    refused: signals::signal(""),
+    again: signals::signal(false),
+    cursor: signals::signal(None),
+    size: signals::signal((0.0, 0.0)),
+    touch: screen_is_device(screen),
+    figures: signals::signal(comma_app::screen_stats_none()),
+    frames: 0, frame_bytes: 0L, counted: None, rate: None,
+    copies: signals::signal((0, false)),
+    pic: None,
+    stream_no: signals::signal(1),
+    stream: None, node: None, call: -1, gen: 0, reader: comma_mesh::ScreenFrameReader::new(), picture: (0, 0),
+    shown: false, live: false, tries: 0, says: false, quiet: 0, silent: false, switches: None, opened: false, ended_said: None,
+    closed: false, cancel_wait: fn() { () }, cancel_tick: fn() { () }, input: None, held: [], pending: 0, stalled: 0, codec: "",
+    played: false, failures: 0, let_go: 0,
+  }
+}
+
+///|
+/// The codecs this host decodes, H.265 first (`decodable`).
+pub fn screen_codecs() -> Array[String] {
+  let out : Array[String] = []
+  if ui::h265_here() {
+    out.push("h265")
+  }
+  if ui::h264_here() {
+    out.push("h264")
+  }
+  out
+}
+
+///|
+/// The view in `slot`: its picture fitted whole, what the person does on it sent while it drives; then opened. The
+/// slot let go closes it.
+pub fn ScreenView::mount(self : ScreenView, slot : view::View) -> Unit {
+  self.node = Some(slot)
+  let frame = InputFrame::new(fn(e : json::Json) { self.send(e) }, device=self.touch)
+  self.input = Some(frame)
+  self.open()
+  let _ = ui::key_catcher_node(slot, comma_app::msg("remote_screen_keys"), fn(k : ui::KeyIn) { self.keyed(k) }, fn(kc : view::View) {
+    let _ = kc.fill()
+    // (its keys lose the focus: what is held is let go of)
+    kc.reacts(fn() { ui::key_catcher_focused(kc) }, fn(on : Bool) { if !on { self.let_go(false) } }, at_start=false)
+    // (each view's decoder drawn in its own node: the one before let go with its node)
+    kc.switch_by(fn() { self.stream_no.get() }, fn(v : view::View, _n : Int) {
+      let _ = v.fill()
+      match self.stream {
+        Some(s) => self.stage(kc, ui::stream(v, s, fit=ui::Fit::FitContain, closes=false).fill(), frame)
+        None => ()
+      }
+    })
+  }, paste=fn(text : String) { self.pasted(text) })
+  let _ = slot.owns(fn() { self.close() })
+  self.tick()
+}
+
+// What the person does on the picture `pic` (in key catcher `kc`), and the screen's pointer over it.
+// (a device's: one finger, the primary button's drag, its moves only while it is down and once a frame, its lift
+// where it ends (`useScreenTouchInput`); no other button, no hover)
+fn ScreenView::stage(self : ScreenView, kc : view::View, pic : view::View, frame : InputFrame) -> Unit {
+  self.pic = Some(pic)
+  let _ = pic.owns(fn() {
+    match self.pic {
+      Some(x) if physical_equal(x, pic) => self.pic = None
+      _ => ()
+    }
+  })
+  let _ = pic.on_layout(fn(_x : Double, _y : Double, w : Double, h : Double) { self.size.set((w, h)) })
+  let at = fn(x : Double, y : Double, w : Double, h : Double) { picture_fraction(x, y, w, h, self.picture.0, self.picture.1) }
+  let press = fn(down : Bool, p : (Double, Double), button : Int) {
+    frame.now()
+    let mods = ui::mods_held()
+    let what = "button:" + button.to_string()
+    if self.touch {
+      // (a finger goes down only where it drives a picture shown now, and lifts only where it went down)
+      if button != 0 {
+        return
+      }
+      if down {
+        if !self.control.untracked() || self.call < 0 || !self.live || !self.played || self.picture.0 <= 0 || self.picture.1 <= 0 {
+          return
+        }
+        self.hold(what, device_pointer("up", p))
+      } else {
+        if !self.holds(what) {
+          return
+        }
+        self.unhold(what)
+      }
+      self.send(device_pointer(if down { "down" } else { "up" }, p))
+      return
+    }
+    if down {
+      self.hold(what, screen_button(false, p, button))
+    } else {
+      self.unhold(what)
+    }
+    self.send(screen_button(down, p, button, mods~))
+  }
+  let _ = pic.on_drag(fn(d : view::Drag) {
+    let p = at(d.x, d.y, d.w, d.h)
+    match d.kind {
+      view::DragIs::Down => {
+        ui::key_catcher_focus_set(kc, true)
+        press(true, p, 0)
+      }
+      view::DragIs::Moved =>
+      if !self.touch {
+        frame.moved(p, mods=ui::mods_held())
+      } else if self.holds("button:0") {
+        // (a finger moves only while it is down, and lifts where it last was, should the drag be called off)
+        frame.moved(p)
+        self.hold("button:0", device_pointer("up", p))
+      }
+      view::DragIs::Up => press(false, p, 0)
+      // (called off: its buttons let go of, as a capture lost)
+      view::DragIs::Off => self.let_go(true)
+    }
+  })
+  let _ = pic.on_buttons(fn(b : view::Buttons) {
+    let (w, h) = pic.laid_size()
+    let p = at(b.x, b.y, w, h)
+    match b.went {
+      _ if self.touch => ()
+      view::ButtonWent::ButtonMoved => frame.moved(p, mods=ui::mods_held())
+      went => press(went == view::ButtonWent::ButtonDown, p, if b.button == 2 { 1 } else { 2 })
+    }
+  })
+  let _ = pic.on_pointer_moved(fn() {
+    if self.touch {
+      return
+    }
+    match pic.pointer_here() {
+      Some((x, y)) => {
+        let (w, h) = pic.laid_size()
+        frame.moved(at(x, y, w, h), mods=ui::mods_held())
+      }
+      None => ()
+    }
+  })
+  let _ = pic.on_wheel(fn(wh : view::Wheel) { frame.wheeled(at(wh.x, wh.y, wh.w, wh.h), wh.dx, wh.dy, mods=wh.mods) })
+  // (the screen's pointer: its own shape under this pointer while it drives, else drawn where the station says)
+  let _ = pic.cursor(view::Live::By(fn() { if self.control.get() { match self.cursor.get() { Some((_, _, shape)) => Some(cursor_of(shape)); None => None } } else { None } }))
+  self.pointer(kc, pic)
+}
+
+// (ScreenPointer.tsx `pointerPlace`: at the cursor's place in the picture fitted whole, as big as the picture's width
+// over 81, 11 to 20; none while hidden or while this pointer drives it over the picture; the arrow whatever its shape)
+fn ScreenView::pointer(self : ScreenView, kc : view::View, pic : view::View) -> Unit {
+  let place = fn() -> Option[(Double, Double, Double)] {
+    let (w, h) = self.size.get()
+    let (pw, ph) = (self.picture.0.to_double(), self.picture.1.to_double())
+    match self.cursor.get() {
+      Some((x, y, shape)) if shape != "none" && pw > 0.0 && ph > 0.0 && w > 0.0 && h > 0.0 && !(self.control.get() && pic.pointed()) => {
+        let scale = if w / pw < h / ph { w / pw } else { h / ph }
+        let side = pw * scale / 81.0
+        Some(((w - pw * scale) / 2.0 + x * pw * scale, (h - ph * scale) / 2.0 + y * ph * scale, if side < 11.0 { 11.0 } else if side > 20.0 { 20.0 } else { side.round() }))
+      }
+      _ => None
+    }
+  }
+  kc.show(fn() { place() is Some(_) }, fn(p : view::View) {
+    let _ = p.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false)).offset(view::Live::By(fn() { match place() { Some((x, y, _)) => (x, y); None => (0.0, 0.0) } }))
+    let _ = ui_svg::svg_node(p, view::Live::Is(screen_arrow), width=20.0, height=20.0).scale(view::Live::By(fn() { match place() { Some((_, _, size)) => size / 20.0; None => 1.0 } }), about=view::Pivot::At(0.0, 0.0))
+  })
+}
+
+// (ScreenPointer.tsx `ARROW_SHAPE`: the arrow's outline, its tip at 1, 1, white in a 1.2 dark edge)
+let screen_arrow : String = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\"><path d=\"M1,1L1,17L5,13.5L8,19.5L10.5,18.5L7.5,12.5L12.5,12.5Z\" fill=\"#ffffff\" stroke=\"#1b1c1f\" stroke-linejoin=\"round\" stroke-width=\"1.2\"/></svg>"
+
+// The pointer's shape under this pointer while it drives (`cursorOf`), as near as Invar's are.
+fn cursor_of(shape : String) -> view::Cursor {
+  match shape {
+    "text" | "vertical-text" => view::Cursor::IBeam
+    "pointer" => view::Cursor::Hand
+    "crosshair" => view::Cursor::Crosshair
+    "grab" => view::Cursor::Grab
+    "grabbing" => view::Cursor::Grabbing
+    "not-allowed" | "no-drop" => view::Cursor::NotAllowed
+    "ew-resize" | "col-resize" | "e-resize" | "w-resize" => view::Cursor::ResizeX
+    "ns-resize" | "row-resize" | "n-resize" | "s-resize" => view::Cursor::ResizeY
+    "nwse-resize" | "nw-resize" | "se-resize" => view::Cursor::ResizeNWSE
+    "nesw-resize" | "ne-resize" | "sw-resize" => view::Cursor::ResizeNESW
+    _ => view::Cursor::Arrow
+  }
+}
+
+/// Whether this view may drive what it shows: a computer's own display or a device of it, not a Task's sandbox.
+fn ScreenView::drives_here(self : ScreenView) -> Bool {
+  self.task == "" && (self.screen == "display" || self.touch)
+}
+
+/// Sends one input event while it drives an open view; nothing while it watches.
+fn ScreenView::send(self : ScreenView, e : json::Json) -> Unit {
+  if self.control.untracked() && self.call >= 0 {
+    self.write(comma_mesh::screen_input(e))
+  }
+}
+
+fn ScreenView::hold(self : ScreenView, what : String, release : json::Json) -> Unit {
+  self.unhold(what)
+  self.held.push((what, release))
+}
+
+fn ScreenView::holds(self : ScreenView, what : String) -> Bool {
+  for h in self.held {
+    if h.0 == what {
+      return true
+    }
+  }
+  false
+}
+
+fn ScreenView::unhold(self : ScreenView, what : String) -> Unit {
+  let kept = self.held.copy()
+  self.held.clear()
+  for h in kept {
+    if h.0 != what {
+      self.held.push(h)
+    }
+  }
+}
+
+/// What is held down on the computer let go of (`letGo`): its buttons alone, or its keys too. A device's finger lifts
+/// where it last was: its move waiting for the next frame is dropped first, none after its lift.
+fn ScreenView::let_go(self : ScreenView, buttons_only : Bool) -> Unit {
+  if self.touch && self.holds("button:0") {
+    match self.input { Some(f) => f.drop(); None => () }
+  }
+  let kept = self.held.copy()
+  self.held.clear()
+  for h in kept {
+    if buttons_only && !h.0.starts_with("button:") {
+      self.held.push(h)
+    } else {
+      self.send(h.1)
+    }
+  }
+}
+
+fn ScreenView::typed(self : ScreenView, text : String) -> Unit {
+  match self.input { Some(f) => f.now(); None => () }
+  for e in screen_texts(text, device=self.touch) {
+    self.send(e)
+  }
+}
+
+/// A paste here while it drives: onto the screen's clipboard and pasted there where its listing carries text (the
+/// station takes it only from a view that drives it), else typed; text over the clipboard's bound where it carries text
+/// is neither. What was pasted is said to nothing else.
+fn ScreenView::pasted(self : ScreenView, text : String) -> Unit {
+  if !self.control.untracked() || self.call < 0 || text == "" {
+    return
+  }
+  match screen_clip_paste(text, listed_clip_types((self.way.listed)(self.call))) {
+    ClipPaste::ClipFrame(frame) => {
+      match self.input { Some(f) => f.now(); None => () }
+      self.write(frame)
+    }
+    ClipPaste::ClipTyped => self.typed(text)
+    ClipPaste::ClipRefused => ()
+  }
+}
+
+/// A copy made on the screen while it drives (the station's clipboard frame): onto this device's clipboard.
+fn ScreenView::copied(self : ScreenView, payload : Bytes) -> Unit {
+  if !self.control.untracked() {
+    return
+  }
+  let text = match station_clip(payload) {
+    Some((true, b)) => {
+      ui::clipboard_set(b.to_string())
+      true
+    }
+    Some((false, b)) => {
+      ui::clipboard_set_png(b)
+      false
+    }
+    None => return
+  }
+  let (n, _) = self.copies.untracked()
+  self.copies.set((n + 1, text))
+}
+
+/// What a state says of the view's figures (`state.rtt`, `loss`, `latency`, `video`), kept as it changes.
+fn ScreenView::figures_said(self : ScreenView, payload : Bytes) -> Unit {
+  let v = match json::parse_bytes(payload) {
+    Ok(json::Json::Object(o)) => json::Json::Object(o)
+    _ => return
+  }
+  let num = fn(j : json::Json, k : String) -> Option[Double] {
+    match j.get(k) {
+      Some(n) => match n.as_f64() { Some(d) if d == d && d >= 0.0 && d < 1.0e9 => Some(d); _ => None }
+      None => None
+    }
+  }
+  let was = self.figures.untracked()
+  let mut now = was
+  match num(v, "rtt") { Some(r) => now = comma_app::ScreenStats::{ ..now, rtt: Some(r) }; None => () }
+  match num(v, "loss") { Some(l) => now = comma_app::ScreenStats::{ ..now, loss: Some(if l > 100.0 { 100.0 } else { l }) }; None => () }
+  match v.get("latency") {
+    Some(l) =>
+    match (num(l, "frame"), num(l, "before")) {
+      (Some(a), Some(b)) => now = comma_app::ScreenStats::{ ..now, latency: Some((a, b)) }
+      _ => ()
+    }
+    None => ()
+  }
+  match v.get("video") {
+    Some(vd) => {
+      let capture = match vd.get("capture") { Some(json::Json::Str(c)) if c.length() <= 64 => c; _ => now.capture }
+      let hardware = match vd.get("hardware") { Some(json::Json::Bool(h)) => Some(h); _ => now.hardware }
+      now = comma_app::ScreenStats::{ ..now, capture, hardware }
+    }
+    None => ()
+  }
+  if now != was {
+    self.figures.set(now)
+  }
+}
+
+fn ScreenView::keyed(self : ScreenView, k : ui::KeyIn) -> Unit {
+  match k {
+    ui::KeyIn::Text(t) => self.typed(t)
+    ui::KeyIn::Key(down, key, code, mods) => {
+      match self.input { Some(f) => f.now(); None => () }
+      if down {
+        self.hold("key:" + code, if self.touch { device_key(false, key, code, 0) } else { screen_key(false, key, code, 0) })
+      } else {
+        self.unhold("key:" + code)
+      }
+      self.send(if self.touch { device_key(down, key, code, mods) } else { screen_key(down, key, code, mods) })
+    }
+  }
+}
+
+fn ScreenView::write(self : ScreenView, b : Bytes) -> Unit {
+  if self.call >= 0 {
+    (self.way.write)(self.call, b)
+  }
+}
+
+///|
+/// Opens a view, as Watch or Control is asked now; failed at once where this host decodes nothing.
+pub fn ScreenView::open(self : ScreenView) -> Unit {
+  if self.closed {
+    return
+  }
+  if self.codecs.length() == 0 {
+    self.fail(comma_app::screen_decoder_unsupported)
+    return
+  }
+  self.gen += 1
+  let gen = self.gen
+  // (a decoder of its own: what the one before says, late, reaches nothing)
+  match self.stream { Some(old) => old.close(); None => () }
+  self.stream = Some(ui::Stream::new(shown=fn(ts : Double) { if gen == self.gen { self.frame_done(ts) } }, broken=fn() { if gen == self.gen { self.broke() } }))
+  self.stream_no.set(gen)
+  self.switches = None
+  self.opened = self.control.untracked()
+  self.ended_said = None
+  self.says = false
+  self.silent = false
+  self.quiet = 0
+  self.pending = 0
+  self.stalled = 0
+  self.played = false
+  self.failures = 0
+  self.let_go = 0
+  // (its picture's size is the new view's config's: none until it comes)
+  self.picture = (0, 0)
+  // (its figures counted from its own first frame: none of the view before)
+  self.frames = 0
+  self.frame_bytes = 0L
+  self.counted = None
+  self.rate = None
+  self.figures.set(comma_app::screen_stats_none())
+  self.reader = comma_mesh::ScreenFrameReader::new()
+  self.call = (self.way.open)(self.device, self.task, self.screen, comma_mesh::screen_ask(self.codecs, self.opened), fn(b : Bytes) {
+    if gen == self.gen {
+      self.bytes(b)
+    }
+  }, fn(code : String, why : String) {
+    if gen == self.gen {
+      self.ended(code, why)
+    }
+  })
+}
+
+/// The open view given up here (its decoder failed, its bytes were not frames): nothing more of it is heard.
+fn ScreenView::drop_call(self : ScreenView) -> Unit {
+  let call = self.call
+  self.gen += 1
+  self.call = -1
+  self.pending = 0
+  if call >= 0 {
+    (self.way.close)(call)
+  }
+}
+
+/// The station's bytes: each whole frame read and done.
+fn ScreenView::bytes(self : ScreenView, b : Bytes) -> Unit {
+  if self.closed {
+    return
+  }
+  self.quiet = 0
+  if self.silent {
+    // (heard again after a silence: what shows is live again)
+    self.silent = false
+    if self.shown {
+      self.live = true
+      self.now.set(comma_app::ScreenNow::ScreenLive)
+    }
+  }
+  let frames = match self.reader.push(b) {
+    Ok(fs) => fs
+    Err(why) => {
+      self.drop_call()
+      self.ended("bad_response", why)
+      return
+    }
+  }
+  let gen = self.gen
+  for f in frames {
+    // (a frame before ended the view, or another opened)
+    if gen != self.gen {
+      return
+    }
+    if f.0 == station_clipboard {
+      self.copied(f.1)
+      continue
+    }
+    if f.0 == comma_mesh::SCREEN_STATE {
+      self.figures_said(f.1)
+    }
+    match comma_mesh::screen_event(f.0, f.1) {
+      Some(comma_mesh::ScreenEvent::State(st)) => self.state(st)
+      Some(comma_mesh::ScreenEvent::Config(c)) => {
+        let avcc = comma_protocol::base64_decode(c.description).unwrap_or(Bytes::new(0))
+        self.picture = (c.width, c.height)
+        self.codec = c.codec
+        self.figures.set(comma_app::ScreenStats::{ ..self.figures.untracked(), codec: c.codec, width: c.width, height: c.height })
+        match self.stream {
+          Some(s) => if c.codec == "h265" { s.hevc(avcc, c.width, c.height) } else { s.h264(avcc, c.width, c.height) }
+          None => ()
+        }
+      }
+      Some(comma_mesh::ScreenEvent::Video(key, ts, data)) => {
+        self.frames += 1
+        self.frame_bytes += data.length().to_int64()
+        match self.stream {
+          Some(s) => {
+            self.pending += 1
+            s.frame(data, key, ts.to_double())
+          }
+          None => self.write(comma_mesh::screen_ack(ts))
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+fn ScreenView::state(self : ScreenView, st : comma_mesh::ScreenState) -> Unit {
+  if st.alive {
+    self.says = true
+  }
+  if self.switches is None && st.control is Some(_) {
+    self.switches = Some(st.switches)
+    // (switched while it opened: said now that the view runs, or, where the station keeps what it opened with, back)
+    if self.control.untracked() != self.opened {
+      if st.switches {
+        self.write(comma_mesh::screen_control(self.control.untracked()))
+      } else {
+        self.control.set(self.opened)
+      }
+    }
+  }
+  if st.refused != "" {
+    self.refused.set(st.refused)
+    self.let_go(false)
+    self.control.set(false)
+  }
+  if st.cursor is Some(_) {
+    self.cursor.set(st.cursor)
+  }
+  if st.ended != "" && st.ended != "finished" {
+    self.ended_said = Some((if st.ended_code != "" { st.ended_code } else { "screen_ended" }, st.ended))
+  }
+}
+
+/// A frame of the view open now drawn or let go: acknowledged; the first drawn makes it live.
+fn ScreenView::frame_done(self : ScreenView, ts : Double) -> Unit {
+  if self.closed || self.call < 0 {
+    return
+  }
+  self.pending = if self.pending > 0 { self.pending - 1 } else { 0 }
+  self.stalled = 0
+  self.write(comma_mesh::screen_ack(ts.to_int64()))
+  let drawn = match self.stream { Some(s) => s.shown_at() == Some(ts); None => false }
+  if !drawn {
+    self.let_go += 1
+    if self.codec == "h265" && !self.played && self.let_go >= 2 {
+      self.h265_instead()
+    } else if self.let_go >= frames_let_go {
+      self.let_go = 0
+      self.decoder_failed()
+    }
+    return
+  }
+  self.played = true
+  self.failures = 0
+  self.let_go = 0
+  if !self.live {
+    self.live = true
+    self.shown = true
+    self.tries = 0
+    self.again.set(false)
+    self.now.set(comma_app::ScreenNow::ScreenLive)
+  }
+}
+
+/// The decoder lost its state: H.265 that showed nothing yet is given up for H.264; else a key frame is asked, and at
+/// the third break in a row the view opens again after a wait.
+fn ScreenView::broke(self : ScreenView) -> Unit {
+  if self.closed || self.call < 0 {
+    return
+  }
+  self.stalled = 0
+  if self.codec == "h265" && !self.played {
+    self.h265_instead()
+    return
+  }
+  self.failures += 1
+  if self.failures >= decoder_failures {
+    self.decoder_failed()
+  } else {
+    self.write(comma_mesh::screen_keyframe())
+  }
+}
+
+/// H.265 asked no more of this view; it opens again at once (`h265Instead`, `reopen(…, true)`).
+fn ScreenView::h265_instead(self : ScreenView) -> Unit {
+  let kept = self.codecs.copy()
+  self.codecs.clear()
+  for c in kept {
+    if c != "h265" {
+      self.codecs.push(c)
+    }
+  }
+  self.drop_call()
+  self.live = false
+  self.now.set(comma_app::ScreenNow::ScreenConnecting)
+  self.open()
+}
+
+/// Its decoder failed again and again: the view opens again after a wait, as one that went (`reopen(…, false)`), at
+/// most as often; then it fails.
+fn ScreenView::decoder_failed(self : ScreenView) -> Unit {
+  self.drop_call()
+  if !self.again_later() {
+    self.fail("The screen's pictures could not be decoded.")
+  }
+}
+
+/// The view ended (`code` "" it finished): opened again after a wait where it had shown and trying again can help
+/// (`screenFailureRetries`), else failed.
+fn ScreenView::ended(self : ScreenView, code : String, why : String) -> Unit {
+  self.call = -1
+  self.pending = 0
+  if self.closed {
+    return
+  }
+  let (code, why) = match self.ended_said { Some(said) if code == "" => said; _ => (code, why) }
+  match self.input { Some(f) => f.drop(); None => () }
+  self.held.clear()
+  if self.shown && comma_app::screen_failure_retries(code) && comma_app::screen_failure_retries(why) && self.again_later() {
+    return
+  }
+  // (the words where they say more than the code does: an app that went is said by its words alone)
+  let words_say = why != "" && (code == "" || comma_app::screen_failure_kind(code) == comma_app::ScreenFailureKind::FailureOther) && comma_app::screen_failure_kind(why) != comma_app::ScreenFailureKind::FailureOther
+  self.fail(if words_say { why } else if code != "" { code } else if why != "" { why } else { "screen_ended" })
+}
+
+/// Opens it again after its next wait, the picture kept meanwhile; false once its waits are spent.
+fn ScreenView::again_later(self : ScreenView) -> Bool {
+  if self.tries >= again_after_ms.length() {
+    return false
+  }
+  let wait = again_after_ms[self.tries]
+  self.tries += 1
+  self.live = false
+  self.again.set(true)
+  self.now.set(comma_app::ScreenNow::ScreenConnecting)
+  match self.node {
+    Some(n) => self.cancel_wait = ui::after(n, wait, fn() { self.open() })
+    None => ()
+  }
+  true
+}
+
+fn ScreenView::fail(self : ScreenView, why : String) -> Unit {
+  self.live = false
+  self.now.set(comma_app::ScreenNow::ScreenFailed(why))
+}
+
+/// Each second: a station that says it is alive and was not heard for 5 s is no longer live; frames handed to the
+/// decoder for 5 s with none done count as its failing (H.265 that showed nothing given up for H.264).
+fn ScreenView::tick(self : ScreenView) -> Unit {
+  match self.node {
+    Some(n) =>
+    self.cancel_tick = ui::after(n, 1000.0, fn() {
+      if self.closed {
+        return
+      }
+      self.quiet += 1
+      if self.says && self.live && self.quiet > silent_after_s {
+        self.live = false
+        self.silent = true
+        self.now.set(comma_app::ScreenNow::ScreenConnecting)
+      }
+      // (its rates over the last second, while it shows)
+      if self.live {
+        let at = ui::clock_now()
+        match self.counted {
+          Some((was, f, b)) => self.rate = screen_rate(self.frames - f, self.frame_bytes - b, at - was)
+          None => ()
+        }
+        self.counted = Some((at, self.frames, self.frame_bytes))
+      } else {
+        self.counted = None
+        self.rate = None
+      }
+      self.stalled = if self.call >= 0 && self.pending > 0 { self.stalled + 1 } else { 0 }
+      if self.stalled >= stalled_after_s {
+        self.stalled = 0
+        if self.codec == "h265" && !self.played { self.h265_instead() } else { self.decoder_failed() }
+      }
+      self.tick()
+    })
+    None => ()
+  }
+}
+
+///|
+/// Try again: a view that failed (or waits to open again) opens now, from its first wait.
+pub fn ScreenView::retry(self : ScreenView) -> Unit {
+  (self.cancel_wait)()
+  self.let_go(false)
+  self.drop_call()
+  self.tries = 0
+  self.refused.set("")
+  self.now.set(comma_app::ScreenNow::ScreenConnecting)
+  self.open()
+}
+
+///|
+/// Watch (false) or Control (true): said on the open view where its station switches so; a view not open yet opens
+/// as it is asked now; one whose station keeps what it opened with stays as it is. Before it watches, what waits for
+/// the next frame is dropped and what is held down let go of.
+pub fn ScreenView::choose(self : ScreenView, on : Bool) -> Unit {
+  if self.control.untracked() == on || self.switches == Some(false) || (on && !self.drives_here()) {
+    return
+  }
+  if on {
+    self.refused.set("")
+  } else {
+    match self.input { Some(f) => f.drop(); None => () }
+    self.let_go(false)
+  }
+  self.control.set(on)
+  if self.switches == Some(true) {
+    self.write(comma_mesh::screen_control(on))
+  }
+}
+
+///|
+/// Gone: what is held down let go of, the view closed, its decoder and timers with it; nothing more is said of it.
+pub fn ScreenView::close(self : ScreenView) -> Unit {
+  if self.closed {
+    return
+  }
+  self.let_go(false)
+  self.closed = true
+  (self.cancel_wait)()
+  (self.cancel_tick)()
+  self.drop_call()
+  match self.stream { Some(s) => s.close(); None => () }
+  self.stream = None
+  self.input = None
+  self.node = None
+}
+
+///|
+/// The sidebar's screens shown over `way`, by device: the one mounted last.
+pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = screen_codecs) -> comma_app::ScreenPort {
+  let views : Map[String, ScreenView] = Map::new()
+  let of = fn(device : String) -> Option[ScreenView] { views.get(device) }
+  comma_app::ScreenPort::{
+    mount: fn(slot : view::View, device : String, task : String, screen : String) -> Bool {
+      match views.get(device) { Some(old) => old.close(); None => () }
+      let v = ScreenView::new(way, device, task, screen, codecs())
+      views.set(device, v)
+      let _ = slot.owns(fn() {
+        match views.get(device) {
+          Some(x) if physical_equal(x, v) => views.remove(device)
+          _ => ()
+        }
+      })
+      v.mount(slot)
+      true
+    },
+    now: fn(device : String) { match of(device) { Some(v) => v.now.get(); None => comma_app::ScreenNow::ScreenFailed("no_transport") } },
+    retry: fn(device : String) { match views.get(device) { Some(v) => v.retry(); None => () } },
+    control: fn(device : String) { match of(device) { Some(v) => v.control.get(); None => false } },
+    choose: fn(device : String, on : Bool) { match views.get(device) { Some(v) => v.choose(on); None => () } },
+    refused: fn(device : String) { match of(device) { Some(v) => v.refused.get(); None => "" } },
+    again: fn(device : String) { match of(device) { Some(v) => v.again.get(); None => false } },
+    stats: fn(device : String) {
+      match of(device) {
+        Some(v) if v.now.get() == comma_app::ScreenNow::ScreenLive => Some(comma_app::ScreenStats::{ ..v.figures.get(), frames: v.frames, bytes: v.frame_bytes, rate: v.rate })
+        _ => None
+      }
+    },
+    picture: fn(device : String) {
+      match of(device) {
+        Some(v) if v.now.untracked() == comma_app::ScreenNow::ScreenLive && v.picture.0 > 0 && v.picture.1 > 0 => match v.pic { Some(n) => Some((n, v.picture.0, v.picture.1)); None => None }
+        _ => None
+      }
+    },
+    copied: fn(device : String) { match of(device) { Some(v) => v.copies.get(); None => (0, false) } },
+  }
+}
+
+// One view open on the core's way: its id, its stream's key, where its bytes and its end go.
+struct CoreView {
+  id : Int
+  key : String
+  bytes : (Bytes) -> Unit
+  ended : (String, String) -> Unit
+}
+
+///|
+/// The core's two-way streams as a screen's way (`devices.openScreenView`, comma_core's `station_duplex.pion`): a view
+/// opened as `CoreCmd::OpenScreenView` with its ask in the `x-comma-screen` header, of a Task's sandbox kept asked for
+/// (`KeepSandboxScreen`), written by `DuplexWrite`, given up by `DuplexClose`. What came is taken each frame its
+/// streams moved (`each_frame`: ui::on_before_frame in the app), only while a view is open: its pieces, then how it
+/// ended (its station ended it: "", or its failure's code and words), after which it is closed in the core too. A view
+/// closed from what it was handed is told nothing more.
+pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd) -> Unit, each_frame~ : (() -> Unit) -> Int = ui::on_before_frame, stop_frames~ : (Int) -> Unit = ui::remove_before_frame) -> ScreenWay {
+  let views : Array[CoreView] = []
+  let next = signals::ref_new(0)
+  let seen = signals::ref_new(-1)
+  let hook = signals::ref_new(-1)
+  let key_of = fn(id : Int) -> String {
+    for v in views {
+      if v.id == id {
+        return v.key
+      }
+    }
+    ""
+  }
+  let drop = fn(id : Int) {
+    drop_view(views, id)
+    if views.length() == 0 && hook.v >= 0 {
+      stop_frames(hook.v)
+      hook.v = -1
+    }
+  }
+  let pump = fn() {
+    if core.version_duplex() == seen.v {
+      return
+    }
+    seen.v = core.version_duplex()
+    for v in views.copy() {
+      for b in core.duplex_take(v.key) {
+        if key_of(v.id) == "" {
+          break
+        }
+        (v.bytes)(b)
+      }
+      if key_of(v.id) == "" {
+        continue
+      }
+      let end = match core.station_duplex(v.key) {
+        Some(d) if d.phase == comma_core::DuplexPhase::Ended => Some(("", ""))
+        Some(d) if d.phase == comma_core::DuplexPhase::Failed => Some((d.error, d.message))
+        None => Some(("cancelled", ""))
+        _ => None
+      }
+      match end {
+        Some((code, why)) => {
+          drop(v.id)
+          dispatch(comma_core::CoreCmd::DuplexClose(v.key))
+          (v.ended)(code, why)
+        }
+        None => ()
+      }
+    }
+  }
+  ScreenWay::{
+    open: fn(device : String, task : String, screen : String, ask : String, bytes : (Bytes) -> Unit, ended : (String, String) -> Unit) {
+      next.v = next.v + 1
+      let v = CoreView::{ id: next.v, key: "screen-view-" + next.v.to_string(), bytes, ended }
+      views.push(v)
+      if hook.v < 0 {
+        hook.v = each_frame(pump)
+      }
+      dispatch(comma_core::CoreCmd::OpenScreenView(v.key, "", device, screen, [(comma_mesh::SCREEN_HEADER, ask)].to_imm()))
+      if task != "" {
+        dispatch(comma_core::CoreCmd::KeepSandboxScreen(v.key, task))
+      }
+      v.id
+    },
+    write: fn(id : Int, b : Bytes) {
+      let key = key_of(id)
+      if key != "" {
+        dispatch(comma_core::CoreCmd::DuplexWrite(key, b.to_imm()))
+      }
+    },
+    close: fn(id : Int) {
+      let key = key_of(id)
+      if key != "" {
+        drop(id)
+        dispatch(comma_core::CoreCmd::DuplexClose(key))
+      }
+    },
+    listed: fn(id : Int) {
+      match core.station_duplex(key_of(id)) {
+        Some(d) => d.listed
+        None => json::Json::Null
+      }
+    },
+  }
+}
+
+fn drop_view(views : Array[CoreView], id : Int) -> Unit {
+  let kept = views.copy()
+  views.clear()
+  for v in kept {
+    if v.id != id {
+      views.push(v)
+    }
+  }
+}
+
+///|
+/// The sidebar's screens on `way`; None where the app has no way to a station's screen (the panel says so).
+pub fn install_remote_screen(way : Option[ScreenWay]) -> Unit {
+  comma_app::set_screen_view(match way { Some(w) => Some(remote_screen_port(w)); None => None })
+}

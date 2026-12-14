@@ -146,7 +146,8 @@ final class ProposalModel: ObservableObject {
     var targets: [ProposalTarget] {
         rows.flatMap { row -> [ProposalTarget] in
             switch row {
-            case let .item(item): [.primary(item.id), .dismiss(item.id)]
+            case let .item(item):
+                item.primaryActionLabel.isEmpty ? [.dismiss(item.id)] : [.primary(item.id), .dismiss(item.id)]
             case .undo: [.undo]
             }
         }
@@ -164,7 +165,7 @@ final class ProposalModel: ObservableObject {
     /// Whether a control can take a press now: a Task on its way takes none.
     func isEnabled(_ target: ProposalTarget) -> Bool {
         switch target {
-        case let .primary(id): item(id).map { $0.state != .applying } ?? false
+        case let .primary(id): item(id).map { $0.state != .applying && !$0.primaryActionLabel.isEmpty } ?? false
         case let .dismiss(id): item(id) != nil
         case .undo: content?.undo != nil && !undoExpired
         }
@@ -175,8 +176,8 @@ extension ProposalRow {
     static func itemID(_ id: String) -> String { "item:\(id)" }
 }
 
-/// The rows: a mark, the words, one action and a ×, over the field behind
-/// them (FieldLayers). No container and no separators.
+/// The rows: a mark, the words, an optional action (omitted when its label is empty)
+/// and a ×, over the field behind them (FieldLayers). No container and no separators.
 struct ProposalStackView: View {
     @ObservedObject var model: ProposalModel
     @Environment(\.colorScheme) private var colorScheme
@@ -215,7 +216,7 @@ struct ProposalStackView: View {
 }
 
 /// One proposal: its mark in the shared slot, its title over why it is offered
-/// (or why its Task was not made), its action and the ×.
+/// (or why its Task was not made), its optional action (omitted when its label is empty) and the ×.
 struct ProposalItemRow: View {
     let item: ProposalItem
     @ObservedObject var model: ProposalModel
@@ -247,17 +248,20 @@ struct ProposalItemRow: View {
             .padding(.trailing, CardMetrics.textGap)
             .accessibilityElement(children: .combine)
 
-            CardPrimaryButton(
-                label: item.primaryActionLabel,
-                hovered: model.hovered == .primary(item.id) && item.state != .applying,
-                pressed: model.pressed == .primary(item.id) && model.hovered == .primary(item.id),
-                reduceMotion: model.reduceMotion,
-                outlined: model.increasedContrast,
-                palette: palette,
-                busy: item.state == .applying
-            )
-            .reportPart(id, .primary)
-            .accessibilityAction { model.activate?(.primary(item.id)) }
+            if !item.primaryActionLabel.isEmpty {
+                CardPrimaryButton(
+                    label: item.primaryActionLabel,
+                    hovered: model.hovered == .primary(item.id) && item.state != .applying,
+                    pressed: model.pressed == .primary(item.id) && model.hovered == .primary(item.id),
+                    reduceMotion: model.reduceMotion,
+                    outlined: model.increasedContrast,
+                    palette: palette,
+                    busy: item.state == .applying
+                )
+                .reportPart(id, .primary)
+                .accessibilityAction { model.activate?(.primary(item.id)) }
+                .transition(.blurSwap)
+            }
 
             CardDismissButton(
                 label: item.dismissLabel.isEmpty ? CardStrings.dismiss : item.dismissLabel,
@@ -267,8 +271,9 @@ struct ProposalItemRow: View {
             )
             .reportPart(id, .dismiss)
             .accessibilityAction { model.activate?(.dismiss(item.id)) }
-            .padding(.leading, CardMetrics.dismissGap)
+            .padding(.leading, item.primaryActionLabel.isEmpty ? 0 : CardMetrics.dismissGap)
         }
+        .animation(model.reduceMotion ? nil : .easeOut(duration: 0.22), value: item.primaryActionLabel.isEmpty)
         .padding(.vertical, CardMetrics.inset)
         .frame(height: ProposalMetrics.rowHeight)
     }

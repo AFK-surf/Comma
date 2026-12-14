@@ -244,12 +244,19 @@ test "right sidebar P1-175: opened from the window bar on Home it opens a New ta
   for k in m.tasks.get() {
     debug_assert(!words.contains(k.title), "no task: \{k.title}")
   }
-  // (beside a Task, that Task's)
+  // (beside a Task whose sidebar was never open: its own blank page too (toggleActive makes one for a host with no
+  // session), never another Task's context)
   m.act(rs_task("t-q4"))
-  rs_open(m)
+  if !m.right_sidebar_open.get() {
+    rs_open(m)
+  }
   t.run_for(500.0)
-  let title = match comma_app_state::find_task(m.tasks.get(), "t-q4") { Some(k) => k.title; None => "" }
-  debug_assert(rs_words(t).contains(title), "its own context: \{joined(rs_words(t))}")
+  debug_assert(m.right_sidebar_open.get() && m.sidebar_tab.get() == comma_app_state::SidebarTab::Browser, "a New tab beside the Task: \{joined(rs_words(t))}")
+  for k in m.tasks.get() {
+    if k.id != "t-q4" {
+      debug_assert(!rs_words(t).contains(k.title), "no other Task's: \{k.title}")
+    }
+  }
   t.dispose()
 }
 

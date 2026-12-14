@@ -784,6 +784,74 @@ test("a guest restores main's install and installs only what its lockfile change
   }
 });
 
+test("a runner without the host-shared cache installs from the store and prefetches Electron", () => {
+  const root = mkdtempSync(join(tmpdir(), "comma cold modules-"));
+  try {
+    const repo = join(root, "repo");
+    mkdirSync(join(repo, "clients"), { recursive: true });
+    writeFileSync(join(repo, "pnpm-lock.yaml"), "lock: 1");
+    // The installed Electron, whose zip the prefetch asks the release for.
+    const electron = join(repo, "clients/apps/electron/node_modules/electron");
+    mkdirSync(electron, { recursive: true });
+    writeFileSync(
+      join(electron, "package.json"),
+      JSON.stringify({ version: "45.0.0" }),
+    );
+    writeFileSync(
+      join(electron, "checksums.json"),
+      JSON.stringify({ "electron-v45.0.0-darwin-arm64.zip": "0".repeat(64) }),
+    );
+    execFileSync("git", ["init", "-q", repo]);
+    // pnpm records each call; the release request records the prefetch and
+    // fails, so nothing is downloaded. A Mac runner without free sudo.
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    const log = join(root, "calls.log");
+    writeFileSync(join(bin, "pnpm"), '#!/bin/sh\necho "pnpm $*" >> "$CALLS"\n', {
+      mode: 0o755,
+    });
+    writeFileSync(
+      join(bin, "curl"),
+      '#!/bin/sh\necho electron-prefetch >> "$CALLS"\nexit 1\n',
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(bin, "uname"),
+      '#!/bin/sh\ncase "$1" in -m) echo arm64;; *) echo Darwin;; esac\n',
+      { mode: 0o755 },
+    );
+    writeFileSync(join(bin, "sudo"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const install = (...args) => {
+      writeFileSync(log, "");
+      execFileSync("bash", [installer, ...args], {
+        cwd: join(repo, "clients"),
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          COMMA_NODE_MODULES_CACHE: "",
+          COMMA_ELECTRON_PREFETCH: "1",
+          electron_config_cache: join(root, "electron-cache"),
+          CALLS: log,
+        },
+      });
+      return readFileSync(log, "utf8").trim().split("\n");
+    };
+    // Without dependency build scripts, the workspace's prepare runs once.
+    assert.deepEqual(install("--ignore-scripts"), [
+      "pnpm install --frozen-lockfile --prefer-offline --ignore-scripts",
+      "pnpm run --if-present prepare",
+      "electron-prefetch",
+    ]);
+    // With them, pnpm install runs prepare itself.
+    assert.deepEqual(install(), [
+      "pnpm install --frozen-lockfile --prefer-offline",
+      "electron-prefetch",
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a guest takes the npm mirror its LAN names, or its synch gateway's host, when it answers", async () => {
   const root = mkdtempSync(join(tmpdir(), "comma mirror-"));
   // The mirror runs in its own process: the selector below blocks this one.

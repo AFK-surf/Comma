@@ -13,10 +13,7 @@ defmodule SalixIM.Application do
     SalixIM.ProviderIdentityScanLimiter.create_table!()
     SalixIM.LarkSuiteInboundBlocks.create_table!()
     SalixIM.Provider.Slack.AudiencePlacement.create_table!()
-    SalixIM.Triage.SourceSpeakerLabels.create_table!()
-    # Same ownership shape: the Triage admission-config table lets ingress read
-    # a Runtime's static mode/namespace without a call into its mailbox.
-    SalixIM.Triage.Runtime.create_table!()
+    SalixIM.GroupTriage.Slack.create_user_name_cache_table!()
 
     SystemsRuntime.Supervisor.start_link(children(),
       strategy: :one_for_one,
@@ -75,7 +72,6 @@ defmodule SalixIM.Application do
       private_chat_status_children() ++
       lark_suite_progress_card_children() ++
       slack_router_status_children() ++
-      slack_triage_clickhouse_patrol_children() ++
       conversation_archive_children() ++
       conversation_search_children() ++
       task_files_children() ++
@@ -115,19 +111,6 @@ defmodule SalixIM.Application do
     repo? = SystemsRuntime.get_env(:salix_store, :start_repo, false)
 
     if enabled? and repo?, do: [SalixIM.TaskWatchRecovery], else: []
-  end
-
-  defp slack_triage_clickhouse_patrol_children do
-    case {
-      SystemsRuntime.get_env(:salix_im, :slack_message_mirror_reader_mod),
-      SystemsRuntime.get_env(:salix_im, :slack_triage_clickhouse_patrol, false)
-    } do
-      {reader, opts} when is_atom(reader) and is_list(opts) ->
-        [{SalixIM.Triage.ClickHousePatrolWorker, Keyword.put_new(opts, :reader, reader)}]
-
-      _disabled ->
-        []
-    end
   end
 
   # Tunable like every other bounded pool in the umbrella: the docs promise

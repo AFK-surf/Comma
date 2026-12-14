@@ -99,6 +99,19 @@ fn Bridge::router_notices_from_core(self : Bridge) -> Unit {
   }
 }
 
+// (Home's chat as RouteScreens.tsx WorkspaceResolutionFeedback tells it apart: a failure the account may not read
+// (`unauthorized`: 401 or 403) or one with no workspace to hold it (`hidden`) is said on its own; any other `failed`)
+fn home_resolution_said(status : String, error : Option[String]) -> String {
+  if status != "failed" {
+    return status
+  }
+  match error {
+    Some("unauthorized") | Some("forbidden") | Some("http_401") | Some("http_403") => "unauthorized"
+    Some("no_workspace") | Some("workspace_not_found") => "hidden"
+    _ => status
+  }
+}
+
 // Home's Router chat with its cards (question cards, generated UI, an Agent's requests), as a Task's chat has them;
 // what became of its cards; and its Agent's requests followed while Home shows it.
 fn Bridge::home_from_core(self : Bridge) -> Unit {
@@ -116,7 +129,7 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
   // composer as it fails: the core sends none of them)
   if v.status != self.home_status_seen {
     self.home_status_seen = v.status
-    self.model_do(comma_app_state::AppAction::HomeChatSaid(v.status))
+    self.model_do(comma_app_state::AppAction::HomeChatSaid(home_resolution_said(v.status, v.error)))
     if v.status == "ready" {
       self.home_waiting.clear()
       if signals::untracked(fn() { self.model.draft_for("home") }) == "" {
@@ -131,6 +144,7 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
   }
   let _ = self.ports.signals.cards_version.get()
   let conv = v.conversation_id.unwrap_or("")
+  self.model.home_conversation_said(conv)
   let th = if conv == "" || v.chat.is_none() { thread_of(v.chat) } else { self.chat_with_cards(conv, self.home_refs) }
   if th != self.home_seen {
     self.home_seen = th
@@ -477,6 +491,7 @@ fn provider_name(provider : String) -> String {
     "notion" => "Notion"
     "slack" => "Slack"
     "feishu" => "Feishu"
+    "lark" => "Lark"
     _ => if provider == "" { "" } else { upper_ascii(provider.slice(0, 1).to_string()) + provider.slice(1, provider.length()).to_string() }
   }
 }
@@ -585,6 +600,46 @@ fn Bridge::request_card(self : Bridge, r : comma_protocol::AgentRequest, cards :
         name,
         activity,
         scan,
+      }
+    }
+    // (`/new-task`'s card: titled by its title, else "New task"; its prompt the words its choices make a Task of; the
+    // name its receipt is about (`title || prompt`))
+    comma_protocol::AgentRequestKind::TaskCreate(prompt, title, result) => {
+      let made = match result {
+        Some(x) => comma_app_state::AskKind::AskTaskCreate(x.kind, x.target_label, x.model_label)
+        None => comma_app_state::AskKind::AskTaskCreate("", "", "")
+      }
+      comma_app_state::AgentAsk::{
+        ..comma_app_state::agent_ask(id, made, if title != "" { title } else { comma_app::msg("agent_request_task_create_title") }, reason=prompt),
+        icon: "ListChecksIcon",
+        name: if title != "" { title } else { prompt },
+      }
+    }
+    // (PersonalImSendRequestCard: titled by its provider, marked with its logo)
+    comma_protocol::AgentRequestKind::PersonalImSend(s) => {
+      let im = comma_app_state::PersonalImAsk::{
+        provider: s.provider,
+        sender_name: s.sender_name.unwrap_or(""),
+        sender_open_id: s.sender_open_id.unwrap_or(""),
+        target_type: s.target_type,
+        target_id: s.target_id,
+        target_label: s.target_label.unwrap_or(""),
+        target_label_verified: s.target_label_verified,
+        reply_to: s.reply_to_message_id.unwrap_or(""),
+        reply_in_thread: s.reply_in_thread,
+        text: s.text,
+        attribution_applied: s.attribution_applied,
+        attribution_text: s.attribution_text.unwrap_or(""),
+        content_sha256: s.content_sha256,
+        digest_matches: s.digest_matches,
+        message_id: s.message_id.unwrap_or(""),
+        error: s.error.unwrap_or(""),
+      }
+      comma_app_state::AgentAsk::{
+        ..comma_app_state::agent_ask(id, comma_app_state::AskKind::AskPersonalIm(im), comma_app::msg(if s.provider == "lark" { "agent_request_personal_im_title_lark" } else { "agent_request_personal_im_title_feishu" })),
+        brand: s.provider,
+        icon: "GlobeIcon",
+        name: provider_name(s.provider),
       }
     }
   }
@@ -722,6 +777,24 @@ fn Bridge::ask_effect(self : Bridge, fx : comma_app_state::AskFx) -> Unit {
     }
     // (its scan let go, as the scan dialog's Cancel: a plugin the scan already installed stays)
     comma_app_state::AskFx::CancelInstall(plugin, workspace) => send(comma_core::CoreCmd::CancelPluginInstall(workspace, plugin, None))
+    // (with the group of the conversation made, as the core says it)
+    comma_app_state::AskFx::CompleteTaskCreate(id, key, kind, parts) =>
+    match request(id) {
+      Some((group, conv, req)) => {
+        let all = parts.copy()
+        match self.ports.core.started_task(key) {
+          Some(comma_core::StartState::Started(g, _)) => if kind != "request" { all.push(("group_id", g)) }
+          _ => ()
+        }
+        send(comma_core::CoreCmd::CompleteTaskCreate(group, conv, req, kind, all.to_imm()))
+      }
+      None => ()
+    }
+    comma_app_state::AskFx::PersonalImSend(id, approved, trust, sha) =>
+    match request(id) {
+      Some((group, conv, req)) => send(comma_core::CoreCmd::DecidePersonalImSend(group, conv, req, approved, trust, sha))
+      None => ()
+    }
   }
 }
 
@@ -1095,6 +1168,7 @@ pub fn drive_listing(v : comma_core::DriveView, text : Map[String, String]) -> (
           versions: 1,
           kind: comma_app_state::FileKind::KindOther,
           body: "",
+          mime: "",
         })
       }
       n += 1
@@ -1110,6 +1184,7 @@ pub fn drive_listing(v : comma_core::DriveView, text : Map[String, String]) -> (
       versions: 1,
       kind: comma_app_state::kind_of_name(f.name),
       body: text.get(f.id).unwrap_or(""),
+      mime: f.media_type,
     })
   }
   (spaces, files)
@@ -1175,8 +1250,10 @@ fn Bridge::drive_from_core(self : Bridge) -> Unit {
   for pair in self.surf.drive_uploads {
     let (key, tid) = pair
     match core.drive_write(key) {
-      Some(comma_core::DriveWriteState::Written(path)) =>
+      Some(comma_core::DriveWriteState::Written(path)) => {
+        self.upload_done(tid)
         self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, comma_app_state::TransferStage::Moved(path))))
+      }
       Some(comma_core::DriveWriteState::WriteFailed(why)) =>
         self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, comma_app_state::TransferStage::Refused(why))))
       _ => keep.push(pair)
@@ -1185,6 +1262,20 @@ fn Bridge::drive_from_core(self : Bridge) -> Unit {
   self.surf.drive_uploads.clear()
   for pair in keep {
     self.surf.drive_uploads.push(pair)
+  }
+  // (documents saved over their files: told once written, or why not)
+  let saving : Array[(String, (Int, String) -> Unit)] = []
+  for ds in self.surf.doc_saves {
+    let (key, done) = ds
+    match core.drive_write(key) {
+      Some(comma_core::DriveWriteState::Written(_)) => done(0, "")
+      Some(comma_core::DriveWriteState::WriteFailed(why)) => done(document_save_outcome(why), why)
+      _ => saving.push(ds)
+    }
+  }
+  self.surf.doc_saves.clear()
+  for ds in saving {
+    self.surf.doc_saves.push(ds)
   }
 }
 
@@ -1211,7 +1302,8 @@ fn Bridge::drive_from_model(self : Bridge) -> Unit {
         // (a PDF is read for the host's document view; a picture, an Office document, text, a table, a web page's
         // source, audio or video for the preview's own drawing; one past what the core reads of a file comes back
         // refused, `too_large`)
-        if comma_app_state::preview_reads_bytes(f.name) && !f.folder && !self.document_here(id) {
+        // (an HTML file past what its preview shows is said too large without reading it)
+        if comma_app_state::preview_reads_bytes(f.name, mime=f.mime) && !f.folder && !self.document_here(id) && !comma_app_state::html_preview_too_large(f) {
           (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id))
         }
       }
@@ -1443,6 +1535,17 @@ fn Bridge::install_plugin(self : Bridge, id : String, origin : String, ws : Stri
   (self.ports.dispatch)(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask(ws, id, origin~)))
 }
 
+// Blender installed in the workspace of the page that asked for this computer's device (Blender.tsx `install`): none
+// known for that workspace yet, it says so.
+fn Bridge::install_blender(self : Bridge, ws : String) -> Unit {
+  let dev = self.extra.devices.local
+  if dev == "" || ws == "" || self.ports.core.current_workspace().unwrap_or("") != ws {
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("plugins_blender_no_device"), "", comma_app_state::NoticeTone::NoticeFailed)))
+    return
+  }
+  (self.ports.dispatch)(comma_core::CoreCmd::InstallPlugin(comma_core::PluginAsk::{ ..comma_core::plugin_ask(ws, comma_app_state::blender_plugin_id), device_id: dev }))
+}
+
 // An uninstall (`plugin.uninstall`) in the workspace of the page that asked.
 fn Bridge::uninstall_plugin(self : Bridge, id : String, ws : String) -> Unit {
   (self.ports.dispatch)(comma_core::CoreCmd::UninstallPlugin(ws, id))
@@ -1465,9 +1568,9 @@ fn Bridge::reauthorize_plugin(self : Bridge, ws : String, id : String, connectio
 fn Bridge::new_task_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
   let draft = signals::untracked(fn() { self.model.new_task.get() })
-  let open = draft is Some(_)
-  if open && !self.new_task_open {
-    self.new_task_open = true
+  let draft_key = match draft { Some(d) => d.key; None => "" }
+  if draft_key != "" && draft_key != self.new_task_draft_key {
+    self.new_task_draft_key = draft_key
     (self.ports.dispatch)(comma_core::CoreCmd::ReadTaskModels)
     // (nothing kept for the workspace: put back as such, the place then the first station reached, :1396-1397)
     match core.new_task_choice("") {
@@ -1478,8 +1581,8 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
     if sf_runs.length() > 0 {
       self.model_do(comma_app_state::AppAction::NewTaskStillfailRunsRestore(sf_runs))
     }
-  } else if !open {
-    self.new_task_open = false
+  } else if draft_key == "" {
+    self.new_task_draft_key = ""
   }
   let models = core.task_models()
   if models != self.task_models_seen {

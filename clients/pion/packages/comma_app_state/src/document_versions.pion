@@ -1,0 +1,404 @@
+// A chat's Markdown documents as versions, and a person's own edits of them (chat-sidebar `sentDocuments.ts`,
+// `savedDocumentEdits.ts`, `documentCarry.ts`).
+//
+// A document is every file of one name a conversation's messages hold; each is a version, oldest first. A person's
+// edits of a version are the whole document, saved on this device as they are made (`doc_edits_pref`). Nothing is sent
+// for them alone: the chat's next message carries the edits of each document's newest version as a file of the
+// document's name, and Comma works from it. Edits of an earlier version stay with that version.
+//
+// Bounds: the device keeps the edits of `doc_edits_most` documents, the oldest go first, and one document's text up to
+// `doc_edit_stored_most` letters. A longer text is kept until the app closes.
+
+///|
+/// The device preference the edits are kept under (`comma.document-edits`): `[[key, {markdown, sent?}], …]`.
+pub let doc_edits_pref : String = "comma.document-edits"
+
+///|
+/// How many documents' edits the device keeps.
+pub let doc_edits_most : Int = 16
+
+///|
+/// The longest text the device keeps of one document's edits.
+pub let doc_edit_stored_most : Int = 400000
+
+///|
+/// One version of a document: the message file it is (its media key and the file), who sent it (`agent` an Agent, else a
+/// person) and when (ms; 0 unknown).
+#derive(Eq)
+pub struct DocVersion {
+  pub key : String
+  pub file : ChatFile
+  pub agent : Bool
+  pub at_ms : Int64
+}
+
+///|
+/// A person's edits of version `key` (`doc_edit_key`), as the whole document; `sent` once a message carried them: they
+/// are shown until they arrive as the document's newest version.
+#derive(Eq)
+pub struct DocEdit {
+  pub key : String
+  pub markdown : String
+  pub sent : Bool
+}
+
+///|
+/// What changes a person's edits of documents.
+#derive(Eq)
+pub enum DocEditAct {
+  // The edits of a version saved (its key, the whole document); no message has carried them.
+  DocSave(String, String)
+  // The version is as its file is again.
+  DocDiscard(String)
+  // A message carried (or, with false, did not after all carry) the edits of these versions; with the thread it went to.
+  DocMarkSent(String, Array[String], Bool)
+  // A new version of a document came: the edits of its versions that a message carried end, they are in it.
+  DocArrived(Array[String])
+  // An earlier version restored (`onRestore`): its text (the second) becomes the edits of the newest version (the
+  // first), none when it reads as the newest (the third).
+  DocRestore(String, String, String)
+}
+
+///|
+/// Whether a file of this name is a document (a Markdown file).
+pub fn doc_named(name : String) -> Bool {
+  kind_of_name(name) == FileKind::KindMarkdown
+}
+
+///|
+/// The key a version's edits are kept by (`conversationFileSourceKey`): the thread, the version's media key and the
+/// document's name, as a JSON array.
+pub fn doc_edit_key(thread : String, media : String, name : String) -> String {
+  match json::stringify(json::Json::Array([json::Json::Str(thread), json::Json::Str(media), json::Json::Str(name)])) {
+    Ok(t) => t
+    Err(_) => ""
+  }
+}
+
+///|
+/// The thread and the document's name a version's key says (`documentOf`), None for a key of no version.
+pub fn doc_edit_of(key : String) -> Option[(String, String)] {
+  match json::parse(key) {
+    Ok(json::Json::Array(xs)) if xs.length() == 3 =>
+      match (xs[0], xs[2]) {
+        (json::Json::Str(thread), json::Json::Str(name)) => Some((thread, name))
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// The versions of document `name` that a conversation's messages hold, oldest first (`documentVersionsIn`): each of
+/// its files of that name an Agent sent or a person sent from the Group's uploads; none for a file that is no document.
+pub fn document_versions_in(messages : Array[Message], files : Array[ChatFile], senders : Array[ChatSender], name : String) -> Array[DocVersion] {
+  let out : Array[DocVersion] = []
+  if !doc_named(name) {
+    return out
+  }
+  for msg in messages {
+    let mut role = ""
+    for s in senders {
+      if s.message == msg.id {
+        role = s.role
+      }
+    }
+    // (a person's: the account's own or another person's in a Task together; else an Agent's)
+    let agent = if role != "" { role != "self" && role != "member" } else { msg.from != "" }
+    for f in files {
+      // (a file named by its path on the sender's computer is not in the Group's uploads: there is nothing to read)
+      if f.message == msg.id && f.name == name && !f.local && (f.index >= 0 || f.path != "") {
+        out.push(DocVersion::{ key: chat_file_key(f), file: f, agent, at_ms: msg.at_ms })
+      }
+    }
+  }
+  out
+}
+
+///|
+/// The edits the device kept, read from what `doc_edits_pref` holds; none where it cannot be read.
+pub fn doc_edits_decode(raw : String) -> Array[DocEdit] {
+  let out : Array[DocEdit] = []
+  match json::parse(if raw == "" { "[]" } else { raw }) {
+    Ok(json::Json::Array(rows)) => {
+      for row in rows {
+        match row {
+          json::Json::Array(pair) if pair.length() == 2 =>
+            match (pair[0], pair[1]) {
+              (json::Json::Str(key), json::Json::Object(o)) =>
+                match o.get("markdown") {
+                  Some(json::Json::Str(md)) => out.push(DocEdit::{ key, markdown: md, sent: o.get("sent") is Some(json::Json::Bool(true)) })
+                  _ => ()
+                }
+              _ => ()
+            }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// The edits as `doc_edits_pref` keeps them: a text longer than `doc_edit_stored_most` is not kept.
+pub fn doc_edits_encode(xs : Array[DocEdit]) -> String {
+  let rows : Array[json::Json] = []
+  for x in xs {
+    if x.markdown.length() <= doc_edit_stored_most {
+      let fields = [("markdown", json::Json::Str(x.markdown))]
+      if x.sent {
+        fields.push(("sent", json::Json::Bool(true)))
+      }
+      rows.push(json::Json::Array([json::Json::Str(x.key), json::Json::obj(fields)]))
+    }
+  }
+  match json::stringify(json::Json::Array(rows)) {
+    Ok(t) => t
+    Err(_) => "[]"
+  }
+}
+
+///|
+/// `xs` with the edits of `key` saved as the newest, not sent; the oldest let go past `doc_edits_most`.
+pub fn doc_edits_put(xs : Array[DocEdit], key : String, markdown : String) -> Array[DocEdit] {
+  let out = doc_edits_without(xs, key)
+  if out.length() >= doc_edits_most {
+    let _ = out.remove(0)
+  }
+  out.push(DocEdit::{ key, markdown, sent: false })
+  out
+}
+
+///|
+/// `xs` without the edits of `key`.
+pub fn doc_edits_without(xs : Array[DocEdit], key : String) -> Array[DocEdit] {
+  let out : Array[DocEdit] = []
+  for x in xs {
+    if x.key != key {
+      out.push(x)
+    }
+  }
+  out
+}
+
+///|
+/// `xs` with the edits of `key` marked sent (or not), where there are some; in their place.
+pub fn doc_edits_marked(xs : Array[DocEdit], key : String, sent : Bool) -> Array[DocEdit] {
+  let out : Array[DocEdit] = []
+  for x in xs {
+    out.push(if x.key == key { DocEdit::{ ..x, sent } } else { x })
+  }
+  out
+}
+
+///|
+/// The edits on this device: what this session saved, else what the device kept.
+pub fn AppModel::doc_edits(self : AppModel) -> Array[DocEdit] {
+  match self.doc_edits_held.get() {
+    Some(xs) => xs
+    None => doc_edits_decode(self.pref(doc_edits_pref, ""))
+  }
+}
+
+///|
+/// The person's edits of version `key`, as the whole document.
+pub fn AppModel::doc_edit(self : AppModel, key : String) -> Option[String] {
+  for x in self.doc_edits() {
+    if x.key == key {
+      return Some(x.markdown)
+    }
+  }
+  None
+}
+
+///|
+/// Whether a message has carried the edits of version `key`.
+pub fn AppModel::doc_edit_sent(self : AppModel, key : String) -> Bool {
+  for x in self.doc_edits() {
+    if x.key == key {
+      return x.sent
+    }
+  }
+  false
+}
+
+///|
+/// The versions of document `name` in `thread` as its messages hold them now (oldest first).
+pub fn AppModel::doc_versions(self : AppModel, thread : String, name : String) -> Array[DocVersion] {
+  document_versions_in(self.thread_messages(thread), self.more.chat_files.get(), self.more.chat_senders.get(), name)
+}
+
+///|
+/// What the next message of `thread` carries of the documents the person edited (`documentVersionsToCarry`): the edits of
+/// each document's newest version there that no message carried, as (version key, file name, the document).
+pub fn AppModel::documents_to_carry(self : AppModel, thread : String) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  if thread == "" {
+    return out
+  }
+  for x in signals::untracked(fn() { self.doc_edits() }) {
+    if x.sent {
+      continue
+    }
+    match doc_edit_of(x.key) {
+      Some((t, name)) if t == thread => {
+        let versions = signals::untracked(fn() { self.doc_versions(thread, name) })
+        // (only the newest version's: a message that carried an earlier one's would put them over the newer one)
+        if versions.length() > 0 && doc_edit_key(thread, versions[versions.length() - 1].key, name) == x.key {
+          out.push((x.key, name, x.markdown))
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+// (the edits as they are now kept: held, and on the device)
+fn AppModel::keep_doc_edits(self : AppModel, xs : Array[DocEdit]) -> Array[Effect] {
+  self.doc_edits_held.set(Some(xs))
+  self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(doc_edits_pref, doc_edits_encode(xs))))
+}
+
+fn AppModel::apply_doc_edit(self : AppModel, a : DocEditAct) -> Array[Effect] {
+  let xs = signals::untracked(fn() { self.doc_edits() })
+  match a {
+    DocEditAct::DocSave(key, md) => self.keep_doc_edits(doc_edits_put(xs, key, md))
+    DocEditAct::DocDiscard(key) => {
+      self.forget_carried([key])
+      if self.doc_edit(key) is None { [] } else { self.keep_doc_edits(doc_edits_without(xs, key)) }
+    }
+    DocEditAct::DocMarkSent(thread, keys, sent) => {
+      let mut next = xs
+      for k in keys {
+        next = doc_edits_marked(next, k, sent)
+      }
+      // (what went with a message of the thread, until it is in or the person lets that message go)
+      let carried : Array[(String, String)] = []
+      for c in self.doc_carried {
+        if !keys.contains(c.1) {
+          carried.push(c)
+        }
+      }
+      if sent {
+        for k in keys {
+          carried.push((thread, k))
+        }
+      }
+      self.doc_carried = carried
+      if next == xs { [] } else { self.keep_doc_edits(next) }
+    }
+    DocEditAct::DocArrived(keys) => {
+      self.forget_carried(keys)
+      let mut next = xs
+      for x in xs {
+        if x.sent && keys.contains(x.key) {
+          next = doc_edits_without(next, x.key)
+        }
+      }
+      if next == xs { [] } else { self.keep_doc_edits(next) }
+    }
+    DocEditAct::DocRestore(latest, restored, current) =>
+      if restored == current {
+        self.apply_doc_edit(DocEditAct::DocDiscard(latest))
+      } else {
+        self.keep_doc_edits(doc_edits_put(xs, latest, restored))
+      }
+  }
+}
+
+// (versions whose edits no message is carrying any more)
+fn AppModel::forget_carried(self : AppModel, keys : Array[String]) -> Unit {
+  let kept : Array[(String, String)] = []
+  for c in self.doc_carried {
+    if !keys.contains(c.1) {
+      kept.push(c)
+    }
+  }
+  self.doc_carried = kept
+}
+
+///|
+/// How many versions' edits went with a message and are not in yet (`DocMarkSent` until `DocArrived`, `DocDiscard` or
+/// a `DiscardSend`).
+pub fn AppModel::doc_carried_count(self : AppModel) -> Int {
+  self.doc_carried.length()
+}
+
+// (a failed send of `thread` let go (`DiscardSend`): the edits it carried did not go after all)
+fn AppModel::doc_carry_undone(self : AppModel, thread : String) -> Array[Effect] {
+  let keys : Array[String] = []
+  for c in self.doc_carried {
+    if c.0 == thread {
+      keys.push(c.1)
+    }
+  }
+  if keys.length() == 0 { [] } else { self.apply_doc_edit(DocEditAct::DocMarkSent(thread, keys, false)) }
+}
+
+///|
+/// Two versions of a document line by line (DocumentDiffView): every line of either in reading order, with 0 where both
+/// have it, -1 where only the earlier one does (taken away), 1 where only the newer one does (added). Past
+/// 4,000,000 line pairs the earlier version reads as taken away whole and the newer as added.
+pub fn doc_line_diff(before : String, after : String) -> Array[(Int, String)] {
+  let a = doc_lines(before)
+  let b = doc_lines(after)
+  let n = a.length()
+  let k = b.length()
+  let out : Array[(Int, String)] = []
+  if n > 0 && k > 4000000 / n {
+    for l in a {
+      out.push((-1, l))
+    }
+    for l in b {
+      out.push((1, l))
+    }
+    return out
+  }
+  // (the longest run both share from each pair of places on: lcs[i * (k + 1) + j])
+  let lcs : Array[Int] = Array::make((n + 1) * (k + 1), 0)
+  let mut i = n - 1
+  while i >= 0 {
+    let mut j = k - 1
+    while j >= 0 {
+      lcs[i * (k + 1) + j] = if a[i] == b[j] {
+        lcs[(i + 1) * (k + 1) + j + 1] + 1
+      } else {
+        let down = lcs[(i + 1) * (k + 1) + j]
+        let right = lcs[i * (k + 1) + j + 1]
+        if down >= right { down } else { right }
+      }
+      j = j - 1
+    }
+    i = i - 1
+  }
+  let mut x = 0
+  let mut y = 0
+  while x < n || y < k {
+    if x < n && y < k && a[x] == b[y] {
+      out.push((0, a[x]))
+      x = x + 1
+      y = y + 1
+    } else if x < n && (y >= k || lcs[(x + 1) * (k + 1) + y] >= lcs[x * (k + 1) + y + 1]) {
+      out.push((-1, a[x]))
+      x = x + 1
+    } else {
+      out.push((1, b[y]))
+      y = y + 1
+    }
+  }
+  out
+}
+
+///|
+/// Whether two versions read differently (`documentDiffHasChanges`).
+pub fn doc_diff_changed(d : Array[(Int, String)]) -> Bool {
+  for x in d {
+    if x.0 != 0 {
+      return true
+    }
+  }
+  false
+}

@@ -241,6 +241,51 @@ fn row_with_error(card : view::View, title : String, description : String, error
 }
 
 fn profile_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = c.box(fn(col : view::View) -> Unit {
+    col.switch_by(fn() { m.more.guest_session.get() }, fn(g : view::View, guest : Bool) -> Unit {
+      let _ = g.gap(view::Live::Is(comma_tokens::space_3xl))
+      member_profile(g, m, guest)
+    })
+  })
+}
+
+///|
+/// A guest's account (AppSettingsRoute.tsx `guestAccountItems`): no profile to edit, only Sign up (the guest's session
+/// handed to a new account) and Discard (the session dropped once confirmed); no other accounts, no danger zone.
+fn guest_account_section(c : view::View, m : comma_app_state::AppModel) -> Unit {
+  section(c, msg("settings_account"), fn(card : view::View) {
+    row(card, msg("guest_banner_sign_up"), msg("settings_guest_sign_up_description"), fn(x : view::View) {
+      // (`hierarchy="primary"`, `isPending={guestSignUpPending}`: not pressed again while the hand-over is under way)
+      row_button(x, fn() { msg("guest_banner_sign_up") }, fn() {
+        if signals::untracked(fn() { m.more.guest_sign_up_pending.get() }) {
+          return
+        }
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::BeginGuestSignUp)))
+      }, busy=fn() { m.more.guest_sign_up_pending.get() }, hierarchy=comma_ui::Hierarchy::Primary)
+    })
+    row(card, msg("settings_guest_discard"), msg("settings_guest_discard_description"), fn(x : view::View) {
+      row_button(x, fn() { msg("settings_guest_discard") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::GuestDiscard) })
+    }, last=true)
+  })
+}
+
+///|
+/// Discard the guest's session (AppSettingsRoute.tsx `guestDiscardOpen`): Discard signs the guest out, Cancel keeps it.
+fn guest_discard_dialog(f : Frame) -> Unit {
+  let m = f.model
+  settings_dialog(f, is_dialog(comma_app_state::SettingsDialog::GuestDiscard), fn() { msg("settings_guest_discard_confirm_title") }, fn() { msg("settings_guest_discard_confirm_description") }, fn(_b : view::View) { () }, fn() { msg("settings_guest_discard") }, fn() {
+    open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+    m.act(comma_app_state::AppAction::SignOut)
+  }, destructive=true)
+}
+
+// (Profile: the account (a guest's own rows instead), the other accounts kept signed in, the danger zone (not a
+// guest's: `profile.danger` hidden))
+fn member_profile(c : view::View, m : comma_app_state::AppModel, guest : Bool) -> Unit {
+  if guest {
+    guest_account_section(c, m)
+  }
+  if !guest {
   let _ = c.box(fn(sec : view::View) -> Unit {
     sec.switch_by(fn() { m.account.get().email }, fn(s : view::View, email : String) -> Unit {
       section(s, msg("settings_account") + " · " + email, fn(card : view::View) {
@@ -286,6 +331,7 @@ fn profile_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
       })
     })
   })
+  }
   // (AppSettingsRoute.tsx `profile.other-accounts`: the desktop app's accounts kept signed in, each switched to or
   // signed out, then Add account)
   let _ = c.box(fn(sec : view::View) -> Unit {
@@ -309,6 +355,9 @@ fn profile_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
       }
     })
   })
+  if guest {
+    return
+  }
   section(c, msg("settings_danger_zone"), fn(card : view::View) {
     row(card, msg("settings_delete_account"), msg("settings_delete_account_description"), fn(x : view::View) {
       row_button(x, fn() { msg("settings_delete_account") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::DeleteAccount) }, hierarchy=comma_ui::Hierarchy::Destructive)
@@ -432,6 +481,13 @@ fn keycap(parent : view::View, cap : String, state : Int) -> Unit {
 
 // (a shortcut's keys as pressable keycaps (SettingsShortcut.tsx): pressed, they record the next chord (Press shortcut
 // while none is pressed yet); a refused chord's words under them)
+///|
+/// A key's cap as Settings shows it (SettingsShortcutKeycaps.tsx `keycapSymbol`): the space bar `␣`, every other its
+/// name.
+pub fn keycap_symbol(key : String) -> String {
+  if key == "Space" { "␣" } else { key }
+}
+
 fn shortcut_keys(x : view::View, m : comma_app_state::AppModel, state : Int, target : String, caps : Array[String], label : String) -> Unit {
   let _ = x.row(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_xs))
   let _ = x.box(fn(b : view::View) -> Unit {
@@ -447,7 +503,7 @@ fn shortcut_keys(x : view::View, m : comma_app_state::AppModel, state : Int, tar
       keycap(b, msg("settings_press_shortcut"), state)
     }
     for cap in caps {
-      keycap(b, cap, state)
+      keycap(b, keycap_symbol(cap), state)
     }
     // (while its keys are recorded, a Clear over its top right corner where it can be cleared (SettingsShortcut.tsx
     // `showClear`, `.settings-shortcut__clear`: spacing-3xl round, spacing-lg out from the corner, CircleMinusIcon
@@ -514,6 +570,24 @@ struct KeyboardNow {
   quick_refused : Bool
 }
 
+///|
+/// What starts Quick Chat, in words (AppSettingsRoute.tsx `quickChatTrigger`): a double tap of its modifier
+/// ("Double-tap ⌘" on the Mac, "Double-tap Ctrl" on Windows), else "Press" and its keys.
+pub fn quick_chat_trigger_of(accel : String, platform : comma_app_state::Platform) -> String {
+  let caps = comma_app_state::accel_caps(accel, platform)
+  if accel.starts_with("tap:") {
+    msg("quick_chat_trigger_double_tap", args=[("key", if caps.length() > 0 { caps[0] } else { "" })])
+  } else {
+    msg("quick_chat_trigger_press", args=[("shortcut", caps.join(if platform == comma_app_state::Platform::MacOS { "" } else { "+" }))])
+  }
+}
+
+///|
+/// quick_chat_trigger_of for the shortcut `m` keeps, or the platform's own (AppModel::quick_chat_shortcut).
+pub fn quick_chat_trigger_words(m : comma_app_state::AppModel) -> String {
+  quick_chat_trigger_of(m.quick_chat_shortcut(), m.platform)
+}
+
 fn keyboard_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
   let all = comma_app_state::shortcuts()
   // (read once for the whole page: it is made again when one of these changes, its rows reading nothing on their own)
@@ -535,8 +609,9 @@ fn keyboard_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
       quick_refused: m.pref("quickChatShortcutStatus", "") == "unavailable",
     }
   }, loc="keyboard:now")
-  let mac = m.platform == comma_app_state::Platform::MacOS
   c.switch_by(fn() { now.get() }, fn(page : view::View, k : KeyboardNow) -> Unit {
+    // (its sections apart as every category's are: `gap-3xl`)
+    let _ = page.gap(view::Live::Is(comma_tokens::space_3xl))
     let state_of = fn(target : String) { if k.recording.0 == target { k.recording.1 } else { 0 } }
     // (each shortcut with what it does under its name (AppSettingsRoute's keyboard.general: `<key>_description`), its
     // keys as this device keeps them, pressed to record others)
@@ -561,12 +636,11 @@ fn keyboard_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
       // (Quick Chat while it is on (`quickChatEnabled`): what starts it in the description, `{trigger}` filled; a lone
       // modifier tapped while recording makes a double tap of it the shortcut)
       if k.quick_on {
-        let caps = comma_app_state::accel_caps(k.quick_chat, m.platform)
-        let trigger = if k.quick_chat.starts_with("tap:") {
-          msg("quick_chat_trigger_double_tap", args=[("key", if caps.length() > 0 { caps[0] } else { "" })])
-        } else {
-          msg("quick_chat_trigger_press", args=[("shortcut", caps.join(if mac { "" } else { "+" }))])
-        }
+        // (a double tap shows its modifier's one cap, as the shortcut control shows a tap (`{ tap }`); the description
+        // says it is tapped twice)
+        let all_caps = comma_app_state::accel_caps(k.quick_chat, m.platform)
+        let caps = if k.quick_chat.starts_with("tap:") && all_caps.length() > 1 { [all_caps[0]] } else { all_caps }
+        let trigger = quick_chat_trigger_of(k.quick_chat, m.platform)
         row(card, msg("settings_quick_chat"), msg("settings_quick_chat_description", args=[("trigger", trigger)]), fn(x : view::View) {
           shortcut_keys(x, m, state_of("quick_chat"), "quick_chat", caps, msg("settings_quick_chat"))
           if state_of("quick_chat") == 1 {
@@ -669,11 +743,11 @@ fn upper_code(s : String) -> String {
 // (BillingSettings.tsx `billingPeriodLabel`)
 fn period_words(period : String) -> String {
   match period {
-    "day" => en_zh("day", "天")
-    "week" => en_zh("week", "周")
-    "month" => en_zh("month", "月")
-    "year" => en_zh("year", "年")
-    _ => en_zh("billing period", "周期")
+    "day" => msg("settings_billing_period_day")
+    "week" => msg("settings_billing_period_week")
+    "month" => msg("settings_billing_period_month")
+    "year" => msg("settings_billing_period_year")
+    _ => msg("settings_billing_period_other")
   }
 }
 
@@ -687,15 +761,15 @@ pub fn subscription_price(p : comma_app_state::BillingPlanRow) -> String {
 /// "$20.00 / month · 20,000 credits every month" (BillingSettings.tsx `subscriptionPlanDetail`).
 pub fn subscription_detail(p : comma_app_state::BillingPlanRow) -> String {
   let credits = credits_words(p.credits)
-  subscription_price(p) + en_zh(" · " + credits + " credits every month", " · 每月到账 " + credits + " credits")
+  subscription_price(p) + " · " + msg("settings_billing_credits_every_month", args=[("credits", credits)])
 }
 
 // (BillingSettings.tsx `subscriptionStatusLabel`: the three it names, any other as the server says it)
 fn sub_status_words(s : String) -> String {
   match s {
-    "active" => en_zh("Active", "生效中")
-    "trialing" => en_zh("Trialing", "试用中")
-    "past_due" => en_zh("Past due", "付款逾期")
+    "active" => msg("settings_billing_status_active")
+    "trialing" => msg("settings_billing_status_trialing")
+    "past_due" => msg("settings_billing_status_past_due")
     x => x
   }
 }
@@ -705,14 +779,14 @@ fn sub_status_words(s : String) -> String {
 /// Downgrade to by the credits each grants, else Switch billing period.
 pub fn plan_action_words(p : comma_app_state::BillingPlanRow, active : Option[comma_app_state::BillingPlanRow]) -> String {
   match active {
-    None => en_zh("Subscribe", "订阅")
+    None => msg("settings_billing_subscribe")
     Some(a) =>
       if p.credits > a.credits {
-        en_zh("Upgrade to " + p.name, "升级到 " + p.name)
+        msg("settings_billing_upgrade_to", args=[("plan", p.name)])
       } else if p.credits < a.credits {
-        en_zh("Downgrade to " + p.name, "降级到 " + p.name)
+        msg("settings_billing_downgrade_to", args=[("plan", p.name)])
       } else {
-        en_zh("Switch billing period", "切换计费周期")
+        msg("settings_billing_switch_period")
       }
   }
 }
@@ -721,14 +795,14 @@ pub fn plan_action_words(p : comma_app_state::BillingPlanRow, active : Option[co
 /// What a billing action's refusal says (useUsageBillingCategory.tsx `billingErrorMessage`).
 pub fn billing_error_words(code : String) -> String {
   match code {
-    "redeem_code_not_found" => en_zh("That redeem code wasn’t found.", "兑换码不存在，请检查后重试。")
-    "redeem_code_expired" => en_zh("That redeem code has expired.", "这个兑换码已过期。")
-    "redeem_code_disabled" => en_zh("That redeem code is no longer active.", "这个兑换码已停用。")
-    "redeem_code_max_redemptions_reached" => en_zh("That redeem code has reached its redemption limit.", "这个兑换码已被领完。")
-    "redeem_code_account_limit_reached" => en_zh("This account has already redeemed that code.", "当前账户已经兑换过这个兑换码。")
-    "active_subscription_not_found" => en_zh("Your current subscription is still syncing. Try again shortly.", "当前订阅状态尚未同步，请稍后再试。")
-    "subscription_change_unavailable" => en_zh("Plan changes are temporarily unavailable. Try again shortly.", "套餐变更暂时不可用，请稍后重试。")
-    _ => en_zh("That didn’t work. Check the details and try again.", "操作失败，请检查后重试。")
+    "redeem_code_not_found" => msg("settings_redeem_not_found")
+    "redeem_code_expired" => msg("settings_redeem_expired")
+    "redeem_code_disabled" => msg("settings_redeem_inactive")
+    "redeem_code_max_redemptions_reached" => msg("settings_redeem_exhausted")
+    "redeem_code_account_limit_reached" => msg("settings_redeem_already_redeemed")
+    "active_subscription_not_found" => msg("settings_billing_subscription_syncing")
+    "subscription_change_unavailable" => msg("settings_billing_plan_change_unavailable")
+    _ => msg("settings_billing_failed")
   }
 }
 
@@ -777,13 +851,120 @@ fn allowance_meter(parent : view::View, percent : Int) -> Unit {
       .clips(view::Live::Is(true))
       .row(view::Live::Is(true))
       .ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
-      .says(view::Live::Is(Some(view::said(view::Role::ProgressBar, label=en_zh("Credits remaining", "剩余 credits")))))
+      .says(view::Live::Is(Some(view::said(view::Role::ProgressBar, label=msg("settings_billing_credits_remaining")))))
       let _ = track.box(fn(fill : view::View) -> Unit {
         let _ = fill.width_share(view::Live::Is(part)).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
       })
     })
-    let _ = words_node(w, fn() { en_zh(percent.to_string() + "% left", "剩余 " + percent.to_string() + "%") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+    let _ = words_node(w, fn() { msg("electron_tray_usage_credits_left", args=[("credits", percent.to_string() + "%")]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
   })
+}
+
+// (useUsageBillingCategory.tsx `TeamUsageFacts`: the facts said, `flex-wrap justify-end gap-x-md gap-y-xxs text-xs
+// text-tertiary`)
+fn team_usage_facts(parent : view::View, facts : Array[String]) -> Unit {
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    let _ = w.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).gap(view::Live::Is(comma_tokens::space_md)).lies_along(view::Live::Is(view::Lies::End)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    for fact in facts {
+      if fact != "" {
+        let _ = words_node(w, fn() { fact }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+      }
+    }
+  })
+}
+
+// (a team meter's row, `layout: "stack"`: `used / total` in `text-sm font-medium text-primary` with its facts at its
+// end, then the `h-1.5 rounded-full bg-secondary` bar filled `percent` in brand (error-solid once nothing is left), and
+// a note under it where one is given)
+fn team_meter_row(card : view::View, head : String, facts : Array[String], percent : Int, spent : Bool, note~ : String = "", last~ : Bool = false) -> Unit {
+  let part = (if percent < 0 { 0 } else if percent > 100 { 100 } else { percent }).to_double() / 100.0
+  let _ = card.box(fn(r : view::View) -> Unit {
+    note_settings_row(head, r)
+    let _ = r.gap(view::Live::Is(comma_ui::tw(2.0))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl + (if last { 0.0 } else { comma_tokens::border_width_0_5 }))))
+    let _ = r.box(fn(top : view::View) -> Unit {
+      let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_ui::tw(2.0)))
+      let _ = top.box(fn(h : view::View) -> Unit {
+        let _ = h.shrink(view::Live::Is(0.0))
+        let _ = words_node(h, fn() { head }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      })
+      let _ = top.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+      team_usage_facts(top, facts)
+    })
+    let _ = r.box(fn(track : view::View) -> Unit {
+      let _ = track.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).clips(view::Live::Is(true)).row(view::Live::Is(true)).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      let _ = track.box(fn(fill : view::View) -> Unit {
+        let _ = fill.width_share(view::Live::Is(part)).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if spent { comma_ui::colors().bg_error_solid } else { comma_ui::colors().bg_brand_solid } }))
+      })
+    })
+    if note != "" {
+      let _ = words_node(r, fn() { note }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    }
+    if !last {
+      let _ = r.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+      })
+    }
+  })
+}
+
+// (a part of `whole`, in whole percent at most 100 (`Math.min(100, Math.round(used / total * 100))`))
+fn team_percent(used : Int64, whole : Int64) -> Int {
+  if whole <= 0L {
+    return 0
+  }
+  let p = ((used.to_double() / whole.to_double()) * 100.0 + 0.5).floor().to_int()
+  if p > 100 { 100 } else if p < 0 { 0 } else { p }
+}
+
+///|
+/// A Team Workspace member's Usage & billing (useUsageBillingCategory.tsx `managed_by_org`): the plan the organization
+/// manages (its name, Team), the member's own use against their cap (a soft cap: past it the words say by how much)
+/// or what is left where there is none, and the shared pool (its total, seats, remaining, prepaid and reset) or that the
+/// pool has nothing this period.
+fn team_billing_sections(s : view::View, t : comma_app_state::TeamBillingView, load_failed : String) -> Unit {
+  let zh = is_zh()
+  let org = if t.org_name != "" { t.org_name } else { msg("billing_team_org_fallback") }
+  let reset = if t.period_end_ms > 0L { msg("billing_team_resets_at", args=[("date", comma_app_state::medium_date(t.period_end_ms, zh))]) } else { "" }
+  let period = if t.period_start_ms > 0L && t.period_end_ms > 0L {
+    msg("billing_team_period", args=[("start", comma_app_state::medium_date(t.period_start_ms, zh)), ("end", comma_app_state::medium_date(t.period_end_ms, zh))])
+  } else {
+    ""
+  }
+  let span_words = if period != "" { period } else { reset }
+  section(s, msg("settings_your_plan"), fn(card : view::View) {
+    row(card, msg("billing_team_managed_title", args=[("orgName", org)]), msg("billing_team_managed_detail"), fn(x : view::View) {
+      let _ = comma_ui::badge_node(x, fn() { msg("workspace_team_badge") }, tone=comma_ui::Tone::Gray, size=comma_ui::BadgeSize::BadgeSm)
+    }, last=load_failed == "")
+    if load_failed != "" {
+      error_row(card, billing_error_words(load_failed))
+    }
+  })
+  section(s, msg("billing_team_your_usage"), fn(card : view::View) {
+    if t.member_cap > 0L {
+      let over = if t.member_used > t.member_cap { t.member_used - t.member_cap } else { 0L }
+      let standing = if over > 0L { msg("billing_team_over_cap", args=[("amount", usd_words(over))]) } else { msg("billing_team_remaining", args=[("amount", usd_words(t.member_remaining))]) }
+      team_meter_row(card, usd_words(t.member_used) + " / " + usd_words(t.member_cap), [standing, span_words], team_percent(t.member_used, t.member_cap), t.member_remaining <= 0L, last=true)
+    } else {
+      row(card, msg("billing_team_remaining", args=[("amount", usd_words(t.member_remaining))]), if span_words != "" { span_words } else { msg("billing_team_allowance_unavailable") }, fn(_x : view::View) { () }, last=true)
+    }
+  })
+  if t.has_pool {
+    section(s, msg("billing_team_shared_pool"), fn(card : view::View) {
+      if t.pool_total > 0L {
+        let facts = [
+          if t.purchased_seats > 0L { msg("billing_team_purchased_seats", args=[("count", t.purchased_seats.to_string())]) } else { "" },
+          msg("billing_team_pool_remaining", args=[("amount", usd_words(t.pool_remaining))]),
+          if t.pool_prepaid > 0L { msg("billing_team_pool_prepaid", args=[("amount", usd_words(t.pool_prepaid))]) } else { "" },
+          reset,
+        ]
+        team_meter_row(card, usd_words(t.pool_used) + " / " + usd_words(t.pool_total), facts, team_percent(t.pool_used, t.pool_total), t.pool_remaining <= 0L, note=msg(if t.pool_shared { "billing_team_pool_shared_note" } else { "billing_team_pool_note" }), last=true)
+      } else {
+        // (no period granted the pool anything: said, or the page reads as if the organization had nothing to do with
+        // the member's zero)
+        row(card, msg("billing_team_pool_empty_title"), msg("billing_team_pool_empty_detail"), fn(_x : view::View) { () }, last=true)
+      }
+    })
+  }
 }
 
 // (BillingSettings.tsx `BillingPeriodTabs`: Monthly and Annual as panelTabButton pills, `rounded-md px-md py-xs text-sm
@@ -796,7 +977,7 @@ fn period_tabs(parent : view::View, available : Array[String], chosen : signals:
       let period = p
       let on = shown == period
       let off = !available.contains(period)
-      let label = if period == "year" { en_zh("Annual", "年付") } else { en_zh("Monthly", "月付") }
+      let label = if period == "year" { msg("settings_billing_annual") } else { msg("settings_billing_monthly") }
       let _ = plain_button(g, fn() { label }, fn() { comma_ui::cause(fn() { chosen.set(period) }) }, fn(b : view::View) {
         let _ = b.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).alpha(view::Live::Is(if off { comma_tokens::opacity_disabled } else { 1.0 }))
         comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { if on { comma_ui::colors().bg_quaternary } else { 0L } })
@@ -848,8 +1029,20 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
     col.switch_by(fn() { let x = m.settings_feed.get(); (x.billing, x.plans, x.billing_failed, x.channel, period.get()) }, fn(s : view::View, k : (Option[comma_app_state::BillingView], Array[comma_app_state::BillingPlanRow], String, String, String)) -> Unit {
       let (billing, plans, load_failed, channel, chosen) = k
       let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
+      // (an organization pays: its own page, no plan nor credits of the person's)
+      match billing {
+        Some(b) =>
+          match b.team {
+            Some(t) => {
+              team_billing_sections(s, t, load_failed)
+              return
+            }
+            None => ()
+          }
+        None => ()
+      }
       let failed_key = fn() { failed_now.get() }
-      let opening = en_zh("Opening…", "正在打开…")
+      let opening = msg("ui_file_open_in_opening")
       let active = match billing { Some(b) => b.active; None => None }
       let is_active = fn(p : comma_app_state::BillingPlanRow) {
         match billing { Some(b) => b.subscribed && b.package_code == p.package_code && b.package_version == p.package_version; None => false }
@@ -863,19 +1056,19 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
         }
         match billing {
           None => {
-            row(card, "—", en_zh("Subscribe for a monthly credit allowance.", "订阅后每月到账 credits。"), fn(_x : view::View) { () }, last=load_failed == "")
+            row(card, "—", msg("settings_billing_subscribe_hint"), fn(_x : view::View) { () }, last=load_failed == "")
             // (useUsageBillingCategory.tsx `loadError`: nothing read, a read refused)
             if load_failed != "" {
-              error_row(card, en_zh("Billing is temporarily unavailable. Try again shortly.", "账单信息暂时无法加载，请稍后重试。"), retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("usage")) })
+              error_row(card, msg("settings_billing_unavailable"), retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("usage")) })
             }
           }
           Some(b) => {
             let has_more = b.subscribed
-            let title = if b.plan == "" { en_zh("No subscription", "未订阅") } else { b.plan }
+            let title = if b.plan == "" { msg("settings_billing_no_subscription") } else { b.plan }
             let description = if b.subscribed {
               match b.active { Some(p) => subscription_price(p) + " · " + sub_status_words(b.status); None => sub_status_words(b.status) }
             } else {
-              en_zh("Subscribe for a monthly credit allowance.", "订阅后每月到账 credits。")
+              msg("settings_billing_subscribe_hint")
             }
             row(card, title, description, fn(x : view::View) {
               if b.subscribed {
@@ -885,17 +1078,17 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
             card.show(fn() { plan_error() != "" }, fn(e : view::View) -> Unit { error_row(e, plan_error()) })
             match b.scheduled {
               Some((name, at)) =>
-                row(card, en_zh("Scheduled downgrade", "待降档"), name + " · " + comma_app_state::medium_date(at, is_zh()), fn(x : view::View) {
+                row(card, msg("settings_billing_scheduled_downgrade"), name + " · " + comma_app_state::medium_date(at, is_zh()), fn(x : view::View) {
                   let keep = match b.active { Some(p) => p.key; None => "" }
-                  row_button(x, fn() { en_zh("Keep current plan", "保持当前套餐") }, fn() { if keep != "" { act_do(m, comma_app_state::SettingsCmd::PreviewChange(keep)) } }, busy=fn() { keep == "" || busy_now.get().length() > 0 })
+                  row_button(x, fn() { msg("settings_billing_keep_plan") }, fn() { if keep != "" { act_do(m, comma_app_state::SettingsCmd::PreviewChange(keep)) } }, busy=fn() { keep == "" || busy_now.get().length() > 0 })
                 })
               None => ()
             }
             if b.subscribed {
               let cancelled = b.cancelled
               let ends = if b.period_end_ms > 0L { " · " + comma_app_state::medium_date(b.period_end_ms, is_zh()) } else { "" }
-              row(card, en_zh("Cancel renewal", "取消续费"), if cancelled { en_zh("Renewal cancelled", "已取消续费") + ends } else { "" }, fn(x : view::View) {
-                row_button(x, fn() { if cancelled { en_zh("Cancelled", "已取消") } else { en_zh("Cancel renewal", "取消续费") } }, fn() { act_do(m, comma_app_state::SettingsCmd::CancelRenewal) }, busy=fn() { cancelled || busy("billing:cancel") || busy("billing:portal") })
+              row(card, msg("settings_billing_cancel_renewal"), if cancelled { msg("settings_billing_renewal_cancelled") + ends } else { "" }, fn(x : view::View) {
+                row_button(x, fn() { if cancelled { msg("tasks_cancelled") } else { msg("settings_billing_cancel_renewal") } }, fn() { act_do(m, comma_app_state::SettingsCmd::CancelRenewal) }, busy=fn() { cancelled || busy("billing:cancel") || busy("billing:portal") })
               }, last=true)
             }
           }
@@ -911,12 +1104,12 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
               parts.push(b.org)
             }
             match b.allowance {
-              Some((_, total)) => parts.push(en_zh(credits_words(total) + " original credits across active grants", "有效额度初始共 " + credits_words(total) + " credits"))
-              None => parts.push(en_zh("Current balance", "当前余额"))
+              Some((_, total)) => parts.push(msg("settings_billing_original_credits", args=[("credits", credits_words(total))]))
+              None => parts.push(msg("settings_billing_current_balance"))
             }
             if b.sub_expires_ms > 0L {
               let d = comma_app_state::medium_date(b.sub_expires_ms, is_zh())
-              parts.push(en_zh("Subscription credits expire " + d, "订阅 credits 到期日：" + d))
+              parts.push(msg("settings_billing_subscription_expires", args=[("date", d)]))
             }
             row(card, credits_words(b.credits), parts.join(" · "), fn(x : view::View) {
               match b.allowance {
@@ -925,10 +1118,10 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
               }
             }, last=b.non_llm <= 0L)
             if b.non_llm > 0L {
-              let what = en_zh("For cloud sandboxes and storage only, not hosted models", "仅用于云端沙箱和存储，不能用于模型调用")
+              let what = msg("settings_billing_non_llm_credits")
               let ends = if b.non_llm_expires_ms > 0L {
                 let d = comma_app_state::medium_date(b.non_llm_expires_ms, is_zh())
-                " · " + en_zh("Expires " + d, "到期日：" + d)
+                " · " + msg("settings_billing_expires", args=[("date", d)])
               } else {
                 ""
               }
@@ -976,16 +1169,19 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
         if mine { billing_error_words(code) } else { "" }
       }
       let pending_plan = fn(key : String) { busy("billing:checkout:" + key) || busy("billing:preview:" + key) || busy("billing:change:" + key) }
-      section(s, en_zh("Subscription plans", "订阅套餐"), fn(card : view::View) {
+      let plans_title = msg("settings_billing_plans")
+      section(s, plans_title, fn(card : view::View) {
+        // (useUsageBillingCategory.tsx `emptyRow` and the period's row: stacked, their titles said only)
         if available.length() == 0 {
-          note_row(card, if billing is None && load_failed == "" { en_zh("Loading plans…", "正在加载套餐…") } else { en_zh("No subscription plans available.", "暂无可用订阅套餐。") })
+          let said = if billing is None && load_failed == "" { msg("settings_billing_plans_loading") } else { msg("settings_billing_plans_empty") }
+          stack_row(card, plans_title, fn(x : view::View) { let _ = words_node(x, fn() { said }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true) }, last=true)
         } else {
-          row(card, en_zh("Billing period", "计费周期"), "", fn(x : view::View) { period_tabs(x, available, period, shown) })
+          stack_row(card, msg("settings_billing_period"), fn(x : view::View) { period_tabs(x, available, period, shown) }, last=sub_plans.length() == 0)
           for i, p in sub_plans {
             let plan = p
             row(card, p.name, subscription_detail(p), fn(x : view::View) {
               if is_active(plan) {
-                let _ = comma_ui::badge_node(x, fn() { en_zh("Current plan", "当前套餐") }, tone=comma_ui::Tone::Success)
+                let _ = comma_ui::badge_node(x, fn() { msg("settings_billing_current_plan") }, tone=comma_ui::Tone::Success)
               } else {
                 row_button(x, fn() { if pending_plan(plan.key) { opening } else { plan_action_words(plan, active) } }, fn() {
                   act_do(m, if subscribed { comma_app_state::SettingsCmd::PreviewChange(plan.key) } else { comma_app_state::SettingsCmd::Checkout(plan.key) })
@@ -1000,16 +1196,17 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
       section(s, msg("settings_add_credits"), fn(card : view::View) {
         let expiries = match billing { Some(b) => b.pack_expiries; None => [] }
         if expiries.length() > 0 {
-          row(card, en_zh("Purchased credits expire", "已购充值包有效至"), expiries.join(", "), fn(_x : view::View) { () }, last=packs.length() == 0)
+          row(card, msg("settings_billing_packs_expire"), expiries.join(", "), fn(_x : view::View) { () }, last=packs.length() == 0)
         }
         if packs.length() == 0 {
-          note_row(card, if billing is None && load_failed == "" { en_zh("Loading credit packs…", "正在加载充值包…") } else { en_zh("No credit packs available.", "暂无可用充值包。") })
+          let said = if billing is None && load_failed == "" { msg("settings_billing_packs_loading") } else { msg("settings_billing_packs_empty") }
+          stack_row(card, msg("settings_add_credits"), fn(x : view::View) { let _ = words_node(x, fn() { said }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true) }, last=true)
         } else {
           let end = comma_app_state::month_end_utc(signals::untracked(fn() { m.clock.get() }))
           for i, p in packs {
             let plan = p
             let credits = credits_words(p.credits)
-            row(card, p.name, en_zh("One-time · " + credits + " credits · Estimated expiry: end of " + end + " UTC, based on the payment month", "一次性 · 到账 " + credits + " credits · 预计 " + end + " UTC 月底到期，以实际付款月份为准"), fn(x : view::View) {
+            row(card, p.name, msg("settings_billing_pack_detail", args=[("credits", credits), ("month", end)]), fn(x : view::View) {
               row_button(x, fn() { if pending_plan(plan.key) { opening } else { price_words(plan.currency, plan.amount_minor, is_zh()) } }, fn() { act_do(m, comma_app_state::SettingsCmd::Checkout(plan.key)) }, busy=fn() { pending_plan(plan.key) })
             }, last=i == packs.length() - 1 && signals::untracked(fn() { plans_error(true) }) == "")
           }
@@ -1035,15 +1232,15 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
             // (BillingRedeemForm: the field `min-w-0 flex-[1_1_16rem]`, the button beside it at its own width)
             let _ = line.box(fn(w : view::View) -> Unit {
               let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(comma_ui::tw(64.0)))).min_width(view::Live::Is(Some(0.0)))
-              let _ = comma_ui::input_node(w, code, placeholder=en_zh("Enter redeem code", "输入兑换码"), label=en_zh("Redeem code", "兑换码"), size=comma_ui::ControlSize::ControlSm, edited=fn(_t : String) { act_do(m, comma_app_state::SettingsCmd::ClearBillingNotice) }, submitted=fn(_t : String) { send() })
+              let _ = comma_ui::input_node(w, code, placeholder=msg("settings_redeem_placeholder"), label=msg("settings_redeem_code"), size=comma_ui::ControlSize::ControlSm, edited=fn(_t : String) { act_do(m, comma_app_state::SettingsCmd::ClearBillingNotice) }, submitted=fn(_t : String) { send() })
             })
             let _ = line.box(fn(k : view::View) -> Unit {
               let _ = k.shrink(view::Live::Is(0.0))
-              row_button(k, fn() { if pending() { en_zh("Redeeming…", "兑换中…") } else { en_zh("Redeem", "兑换") } }, send, busy=fn() { pending() || short() || billing is None })
+              row_button(k, fn() { if pending() { msg("settings_redeem_redeeming") } else { msg("settings_redeem_action") } }, send, busy=fn() { pending() || short() || billing is None })
             })
           })
           r.show(fn() { redeemed_now.get() }, fn(n : view::View) -> Unit {
-            let _ = words_node(n, fn() { en_zh("Code redeemed. Your credits are ready.", "兑换成功，credits 已到账。") }, comma_tokens::type_small, fn() { comma_ui::colors().text_success_primary }, wrap=true)
+            let _ = words_node(n, fn() { msg("settings_redeem_done") }, comma_tokens::type_small, fn() { comma_ui::colors().text_success_primary }, wrap=true)
           })
           r.show(fn() { failed_now.get().0 == "billing:redeem" }, fn(e : view::View) -> Unit {
             let words = fn() { billing_error_words(failed_key().1) }
@@ -1055,8 +1252,8 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
       // Comma for Teams: seats for a team, bought on its own site.
       if hosted {
         section(s, "Comma for Teams", fn(card : view::View) {
-          row(card, en_zh("Buy seats for your team", "购买团队席位"), en_zh("Create a separate team organization, billed quarterly from 100 seats through Stripe.", "为团队开通独立组织，100 席位起按季通过 Stripe 计费。"), fn(x : view::View) {
-            row_button(x, fn() { en_zh("Buy seats", "购买席位") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(teams_signup_url(channel, is_zh())))) })
+          row(card, msg("settings_billing_team_seats"), msg("settings_billing_team_seats_hint"), fn(x : view::View) {
+            row_button(x, fn() { msg("settings_billing_buy_seats") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(teams_signup_url(channel, is_zh())))) })
           }, last=true)
         })
       }
@@ -1163,89 +1360,6 @@ fn briefing_category(c : view::View, f : Frame) -> Unit {
       }
     })
   })
-}
-
-// --- Proactive suggestions (useProactivitySettingsCategory.tsx, #7466) ---------------------------------------------
-// Standalone Settings page after Briefing when `proactivity_enabled` is offered by the server; local coding tool
-// switches stay in Devices > This Mac (with a shortcut here).
-
-fn proactivity_category(c : view::View, f : Frame) -> Unit {
-  let m = f.model
-  let supported = m.platform == comma_app_state::Platform::MacOS && !m.can(comma_app_state::web_sign_in)
-  let sensor_on = fn() { supported && m.pref_on("proactivitySensorEnabled", false) }
-  section(c, msg("settings_proactivity_files"), fn(card : view::View) {
-    let sensor_desc = if supported {
-      msg("settings_proactivity_sensor_description")
-    } else {
-      msg("settings_proactivity_sensor_unsupported")
-    }
-    row(card, msg("settings_proactivity_sensor"), sensor_desc, fn(x : view::View) {
-      model_toggle(x, sensor_on, fn(on : Bool) {
-        // (`withSensor`, #7536: on, it turns matching on this Mac and ranking with Comma on with it)
-        let writes = signals::untracked(fn() {
-          comma_app_state::proactivity_with_sensor(
-            m.pref_on("proactivitySensorEnabled", false),
-            m.pref_on("proactivityFileLocalMatchEnabled", true),
-            m.pref_on("proactivityFileCloudRankEnabled", comma_app_state::proactivity_cloud_rank_default),
-            on,
-          )
-        })
-        for kv in writes {
-          act_do(m, comma_app_state::SettingsCmd::SetPref(kv.0, kv.1))
-        }
-      }, msg("settings_proactivity_sensor"), disabled=fn() { !supported })
-    })
-    row(card, msg("settings_proactivity_local"), msg("settings_proactivity_local_description"), fn(x : view::View) {
-      model_toggle(x, fn() { m.pref_on("proactivityFileLocalMatchEnabled", true) }, fn(on : Bool) {
-        act_do(m, comma_app_state::SettingsCmd::SetPref("proactivityFileLocalMatchEnabled", if on { "true" } else { "false" }))
-      }, msg("settings_proactivity_local"), disabled=fn() { !sensor_on() })
-    })
-    row(card, msg("settings_proactivity_cloud"), msg("settings_proactivity_cloud_description"), fn(x : view::View) {
-      model_toggle(x, fn() { m.pref_on("proactivityFileCloudRankEnabled", comma_app_state::proactivity_cloud_rank_default) }, fn(on : Bool) {
-        act_do(m, comma_app_state::SettingsCmd::SetPref("proactivityFileCloudRankEnabled", if on { "true" } else { "false" }))
-      }, msg("settings_proactivity_cloud"), disabled=fn() { !sensor_on() })
-    })
-    row(card, msg("settings_proactivity_attach"), msg("settings_proactivity_attach_none"), fn(_x : view::View) { () })
-    row(card, msg("settings_proactivity_screen_sharing"), msg("settings_proactivity_screen_sharing_description"), fn(x : view::View) {
-      let _ = comma_ui::badge_node(x, fn() { msg("settings_proactivity_not_needed") }, tone=comma_ui::Tone::Gray)
-    }, last=true)
-  })
-  if supported {
-    section(c, msg("settings_proactivity_permissions"), fn(card : view::View) {
-      row(card, msg("settings_proactivity_accessibility"), msg("settings_proactivity_accessibility_description"), fn(x : view::View) {
-        let _ = comma_ui::badge_node(x, fn() { msg("settings_proactivity_not_allowed") }, tone=comma_ui::Tone::Warning)
-      })
-      row(card, msg("settings_proactivity_files_folders"), msg("settings_proactivity_files_folders_description"), fn(x : view::View) {
-        let _ = comma_ui::badge_node(x, fn() { msg("settings_proactivity_not_allowed") }, tone=comma_ui::Tone::Warning)
-      })
-      row(card, msg("settings_proactivity_recent_files"), msg("settings_proactivity_recent_files_description"), fn(x : view::View) {
-        let _ = comma_ui::badge_node(x, fn() { msg("settings_proactivity_not_needed") }, tone=comma_ui::Tone::Gray)
-      })
-      row(card, msg("settings_proactivity_screen"), msg("settings_proactivity_screen_description"), fn(x : view::View) {
-        let _ = comma_ui::badge_node(x, fn() { msg("settings_proactivity_not_needed") }, tone=comma_ui::Tone::Gray)
-      }, last=true)
-    })
-    section(c, msg("settings_proactivity_doc_folders"), fn(card : view::View) {
-      note_row(card, msg("settings_proactivity_doc_folders_none"))
-    }, note=msg("settings_proactivity_doc_folders_description"))
-    section(c, msg("settings_proactivity_excluded_apps"), fn(card : view::View) {
-      note_row(card, msg("settings_proactivity_excluded_apps_none"))
-    }, note=msg("settings_proactivity_excluded_apps_always"))
-    section(c, msg("settings_proactivity_excluded_windows"), fn(card : view::View) {
-      note_row(card, msg("settings_proactivity_excluded_windows_none"))
-    }, note=msg("settings_proactivity_excluded_windows_always"))
-    section(c, msg("settings_proactivity_muted_apps"), fn(card : view::View) {
-      note_row(card, msg("settings_proactivity_muted_apps_none"))
-    }, note=msg("settings_proactivity_muted_apps_rule"))
-    // Local coding tool switches stay in Devices > This Mac (#7466); link straight there.
-    section(c, msg("settings_proactivity_local_cli"), fn(card : view::View) {
-      row(card, msg("settings_proactivity_local_cli_manage_title"), msg("settings_proactivity_local_cli_manage_description"), fn(x : view::View) {
-        row_button(x, fn() { msg("settings_proactivity_local_cli_manage_action") }, fn() {
-          m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
-        })
-      }, last=true)
-    })
-  }
 }
 
 // --- Channels ------------------------------------------------------------------------------------------------------
@@ -1419,7 +1533,7 @@ pub fn create_team_dialog(f : Frame, open : signals::Signal[Bool]) -> Unit {
       let _ = words_node(n, said, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
     })
   }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { en_zh("Cancel", "取消") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
     let _ = comma_ui::button_node(a, fn() { msg("workspace_create_submit") }, fn() {
       let n = name.text().trim()
       let sl = slug.text()
@@ -1481,7 +1595,7 @@ fn browser_category(c : view::View, f : Frame) -> Unit {
         }
       })
     })
-    row(card, en_zh("Separate sign-ins per Task", "每个任务单独登录"), en_zh("A browser tab opened in a Task keeps that Task's own cookies and storage. Tabs already open keep the ones they have.", "在任务中打开的浏览器标签页使用该任务自己的 Cookie 与存储；已打开的标签页保持原样。"), fn(x : view::View) { pref_toggle(x, m, "browserIsolated", false, en_zh("Separate sign-ins per Task", "每个任务单独登录")) }, last=true)
+    row(card, msg("settings_browser_isolated"), msg("settings_browser_isolated_hint"), fn(x : view::View) { pref_toggle(x, m, "browserIsolated", false, msg("settings_browser_isolated")) }, last=true)
   })
   c.show(browser_imports, at_once=true, fn(slot : view::View) -> Unit {
     section(slot, msg("settings_browser_import_title"), fn(card : view::View) {
@@ -1784,21 +1898,36 @@ fn voice_failed_only(failed : Option[(String, String)]) -> Option[(String, Strin
   }
 }
 
+// (`s` with its first letter in capitals where it is an ASCII letter)
+fn ascii_upper_first(s : String) -> String {
+  if s == "" {
+    return s
+  }
+  let c = s.code_unit_at(0)
+  if c >= 0x61 && c <= 0x7A {
+    ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"][c - 0x61] + s.slice(1, s.length()).to_string()
+  } else {
+    s
+  }
+}
+
 // (Voice (voice/useVoiceSettingsCategory.tsx): Calls with the assistant (its voice, an optional host-backed preview,
 // a custom voice, calls to it), Phone numbers (lines, 2-step SMS verification, per-number PIN/remove), Voice agent
 // API keys (one-time secret + CLI example, active toggle, delete), and phone line readiness status.)
 fn voice_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
-  let brand = comma_app_state::ASSISTANT_BRAND_NAME
   let _ = c.box(fn(col : view::View) -> Unit {
-    col.switch_by(fn() { let x = m.settings_feed.get(); (x.voice, x.voice_failed, voice_busy_only(x.busy), voice_failed_only(x.failed), m.can(comma_app_state::voice_preview_audio), locale()) }, fn(s : view::View, k : (Option[comma_app_state::VoiceView], Bool, Array[String], Option[(String, String)], Bool, comma_i18n::Locale)) -> Unit {
-      let (v, failed, busy_keys, last_failed, can_preview_audio, _) = k
+    // (the Router by the name the person gave it, as Model & API shows it, "Comma" while it has none
+    // (useVoiceSettingsCategory.tsx `useRouterDisplayName`))
+    col.switch_by(fn() { let x = m.settings_feed.get(); (x.voice, x.voice_failed, voice_busy_only(x.busy), voice_failed_only(x.failed), m.can(comma_app_state::voice_preview_audio), locale(), comma_app_state::onboarding_assistant_name(m.assistant_name.get()), m.more.voice_sample.get() == comma_app_state::VoiceSample::SampleFailed) }, fn(s : view::View, k : (Option[comma_app_state::VoiceView], Bool, Array[String], Option[(String, String)], Bool, comma_i18n::Locale, String, Bool)) -> Unit {
+      let (v, failed, busy_keys, last_failed, can_preview_audio, _, brand, play_failed) = k
       let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
       let prefs_busy = busy_keys.contains("voice:prefs")
       let preview_busy = busy_keys.contains("voice:preview")
       let custom_busy = busy_keys.contains("voice:custom")
       let save_failed = match last_failed { Some((fk, _)) => fk == "voice:prefs"; None => false }
-      let preview_failed = match last_failed { Some((fk, _)) => fk == "voice:preview"; None => false }
+      // (the sample could not be read, or this computer could not play it)
+      let preview_failed = play_failed || (match last_failed { Some((fk, _)) => fk == "voice:preview"; None => false })
       // Calls with Comma: voice picker, host-gated preview, custom voice, router calls toggle.
       section(s, msg("settings_voice_calls", args=[("name", brand)]), fn(card : view::View) {
         let cur_val = match v {
@@ -1817,7 +1946,8 @@ fn voice_category(c : view::View, f : Frame) -> Unit {
           match signals::untracked(fn() { m.settings_feed.get().voice }) {
             Some(vv) => {
               for pn in vv.voices {
-                out.push(("preset:" + pn, pn))
+                // (a preset by its name capitalized: `name.charAt(0).toUpperCase() + name.slice(1)`)
+                out.push(("preset:" + pn, if pn == "" { pn } else { ascii_upper_first(pn) }))
               }
               if vv.custom_voice_name != "" || vv.custom_voice_desc != "" {
                 let cname = if vv.custom_voice_name != "" { vv.custom_voice_name } else { msg("settings_voice_voice_custom") }
@@ -1847,8 +1977,15 @@ fn voice_category(c : view::View, f : Frame) -> Unit {
           } else {
             msg("settings_voice_preview_description")
           }
+          // (Play reads the voice's sample and plays it on this computer, Stop while it plays (useVoicePreview.ts
+          // `phase`), Loading while it is read)
+          let playing = fn() { m.more.voice_sample.get() == comma_app_state::VoiceSample::SamplePlaying }
           row(card, msg("settings_voice_preview"), preview_desc, fn(x : view::View) {
-            row_button(x, fn() { if preview_busy { msg("settings_voice_preview_loading") } else { msg("settings_voice_preview_play") } }, fn() {
+            row_button(x, fn() { if preview_busy { msg("settings_voice_preview_loading") } else if playing() { msg("settings_voice_preview_stop") } else { msg("settings_voice_preview_play") } }, fn() {
+              if signals::untracked(playing) {
+                act_do(m, comma_app_state::SettingsCmd::VoiceSampleStop)
+                return
+              }
               match signals::untracked(fn() { m.settings_feed.get().voice }) {
                 Some(vv) => act_do(m, comma_app_state::SettingsCmd::VoicePreview(vv.voice_kind, vv.voice_name, locale_id(locale())))
                 None => ()
@@ -2004,8 +2141,8 @@ fn permissions_category(c : view::View, f : Frame) -> Unit {
     ("notifications", msg("settings_permission_notifications"), msg("settings_permission_notifications_description")),
     ("location", msg("settings_permission_location"), msg("settings_permission_location_description")),
     ("microphone", msg("settings_permission_microphone"), msg("settings_permission_microphone_description")),
-    ("camera", en_zh("Camera", "相机"), en_zh("Capture photos and video for Mini Apps.", "允许 Mini App 拍摄照片和视频。")),
-    ("calendar", en_zh("Calendar", "日历"), en_zh("Read calendar events for Mini Apps and Mac Apps.", "允许 Mini App 与 Mac 应用读取日历日程。")),
+    ("camera", msg("settings_mini_app_camera"), msg("settings_mini_app_camera_hint")),
+    ("calendar", msg("plugins_mac_app_calendar"), msg("settings_mini_app_calendar_hint")),
     ("computerUse", msg("settings_permission_computer_use"), msg("settings_permission_computer_use_description")),
   ]
   section(c, "", fn(card : view::View) {
@@ -2067,6 +2204,13 @@ fn task_list_title(m : comma_app_state::AppModel, fallback : String) -> String {
   if name != "" { name } else { fallback }
 }
 
+// (the status an archived Task had, as its activity says it (useArchivedTasksCategory.tsx: `taskActivityLabel(status ??
+// "unknown") ?? status ?? "—"`): "Cancelled", never the server's `cancelled`)
+fn archived_from_words(status : String) -> String {
+  let said = activity_words(if status == "" { "unknown" } else { status })
+  if said != "" { said } else if status != "" { status } else { "—" }
+}
+
 fn archived_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
   let _ = c.box(fn(col : view::View) -> Unit {
     col.switch_by(fn() { let x = m.settings_feed.get(); (x.archived, x.archived_more, x.archived_failed, task_list_title(m, msg("settings_archived_tasks"))) }, fn(s : view::View, k : (Option[Array[comma_app_state::ArchivedRow]], Bool, String, String)) -> Unit {
@@ -2081,7 +2225,7 @@ fn archived_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
             for i, t in ts {
               let id = t.id
               let pending = fn() { for b in m.settings_feed.get().busy { if b.starts_with("unarchive:") { return true } }; false }
-              row(card, t.title, msg("tasks_archive_previous_status", args=[("status", t.from_status)]) + " · " + date_of(t.archived_ms), fn(x : view::View) {
+              row(card, t.title, msg("tasks_archive_previous_status", args=[("status", archived_from_words(t.from_status))]) + " · " + comma_app_state::locale_date_time(t.archived_ms, locale() == comma_i18n::Locale::ZhCn), fn(x : view::View) {
                 row_button(x, fn() { if m.settings_busy("unarchive:" + id) { msg("tasks_unarchiving") } else { msg("tasks_unarchive") } }, fn() { act_do(m, comma_app_state::SettingsCmd::Unarchive(id)) }, busy=pending)
               }, last=i == ts.length() - 1 && !more)
             }
@@ -2110,7 +2254,7 @@ fn shared_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
               let id = t.id
               let pending = fn() { for b in m.settings_feed.get().busy { if b.starts_with("share:") { return true } }; false }
               let files = if t.files > 0 { " · " + msg("task_share_file_count", args=[("count", t.files.to_string()), ("formattedCount", t.files.to_string())]) } else { "" }
-              row(card, t.title, msg("task_share_shared_on", args=[("date", date_of(t.shared_ms))]) + files, fn(x : view::View) {
+              row(card, t.title, msg("task_share_shared_on", args=[("date", comma_app_state::locale_date_time(t.shared_ms, locale() == comma_i18n::Locale::ZhCn))]) + files, fn(x : view::View) {
                 row_button(x, fn() { if m.settings_busy("share:" + id) { msg("task_share_stopping") } else { msg("task_share_stop") } }, fn() { act_do(m, comma_app_state::SettingsCmd::StopSharing(id)) }, busy=pending)
               }, last=i == ts.length() - 1 && !more)
             }
@@ -2120,6 +2264,40 @@ fn shared_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
           }
         }
       }, note=if m.settings_failed_prefix("share:") { msg("task_share_failed") } else { "" })
+    })
+  })
+  shared_docs_section(c, m)
+}
+
+// (Shared tasks' Documents (useSharedTasksCategory.tsx `documentItems`): each document with a link of its own, its
+// Task and when it was shared, Stop sharing; the first page read as the page opens, the next by Load more; a read
+// that failed said with Retry, a stop that failed under the section)
+fn shared_docs_section(c : view::View, m : comma_app_state::AppModel) -> Unit {
+  let _ = c.box(fn(col : view::View) -> Unit {
+    col.switch_by(fn() { (m.more.shared_docs.get(), locale()) }, fn(s : view::View, k : (comma_app_state::SharedDocs, comma_i18n::Locale)) -> Unit {
+      let d = k.0
+      let more_do = fn(x : comma_app_state::MoreCmd) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(x))) }
+      section(s, msg("document_share_section"), fn(card : view::View) {
+        let rows = d.rows.unwrap_or([])
+        let more = d.more && !d.failed && rows.length() > 0
+        for i, r in rows {
+          let key = comma_app_state::shared_doc_key(r.conversation, r.file_name)
+          let (t, f) = (r.conversation, r.file_name)
+          row(card, r.file_name, msg("document_share_in_task", args=[("task", r.task)]) + " · " + msg("task_share_shared_on", args=[("date", comma_app_state::locale_date_time(r.shared_ms, locale() == comma_i18n::Locale::ZhCn))]), fn(x : view::View) {
+            row_button(x, fn() { if d.stopping == key { msg("task_share_stopping") } else { msg("task_share_stop") } }, fn() { more_do(comma_app_state::MoreCmd::StopSharedDoc(t, f)) }, busy=fn() { d.stopping != "" })
+          }, last=i == rows.length() - 1 && !more && !d.failed)
+        }
+        if d.failed {
+          note_row(card, msg("task_share_load_failed"), retry=fn() { more_do(comma_app_state::MoreCmd::ListSharedDocs(d.rows != None && d.more)) })
+        } else if d.rows == None {
+          note_row(card, msg("common_loading"))
+        } else if rows.length() == 0 && !d.more {
+          note_row(card, msg("document_share_list_empty"))
+        }
+        if more {
+          row(card, msg("common_load_more"), "", fn(x : view::View) { row_button(x, fn() { msg("common_load_more") }, fn() { more_do(comma_app_state::MoreCmd::ListSharedDocs(true)) }) }, last=true)
+        }
+      }, note=if d.stop_failed { msg("task_share_failed") } else { "" })
     })
   })
 }
@@ -2155,7 +2333,7 @@ pub fn category_body(c : view::View, f : Frame, t : comma_app_state::SettingsTab
     comma_app_state::SettingsTab::InboundApi => inbound_api_category(c, f)
     comma_app_state::SettingsTab::Devices => devices_category(c, f)
     comma_app_state::SettingsTab::Tailscale => tailscale_category(c, f)
-    comma_app_state::SettingsTab::Debug => debug_category(c, m)
+    comma_app_state::SettingsTab::Debug => debug_category(c, f)
     comma_app_state::SettingsTab::TeamGeneral => org_general_category(c, f)
     comma_app_state::SettingsTab::TeamMembers => org_members_category(c, f)
     comma_app_state::SettingsTab::TeamPermissions => org_permissions_category(c, f)
@@ -2183,6 +2361,10 @@ fn settings_dialog(
   disabled~ : () -> Bool = fn() { false },
   // (an action before Cancel, shown while `shown` holds: its label and press)
   first? : (() -> String, () -> Unit, () -> Bool),
+  // (what Cancel, Escape or the scrim does besides closing it)
+  cancel~ : () -> Unit = fn() { () },
+  // (whether the confirm action is offered: none while the browser is to finish it)
+  confirm_shown~ : () -> Bool = fn() { true },
 ) -> Unit {
   let m = f.model
   let open = signals::signal(false)
@@ -2197,6 +2379,7 @@ fn settings_dialog(
   })
   let _ = f.layer.node().reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
     if !on && which(signals::untracked(fn() { m.settings_dialog.get() })) {
+      cancel()
       open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
     }
   }, at_start=false)
@@ -2208,8 +2391,13 @@ fn settings_dialog(
         })
       None => ()
     }
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::NoDialog) })
-    let _ = comma_ui::dialog_action_node(a, confirm, fn() { if !busy() && !disabled() { press() } }, hierarchy=if destructive { comma_ui::Hierarchy::Destructive } else { comma_ui::Hierarchy::Primary }, disabled=fn() { busy() || disabled() })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() {
+      cancel()
+      open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+    })
+    a.show(confirm_shown, fn(x : view::View) -> Unit {
+      let _ = comma_ui::dialog_action_node(x, confirm, fn() { if !busy() && !disabled() { press() } }, hierarchy=if destructive { comma_ui::Hierarchy::Destructive } else { comma_ui::Hierarchy::Primary }, disabled=fn() { busy() || disabled() })
+    })
   })
 }
 
@@ -2257,13 +2445,23 @@ fn masked_key_input_node(
       })
     })
     let eye_label = fn() {
-      if revealed.get() { en_zh("Hide API key", "隐藏 API 密钥") } else { en_zh("Show API key", "显示 API 密钥") }
+      if revealed.get() { msg("settings_providers_hide_key") } else { msg("settings_providers_show_key") }
     }
     let eye = comma_ui::icon_button_node(row_box, ic("EyeIcon"), eye_label, fn() {
       comma_ui::cause(fn() { revealed.set(!signals::untracked(fn() { revealed.get() })) })
     }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled~)
     eye_ref.v = Some(eye)
   })
+}
+
+// (useModelsCategory.tsx `protocolLabels`)
+fn protocol_label(id : String) -> String {
+  match id {
+    "chat_completions" => "OpenAI Chat Completions"
+    "responses" => "OpenAI Responses"
+    "anthropic" => "Anthropic Messages"
+    _ => id
+  }
 }
 
 fn provider_display_name(source : String) -> String {
@@ -2303,6 +2501,12 @@ fn provider_oauth_source(source : String) -> String {
   }
 }
 
+// (the desktop waits for the browser to come back to it: useModelsCategory.tsx `signIn.state.native`)
+fn loopback_waiting(parent : view::View) -> Unit {
+  let _ = words_node(parent, fn() { msg("settings_providers_signin_waiting") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+  let _ = words_node(parent, fn() { msg("settings_providers_callback_wait") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+}
+
 fn provider_error_words(code : String, provider_name : String) -> String {
   match code {
     "" => ""
@@ -2313,7 +2517,10 @@ fn provider_error_words(code : String, provider_name : String) -> String {
     "authorization_port_in_use" => msg("settings_providers_port_in_use")
     "model_not_served" => msg("settings_providers_no_profile")
     "pay_per_use_required" => msg("settings_providers_allow_paid_required")
-    _ => msg("settings_providers_error") + " (" + code + ")"
+    // (an endpoint outside the catalog: it lists no models, or it cannot be listed (useModelsCategory.tsx `submit`))
+    "no_models" => msg("settings_providers_discover_none")
+    "discover_error" => msg("settings_providers_discover_error")
+    _ => msg("settings_providers_error")
   }
 }
 
@@ -2323,6 +2530,12 @@ pub fn settings_dialogs(f : Frame) -> Unit {
   let m = f.model
   // (the name, the email, the account's deletion, the avatar's crop and a plan change's confirmation)
   profile_dialogs(f)
+  // (Model & API's Router rename and a plan's quota reset)
+  models_dialogs(f)
+  // (Meeting's cloud meeting bot: its name and Invite)
+  meeting_bot_dialogs(f)
+  // (a guest's session discarded)
+  guest_discard_dialog(f)
   // (the system prompt: the Router's instructions)
   let prompt = ui::Field::new()
   // (RouterInstructionsDialog.tsx: Reset clears the instructions while some are held; Save waits for a change that is
@@ -2333,16 +2546,38 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     let _ = comma_ui::text_area_node(b, prompt, placeholder=msg("settings_system_prompt_placeholder"), label=msg("settings_system_prompt"), lines=8)
     failed_words(b, m, "instructions", msg("settings_system_prompt_failed"))
   }, fn() { msg("settings_system_prompt_save") }, fn() { act_do(m, comma_app_state::SettingsCmd::SaveInstructions(prompt.text())) }, on_open=fn() { prompt.set(signals::untracked(held)) }, busy=fn() { m.settings_busy("instructions") }, disabled=fn() { let t = prompt.text(); t.trim(" \t\r\n").to_string() == "" || t == held() }, first=(fn() { msg("settings_system_prompt_reset") }, fn() { act_do(m, comma_app_state::SettingsCmd::SaveInstructions("")) }, fn() { held() != "" }))
-  // (a provider's API key or OAuth subscription sign-in: Model & API's Add provider profile, P1-055 / P1-238 / P1-116)
+  // (a provider's API key or OAuth subscription sign-in: Model & API's Add provider profile, P1-055 / P1-238 / P1-116).
+  // Opened from a tile of the Add profile page (`models_connect_preset`), it is that provider's connect form
+  // (useModelsCategory.tsx `view.kind === "connect"`): a provider with both a plan and a key asks which first; a key asks
+  // for its address where the provider needs one (an endpoint outside the catalog lists its models first), its protocol
+  // where the source speaks several, and the key (optional where it may be left out).
   let source = signals::signal("openai")
   let method = signals::signal("api_key")
   let key = ui::Field::new()
   let key_revealed = signals::signal(false)
   let label = ui::Field::new()
   let oauth_code = ui::Field::new()
+  let base_url = ui::Field::new()
+  let protocol = signals::signal("")
+  let preset = fn() -> Option[comma_app_state::PresetRow] { preset_by_id(m, models_connect_preset.get()) }
+  let preset_name = fn() -> String { match preset() { Some(e) => preset_title(e); None => provider_display_name(source.get()) } }
+  // (`protocols`: an endpoint outside the catalog speaks its one or any of the three; another own endpoint its source's)
+  let protocols = fn(e : comma_app_state::PresetRow) -> Array[String] {
+    if e.discover {
+      if e.discover_protocol != "" { [e.discover_protocol] } else { ["chat_completions", "responses", "anthropic"] }
+    } else if e.base_url {
+      e.protocols
+    } else {
+      []
+    }
+  }
+  let protocol_now = fn(e : comma_app_state::PresetRow) -> String {
+    let ps = protocols(e)
+    if ps.contains(protocol.get()) { protocol.get() } else if ps.length() > 0 { ps[0] } else { "" }
+  }
   let add_prov_err = fn() -> String {
     let fd = m.settings_feed.get()
-    let prov = provider_display_name(source.get())
+    let prov = preset_name()
     if method.get() == "subscription" {
       if fd.sign_in_error != "" {
         return provider_error_words(fd.sign_in_error, prov)
@@ -2354,7 +2589,9 @@ pub fn settings_dialogs(f : Frame) -> Unit {
       ""
     } else {
       match fd.failed {
-        Some((k, code)) if k == "model:profile" => provider_error_words(code, prov)
+        // (a key refused on an endpoint that lists its models first: that the models could not be listed)
+        Some((k, code)) if k == "model:profile" =>
+          provider_error_words(if code == "key_rejected" && (match preset() { Some(e) => e.discover; None => false }) { "discover_error" } else { code }, prov)
         _ => ""
       }
     }
@@ -2362,6 +2599,7 @@ pub fn settings_dialogs(f : Frame) -> Unit {
   let _ = f.layer.node().reacts(fn() { m.settings_dialog.get() == comma_app_state::SettingsDialog::AddProvider }, fn(on : Bool) {
     if !on {
       key_revealed.set(false)
+      models_connect_preset.set("")
       if signals::untracked(fn() { m.settings_feed.get().sign_in.is_some() || m.settings_feed.get().sign_in_error != "" }) {
         act_do(m, comma_app_state::SettingsCmd::SignInClear)
       }
@@ -2370,10 +2608,12 @@ pub fn settings_dialogs(f : Frame) -> Unit {
   settings_dialog(
     f,
     is_dialog(comma_app_state::SettingsDialog::AddProvider),
-    fn() { msg("settings_providers_add_profile") },
+    fn() { if preset() is Some(_) { msg("settings_providers_connect_title", args=[("name", preset_name())]) } else { msg("settings_providers_add_profile") } },
     fn() {
       if method.get() == "subscription" {
         msg("settings_providers_signin_hint")
+      } else if preset() is Some(_) {
+        msg("settings_providers_connect_hint")
       } else {
         msg("settings_providers_key_notice")
       }
@@ -2381,30 +2621,50 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     fn(b : view::View) {
       // (its dropdown's menu floats in a layer of the dialog's own, inside it)
       let menus = comma_ui::Layer::new()
-      let _ = choice(b, menus, msg("settings_providers_profile_name"), fn() { provider_sources() }, fn() { source.get() }, fn(id : String) {
-        source.set(id)
-        if !provider_supports_api_key(id) {
-          method.set("subscription")
-        } else if !provider_supports_subscription(id) {
-          method.set("api_key")
-        }
-      })
-      b.show(fn() { provider_supports_subscription(source.get()) && provider_supports_api_key(source.get()) }, fn(ms : view::View) -> Unit {
-        let _ = ms.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-        let _ = comma_ui::button_node(ms, fn() { msg("settings_providers_method_api") }, fn() {
-          comma_ui::cause(fn() { method.set("api_key") })
-        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { method.get() == "api_key" })
-        let _ = comma_ui::button_node(ms, fn() { msg("settings_providers_signin") }, fn() {
-          comma_ui::cause(fn() { method.set("subscription") })
-        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { method.get() == "subscription" })
+      // (no tile: the provider is chosen here)
+      b.show(fn() { preset() is None }, fn(pick : view::View) -> Unit {
+        let _ = pick.gap(view::Live::Is(comma_tokens::space_md))
+        let _ = choice(pick, menus, msg("settings_providers_profile_name"), fn() { provider_sources() }, fn() { source.get() }, fn(id : String) {
+          source.set(id)
+          if !provider_supports_api_key(id) {
+            method.set("subscription")
+          } else if !provider_supports_subscription(id) {
+            method.set("api_key")
+          }
+        })
+        pick.show(fn() { provider_supports_subscription(source.get()) && provider_supports_api_key(source.get()) }, fn(ms : view::View) -> Unit {
+          let _ = ms.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+          let _ = comma_ui::button_node(ms, fn() { msg("settings_providers_method_api") }, fn() {
+            comma_ui::cause(fn() { method.set("api_key") })
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { method.get() == "api_key" })
+          let _ = comma_ui::button_node(ms, fn() { msg("settings_providers_signin") }, fn() {
+            comma_ui::cause(fn() { method.set("subscription") })
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { method.get() == "subscription" })
+        })
       })
       let _ = b.box(fn(form_slot : view::View) -> Unit {
-        form_slot.switch_by(fn() { (method.get(), m.settings_feed.get().sign_in) }, fn(body : view::View, st : (String, Option[comma_app_state::SubscriptionSignInView])) -> Unit {
+        form_slot.switch_by(fn() { (method.get(), m.settings_feed.get().sign_in, preset()) }, fn(body : view::View, st : (String, Option[comma_app_state::SubscriptionSignInView], Option[comma_app_state::PresetRow])) -> Unit {
           let _ = body.gap(view::Live::Is(comma_tokens::space_md))
-          if st.0 == "subscription" {
+          if st.0 == "" {
+            // (a provider with both: the two ways in, as tiles (`!method`); the plan starts signing in)
+            match st.2 {
+              Some(e) => {
+                let plan = if e.plan != "" { e.plan } else { e.subscription_source }
+                let name = preset_title(e)
+                settings_tile(body, msg("settings_providers_method_subscription_named", args=[("plan", plan)]), msg("settings_providers_method_subscription_hint", args=[("plan", plan)]), fn(t : view::View) { provider_mark(t, e.brand, name) }, fn() {
+                  comma_ui::cause(fn() { method.set("subscription") })
+                  act_do(m, comma_app_state::SettingsCmd::SignInBegin(e.subscription_source, "", ""))
+                })
+                settings_tile(body, msg("settings_providers_method_api"), if e.key_uses_plan { msg("settings_providers_method_api_plan_hint", args=[("plan", plan)]) } else { msg("settings_providers_method_api_hint", args=[("name", name)]) }, fn(t : view::View) { let _ = comma_ui::icon_node(t, ic("KeyIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary }) }, fn() {
+                  comma_ui::cause(fn() { method.set("api_key") })
+                })
+              }
+              None => ()
+            }
+          } else if st.0 == "subscription" {
             match st.1 {
               None => {
-                let _ = words_node(body, fn() { msg("settings_providers_callback_hint", args=[("name", provider_display_name(source.get()))]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+                let _ = words_node(body, fn() { msg("settings_providers_callback_hint", args=[("name", preset_name())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
               }
               Some(si) => {
                 if si.mode == "device" && si.user_code != "" {
@@ -2413,20 +2673,52 @@ pub fn settings_dialogs(f : Frame) -> Unit {
                 }
                 if si.url != "" {
                   let auth_url = si.url
-                  row_button(body, fn() { msg("settings_providers_open_signin", args=[("name", provider_display_name(source.get()))]) }, fn() {
+                  row_button(body, fn() { msg("settings_providers_open_signin", args=[("name", preset_name())]) }, fn() {
                     m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(auth_url)))
                   })
                 }
                 if si.mode == "device" {
                   let _ = words_node(body, fn() { msg("settings_providers_device_waiting") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+                } else if si.mode == "loopback" {
+                  loopback_waiting(body)
                 } else {
                   let _ = comma_ui::input_node(body, oauth_code, placeholder=msg("settings_providers_callback_code_hint"), label=msg("settings_providers_callback_code"))
                 }
               }
             }
           } else {
-            let _ = comma_ui::input_node(body, label, placeholder=msg("settings_providers_profile_name"), label=msg("settings_providers_profile_name"))
-            masked_key_input_node(body, key, key_revealed, placeholder="sk-…", label=msg("settings_providers_key"))
+            match st.2 {
+              Some(e) => {
+                // (its address: where the provider needs one; an endpoint outside the catalog says it must be public)
+                if e.base_url {
+                  let _ = words_node(body, fn() { msg("settings_providers_base_url") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+                  let _ = comma_ui::input_node(body, base_url, placeholder=if e.discover_placeholder != "" { e.discover_placeholder } else { "https://api.example.com/v1" }, label=msg("settings_providers_base_url"))
+                  if e.discover {
+                    let _ = words_node(body, fn() { msg("settings_providers_endpoint_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+                  }
+                }
+                // (its protocol, where the source speaks several)
+                let ps = protocols(e)
+                if ps.length() > 1 {
+                  let _ = words_node(body, fn() { msg("settings_providers_protocol") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+                  let _ = choice(body, menus, msg("settings_providers_protocol"), fn() {
+                    let out : Array[(String, String)] = []
+                    for id in ps {
+                      out.push((id, protocol_label(id)))
+                    }
+                    out
+                  }, fn() { protocol_now(e) }, fn(id : String) { protocol.set(id) })
+                }
+                let key_label = if e.key_optional { msg("settings_providers_key_optional") } else { msg("settings_providers_key") }
+                let _ = words_node(body, fn() { key_label }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+                masked_key_input_node(body, key, key_revealed, placeholder="sk-…", label=key_label)
+                let _ = words_node(body, fn() { msg("settings_providers_key_notice") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+              }
+              None => {
+                let _ = comma_ui::input_node(body, label, placeholder=msg("settings_providers_profile_name"), label=msg("settings_providers_profile_name"))
+                masked_key_input_node(body, key, key_revealed, placeholder="sk-…", label=msg("settings_providers_key"))
+              }
+            }
           }
         })
       })
@@ -2437,12 +2729,15 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     },
     fn() {
       if method.get() == "subscription" {
-        if m.settings_feed.get().sign_in.is_some() { msg("settings_providers_add_profile") } else { msg("settings_providers_signin") }
+        if m.settings_feed.get().sign_in.is_some() { msg("settings_providers_finish_signin") } else { msg("settings_providers_signin") }
+      } else if preset() is Some(_) {
+        if m.settings_busy("model:profile") { msg("settings_providers_connecting") } else { msg("settings_providers_connect") }
       } else {
         msg("settings_providers_add_profile")
       }
     },
     fn() {
+      let e_now = signals::untracked(preset)
       if signals::untracked(fn() { method.get() }) == "subscription" {
         match signals::untracked(fn() { m.settings_feed.get().sign_in }) {
           Some(si) => {
@@ -2452,14 +2747,28 @@ pub fn settings_dialogs(f : Frame) -> Unit {
             }
           }
           None => {
-            let prov = provider_oauth_source(signals::untracked(fn() { source.get() }))
+            let prov = match e_now { Some(e) => e.subscription_source; None => provider_oauth_source(signals::untracked(fn() { source.get() })) }
             act_do(m, comma_app_state::SettingsCmd::SignInBegin(prov, "", ""))
           }
         }
       } else {
         let k = key.text().trim(" \t\r\n").to_string()
-        if k != "" {
-          act_do(m, comma_app_state::SettingsCmd::AddProfile(signals::untracked(fn() { source.get() }), k, label.text()))
+        match e_now {
+          // (a key is named for its provider, and a Custom endpoint (by the core) for its host)
+          Some(e) => {
+            let name = if e.id == "custom" { "" } else { preset_title(e) }
+            if e.base_url {
+              let url = base_url.text().trim(" \t\r\n").to_string()
+              let pr = signals::untracked(fn() { protocol_now(e) })
+              act_do(m, comma_app_state::SettingsCmd::AddEndpointProfile(e.key_source, k, name, url, pr, e.discover && pr != ""))
+            } else if k != "" || e.key_optional {
+              act_do(m, comma_app_state::SettingsCmd::AddProfile(e.key_source, k, name))
+            }
+          }
+          None =>
+            if k != "" {
+              act_do(m, comma_app_state::SettingsCmd::AddProfile(signals::untracked(fn() { source.get() }), k, label.text()))
+            }
         }
       }
     },
@@ -2467,18 +2776,33 @@ pub fn settings_dialogs(f : Frame) -> Unit {
       key.set("")
       label.set("")
       oauth_code.set("")
+      base_url.set("")
+      protocol.set("")
       key_revealed.set(false)
-      method.set("api_key")
+      // (a tile's provider: a key alone or a plan alone is that way at once; one with both asks which)
+      method.set(match signals::untracked(preset) {
+        Some(e) => if e.key_source == "" { "subscription" } else if e.subscription_source == "" { "api_key" } else { "" }
+        None => "api_key"
+      })
     },
     busy=fn() { m.settings_busy("model:profile") || m.settings_busy("model:signin") },
+    // (Cancel ends a sign-in the browser was to finish here; the dialog put away otherwise lets it finish: `reset`)
+    cancel=fn() { act_do(m, comma_app_state::SettingsCmd::LoopbackCancel("subscription")) },
+    // (waiting for the browser: no Finish sign-in, useModelsCategory.tsx `actions: waiting ? null`)
+    confirm_shown=fn() { match m.settings_feed.get().sign_in { Some(si) => si.mode != "loopback"; None => true } },
     disabled=fn() {
-      if method.get() == "subscription" {
+      if method.get() == "" {
+        true
+      } else if method.get() == "subscription" {
         match m.settings_feed.get().sign_in {
-          Some(si) => si.mode == "device" || oauth_code.text().trim(" \t\r\n").to_string() == ""
+          Some(si) => si.mode == "device" || si.mode == "loopback" || oauth_code.text().trim(" \t\r\n").to_string() == ""
           None => false
         }
       } else {
-        key.text().trim(" \t\r\n").to_string() == ""
+        match preset() {
+          Some(e) => (!e.key_optional && key.text().trim(" \t\r\n").to_string() == "") || (e.base_url && base_url.text().trim(" \t\r\n").to_string() == "")
+          None => key.text().trim(" \t\r\n").to_string() == ""
+        }
       }
     },
   )
@@ -2508,6 +2832,11 @@ pub fn settings_dialogs(f : Frame) -> Unit {
   let lm_url = ui::Field::new()
   let lm_key = ui::Field::new()
   let lm_invalid = signals::signal(false)
+  // (the form's Agent: the one it opened on, another chosen in a new server's form (`local_model_agent`); whether it
+  // edits a server already set, and whether the address was typed, so choosing another Agent keeps it)
+  let lm_rt = signals::signal("codex")
+  let lm_editing = signals::signal(false)
+  let lm_typed = signals::signal(false)
   let lm_models_text = fn(models : ImmArray[String]) -> String {
     let arr = models.to_array()
     let mut out = ""
@@ -2523,20 +2852,43 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     f,
     fn(d : comma_app_state::SettingsDialog) { match d { comma_app_state::SettingsDialog::LocalModelConnect(_) => true; _ => false } },
     fn() {
-      let rt = lm_connect_rt()
-      match lm_find(rt) {
-        Some(r) if r.source == "endpoint" => msg("settings_providers_local_model_edit_title")
-        _ => msg("settings_providers_local_model_connect_title")
-      }
+      if lm_editing.get() { msg("settings_providers_local_model_edit_title") } else { msg("settings_providers_local_model_connect_title") }
     },
     fn() {
-      let rt = lm_connect_rt()
-      msg("settings_providers_local_model_edit_hint", args=[("agent", lm_agent_label(rt)), ("protocol", lm_protocol_label(rt))])
+      let rt = lm_rt.get()
+      if lm_editing.get() {
+        msg("settings_providers_local_model_edit_hint", args=[("agent", lm_agent_label(rt)), ("protocol", lm_protocol_label(rt))])
+      } else {
+        msg("settings_providers_local_model_connect_hint")
+      }
     },
     fn(b : view::View) {
       let rt = signals::untracked(lm_connect_rt)
+      // (a new server's Agent (`models.local-model.agent`): Codex or Claude Code, each its protocol under its name)
+      b.show(fn() { !lm_editing.get() }, fn(ag : view::View) -> Unit {
+        let _ = ag.gap(view::Live::Is(comma_tokens::space_xs))
+        let menus = comma_ui::Layer::new()
+        let _ = words_node(ag, fn() { msg("settings_providers_local_model_agent") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+        let _ = choice(ag, menus, msg("settings_providers_local_model_agent"), fn() { [("codex", lm_agent_label("codex") + " · " + lm_protocol_label("codex")), ("claude", lm_agent_label("claude") + " · " + lm_protocol_label("claude"))] }, fn() { lm_rt.get() }, fn(id : String) {
+          if id != signals::untracked(fn() { lm_rt.get() }) {
+            lm_rt.set(id)
+            if !signals::untracked(fn() { lm_typed.get() }) {
+              lm_url.set(match signals::untracked(fn() { lm_find(id) }) { Some(r) => match r.local { Some(ep) => ep.base_url; None => "" }; None => "" })
+            }
+          }
+        })
+        let _ = words_node(ag, fn() { msg("settings_providers_local_model_agent_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        comma_ui::layer_node(ag, menus)
+      })
+      // (a new server for an Agent signed in on this computer replaces that sign-in (`replacesLocalSignIn`))
+      b.show(fn() { !lm_editing.get() && (match lm_find(lm_rt.get()) { Some(r) => r.source == "local"; None => false }) }, fn(bn : view::View) -> Unit {
+        let _ = bn.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+        comma_ui::face(bn, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+        let _ = words_node(bn, fn() { msg("settings_providers_local_model_replaces_local_title", args=[("agent", lm_agent_label(lm_rt.get()))]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+        let _ = words_node(bn, fn() { msg("settings_providers_local_model_replaces_local_hint", args=[("agent", lm_agent_label(lm_rt.get()))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      })
       let _ = words_node(b, fn() { msg("settings_providers_local_model_address") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-      let _ = comma_ui::input_node(b, lm_url, placeholder="http://127.0.0.1:11434/v1", label=msg("settings_providers_local_model_address"))
+      let _ = comma_ui::input_node(b, lm_url, placeholder="http://localhost:11434", label=msg("settings_providers_local_model_address"), edited=fn(_s : String) { lm_typed.set(true) })
       let _ = words_node(b, fn() { msg("settings_providers_local_model_address_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
       let _ = words_node(b, fn() { msg("settings_providers_local_model_key_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
       let key_ph = match signals::untracked(fn() { lm_find(rt) }) {
@@ -2569,9 +2921,9 @@ pub fn settings_dialogs(f : Frame) -> Unit {
         }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
       })
     },
-    fn() { msg("settings_providers_save") },
+    fn() { if lm_editing.get() { msg("settings_providers_save") } else { msg("settings_providers_connect") } },
     fn() {
-      let rt = signals::untracked(lm_connect_rt)
+      let rt = signals::untracked(fn() { lm_rt.get() })
       let raw_url = lm_url.text().trim(" \t\r\n").to_string()
       if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
         lm_invalid.set(true)
@@ -2582,6 +2934,9 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     },
     on_open=fn() {
       let rt = signals::untracked(lm_connect_rt)
+      lm_rt.set(rt)
+      lm_typed.set(false)
+      lm_editing.set(match signals::untracked(fn() { lm_find(rt) }) { Some(r) => r.source == "endpoint"; None => false })
       lm_invalid.set(false)
       lm_key.set("")
       match signals::untracked(fn() { lm_find(rt) }) {
@@ -2720,6 +3075,44 @@ pub fn settings_dialogs(f : Frame) -> Unit {
         let _ = words_node(w, fn() { window_label(q) + " · " + left + (if when == "" { "" } else { " · " + msg("settings_providers_window_resets", args=[("time", when)]) }) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
       }
     })
+    // (a Codex or Claude plan's resets (`models.profile.quota.reset`): each kind's words, and Reset quota while one is
+    // left (a pending one stays open so it can be confirmed); a ChatGPT plan's credits (`models.profile.credits`): its
+    // owner's choice, its balance beside it. Made again as the profile changes: one reader of it for both)
+    b.switch_by(fn() { shown() }, fn(v : view::View, po : Option[comma_app_state::ProfileRow]) -> Unit {
+      let p = match po { Some(p) => p; None => return }
+      let _ = v.gap(view::Live::Is(comma_tokens::space_md))
+      if reset_row_shown(p) {
+        let _ = v.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+          let words = reset_row_words(p)
+          let _ = r.box(fn(w : view::View) -> Unit {
+            let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = words_node(w, fn() { msg("settings_providers_reset_row") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+            let _ = words_node(w, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          })
+          let label = reset_button_words(p)
+          let off = reset_row_disabled(p)
+          let id = p.id
+          let _ = comma_ui::button_node(r, fn() { label }, fn() { open_dialog(m, comma_app_state::SettingsDialog::ResetQuota(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { off })
+        })
+      }
+      if p.subscription && p.source == "codex" {
+        let _ = v.box(fn(cr : view::View) -> Unit {
+          let _ = cr.gap(view::Live::Is(comma_tokens::space_xxs))
+          let on = p.use_credits
+          let id = p.id
+          let st = credits_state(p)
+          let hint = msg("settings_providers_use_credits_hint") + (if st == "" { "" } else { " " + st })
+          let _ = words_node(cr, fn() { msg("settings_providers_credits") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+          let _ = comma_ui::toggle_node(cr, fn() { on }, fn(now : Bool) {
+            act_do(m, comma_app_state::SettingsCmd::ChangeProfile(id, "use_credits", if now { "true" } else { "false" }))
+          }, fn() { msg("settings_providers_use_credits") }, show_label=true)
+          let _ = words_node(cr, fn() { hint }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        })
+      }
+    })
+    // (the models it serves (`models.profile.models`))
+    profile_models_part(b, m, shown)
     let _ = comma_ui::toggle_node(b, fn() { match shown() { Some(p) => !p.disabled && !expired(); None => false } }, fn(on : Bool) {
       if !signals::untracked(expired) {
         act_do(m, comma_app_state::SettingsCmd::ChangeProfile(signals::untracked(managed), "disabled", if on { "false" } else { "true" }))
@@ -2767,6 +3160,10 @@ pub fn settings_dialogs(f : Frame) -> Unit {
               }
               if si.mode == "device" {
                 let _ = words_node(inner, fn() { msg("settings_providers_device_waiting") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+              } else if si.mode == "loopback" {
+                loopback_waiting(inner)
+                // (Cancel ends the sign-in the browser was to finish here: `signIn.reset`)
+                row_button(inner, fn() { msg("settings_profile_cancel") }, fn() { act_do(m, comma_app_state::SettingsCmd::LoopbackCancel("subscription")) })
               } else {
                 let _ = comma_ui::input_node(inner, preauth_code, placeholder=msg("settings_providers_callback_code_hint"), label=msg("settings_providers_callback_code"))
                 row_button(inner, fn() { msg("settings_providers_signin") }, fn() {
@@ -2884,6 +3281,8 @@ pub fn settings_dialogs(f : Frame) -> Unit {
   })
   // Settings › Devices' rename and removal (settings_devices.pion).
   devices_dialogs(f)
+  // Add device › Comma device: its Bluetooth setup (add_device.pion).
+  comma_device_setup_dialog(f)
   // Add device enrollment dialog (Settings › Devices › Add device, AddComputerCommand.tsx).
   let add_dev_open = signals::signal(false)
   let add_dev_copied = signals::signal(false)
@@ -2930,6 +3329,7 @@ pub fn settings_dialogs(f : Frame) -> Unit {
                 }
               }
             })
+            add_device_more_options(b, m)
           },
           actions=fn(a : view::View) {
             let _ = comma_ui::dialog_action_node(a, fn() { msg("common_close") }, fn() {
@@ -3688,8 +4088,9 @@ fn provider_sources() -> Array[(String, String)] {
   ]
 }
 
-// (unused import guard: the locale type names the language dropdown's choice)
-fn locale_id(l : comma_i18n::Locale) -> String {
+///|
+/// The language tag of locale `l` ("en", "zh-CN"), as the language dropdown and the hosts name it.
+pub fn locale_id(l : comma_i18n::Locale) -> String {
   if l == comma_i18n::Locale::ZhCn { "zh-CN" } else { "en" }
 }
 
@@ -4260,6 +4661,8 @@ pub fn category_head(t : comma_app_state::SettingsTab) -> (String, String) {
     comma_app_state::SettingsTab::InboundApi => ("", msg("settings_inbound_api_description"))
     comma_app_state::SettingsTab::Labels => ("", msg("settings_labels_description"))
     comma_app_state::SettingsTab::Proactivity => ("", msg("settings_proactivity_description"))
+    // (useModelsCategory.tsx's `description`)
+    comma_app_state::SettingsTab::Models => ("", msg("settings_models_description"))
     // (Reset all to defaults: disabled while every shortcut is its default)
     comma_app_state::SettingsTab::KeyboardShortcuts => (msg("settings_reset_shortcuts"), "")
     _ => ("", "")
@@ -4267,7 +4670,8 @@ pub fn category_head(t : comma_app_state::SettingsTab) -> (String, String) {
 }
 
 // (Debug (AppSettingsRoute's `debug`): device preferences followed by the account's switches)
-fn debug_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
+fn debug_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
   let switches : Array[(String, String, String, String, Bool)] = [
     ("session_history_title", "settings_debug_session_history", "settings_debug_session_history_description", "sessionHistoryEnabled", false),
     ("settings_debug_computer_use_screen_title", "settings_debug_computer_use_screen", "settings_debug_computer_use_screen_description", "computerUseScreenEnabled", false),
@@ -4301,6 +4705,30 @@ fn debug_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
         }, last=true)
       })
     }
+  })
+  // (AppSettingsRoute.tsx `debug.computer-mesh`: the desktop app's alone, which carries the station and its addon; the
+  // choice is read when the app starts, so one other than the running one says so and offers Restart)
+  c.show(fn() { m.can(comma_app_state::app_menu) }, fn(slot : view::View) -> Unit {
+    let chosen = fn() { let v = m.pref("computerMesh", "on"); if v == "off" || v == "salix" { v } else { "on" } }
+    let restart = fn() { let at = m.settings_feed.get().mesh_at_launch; at != "" && chosen() != at }
+    section(slot, msg("settings_debug_computer_mesh_title"), fn(card : view::View) {
+      row_by(card, msg("settings_debug_computer_mesh"), fn() {
+        msg(if restart() { "settings_debug_computer_mesh_description_restart" } else { "settings_debug_computer_mesh_description" })
+      }, fn(x : view::View) {
+        x.show(restart, fn(a : view::View) -> Unit {
+          row_button(a, fn() { msg("settings_debug_computer_mesh_restart") }, fn() {
+            m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Relaunch)))
+          })
+        })
+        let _ = choice(x, f.layer, msg("settings_debug_computer_mesh"), fn() {
+          [
+            ("off", msg("settings_debug_computer_mesh_off")),
+            ("on", msg("settings_debug_computer_mesh_on")),
+            ("salix", msg("settings_debug_computer_mesh_salix")),
+          ]
+        }, chosen, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref("computerMesh", id)) }, placeholder=msg("settings_debug_computer_mesh"))
+      }, last=true)
+    })
   })
 }
 
@@ -5426,11 +5854,11 @@ fn org_security_category(c : view::View, m : comma_app_state::AppModel) -> Unit 
       if !ready {
         section(s, msg("team_settings_sign_in"), fn(card : view::View) {
           if t.load_error != "" {
-            row(card, msg("team_settings_sso"), en_zh("Could not load security settings.", "无法加载安全设置。"), fn(x : view::View) {
+            row(card, msg("team_settings_sso"), msg("settings_security_load_failed"), fn(x : view::View) {
               row_button(x, fn() { msg("tasks_archive_retry") }, fn() { more_do(m, comma_app_state::MoreCmd::OpenTeam("")) })
             }, last=true)
           } else {
-            note_row(card, en_zh("Loading…", "加载中…"))
+            note_row(card, msg("common_loading"))
           }
         })
       } else {
@@ -5818,9 +6246,9 @@ fn plan_quote_dialog(f : Frame) -> Unit {
       act_do(m, comma_app_state::SettingsCmd::DropPreview)
     }
   }, at_start=false)
-  comma_ui::dialog_node(f.layer, open, fn() { en_zh("Confirm plan change", "确认套餐变更") }, description=fn() { match quote() { Some(q) => quote_words(q, is_zh()); None => "" } }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { en_zh("Cancel", "取消") }, fn() { act_do(m, comma_app_state::SettingsCmd::DropPreview) }, disabled=pending)
-    let _ = comma_ui::dialog_action_node(a, fn() { en_zh("Confirm", "确认") }, fn() { if !signals::untracked(pending) { act_do(m, comma_app_state::SettingsCmd::ConfirmChange) } }, hierarchy=comma_ui::Hierarchy::Primary, disabled=pending)
+  comma_ui::dialog_node(f.layer, open, fn() { msg("settings_billing_confirm_change") }, description=fn() { match quote() { Some(q) => quote_words(q, is_zh()); None => "" } }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { act_do(m, comma_app_state::SettingsCmd::DropPreview) }, disabled=pending)
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_billing_confirm") }, fn() { if !signals::untracked(pending) { act_do(m, comma_app_state::SettingsCmd::ConfirmChange) } }, hierarchy=comma_ui::Hierarchy::Primary, disabled=pending)
   })
 }
 

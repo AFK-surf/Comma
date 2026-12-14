@@ -1,0 +1,509 @@
+// Settings › Proactive suggestions (useProactivitySettingsCategory.tsx, #7466, #7316, #7452, #7417, #7575): the
+// desktop suggestion that offers a file beside the message box being typed in, its one switch, with its sample
+// (ProactiveFileCardPreview.tsx) and Try on desktop, Resume for a pause left from before, Accessibility while it is
+// missing, the document folders and apps it leaves alone, the windows and muted apps while there are some, the coding
+// tool and folder of a Task run on this Mac, and the drafts made in the background still waiting. Each choice is this device's preference; what the sensor reports and what only the
+// Mac can do are the host's (comma_app_state's proactivity_settings.pion).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (the page shown on this Mac, where the sensor runs; elsewhere it explains)
+fn proactivity_supported(m : comma_app_state::AppModel) -> Bool {
+  m.platform == comma_app_state::Platform::MacOS && !m.can(comma_app_state::web_sign_in)
+}
+
+fn proactivity_ask(m : comma_app_state::AppModel, c : comma_app_state::ProactivityCmd) -> Unit {
+  act_do(m, comma_app_state::SettingsCmd::Proactivity(c))
+}
+
+// (a list preference written whole from its value now (`change`))
+fn proactivity_set_list(m : comma_app_state::AppModel, key : String, next : (Array[String]) -> Array[String]) -> Unit {
+  let cur = signals::untracked(fn() { m.proactivity_pref_list(key) })
+  let updated = next(cur)
+  if updated != cur {
+    act_do(m, comma_app_state::SettingsCmd::SetPref(key, comma_app_state::proactivity_list_text(updated)))
+  }
+}
+
+// (a row's state (`status`) as the panel draws it: a borderless sm badge, `font-normal text-tertiary`, its tone's dot
+// before it; a LoadingCircle turning while `loading`)
+fn proactivity_status(parent : view::View, label : () -> String, tone : () -> comma_ui::Tone, loading~ : () -> Bool = fn() { false }) -> Unit {
+  let _ = parent.box(fn(st : view::View) -> Unit {
+    let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+    let _ = st.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=label())) }))
+    st.show(fn() { !loading() }, fn(d : view::View) -> Unit {
+      let _ = d.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { tone_ink(tone()) }))
+    })
+    st.show(loading, fn(d : view::View) -> Unit { spins(comma_ui::icon_node(d, ic("LoadingCircleIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_tertiary })) })
+    let _ = words_node(st, label, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+  })
+}
+
+// (a quiet row button: SettingsPanel's `tone: "quiet"`, a link-gray sm `Button`, its `ariaLabel`)
+fn proactivity_quiet(parent : view::View, label : String, press : () -> Unit, aria~ : String = "", disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let b = comma_ui::button_node(parent, fn() { label }, press, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, disabled~)
+  if aria != "" {
+    let _ = b.says(view::Live::Is(Some(view::said(view::Role::Button, label=aria))))
+  }
+}
+
+// (SettingsAddButton: a section title's secondary-gray sm button with its PlusSmallIcon, `h-auto px-lg py-xs text-xs`)
+fn proactivity_add(parent : view::View, label : String, press : () -> Unit, disabled : () -> Bool) -> Unit {
+  let _ = comma_ui::button_node(parent, fn() { label }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusSmallIcon"), compact=(comma_tokens::space_lg, comma_tokens::space_xs), words=comma_tokens::type_mini, disabled~)
+}
+
+// (the hairline under a row that is not the card's last, for a row drawn whole here)
+fn proactivity_rule(card : view::View) -> Unit {
+  let _ = card.box(fn(rule : view::View) -> Unit {
+    let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+  })
+}
+
+// (a list's rows, each with Remove; one quiet line while it is empty: `removable`, the `.none` row)
+fn proactivity_list_rows(card : view::View, items : () -> Array[(String, String)], none : String, remove : (String) -> Unit, locked : () -> Bool) -> Unit {
+  card.switch_by(items, fn(c : view::View, rows : Array[(String, String)]) -> Unit {
+    if rows.length() == 0 {
+      row(c, none, "", fn(_x : view::View) { () }, last=true, dense=true)
+      return
+    }
+    for i in 0..<rows.length() {
+      let (key, title) = rows[i]
+      row(c, title, "", fn(x : view::View) {
+        proactivity_quiet(x, msg("settings_proactivity_remove"), fn() { remove(key) }, aria=msg("settings_proactivity_remove_named", args=[("name", title)]), disabled=locked)
+      }, last=i == rows.length() - 1, dense=true)
+    }
+  })
+}
+
+fn proactivity_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let supported = proactivity_supported(m)
+  let rt = fn() { m.proactivity_runtime() }
+  // (`runtime` undefined on the web and before the host's first report)
+  let reported = fn() { supported && rt().reported }
+  let sensor_on = fn() { m.pref_on("proactivitySensorEnabled", false) }
+  let locked = fn() { !supported }
+  let paused = fn() { reported() && m.pref_on("proactivityPaused", false) }
+  let zh = fn() { locale() == comma_i18n::Locale::ZhCn }
+  // Drafts still in memory whose rows may have left: each opens again from here. Only while there are some.
+  c.show(fn() { supported && rt().drafts.length() > 0 }, fn(s : view::View) -> Unit {
+    section(s, msg("settings_proactivity_ready_drafts"), fn(card : view::View) {
+      card.switch_by(fn() { rt().drafts }, fn(cc : view::View, drafts : ImmArray[comma_app_state::ProactivityReadyDraft]) -> Unit {
+        for i in 0..<drafts.length() {
+          let d = drafts[i]
+          row(cc, d.title, msg("settings_proactivity_ready_draft_expires", args=[("time", comma_app_state::clock_time(d.expires_at_ms, zh()))]), fn(x : view::View) {
+            proactivity_quiet(x, msg("settings_proactivity_ready_draft_open"), fn() { proactivity_ask(m, comma_app_state::ProactivityCmd::OpenDraft(d.draft_id)) }, aria=msg("settings_proactivity_ready_draft_open") + " " + d.title)
+          }, last=i == drafts.length() - 1, whole=true)
+        }
+      })
+    }, note=msg("settings_proactivity_ready_drafts_description"))
+  })
+  // The suggestion's one switch and its sample (#7575); Resume only for a pause left from before, and Accessibility
+  // only while it is missing.
+  section(c, msg("settings_proactivity_files"), fn(card : view::View) {
+    let sensor_desc = if supported { msg("settings_proactivity_sensor_description") } else { msg("settings_proactivity_sensor_unsupported") }
+    row(card, msg("settings_proactivity_sensor"), sensor_desc, fn(x : view::View) {
+      // (only a state the reader should notice gets a badge: the switch already says on or off)
+      let status = fn() -> Option[(String, comma_ui::Tone, Bool)] {
+        if !sensor_on() || !reported() {
+          return None
+        }
+        if paused() {
+          return Some((msg("settings_proactivity_status_paused_by_you"), comma_ui::Tone::Gray, false))
+        }
+        match rt().sensor_status {
+          "starting" => Some((msg("settings_proactivity_status_starting"), comma_ui::Tone::Gray, true))
+          "permission_required" => Some((msg("settings_proactivity_status_needs_accessibility"), comma_ui::Tone::Warning, false))
+          "paused_screen_share" => Some((msg("settings_proactivity_status_paused"), comma_ui::Tone::Gray, false))
+          "error" => Some((msg("settings_proactivity_status_failed"), comma_ui::Tone::Error, false))
+          _ => None
+        }
+      }
+      x.show(fn() { status().is_some() }, fn(b : view::View) -> Unit {
+        proactivity_status(b, fn() { match status() { Some(s) => s.0; None => "" } }, fn() { match status() { Some(s) => s.1; None => comma_ui::Tone::Gray } }, loading=fn() { match status() { Some(s) => s.2; None => false } })
+      })
+      model_toggle(x, sensor_on, fn(on : Bool) {
+        // (`withSensor`, #7536: on, it turns matching on this Mac and ranking with Comma on with it)
+        let (writes, was_paused) = signals::untracked(fn() {
+          (
+            comma_app_state::proactivity_with_sensor(
+              m.pref_on("proactivitySensorEnabled", false),
+              m.pref_on("proactivityFileLocalMatchEnabled", true),
+              m.pref_on("proactivityFileCloudRankEnabled", comma_app_state::proactivity_cloud_rank_default),
+              on,
+            ),
+            m.pref_on("proactivityPaused", false),
+          )
+        })
+        for kv in writes {
+          act_do(m, comma_app_state::SettingsCmd::SetPref(kv.0, kv.1))
+        }
+        // (#7575: turning suggestions on ends a pause left from before)
+        if on && was_paused {
+          act_do(m, comma_app_state::SettingsCmd::SetPref("proactivityPaused", "false"))
+        }
+      }, msg("settings_proactivity_sensor"), disabled=locked)
+    }, last=true, whole=true)
+    // (the row's content: the sample suggestion, its kind and Try on desktop, `pt-xl` under the row's words)
+    let _ = card.box(fn(p : view::View) -> Unit {
+      let _ = p.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_xl)))
+      proactive_file_card_preview(p, fn() { !sensor_on() }, if supported { Some(fn(kind : String) { proactivity_ask(m, comma_app_state::ProactivityCmd::TryOnDesktop(kind)) }) } else { None })
+    })
+    // (a pause left from before: Resume, so suggestions never stay paused)
+    card.show(fn() { sensor_on() && supported && paused() }, fn(r : view::View) -> Unit {
+      proactivity_rule(r)
+      row(r, msg("settings_proactivity_paused"), msg("settings_proactivity_paused_description"), fn(x : view::View) {
+        row_button(x, fn() { msg("settings_proactivity_resume") }, fn() {
+          act_do(m, comma_app_state::SettingsCmd::SetPref("proactivityPaused", "false"))
+        }, busy=fn() { locked() || !reported() || rt().pausing })
+      }, last=true, whole=true)
+    })
+    // (Accessibility, only while it is not allowed)
+    card.show(fn() { reported() && !rt().accessibility_granted }, fn(r : view::View) -> Unit {
+      proactivity_rule(r)
+      row(r, msg("settings_proactivity_accessibility"), msg("settings_proactivity_accessibility_description"), fn(x : view::View) {
+        row_button(x, fn() { msg("settings_proactivity_allow") }, fn() { proactivity_ask(m, comma_app_state::ProactivityCmd::RequestAccessibility) }, busy=locked)
+      }, last=true, whole=true)
+    })
+  })
+  // Default tool and working folder for Tasks run on this Mac (#7452, #7316, #7575). Individual tool switches live
+  // under Settings › Devices › This Mac: with no tool turned on and no choice kept, one row leads there; otherwise Open
+  // Devices sits at the section title's end.
+  c.show(fn() { supported && rt().local_cli.is_some() }, fn(s : view::View) -> Unit {
+    s.switch_by(fn() { proactivity_local_empty(m) }, fn(ss : view::View, empty : Bool) -> Unit {
+      let open_devices = fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices)) }
+      if empty {
+        section(ss, msg("settings_proactivity_local_cli"), fn(card : view::View) {
+          row(card, msg("settings_proactivity_local_cli_manage_title"), msg("settings_proactivity_local_cli_manage_description"), fn(x : view::View) {
+            proactivity_quiet(x, msg("settings_proactivity_local_cli_manage_action"), open_devices)
+          }, last=true, whole=true)
+        })
+      } else {
+        // (`titleAction`: a secondary-gray sm Button, `settingsCompactButtonClassName -my-xxs`)
+        section_with(ss, msg("settings_proactivity_local_cli"), fn(a : view::View) {
+          let _ = comma_ui::button_node(a, fn() { msg("settings_proactivity_local_cli_manage_action") }, open_devices, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, compact=(comma_tokens::space_lg, comma_tokens::space_xs), words=comma_tokens::type_mini)
+        }, fn(card : view::View) {
+          proactivity_local_cli(card, f)
+        })
+      }
+    })
+  })
+  let picking = fn() { rt().picking }
+  if supported {
+    let folders = fn() {
+      let out : Array[(String, String)] = []
+      for p in m.proactivity_pref_list(comma_app_state::proactivity_doc_roots_pref) {
+        out.push((p, comma_app_state::proactivity_short_folder(p)))
+      }
+      out
+    }
+    section_with(c, msg("settings_proactivity_doc_folders"), fn(a : view::View) {
+      proactivity_add(a, msg("settings_proactivity_add_doc_folder"), fn() { proactivity_ask(m, comma_app_state::ProactivityCmd::PickDocFolder) }, fn() {
+        locked() || picking() || m.proactivity_pref_list(comma_app_state::proactivity_doc_roots_pref).length() >= comma_app_state::proactivity_max_doc_roots
+      })
+    }, fn(card : view::View) {
+      proactivity_list_rows(card, folders, msg("settings_proactivity_doc_folders_none"), fn(path : String) {
+        proactivity_set_list(m, comma_app_state::proactivity_doc_roots_pref, fn(roots : Array[String]) { comma_app_state::proactivity_without(roots, path) })
+      }, locked)
+    }, note_of=fn() { msg("settings_proactivity_doc_folders_description") })
+  }
+  let apps = fn() {
+    let names = rt().app_names
+    let out : Array[(String, String)] = []
+    for id in m.proactivity_pref_list(comma_app_state::proactivity_blocked_apps_pref) {
+      let mut name = id
+      for n in names {
+        if n.0 == id {
+          name = n.1
+        }
+      }
+      out.push((id, name))
+    }
+    out
+  }
+  let app_rows = fn(card : view::View) {
+    proactivity_list_rows(card, apps, msg("settings_proactivity_excluded_apps_none"), fn(id : String) {
+      proactivity_set_list(m, comma_app_state::proactivity_blocked_apps_pref, fn(xs : Array[String]) { comma_app_state::proactivity_without(xs, id) })
+    }, locked)
+  }
+  if supported {
+    section_with(c, msg("settings_proactivity_excluded_apps"), fn(a : view::View) {
+      proactivity_add(a, msg("settings_proactivity_add_app"), fn() { proactivity_ask(m, comma_app_state::ProactivityCmd::PickApp) }, fn() { locked() || picking() })
+    }, app_rows, note_of=fn() { msg("settings_proactivity_excluded_apps_always") })
+  } else {
+    section(c, msg("settings_proactivity_excluded_apps"), app_rows, note=msg("settings_proactivity_excluded_apps_always"))
+  }
+  // (the windows left alone and the apps muted: only while there are some, each still removable (#7575))
+  let windows = fn() {
+    let out : Array[(String, String)] = []
+    for p in m.proactivity_pref_list(comma_app_state::proactivity_blocked_windows_pref) {
+      out.push((p, p))
+    }
+    out
+  }
+  c.show(fn() { windows().length() > 0 }, fn(s : view::View) -> Unit {
+    section(s, msg("settings_proactivity_excluded_windows"), fn(card : view::View) {
+      proactivity_list_rows(card, windows, "", fn(p : String) {
+        proactivity_set_list(m, comma_app_state::proactivity_blocked_windows_pref, fn(xs : Array[String]) { comma_app_state::proactivity_without(xs, p) })
+      }, locked)
+    })
+  })
+  let muted = fn() { if reported() { comma_app_state::proactivity_muted_by_return(rt().muted) } else { [] } }
+  c.show(fn() { muted().length() > 0 }, fn(s : view::View) -> Unit {
+    section(s, msg("settings_proactivity_muted_apps"), fn(card : view::View) {
+      card.switch_by(muted, fn(cc : view::View, muted : Array[comma_app_state::ProactivityMutedApp]) -> Unit {
+        for i in 0..<muted.length() {
+          let a = muted[i]
+          row(cc, a.app_name, msg("settings_proactivity_muted_until", args=[("date", comma_app_state::task_short_date(a.muted_until_ms, zh()))]), fn(x : view::View) {
+            proactivity_quiet(x, msg("settings_proactivity_unmute"), fn() { proactivity_ask(m, comma_app_state::ProactivityCmd::Unmute(a.bundle_id)) }, aria=msg("settings_proactivity_unmute_named", args=[("name", a.app_name)]), disabled=locked)
+          }, last=i == muted.length() - 1, dense=true, whole=true)
+        }
+      })
+    }, note=msg("settings_proactivity_muted_apps_rule"))
+  })
+}
+
+// (`localCliEmpty`: the tools have loaded, none is turned on, and no default is kept)
+fn proactivity_local_empty(m : comma_app_state::AppModel) -> Bool {
+  match m.proactivity_runtime().local_cli {
+    Some(l) => l.loaded && comma_app_state::proactivity_local_offered(l).length() == 0 && l.choice.is_none()
+    None => false
+  }
+}
+
+// Coding tools on this Mac: the default tool (a dropdown of the tools turned on, then "Ask on the next run") and the
+// folder it runs in while one is chosen.
+fn proactivity_local_cli(card : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let cli = fn() { m.proactivity_runtime().local_cli.unwrap_or(comma_app_state::ProactivityLocalCli::{ loaded: false, failed: false, tools: [].to_imm(), choice: None, forget_failed: false }) }
+  card.switch_by(cli, fn(cc : view::View, l : comma_app_state::ProactivityLocalCli) -> Unit {
+    let offered = comma_app_state::proactivity_local_offered(l)
+    let current = comma_app_state::proactivity_local_current(l)
+    let description = if !l.loaded {
+      if l.failed { msg("settings_proactivity_local_cli_load_failed") } else { msg("common_loading") }
+    } else if current != "" {
+      ""
+    } else {
+      match l.choice {
+        Some((runtime, _)) => msg("settings_proactivity_local_cli_default_off", args=[("runtime", comma_app_state::proactivity_local_tool_name(runtime))])
+        None => msg("settings_proactivity_local_cli_choice_none")
+      }
+    }
+    let has_folder = match l.choice { Some(_) => current != ""; None => false }
+    row(cc, msg("settings_proactivity_local_cli_default"), description, fn(x : view::View) {
+      // (each tool turned on, then "Ask on the next run" after a separator: choosing it forgets the choice)
+      let words : Array[String] = []
+      for t in offered {
+        words.push(comma_app_state::proactivity_local_tool_name(t))
+      }
+      words.push(msg("settings_proactivity_local_cli_default_ask"))
+      let at = if !l.loaded { -1 } else {
+        let mut i = offered.length()
+        for j in 0..<offered.length() {
+          if offered[j] == current {
+            i = j
+          }
+        }
+        if current == "" { -1 } else { i }
+      }
+      let chosen = signals::signal(at)
+      let placeholder = if !l.loaded {
+        if l.failed { msg("settings_proactivity_local_cli_default_unavailable") } else { msg("common_loading") }
+      } else {
+        msg("settings_proactivity_local_cli_default_ask")
+      }
+      let _ = comma_ui::dropdown_node(x, f.layer, if l.loaded { words } else { [] }, chosen, label=msg("settings_proactivity_local_cli_default"), placeholder~, disabled=fn() { !l.loaded }, size=comma_ui::ControlSize::ControlSm)
+      x.reacts(fn() { chosen.get() }, fn(i : Int) {
+        if i < 0 || i == at {
+          return
+        }
+        if i >= offered.length() {
+          proactivity_ask(m, comma_app_state::ProactivityCmd::ClearLocalChoice)
+        } else {
+          proactivity_ask(m, comma_app_state::ProactivityCmd::ChooseLocalTool(offered[i]))
+        }
+      }, at_start=false)
+    }, last=!has_folder && !l.forget_failed, whole=true)
+    if l.forget_failed {
+      let _ = cc.box(fn(e : view::View) -> Unit {
+        let _ = e.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_md))).says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("settings_proactivity_local_cli_save_failed")))))
+        let _ = words_node(e, fn() { msg("settings_proactivity_local_cli_save_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+      })
+    }
+    match l.choice {
+      Some((_, dir)) if current != "" =>
+        row(cc, msg("settings_proactivity_local_cli_folder"), comma_app_state::proactivity_short_folder(dir), fn(x : view::View) {
+          proactivity_quiet(x, msg("settings_proactivity_local_cli_choice_change"), fn() { proactivity_ask(m, comma_app_state::ProactivityCmd::ChangeLocalFolder) }, aria=msg("settings_proactivity_local_cli_folder_change"))
+        }, last=true, whole=true)
+      _ => ()
+    }
+  })
+}
+
+// --- The sample suggestion (ProactiveFileCardPreview.tsx, ProactiveFileCardPreview.css) ----------------------------
+// A mock of the native card, so it keeps the native geometry in points (CardMetrics, FieldMetrics in
+// ProactiveFileCardHost) written where used, in the system font's sizes, its colours from the theme. The field of blur
+// the desktop draws behind the card is drawn here as the plate the CSS draws for reduced transparency (an opaque
+// ground with a clear edge).
+
+// (a sample bubble: `px-12 py-6 rounded-14 text-13/16`, at most 78% of the thread)
+fn pfc_bubble(parent : view::View, words : () -> String, ground : () -> Int64, ink : () -> Int64, along : view::Along, top : Double) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(if along == view::Along::End { view::Lies::End } else { view::Lies::Start })).padding(view::Live::Is((0.0, top, 0.0, 0.0)))
+    let _ = row.box(fn(b : view::View) -> Unit {
+      let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((12.0, 6.0, 12.0, 6.0))).radius(view::Live::Is(14.0)).ground(view::Live::By(ground))
+      let _ = words_node(b, words, role_of(13.0, 16.0), ink, wrap=true)
+    })
+  })
+}
+
+// (the sample screenshot in a 36pt thumbnail: a dark list of tasks, only its shape)
+fn pfc_screenshot(parent : view::View) -> Unit {
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).row(view::Live::Is(true)).ground(view::Live::Is(comma_ui::mix(comma_tokens::palette_alpha_black100, 0.86, comma_tokens::palette_alpha_white100)))
+    let _ = s.box(fn(rail : view::View) -> Unit {
+      let _ = rail.width(view::Live::Is(Some(6.0))).shrink(view::Live::Is(0.0)).ground(view::Live::Is(comma_ui::mix(comma_tokens::palette_alpha_black100, 0.93, comma_tokens::palette_alpha_white100)))
+    })
+    let _ = s.box(fn(list : view::View) -> Unit {
+      let _ = list.grow(view::Live::Is(1.0)).gap(view::Live::Is(1.2)).padding(view::Live::Is((2.5, 4.0, 2.5, 0.0)))
+      let _ = list.box(fn(t : view::View) -> Unit {
+        let _ = t.padding(view::Live::Is((1.2, 0.0, 0.0, 1.6)))
+        let _ = t.box(fn(bar : view::View) -> Unit {
+          let _ = bar.width(view::Live::Is(Some(9.0))).height(view::Live::Is(Some(1.8))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(comma_tokens::palette_alpha_white80))
+        })
+      })
+      let states = [1, 1, 2, 2, 0]
+      let widths = [18.0, 20.0, 11.0, 15.0, 10.0]
+      for i in 0..<5 {
+        let _ = list.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(1.3)).height(view::Live::Is(Some(4.0))).padding(view::Live::Is((1.2, 0.0, 1.2, 0.0))).radius(view::Live::Is(1.0))
+          if i == 1 {
+            let _ = r.ground(view::Live::Is(comma_tokens::palette_alpha_white10))
+          }
+          let _ = r.box(fn(d : view::View) -> Unit {
+            let _ = d.width(view::Live::Is(Some(1.3))).height(view::Live::Is(Some(1.3))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() {
+              let c = comma_ui::colors()
+              match states[i] { 1 => c.fg_warning_secondary; 2 => c.fg_success_primary; _ => comma_tokens::palette_alpha_white40 }
+            }))
+          })
+          let _ = r.box(fn(t : view::View) -> Unit {
+            let _ = t.width(view::Live::Is(Some(widths[i]))).height(view::Live::Is(Some(1.1))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(comma_tokens::palette_alpha_white40))
+          })
+        })
+      }
+    })
+  })
+}
+
+// (one suggestion as the desktop draws it: the file or the picture, its name and why, the action, the ×; 10pt above
+// the box, its right edge on the box's, 200-288pt wide)
+fn pfc_suggestion(stage : view::View, image : Bool, name : () -> String, reason : () -> String, attach : () -> String, shown : () -> Bool, inactive : () -> Bool) -> Unit {
+  let _ = stage.box(fn(s : view::View) -> Unit {
+    let _ = s.over(view::Live::Is(true), edges=(None, None, Some(20.0), Some(20.0 + 44.0 + 10.0))).min_width(view::Live::Is(Some(200.0))).max_width(view::Live::Is(Some(288.0))).points(view::Live::Is(false))
+    // (the swap: the kind not shown steps aside by fading)
+    let _ = s.alpha(view::Live::By(fn() { if shown() { 1.0 } else { 0.0 } }))
+    // (the plate: `inset: -4 -10`, `rounded-14`, bg-primary (dark: bg-secondary), a 1pt ring of fg-primary at 24% (28%))
+    let _ = s.box(fn(plate : view::View) -> Unit {
+      let _ = plate.over(view::Live::Is(true), edges=(Some(-10.0), Some(-4.0), Some(-10.0), Some(-4.0)))
+      comma_ui::face(plate, fn() { 14.0 }, fn() { let c = comma_ui::colors(); if comma_ui::is_dark() { c.bg_secondary } else { c.bg_primary } }, edge=fn() {
+        let c = comma_ui::colors()
+        (comma_tokens::border_width_default, comma_ui::alpha(c.fg_primary, if comma_ui::is_dark() { 0.28 } else { 0.24 }))
+      })
+    })
+    let _ = s.box(fn(content : view::View) -> Unit {
+      let _ = content.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(44.0)))
+      let _ = content.alpha(view::Live::By(fn() { if inactive() { comma_tokens::opacity_disabled } else { 1.0 } }))
+      let _ = content.box(fn(mark : view::View) -> Unit {
+        let _ = mark.width(view::Live::Is(Some(if image { 36.0 } else { 28.0 }))).height(view::Live::Is(Some(36.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        if image {
+          let _ = mark.clips(view::Live::Is(true)).radius(view::Live::Is(8.0))
+          pfc_screenshot(mark)
+        } else {
+          let _ = file_type_icon_node(mark, name(), size=28.0)
+        }
+      })
+      let _ = content.box(fn(gap : view::View) -> Unit { let _ = gap.width(view::Live::Is(Some(10.0))).shrink(view::Live::Is(0.0)) })
+      let _ = content.box(fn(t : view::View) -> Unit {
+        let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(1.0))
+        let _ = words_node(t, name, role_of(13.0, 16.0), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = words_node(t, reason, role_of(11.0, 14.0), fn() { comma_ui::colors().text_secondary }, max_lines=1)
+      })
+      let _ = content.box(fn(gap : view::View) -> Unit { let _ = gap.width(view::Live::Is(Some(10.0))).shrink(view::Live::Is(0.0)) })
+      // (the action: a light capsule, `h-24 px-9 text-12 medium`, fg-primary at 10% (dark: white at 12%))
+      let _ = content.box(fn(a : view::View) -> Unit {
+        let _ = a.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(24.0))).padding(view::Live::Is((9.0, 0.0, 9.0, 0.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() {
+          let c = comma_ui::colors()
+          if comma_ui::is_dark() { comma_ui::alpha(comma_tokens::palette_alpha_white100, 0.12) } else { comma_ui::alpha(c.fg_primary, 0.10) }
+        }))
+        let _ = words_node(a, attach, role_of(12.0, 16.0), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+      })
+      // (the ×: 18pt, 6pt from the capsule, a 16pt glyph in fg-tertiary)
+      let _ = content.box(fn(x : view::View) -> Unit {
+        let _ = x.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = comma_ui::icon_node(x, ic("XIcon"), 16.0, fn() { comma_ui::colors().fg_tertiary })
+      })
+    })
+  })
+}
+
+///|
+/// The sample suggestion over a conversation, the switch between a document and a screenshot, and Try on desktop
+/// (`try`: none where the desktop cannot show it). `inactive` while suggestions are off: the card waits, quieter.
+pub fn proactive_file_card_preview(parent : view::View, inactive : () -> Bool, try : Option[(String) -> Unit]) -> Unit {
+  let kind = signals::signal(0)
+  let image = fn() { kind.get() == 1 }
+  let _ = parent.box(fn(p : view::View) -> Unit {
+    let _ = p.gap(view::Live::Is(comma_tokens::space_md))
+    // (the stage: rounded-xl bg-primary, a 0.5px border-secondary ring, clipped)
+    let _ = p.box(fn(stage : view::View) -> Unit {
+      let _ = stage.clips(view::Live::Is(true)).points(view::Live::Is(false))
+      comma_ui::face(stage, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+      let _ = stage.box(fn(scene : view::View) -> Unit {
+        let _ = scene.padding(view::Live::Is((20.0, 16.0, 20.0, 20.0)))
+        let c = fn() { comma_ui::colors() }
+        pfc_bubble(scene, fn() { if image() { msg("settings_proactivity_preview_image_ask") } else { msg("settings_proactivity_preview_file_ask") } }, fn() { c().bg_tertiary }, fn() { c().text_primary }, view::Along::Start, 0.0)
+        pfc_bubble(scene, fn() { msg("settings_proactivity_preview_reply") }, fn() { c().bg_brand_solid }, fn() { c().text_white }, view::Along::End, 16.0)
+        pfc_bubble(scene, fn() { msg("settings_proactivity_preview_follow_up") }, fn() { c().bg_tertiary }, fn() { c().text_primary }, view::Along::Start, 14.0)
+        // (the message box, a draft in it: `h-44 mt-12 pl-14 pr-9 rounded-12 bg-secondary`, a 1px border-secondary ring)
+        let _ = scene.box(fn(gap : view::View) -> Unit { let _ = gap.height(view::Live::Is(Some(12.0))) })
+        let _ = scene.box(fn(box : view::View) -> Unit {
+          let _ = box.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(44.0))).padding(view::Live::Is((14.0, 0.0, 9.0, 0.0)))
+          comma_ui::face(box, fn() { 12.0 }, fn() { c().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, c().border_secondary) })
+          let _ = box.box(fn(d : view::View) -> Unit {
+            let _ = d.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = words_node(d, fn() { if image() { msg("settings_proactivity_preview_image_draft") } else { msg("settings_proactivity_preview_file_draft") } }, role_of(13.0, 18.0), fn() { c().text_primary }, max_lines=1)
+            // (the caret after the words: 1.5 × 17, brand)
+            let _ = d.box(fn(caret : view::View) -> Unit {
+              let _ = caret.width(view::Live::Is(Some(1.5))).height(view::Live::Is(Some(17.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { c().bg_brand_solid }))
+            })
+          })
+          let _ = box.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+          let _ = box.box(fn(send : view::View) -> Unit {
+            let _ = send.width(view::Live::Is(Some(26.0))).height(view::Live::Is(Some(26.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { c().bg_brand_solid }))
+            let _ = comma_ui::icon_node(send, ic("ArrowUpIcon"), 14.0, fn() { c().fg_white })
+          })
+        })
+      })
+      pfc_suggestion(stage, false, fn() { msg("settings_proactivity_preview_file_name") }, fn() { msg("settings_proactivity_preview_file_reason") }, fn() { msg("settings_proactivity_preview_attach") }, fn() { !image() }, inactive)
+      pfc_suggestion(stage, true, fn() { msg("settings_proactivity_preview_image_name") }, fn() { msg("settings_proactivity_preview_image_reason") }, fn() { msg("settings_proactivity_preview_attach") }, image, inactive)
+    })
+    // (the controls: the kind's segmented switch, then Try on desktop, `justify-between`, wrapping)
+    let _ = p.box(fn(ctl : view::View) -> Unit {
+      let _ = ctl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_md)))
+      let _ = comma_ui::segmented_button_group_node(ctl, [msg("settings_proactivity_preview_file"), msg("settings_proactivity_preview_image")], kind, label=msg("settings_proactivity_preview_kind"))
+      let _ = ctl.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+      match try {
+        Some(go) => {
+          let _ = comma_ui::button_node(ctl, fn() { msg("settings_proactivity_preview_try") }, fn() { go(if signals::untracked(image) { "image" } else { "file" }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+        }
+        None => ()
+      }
+    })
+  })
+}

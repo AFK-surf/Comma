@@ -27,6 +27,7 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
 
   alias SalixIM.Ports.AgentWorkspace
   alias SalixIM.Provider.DocAccess
+  alias SalixIM.Provider.LarkSuite.Operations
 
   @max_page_size 30
   # The app's own identity, as an account of a read.
@@ -84,7 +85,8 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
             {:ok, List.wrap(data["items"]), data["has_more"] == true, data["page_token"]}
           end
         end,
-        region
+        region,
+        "search_meetings"
       )
     end
   end
@@ -115,7 +117,8 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
              data["page_token"]}
           end
         end,
-        region
+        region,
+        "search_docs"
       )
     end
   end
@@ -139,7 +142,8 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
            data["next_page_token"] || data["page_token"]}
         end
       end,
-      region
+      region,
+      "list_drive_files"
     )
   end
 
@@ -150,7 +154,7 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
         accounts,
         params,
         fn account ->
-          with {:ok, as_user} <- as_user(agent_id, connect, account, region),
+          with {:ok, as_user} <- as_user(agent_id, connect, account, region, api: "get_meeting"),
                {:ok, data} <-
                  region.api.get(as_user, "/vc/v1/meetings/#{segment(meeting_id)}", %{
                    "with_participants" => "true",
@@ -182,7 +186,7 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
         accounts,
         params,
         fn account ->
-          with {:ok, as_user} <- as_user(agent_id, connect, account, region),
+          with {:ok, as_user} <- as_user(agent_id, connect, account, region, api: "get_note"),
                {:ok, data} <- region.api.get(as_user, "/vc/v1/notes/#{segment(note_id)}") do
             note = data["note"] || %{}
             artifacts = List.wrap(note["artifacts"])
@@ -218,13 +222,22 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
   # CLI). The app may not see a link a person may, so each identity is tried
   # in turn.
   defp do_call(agent_id, connect, "read_message_link", params, region) do
+    im_opts = if(connect["member_only"] == true, do: [personal_im: true], else: [])
+
     with {:ok, url} <- message_link(params["url"], region),
-         {:ok, accounts} <- chosen_accounts(connect, params, region) do
+         {:ok, accounts} <- chosen_accounts(connect, params, region, im_opts) do
       first_readable(
         accounts,
         params,
         fn account ->
-          with {:ok, as_user} <- as_user(agent_id, connect, account, region),
+          with {:ok, as_user} <-
+                 as_user(
+                   agent_id,
+                   connect,
+                   account,
+                   region,
+                   Keyword.put(im_opts, :api, "read_message_link")
+                 ),
                {:ok, data} <-
                  region.api.post_read(as_user, "/im/v1/message_links/query", %{
                    "message_link_url" => url
@@ -248,16 +261,18 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
   # accounts
   # ---------------------------------------------------------------------------
 
-  def as_account(_agent_id, connect, @app_alias, _region), do: {:ok, connect}
+  def as_account(agent_id, connect, alias_name, region, opts \\ [])
 
-  def as_account(agent_id, connect, alias_name, region) do
-    with {:ok, accounts} <- accounts(connect, region),
-         {:ok, account} <- find_account(connect, accounts, alias_name, region),
-         do: as_user(agent_id, connect, account, region)
+  def as_account(_agent_id, connect, @app_alias, _region, _opts), do: {:ok, connect}
+
+  def as_account(agent_id, connect, alias_name, region, opts) do
+    with {:ok, accounts} <- accounts(connect, region, opts),
+         {:ok, account} <- find_account(connect, accounts, alias_name, region, opts),
+         do: as_user(agent_id, connect, account, region, opts)
   end
 
-  defp accounts(connect, region) do
-    case region.user_accounts.list(connect["group_id"], acting(connect)) do
+  defp accounts(connect, region, opts \\ []) do
+    case region.user_accounts.list(connect["group_id"], acting(connect, opts)) do
       # A member connect knows only its own member.
       {:ok, accounts} ->
         if connect["member_only"] == true do
@@ -276,12 +291,17 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
   # tool call that runs it, through this connect. A member's own sign-in is
   # one of the accounts only when the call acts for them; outside a tool call
   # the read acts for nobody.
-  defp acting(connect),
-    do: %{
-      "trusted_origin" => SalixStore.ActingPerson.origin(SalixIM.Provider.current_tool_context()),
+  defp acting(connect, opts) do
+    tool_context = SalixIM.Provider.current_tool_context()
+
+    %{
+      "trusted_origin" => SalixStore.ActingPerson.origin(tool_context),
+      "tool_context" => tool_context,
       "connect_id" => connect["connect_id"],
       "group_id" => connect["group_id"]
     }
+    |> maybe_put("personal_im", if(Keyword.get(opts, :personal_im) == true, do: true))
+  end
 
   # How a person signs in again. A member's own bot, made by a scan in Comma,
   # has no OAuth app of the tenant, and a member connect's sign-in is made in
@@ -302,8 +322,8 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
 
   # Who a read runs as: the app itself and then every active signed-in
   # account, or the one `account` names (`app` for the app alone).
-  defp chosen_accounts(connect, params, region) do
-    with {:ok, accounts} <- accounts(connect, region) do
+  defp chosen_accounts(connect, params, region, opts \\ []) do
+    with {:ok, accounts} <- accounts(connect, region, opts) do
       case str(params["account"]) do
         "" ->
           {:ok, [@app | Enum.filter(accounts, &(&1["status"] == "active"))]}
@@ -312,7 +332,7 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
           {:ok, [@app]}
 
         alias_name ->
-          with {:ok, account} <- find_account(connect, accounts, alias_name, region),
+          with {:ok, account} <- find_account(connect, accounts, alias_name, region, opts),
                do: {:ok, [account]}
       end
     end
@@ -330,13 +350,13 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
   # One read per chosen account, as that person; the items name the account
   # that found them, and a page token belongs to the account whose read made
   # it. Only when the single account fails is the read an error.
-  defp search_as_accounts(agent_id, connect, params, key, read, region) do
+  defp search_as_accounts(agent_id, connect, params, key, read, region, operation) do
     with {:ok, identities} <- chosen_accounts(connect, params, region),
          {accounts, next_from} = identity_batch(identities, params),
          :ok <- one_account_per_page(accounts, params) do
       results =
         Enum.map(accounts, fn account ->
-          with {:ok, as_user} <- as_user(agent_id, connect, account, region),
+          with {:ok, as_user} <- as_user(agent_id, connect, account, region, api: operation),
                {:ok, items, more?, token} <- read.(as_user) do
             {:ok, account, items, more?, token}
           else
@@ -417,7 +437,7 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
 
   defp search_hit(_unit), do: nil
 
-  defp find_account(connect, accounts, wanted, region) do
+  defp find_account(connect, accounts, wanted, region, opts) do
     case Enum.find(accounts, &(wanted in [&1["alias"], &1["open_id"]])) do
       %{"status" => "active"} = account ->
         {:ok, account}
@@ -428,22 +448,50 @@ defmodule SalixIM.Provider.LarkSuite.Meetings do
            sign_in_again(connect, account["alias"], region)}
 
       nil ->
-        {:error,
-         "no signed-in #{region.product} account #{wanted}; #{region.provider}.list_accounts names them"}
+        if Keyword.get(opts, :personal_im) == true do
+          {:error,
+           "no signed-in #{region.product} account #{wanted} available for personal IM read: " <>
+             "personal IM reads require the requester's own authorized account (such as #{region.provider}-member) in a sole-owner Workspace, and do not allow shared accounts, borrowing another person's account, or multi-member Swarms"}
+        else
+          {:error,
+           "no signed-in #{region.product} account #{wanted}; #{region.provider}.list_accounts names them"}
+        end
     end
   end
 
-  defp as_user(_agent_id, connect, @app, _region), do: {:ok, connect}
+  defp as_user(_agent_id, connect, @app, _region, _opts), do: {:ok, connect}
 
-  defp as_user(agent_id, connect, account, region) do
-    case region.user_accounts.access_token(agent_id, account["alias"], acting(connect)) do
-      {:ok, token} ->
-        {:ok, region.api.as_user(connect, token)}
+  defp as_user(agent_id, connect, account, region, opts) do
+    with :ok <- check_member_account_capability(connect, account, region, opts) do
+      case region.user_accounts.access_token(agent_id, account["alias"], acting(connect, opts)) do
+        {:ok, token} ->
+          owner = blank_nil(account["open_id"]) || blank_nil(account["alias"])
 
-      {:error, reason} ->
-        {:error,
-         "the #{region.product} account #{account["name"] || account["alias"]} cannot be used: #{reason_text(reason)}. If it expired or needs authorization again, " <>
-           sign_in_again(connect, account["alias"], region)}
+          {:ok,
+           connect
+           |> region.api.as_user(token)
+           |> maybe_put("member_owner", owner)}
+
+        {:error, reason} ->
+          {:error,
+           "the #{region.product} account #{account["name"] || account["alias"]} cannot be used: #{reason_text(reason)}. If it expired or needs authorization again, " <>
+             sign_in_again(connect, account["alias"], region)}
+      end
+    end
+  end
+
+  defp check_member_account_capability(connect, account, region, opts) do
+    member_alias = "#{region.provider}-member"
+    api = Keyword.get(opts, :api)
+
+    if account["alias"] == member_alias and is_binary(api) and api != "" do
+      Operations.check_member_capability_for_group(
+        region.provider,
+        connect["group_id"],
+        "#{region.provider}.#{String.trim_leading(api, "#{region.provider}.")}"
+      )
+    else
+      :ok
     end
   end
 

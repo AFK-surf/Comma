@@ -1,0 +1,95 @@
+// The passkey dialog of a browser tab (`browser_passkey_dialog.pion`) against BrowserPasskeyDialog.tsx: its four
+// phases' words, the QR code and Bluetooth's warning while scanning, and closing it cancelling the host's request.
+
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn passkey_prompt(phase : BrowserPasskeyPhase) -> BrowserPasskeyPrompt {
+  BrowserPasskeyPrompt::{ site: "example.com", create: false, phase, qr: "FIDO:/0647613263695069411321966358173670457150761296566153092614859327468236594740118347628470041277246949961065710001119359", bluetooth: BrowserPasskeyBluetooth::BluetoothOff, security_key: true }
+}
+
+fn passkey_page(prompt : signals::Signal[Option[BrowserPasskeyPrompt]], dismissed : Array[Int]) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let port = BrowserPasskeyPort::{ prompt: fn() { prompt.get() }, dismiss: fn() { dismissed.push(1); prompt.set(None) } }
+  ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(tab : view::View) -> Unit {
+      let _ = tab.fill()
+      browser_passkey_dialog_node(tab, layer, port)
+    })
+  }, w=1024.0, h=768.0, theme=comma_ui::ui_theme, platform=0)
+}
+
+test "browser passkey dialog: scanning shows the QR code, Bluetooth's warning and the security key's note" {
+  let prompt = signals::signal(Some(passkey_prompt(BrowserPasskeyPhase::Scan)))
+  let dismissed : Array[Int] = []
+  let t = passkey_page(prompt, dismissed)
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("browser_passkey_sign_in_title")), "the sign-in title")
+  debug_assert(shows(t, msg("browser_passkey_scan_sign_in", args=[("site", "example.com")])), "the site in the description")
+  let qr = t.get(view::Role::Image, label=msg("browser_passkey_qr_label")).rect
+  debug_assert(qr.2 == 208.0 && qr.3 == 208.0, "a 208 px code: \{qr.2}x\{qr.3}")
+  debug_assert(shows(t, msg("browser_passkey_bluetooth_off")) && shows(t, msg("browser_passkey_security_key")), "Bluetooth's warning and the security key")
+  prompt.set(Some(BrowserPasskeyPrompt::{ ..passkey_prompt(BrowserPasskeyPhase::Scan), create: true, bluetooth: BrowserPasskeyBluetooth::BluetoothOn, security_key: false }))
+  t.run_for(100.0)
+  debug_assert(shows(t, msg("browser_passkey_create_title")) && !shows(t, msg("browser_passkey_bluetooth_off")) && !shows(t, msg("browser_passkey_security_key")), "a new passkey, Bluetooth on, no security key")
+  // (Cancel: the request is cancelled and the dialog goes)
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(400.0)
+  debug_assert(dismissed.length() == 1 && !shows(t, msg("browser_passkey_create_title")), "closing it cancels the request once")
+  t.dispose()
+}
+
+test "browser passkey dialog: connecting and the phone show the loading circle; a failure offers Close" {
+  let prompt = signals::signal(Some(passkey_prompt(BrowserPasskeyPhase::Connecting)))
+  let dismissed : Array[Int] = []
+  let t = passkey_page(prompt, dismissed)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Status, label=msg("browser_passkey_connecting")) is Some(_), "the loading circle named as the description")
+  debug_assert(t.query(view::Role::Image, label=msg("browser_passkey_qr_label")) is None, "no QR code once the phone is found")
+  prompt.set(Some(passkey_prompt(BrowserPasskeyPhase::Phone)))
+  t.run_for(100.0)
+  debug_assert(shows(t, msg("browser_passkey_phone")), "continue on the phone")
+  debug_assert(t.query(view::Role::Status, label=msg("browser_passkey_phone")) is Some(_) && t.query(view::Role::Status, label=msg("browser_passkey_connecting")) is None, "the loading circle read out as the phone's phase")
+  prompt.set(Some(passkey_prompt(BrowserPasskeyPhase::Failed)))
+  t.run_for(100.0)
+  debug_assert(shows(t, msg("browser_passkey_failed_title")) && shows(t, msg("browser_passkey_failed")), "the failure")
+  debug_assert(t.query(view::Role::Button, label=msg("browser_passkey_close")) is Some(_), "Close, not Cancel")
+  // (the host ending the request closes the dialog without a cancel)
+  prompt.set(None)
+  t.run_for(400.0)
+  debug_assert(dismissed.length() == 0 && !shows(t, msg("browser_passkey_failed_title")), "gone without a cancel")
+  t.dispose()
+}
+
+test "browser passkey dialog: Escape, the scrim and a failure's Close each cancel once; Bluetooth denied and unsupported" {
+  let prompt = signals::signal(Some(BrowserPasskeyPrompt::{ ..passkey_prompt(BrowserPasskeyPhase::Scan), bluetooth: BrowserPasskeyBluetooth::BluetoothDenied }))
+  let dismissed : Array[Int] = []
+  let t = passkey_page(prompt, dismissed)
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("browser_passkey_bluetooth_denied")), "Bluetooth not allowed")
+  prompt.set(Some(BrowserPasskeyPrompt::{ ..passkey_prompt(BrowserPasskeyPhase::Scan), bluetooth: BrowserPasskeyBluetooth::BluetoothUnsupported }))
+  t.run_for(100.0)
+  debug_assert(shows(t, msg("browser_passkey_bluetooth_unsupported")) && !shows(t, msg("browser_passkey_bluetooth_denied")), "no Bluetooth on this computer")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(dismissed.length() == 1 && !shows(t, msg("browser_passkey_sign_in_title")), "Escape cancels")
+  prompt.set(Some(passkey_prompt(BrowserPasskeyPhase::Connecting)))
+  t.run_for(400.0)
+  // (a press on the scrim, away from the panel)
+  t.tap(20.0, 20.0)
+  t.run_for(400.0)
+  debug_assert(dismissed.length() == 2, "the scrim cancels (isDismissable)")
+  prompt.set(Some(passkey_prompt(BrowserPasskeyPhase::Failed)))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("browser_passkey_close"))
+  t.run_for(400.0)
+  debug_assert(dismissed.length() == 3 && !shows(t, msg("browser_passkey_failed_title")), "a failure's Close")
+  t.dispose()
+}

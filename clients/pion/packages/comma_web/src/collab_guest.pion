@@ -1,0 +1,2200 @@
+// Standalone external email guest collaboration page (`/c/<token>`), 1:1 aligned with React Web
+// (`clients/packages/core/src/hosts/collab-guest.ts`, `CollabGuestApp.tsx`, `CollabGuestOtpGate.tsx`,
+// `CollabGuestWorkspace.tsx`).
+//
+// Security invariant:
+// - Every `/v1/comma/public/collaborations/...` request (HTTP, SSE, multipart upload, download) uses
+//   `credentials: "omit"` and `referrerPolicy: "no-referrer"` via the dedicated guest bridge, never sending
+//   Comma account HttpOnly Cookies or touching `VaultBook`.
+// - Guest session tokens are stored exclusively in browser `sessionStorage` under
+//   `comma:collab-guest:v1:<inviteToken>` and cleared immediately on `guest_session_revoked`, `invite_expired`,
+//   or Leave.
+// - Privacy rule (4.2): other task members never expose email or email_hint.
+
+import "comma_app"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Maximum upload size for guest files (25 MiB, matching `MAX_GUEST_FILE_BYTES`).
+pub let max_guest_file_bytes : Int64 = 26214400L
+
+///|
+/// Where "Use full Comma" navigates (`FULL_COMMA_HREF`).
+pub let full_comma_href : String = "/?from=collab_guest"
+
+///|
+/// Storage key prefix for guest sessions in `sessionStorage`.
+pub let collab_guest_storage_prefix : String = "comma:collab-guest:v1:"
+
+///|
+/// Returns the `sessionStorage` key for an invite token.
+pub fn collab_guest_storage_key(invite_token : String) -> String {
+  collab_guest_storage_prefix + invite_token
+}
+
+///|
+/// Exponential backoff schedule in milliseconds for guest SSE reconnection (`SSE_BACKOFF_MS`).
+pub fn collab_guest_sse_backoff_ms(attempt : Int) -> Int {
+  if attempt <= 0 {
+    1000
+  } else if attempt == 1 {
+    2000
+  } else if attempt == 2 {
+    4000
+  } else if attempt == 3 {
+    8000
+  } else {
+    15000
+  }
+}
+
+#derive(Eq)
+pub struct CollabGuestInvite {
+  pub status : String
+  pub email_hint : String
+  pub expires_at : String
+  pub title : String
+  pub host_name : String
+}
+
+#derive(Eq)
+pub struct CollabGuestOtpChallenge {
+  pub challenge_id : String
+  pub expires_in_seconds : Int
+  pub resend_after_seconds : Int
+  pub email_hint : String
+}
+
+#derive(Eq)
+pub struct CollabGuestIdentity {
+  pub email : String
+  pub name : String
+}
+
+#derive(Eq)
+pub struct CollabGuestTaskSummary {
+  pub group_id : String
+  pub conversation_id : String
+  pub title : String
+  pub status : String
+}
+
+#derive(Eq)
+pub struct CollabGuestVerifyResult {
+  pub token : String
+  pub expires_at : String
+  pub guest : CollabGuestIdentity
+  pub task : CollabGuestTaskSummary
+}
+
+///|
+/// Privacy rule (4.2): other members never expose email or email_hint.
+#derive(Eq)
+pub struct CollabGuestMember {
+  pub role : String
+  pub name : Option[String]
+  pub status : String
+  pub is_guest : Bool
+  pub is_self : Bool
+}
+
+#derive(Eq)
+pub struct CollabGuestTaskInfo {
+  pub group_id : String
+  pub conversation_id : String
+  pub title : String
+  pub status : String
+  pub host_name : String
+  pub members : Array[CollabGuestMember]
+}
+
+#derive(Eq)
+pub struct CollabGuestMiniAppBlock {
+  pub app_id : String
+  pub name : String
+  pub summary : String
+  pub version : Option[Int]
+}
+
+#derive(Eq)
+pub struct CollabGuestAttachmentBlock {
+  pub file_name : String
+  pub path : Option[String]
+  pub size : Option[Int64]
+  pub mime_type : Option[String]
+}
+
+#derive(Eq)
+pub struct CollabGuestMessage {
+  pub id : String
+  pub role : String
+  pub sender_name : Option[String]
+  pub is_guest_sender : Bool
+  pub is_self : Bool
+  pub created_at : String
+  pub text : String
+  pub mini_apps : Array[CollabGuestMiniAppBlock]
+  pub attachments : Array[CollabGuestAttachmentBlock]
+  pub reply_to_message_id : Option[String]
+  pub thread_root_message_id : Option[String]
+  pub streaming : Bool
+}
+
+#derive(Eq)
+pub struct CollabGuestTaskData {
+  pub guest : CollabGuestIdentity
+  pub task : CollabGuestTaskInfo
+  pub messages : Array[CollabGuestMessage]
+  pub next_cursor : Option[String]
+}
+
+#derive(Eq)
+pub struct CollabGuestFileEntry {
+  pub path : String
+  pub size : Option[Int64]
+  pub updated_at : Option[String]
+  pub content_type : Option[String]
+}
+
+#derive(Eq)
+pub enum CollabGuestErrorCode {
+  NotFound
+  InviteExpired
+  EmailMismatch
+  RateLimited(Int)
+  InvalidCode
+  ChallengeExpired
+  GuestSessionRevoked
+  FileTooLarge
+  Unavailable
+}
+
+#derive(Eq)
+pub enum CollabGuestStatusReason {
+  StatusExpired
+  StatusNotFound
+  StatusRevoked
+  StatusUnavailable
+}
+
+#derive(Eq)
+pub enum CollabGuestScreen {
+  ScreenLoading
+  ScreenStatus(CollabGuestStatusReason)
+  ScreenOtp(CollabGuestInvite)
+  ScreenActive(String)
+}
+
+// --- JSON helpers ---
+
+fn cg_str(o : json::Json, key : String) -> String {
+  match o.get(key) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn cg_opt_str(o : json::Json, key : String) -> Option[String] {
+  match o.get(key) {
+    Some(json::Json::Str(s)) => {
+      let t = s.trim(" ").to_string()
+      if t != "" { Some(t) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn cg_bool(o : json::Json, key : String) -> Bool {
+  match o.get(key) {
+    Some(json::Json::Bool(b)) => b
+    _ => false
+  }
+}
+
+fn cg_int(o : json::Json, key : String) -> Option[Int] {
+  match o.get(key) {
+    Some(json::Json::Int(n)) => Some(n.to_int())
+    Some(json::Json::Float(n)) => Some(n.to_int())
+    _ => None
+  }
+}
+
+fn cg_int64(o : json::Json, key : String) -> Option[Int64] {
+  match o.get(key) {
+    Some(json::Json::Int(n)) => Some(n)
+    Some(json::Json::Float(n)) => Some(n.to_int64())
+    _ => None
+  }
+}
+
+fn cg_obj(v : json::Json) -> Option[json::Json] {
+  match v {
+    json::Json::Object(_) => Some(v)
+    _ => None
+  }
+}
+
+fn cg_empty_obj() -> json::Json {
+  json::Json::obj([])
+}
+
+///|
+/// Maps an HTTP status and JSON body to a `CollabGuestErrorCode` (1:1 with `collab-guest.ts` `parseErrorResponse`).
+pub fn parse_guest_error(status : Int, body : String) -> CollabGuestErrorCode {
+  let mut error_tag = ""
+  let mut retry_after = 60
+  match json::parse(body) {
+    Ok(v) =>
+      match cg_obj(v) {
+        Some(o) => {
+          error_tag = cg_str(o, "error")
+          match cg_int(o, "retry_after_seconds") {
+            Some(s) => retry_after = s
+            None => ()
+          }
+        }
+        None => ()
+      }
+    Err(_) => ()
+  }
+  if status == 410 || error_tag == "invite_expired" {
+    return CollabGuestErrorCode::InviteExpired
+  }
+  if status == 404 || error_tag == "not_found" {
+    return CollabGuestErrorCode::NotFound
+  }
+  if status == 403 && error_tag == "email_mismatch" {
+    return CollabGuestErrorCode::EmailMismatch
+  }
+  if status == 429 || error_tag == "rate_limited" {
+    return CollabGuestErrorCode::RateLimited(retry_after)
+  }
+  if error_tag == "guest_session_revoked" || status == 401 {
+    if error_tag == "invalid_code" {
+      return CollabGuestErrorCode::InvalidCode
+    }
+    if error_tag == "challenge_expired" {
+      return CollabGuestErrorCode::ChallengeExpired
+    }
+    return CollabGuestErrorCode::GuestSessionRevoked
+  }
+  if error_tag == "invalid_code" {
+    return CollabGuestErrorCode::InvalidCode
+  }
+  if error_tag == "challenge_expired" {
+    return CollabGuestErrorCode::ChallengeExpired
+  }
+  if error_tag == "file_too_large" || status == 413 {
+    return CollabGuestErrorCode::FileTooLarge
+  }
+  CollabGuestErrorCode::Unavailable
+}
+
+///|
+/// Decodes `GET /v1/comma/public/collaborations/invites/:invite`.
+pub fn decode_guest_invite(body : String) -> Option[CollabGuestInvite] {
+  let v = match json::parse(body) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  let root = match cg_obj(v) {
+    Some(o) => o
+    None => return None
+  }
+  let inv = match root.get("invite") {
+    Some(j) =>
+      match cg_obj(j) {
+        Some(o) => o
+        None => return None
+      }
+    None => return None
+  }
+  let status = cg_str(inv, "status")
+  if status != "invited" && status != "active" {
+    return None
+  }
+  Some(CollabGuestInvite::{
+    status,
+    email_hint: cg_str(inv, "email_hint"),
+    expires_at: cg_str(inv, "expires_at"),
+    title: cg_str(inv, "title"),
+    host_name: cg_str(inv, "host_name"),
+  })
+}
+
+///|
+/// Decodes `POST /v1/comma/public/collaborations/invites/:invite/otp/request`.
+pub fn decode_guest_otp_challenge(body : String) -> Option[CollabGuestOtpChallenge] {
+  let v = match json::parse(body) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  let o = match cg_obj(v) {
+    Some(m) => m
+    None => return None
+  }
+  let cid = cg_str(o, "challenge_id")
+  if cid == "" {
+    return None
+  }
+  Some(CollabGuestOtpChallenge::{
+    challenge_id: cid,
+    expires_in_seconds: cg_int(o, "expires_in_seconds").unwrap_or(600),
+    resend_after_seconds: cg_int(o, "resend_after_seconds").unwrap_or(60),
+    email_hint: cg_str(o, "email_hint"),
+  })
+}
+
+fn decode_guest_identity(o : json::Json) -> CollabGuestIdentity {
+  CollabGuestIdentity::{
+    email: cg_str(o, "email"),
+    name: cg_str(o, "name"),
+  }
+}
+
+///|
+/// Decodes `POST /v1/comma/public/collaborations/invites/:invite/otp/verify`.
+pub fn decode_guest_verify(body : String) -> Option[CollabGuestVerifyResult] {
+  let v = match json::parse(body) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  let o = match cg_obj(v) {
+    Some(m) => m
+    None => return None
+  }
+  let token = cg_str(o, "token")
+  if token == "" {
+    return None
+  }
+  let guest_o = match o.get("guest") {
+    Some(j) => cg_obj(j).unwrap_or(cg_empty_obj())
+    None => cg_empty_obj()
+  }
+  let task_o = match o.get("task") {
+    Some(j) => cg_obj(j).unwrap_or(cg_empty_obj())
+    None => cg_empty_obj()
+  }
+  Some(CollabGuestVerifyResult::{
+    token,
+    expires_at: cg_str(o, "expires_at"),
+    guest: decode_guest_identity(guest_o),
+    task: CollabGuestTaskSummary::{
+      group_id: cg_str(task_o, "group_id"),
+      conversation_id: cg_str(task_o, "conversation_id"),
+      title: cg_str(task_o, "title"),
+      status: cg_str(task_o, "status"),
+    },
+  })
+}
+
+fn cg_file_basename(path : String) -> String {
+  let mut last = path
+  for part in path.split("/") {
+    let s = part.to_string()
+    if s != "" {
+      last = s
+    }
+  }
+  last
+}
+
+///|
+/// Normalizes a raw backend message JSON into a UI-safe `CollabGuestMessage` (1:1 with `normalizeGuestMessage`).
+pub fn normalize_guest_message(raw : json::Json, fallback_id : String) -> CollabGuestMessage {
+  let obj = cg_obj(raw).unwrap_or(cg_empty_obj())
+  let id_a = cg_str(obj, "id")
+  let id_b = cg_str(obj, "message_id")
+  let id = if id_a != "" { id_a } else if id_b != "" { id_b } else { fallback_id }
+  let raw_role = cg_str(obj, "role")
+  let role = if raw_role == "assistant" || raw_role == "worker" || raw_role == "agent" {
+    "assistant"
+  } else if raw_role == "system" {
+    "system"
+  } else {
+    "user"
+  }
+  let sender_obj = match obj.get("sender") {
+    Some(j) => cg_obj(j)
+    None => None
+  }
+  let sender_name = match cg_opt_str(obj, "sender_name") {
+    Some(s) => Some(s)
+    None =>
+      match sender_obj {
+        Some(so) =>
+          match cg_opt_str(so, "name") {
+            Some(s) => Some(s)
+            None => cg_opt_str(obj, "author_name")
+          }
+        None => cg_opt_str(obj, "author_name")
+      }
+  }
+  let is_guest_sender = cg_bool(obj, "is_guest") || match sender_obj {
+    Some(so) => cg_bool(so, "is_guest")
+    None => false
+  }
+  let is_self = cg_bool(obj, "is_self") || match sender_obj {
+    Some(so) => cg_bool(so, "is_self")
+    None => false
+  }
+  let created_at = match obj.get("created_at") {
+    Some(json::Json::Str(s)) => s
+    Some(json::Json::Int(n)) => n.to_string()
+    Some(json::Json::Float(n)) => n.to_int64().to_string()
+    _ => ""
+  }
+  let text_parts : Array[String] = []
+  let mini_apps : Array[CollabGuestMiniAppBlock] = []
+  let attachments : Array[CollabGuestAttachmentBlock] = []
+  let direct_text = cg_str(obj, "text")
+  if direct_text.trim(" ").to_string() != "" {
+    text_parts.push(direct_text)
+  } else {
+    match obj.get("content") {
+      Some(json::Json::Str(s)) => if s.trim(" ").to_string() != "" { text_parts.push(s) }
+      _ => ()
+    }
+  }
+  let blocks : Array[json::Json] = match obj.get("content") {
+    Some(json::Json::Array(a)) => a
+    _ =>
+      match obj.get("parts") {
+        Some(json::Json::Array(a)) => a
+        _ => []
+      }
+  }
+  for item in blocks {
+    match cg_obj(item) {
+      None => ()
+      Some(block) => {
+        let kind_a = cg_str(block, "type")
+        let kind = if kind_a != "" { kind_a } else { cg_str(block, "kind") }
+        if kind == "text" || kind == "markdown" {
+          let t = cg_str(block, "text")
+          if t != "" {
+            text_parts.push(t)
+          }
+        } else if kind == "mini_app" || kind == "mini-app" {
+          let app_id_a = cg_str(block, "app_id")
+          let app_id = if app_id_a != "" { app_id_a } else { cg_str(block, "appId") }
+          if app_id != "" {
+            let ver = match cg_int(block, "version") {
+              Some(v) => if v > 0 { Some(v) } else { None }
+              None =>
+                match cg_int(block, "appVersion") {
+                  Some(v) => if v > 0 { Some(v) } else { None }
+                  None =>
+                    match cg_int(block, "app_version") {
+                      Some(v) => if v > 0 { Some(v) } else { None }
+                      None => None
+                    }
+                }
+            }
+            let name = cg_opt_str(block, "name").unwrap_or("Mini App")
+            mini_apps.push(CollabGuestMiniAppBlock::{
+              app_id,
+              name,
+              summary: cg_str(block, "summary"),
+              version: ver,
+            })
+          }
+        } else if kind == "file" || kind == "image" {
+          let fn_a = cg_str(block, "file_name")
+          let fn_b = cg_str(block, "fileName")
+          let p = cg_opt_str(block, "path")
+          let file_name = if fn_a != "" {
+            fn_a
+          } else if fn_b != "" {
+            fn_b
+          } else {
+            match p {
+              Some(pv) => cg_file_basename(pv)
+              None => ""
+            }
+          }
+          if file_name != "" {
+            let mime = match cg_opt_str(block, "mime_type") {
+              Some(m) => Some(m)
+              None => cg_opt_str(block, "mimeType")
+            }
+            attachments.push(CollabGuestAttachmentBlock::{
+              file_name,
+              path: p,
+              size: cg_int64(block, "size"),
+              mime_type: mime,
+            })
+          }
+        }
+      }
+    }
+  }
+  let reply_to = match cg_opt_str(obj, "reply_to_message_id") {
+    Some(s) => Some(s)
+    None => cg_opt_str(obj, "replyToMessageId")
+  }
+  let thread_root = match cg_opt_str(obj, "thread_root_message_id") {
+    Some(s) => Some(s)
+    None => cg_opt_str(obj, "threadRootMessageId")
+  }
+  CollabGuestMessage::{
+    id,
+    role,
+    sender_name,
+    is_guest_sender,
+    is_self,
+    created_at,
+    text: text_parts.join("\n\n").trim(" ").to_string(),
+    mini_apps,
+    attachments,
+    reply_to_message_id: reply_to,
+    thread_root_message_id: thread_root,
+    streaming: cg_bool(obj, "streaming"),
+  }
+}
+
+///|
+/// Decodes `GET /v1/comma/public/collaborations/task?limit=100`.
+/// Privacy rule (4.2): strips any `email` / `email_hint` fields from `members`.
+pub fn decode_guest_task_data(body : String) -> Option[CollabGuestTaskData] {
+  let v = match json::parse(body) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  let o = match cg_obj(v) {
+    Some(m) => m
+    None => return None
+  }
+  let task_o = match o.get("task") {
+    Some(j) =>
+      match cg_obj(j) {
+        Some(m) => m
+        None => return None
+      }
+    None => return None
+  }
+  let guest_o = match o.get("guest") {
+    Some(j) => cg_obj(j).unwrap_or(cg_empty_obj())
+    None => cg_empty_obj()
+  }
+  let members : Array[CollabGuestMember] = []
+  match task_o.get("members") {
+    Some(json::Json::Array(arr)) => {
+      for item in arr {
+        match cg_obj(item) {
+          Some(mo) => {
+            let role_raw = cg_str(mo, "role")
+            let role = if role_raw == "host" { "host" } else { "member" }
+            let status_raw = cg_str(mo, "status")
+            let status = if status_raw == "invited" { "invited" } else { "active" }
+            // Privacy rule: strictly ignore any `email` or `email_hint` on member objects.
+            members.push(CollabGuestMember::{
+              role,
+              name: cg_opt_str(mo, "name"),
+              status,
+              is_guest: cg_bool(mo, "is_guest"),
+              is_self: cg_bool(mo, "is_self"),
+            })
+          }
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let messages : Array[CollabGuestMessage] = []
+  match o.get("messages") {
+    Some(json::Json::Array(arr)) => {
+      let mut idx = 0
+      for item in arr {
+        messages.push(normalize_guest_message(item, "msg-" + idx.to_string()))
+        idx = idx + 1
+      }
+    }
+    _ => ()
+  }
+  Some(CollabGuestTaskData::{
+    guest: decode_guest_identity(guest_o),
+    task: CollabGuestTaskInfo::{
+      group_id: cg_str(task_o, "group_id"),
+      conversation_id: cg_str(task_o, "conversation_id"),
+      title: cg_str(task_o, "title"),
+      status: cg_str(task_o, "status"),
+      host_name: cg_str(task_o, "host_name"),
+      members,
+    },
+    messages,
+    next_cursor: cg_opt_str(o, "next_cursor"),
+  })
+}
+
+///|
+/// Decodes `GET /v1/comma/public/collaborations/task/files`.
+pub fn decode_guest_files(body : String) -> Array[CollabGuestFileEntry] {
+  let out : Array[CollabGuestFileEntry] = []
+  let v = match json::parse(body) {
+    Ok(j) => j
+    Err(_) => return out
+  }
+  let o = match cg_obj(v) {
+    Some(m) => m
+    None => return out
+  }
+  match o.get("entries") {
+    Some(json::Json::Array(arr)) => {
+      for item in arr {
+        match cg_obj(item) {
+          Some(eo) => {
+            let p = cg_str(eo, "path")
+            if p != "" {
+              out.push(CollabGuestFileEntry::{
+                path: p,
+                size: cg_int64(eo, "size"),
+                updated_at: cg_opt_str(eo, "updated_at"),
+                content_type: cg_opt_str(eo, "content_type"),
+              })
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// Detects `@comma` or `@worker` mentions (case-insensitive, word/CJK boundary aware, matching `MENTION_COMMA`).
+pub fn detect_mention_comma(text : String) -> Bool {
+  let lower = comma_protocol::ascii_lower(text)
+  let bytes = lower.to_bytes()
+  let n = bytes.length()
+  let is_word = fn(b : Int) -> Bool {
+    (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x5F
+  }
+  let mut i = 0
+  while i < n {
+    if bytes[i].to_int() == 0x40 {
+      // Preceding byte must not be ASCII alphanumeric/underscore (spaces, punctuation, UTF-8 multibyte/CJK all allowed).
+      let prev_ok = i == 0 || !is_word(bytes[i - 1].to_int())
+      if prev_ok {
+        let rest = lower.slice(i + 1, lower.length())
+        if rest.starts_with("comma") {
+          let after_idx = i + 6
+          if after_idx >= n || !is_word(bytes[after_idx].to_int()) {
+            return true
+          }
+        } else if rest.starts_with("worker") {
+          let after_idx = i + 7
+          if after_idx >= n || !is_word(bytes[after_idx].to_int()) {
+            return true
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Merges an incoming guest message by `id` (updating in place if present, appending otherwise).
+pub fn merge_guest_messages(current : Array[CollabGuestMessage], incoming : CollabGuestMessage) -> Array[CollabGuestMessage] {
+  let out : Array[CollabGuestMessage] = []
+  let mut replaced = false
+  for m in current {
+    if m.id == incoming.id {
+      out.push(incoming)
+      replaced = true
+    } else {
+      out.push(m)
+    }
+  }
+  if !replaced {
+    out.push(incoming)
+  }
+  out
+}
+
+///|
+/// Formats a file size in bytes as a compact human-readable label (e.g. `1.2 KB`, `3.4 MB`).
+pub fn format_guest_file_size(bytes : Option[Int64]) -> String {
+  match bytes {
+    None => ""
+    Some(b) =>
+      if b < 0L {
+        ""
+      } else if b < 1024L {
+        b.to_string() + " B"
+      } else if b < 1048576L {
+        let kb = (b * 10L / 1024L)
+        (kb / 10L).to_string() + "." + (kb % 10L).to_string() + " KB"
+      } else {
+        let mb = (b * 10L / 1048576L)
+        (mb / 10L).to_string() + "." + (mb % 10L).to_string() + " MB"
+      }
+  }
+}
+
+///|
+/// Builds the `/v1/comma/public/collaborations/...` URL for a given API origin.
+pub fn collab_guest_api_url(api_base : String, suffix : String) -> String {
+  let mut base = api_base.trim(" ").to_string()
+  while base.ends_with("/") {
+    base = base.slice(0, base.length() - 1)
+  }
+  base + "/v1/comma/public/collaborations" + suffix
+}
+
+///|
+/// Builds the guest download URL (`GET /v1/comma/public/collaborations/task/files/download?path=...&token=...`).
+pub fn collab_guest_download_url(api_base : String, session_token : String, path : String) -> String {
+  collab_guest_api_url(api_base, "/task/files/download?path=" + comma_protocol::enc(path) + "&token=" + comma_protocol::enc(session_token))
+}
+
+///|
+/// Builds the guest SSE events URL (`GET /v1/comma/public/collaborations/task/events?token=...`).
+pub fn collab_guest_events_url(api_base : String, session_token : String) -> String {
+  collab_guest_api_url(api_base, "/task/events?token=" + comma_protocol::enc(session_token))
+}
+
+// --- Pluggable Host Transport (strictly credential-free in browser, fakeable in tests) ---
+
+pub struct CollabGuestHost {
+  pub fetch : (Int, String, String, Array[(String, String)], Option[String]) -> Unit
+  pub sse_open : (Int, String) -> Unit
+  pub sse_close : (Int) -> Unit
+  pub pick_and_upload : (Int, String, String) -> Unit
+  pub download : (String, String) -> Unit
+  pub storage_get : (String) -> String
+  pub storage_set : (String, String) -> Unit
+  pub storage_del : (String) -> Unit
+  pub navigate : (String) -> Unit
+  pub set_title : (String) -> Unit
+  pub now_ms : () -> Int64
+  pub wake_after : (Double) -> Unit
+}
+
+enum GuestReqKind {
+  ReqGetInvite
+  ReqRequestOtp
+  ReqVerifyOtp
+  ReqGetTask(String, Bool)
+  ReqListFiles(String, Bool)
+  ReqSendMessage(String)
+  ReqUploadFile(String)
+  ReqLeaveTask
+}
+
+pub struct CollabGuestApp {
+  pub invite_token : String
+  pub api_base : String
+  pub page_origin : String
+  host : CollabGuestHost
+  pub screen : signals::Signal[CollabGuestScreen]
+  pub task_data : signals::Signal[Option[CollabGuestTaskData]]
+  pub messages : signals::Signal[Array[CollabGuestMessage]]
+  pub files : signals::Signal[Array[CollabGuestFileEntry]]
+  pub otp_step : signals::Signal[String]
+  pub display_name : signals::Signal[String]
+  pub otp_code : signals::Signal[String]
+  pub challenge_id : signals::Signal[String]
+  pub resend_seconds : signals::Signal[Int]
+  pub otp_submitting : signals::Signal[Bool]
+  pub otp_error : signals::Signal[String]
+  pub draft : signals::Signal[String]
+  pub sending : signals::Signal[Bool]
+  pub send_error : signals::Signal[String]
+  pub uploading : signals::Signal[Bool]
+  pub upload_error : signals::Signal[String]
+  pub leave_open : signals::Signal[Bool]
+  pub leaving : signals::Signal[Bool]
+  pub details_open : signals::Signal[Bool]
+  mut next_req_id : Int
+  reqs : Map[Int, GuestReqKind]
+  mut invite_in_flight : Bool
+  mut sse_id : Int
+  mut sse_backoff : Int
+  mut sse_reconnect_at : Int64
+  mut sse_seen_resync : Bool
+  mut sse_needs_resync : Bool
+  mut sse_seq : Int
+  mut resend_tick_at : Int64
+  mut pending_task_data : Option[CollabGuestTaskData]
+  mut pending_files : Option[Array[CollabGuestFileEntry]]
+  mut pending_session_token : String
+  mut sent_seq : Int
+}
+
+pub fn CollabGuestApp::new(api_base : String, invite_token : String, host : CollabGuestHost, page_origin~ : String = "") -> CollabGuestApp {
+  CollabGuestApp::{
+    invite_token,
+    api_base,
+    page_origin,
+    host,
+    screen: signals::signal(CollabGuestScreen::ScreenLoading),
+    task_data: signals::signal(None),
+    messages: signals::signal([]),
+    files: signals::signal([]),
+    otp_step: signals::signal("email"),
+    display_name: signals::signal(""),
+    otp_code: signals::signal(""),
+    challenge_id: signals::signal(""),
+    resend_seconds: signals::signal(0),
+    otp_submitting: signals::signal(false),
+    otp_error: signals::signal(""),
+    draft: signals::signal(""),
+    sending: signals::signal(false),
+    send_error: signals::signal(""),
+    uploading: signals::signal(false),
+    upload_error: signals::signal(""),
+    leave_open: signals::signal(false),
+    leaving: signals::signal(false),
+    details_open: signals::signal(false),
+    next_req_id: 1,
+    reqs: Map::new(),
+    invite_in_flight: false,
+    sse_id: 0,
+    sse_backoff: 0,
+    sse_reconnect_at: 0L,
+    sse_seen_resync: false,
+    sse_needs_resync: false,
+    sse_seq: 0,
+    resend_tick_at: 0L,
+    pending_task_data: None,
+    pending_files: None,
+    pending_session_token: "",
+    sent_seq: 0,
+  }
+}
+
+fn CollabGuestApp::is_trusted_api(self : CollabGuestApp) -> Bool {
+  is_trusted_cookie_api_origin(self.api_base, page_origin=self.page_origin)
+}
+
+fn CollabGuestApp::alloc_id(self : CollabGuestApp) -> Int {
+  let id = self.next_req_id
+  self.next_req_id = id + 1
+  id
+}
+
+fn CollabGuestApp::read_stored_token(self : CollabGuestApp) -> Option[String] {
+  if self.invite_token == "" {
+    return None
+  }
+  let raw = (self.host.storage_get)(collab_guest_storage_key(self.invite_token))
+  if raw == "" {
+    return None
+  }
+  match json::parse(raw) {
+    Ok(v) =>
+      match cg_obj(v) {
+        Some(o) => cg_opt_str(o, "token")
+        None => None
+      }
+    Err(_) => None
+  }
+}
+
+fn CollabGuestApp::write_stored_session(self : CollabGuestApp, verified : CollabGuestVerifyResult) -> Unit {
+  if self.invite_token == "" {
+    return
+  }
+  let payload = comma_protocol::encode(json::Json::obj([
+    ("token", json::Json::Str(verified.token)),
+    ("expiresAt", json::Json::Str(verified.expires_at)),
+    ("guest", json::Json::obj([
+      ("email", json::Json::Str(verified.guest.email)),
+      ("name", json::Json::Str(verified.guest.name)),
+    ])),
+  ]))
+  (self.host.storage_set)(collab_guest_storage_key(self.invite_token), payload)
+}
+
+fn CollabGuestApp::clear_stored_session(self : CollabGuestApp) -> Unit {
+  if self.invite_token != "" {
+    (self.host.storage_del)(collab_guest_storage_key(self.invite_token))
+  }
+}
+
+fn CollabGuestApp::close_sse(self : CollabGuestApp) -> Unit {
+  if self.sse_id > 0 {
+    (self.host.sse_close)(self.sse_id)
+    self.sse_id = 0
+  }
+  self.sse_reconnect_at = 0L
+}
+
+fn CollabGuestApp::open_sse(self : CollabGuestApp, session_token : String) -> Unit {
+  if !self.is_trusted_api() {
+    self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable))
+    return
+  }
+  self.close_sse()
+  let id = self.alloc_id()
+  self.sse_id = id
+  (self.host.sse_open)(id, collab_guest_events_url(self.api_base, session_token))
+}
+
+fn CollabGuestApp::handle_revoked(self : CollabGuestApp) -> Unit {
+  self.close_sse()
+  self.clear_stored_session()
+  self.leave_open.set(false)
+  self.leaving.set(false)
+  self.task_data.set(None)
+  self.messages.set([])
+  self.files.set([])
+  self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusRevoked))
+}
+
+fn CollabGuestApp::fetch_invite(self : CollabGuestApp) -> Unit {
+  if !self.is_trusted_api() {
+    self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable))
+    return
+  }
+  if self.invite_in_flight {
+    return
+  }
+  self.invite_in_flight = true
+  let id = self.alloc_id()
+  self.reqs.set(id, GuestReqKind::ReqGetInvite)
+  let url = collab_guest_api_url(self.api_base, "/invites/" + comma_protocol::enc(self.invite_token))
+  (self.host.fetch)(id, "GET", url, [], None)
+}
+
+fn CollabGuestApp::load_workspace(self : CollabGuestApp, session_token : String, is_refresh : Bool) -> Unit {
+  if !self.is_trusted_api() {
+    self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable))
+    return
+  }
+  if !is_refresh {
+    self.pending_session_token = session_token
+    self.pending_task_data = None
+    self.pending_files = None
+  }
+  let task_id = self.alloc_id()
+  self.reqs.set(task_id, GuestReqKind::ReqGetTask(session_token, is_refresh))
+  let task_url = collab_guest_api_url(self.api_base, "/task?limit=100")
+  (self.host.fetch)(task_id, "GET", task_url, [("authorization", "Bearer " + session_token)], None)
+
+  let files_id = self.alloc_id()
+  self.reqs.set(files_id, GuestReqKind::ReqListFiles(session_token, is_refresh))
+  let files_url = collab_guest_api_url(self.api_base, "/task/files")
+  (self.host.fetch)(files_id, "GET", files_url, [("authorization", "Bearer " + session_token)], None)
+}
+
+///|
+/// Bootstraps `/c/<token>`: attempts stored guest session first, otherwise fetches invite info.
+/// Fails closed with zero network requests if `api_base` is not a trusted origin.
+pub fn CollabGuestApp::bootstrap(self : CollabGuestApp) -> Unit {
+  self.close_sse()
+  self.invite_in_flight = false
+  if self.invite_token == "" {
+    self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusNotFound))
+    return
+  }
+  if !self.is_trusted_api() {
+    self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable))
+    return
+  }
+  self.screen.set(CollabGuestScreen::ScreenLoading)
+  match self.read_stored_token() {
+    Some(tok) => self.load_workspace(tok, false)
+    None => self.fetch_invite()
+  }
+}
+
+///|
+/// Requests a 6-digit OTP code for the invited email (`POST .../otp/request`).
+pub fn CollabGuestApp::request_otp(self : CollabGuestApp) -> Unit {
+  if !self.is_trusted_api() {
+    self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable))
+    return
+  }
+  if signals::untracked(fn() { self.otp_submitting.get() }) {
+    return
+  }
+  self.otp_submitting.set(true)
+  self.otp_error.set("")
+  let id = self.alloc_id()
+  self.reqs.set(id, GuestReqKind::ReqRequestOtp)
+  let url = collab_guest_api_url(self.api_base, "/invites/" + comma_protocol::enc(self.invite_token) + "/otp/request")
+  (self.host.fetch)(id, "POST", url, [("content-type", "application/json")], Some("{}"))
+}
+
+///|
+/// Verifies the 6-digit OTP code (`POST .../otp/verify`) with optional display name.
+pub fn CollabGuestApp::verify_otp(self : CollabGuestApp, code_override~ : String = "") -> Unit {
+  if !self.is_trusted_api() {
+    self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable))
+    return
+  }
+  let cid = signals::untracked(fn() { self.challenge_id.get() })
+  if signals::untracked(fn() { self.otp_submitting.get() }) || cid == "" {
+    return
+  }
+  let code = (if code_override != "" { code_override } else { signals::untracked(fn() { self.otp_code.get() }) }).trim(" ").to_string()
+  if code == "" {
+    return
+  }
+  self.otp_submitting.set(true)
+  self.otp_error.set("")
+  let id = self.alloc_id()
+  self.reqs.set(id, GuestReqKind::ReqVerifyOtp)
+  let pairs : Array[(String, json::Json)] = [
+    ("challenge_id", json::Json::Str(cid)),
+    ("code", json::Json::Str(code)),
+  ]
+  let name = signals::untracked(fn() { self.display_name.get() }).trim(" ").to_string()
+  if name != "" {
+    pairs.push(("name", json::Json::Str(name)))
+  }
+  let url = collab_guest_api_url(self.api_base, "/invites/" + comma_protocol::enc(self.invite_token) + "/otp/verify")
+  (self.host.fetch)(id, "POST", url, [("content-type", "application/json")], Some(comma_protocol::encode(json::Json::obj(pairs))))
+}
+
+///|
+/// Sends a message in the active workspace (`POST /task/messages`), auto-detecting `@comma`/`@worker`.
+pub fn CollabGuestApp::send_message(self : CollabGuestApp) -> Unit {
+  if !self.is_trusted_api() {
+    self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable))
+    return
+  }
+  if signals::untracked(fn() { self.sending.get() }) {
+    return
+  }
+  let session_token = match signals::untracked(fn() { self.screen.get() }) {
+    CollabGuestScreen::ScreenActive(tok) => tok
+    _ => return
+  }
+  let text = signals::untracked(fn() { self.draft.get() }).trim(" ").to_string()
+  if text == "" {
+    return
+  }
+  self.sending.set(true)
+  self.send_error.set("")
+  let mention = detect_mention_comma(text)
+  let id = self.alloc_id()
+  self.reqs.set(id, GuestReqKind::ReqSendMessage(session_token))
+  let body = comma_protocol::encode(json::Json::obj([
+    ("text", json::Json::Str(text)),
+    ("mention_comma", json::Json::Bool(mention)),
+  ]))
+  let url = collab_guest_api_url(self.api_base, "/task/messages")
+  (self.host.fetch)(id, "POST", url, [("authorization", "Bearer " + session_token), ("content-type", "application/json")], Some(body))
+}
+
+///|
+/// Triggers the file picker to upload a guest file (`POST /task/files`, max 25 MiB).
+pub fn CollabGuestApp::trigger_upload(self : CollabGuestApp) -> Unit {
+  if !self.is_trusted_api() {
+    self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable))
+    return
+  }
+  if signals::untracked(fn() { self.uploading.get() }) {
+    return
+  }
+  let session_token = match signals::untracked(fn() { self.screen.get() }) {
+    CollabGuestScreen::ScreenActive(tok) => tok
+    _ => return
+  }
+  self.upload_error.set("")
+  let id = self.alloc_id()
+  self.reqs.set(id, GuestReqKind::ReqUploadFile(session_token))
+  let url = collab_guest_api_url(self.api_base, "/task/files")
+  (self.host.pick_and_upload)(id, url, session_token)
+}
+
+///|
+/// Validates a selected file's size against `max_guest_file_bytes` before upload.
+pub fn CollabGuestApp::validate_upload_size(self : CollabGuestApp, size : Int64) -> Bool {
+  if size > max_guest_file_bytes {
+    self.upload_error.set(comma_app::msg("collab_guest_files_error_too_large"))
+    return false
+  }
+  true
+}
+
+///|
+/// Downloads a file from the task's folder.
+pub fn CollabGuestApp::download_file(self : CollabGuestApp, path : String, name : String) -> Unit {
+  if !self.is_trusted_api() {
+    self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable))
+    return
+  }
+  match signals::untracked(fn() { self.screen.get() }) {
+    CollabGuestScreen::ScreenActive(tok) =>
+      (self.host.download)(collab_guest_download_url(self.api_base, tok, path), name)
+    _ => ()
+  }
+}
+
+///|
+/// Confirms leaving the task (`POST /task/leave`), clearing local guest session regardless of network race.
+pub fn CollabGuestApp::confirm_leave(self : CollabGuestApp) -> Unit {
+  if !self.is_trusted_api() {
+    self.handle_revoked()
+    return
+  }
+  if signals::untracked(fn() { self.leaving.get() }) {
+    return
+  }
+  let session_token = match signals::untracked(fn() { self.screen.get() }) {
+    CollabGuestScreen::ScreenActive(tok) => tok
+    _ => return
+  }
+  self.leaving.set(true)
+  let id = self.alloc_id()
+  self.reqs.set(id, GuestReqKind::ReqLeaveTask)
+  let url = collab_guest_api_url(self.api_base, "/task/leave")
+  (self.host.fetch)(id, "POST", url, [("authorization", "Bearer " + session_token)], None)
+}
+
+fn CollabGuestApp::map_otp_error(self : CollabGuestApp, code : CollabGuestErrorCode) -> String {
+  match code {
+    CollabGuestErrorCode::InviteExpired => {
+      self.clear_stored_session()
+      self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusExpired))
+      comma_app::msg("collab_guest_expired_body")
+    }
+    CollabGuestErrorCode::EmailMismatch => comma_app::msg("collab_guest_otp_error_email_mismatch")
+    CollabGuestErrorCode::RateLimited(secs) => comma_app::msg("collab_guest_otp_error_rate_limited", args=[("seconds", secs.to_string())])
+    CollabGuestErrorCode::InvalidCode => comma_app::msg("collab_guest_otp_error_invalid_code")
+    CollabGuestErrorCode::ChallengeExpired => comma_app::msg("collab_guest_otp_error_challenge_expired")
+    _ => comma_app::msg("collab_guest_otp_error_generic")
+  }
+}
+
+fn CollabGuestApp::try_finish_initial_workspace(self : CollabGuestApp, session_token : String) -> Unit {
+  if self.pending_session_token != session_token {
+    return
+  }
+  match (self.pending_task_data, self.pending_files) {
+    (Some(td), Some(files)) => {
+      self.pending_task_data = None
+      self.pending_files = None
+      (self.host.set_title)(td.task.title)
+      self.task_data.set(Some(td))
+      self.messages.set(td.messages)
+      self.files.set(files)
+      self.screen.set(CollabGuestScreen::ScreenActive(session_token))
+      self.sse_backoff = 0
+      self.sse_seen_resync = false
+      self.sse_needs_resync = false
+      self.open_sse(session_token)
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Delivers an HTTP response (or upload result) to the state machine.
+pub fn CollabGuestApp::on_http_response(self : CollabGuestApp, req_id : Int, status : Int, body : String, network_error~ : Bool = false) -> Unit {
+  let kind = match self.reqs.get(req_id) {
+    Some(k) => k
+    None => return
+  }
+  self.reqs.remove(req_id)
+  let ok = !network_error && status >= 200 && status < 300
+  match kind {
+    GuestReqKind::ReqGetInvite => {
+      self.invite_in_flight = false
+      if ok {
+        match decode_guest_invite(body) {
+          Some(inv) => {
+            (self.host.set_title)(inv.title)
+            self.otp_step.set("email")
+            self.otp_error.set("")
+            self.screen.set(CollabGuestScreen::ScreenOtp(inv))
+          }
+          None => self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable))
+        }
+      } else {
+        let code = if network_error { CollabGuestErrorCode::Unavailable } else { parse_guest_error(status, body) }
+        match code {
+          CollabGuestErrorCode::InviteExpired =>
+            self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusExpired))
+          CollabGuestErrorCode::NotFound =>
+            self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusNotFound))
+          _ =>
+            self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable))
+        }
+      }
+    }
+    GuestReqKind::ReqRequestOtp => {
+      self.otp_submitting.set(false)
+      if ok {
+        match decode_guest_otp_challenge(body) {
+          Some(ch) => {
+            self.challenge_id.set(ch.challenge_id)
+            let secs = if ch.resend_after_seconds > 0 { ch.resend_after_seconds } else { 0 }
+            self.resend_seconds.set(secs)
+            if secs > 0 {
+              self.resend_tick_at = (self.host.now_ms)() + 1000L
+              (self.host.wake_after)(1000.0)
+            }
+            self.otp_code.set("")
+            self.otp_error.set("")
+            self.otp_step.set("code")
+          }
+          None => self.otp_error.set(comma_app::msg("collab_guest_otp_error_generic"))
+        }
+      } else {
+        let code = if network_error { CollabGuestErrorCode::Unavailable } else { parse_guest_error(status, body) }
+        self.otp_error.set(self.map_otp_error(code))
+      }
+    }
+    GuestReqKind::ReqVerifyOtp => {
+      self.otp_submitting.set(false)
+      if ok {
+        match decode_guest_verify(body) {
+          Some(res) => {
+            self.write_stored_session(res)
+            self.screen.set(CollabGuestScreen::ScreenLoading)
+            self.load_workspace(res.token, false)
+          }
+          None => self.otp_error.set(comma_app::msg("collab_guest_otp_error_generic"))
+        }
+      } else {
+        let code = if network_error { CollabGuestErrorCode::Unavailable } else { parse_guest_error(status, body) }
+        self.otp_error.set(self.map_otp_error(code))
+      }
+    }
+    GuestReqKind::ReqGetTask(session_token, is_refresh) =>
+      if ok {
+        match decode_guest_task_data(body) {
+          Some(td) =>
+            if is_refresh {
+              match signals::untracked(fn() { self.screen.get() }) {
+                CollabGuestScreen::ScreenActive(tok) =>
+                  if tok == session_token {
+                    self.task_data.set(Some(td))
+                    self.messages.set(td.messages)
+                  }
+                _ => ()
+              }
+            } else {
+              self.pending_task_data = Some(td)
+              self.try_finish_initial_workspace(session_token)
+            }
+          None =>
+            if !is_refresh {
+              self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusUnavailable))
+            }
+        }
+      } else {
+        let code = if network_error { CollabGuestErrorCode::Unavailable } else { parse_guest_error(status, body) }
+        if code == CollabGuestErrorCode::GuestSessionRevoked {
+          if is_refresh {
+            self.handle_revoked()
+          } else {
+            self.clear_stored_session()
+            self.pending_session_token = ""
+            self.fetch_invite()
+          }
+        } else if code == CollabGuestErrorCode::InviteExpired {
+          self.clear_stored_session()
+          self.screen.set(CollabGuestScreen::ScreenStatus(CollabGuestStatusReason::StatusExpired))
+        } else if !is_refresh {
+          self.pending_session_token = ""
+          self.fetch_invite()
+        }
+      }
+    GuestReqKind::ReqListFiles(session_token, is_refresh) =>
+      if ok {
+        let files = decode_guest_files(body)
+        if is_refresh {
+          match signals::untracked(fn() { self.screen.get() }) {
+            CollabGuestScreen::ScreenActive(tok) =>
+              if tok == session_token {
+                self.files.set(files)
+              }
+            _ => ()
+          }
+        } else {
+          self.pending_files = Some(files)
+          self.try_finish_initial_workspace(session_token)
+        }
+      } else {
+        let code = if network_error { CollabGuestErrorCode::Unavailable } else { parse_guest_error(status, body) }
+        if code == CollabGuestErrorCode::GuestSessionRevoked {
+          if is_refresh {
+            self.handle_revoked()
+          } else {
+            self.clear_stored_session()
+            self.pending_session_token = ""
+            self.fetch_invite()
+          }
+        } else if !is_refresh {
+          self.pending_files = Some([])
+          self.try_finish_initial_workspace(session_token)
+        }
+      }
+    GuestReqKind::ReqSendMessage(session_token) => {
+      self.sending.set(false)
+      if ok {
+        self.draft.set("")
+        self.send_error.set("")
+        match json::parse(body) {
+          Ok(v) => {
+            let msg_json = match cg_obj(v) {
+              Some(o) =>
+                match o.get("message") {
+                  Some(m) => m
+                  None => v
+                }
+              None => v
+            }
+            self.sent_seq = self.sent_seq + 1
+            let sent = normalize_guest_message(msg_json, "msg-" + self.sent_seq.to_string())
+            match signals::untracked(fn() { self.screen.get() }) {
+              CollabGuestScreen::ScreenActive(tok) =>
+                if tok == session_token {
+                  let cur = signals::untracked(fn() { self.messages.get() })
+                  self.messages.set(merge_guest_messages(cur, sent))
+                }
+              _ => ()
+            }
+          }
+          Err(_) => ()
+        }
+      } else {
+        let code = if network_error { CollabGuestErrorCode::Unavailable } else { parse_guest_error(status, body) }
+        if code == CollabGuestErrorCode::GuestSessionRevoked {
+          self.handle_revoked()
+        } else {
+          self.send_error.set(comma_app::msg("collab_guest_otp_error_generic"))
+        }
+      }
+    }
+    GuestReqKind::ReqUploadFile(session_token) => {
+      self.uploading.set(false)
+      if ok {
+        self.upload_error.set("")
+        let files_id = self.alloc_id()
+        self.reqs.set(files_id, GuestReqKind::ReqListFiles(session_token, true))
+        let files_url = collab_guest_api_url(self.api_base, "/task/files")
+        (self.host.fetch)(files_id, "GET", files_url, [("authorization", "Bearer " + session_token)], None)
+      } else {
+        let code = if network_error { CollabGuestErrorCode::Unavailable } else { parse_guest_error(status, body) }
+        if code == CollabGuestErrorCode::GuestSessionRevoked {
+          self.handle_revoked()
+        } else if code == CollabGuestErrorCode::FileTooLarge {
+          self.upload_error.set(comma_app::msg("collab_guest_files_error_too_large"))
+        } else {
+          self.upload_error.set(comma_app::msg("collab_guest_files_error_generic"))
+        }
+      }
+    }
+    GuestReqKind::ReqLeaveTask => {
+      // Clear local access regardless of network/401 race.
+      self.handle_revoked()
+    }
+  }
+}
+
+///|
+/// Marks an upload as started or rejected client-side (e.g. cancelled or >25 MiB).
+pub fn CollabGuestApp::on_upload_state(self : CollabGuestApp, req_id : Int, state : String) -> Unit {
+  if self.reqs.get(req_id).is_none() {
+    return
+  }
+  if state == "started" {
+    self.uploading.set(true)
+    self.upload_error.set("")
+  } else if state == "cancelled" {
+    self.reqs.remove(req_id)
+    self.uploading.set(false)
+  } else if state == "too_large" {
+    self.reqs.remove(req_id)
+    self.uploading.set(false)
+    self.upload_error.set(comma_app::msg("collab_guest_files_error_too_large"))
+  }
+}
+
+///|
+/// Handles an SSE lifecycle or data event from the guest event stream.
+pub fn CollabGuestApp::on_sse_event(self : CollabGuestApp, stream_id : Int, event_name : String, data : String) -> Unit {
+  if stream_id != self.sse_id {
+    return
+  }
+  let session_token = match signals::untracked(fn() { self.screen.get() }) {
+    CollabGuestScreen::ScreenActive(tok) => tok
+    _ => return
+  }
+  if event_name == "open" {
+    self.sse_backoff = 0
+    return
+  }
+  if event_name == "revoked" {
+    self.handle_revoked()
+    return
+  }
+  if event_name == "resync" {
+    if self.sse_seen_resync || self.sse_needs_resync {
+      self.sse_needs_resync = false
+      self.load_workspace(session_token, true)
+    } else {
+      self.sse_seen_resync = true
+    }
+    return
+  }
+  if event_name == "task_updated" {
+    self.load_workspace(session_token, true)
+    return
+  }
+  // message / message_created / message_updated / delta
+  let v = match json::parse(data) {
+    Ok(j) => j
+    Err(_) => return
+  }
+  let payload = match cg_obj(v) {
+    Some(o) => o
+    None => return
+  }
+  let ptype = cg_str(payload, "type")
+  let pevent = cg_str(payload, "event")
+  if ptype == "revoked" || pevent == "revoked" {
+    self.handle_revoked()
+    return
+  }
+  if ptype == "task_updated" || ptype == "task_resync_required" {
+    self.load_workspace(session_token, true)
+    return
+  }
+  if ptype == "files_updated" {
+    let files_id = self.alloc_id()
+    self.reqs.set(files_id, GuestReqKind::ReqListFiles(session_token, true))
+    let files_url = collab_guest_api_url(self.api_base, "/task/files")
+    (self.host.fetch)(files_id, "GET", files_url, [("authorization", "Bearer " + session_token)], None)
+    return
+  }
+  if ptype == "delta" {
+    match cg_opt_str(payload, "delta") {
+      Some(delta) => {
+        let mid = cg_opt_str(payload, "message_id").unwrap_or("streaming-assistant")
+        match signals::untracked(fn() { self.screen.get() }) {
+          CollabGuestScreen::ScreenActive(_) => {
+            let msgs = signals::untracked(fn() { self.messages.get() })
+            let mut found : Option[CollabGuestMessage] = None
+            for m in msgs {
+              if m.id == mid {
+                found = Some(m)
+              }
+            }
+            let updated = match found {
+              Some(ex) => CollabGuestMessage::{ ..ex, text: ex.text + delta, streaming: true }
+              None => CollabGuestMessage::{
+                id: mid,
+                role: "assistant",
+                sender_name: None,
+                is_guest_sender: false,
+                is_self: false,
+                created_at: "",
+                text: delta,
+                mini_apps: [],
+                attachments: [],
+                reply_to_message_id: None,
+                thread_root_message_id: None,
+                streaming: true,
+              }
+            }
+            self.messages.set(merge_guest_messages(msgs, updated))
+          }
+          _ => ()
+        }
+        return
+      }
+      None => ()
+    }
+  }
+  let raw_msg = match payload.get("message") {
+    Some(m) => m
+    None => v
+  }
+  match cg_obj(raw_msg) {
+    Some(mo) =>
+      if mo.get("content").is_some() || mo.get("text").is_some() || mo.get("id").is_some() {
+        self.sse_seq = self.sse_seq + 1
+        let normalized = normalize_guest_message(raw_msg, "sse-" + self.sse_seq.to_string())
+        match signals::untracked(fn() { self.screen.get() }) {
+          CollabGuestScreen::ScreenActive(_) => {
+            let msgs = signals::untracked(fn() { self.messages.get() })
+            self.messages.set(merge_guest_messages(msgs, normalized))
+          }
+          _ => ()
+        }
+      }
+    None => ()
+  }
+}
+
+///|
+/// Handles SSE disconnection or HTTP error: 401 immediately revokes, otherwise schedules exponential backoff reconnect.
+pub fn CollabGuestApp::on_sse_error(self : CollabGuestApp, stream_id : Int, status~ : Int = 0) -> Unit {
+  if stream_id != self.sse_id {
+    return
+  }
+  self.sse_id = 0
+  if status == 401 {
+    self.handle_revoked()
+    return
+  }
+  match signals::untracked(fn() { self.screen.get() }) {
+    CollabGuestScreen::ScreenActive(_) => {
+      self.sse_needs_resync = true
+      let delay = collab_guest_sse_backoff_ms(self.sse_backoff)
+      self.sse_backoff = self.sse_backoff + 1
+      self.sse_reconnect_at = (self.host.now_ms)() + delay.to_int64()
+      (self.host.wake_after)(delay.to_double())
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Advances timers (OTP resend countdown and SSE reconnect backoff).
+pub fn CollabGuestApp::tick(self : CollabGuestApp, now : Int64) -> Unit {
+  let rem = signals::untracked(fn() { self.resend_seconds.get() })
+  if rem > 0 && self.resend_tick_at > 0L && now >= self.resend_tick_at {
+    let next = rem - 1
+    self.resend_seconds.set(next)
+    if next > 0 {
+      self.resend_tick_at = now + 1000L
+      (self.host.wake_after)(1000.0)
+    } else {
+      self.resend_tick_at = 0L
+    }
+  }
+  if self.sse_reconnect_at > 0L && now >= self.sse_reconnect_at {
+    self.sse_reconnect_at = 0L
+    match signals::untracked(fn() { self.screen.get() }) {
+      CollabGuestScreen::ScreenActive(tok) => self.open_sse(tok)
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Creates a browser-backed `CollabGuestApp` wired to the credential-free JS bridge (`window.__mbhost`).
+pub fn start_collab_guest_browser(api_base : String, invite_token : String, channel~ : String = "") -> CollabGuestApp {
+  let page_origin = ui::env("__origin")
+  let base = resolve_standalone_api_base(api_base, channel, page_origin)
+  let host = CollabGuestHost::{
+    fetch: fn(id : Int, method : String, url : String, headers : Array[(String, String)], body : Option[String]) {
+      let hs : Array[(String, json::Json)] = []
+      for h in headers {
+        hs.push((h.0, json::Json::Str(h.1)))
+      }
+      let fields : Array[(String, json::Json)] = [
+        ("id", json::Json::Int(id.to_int64())),
+        ("method", json::Json::Str(method)),
+        ("url", json::Json::Str(url)),
+        ("headers", json::Json::obj(hs)),
+      ]
+      match body {
+        Some(b) => fields.push(("body", json::Json::Str(b)))
+        None => ()
+      }
+      let _ = ui::env("__cg_fetch:" + comma_protocol::encode(json::Json::obj(fields)))
+    },
+    sse_open: fn(id : Int, url : String) {
+      let payload = comma_protocol::encode(json::Json::obj([
+        ("id", json::Json::Int(id.to_int64())),
+        ("url", json::Json::Str(url)),
+      ]))
+      let _ = ui::env("__cg_sse_open:" + payload)
+    },
+    sse_close: fn(id : Int) {
+      let _ = ui::env("__cg_sse_close:" + id.to_string())
+    },
+    pick_and_upload: fn(id : Int, url : String, token : String) {
+      let payload = comma_protocol::encode(json::Json::obj([
+        ("id", json::Json::Int(id.to_int64())),
+        ("url", json::Json::Str(url)),
+        ("token", json::Json::Str(token)),
+        ("maxBytes", json::Json::Int(max_guest_file_bytes)),
+      ]))
+      let _ = ui::env("__cg_upload:" + payload)
+    },
+    download: fn(url : String, name : String) {
+      let payload = comma_protocol::encode(json::Json::obj([
+        ("url", json::Json::Str(url)),
+        ("name", json::Json::Str(name)),
+      ]))
+      let _ = ui::env("__cg_download:" + payload)
+    },
+    storage_get: fn(k : String) { ui::env("__cg_storage_get:" + k) },
+    storage_set: fn(k : String, v : String) { let _ = ui::env("__cg_storage_set:" + k + "\n" + v) },
+    storage_del: fn(k : String) { let _ = ui::env("__cg_storage_del:" + k) },
+    navigate: fn(href : String) { let _ = ui::env("__cg_nav:" + href) },
+    set_title: fn(t : String) { let _ = ui::env("__set_title:" + t) },
+    now_ms: fn() { hostapi::wall_ms().to_int64() },
+    wake_after: fn(ms : Double) { ui::wake_after(ms) },
+  }
+  let app = CollabGuestApp::new(base, invite_token, host, page_origin~)
+  ui::on_message("collab_guest", fn(j : String, _b : Option[Bytes]) {
+    match json::parse(j) {
+      Ok(v) =>
+        match cg_obj(v) {
+          Some(o) => {
+            let kind = cg_str(o, "t")
+            let id = cg_int(o, "id").unwrap_or(0)
+            if kind == "http" {
+              let status = cg_int(o, "status").unwrap_or(0)
+              let body = cg_str(o, "body")
+              let err = cg_bool(o, "error")
+              app.on_http_response(id, status, body, network_error=err)
+            } else if kind == "upload_state" {
+              app.on_upload_state(id, cg_str(o, "state"))
+            } else if kind == "sse" {
+              app.on_sse_event(id, cg_str(o, "event"), cg_str(o, "data"))
+            } else if kind == "sse_error" {
+              app.on_sse_error(id, status=cg_int(o, "status").unwrap_or(0))
+            }
+          }
+          None => ()
+        }
+      Err(_) => ()
+    }
+  })
+  let _ = ui::on_before_frame(fn() {
+    app.tick(hostapi::wall_ms().to_int64())
+  })
+  app.bootstrap()
+  app
+}
+
+// --- Pure Pion UI (`comma_ui` + `comma_i18n`, zero DOM widgets) ---
+
+fn cg_member_display_name(m : CollabGuestMember) -> String {
+  match m.name {
+    Some(n) => if n.trim(" ").to_string() != "" { n.trim(" ").to_string() } else { comma_app::msg("collab_guest_member_placeholder_guest") }
+    None =>
+      if m.status == "invited" {
+        comma_app::msg("collab_guest_member_placeholder_invited")
+      } else {
+        comma_app::msg("collab_guest_member_placeholder_guest")
+      }
+  }
+}
+
+fn cg_member_tag(m : CollabGuestMember) -> String {
+  let named = match m.name {
+    Some(n) => n.trim(" ").to_string() != ""
+    None => false
+  }
+  if m.role == "host" {
+    comma_app::msg("people_member_host")
+  } else if m.is_self {
+    comma_app::msg("people_member_you_tag")
+  } else if m.status == "invited" {
+    if named { comma_app::msg("collab_guest_member_status_invited") } else { "" }
+  } else if m.is_guest && named {
+    comma_app::msg("people_member_guest_tag")
+  } else {
+    ""
+  }
+}
+
+fn cg_render_status(parent : view::View, app : CollabGuestApp, reason : CollabGuestStatusReason) -> Unit {
+  let (title_key, body_key) = match reason {
+    CollabGuestStatusReason::StatusExpired => ("collab_guest_expired_title", "collab_guest_expired_body")
+    CollabGuestStatusReason::StatusNotFound => ("collab_guest_not_found_title", "collab_guest_not_found_body")
+    CollabGuestStatusReason::StatusRevoked => ("collab_guest_revoked_title", "collab_guest_revoked_body")
+    CollabGuestStatusReason::StatusUnavailable => ("collab_guest_unavailable_title", "collab_guest_unavailable_body")
+  }
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+    let _ = s.box(fn(t : view::View) -> Unit {
+      let _ = t.words(view::Live::Is(comma_app::msg(title_key)), look=comma_ui::words_in(comma_tokens::type_scale_text_md, weight=comma_tokens::weight_semibold, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+    })
+    let _ = s.box(fn(b : view::View) -> Unit {
+      let _ = b.max_width(view::Live::Is(Some(comma_ui::tw(96.0))), within=true).words(view::Live::Is(comma_app::msg(body_key)), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+    })
+    if reason == CollabGuestStatusReason::StatusUnavailable {
+      let _ = comma_ui::button_node(s, fn() { comma_app::msg("collab_guest_retry") }, fn() { app.bootstrap() }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+    } else {
+      let _ = comma_ui::button_node(s, fn() { comma_app::msg("collab_guest_use_full_comma") }, fn() { (app.host.navigate)(full_comma_href) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+    }
+  })
+}
+
+fn cg_render_otp_gate(parent : view::View, app : CollabGuestApp, invite : CollabGuestInvite) -> Unit {
+  let email_hint = if invite.email_hint.trim(" ").to_string() != "" { invite.email_hint.trim(" ").to_string() } else { "***" }
+  let name_field = ui::Field::new(text=signals::untracked(fn() { app.display_name.get() }))
+  let code_field = ui::Field::new(text=signals::untracked(fn() { app.otp_code.get() }))
+  parent.reacts(fn() { app.otp_code.get() }, fn(v : String) {
+    if v == "" && code_field.text() != "" {
+      code_field.set("")
+    }
+  })
+  let _ = parent.box(fn(shell : view::View) -> Unit {
+    let _ = shell.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+    let _ = shell.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(comma_ui::tw(96.0)))).max_width(view::Live::Is(Some(comma_ui::tw(96.0))), within=true).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl)))
+      comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+      card.switch_by(fn() { app.otp_step.get() }, fn(v : view::View, step : String) -> Unit {
+        let _ = v.gap(view::Live::Is(comma_tokens::space_lg))
+        if step == "email" {
+          let _ = v.box(fn(h : view::View) -> Unit {
+            let _ = h.gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = h.box(fn(t : view::View) -> Unit {
+              let _ = t.words(view::Live::Is(comma_app::msg("collab_guest_invited_title", args=[("host", invite.host_name)])), look=comma_ui::words_in(comma_tokens::type_scale_text_xl, weight=comma_tokens::weight_semibold, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+            })
+            let _ = h.box(fn(sub : view::View) -> Unit {
+              let _ = sub.words(view::Live::Is(invite.title), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+            })
+          })
+          // Read-only masked email hint
+          let _ = v.box(fn(ef : view::View) -> Unit {
+            let _ = ef.gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = ef.box(fn(l : view::View) -> Unit {
+              let _ = l.words(view::Live::Is(comma_app::msg("collab_guest_otp_email_label")), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+            })
+            let _ = ef.box(fn(ro : view::View) -> Unit {
+              let _ = ro.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+              comma_ui::face(ro, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+              let _ = ro.words(view::Live::Is(email_hint), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+            })
+          })
+          // Optional display name
+          let _ = v.box(fn(nf : view::View) -> Unit {
+            let _ = nf.gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = nf.box(fn(l : view::View) -> Unit {
+              let _ = l.words(view::Live::Is(comma_app::msg("collab_guest_otp_name_label")), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+            })
+            let _ = comma_ui::input_node(
+              nf,
+              name_field,
+              placeholder=comma_app::msg("collab_guest_otp_name_placeholder"),
+              label=comma_app::msg("collab_guest_otp_name_label"),
+              max_length=80,
+              disabled=fn() { app.otp_submitting.get() },
+              edited=fn(s : String) { app.display_name.set(s) },
+              submitted=fn(_s : String) { app.request_otp() },
+            )
+          })
+          v.show(fn() { app.otp_error.get() != "" }, fn(err_v : view::View) -> Unit {
+            let _ = err_v.says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=app.otp_error.get())) }))
+            let _ = err_v.words(view::Live::By(fn() { app.otp_error.get() }), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_error_primary }))
+          })
+          let _ = comma_ui::button_node(
+            v,
+            fn() { if app.otp_submitting.get() { comma_app::msg("collab_guest_otp_sending") } else { comma_app::msg("collab_guest_otp_send_code") } },
+            fn() { app.request_otp() },
+            hierarchy=comma_ui::Hierarchy::Primary,
+            size=comma_ui::Size::Md,
+            full_width=true,
+            disabled=fn() { app.otp_submitting.get() },
+          )
+          let _ = comma_ui::button_node(
+            v,
+            fn() { comma_app::msg("collab_guest_use_full_comma") },
+            fn() { (app.host.navigate)(full_comma_href) },
+            hierarchy=comma_ui::Hierarchy::LinkGray,
+            size=comma_ui::Size::Sm,
+            full_width=true,
+          )
+        } else {
+          // Verification code step
+          let _ = v.box(fn(h : view::View) -> Unit {
+            let _ = h.gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = h.box(fn(t : view::View) -> Unit {
+              let _ = t.words(view::Live::Is(comma_app::msg("auth_check_email_title")), look=comma_ui::words_in(comma_tokens::type_scale_text_xl, weight=comma_tokens::weight_semibold, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+            })
+            let _ = h.box(fn(sub : view::View) -> Unit {
+              let _ = sub.words(view::Live::Is(comma_app::msg("auth_enter_code_sent_to", args=[("email", email_hint)])), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+            })
+          })
+          let _ = v.box(fn(cf : view::View) -> Unit {
+            let _ = cf.gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = cf.box(fn(l : view::View) -> Unit {
+              let _ = l.words(view::Live::Is(comma_app::msg("auth_verification_code_label")), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+            })
+            let _ = comma_ui::input_node(
+              cf,
+              code_field,
+              placeholder="000000",
+              label=comma_app::msg("auth_verification_code_label"),
+              max_length=6,
+              invalid=fn() { app.otp_error.get() != "" },
+              disabled=fn() { app.otp_submitting.get() },
+              edited=fn(s : String) {
+                app.otp_code.set(s)
+                if app.otp_error.get() != "" {
+                  app.otp_error.set("")
+                }
+                if s.trim(" ").to_string().length() == 6 {
+                  app.verify_otp(code_override=s)
+                }
+              },
+              submitted=fn(s : String) { app.verify_otp(code_override=s) },
+            )
+          })
+          v.show(fn() { app.otp_error.get() != "" }, fn(err_v : view::View) -> Unit {
+            let _ = err_v.says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=app.otp_error.get())) }))
+            let _ = err_v.words(view::Live::By(fn() { app.otp_error.get() }), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_error_primary }))
+          })
+          let _ = comma_ui::button_node(
+            v,
+            fn() { comma_app::msg("auth_continue_email") },
+            fn() { app.verify_otp() },
+            hierarchy=comma_ui::Hierarchy::Primary,
+            size=comma_ui::Size::Md,
+            full_width=true,
+            disabled=fn() { app.otp_submitting.get() || app.otp_code.get().trim(" ").to_string().length() < 6 },
+          )
+          let _ = v.box(fn(rs : view::View) -> Unit {
+            let _ = rs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+            let _ = rs.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl.words(view::Live::Is(comma_app::msg("auth_code_not_received")), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+            })
+            let _ = comma_ui::button_node(
+              rs,
+              fn() {
+                let s = app.resend_seconds.get()
+                if s > 0 {
+                  comma_app::msg("auth_resend_countdown", args=[("seconds", s.to_string())])
+                } else {
+                  comma_app::msg("auth_resend")
+                }
+              },
+              fn() { app.request_otp() },
+              hierarchy=comma_ui::Hierarchy::LinkGray,
+              size=comma_ui::Size::Sm,
+              disabled=fn() { app.otp_submitting.get() || app.resend_seconds.get() > 0 },
+            )
+          })
+        }
+      })
+    })
+  })
+}
+
+fn cg_render_details_sidebar(parent : view::View, app : CollabGuestApp) -> Unit {
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.fill().gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+    // Members section (reactive to task_data only)
+    let _ = col.box(fn(ms : view::View) -> Unit {
+      let _ = ms.gap(view::Live::Is(comma_tokens::space_md))
+      let _ = ms.box(fn(h : view::View) -> Unit {
+        let _ = h.words(view::Live::Is(comma_app::msg("people_members")), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, weight=comma_tokens::weight_semibold)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+      })
+      ms.switch_by(fn() { app.task_data.get() }, fn(mv : view::View, td_opt : Option[CollabGuestTaskData]) -> Unit {
+        let _ = mv.gap(view::Live::Is(comma_tokens::space_sm))
+        match td_opt {
+          None => ()
+          Some(td) => {
+            for member in td.task.members {
+              let display = cg_member_display_name(member)
+              let tag = cg_member_tag(member)
+              let is_self = member.is_self
+              let _ = mv.box(fn(row : view::View) -> Unit {
+                let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+                let _ = comma_ui::avatar_node(row, fn() { display }, size=comma_ui::AvatarSize::AvatarXs)
+                let _ = row.box(fn(nm : view::View) -> Unit {
+                  let _ = nm.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(display), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+                })
+                if tag != "" {
+                  let _ = row.box(fn(tg : view::View) -> Unit {
+                    let _ = tg.words(view::Live::Is(tag), look=comma_ui::words_in(comma_tokens::type_scale_text_xs)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                  })
+                }
+                if is_self {
+                  let _ = comma_ui::button_node(row, fn() { comma_app::msg("people_member_leave") }, fn() { app.leave_open.set(true) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+                }
+              })
+            }
+          }
+        }
+      })
+    })
+    // Files section (reactive to files only)
+    let _ = col.box(fn(fs : view::View) -> Unit {
+      let _ = fs.gap(view::Live::Is(comma_tokens::space_md))
+      let _ = fs.box(fn(h : view::View) -> Unit {
+        let _ = h.words(view::Live::Is(comma_app::msg("task_panel_files")), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, weight=comma_tokens::weight_semibold)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+      })
+      fs.switch_by(fn() { app.files.get() }, fn(fv : view::View, files : Array[CollabGuestFileEntry]) -> Unit {
+        let _ = fv.gap(view::Live::Is(comma_tokens::space_xs))
+        if files.length() == 0 {
+          let _ = fv.box(fn(em : view::View) -> Unit {
+            let _ = em.words(view::Live::Is(comma_app::msg("collab_guest_files_empty")), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+          })
+        } else {
+          for entry in files {
+            let name = cg_file_basename(entry.path)
+            let size_lbl = format_guest_file_size(entry.size)
+            let path = entry.path
+            let btn_label = if size_lbl != "" { name + " · " + size_lbl } else { name }
+            let _ = comma_ui::button_node(
+              fv,
+              fn() { btn_label },
+              fn() { app.download_file(path, name) },
+              hierarchy=comma_ui::Hierarchy::SecondaryGray,
+              size=comma_ui::Size::Xs,
+              full_width=true,
+            )
+          }
+        }
+      })
+    })
+  })
+}
+
+fn cg_render_workspace(parent : view::View, app : CollabGuestApp) -> Unit {
+  let draft_field = ui::Field::new(text=signals::untracked(fn() { app.draft.get() }))
+  parent.reacts(fn() { app.draft.get() }, fn(v : String) {
+    if v == "" && draft_field.text() != "" {
+      draft_field.set("")
+    }
+  })
+  let initial_status = match signals::untracked(fn() { app.task_data.get() }) {
+    Some(td) => td.task.status
+    None => ""
+  }
+  let placeholder = if initial_status == "cancelled" {
+    comma_app::msg("people_composer_cancelled_member")
+  } else if initial_status == "completed" {
+    comma_app::msg("people_composer_done_member")
+  } else {
+    comma_app::msg("people_composer_together")
+  }
+  let _ = parent.box(fn(ws : view::View) -> Unit {
+    let _ = ws.fill()
+    // Workspace sub-header (reactive to task_data only)
+    let _ = ws.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+      let _ = hdr.box(fn(ti : view::View) -> Unit {
+        let _ = ti.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+        let _ = ti.box(fn(t : view::View) -> Unit {
+          let _ = t.words(view::Live::By(fn() {
+            match app.task_data.get() {
+              Some(td) => td.task.title
+              None => ""
+            }
+          }), look=comma_ui::words_in(comma_tokens::type_scale_text_md, weight=comma_tokens::weight_semibold)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+        })
+        let _ = comma_ui::badge_node(ti, fn() { comma_app::msg("people_member_guest_tag") }, tone=comma_ui::Tone::Gray, size=comma_ui::BadgeSize::BadgeSm)
+        let _ = ti.box(fn(hs : view::View) -> Unit {
+          let _ = hs.words(view::Live::By(fn() {
+            match app.task_data.get() {
+              Some(td) => "· " + comma_app::msg("collab_guest_hosted_by", args=[("host", td.task.host_name)])
+              None => ""
+            }
+          }), look=comma_ui::words_in(comma_tokens::type_scale_text_xs)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+        })
+      })
+      let _ = comma_ui::button_node(hdr, fn() { comma_app::msg("people_member_leave") }, fn() { app.leave_open.set(true) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+    })
+    // Main body: thread + right sidebar
+    let _ = ws.box(fn(body : view::View) -> Unit {
+      let _ = body.row(view::Live::Is(true)).fill()
+      // Thread + composer column
+      let _ = body.box(fn(main_col : view::View) -> Unit {
+        let _ = main_col.fill()
+        // Scrollable message list (ONLY this inner switch_by reacts to app.messages; composer never rebuilds!)
+        let _ = ui::scroll_box(main_col, fn(list : view::View) -> Unit {
+          let _ = list.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
+          list.switch_by(fn() { app.messages.get() }, fn(mv : view::View, msgs : Array[CollabGuestMessage]) -> Unit {
+            let _ = mv.gap(view::Live::Is(comma_tokens::space_md))
+            let (gid, cid) = match signals::untracked(fn() { app.task_data.get() }) {
+              Some(td) => (td.task.group_id, td.task.conversation_id)
+              None => ("", "")
+            }
+            let visible_msgs : Array[CollabGuestMessage] = []
+            for m in msgs {
+              if m.role != "system" {
+                visible_msgs.push(m)
+              }
+            }
+            if visible_msgs.length() == 0 {
+              let _ = mv.box(fn(em : view::View) -> Unit {
+                let _ = em.words(view::Live::Is(comma_app::msg("collab_guest_messages_empty")), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+              })
+            } else {
+              for m in visible_msgs {
+                let is_self = m.is_self
+                let is_asst = m.role == "assistant"
+                let sender = if is_asst {
+                  "Comma"
+                } else if is_self {
+                  comma_app::msg("people_member_you_tag")
+                } else {
+                  m.sender_name.unwrap_or(comma_app::msg("collab_guest_member_placeholder_guest"))
+                }
+                let _ = mv.box(fn(row : view::View) -> Unit {
+                  let _ = row.lines_up(view::Live::Is(Some(if is_self { view::Along::End } else { view::Along::Start }))).gap(view::Live::Is(comma_tokens::space_xs))
+                  let _ = row.box(fn(meta : view::View) -> Unit {
+                    let _ = meta.words(view::Live::Is(sender), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, weight=comma_tokens::weight_medium)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                  })
+                  let _ = row.box(fn(bubble : view::View) -> Unit {
+                    let _ = bubble.max_width(view::Live::Is(Some(comma_ui::tw(150.0))), within=true).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+                    comma_ui::face(
+                      bubble,
+                      fn() { comma_tokens::radius_xl },
+                      fn() { let c = comma_ui::colors(); if is_self { c.bg_secondary } else { c.bg_primary } },
+                      edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) },
+                    )
+                    if m.text != "" {
+                      let _ = bubble.box(fn(tx : view::View) -> Unit {
+                        let _ = tx.words(view::Live::Is(m.text), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+                      })
+                    }
+                    for ma in m.mini_apps {
+                      let href = "/#/collaborations/" + comma_protocol::enc(gid) + "/" + comma_protocol::enc(cid) + "/apps/" + comma_protocol::enc(ma.app_id)
+                      let _ = comma_ui::button_node(bubble, fn() { ma.name }, fn() { (app.host.navigate)(href) }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Xs)
+                    }
+                    for att in m.attachments {
+                      let fname = att.file_name
+                      match att.path {
+                        Some(p) => {
+                          let _ = comma_ui::button_node(bubble, fn() { fname }, fn() { app.download_file(p, fname) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                        }
+                        None => {
+                          let _ = bubble.box(fn(a : view::View) -> Unit {
+                            let _ = a.words(view::Live::Is(fname), look=comma_ui::words_in(comma_tokens::type_scale_text_xs)).ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+                          })
+                        }
+                      }
+                    }
+                  })
+                })
+              }
+            }
+          })
+        })
+        // Composer zone (never torn down on SSE deltas or file refreshes!)
+        let _ = main_col.box(fn(comp : view::View) -> Unit {
+          let _ = comp.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_lg)))
+          comp.show(fn() { app.send_error.get() != "" }, fn(e : view::View) -> Unit {
+            let _ = e.says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=app.send_error.get())) }))
+            let _ = e.words(view::Live::By(fn() { app.send_error.get() }), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_error_primary }))
+          })
+          comp.show(fn() { app.upload_error.get() != "" }, fn(e : view::View) -> Unit {
+            let _ = e.says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=app.upload_error.get())) }))
+            let _ = e.words(view::Live::By(fn() { app.upload_error.get() }), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_error_primary }))
+          })
+          comp.show(fn() { app.uploading.get() }, fn(u : view::View) -> Unit {
+            let _ = u.words(view::Live::Is(comma_app::msg("collab_guest_files_uploading")), look=comma_ui::words_in(comma_tokens::type_scale_text_xs)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+          })
+          let _ = comp.box(fn(bar : view::View) -> Unit {
+            let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+            let _ = comma_ui::button_node(
+              bar,
+              fn() { comma_app::msg("collab_guest_composer_attach") },
+              fn() { app.trigger_upload() },
+              hierarchy=comma_ui::Hierarchy::SecondaryGray,
+              size=comma_ui::Size::Sm,
+              disabled=fn() { app.uploading.get() },
+            )
+            let _ = bar.box(fn(inp : view::View) -> Unit {
+              let _ = inp.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              let _ = comma_ui::input_node(
+                inp,
+                draft_field,
+                placeholder=placeholder,
+                label=placeholder,
+                disabled=fn() { app.sending.get() },
+                edited=fn(s : String) { app.draft.set(s) },
+                submitted=fn(_s : String) { app.send_message() },
+              )
+            })
+            let _ = comma_ui::button_node(
+              bar,
+              fn() { comma_app::msg("chat_send_message") },
+              fn() { app.send_message() },
+              hierarchy=comma_ui::Hierarchy::Primary,
+              size=comma_ui::Size::Sm,
+              disabled=fn() { app.sending.get() || app.draft.get().trim(" ").to_string() == "" },
+            )
+          })
+        })
+      })
+      // Right details sidebar (Members + Files)
+      let _ = body.box(fn(side : view::View) -> Unit {
+        let _ = side.width(view::Live::Is(Some(comma_ui::tw(64.0)))).shrink(view::Live::Is(0.0)).min_height(view::Live::Is(Some(0.0)))
+        comma_ui::face(side, fn() { 0.0 }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+        let _ = ui::scroll_box(side, fn(sv : view::View) -> Unit {
+          cg_render_details_sidebar(sv, app)
+        })
+      })
+    })
+  })
+}
+
+///|
+/// Renders the standalone `/c/<token>` external guest collaboration app into `root`.
+pub fn render_collab_guest(root : view::View, app : CollabGuestApp) -> Unit {
+  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+  root.switch_by(fn() { app.screen.get() }, fn(v : view::View, sc : CollabGuestScreen) -> Unit {
+    let _ = v.fill()
+    match sc {
+      CollabGuestScreen::ScreenOtp(invite) => cg_render_otp_gate(v, app, invite)
+      _ => {
+        let _ = v.box(fn(shell : view::View) -> Unit {
+          let _ = shell.fill().padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, comma_tokens::space_md)))
+          // Persistent top bar
+          let _ = shell.box(fn(top : view::View) -> Unit {
+            let _ = top.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_ui::tw(10.0)))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+            let _ = top.box(fn(brand : view::View) -> Unit {
+              let _ = brand.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+              let _ = comma_ui::button_node(brand, fn() { "Comma" }, fn() { (app.host.navigate)(full_comma_href) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+            })
+            match sc {
+              CollabGuestScreen::ScreenActive(_) => {
+                let _ = comma_ui::button_node(top, fn() { comma_app::msg("collab_guest_use_full_comma") }, fn() { (app.host.navigate)(full_comma_href) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+              }
+              _ => ()
+            }
+          })
+          // Rounded main content surface
+          let _ = shell.box(fn(main_box : view::View) -> Unit {
+            let _ = main_box.fill()
+            comma_ui::face(main_box, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+            match sc {
+              CollabGuestScreen::ScreenLoading => {
+                let _ = main_box.box(fn(ld : view::View) -> Unit {
+                  let _ = ld.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                  let _ = ld.words(view::Live::Is(comma_app::msg("collab_guest_loading")), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+                })
+              }
+              CollabGuestScreen::ScreenStatus(reason) => cg_render_status(main_box, app, reason)
+              CollabGuestScreen::ScreenActive(_) => cg_render_workspace(main_box, app)
+              CollabGuestScreen::ScreenOtp(_) => ()
+            }
+          })
+        })
+      }
+    }
+  })
+  // Leave confirmation modal overlay
+  root.show(fn() { app.leave_open.get() }, fn(ov : view::View) -> Unit {
+    let _ = ov.over(view::Live::Is(true)).fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::Is(0x66000000L))
+    let _ = ov.box(fn(dlg : view::View) -> Unit {
+      let _ = dlg.width(view::Live::Is(Some(comma_ui::tw(96.0)))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+      comma_ui::face(dlg, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+      let _ = dlg.box(fn(t : view::View) -> Unit {
+        let _ = t.words(view::Live::Is(comma_app::msg("collab_guest_leave_confirm_title")), look=comma_ui::words_in(comma_tokens::type_scale_text_md, weight=comma_tokens::weight_semibold, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+      })
+      let _ = dlg.box(fn(b : view::View) -> Unit {
+        let _ = b.words(view::Live::Is(comma_app::msg("collab_guest_leave_confirm_body")), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+      })
+      let _ = dlg.box(fn(acts : view::View) -> Unit {
+        let _ = acts.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_sm))
+        let _ = comma_ui::button_node(acts, fn() { comma_app::msg("collab_guest_cancel") }, fn() { if !app.leaving.get() { app.leave_open.set(false) } }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+        let _ = comma_ui::button_node(acts, fn() { comma_app::msg("collab_guest_leave_confirm_action") }, fn() { app.confirm_leave() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { app.leaving.get() })
+      })
+    })
+  })
+}

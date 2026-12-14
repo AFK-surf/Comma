@@ -1,0 +1,82 @@
+// The composer's `@` menu's Drive (useDriveCatalogMentions.ts, D-03): this computer's node's files found with the
+// hosted Drive's where the workspace uses the node, each said where it is (`Space / folder / folder`), a page of 50 at
+// a time (`BROWSE_PAGE`), the next page on asking while more match, the first again for other words.
+
+import "comma_app_state"
+
+fn dmp_files(b : Bridge) -> Array[comma_app_state::MentionRow] {
+  let out : Array[comma_app_state::MentionRow] = []
+  for r in b.model.more.mentions.get() {
+    if r.kind == comma_app_state::MentionKind::MentionFile {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn dmp_node(b : Bridge, n : Int) -> Unit {
+  let files : Array[comma_app_state::DriveFile] = []
+  for i in 0..<n {
+    files.push(comma_app_state::DriveFile::{ id: "synch:s-mac:n-\{i}.txt", space: "s-mac", path: if i % 2 == 0 { ["docs", "q4"] } else { [] }, name: "n-\{i}.txt", folder: false, size: 3L, modified_ms: 0L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" })
+  }
+  files.push(comma_app_state::DriveFile::{ id: "synch:s-mac:docs", space: "s-mac", path: [], name: "docs", folder: true, size: 0L, modified_ms: 0L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" })
+  b.model.local_drive_said.v = Some((comma_app_state::drive_local_off(), [comma_app_state::DriveSpace::{ id: "s-mac", name: "Lin's Mac", remote: false, synced: true, writable: true }], files))
+  b.model.workspace_local_drive.set(true)
+}
+
+fn dmp_more(b : Bridge, c : comma_app_state::MoreCmd) -> Unit {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
+  b.sync()
+}
+
+test "D-03 `@` Drive: the node's files with the hosted Drive's, a page of 50, the next on asking, said where each is" {
+  let b = ddf_signed_in()
+  dmp_node(b, 120)
+  dmp_more(b, comma_app_state::MoreCmd::Mentions("home", ""))
+  let first = dmp_files(b)
+  debug_assert(first.length() == 50 && b.model.more.mention_drive_more.get(), "a page of 50, more to come: \{first.length()}")
+  dmp_more(b, comma_app_state::MoreCmd::MoreMentionDrive)
+  debug_assert(dmp_files(b).length() == 100 && b.model.more.mention_drive_more.get(), "the next page: \{dmp_files(b).length()}")
+  dmp_more(b, comma_app_state::MoreCmd::MoreMentionDrive)
+  let all = dmp_files(b)
+  debug_assert(all.length() == 123 && !b.model.more.mention_drive_more.get(), "all of them (120 of the node, 3 hosted), no more: \{all.length()}")
+  let mut node_nested = ""
+  let mut hosted = 0
+  for r in all {
+    if r.id == "synch:s-mac:n-0.txt" {
+      node_nested = r.detail
+    }
+    if r.label == "a.png" || r.label == "notes.png" {
+      hosted += 1
+    }
+    debug_assert(r.label != "docs", "a folder is not listed")
+  }
+  debug_assert(node_nested == "Lin's Mac / docs / q4" && hosted == 2, "where each is: \{node_nested}; the hosted ones too")
+  dmp_more(b, comma_app_state::MoreCmd::MoreMentionDrive)
+  debug_assert(dmp_files(b).length() == 123, "nothing more to ask for")
+}
+
+test "D-03 `@` Drive: words narrow the node's files (a name that starts with them first), back to the first page" {
+  let b = ddf_signed_in()
+  dmp_node(b, 120)
+  dmp_more(b, comma_app_state::MoreCmd::Mentions("home", ""))
+  dmp_more(b, comma_app_state::MoreCmd::MoreMentionDrive)
+  dmp_more(b, comma_app_state::MoreCmd::Mentions("home", "n-11"))
+  let found = dmp_files(b)
+  debug_assert(found.length() == 11 && !b.model.more.mention_drive_more.get(), "n-11 and n-110…n-119: \{found.length()}")
+  debug_assert(found[0].label == "n-11.txt", "in the node's order among equals: \{found[0].label}")
+  dmp_more(b, comma_app_state::MoreCmd::Mentions("home", "q4"))
+  let by_folder = dmp_files(b)
+  debug_assert(by_folder.length() == 50 && b.model.more.mention_drive_more.get(), "a folder's words find its files, a page at a time: \{by_folder.length()}")
+  // (no node said: none of its files)
+  b.model.local_drive_said.v = None
+  dmp_more(b, comma_app_state::MoreCmd::Mentions("home", ""))
+  debug_assert(dmp_files(b).length() == 3, "the hosted Drive's alone: \{dmp_files(b).length()}")
+  // (a workspace that may not use this computer's Drive lists none of the node's, its listing kept or not)
+  dmp_node(b, 4)
+  b.model.workspace_local_drive.set(false)
+  debug_assert(b.mention_drive_rows("", 50).0.length() == 3, "the grant withheld: the hosted Drive's alone")
+  b.wire.drive_pages = 3
+  b.wire.forget()
+  debug_assert(b.wire.drive_pages == 1 && !b.wire.drive_more, "forgotten with the account or workspace")
+}

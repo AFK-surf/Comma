@@ -7,6 +7,7 @@
 // person's own or a guest's workspace gone is replaced at once, as before. Kept on the device with the account.
 
 import "comma_protocol"
+import "comma_workspace"
 import "json"
 
 ///|
@@ -75,7 +76,7 @@ pub fn Core::workspace_org_status(self : Core, id : String) -> Option[String] {
 
 // `autoRecoverWorkspace`: a person's own (also with no kind) and a guest's.
 fn recovers(kind : String) -> Bool {
-  kind == "" || kind == "standard" || kind == "guest"
+  comma_workspace::workspace_grants(kind).auto_recover_workspace
 }
 
 ///|

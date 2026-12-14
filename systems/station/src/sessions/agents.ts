@@ -93,7 +93,7 @@ export type AgentsParts = {
   /// say of an enrolled one) until the function it gives is called.
   joined(): () => void;
   /// GET /overview as `viewer` sees it (scoped to `host` when called over a desktop computer's device-mesh).
-  overview(viewer: Viewer, lang: Lang, host?: string | null): Promise<unknown>;
+  overview(viewer: Viewer, lang: Lang, host?: string | null, runnableProfiles?: boolean): Promise<unknown>;
 };
 
 export class Agents extends Context.Service<Agents, AgentsParts>()("comma-station/Agents") {}
@@ -360,8 +360,8 @@ export const AgentsLive = (control: Control, managed: boolean) =>
         teams: (viewer: Viewer) => slack.overview(viewer.email).slackTeams,
         apps: (viewer: Viewer) => slack.overview(viewer.email).slackApps,
       };
-      const view = (viewer: Viewer, lang: Lang, host: string | null = null) =>
-        overview({ store, hub, cloud, config: () => config.raw(), accounts, updates, slack: slackView }, viewer, lang, host);
+      const view = (viewer: Viewer, lang: Lang, host: string | null = null, runnableProfiles = false) =>
+        overview({ store, hub, cloud, config: () => config.raw(), accounts, updates, slack: slackView }, viewer, lang, host, runnableProfiles);
 
       // The readers say what runs, and which chats clients made: the hub's.
       readers.processes = () => hub.processes();

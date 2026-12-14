@@ -1,0 +1,441 @@
+// Standalone HTML file preview (`HtmlFilePreview.tsx`, `chat-contract/html-preview/runtime.ts`):
+// renders `.html`/`.htm` (or `text/html`) files in the host's offline sandboxed web view (`WebSlot::HtmlPreviewSlot`)
+// up to `html_preview_max_bytes` (10 MiB), shows a quiet offline notice when the HTML references external scripts,
+// stylesheets or CSS `@import` rules that the sandbox blocks, and falls back to syntax-highlighted HTML source when
+// the host has no web view available.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+///|
+/// Largest HTML file rendered inline in the preview pane (10 MiB, `htmlPreviewMaxBytes`).
+pub let html_preview_max_bytes : Int = comma_app_state::html_preview_max_bytes
+
+///|
+/// Whether a file with `name` and declared `mime` should preview as standalone HTML (`FilePreviewContent.tsx`).
+pub fn is_html_preview(name : String, mime : String) -> Bool {
+  comma_app_state::is_html_preview(name, mime)
+}
+
+fn html_is_space(c : Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0C
+}
+
+fn html_is_name_char(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2D || c == 0x5F || c == 0x3A
+}
+
+fn html_lower_unit(c : Int) -> Int {
+  if c >= 0x41 && c <= 0x5A { c + 32 } else { c }
+}
+
+// Zero-allocation ASCII case-insensitive prefix match against an already-lowercase `prefix_lower`.
+fn starts_with_ascii_ci(s : String, at : Int, limit : Int, prefix_lower : String) -> Bool {
+  let m = prefix_lower.length()
+  if at + m > limit {
+    return false
+  }
+  let mut k = 0
+  while k < m {
+    if html_lower_unit(s.code_unit_at(at + k)) != prefix_lower.code_unit_at(k) {
+      return false
+    }
+    k += 1
+  }
+  true
+}
+
+// Single-pass zero-allocation ASCII case-insensitive substring search in `s[from..limit)` for lowercase `needle_lower`.
+fn find_ascii_ci(s : String, from : Int, limit : Int, needle_lower : String) -> Int {
+  let m = needle_lower.length()
+  if m == 0 {
+    return from
+  }
+  if from + m > limit {
+    return -1
+  }
+  let first = needle_lower.code_unit_at(0)
+  let last = limit - m
+  let mut i = from
+  while i <= last {
+    if html_lower_unit(s.code_unit_at(i)) == first {
+      let mut k = 1
+      while k < m && html_lower_unit(s.code_unit_at(i + k)) == needle_lower.code_unit_at(k) {
+        k += 1
+      }
+      if k == m {
+        return i
+      }
+    }
+    i += 1
+  }
+  -1
+}
+
+// Single-pass zero-allocation byte search for a single ASCII code unit `target` in `s[from..limit)`.
+fn find_unit(s : String, from : Int, limit : Int, target : Int) -> Int {
+  let mut i = from
+  while i < limit {
+    if s.code_unit_at(i) == target {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+fn is_offline_uri(value : String) -> Bool {
+  let t = ascii_lower(value.trim().to_string())
+  t == "" || t.starts_with("data:") || t.starts_with("blob:")
+}
+
+fn rel_has_stylesheet(rel : String) -> Bool {
+  let n = rel.length()
+  let mut i = 0
+  while i < n {
+    while i < n && html_is_space(rel.code_unit_at(i)) {
+      i += 1
+    }
+    let start = i
+    while i < n && !html_is_space(rel.code_unit_at(i)) {
+      i += 1
+    }
+    if i - start == 10 && starts_with_ascii_ci(rel, start, i, "stylesheet") {
+      return true
+    }
+  }
+  false
+}
+
+fn style_has_external_import(s : String, start : Int, limit : Int) -> Bool {
+  let mut at = start
+  while at < limit {
+    let found = find_ascii_ci(s, at, limit, "@import")
+    if found < 0 {
+      return false
+    }
+    let mut i = found + 7
+    while i < limit && html_is_space(s.code_unit_at(i)) {
+      i += 1
+    }
+    if starts_with_ascii_ci(s, i, limit, "url(") {
+      i += 4
+      while i < limit && html_is_space(s.code_unit_at(i)) {
+        i += 1
+      }
+    }
+    if i < limit && (s.code_unit_at(i) == 0x22 || s.code_unit_at(i) == 0x27) {
+      i += 1
+    }
+    while i < limit && html_is_space(s.code_unit_at(i)) {
+      i += 1
+    }
+    if starts_with_ascii_ci(s, i, limit, "http:") || starts_with_ascii_ci(s, i, limit, "https:") || starts_with_ascii_ci(s, i, limit, "//") || starts_with_ascii_ci(s, i, limit, "./") || starts_with_ascii_ci(s, i, limit, "../") || starts_with_ascii_ci(s, i, limit, "/") {
+      return true
+    }
+    at = i + 1
+  }
+  false
+}
+
+// Where an opening tag whose name ends at `at` ends: just past its `>` (or `n` at EOF), a `>` inside a quoted attribute
+// value (`<div data-x="<script src='…'>">`) not ending it. Zero allocation, linear.
+fn skip_tag_end(s : String, at : Int, n : Int) -> Int {
+  let mut i = at
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c == 0x3E {
+      return i + 1
+    }
+    if c == 0x3D {
+      i += 1
+      while i < n && html_is_space(s.code_unit_at(i)) {
+        i += 1
+      }
+      if i < n && (s.code_unit_at(i) == 0x22 || s.code_unit_at(i) == 0x27) {
+        let q = s.code_unit_at(i)
+        let close = find_unit(s, i + 1, n, q)
+        if close < 0 {
+          return n
+        }
+        i = close + 1
+      }
+      continue
+    }
+    i += 1
+  }
+  n
+}
+
+// Just past the `>` of the closing tag `close_lower` (`</textarea`, …) from `from`, or `n` when it never closes: what is
+// between is text (raw or escapable raw text), never tags.
+fn skip_raw_text(s : String, from : Int, n : Int, close_lower : String) -> Int {
+  let close = find_ascii_ci(s, from, n, close_lower)
+  if close < 0 {
+    return n
+  }
+  let gt = find_unit(s, close + close_lower.length(), n, 0x3E)
+  if gt < 0 { n } else { gt + 1 }
+}
+
+// Parse attributes of an HTML opening tag starting after the tag name; returns `(attrs, end_index)` where `end_index`
+// points just past `>` (or `n` at EOF).
+fn parse_tag_attrs(s : String, start : Int) -> (Array[(String, String)], Int) {
+  let attrs : Array[(String, String)] = []
+  let n = s.length()
+  let mut i = start
+  while i < n {
+    while i < n && html_is_space(s.code_unit_at(i)) {
+      i += 1
+    }
+    if i >= n {
+      break
+    }
+    let c = s.code_unit_at(i)
+    if c == 0x3E {
+      return (attrs, i + 1)
+    }
+    if c == 0x2F {
+      i += 1
+      continue
+    }
+    let name_start = i
+    while i < n && !html_is_space(s.code_unit_at(i)) && s.code_unit_at(i) != 0x3D && s.code_unit_at(i) != 0x3E && s.code_unit_at(i) != 0x2F {
+      i += 1
+    }
+    if i == name_start {
+      i += 1
+      continue
+    }
+    let attr_name = ascii_lower(s.slice(name_start, i))
+    while i < n && html_is_space(s.code_unit_at(i)) {
+      i += 1
+    }
+    let mut attr_val = ""
+    if i < n && s.code_unit_at(i) == 0x3D {
+      i += 1
+      while i < n && html_is_space(s.code_unit_at(i)) {
+        i += 1
+      }
+      if i < n {
+        let q = s.code_unit_at(i)
+        if q == 0x22 || q == 0x27 {
+          i += 1
+          let v_start = i
+          while i < n && s.code_unit_at(i) != q {
+            i += 1
+          }
+          attr_val = s.slice(v_start, i)
+          if i < n {
+            i += 1
+          }
+        } else {
+          let v_start = i
+          while i < n && !html_is_space(s.code_unit_at(i)) && s.code_unit_at(i) != 0x3E {
+            i += 1
+          }
+          attr_val = s.slice(v_start, i)
+        }
+      }
+    }
+    attrs.push((attr_name, attr_val))
+  }
+  (attrs, n)
+}
+
+///|
+/// Inertly inspects HTML bytes in a single linear O(N) pass to detect external `<script src>`,
+/// `<link rel="stylesheet" href>`, or `<style>` CSS `@import` rules that the offline sandbox blocks
+/// (`HtmlFilePreview.tsx` `detectBlockedExternalResources`), without executing or mutating the document.
+pub fn detect_blocked_external_resources(bytes : Bytes) -> Bool {
+  let s = bytes.to_string()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let lt = find_unit(s, i, n, 0x3C)
+    if lt < 0 {
+      return false
+    }
+    i = lt
+    // Skip HTML comments (`<!-- ... -->`).
+    if starts_with_ascii_ci(s, i, n, "<!--") {
+      let end = find_ascii_ci(s, i + 4, n, "-->")
+      if end < 0 {
+        return false
+      }
+      i = end + 3
+      continue
+    }
+    let tag_start = i + 1
+    if tag_start >= n || !html_is_name_char(s.code_unit_at(tag_start)) {
+      i += 1
+      continue
+    }
+    let mut j = tag_start
+    while j < n && html_is_name_char(s.code_unit_at(j)) {
+      j += 1
+    }
+    let tag_len = j - tag_start
+    if tag_len == 6 && starts_with_ascii_ci(s, tag_start, j, "script") {
+      let (attrs, next_i) = parse_tag_attrs(s, j)
+      for a in attrs {
+        if a.0 == "src" && !is_offline_uri(a.1) {
+          return true
+        }
+      }
+      // Advance past `</script>` in linear time so strings inside inline JS are not misparsed as tags.
+      let close = find_ascii_ci(s, next_i, n, "</script")
+      if close < 0 {
+        return false
+      }
+      let gt = find_unit(s, close + 8, n, 0x3E)
+      i = if gt < 0 { n } else { gt + 1 }
+    } else if tag_len == 4 && starts_with_ascii_ci(s, tag_start, j, "link") {
+      let (attrs, next_i) = parse_tag_attrs(s, j)
+      let mut is_sheet = false
+      let mut href = ""
+      for a in attrs {
+        if a.0 == "rel" && rel_has_stylesheet(a.1) {
+          is_sheet = true
+        } else if a.0 == "href" {
+          href = a.1
+        }
+      }
+      if is_sheet && !is_offline_uri(href) {
+        return true
+      }
+      i = next_i
+    } else if tag_len == 5 && starts_with_ascii_ci(s, tag_start, j, "style") {
+      let (_, next_i) = parse_tag_attrs(s, j)
+      let close = find_ascii_ci(s, next_i, n, "</style")
+      let body_end = if close < 0 { n } else { close }
+      if style_has_external_import(s, next_i, body_end) {
+        return true
+      }
+      if close < 0 {
+        return false
+      }
+      let gt = find_unit(s, close + 7, n, 0x3E)
+      i = if gt < 0 { n } else { gt + 1 }
+    } else if (tag_len == 8 && starts_with_ascii_ci(s, tag_start, j, "textarea")) || (tag_len == 5 && starts_with_ascii_ci(s, tag_start, j, "title")) {
+      // (RCDATA: its words are text, never tags)
+      let close = if tag_len == 8 { "</textarea" } else { "</title" }
+      i = skip_raw_text(s, skip_tag_end(s, j, n), n, close)
+    } else {
+      // (any other tag: past its attributes, quoted values and all)
+      i = skip_tag_end(s, j, n)
+    }
+  }
+  false
+}
+
+///|
+/// The highlighted source a host without a web view shows: the file's first `text_preview_max` bytes, a character cut
+/// in two left out, and whether it was cut short.
+pub fn html_source_head(bytes : Bytes) -> (String, Bool) {
+  let cut = bytes.length() > text_preview_max
+  ((if cut { utf8_head(bytes, text_preview_max) } else { bytes }).to_string(), cut)
+}
+
+///|
+/// Renders the size-limit message when an HTML file exceeds `html_preview_max_bytes` (10 MiB).
+pub fn html_preview_too_large_node(parent : view::View, fill~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    if fill {
+      let _ = w.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    } else {
+      let _ = w.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl)))
+    }
+    let _ = w.gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::Group, label="file-preview-html-too-large"))))
+    let _ = comma_ui::icon_node(w, ic("FileTextIcon"), comma_tokens::space_4xl, fn() { comma_ui::colors().fg_quaternary })
+    let _ = words_node(w, fn() { msg("file_preview_too_large") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+  })
+}
+
+///|
+/// Renders an HTML file in `parent`: offline sandboxed web view via `WebSlot::HtmlPreviewSlot` (with the external
+/// resource notice banner when blocked references are detected), a size-limit message past `html_preview_max_bytes`,
+/// or syntax-highlighted HTML source when the host mounts no web view.
+pub fn html_preview_panel(
+  parent : view::View,
+  id : String,
+  name : String,
+  bytes : Bytes,
+  fill~ : Bool = false,
+  fill_height? : () -> Double,
+) -> Unit {
+  if bytes.length() > html_preview_max_bytes {
+    html_preview_too_large_node(parent, fill~)
+    return
+  }
+  let blocked = detect_blocked_external_resources(bytes)
+  let mounted_ok = [false]
+  let _ = parent.box(fn(wrap : view::View) -> Unit {
+    if fill {
+      let _ = wrap.fill()
+    }
+    let notice = wrap.box(fn(n : view::View) -> Unit {
+      let _ = n
+      .laid_nowhere(view::Live::Is(true))
+      .shrink(view::Live::Is(0.0))
+      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm)))
+      .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      .says(view::Live::Is(Some(view::said(view::Role::Status, label="file-preview-html-offline-notice"))))
+      let _ = words_node(n, fn() { msg("file_preview_html_external_blocked") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      let _ = n.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+      })
+    })
+    let frame = wrap.box(fn(slot : view::View) -> Unit {
+      let _ = slot.fill().fills_across(view::Live::Is(true))
+      if try_web_slot(slot, WebSlot::HtmlPreviewSlot(id, bytes)) {
+        mounted_ok[0] = true
+        let _ = slot
+        .ground(view::Live::Is(comma_tokens::palette_base_white))
+        .says(view::Live::Is(Some(view::said(view::Role::Group, label="file-preview-html:" + id))))
+      }
+    })
+    if mounted_ok[0] {
+      // (the web view is as tall as the room given; the highlighted source below grows with its lines instead, so it
+      // never runs over what follows it)
+      if !fill {
+        match fill_height {
+          Some(h) => {
+            let _ = wrap.height(view::Live::By(fn() { Some(h()) })).shrink(view::Live::Is(0.0))
+          }
+          None => ()
+        }
+      }
+      if blocked {
+        let _ = notice.laid_nowhere(view::Live::Is(false))
+      }
+    } else {
+      // No native web view mounted: hide the empty frame slot and fall back to syntax-highlighted HTML source.
+      let _ = frame.laid_nowhere(view::Live::Is(true))
+      // (its first `text_preview_max` bytes, a character cut in two left out, said cut short under it)
+      let (text, cut) = html_source_head(bytes)
+      let said_cut = fn(at : view::View) {
+        if cut {
+          let _ = words_node(at, fn() { msg("file_preview_text_truncated") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        }
+      }
+      if fill {
+        let _ = comma_ui::scroll_area_node(wrap, fn(s : view::View) {
+          let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = ui::words_picked(s)
+          let _ = code_block_node(s, "html", text, corner=comma_tokens::radius_xl, collapsible=false)
+          said_cut(s)
+        }, label=name, by_hand=true)
+      } else {
+        let _ = wrap.box(fn(s : view::View) -> Unit {
+          let _ = s.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 0.0))).gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::Group, label="file-preview-html-source:" + id))))
+          let _ = code_block_node(s, "html", text, corner=comma_tokens::radius_xl, collapsible=false)
+          said_cut(s)
+        })
+      }
+    }
+  })
+}

@@ -103,7 +103,7 @@ enum SnapshotRenderer {
             sourceLabel: "Downloads", ageLabel: "just now", thumbnailPNG: thumbnail,
             actionMode: .attach, primaryActionLabel: label,
             anchorRect: AnchorRect(x: 0, y: 0, width: 512, height: 44),
-            autoDismissMs: 10_000, dismissLabel: label == "附到输入框" ? "关闭" : "Dismiss"
+            autoDismissMs: 10_000, dismissLabel: label == "应用" ? "关闭" : "Dismiss"
         )
     }
 
@@ -142,17 +142,17 @@ enum SnapshotRenderer {
     static func scenes() -> [Scene] {
         let screenshot = SampleScreenshot.png(light: false)
         let whiteShot = SampleScreenshot.png(light: true)
-        let review = file("review", name: "Q4 Review.pdf", type: "PDF", reason: "Downloaded just now", label: "Attach")
+        let review = file("review", name: "Q4 Review.pdf", type: "PDF", reason: "Downloaded just now", label: "Apply")
         let shot = file(
             "image", name: "Screenshot 2026-12-10 at 14.32.png", type: "PNG", kind: .image,
-            reason: "Screenshot just taken", label: "Attach", thumbnail: screenshot
+            reason: "Screenshot just taken", label: "Apply", thumbnail: screenshot
         )
         let whiteImage = file(
             "image-white", name: "Screenshot 2026-12-10 at 14.32.png", type: "PNG", kind: .image,
-            reason: "Screenshot just taken", label: "Attach", thumbnail: whiteShot
+            reason: "Screenshot just taken", label: "Apply", thumbnail: whiteShot
         )
-        let notes = file("notes-zh", name: "会议纪要.m4a", type: "M4A", reason: "2 分钟前保存", label: "附到输入框")
-        let reviewZh = file("review-zh", name: "Q4 复盘.pdf", type: "PDF", reason: "刚下载", label: "附到输入框")
+        let notes = file("notes-zh", name: "会议纪要.m4a", type: "M4A", reason: "2 分钟前保存", label: "应用")
+        let reviewZh = file("review-zh", name: "Q4 复盘.pdf", type: "PDF", reason: "刚下载", label: "应用")
         let changed = (ActionMode.copyOrDrag, "Copy", "Changed — copy or drag in")
         let changedZh = (ActionMode.copyOrDrag, "复制文件", "内容已变，请复制或拖入")
         return [
@@ -199,10 +199,10 @@ enum SnapshotRenderer {
     /// Every background Fable named, under both appearances, crossed ones
     /// included, with the paper and with a light screenshot's thumbnail.
     static func fieldMatrix() -> [Scene] {
-        let review = file("review", name: "Q4 Review.pdf", type: "PDF", reason: "Downloaded just now", label: "Attach")
+        let review = file("review", name: "Q4 Review.pdf", type: "PDF", reason: "Downloaded just now", label: "Apply")
         let shot = file(
             "image", name: "Screenshot 2026-12-10 at 14.32.png", type: "PNG", kind: .image,
-            reason: "Screenshot just taken", label: "Attach", thumbnail: SampleScreenshot.png(light: true)
+            reason: "Screenshot just taken", label: "Apply", thumbnail: SampleScreenshot.png(light: true)
         )
         var scenes: [Scene] = []
         let backdrops: [(Backdrop, Bool)] = [
@@ -412,7 +412,7 @@ enum SnapshotRenderer {
     /// frame's content opacity is also measured over a flat white page (the
     /// title's ink against its full-opacity ink) and logged beside the curve.
     static func renderMotion(to directory: URL, manifest: inout [String]) throws {
-        let review = file("review", name: "Q4 Review.pdf", type: "PDF", reason: "Downloaded just now", label: "Attach")
+        let review = file("review", name: "Q4 Review.pdf", type: "PDF", reason: "Downloaded just now", label: "Apply")
         for dark in [false, true] {
             let scene = Scene(name: "motion", backdrop: .conversation, backdropDark: dark, dark: dark, chinese: false,
                               content: review, thread: english, draft: "Sending you the Q4 review")

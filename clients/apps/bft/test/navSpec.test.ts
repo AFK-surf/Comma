@@ -55,16 +55,12 @@ describe("BFT navigation spec", () => {
     ]);
     const triage = nav.find((item) => item.id === "triage");
     expect(triage?.children.map((child) => [child.label, child.href])).toEqual([
-      ["Slack overview", "/orgs/acme/triage"],
-      ["Slack timeline", "/orgs/acme/triage/timeline"],
+      ["Overview", "/orgs/acme/triage"],
+      ["Timeline", "/orgs/acme/triage/timeline"],
       ["Knowledge", "/orgs/acme/triage/knowledge"],
-      ["Group chats", "/orgs/acme/lark-triage"],
-      ["Group chat timeline", "/orgs/acme/lark-triage/timeline"],
     ]);
-    // A group chat page keeps the one Triage entry open.
-    expect(triage && isNavItemActive(triage, "/orgs/acme/lark-triage/timeline")).toBe(
-      true
-    );
+    // A triage sub-page keeps the one Triage entry open.
+    expect(triage && isNavItemActive(triage, "/orgs/acme/triage/timeline")).toBe(true);
     const meetings = nav.find((item) => item.id === "meetings");
     expect(meetings?.children.map((child) => [child.label, child.href])).toEqual([
       ["Upcoming", "/orgs/acme/meetings"],
@@ -73,7 +69,7 @@ describe("BFT navigation spec", () => {
     ]);
     // The palette lists sub-pages but not the "General", "Upcoming" and
     // "Overview" duplicates of their parent.
-    expect(flattenNav(nav)).toHaveLength(13 + 1 + 5 + 2 + 2 + 1);
+    expect(flattenNav(nav)).toHaveLength(22);
   });
 
   it("lists the Settings pages", () => {

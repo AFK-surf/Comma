@@ -270,16 +270,67 @@ pub fn brand_logo_svg_resolved(svg : String, ink : Int64, border_primary : Int64
   out
 }
 
+fn svg_hex_value(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 { c - 0x30 } else if c >= 0x61 && c <= 0x66 { c - 0x61 + 10 } else if c >= 0x41 && c <= 0x46 { c - 0x41 + 10 } else { -1 }
+}
+
+fn svg_is_word_char(c : Int) -> Bool {
+  svg_hex_value(c) >= 0 || (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || c == 0x5F || c == 0x2D
+}
+
+///|
+/// `svg` as CSS `filter: grayscale(1)` draws it: every `#rgb` / `#rrggbb` paint (a fill, a stroke, a gradient's stop, a
+/// style's) made its Rec. 709 luma grey (0.2126 R + 0.7152 G + 0.0722 B, the filter's matrix); `url(#id)` references
+/// and named greys (white, black) left as they are.
+pub fn grayscale_svg(svg : String) -> String {
+  let sb = StringBuilder::new()
+  let n = svg.length()
+  let digits = "0123456789ABCDEF"
+  let mut i = 0
+  let mut kept = 0
+  while i < n {
+    let c = svg.code_unit_at(i)
+    let prev = if i > 0 { svg.code_unit_at(i - 1) } else { 0 }
+    if c == 0x23 && prev != 0x28 {
+      let mut k = 0
+      while i + 1 + k < n && k < 7 && svg_hex_value(svg.code_unit_at(i + 1 + k)) >= 0 {
+        k += 1
+      }
+      let ends = i + 1 + k >= n || !svg_is_word_char(svg.code_unit_at(i + 1 + k))
+      if ends && (k == 3 || k == 6) {
+        let h = fn(j : Int) -> Int { svg_hex_value(svg.code_unit_at(i + 1 + j)) }
+        let (r, g, b) = if k == 3 { (h(0) * 17, h(1) * 17, h(2) * 17) } else { (h(0) * 16 + h(1), h(2) * 16 + h(3), h(4) * 16 + h(5)) }
+        let y0 = (0.2126 * r.to_double() + 0.7152 * g.to_double() + 0.0722 * b.to_double() + 0.5).to_int()
+        let y = if y0 > 255 { 255 } else if y0 < 0 { 0 } else { y0 }
+        sb.write_string(svg.view(kept, i).to_string())
+        sb.write_char('#')
+        for _r in 0..<3 {
+          sb.write_string(digits.view(y / 16, y / 16 + 1).to_string())
+          sb.write_string(digits.view(y % 16, y % 16 + 1).to_string())
+        }
+        i += 1 + k
+        kept = i
+        continue
+      }
+    }
+    i += 1
+  }
+  sb.write_string(svg.view(kept, n).to_string())
+  sb.to_string()
+}
+
 ///|
 /// A provider's brand logo (provider-brand-logos: comma_icons `brand_logo`, by its React export name, e.g.
 /// "TelegramProviderLogo", or a provider's name as providerBrandLogoResolver.ts resolves it) in `parent`, `side` across, in its own colours;
 /// a pure one-colour mark drawn in `currentColor` takes GPU `ink` tint; a mixed colourful+`currentColor` mark (e.g. PostHog) or
 /// app-tile border mark (`@border_primary`) resolves those dynamic colours without flattening its palette.
 /// None where comma_icons has no such logo. Decorative, as the React logos are (`aria-hidden`).
-pub fn brand_logo_node(parent : view::View, name : String, side : Double, ink~ : () -> Int64 = fn() { colors().text_primary }) -> Option[view::View] {
+/// `grey`: drawn as CSS `filter: grayscale(1)` draws it (each colour its Rec. 709 luma), as Home's connected apps are at
+/// rest (home-desk.css `.comma-fp-daily-footer-logo`).
+pub fn brand_logo_node(parent : view::View, name : String, side : Double, ink~ : () -> Int64 = fn() { colors().text_primary }, grey~ : Bool = false) -> Option[view::View] {
   let found = match comma_icons::brand_logo(name) {
-    Some(svg) => Some(svg)
-    None => comma_icons::brand_logo_for(name)
+    Some(svg) => Some(if grey { grayscale_svg(svg) } else { svg })
+    None => match comma_icons::brand_logo_for(name) { Some(svg) => Some(if grey { grayscale_svg(svg) } else { svg }); None => None }
   }
   match found {
     Some(svg) => {

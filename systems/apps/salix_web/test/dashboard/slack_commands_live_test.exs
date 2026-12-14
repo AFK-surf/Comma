@@ -470,8 +470,6 @@ defmodule SalixWeb.Dashboard.SlackCommandsLiveTest do
       assert Enum.all?(requests, fn {_, params} -> params["_auth"] == "Bearer " <> profile end)
     end
 
-    snapshot = raw(ctx, a)
-
     assert {:ok, _} =
              SlackCommands.save(
                ctx.tenant,
@@ -482,8 +480,6 @@ defmodule SalixWeb.Dashboard.SlackCommandsLiveTest do
                [entry("New")],
                "first"
              )
-
-    assert :ok = ProviderConnects.verify_slack_triage_connect_snapshot(snapshot)
   end
 
   test "rate limits keep local changes and provide retry without leaking credentials", ctx do

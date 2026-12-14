@@ -32,7 +32,7 @@ import { tr, stationLang } from "../ops/i18n.ts";
 import { iso, type TimelineEntry, type Transcript, transcriptPaths } from "../read/transcript.ts";
 import { type Attachment, type SessionRow, type Store, COMMA_STATION_SURFACE, slackSurface, type ThreadRow } from "../store/store.ts";
 import { Accounts, type AccountsDeps } from "./accounts.ts";
-import { SessionActor, type SessionDeps, type SessionStatus, type Snapshot, openOptions } from "./actor.ts";
+import { SessionActor, type SessionDeps, type SessionStatus, type Snapshot, openOptions, turnStatusOutcome } from "./actor.ts";
 import { isStopCommand } from "./args.ts";
 import type { ChatEvent, ChatSurface, InboundFile, InboundMessage, ThreadRef } from "./chat.ts";
 import { toolStatus } from "./chat.ts";
@@ -694,7 +694,13 @@ export class Hub {
   sessionStatus(key: string): SessionStatus {
     const actor = this.actors.get(key);
     if (actor) return actor.status();
-    return { state: "idle", pending: this.store.pendingMessages(key).length, for_ms: null, last_failure: null };
+    return {
+      state: "idle",
+      pending: this.store.pendingMessages(key).length,
+      for_ms: null,
+      last_failure: null,
+      last_turn_outcome: turnStatusOutcome(this.store.lastTurn(key)),
+    };
   }
 
   /// Every session's process state that is not cold (what the reads are given).

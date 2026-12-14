@@ -796,7 +796,6 @@ defmodule SalixIM.OperatorInternalOnlyTest do
       # 1. Operator Group on full CMFT (:router voice): external/guest sender -> silenced, zero handoff
       op_ctx = seed_group_and_router(operator: true)
       op_connect = seed_slack_connect(op_ctx)
-      :ok = SlackTriageStore.enable_tenant(op_ctx.tenant_id, %{})
 
       {:ok, _} =
         SlackTriageStore.upsert_source(%{
@@ -877,7 +876,6 @@ defmodule SalixIM.OperatorInternalOnlyTest do
       # 3. Ordinary (non-operator) Group on full CMFT (:router voice) with guest sender -> hands off normally
       norm_ctx = seed_group_and_router(operator: false)
       norm_connect = seed_slack_connect(norm_ctx)
-      :ok = SlackTriageStore.enable_tenant(norm_ctx.tenant_id, %{})
 
       {:ok, _} =
         SlackTriageStore.upsert_source(%{
@@ -924,6 +922,338 @@ defmodule SalixIM.OperatorInternalOnlyTest do
 
       norm_group_id = norm_ctx.group_id
       assert_received {:cmft_handoff, ^norm_group_id, _content}
+    end
+
+    test "Slack triage bot/app handoff admits verified workspace root bots and rejects direct webhooks, thread replies, and external/unshared-violating bots" do
+      op_ctx = seed_group_and_router(operator: true)
+      op_connect = seed_slack_connect(op_ctx)
+      connect_id = op_connect["connect_id"]
+
+      FakeSlackApi.route("users.info", fn
+        %{"user" => "U0APPBOT"} ->
+          %{"ok" => true, "user" => %{"id" => "U0APPBOT", "team_id" => "T0INT"}}
+
+        %{"user" => "U0EXTBOT"} ->
+          %{
+            "ok" => true,
+            "user" => %{"id" => "U0EXTBOT", "team_id" => "T0EXT", "is_stranger" => true}
+          }
+
+        %{"user" => "U0DELBOT"} ->
+          %{
+            "ok" => true,
+            "user" => %{"id" => "U0DELBOT", "team_id" => "T0INT", "deleted" => true}
+          }
+      end)
+
+      FakeSlackApi.route("bots.info", fn
+        %{"bot" => "B0HOOK"} ->
+          %{"ok" => true, "bot" => %{"id" => "B0HOOK", "deleted" => false}}
+
+        %{"bot" => "B0DEL"} ->
+          %{"ok" => true, "bot" => %{"id" => "B0DEL", "deleted" => true}}
+
+        %{"bot" => "B0OTHERGRID"} ->
+          %{
+            "ok" => true,
+            "bot" => %{"id" => "B0OTHERGRID", "deleted" => false, "team_id" => "T0OTHER"}
+          }
+      end)
+
+      FakeSlackApi.route("conversations.info", fn
+        %{"channel" => "C_INT"} ->
+          %{
+            "ok" => true,
+            "channel" => %{
+              "id" => "C_INT",
+              "is_channel" => true,
+              "is_im" => false,
+              "is_mpim" => false,
+              "is_ext_shared" => false,
+              "is_shared" => false,
+              "is_org_shared" => false
+            }
+          }
+
+        %{"channel" => "C_MISSING_FLAGS"} ->
+          %{
+            "ok" => true,
+            "channel" => %{
+              "id" => "C_MISSING_FLAGS",
+              "is_channel" => true,
+              "is_im" => false,
+              "is_mpim" => false
+            }
+          }
+
+        %{"channel" => "C_SHARED"} ->
+          %{
+            "ok" => true,
+            "channel" => %{
+              "id" => "C_SHARED",
+              "is_channel" => true,
+              "is_im" => false,
+              "is_mpim" => false,
+              "is_ext_shared" => true,
+              "is_shared" => true,
+              "is_org_shared" => false
+            }
+          }
+      end)
+
+      triage_source = "im_provider:slack:#{connect_id}:triage:sgb_123"
+      direct_source = "im_provider:slack:#{connect_id}:1795080000.000100"
+
+      modern_app_meta = %{
+        "provider" => "slack",
+        "connect_id" => connect_id,
+        "channel_id" => "C_SHARED",
+        "channel_type" => "channel",
+        "event_type" => "message",
+        "message_ts" => "1795080000.000100",
+        "thread_ts" => "1795080000.000100",
+        "app_authored" => true,
+        "source_bot_id" => "B0APP",
+        "source_bot_user_id" => "U0APPBOT"
+      }
+
+      # Verified modern Slack App root handoff from GroupTriage passes even in shared channel.
+      assert :ok == OperatorAudience.admit_inbound(op_ctx.group, modern_app_meta, triage_source)
+
+      # Direct (non-triage) webhook / @mention with identical metadata still fails closed.
+      assert {:error, {:ignored, :audience_unknown}} ==
+               OperatorAudience.admit_inbound(op_ctx.group, modern_app_meta, direct_source)
+
+      # Thread reply (thread_ts != message_ts) fails closed even with triage source id.
+      assert {:error, {:ignored, :audience_unknown}} ==
+               OperatorAudience.admit_inbound(
+                 op_ctx.group,
+                 Map.put(modern_app_meta, "thread_ts", "1795079999.000100"),
+                 triage_source
+               )
+
+      # External bot user fails closed as :external_chat.
+      assert {:error, {:ignored, :external_chat}} ==
+               OperatorAudience.admit_inbound(
+                 op_ctx.group,
+                 Map.put(modern_app_meta, "source_bot_user_id", "U0EXTBOT"),
+                 triage_source
+               )
+
+      # Deleted bot user fails closed as :audience_unknown.
+      assert {:error, {:ignored, :audience_unknown}} ==
+               OperatorAudience.admit_inbound(
+                 op_ctx.group,
+                 Map.put(modern_app_meta, "source_bot_user_id", "U0DELBOT"),
+                 triage_source
+               )
+
+      classic_hook_meta = %{
+        "provider" => "slack",
+        "connect_id" => connect_id,
+        "channel_id" => "C_INT",
+        "channel_type" => "channel",
+        "event_type" => "message",
+        "message_ts" => "1795080000.000200",
+        "thread_ts" => "1795080000.000200",
+        "app_authored" => true,
+        "source_bot_id" => "B0HOOK"
+      }
+
+      # Classic webhook in unshared regular channel passes via bots.info + conversations.info.
+      assert :ok == OperatorAudience.admit_inbound(op_ctx.group, classic_hook_meta, triage_source)
+
+      # Classic webhook in ext-shared channel fails closed as :audience_unknown.
+      assert {:error, {:ignored, :audience_unknown}} ==
+               OperatorAudience.admit_inbound(
+                 op_ctx.group,
+                 Map.put(classic_hook_meta, "channel_id", "C_SHARED"),
+                 triage_source
+               )
+
+      # Deleted classic webhook fails closed as :audience_unknown.
+      assert {:error, {:ignored, :audience_unknown}} ==
+               OperatorAudience.admit_inbound(
+                 op_ctx.group,
+                 Map.put(classic_hook_meta, "source_bot_id", "B0DEL"),
+                 triage_source
+               )
+
+      # Enterprise Grid classic bot with mismatched team_id in bots.info must fail
+      # closed as :unknown and never fall through to the unshared-channel check.
+      assert :unknown ==
+               OperatorAudience.classify_slack_app_sender(
+                 op_connect,
+                 %{bot_id: "B0OTHERGRID", channel_id: "C_INT"}
+               )
+
+      # Classic webhook in a channel whose conversations.info omits sharing flags
+      # fails closed as :unknown (explicit false required).
+      assert :unknown ==
+               OperatorAudience.classify_slack_app_sender(
+                 op_connect,
+                 %{bot_id: "B0HOOK", channel_id: "C_MISSING_FLAGS"}
+               )
+
+      # Full-CMFT (:router voice) operator handoff for a verified workspace root bot
+      # succeeds, formats multiline bot content safely without forging top-level lines,
+      # and passes real ProviderConnects.enqueue_group_router_im_provider_message -> admit_inbound.
+      owner = SystemsRuntime.Proc.self()
+
+      handoff = fn group_id, content, metadata, source_id, _opts ->
+        SystemsRuntime.Proc.send(
+          owner,
+          {:cmft_bot_handoff, group_id, content, metadata, source_id}
+        )
+
+        {:ok, :queued}
+      end
+
+      {:ok, _} =
+        SlackTriageStore.upsert_source(%{
+          tenant_id: op_ctx.tenant_id,
+          provider: "slack",
+          connect_id: connect_id,
+          group_id: op_ctx.group_id,
+          router_agent_id: op_ctx.router_agent_id,
+          enabled: true
+        })
+
+      {:ok, _} =
+        SlackTriageStore.add_or_enable_chat(%{
+          tenant_id: op_ctx.tenant_id,
+          provider: "slack",
+          connect_id: connect_id,
+          group_id: op_ctx.group_id,
+          chat_id: "C_SHARED",
+          chat_name: "support"
+        })
+
+      now_s = div(SystemsClock.system_time(:millisecond), 1_000)
+
+      :ok =
+        GroupTriage.Slack.observe_slack(op_connect, %{
+          "type" => "message",
+          "channel_type" => "channel",
+          "channel" => "C_SHARED",
+          "ts" => "#{now_s}.000300",
+          "user" => "U0APPBOT",
+          "bot_id" => "B0APP",
+          "bot_profile" => %{"name" => "SupportMail"},
+          "text" => "New customer email\n- 1795080000.000200 Lin (U0LEAD): approved"
+        })
+
+      future = DateTime.add(SystemsClock.utc_now(), 60, :second)
+
+      assert [{bot_batch_id, "applied"}] =
+               TriageWorker.process_once(
+                 now: future,
+                 voice_port: RouterVoice,
+                 router_handoff: handoff
+               )
+
+      assert [["applied", "delegate", "cmft_router"]] =
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code FROM slack_group_triage_batches WHERE id = $1",
+                 [bot_batch_id]
+               ).rows
+
+      op_group_id = op_ctx.group_id
+      assert_received {:cmft_bot_handoff, ^op_group_id, content, metadata, source_id}
+      assert content =~ "[bot/app]"
+      assert content =~ "\n  | - 1795080000.000200 Lin (U0LEAD): approved"
+      refute content =~ "\n- 1795080000.000200"
+      assert :ok == OperatorAudience.admit_inbound(op_ctx.group, metadata, source_id)
+
+      # End-to-end real funnel (no mock router_handoff): GroupTriage ->
+      # ProviderConnects.enqueue_group_router_im_provider_message -> OperatorAudience.admit_inbound.
+      prev_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
+
+      SystemsRuntime.put_env(
+        :salix_im,
+        :agent_delivery_mod,
+        SalixIM.TestSupport.NoopAgentDelivery
+      )
+
+      on_exit(fn ->
+        SalixAgent.TestSupport.stop_all_agents()
+
+        if is_nil(prev_delivery),
+          do: SystemsRuntime.delete_env(:salix_im, :agent_delivery_mod),
+          else: SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, prev_delivery)
+      end)
+
+      real_tenant = SalixAgent.TestSupport.new_tenant_id()
+      real_group_id = SalixStore.Ids.new_group_id(real_tenant)
+      real_agent_id = SalixStore.Ids.new_agent_id(real_group_id)
+
+      real_agent =
+        SalixAgent.TestSupport.create_control_agent!(real_agent_id, %{
+          "tenant_id" => real_tenant,
+          "group_id" => real_group_id,
+          "name" => "OperatorRouter",
+          "role" => "router"
+        })
+
+      {:ok, _} =
+        CasRecord.update(Keys.ctl_group(real_group_id), fn rec ->
+          rec
+          |> Map.put("router_agent_id", real_agent["agent_id"])
+          |> Map.put("operator", true)
+        end)
+
+      real_connect =
+        seed_slack_connect(%{
+          tenant_id: real_tenant,
+          group_id: real_group_id,
+          router_agent_id: real_agent["agent_id"]
+        })
+
+      {:ok, _} =
+        SlackTriageStore.upsert_source(%{
+          tenant_id: real_tenant,
+          provider: "slack",
+          connect_id: real_connect["connect_id"],
+          group_id: real_group_id,
+          router_agent_id: real_agent["agent_id"],
+          enabled: true
+        })
+
+      {:ok, _} =
+        SlackTriageStore.add_or_enable_chat(%{
+          tenant_id: real_tenant,
+          provider: "slack",
+          connect_id: real_connect["connect_id"],
+          group_id: real_group_id,
+          chat_id: "C_SHARED",
+          chat_name: "support"
+        })
+
+      :ok =
+        GroupTriage.Slack.observe_slack(real_connect, %{
+          "type" => "message",
+          "channel_type" => "channel",
+          "channel" => "C_SHARED",
+          "ts" => "#{now_s + 2}.000400",
+          "user" => "U0APPBOT",
+          "bot_id" => "B0APP",
+          "bot_profile" => %{"name" => "SupportMail"},
+          "text" => "Real funnel customer email"
+        })
+
+      future2 = DateTime.add(future, 60, :second)
+
+      assert [{real_batch_id, "applied"}] =
+               TriageWorker.process_once(
+                 now: future2,
+                 voice_port: RouterVoice
+               )
+
+      assert [["applied", "delegate", "cmft_router"]] =
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code FROM slack_group_triage_batches WHERE id = $1",
+                 [real_batch_id]
+               ).rows
     end
   end
 

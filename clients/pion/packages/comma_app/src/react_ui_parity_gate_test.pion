@@ -179,7 +179,7 @@ test "parity gate: Drive's preview has its tab row over its toolbar; the outline
   }
   let body = "# Release plan\n\nIntro.\n\n" + filler.to_string() + "## Rollout\n\nLast words.\n\n" + filler.to_string()
   let files = comma_app_state::fixture_files()
-  files.push(comma_app_state::DriveFile::{ id: "f-rp", space: "s-smoke", path: [], name: "release-plan.md", folder: false, size: 2048L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body })
+  files.push(comma_app_state::DriveFile::{ id: "f-rp", space: "s-smoke", path: [], name: "release-plan.md", folder: false, size: 2048L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body, mime: "" })
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), files~)
   let _ = m.dispatch(comma_app_state::AppAction::PreviewFile(Some("f-rp")))
   let t = gate_page(m)

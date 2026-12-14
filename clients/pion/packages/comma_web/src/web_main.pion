@@ -1,6 +1,7 @@
 // The browser's entry (wasm32 only: pion.toml [targets]): Invar's Web host, then the app at the page's address (the
 // demo, or the API `?api=` names).
 
+import "comma_app_state"
 import "comma_bridge"
 import "comma_ui"
 import "host_web"
@@ -9,6 +10,7 @@ import "view"
 
 fn main() -> Unit {
   host_web::install()
+  set_web_drop_limit()
   let d = ui::env("dark")
   let dark = if d == "1" || d == "true" || d == "dark" {
     Some(true)
@@ -19,21 +21,53 @@ fn main() -> Unit {
   }
   let api = ui::env("api")
   let ch = ui::env("channel")
-  let live = api != "" || ch == "prod" || ch == "staging" || ch == "dev"
-  let b = if live { start_live(api, dark, channel=ch) } else { start_app(ui::env("page"), dark, ui::env("palette") == "1") }
+  let title = if ch == "staging" { "Comma Staging" } else { "Comma" }
   let init_path = ui::env("__pathname")
   let init_hash = ui::env("__hash")
+  // Standalone Telegram Mini App / embedded Task Panel (`/task-panel.html?...`, hosted with `telegram-panel.mjs`).
+  if ui::env("__task_panel_mode") == "1" || init_path == "/task-panel.html" {
+    let panel = start_task_panel_browser(api, dark, channel=ch)
+    ui::run(
+      title,
+      fn(root : view::View) {
+        render_task_panel(root, panel)
+      },
+      theme=comma_ui::ui_theme,
+    )
+    return
+  }
+  // Standalone external email guest collaboration page (`/c/<token>`).
+  match comma_app_state::collab_guest_token(init_path, init_hash) {
+    Some(token) => {
+      let guest = start_collab_guest_browser(api, token, channel=ch)
+      ui::run(
+        title,
+        fn(root : view::View) {
+          render_collab_guest(root, guest)
+        },
+        theme=comma_ui::ui_theme,
+      )
+      return
+    }
+    None => ()
+  }
+  let live = api != "" || ch == "prod" || ch == "staging" || ch == "dev"
+  let b = if live { start_live(api, dark, channel=ch) } else { start_app(ui::env("page"), dark, ui::env("palette") == "1") }
+  let _ = install_web_views(b)
   let router = WebRouter::new(b, init_path, init_hash, query_route=ui::env("route"))
+  let clip = install_web_clipboard(b)
+  let _analytics = install_web_analytics(b)
   let _ = ui::on_before_frame(fn() {
     router.tick(b, ui::env("__pathname"), ui::env("__hash"), fn(h : String, replace : Bool) {
       let _ = ui::env((if replace { "__replace_hash:" } else { "__set_hash:" }) + h)
     })
   })
   ui::run(
-    "Comma",
+    title,
     fn(root : view::View) {
       comma_bridge::render_app(root, b)
-      comma_bridge::install_keys(root, b)
+      let _ = install_web_drops(root, b)
+      install_web_keys(root, b, clip)
     },
     theme=comma_ui::ui_theme,
   )

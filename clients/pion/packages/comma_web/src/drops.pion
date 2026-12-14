@@ -1,0 +1,130 @@
+// Files let go on the browser window from outside, through Invar's Web host alone (`web/host.js`'s `mbui.drop`, the
+// one listener of the page's drag events): what holds where they are let go takes them, innermost first (a Task's,
+// New task's, Inbox's or the Chat Sidebar's own surface, `comma_app::drop_on_surface`); the window's root
+// (`install_web_drops`) takes the rest, as the desktop's root does (`comma_host/src/drops.pion`'s byte drops):
+// - held over the window: `FilesHeld` told where (Home's composer lights for them);
+// - let go: the focused composer's thread (else the route's), or Drive's open folder where Drive takes files (a Drive
+//   that takes none lets them go unread), and the drop's place (workspace, account, the workspace's generation, Drive's
+//   folder) kept at once, before any is read;
+// - read: sent as at most 50 files, a folder's own entry left out; a file over the page's read limit
+//   (`web_drop_inline_limit`, 25 MiB) or past the host's 256 MiB a drop reads whole is held by the host, let go here and
+//   said too large, never sent empty; nothing sent if the place changed (another workspace, even one switched back from;
+//   a sign-out; Drive in another folder) meanwhile
+//   (`comma_app::take_dropped`).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+let WEB_DROP_MAX_FILES : Int = 50
+
+///|
+/// The biggest file of a drop the page reads whole, in bytes (25 MiB): told to Invar's Web host
+/// (`hostapi::set_drop_inline_limit`), which holds a bigger one instead of reading it.
+pub let web_drop_inline_limit : Int = 26214400
+
+///|
+/// Tells the host the drop limit (`web_drop_inline_limit`): called once the Web host is installed.
+pub fn set_web_drop_limit() -> Unit {
+  hostapi::set_drop_inline_limit(web_drop_inline_limit)
+}
+
+struct WebDropRead {
+  pick : ui::Pick
+  into_drive : Bool
+  thread : String
+  place : comma_app::DropPlace
+}
+
+///|
+/// The window root's drops for `bridge`: whether files are held over it now, and the drops being read.
+pub struct WebDropHost {
+  bridge : comma_bridge::Bridge
+  reading : Array[WebDropRead]
+  pub mut held : Bool
+}
+
+fn web_on_drive_route(bridge : comma_bridge::Bridge) -> Bool {
+  signals::untracked(fn() { bridge.model.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::Drive)
+}
+
+fn web_composing(bridge : comma_bridge::Bridge) -> Bool {
+  signals::untracked(fn() { bridge.model.route.get() }) != comma_app_state::Route::Login
+}
+
+///|
+/// The drops `root` (the window's) takes for `bridge`: files let go anywhere on it that nothing inside takes.
+pub fn install_web_drops(root : view::View, bridge : comma_bridge::Bridge) -> WebDropHost {
+  let h = WebDropHost::{ bridge, reading: [], held: false }
+  let _ = ui::files_onto(root, held=fn(at : Option[(Double, Double)]) { h.on_held(at) }, take=fn(_x : Double, _y : Double) -> Option[(ui::Pick) -> Unit] {
+    h.take()
+  })
+  let _ = ui::on_before_frame(fn() { h.pump() })
+  h
+}
+
+///|
+/// Files held over the window at `at` (None: gone from over it).
+pub fn WebDropHost::on_held(self : WebDropHost, at : Option[(Double, Double)]) -> Unit {
+  self.held = at is Some(_)
+  self.bridge.act(comma_app_state::AppAction::FilesHeld(at))
+}
+
+///|
+/// Files let go on the window: who takes them and where, decided now, before any is read (None: let go unread).
+pub fn WebDropHost::take(self : WebDropHost) -> Option[(ui::Pick) -> Unit] {
+  self.on_held(None)
+  // (signed out there is no message to put them on)
+  if !web_composing(self.bridge) {
+    return None
+  }
+  let on_drive = web_on_drive_route(self.bridge)
+  let into_drive = on_drive && comma_app::drive_takes_drops(self.bridge.model)
+  // (Drive over a space that takes no file: let go unread)
+  if on_drive && !into_drive {
+    return None
+  }
+  let thread = match comma_app::focused_composer_thread() {
+    Some(t) => t
+    None => self.bridge.model.thread_now()
+  }
+  let place = if into_drive { comma_app::drop_place_in_drive(self.bridge.model) } else { comma_app::drop_place(self.bridge.model) }
+  Some(fn(p : ui::Pick) {
+    self.reading.push(WebDropRead::{ pick: p, into_drive, thread, place })
+    ui::wake_after(30.0)
+  })
+}
+
+// (the reads under way, followed each frame until each answers)
+fn WebDropHost::pump(self : WebDropHost) -> Unit {
+  if self.reading.length() == 0 {
+    return
+  }
+  let keep : Array[WebDropRead] = []
+  for r in self.reading {
+    match signals::untracked(fn() { r.pick.files() }) {
+      None => keep.push(r)
+      Some(got) => {
+        let files = comma_app::take_dropped(self.bridge.model, r.place, got, most=WEB_DROP_MAX_FILES)
+        if files.length() > 0 {
+          if r.into_drive {
+            self.bridge.picked(comma_app_state::PickFor::PickUpload, files)
+          } else {
+            self.bridge.picked_for(r.thread, comma_app_state::PickFor::PickAttach, files)
+          }
+        }
+      }
+    }
+  }
+  self.reading.clear()
+  for r in keep {
+    self.reading.push(r)
+  }
+  if keep.length() > 0 {
+    ui::wake_after(30.0)
+  }
+}

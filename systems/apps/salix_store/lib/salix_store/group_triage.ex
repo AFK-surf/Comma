@@ -49,23 +49,19 @@ defmodule SalixStore.GroupTriage do
       providers: ~w(slack),
       batch_id_prefix: "sgb_",
       effect_fence: true,
-      rollout: "slack_group_triage_tenants"
+      rollout: nil
     }
   }
   @providers @families.lark_suite.providers
   @kinds ~w(reply reaction silence delegate)
   @max_messages 10
   @max_text_bytes 4_000
-  # Calibrated by simulating this window rule (20,000 runs per case, 2-6 s
-  # evaluation): at 3 s one person typing 3-5 messages 0.8-2.5 s apart is
-  # never split (1.5 s splits 91%); a colleague's follow-up 2.5-4.5 s later
-  # costs an extra evaluation 75% of the time but is never answered before
-  # (superseded batches and the reread stop it); 5 s merges it at +2 s on
-  # every reply; only 8 s keeps most self-answers 6-12 s later unanswered.
-  @debounce_ms 3_000
+  # Calibrated debounce window: 8 s coalesces rapid multi-message bursts and
+  # colleague follow-ups while bounding worst-case wait at 30 s.
+  @debounce_ms 8_000
   # A busy thread is still evaluated: the window moves with each message but
   # never past this bound from the batch's first message.
-  @max_wait_ms 15_000
+  @max_wait_ms 30_000
   @dedupe_window_ms 24 * 3_600_000
   @lease_ms 120_000
   # A private investigation answers only this long after its batch was due.
@@ -602,11 +598,6 @@ defmodule SalixStore.GroupTriage do
     end
   end
 
-  defp rolled_out(%{rollout: nil}), do: ""
-
-  defp rolled_out(%{rollout: table}),
-    do: " AND EXISTS (SELECT 1 FROM #{table} r WHERE r.tenant_id = b.tenant_id)"
-
   defp unfenced(%{effect_fence: true}), do: " AND effect_started_at IS NULL"
   defp unfenced(_t), do: ""
 
@@ -715,11 +706,10 @@ defmodule SalixStore.GroupTriage do
   comes first and nothing is written, or comes after the grant.
   With an effect fence (Slack), the same statement records that the write
   starts (`effect_started_at`), once per claim: a claim that lapses after it
-  is never answered again (`claim_due_batches/3`). With a rollout table
-  (Slack), the batch's tenant must still be on it.
+  is never answered again (`claim_due_batches/3`).
 
-  `handoff: true` grants a hand-off to the Router instead: claim, source and
-  rollout as above, but a newer batch of the thread does not refuse it (the
+  `handoff: true` grants a hand-off to the Router instead: claim and source
+  as above, but a newer batch of the thread does not refuse it (the
   Router, one session, reads both), and no effect fence is set (the Router's
   queue takes one source id once, so a retried hand-off delivers nothing
   twice). With `check_superseded: true` as well (an AI colleague's wake-up),
@@ -745,7 +735,7 @@ defmodule SalixStore.GroupTriage do
            """
            UPDATE #{t.batches} b SET updated_at = $3#{elem(fence, 0)}
            WHERE b.id = $1 AND b.state = 'claimed' AND b.lease_holder = $2
-             AND b.lease_until > $3#{elem(fence, 1)}#{rolled_out(t)}
+             AND b.lease_until > $3#{elem(fence, 1)}
              AND #{answering_sql(t)}#{superseded}
            RETURNING b.id
            """,
@@ -996,6 +986,71 @@ defmodule SalixStore.GroupTriage do
     end
   end
 
+  @doc """
+  Counts recent settled operator wake/router batches in the same chat whose
+  messages are all bot/app-authored, bounded to the newest 50 rows since
+  `since_naive` using the chat recency index.
+  """
+  @spec count_recent_operator_bot_wakes(
+          String.t(),
+          String.t(),
+          String.t(),
+          String.t(),
+          NaiveDateTime.t(),
+          keyword()
+        ) :: {:ok, non_neg_integer()} | {:error, term()}
+  def count_recent_operator_bot_wakes(
+        tenant_id,
+        provider,
+        connect_id,
+        chat_id,
+        %NaiveDateTime{} = since_naive,
+        opts \\ []
+      ) do
+    t = family(opts)
+
+    if provider in t.providers do
+      case Repo.query(
+             """
+             SELECT messages_json FROM #{t.batches}
+             WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
+               AND inserted_at >= $5
+               AND state = 'applied'
+               AND decision_kind = 'delegate'
+               AND reason_code IN ('operator_wake', 'cmft_router')
+             ORDER BY inserted_at DESC
+             LIMIT 50
+             """,
+             [tenant_id, provider, connect_id, chat_id, since_naive]
+           ) do
+        {:ok, %{rows: rows}} ->
+          count =
+            Enum.count(rows, fn
+              [messages] when is_list(messages) and messages != [] ->
+                Enum.all?(messages, &app_sender?(&1, provider))
+
+              _other ->
+                false
+            end)
+
+          {:ok, count}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    else
+      {:error, :invalid}
+    end
+  end
+
+  defp app_sender?(%{"sender_type" => "app"}, _provider), do: true
+  defp app_sender?(%{"sender_type" => "user"}, _provider), do: false
+
+  defp app_sender?(%{} = message, "slack"),
+    do: not Regex.match?(~r/^[UW][A-Z0-9]+$/, to_string(message["sender_id"] || ""))
+
+  defp app_sender?(_message, _provider), do: false
+
   @doc "One settled batch of a Router Agent with its redacted message text, for an audited reveal."
   @spec get_batch_for_reveal(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, batch()} | {:error, :not_found | term()}
@@ -1047,13 +1102,6 @@ defmodule SalixStore.GroupTriage do
 
   defp tie(_provider, _id), do: {0, 0}
 
-  @doc """
-  Whether the family serves `tenant_id`: always for Feishu, Lark and
-  Telegram; for Slack, `SalixStore.SlackGroupTriage.rollout_status/1`.
-  """
-  @spec rollout_status(String.t()) :: {:ok, boolean()} | {:error, :unavailable}
-  def rollout_status(_tenant_id), do: {:ok, true}
-
   @doc "A message's text as a batch stores it: credentials redacted, bounded."
   @spec stored_text(term()) :: String.t()
   def stored_text(text), do: text |> to_string() |> redact() |> bounded(@max_text_bytes)
@@ -1071,7 +1119,10 @@ defmodule SalixStore.GroupTriage do
     do:
       Enum.map(
         messages,
-        &Map.take(&1, ~w(message_id sender_id sender_name text sent_at_ms reply_to sender_type))
+        &Map.take(
+          &1,
+          ~w(message_id sender_id sender_name text sent_at_ms reply_to sender_type bot_user_id bot_team_id file_attachments)
+        )
       )
 
   defp outcome_messages(_messages), do: nil
@@ -1154,10 +1205,34 @@ defmodule SalixStore.GroupTriage do
          text: stored_text(message[:text]),
          sent_at_ms: message[:sent_at_ms],
          reply_to: reply_to_json(message[:reply_to]),
-         sender_type: if(message[:sender_type] in ~w(user app), do: message[:sender_type])
+         sender_type: if(message[:sender_type] in ~w(user app), do: message[:sender_type]),
+         bot_user_id: optional_bounded(message[:bot_user_id], 64),
+         bot_team_id: optional_bounded(message[:bot_team_id], 64),
+         file_attachments: file_attachments_json(message[:file_attachments])
        }}
     end
   end
+
+  defp file_attachments_json(files) when is_list(files) and files != [] do
+    files
+    |> Enum.take(10)
+    |> Enum.flat_map(fn
+      %{"name" => name, "kind" => kind}
+      when is_binary(name) and is_binary(kind) and
+             kind in ~w(image pdf text audio video file) ->
+        trimmed = name |> redact() |> bounded(128)
+        if trimmed != "", do: [%{"name" => trimmed, "kind" => kind}], else: []
+
+      _other ->
+        []
+    end)
+    |> case do
+      [] -> nil
+      list -> list
+    end
+  end
+
+  defp file_attachments_json(_files), do: nil
 
   # The quoted message, stored as the message's context: redacted and bounded
   # as message text is.
@@ -1187,8 +1262,29 @@ defmodule SalixStore.GroupTriage do
     }
 
     json = if message.reply_to, do: Map.put(json, "reply_to", message.reply_to), else: json
-    if message.sender_type, do: Map.put(json, "sender_type", message.sender_type), else: json
+
+    json =
+      if message.sender_type, do: Map.put(json, "sender_type", message.sender_type), else: json
+
+    json =
+      if message.bot_user_id, do: Map.put(json, "bot_user_id", message.bot_user_id), else: json
+
+    json =
+      if message.bot_team_id, do: Map.put(json, "bot_team_id", message.bot_team_id), else: json
+
+    if is_list(message[:file_attachments]) and message[:file_attachments] != [],
+      do: Map.put(json, "file_attachments", message.file_attachments),
+      else: json
   end
+
+  defp optional_bounded(value, max) when is_binary(value) do
+    case value |> String.trim() |> bounded(max) do
+      "" -> nil
+      nonblank -> nonblank
+    end
+  end
+
+  defp optional_bounded(_value, _max), do: nil
 
   defp keys(attrs, keys, t) do
     values = Map.new(keys, &{&1, present(attrs[&1])})

@@ -1,0 +1,31 @@
+// A downloaded file's notice on the desktop (fileDownloads.ts `savedDownloadActions`): Open hands its path to the
+// system's application for it (a Windows host opens no `file:` address), Show in Folder shows it; each says so where
+// the system did not (`showOpenFailed`, `showRevealFailed`). A `file:` address of a Windows path is made right.
+
+test "file_url: a Windows path with spaces and Chinese is a file:/// address, each part encoded" {
+  debug_assert(file_url("C:\\Users\\Lin\\Downloads\\测试 视频.mp4") == "file:///C:/Users/Lin/Downloads/%E6%B5%8B%E8%AF%95%20%E8%A7%86%E9%A2%91.mp4", file_url("C:\\Users\\Lin\\Downloads\\测试 视频.mp4"))
+  debug_assert(file_url("/Users/lin/Downloads/a #1.mp4") == "file:///Users/lin/Downloads/a%20%231.mp4", "a POSIX path")
+}
+
+fn do_notice(b : comma_bridge::Bridge) -> (String, String) {
+  match b.model.ui.notice.get() {
+    Some(n) => (n.said, n.detail)
+    None => ("", "")
+  }
+}
+
+test "MoreHost: Open hands the saved file's path to the system, and says so where it did not take it" {
+  let (_app, b) = test_bridge()
+  let opened : Array[String] = []
+  let mut takes = true
+  let mh = MoreHost::new(b, reveal=fn(_p : String) { false }, open_default=fn(p : String) { opened.push(p); takes })
+  let win = "C:\\Users\\Lin\\Downloads\\测试 视频.mp4"
+  mh.effect(comma_app_state::MoreCmd::OpenPath(win))
+  debug_assert(opened == [win], "the path itself")
+  debug_assert(do_notice(b).0 != "file_download_open_failed_title", "nothing said when it opened")
+  takes = false
+  mh.effect(comma_app_state::MoreCmd::OpenPath(win))
+  debug_assert(do_notice(b) == ("file_download_open_failed_title", comma_app::msg("file_download_open_failed_description", args=[("fileName", "测试 视频.mp4")])), "said it could not open")
+  mh.effect(comma_app_state::MoreCmd::RevealPath("/Users/lin/Downloads/gone.mp4"))
+  debug_assert(do_notice(b) == ("file_download_missing_title", comma_app::msg("file_download_missing_description", args=[("fileName", "gone.mp4")])), "a moved download said moved")
+}

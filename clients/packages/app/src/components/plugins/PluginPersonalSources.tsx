@@ -1,4 +1,5 @@
 import { useCommaMessages } from "@comma/i18n/react";
+import { Badge } from "@comma/ui/components/Badge";
 import { Button } from "@comma/ui/components/Button";
 import { Collapse, CollapseContent } from "@comma/ui/components/collapse";
 import { LoaderIcon, MoreHorizontalIcon } from "@comma/ui/components/icons";
@@ -410,6 +411,40 @@ function PersonalSourceRow({
             );
           })}
         </ul>
+      ) : null}
+      {source.account &&
+      (source.account.name ||
+        source.account.openId ||
+        source.account.verificationMethod ||
+        source.account.workspaceName) ? (
+        <div
+          className="col-span-2 col-start-2 mt-xxs flex flex-wrap items-center gap-x-sm gap-y-xxs text-xs"
+          data-testid="plugin-source-account-identity"
+          title={source.account.openId ?? undefined}
+        >
+          {source.account.name ? (
+            <span className="font-medium text-secondary">{source.account.name}</span>
+          ) : source.account.openId ? (
+            <code className="font-mono text-tertiary">{source.account.openId}</code>
+          ) : null}
+          {source.account.workspaceName ? (
+            <span className="text-tertiary">{source.account.workspaceName}</span>
+          ) : null}
+          {source.account.verificationMethod === "device_directory_email" ? (
+            <Badge color="success" size="xs">
+              {messages.plugins_personal_source_account_verified()}
+            </Badge>
+          ) : source.account.verificationMethod === "browser_oauth" ? (
+            <>
+              <Badge color="warning" size="xs">
+                {messages.plugins_personal_source_account_browser_login()}
+              </Badge>
+              {source.account.name && source.account.openId ? (
+                <code className="font-mono text-tertiary">{source.account.openId}</code>
+              ) : null}
+            </>
+          ) : null}
+        </div>
       ) : null}
       {source.kind === "composio" ? (
         <div className="col-span-2 col-start-2">

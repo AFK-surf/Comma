@@ -252,7 +252,8 @@ fn tbg_menu_gate(label : String, m : comma_app_state::AppModel, title : String) 
   if label == "board" {
     debug_assert((more.1 - r.1 - 8.0).abs() <= 0.5 && (r.0 + r.2 - more.0 - more.2 - 10.0).abs() <= 0.5, "\{label}: 8 from its top, 10 from its end: \{tbg_r(more)} in \{tbg_r(r)}")
   } else {
-    debug_assert((r.0 + r.2 - more.0 - more.2 - 12.0).abs() <= 0.5 && (more.1 + more.3 * 0.5 - r.1 - r.3 * 0.5).abs() <= 0.5, "\{label}: 12 from its end, centred: \{tbg_r(more)} in \{tbg_r(r)}")
+    // (TaskWorkspaceListRow's `overlay="sidebar-item"`: `.comma-task-sidebar-action` `top: spacing-md; right: spacing-lg`)
+    debug_assert((r.0 + r.2 - more.0 - more.2 - 12.0).abs() <= 0.5 && (more.1 - r.1 - 8.0).abs() <= 0.5, "\{label}: 8 from its top, 12 from its end: \{tbg_r(more)} in \{tbg_r(r)}")
   }
   fx.clear()
   t.click(view::Role::Button, label=msg("tasks_archive"))

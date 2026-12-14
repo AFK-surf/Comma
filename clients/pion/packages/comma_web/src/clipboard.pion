@@ -1,0 +1,224 @@
+// Browser clipboard image/file paste for `comma_web`, using Invar `host_web`'s native `hostapi::clip_read`.
+// Note: plain-text paste in the browser is delivered directly by Invar `web/host.js`'s DOM `paste` handler via
+// `cb.text(...)`; `host.js` synthesizes Cmd/Ctrl+V (`1000 + 'v'`) only when `e.clipboardData.files` is non-empty.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+pub struct WebClipSaid {
+  pub text : String
+  pub png : Bytes
+  pub files : Array[(String, Bytes)]
+  pub picture_problem : String
+}
+
+pub struct WebClipPort {
+  pub start : () -> Bool
+  pub poll : () -> Option[WebClipSaid]
+}
+
+///|
+/// Live browser clipboard port backed by Invar's `host_web` (`H.clipRead`, `H.clipPng`, `H.clipFiles`).
+pub fn web_clip_port() -> WebClipPort {
+  let reading : Array[hostapi::ClipRead] = []
+  WebClipPort::{
+    start: fn() {
+      if reading.length() > 0 {
+        return true
+      }
+      match hostapi::clip_read() {
+        Some(r) => {
+          reading.push(r)
+          true
+        }
+        None => false
+      }
+    },
+    poll: fn() {
+      if reading.length() == 0 {
+        return None
+      }
+      match reading[0].got() {
+        None => None
+        Some(got) => {
+          reading.clear()
+          let problem = if got.picture == hostapi::clip_too_large {
+            "too_large"
+          } else if got.picture == hostapi::clip_unreadable {
+            "unreadable"
+          } else {
+            ""
+          }
+          let png = if got.picture == hostapi::clip_png { got.png } else { Bytes::new(0) }
+          Some(WebClipSaid::{ text: got.text, png, files: got.files, picture_problem: problem })
+        }
+      }
+    },
+  }
+}
+
+///|
+/// Scripted clipboard port for native unit tests.
+pub fn fake_web_clip_port(held : Array[WebClipSaid]) -> WebClipPort {
+  let next : Array[Int] = [0]
+  WebClipPort::{
+    start: fn() { next[0] < held.length() },
+    poll: fn() {
+      if next[0] >= held.length() {
+        None
+      } else {
+        let s = held[next[0]]
+        next[0] = next[0] + 1
+        Some(s)
+      }
+    },
+  }
+}
+
+pub fn web_clip_files(said : WebClipSaid) -> Array[(String, Bytes)] {
+  if said.files.length() > 0 {
+    return said.files
+  }
+  if said.png.length() > 0 {
+    return [("Pasted image.png", said.png)]
+  }
+  []
+}
+
+pub struct WebClipboardHost {
+  bridge : comma_bridge::Bridge
+  port : WebClipPort
+  mut waiting : Bool
+  mut paste_thread : String
+  mut paste_workspace : String
+  mut paste_account : String
+}
+
+pub fn install_web_clipboard(bridge : comma_bridge::Bridge, port~ : WebClipPort = web_clip_port()) -> WebClipboardHost {
+  let h = WebClipboardHost::{ bridge, port, waiting: false, paste_thread: "", paste_workspace: "", paste_account: "" }
+  let _ = ui::on_before_frame(fn() { h.pump() })
+  h
+}
+
+pub fn WebClipboardHost::paste(self : WebClipboardHost) -> Bool {
+  if self.waiting {
+    return true
+  }
+  if signals::untracked(fn() { self.bridge.model.route.get() }) == comma_app_state::Route::Login {
+    return false
+  }
+  if !(self.port.start)() {
+    return false
+  }
+  self.paste_thread = match comma_app::focused_composer_thread() {
+    Some(t) => t
+    None => self.bridge.model.thread_now()
+  }
+  self.paste_workspace = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
+  self.paste_account = signals::untracked(fn() { self.bridge.model.account.get().email })
+  self.waiting = true
+  ui::wake_after(50.0)
+  true
+}
+
+pub fn WebClipboardHost::pump(self : WebClipboardHost) -> Unit {
+  if !self.waiting {
+    return
+  }
+  match (self.port.poll)() {
+    None => ui::wake_after(50.0)
+    Some(said) => {
+      self.waiting = false
+      let signed_out = signals::untracked(fn() { self.bridge.model.route.get() }) == comma_app_state::Route::Login
+      let cur_ws = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
+      let cur_acct = signals::untracked(fn() { self.bridge.model.account.get().email })
+      if signed_out || (self.paste_workspace != "" && self.paste_workspace != cur_ws) || (self.paste_account != "" && self.paste_account != cur_acct) {
+        return
+      }
+      if said.picture_problem == "too_large" && said.files.length() == 0 {
+        self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+          comma_app::msg("file_download_too_large_description", args=[("fileName", "Pasted image.png")]),
+          "",
+          comma_app_state::NoticeTone::NoticeFailed,
+        )))
+        return
+      }
+      let files = web_clip_files(said)
+      if files.length() == 0 {
+        return
+      }
+      self.bridge.picked_for(self.paste_thread, comma_app_state::PickFor::PickAttach, files)
+    }
+  }
+}
+
+fn web_composes_at(route : comma_app_state::Route, settings_open : Bool) -> Bool {
+  if settings_open {
+    return false
+  }
+  match route {
+    comma_app_state::Route::Home => true
+    comma_app_state::Route::Chat(_) => true
+    comma_app_state::Route::Tasks(_, _, Some(_)) => true
+    comma_app_state::Route::InboxOpen(_) => true
+    _ => false
+  }
+}
+
+///|
+/// Handles synthesized Cmd+V (macOS) / Ctrl+V (non-macOS) file/image paste events before falling through
+/// to `comma_bridge::handle_window_key`.
+pub fn web_key_down(
+  bridge : comma_bridge::Bridge,
+  code : Int,
+  mods : Int,
+  primary : Int,
+  root? : view::View,
+  clip? : WebClipboardHost,
+) -> Bool {
+  if code != 1000 + 118 || mods != primary {
+    return false
+  }
+  if comma_app::focused_composer_thread() is Some(_) {
+    return match clip {
+      Some(c) => c.paste()
+      None => false
+    }
+  }
+  let editor_focused = match root {
+    Some(r) => signals::untracked(fn() { ui::focused_editor_in_node(r) })
+    None => false
+  }
+  if editor_focused {
+    return false
+  }
+  let m = bridge.model
+  let here = signals::untracked(fn() {
+    web_composes_at(m.route.get(), m.settings.get() is Some(_)) &&
+      m.palette.get() is None &&
+      m.new_task.get() is None
+  })
+  if !here {
+    return false
+  }
+  match clip {
+    Some(c) => c.paste()
+    None => false
+  }
+}
+
+pub fn install_web_keys(root : view::View, bridge : comma_bridge::Bridge, clip : WebClipboardHost) -> Unit {
+  let primary = if platform_now() == comma_app_state::Platform::MacOS { 8 } else { 2 }
+  comma_bridge::install_keys(root, bridge)
+  ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
+    if web_key_down(bridge, code, mods, primary, root~, clip~) {
+      return true
+    }
+    comma_bridge::handle_window_key(root, bridge, code, mods)
+  })
+}

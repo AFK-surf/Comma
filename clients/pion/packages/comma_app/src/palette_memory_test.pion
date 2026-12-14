@@ -1,0 +1,148 @@
+// The command palette as it comes and goes again and again (AppCommandPalette.tsx over CommandPalette.tsx): each
+// close lets go of all it made, a previewed conversation's floating parts (its selection bar, its dialogs) with it;
+// while it leaves it keeps what it last showed (the search's rows, the hit's preview), as the unmounting React dialog
+// keeps its last render. A Task's find bar lights the match it shows in place (ConversationRoute.tsx
+// `revealMessageId={foundMessageId}`), each match stepped to lit anew.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn pmt_task(id : String, title : String, ago : Int) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state: comma_app_state::TaskState::Done, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms - ago.to_int64() * 60000L, report: "" }
+}
+
+// (the app over `m`, its root kept to count what its tree holds)
+fn pmt_page(m : comma_app_state::AppModel) -> (ui::Tester, Array[view::View]) {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let roots : Array[view::View] = []
+  let t = ui::Tester::tree(fn(root : view::View) { roots.push(root); app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(800.0)
+  (t, roots)
+}
+
+fn pmt_round(m : comma_app_state::AppModel, t : ui::Tester) -> Unit {
+  m.act(comma_app_state::AppAction::OpenPalette)
+  t.run_for(250.0)
+  m.act(comma_app_state::AppAction::ClosePalette)
+  t.run_for(250.0)
+}
+
+test "palette: opened and closed over a previewed conversation, it lets go of all it made each time" {
+  let m = comma_app_state::AppModel::new(tasks=[pmt_task("t-a", "Alpha", 1), pmt_task("t-b", "Beta", 2)], threads=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PreviewThreads([("t-a", cof_messages(6))]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviews([("t-a", comma_app_state::TaskPreviewState::PreviewReady("Step 5"))]))))
+  let (t, roots) = pmt_page(m)
+  let tree = roots[0].tree
+  m.act(comma_app_state::AppAction::OpenPalette)
+  t.run_for(250.0)
+  debug_assert(t.all(view::Role::Region, label="Alpha").length() == 1, "the conversation previewed")
+  m.act(comma_app_state::AppAction::ClosePalette)
+  t.run_for(250.0)
+  let after_one = tree.alive()
+  for _r in 0..<5 {
+    pmt_round(m, t)
+  }
+  // (old behavior: 6 more nodes each time, the selection bar's slot and two dialogs left in the layer for good)
+  debug_assert(tree.alive() == after_one, "as many nodes after six as after one: \{after_one} then \{tree.alive()}")
+  t.dispose()
+}
+
+// (how many words drawn are `w`, and whether a hit's excerpt (its runs) holds `piece`)
+fn pmt_words(t : ui::Tester, w : String) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.words == w {
+      n += 1
+    }
+  }
+  n
+}
+
+fn pmt_runs_hold(t : ui::Tester, piece : String) -> Bool {
+  for d in t.drawn() {
+    if d.words.contains(piece) {
+      return true
+    }
+    for r in d.runs {
+      if r.text.contains(piece) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+test "palette: while it leaves it keeps the search's rows and the hit's preview, never the default ones" {
+  let m = comma_app_state::AppModel::new(tasks=[pmt_task("t-a", "Alpha", 1), pmt_task("t-b", "Beta", 2)], threads=[])
+  let (t, _) = pmt_page(m)
+  // (the palette open on a search whose one hit is Beta's Message; how many "Alpha" are drawn then (the page under it))
+  let found = fn() -> Int {
+    m.act(comma_app_state::AppAction::OpenPalette)
+    t.run_for(300.0)
+    m.act(comma_app_state::AppAction::PaletteType("numbers"))
+    let hit = comma_app_state::TaskHit::{ id: "t-b", title: "Beta", title_marks: [], excerpt: "The quarterly numbers are in.", excerpt_marks: [(14, 21)], message: "m-7", updated_ms: comma_app_state::fixture_now_ms }
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "numbers", status: "ready", hits: [hit], files: [] })))))
+    t.run_for(400.0)
+    debug_assert(t.all(view::Role::Region, label="Beta").length() == 1, "the hit previewed")
+    debug_assert(t.all(view::Role::Region, label="Alpha").length() == 0, "not the newest Task")
+    debug_assert(pmt_runs_hold(t, "quarterly"), "the hit's row")
+    pmt_words(t, "Alpha")
+  }
+  let leaves = fn(how : String, alpha_under : Int) {
+    for i in 0..<3 {
+      t.run_shown(16.0)
+      debug_assert(m.palette.get() == None, "closed in the model at once")
+      // (old behavior: the default rows (Alpha's, Beta's) and the newest Task's preview under the fading card)
+      debug_assert(pmt_runs_hold(t, "quarterly"), "\{how}, frame \{i}: the hit's row kept")
+      if alpha_under >= 0 {
+        debug_assert(pmt_words(t, "Alpha") == alpha_under, "\{how}, frame \{i}: never the newest Task's row or preview: \{pmt_words(t, "Alpha")} over \{alpha_under}")
+      }
+    }
+    t.run_shown(600.0)
+    debug_assert(!pmt_runs_hold(t, "quarterly"), "\{how}: gone")
+  }
+  let under = found()
+  m.act(comma_app_state::AppAction::ClosePalette)
+  leaves("Escape", under)
+  let _ = found()
+  // (the hit chosen: its Task opened under the palette as it leaves, the page's own words changing)
+  m.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteHit("t-b")))
+  leaves("the hit chosen", -1)
+  t.dispose()
+}
+
+// (a ground over the row holding `w` in the lit color (the message revealed: bg-brand-primary at 35%))
+fn pmt_lit(t : ui::Tester, w : String) -> Bool {
+  let lit = comma_ui::alpha(comma_ui::colors().bg_brand_primary, 0.35)
+  let (wx, wy) = drawn_at(t, w)
+  if wx < 0.0 {
+    return false
+  }
+  for d in t.drawn() {
+    if d.ground == lit && d.alpha > 0.0 && wx >= d.x && wx <= d.x + d.w && wy >= d.y && wy <= d.y + d.h {
+      return true
+    }
+  }
+  false
+}
+
+test "find bar: the match it shows is lit in place, each match stepped to lit anew" {
+  let (m, t) = b4_task([b4_reply("m-1", "deploy the build"), b4_reply("m-2", "nothing here"), b4_reply("m-3", "deploy again")])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen("t-q4")))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("deploy")))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-q4", query: "deploy", hits: ["m-1", "m-3"], at: 0, status: "ready" })))))
+  t.run_for(600.0)
+  // (old behavior: brought into sight with no mark on it)
+  debug_assert(pmt_lit(t, "deploy the build"), "the match shown lit")
+  debug_assert(!pmt_lit(t, "deploy again") && !pmt_lit(t, "nothing here"), "only it")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchMove(1)))
+  t.run_for(600.0)
+  debug_assert(pmt_lit(t, "deploy again"), "the next match lit")
+  debug_assert(!pmt_lit(t, "deploy the build"), "the one before no longer")
+  t.dispose()
+}

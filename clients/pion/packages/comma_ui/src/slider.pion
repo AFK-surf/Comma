@@ -157,6 +157,8 @@ pub fn settings_slider_field_node(
   rubber_band_distance~ : Double = 12.0,
   format_value~ : (Double) -> String = fn(v : Double) { "\{v.round().to_int()}%" },
   disabled~ : () -> Bool = fn() { false },
+  spoken_value? : (Double) -> String,
+  trailing? : (view::View) -> Unit,
 ) -> view::View {
   let _ = step
   let span = if most > least { most - least } else { 1.0 }
@@ -271,7 +273,12 @@ pub fn settings_slider_field_node(
       .says(view::Live::By(fn() {
         let now = slider_clamp_d(value().round(), least, most)
         let acts : Array[view::Action] = if disabled() { [] } else { [view::Action::Increment, view::Action::Decrement] }
-        Some(view::said(view::Role::Slider, label=label(), value=format_value(now), range=(least, now, most), actions=acts))
+        // (`aria-valuetext`: its own words where it has them (`valueText`), else the value shown)
+        let spoken = match spoken_value {
+          Some(f) => f(now)
+          None => format_value(now)
+        }
+        Some(view::said(view::Role::Slider, label=label(), value=spoken, range=(least, now, most), actions=acts))
       }))
       // Elastic rubber-band shift when dragged past `least` or `most` (SettingsSliderField.tsx).
       .shift(view::Live::By(fn() {
@@ -510,5 +517,10 @@ pub fn settings_slider_field_node(
       size=Size::Sm,
       disabled=fn() { disabled() || (value() - default_val).abs() < 0.5 },
     )
+    // (`trailing`: controls after the Reset button, as Notch width's Preview on notch)
+    match trailing {
+      Some(t) => t(row)
+      None => ()
+    }
   })
 }

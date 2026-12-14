@@ -1,4 +1,4 @@
-// The native host's side of the core's mesh (`Effect::MeshOpen`, `MeshAsk`, `MeshStream`, `MeshCancel`): one thread of the net
+// The native host's side of the core's mesh (`Effect::MeshOpen`, `MeshAsk`, `MeshStream`, `MeshDuplex`, `MeshCancel`): one thread of the net
 // worker's owns the clients' iroh (comma_mesh, loaded from where the app carries it: `NetHost::set_mesh_lib`) and runs
 // its links to stations as one loop (`comma_mesh::MeshHub`), so a station slow to answer holds no other. It starts with
 // the first endpoint the core asks for, and says each answer to the host's inbox. Without the library every request
@@ -13,6 +13,11 @@ pub enum MeshJob {
   Open(Int, String, ImmArray[String], String)
   // id, link, station, relays, ips, credential, method, path, headers, body ("" none), timeout (ms), a stream
   Ask(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], String, Int, Bool)
+  // A two-way stream: id, link, station, relays, ips, credential, method, path, headers, timeout (ms); what is
+  // written on it, and its writing side finished.
+  Duplex(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], Int)
+  Write(Int, ImmBytes)
+  CloseWrite(Int)
   Cancel(Int)
   // A socket through Salix: id, its URL, its single-use ticket; and its close.
   Carry(Int, String, String)
@@ -170,6 +175,29 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
             }
           }
           None => events.send(mesh_said(id, comma_mesh::MeshOutcome::Failed("unavailable", "No endpoint is bound.")))
+        }
+        MeshJob::Duplex(id, link, station, relays, ips, credential, method, path, headers, timeout) =>
+        match hub {
+          Some(h) => {
+            let mut at = ips.to_array()
+            for p in peers {
+              if p.0 == station {
+                at = p.1.to_array()
+              }
+            }
+            h.duplex(id, comma_mesh::MeshAsk::{ link, station, relays: relays.to_array(), ips: at, credential, method, path, headers: headers.to_array(), body: Bytes::new(0), timeout_ms: timeout })
+          }
+          None => events.send(mesh_said(id, comma_mesh::MeshOutcome::Failed("unavailable", "No endpoint is bound.")))
+        }
+        MeshJob::Write(id, bytes) =>
+        match hub {
+          Some(h) => h.write(id, bytes.to_bytes())
+          None => ()
+        }
+        MeshJob::CloseWrite(id) =>
+        match hub {
+          Some(h) => h.close_write(id)
+          None => ()
         }
         MeshJob::Cancel(id) =>
         match hub {

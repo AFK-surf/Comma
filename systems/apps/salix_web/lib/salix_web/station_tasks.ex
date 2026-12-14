@@ -1906,6 +1906,7 @@ defmodule SalixWeb.StationTasks do
   """
   def notice(group, conversation, agent_id, key, text, kind \\ "sandbox_notice") do
     row = %{conversation_id: conversation, agent_id: agent_id}
+    interruption = if kind == "sandbox_notice", do: sandbox_interruption(key)
 
     with {:ok, participant_id} <- worker(group, row),
          {:ok, appended} = written <-
@@ -1916,10 +1917,10 @@ defmodule SalixWeb.StationTasks do
              "participant_id" => participant_id,
              "content" => truncate(text),
              "client_request_id" => "sandbox-notice:" <> digest([conversation, key]),
-             "metadata" => %{"kind" => kind}
+             "metadata" => notice_metadata(kind, interruption)
            }) do
       if kind == "sandbox_notice" and new_message?(appended),
-        do: interrupted(:sandbox, sandbox_interruption(key))
+        do: interrupted(:sandbox, interruption)
 
       written
     end
@@ -1934,6 +1935,17 @@ defmodule SalixWeb.StationTasks do
     "billing" => :billing,
     "billing-error" => :billing_unavailable
   }
+
+  # The interruptions after which the sandbox runs nothing more of the Task
+  # until someone writes in it: a Task that goes into review by itself fails
+  # on them (`SalixIM.StationTaskWatch`). Billing that did not answer starts
+  # nothing until someone replies, too. A sandbox remade goes on by itself.
+  @terminal_interruptions [:sandbox_failed, :sandbox_lost, :billing, :billing_unavailable]
+
+  defp notice_metadata(kind, reason) when reason in @terminal_interruptions,
+    do: %{"kind" => kind, "sandbox_interruption" => Atom.to_string(reason)}
+
+  defp notice_metadata(kind, _reason), do: %{"kind" => kind}
 
   defp sandbox_interruption(key),
     do: @sandbox_interruptions[key |> String.split(":", parts: 2) |> hd()]
@@ -2210,12 +2222,30 @@ defmodule SalixWeb.StationTasks do
         unmerged: answer["unmerged"] == true,
         standing_unknown: answer["standing_unknown"] == true
       }
+      |> put_last_turn_outcome(answer)
     else
       nil
     end
   end
 
   defp parse_single_status(_answer), do: nil
+
+  defp put_last_turn_outcome(parsed, answer) do
+    if Map.has_key?(answer, "last_turn_outcome") do
+      outcome =
+        case answer["last_turn_outcome"] do
+          "completed" -> :completed
+          "failed" -> :failed
+          "aborted" -> :aborted
+          nil -> :none
+          _other -> :unknown
+        end
+
+      Map.put(parsed, :last_turn_outcome, outcome)
+    else
+      parsed
+    end
+  end
 
   defp parse_slot_status(%{"state" => state, "pending" => pending, "session" => sess} = entry)
        when is_map_key(@session_states, state) and is_integer(pending) and pending >= 0 and
@@ -2255,7 +2285,7 @@ defmodule SalixWeb.StationTasks do
         nil
       end
 
-    %{
+    agg = %{
       state: agg_state,
       pending: pending,
       for_ms: for_ms,
@@ -2266,6 +2296,23 @@ defmodule SalixWeb.StationTasks do
       standing_unknown: Enum.any?(slots, & &1.standing_unknown),
       slots: slots
     }
+
+    if Enum.any?(slots, &Map.has_key?(&1, :last_turn_outcome)) do
+      outcomes = Enum.map(slots, &Map.get(&1, :last_turn_outcome, :none))
+
+      last_turn_outcome =
+        cond do
+          Enum.any?(outcomes, &(&1 == :failed)) -> :failed
+          Enum.any?(outcomes, &(&1 == :aborted)) -> :aborted
+          Enum.any?(outcomes, &(&1 == :unknown)) -> :unknown
+          Enum.any?(outcomes, &(&1 == :completed)) -> :completed
+          true -> :none
+        end
+
+      Map.put(agg, :last_turn_outcome, last_turn_outcome)
+    else
+      agg
+    end
   end
 
   @doc """
@@ -4539,93 +4586,99 @@ defmodule SalixWeb.StationTasks do
     # On single-session Tasks, omit messages explicitly invisible to the sole active
     # worker (`visible_to_slots == []`) so neither their body nor attachments reach a
     # legacy single-session Station, while keeping the full `through` watermark.
-    rendered_messages =
-      messages
-      |> Enum.map(&message(&1, conversation, device, routing))
-      |> then(fn list ->
-        if needs_multi_session? do
-          list
-        else
-          Enum.reject(list, &(&1["visible_to_slots"] == []))
-        end
-      end)
-      |> named(tenant, group)
+    # A Task made from a Task request tells its Worker, with each person's
+    # Message, whose request it is and where the reply goes: one read of the
+    # Task per put, none when the put holds no person's Message. A transient
+    # read failure blocks the put so the Worker is never given an unguided prompt.
+    with {:ok, task} <- task_request_task(group, conversation, messages) do
+      rendered_messages =
+        messages
+        |> Enum.map(&message(&1, conversation, device, routing, task))
+        |> then(fn list ->
+          if needs_multi_session? do
+            list
+          else
+            Enum.reject(list, &(&1["visible_to_slots"] == []))
+          end
+        end)
+        |> named(tenant, group)
 
-    # `answered`: with all that the station is given, through which Message its
-    # Sessions answered the Task already. It hands none of those to a Session.
-    confirmed_claims = confirmed_claims_for(rows)
+      # `answered`: with all that the station is given, through which Message its
+      # Sessions answered the Task already. It hands none of those to a Session.
+      confirmed_claims = confirmed_claims_for(rows)
 
-    params =
-      %{
-        "task" => conversation,
-        "messages" => rendered_messages,
-        "through" => through
-      }
-      |> put_answered(thread_answered)
-      |> put_multi_routing(routing_rows, routing)
-      |> put_links(group, conversation)
-      |> then(fn p ->
-        if confirmed_claims != [], do: Map.put(p, "confirmed_claims", confirmed_claims), else: p
-      end)
+      params =
+        %{
+          "task" => conversation,
+          "messages" => rendered_messages,
+          "through" => through
+        }
+        |> put_answered(thread_answered)
+        |> put_multi_routing(routing_rows, routing)
+        |> put_links(group, conversation)
+        |> then(fn p ->
+          if confirmed_claims != [], do: Map.put(p, "confirmed_claims", confirmed_claims), else: p
+        end)
 
-    # Capture connection generation (`run_id`) and capabilities atomically BEFORE
-    # `task.put` so a reconnect during the RPC cannot have its reset `sent` overwritten
-    # by a stale put and legacy stations never receive multi-session payloads.
-    pinned_run_id = Keyword.get(opts, :pinned_run_id)
+      # Capture connection generation (`run_id`) and capabilities atomically BEFORE
+      # `task.put` so a reconnect during the RPC cannot have its reset `sent` overwritten
+      # by a stale put and legacy stations never receive multi-session payloads.
+      pinned_run_id = Keyword.get(opts, :pinned_run_id)
 
-    case admitted_run_with_caps(tenant, group, device) do
-      {:error, :device_offline} ->
-        :unreachable
+      case admitted_run_with_caps(tenant, group, device) do
+        {:error, :device_offline} ->
+          :unreachable
 
-      {:error, reason} ->
-        {:error, reason}
+        {:error, reason} ->
+          {:error, reason}
 
-      {:ok, run_id, caps} ->
-        cond do
-          is_binary(pinned_run_id) and run_id != pinned_run_id ->
-            # Independent pagination pinned to an earlier generation: stop immediately
-            # without sending stale-cursor messages to the new connection.
-            :stale
+        {:ok, run_id, caps} ->
+          cond do
+            is_binary(pinned_run_id) and run_id != pinned_run_id ->
+              # Independent pagination pinned to an earlier generation: stop immediately
+              # without sending stale-cursor messages to the new connection.
+              :stale
 
-          needs_multi_session? and not SalixStore.StationReadiness.multi_session_ready?(caps) ->
-            # Legacy/incompatible station lacks `multi_session_tasks`: never claim `run_id`,
-            # never send a multi-session `task.put` payload, never advance watermarks, and
-            # never delete healthy bindings.
-            Logger.warning(
-              "skipping multi-session task.put for station without multi_session_tasks capability: group=#{group} task=#{conversation} device=#{device}"
-            )
+            needs_multi_session? and not SalixStore.StationReadiness.multi_session_ready?(caps) ->
+              # Legacy/incompatible station lacks `multi_session_tasks`: never claim `run_id`,
+              # never send a multi-session `task.put` payload, never advance watermarks, and
+              # never delete healthy bindings.
+              Logger.warning(
+                "skipping multi-session task.put for station without multi_session_tasks capability: group=#{group} task=#{conversation} device=#{device}"
+              )
 
-            :unreachable
+              :unreachable
 
-          true ->
-            # Claim `connector_run_id` on any snapshot rows joined while offline (empty run_id)
-            # before sending `task.put`, so strict `connector_run_id = $run_id` fencing holds.
-            _ =
-              StationTaskSessions.claim_run_id(
+            true ->
+              # Claim `connector_run_id` on any snapshot rows joined while offline (empty run_id)
+              # before sending `task.put`, so strict `connector_run_id = $run_id` fencing holds.
+              _ =
+                StationTaskSessions.claim_run_id(
+                  group,
+                  conversation,
+                  device,
+                  snapshot_sessions,
+                  run_id
+                )
+
+              send_put(
+                rows,
+                tenant,
                 group,
                 conversation,
                 device,
+                answered,
+                through,
+                session_watermarks,
                 snapshot_sessions,
-                run_id
+                params,
+                run_id,
+                invited_again,
+                needs_multi_session?,
+                opts
               )
-
-            send_put(
-              rows,
-              tenant,
-              group,
-              conversation,
-              device,
-              answered,
-              through,
-              session_watermarks,
-              snapshot_sessions,
-              params,
-              run_id,
-              invited_again,
-              needs_multi_session?,
-              opts
-            )
-        end
+          end
+      end
     end
   end
 
@@ -5556,7 +5609,7 @@ defmodule SalixWeb.StationTasks do
   # that station that posted it, one taking part now or one a Session of it
   # took the place of since (it lost the Task and was invited again): the
   # station keeps it as its Session's own, with what it declared.
-  defp message(message, conversation, device, routing) do
+  defp message(message, conversation, device, routing, task) do
     metadata = message["metadata"] || %{}
 
     author =
@@ -5573,7 +5626,10 @@ defmodule SalixWeb.StationTasks do
             else: %{"kind" => "agent", "id" => agent_id}
 
         match?(%{"actor_type" => "user", "user_id" => user_id} when is_binary(user_id), message) ->
+          name = if is_binary(message["user_name"]), do: String.trim(message["user_name"])
+
           %{"kind" => "person", "id" => message["user_id"]}
+          |> put_present("name", name)
 
         true ->
           %{"kind" => "ember", "id" => message["actor_type"] || "salix"}
@@ -5582,7 +5638,7 @@ defmodule SalixWeb.StationTasks do
     %{
       "seq" => message["seq"],
       "author" => author,
-      "text" => message_text(message, conversation),
+      "text" => message_text(message, conversation, task),
       "declared" => metadata["declared"],
       "at" => message["created_at"]
     }
@@ -5718,16 +5774,41 @@ defmodule SalixWeb.StationTasks do
 
   defp file_source(_message), do: {nil, []}
 
-  defp message_text(message, conversation) do
+  defp message_text(message, conversation, task) do
     base = message_text(message)
 
-    case message["task_loop_request"] do
-      %{"cadence" => %{}} = loop ->
-        guidance = SalixIM.TaskLoop.station_worker_guidance(loop, conversation)
-        if base == "", do: guidance, else: base <> "\n\n" <> guidance
+    loop_guidance =
+      case message["task_loop_request"] do
+        %{"cadence" => %{}} = loop -> SalixIM.TaskLoop.station_worker_guidance(loop, conversation)
+        _ -> ""
+      end
 
-      _ ->
-        base
+    {perspective_guidance, reply_guidance} =
+      if is_map(task) and message["actor_type"] == "user" and
+           get_in(message, ["metadata", "kind"]) not in ["sandbox_notice", "cloud_vm_notice"] do
+        {
+          SalixIM.TaskRequestContext.station_message_guidance(message, task),
+          SalixIM.TaskRequestTask.station_worker_guidance(task)
+        }
+      else
+        {"", ""}
+      end
+
+    [base, loop_guidance, perspective_guidance, reply_guidance]
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join("\n\n")
+  end
+
+  defp task_request_task(group, conversation, messages) do
+    if Enum.any?(messages, &(&1["actor_type"] == "user")) and
+         function_exported?(conversations(), :task, 2) do
+      case conversations().task(group, conversation) do
+        {:ok, %{} = task} -> {:ok, task}
+        {:error, :not_found} -> {:ok, nil}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      {:ok, nil}
     end
   end
 
@@ -5876,6 +5957,7 @@ defmodule SalixWeb.StationTasks do
           )
           |> put_cannot_start(params["cannot_start"])
           |> put_turn_failed(params["turn_failed"])
+          |> put_station_notice(params["station_notice"])
       }
 
       with {:ok, _answered} <- answered([row], row.group_id, row.conversation_id, view.device_id),
@@ -5938,6 +6020,29 @@ defmodule SalixWeb.StationTasks do
   end
 
   defp put_turn_failed(metadata, _turn_failed), do: metadata
+
+  # The station's own notice (e.g. a stopped turn/wait or checkout failure):
+  # tagged so watches and Task Request tracking never mistake it for a Worker reply.
+  defp put_station_notice(metadata, "stopped") do
+    if Map.has_key?(metadata, "message_type") do
+      metadata
+    else
+      Map.merge(metadata, %{
+        "message_type" => "task_turn_stopped",
+        "station_notice" => "stopped"
+      })
+    end
+  end
+
+  defp put_station_notice(metadata, true) do
+    if Map.has_key?(metadata, "message_type") do
+      metadata
+    else
+      Map.put(metadata, "station_notice", true)
+    end
+  end
+
+  defp put_station_notice(metadata, _station_notice), do: metadata
 
   defp turn_interruption(%{"cannot_start" => %{"error" => error}})
        when is_binary(error) and error != "",

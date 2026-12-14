@@ -1,0 +1,67 @@
+// Settings › General › `/new-task` as AppSettingsRoute.tsx keeps it (`general.new-task`, `NewStationTaskDialog
+// choiceEditor`): while its choices are remembered, the toggle's row holds an editor of them (what it makes, then where
+// it runs and the model, or a request's recipient), each pick remembered at once; turned off, or Settings closed, the
+// editor lets the draft go and makes nothing.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn choices_page(remember : Bool) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::slash_new_task_remember_pref, if remember { "true" } else { "false" }))))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let t = page(m)
+  t.run_for(800.0)
+  (m, t, fx)
+}
+
+test "Settings › /new-task: the remembered choices' editor shows only while they are remembered" {
+  let (m, t, _) = choices_page(false)
+  debug_assert(shows(t, msg("settings_new_task_remember")), "the toggle's row")
+  debug_assert(!shows(t, msg("station_task_machine")) && !shows(t, msg("station_task_model")), "no editor while nothing is remembered")
+  debug_assert(m.new_task.get() is None, "no draft held")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::slash_new_task_remember_pref, "true"))))
+  t.run_for(800.0)
+  debug_assert(m.new_task_for.get() == comma_app_state::new_task_choices_for, "the editor holds the draft")
+  debug_assert(!m.new_task_open.get() && t.query(view::Role::Dialog, label=msg("station_task_new")) is None, "never the New task window")
+  debug_assert(shows(t, msg("station_task_new")) && shows(t, msg("station_task_machine")) && shows(t, msg("station_task_model")), "what it makes, where it runs and the model")
+  debug_assert(t.query(view::Role::Button, label=msg("station_task_create")) is None, "it makes nothing")
+  // Turned off, the editor lets the draft go.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::slash_new_task_remember_pref, "false"))))
+  t.run_for(800.0)
+  debug_assert(m.new_task.get() is None && !shows(t, msg("station_task_machine")), "let go once nothing is remembered")
+  t.dispose()
+}
+
+test "Settings › /new-task: a pick in the editor is remembered at once; it starts from what is remembered" {
+  let (m, t, fx) = choices_page(true)
+  m.act(comma_app_state::AppAction::NewTaskKind("request"))
+  m.act(comma_app_state::AppAction::NewTaskRecipient("grant-lin", "Lin"))
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetPref("slashNewTaskChoice", "request\ngrant-lin\nLin\n\n"))), "the request and its recipient remembered")
+  debug_assert(shows(t, msg("task_requests_recipient")) && shows(t, "Lin"), "the recipient's row")
+  // Closed, the draft goes with Settings; opened again, the editor starts from what was remembered.
+  m.act(comma_app_state::AppAction::CloseSettings)
+  t.run_for(300.0)
+  debug_assert(m.new_task.get() is None && m.new_task_for.get() == "", "the draft let go with Settings")
+  let mut made = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::StartTask(_, _) => made += 1
+      _ => ()
+    }
+  }
+  debug_assert(made == 0, "nothing made")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_for(800.0)
+  match m.new_task.get() {
+    Some(d) => debug_assert(d.asking && d.recipient == "grant-lin" && d.recipient_name == "Lin", "the remembered request")
+    None => debug_assert(false, "the editor holds a draft again")
+  }
+  t.dispose()
+}

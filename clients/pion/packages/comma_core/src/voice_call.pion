@@ -11,6 +11,7 @@
 // - Sends `client.metrics` every 10 s while connected and once before `session.end` on hang-up.
 
 import "comma_protocol"
+import "comma_workspace"
 import "json"
 
 pub let VOICE_RESUME_WINDOW_MS : Int64 = 15000L
@@ -209,7 +210,7 @@ fn Core::voice_call_start(self : Core, raw_ws : String) -> Unit {
     return
   }
   match self.ws_meta.get(ws) {
-    Some((kind, _, _)) => if kind == "team" {
+    Some((kind, _, _)) => if !comma_workspace::workspace_grants(kind).voice {
       self.voice_call_fail_start("forbidden")
       return
     }

@@ -89,7 +89,7 @@ test "Task details P1-163: a coding Task's changes say their files and lines; pr
 }
 
 fn tcm_person(id : String, name : String, role : String) -> comma_app_state::TaskPerson {
-  comma_app_state::TaskPerson::{ id, name, email: "", seat: "", at_sign: false, guest: false, role }
+  comma_app_state::TaskPerson::{ id, name, email: "", seat: "", at_sign: false, guest: false, role, avatar: "" }
 }
 
 test "Task together P1-171: its people as faces and a count; the host removes one; one who joined leaves once they confirm, and the Task closes" {
@@ -131,6 +131,20 @@ test "Task together P1-171: its people as faces and a count; the host removes on
   j.run_for(400.0)
   debug_assert(m2.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), "the Task closed")
   j.dispose()
+  // (host of an open collaborative Task: Close collaboration asks first then dispatches SetTaskStatus cancelled)
+  let (m3, fx3, h) = tcm_page("t-q4")
+  tcm_work(m3, comma_app_state::WorkFeed::Me("u-me"))
+  tcm_work(m3, comma_app_state::WorkFeed::People([comma_app_state::TaskPeople::{ task: "t-q4", role: "host", membership: "", people: [tcm_person("u-me", "Me", "host"), tcm_person("u-lin", "Lin", "active")], open: true, limit: 50, count: 1 }]))
+  h.run_for(400.0)
+  h.click(view::Role::Button, label=msg("people_members"))
+  h.run_for(400.0)
+  h.click(view::Role::Button, label=msg("people_collab_close"))
+  h.run_for(400.0)
+  debug_assert(shows(h, msg("people_collab_close_title")) && !fx3.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::CloseCollaboration("t-q4", false))), "asked first before closing")
+  h.click(view::Role::Button, label=msg("people_collab_close_confirm"))
+  h.run_for(400.0)
+  debug_assert(fx3.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::CloseCollaboration("t-q4", false))), "host closed collaboration")
+  h.dispose()
 }
 
 test "Task files P2-250: a Task together's file has its menu at its …; Add puts it in the composer's strip by reference" {

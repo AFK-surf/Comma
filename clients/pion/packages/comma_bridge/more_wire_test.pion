@@ -8,6 +8,8 @@ import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
 import "signals"
+import "ui"
+import "view"
 
 fn more(r : Run, c : comma_app_state::MoreCmd) -> Unit {
   r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(c)))
@@ -448,4 +450,204 @@ test "more wire: an avatar refused 503 under a code of the server's own that rea
     Some(comma_app_state::MediaState::MediaRefused(why)) => debug_assert(why == "http_503:http_404" && comma_app_state::avatar_read_retryable(why), "a transient 503: " + why)
     _ => debug_assert(false, "no refusal in the model")
   }
+}
+
+test "more wire: collaboration member avatar key resolves to CollaborationAvatar route and roster keeps user id" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  let av_key = comma_app::collab_avatar_key("g_h", "t_j", "u_host", "av_9")
+  debug_assert(av_key != "", "collab avatar key encoded")
+  let ok_src = match b.media_source(av_key) {
+    Some(comma_protocol::FileSource::CollaborationAvatar(g, t, u, r)) => g == "g_h" && t == "t_j" && u == "u_host" && r == "av_9"
+    _ => false
+  }
+  debug_assert(ok_src, "collab avatar key resolves to FileSource::CollaborationAvatar")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(av_key))))
+  settle()
+  debug_assert(host.has_request("GET", "/v1/comma/collaborations/g_h/t_j/members/u_host/avatar/av_9"), "collaboration member avatar requested:" + waiting_paths(host))
+
+  // Roster feed must keep user id (`p.id`) rather than seat id (`m.id`) so ChatSender actor lookup matches.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadMembers("t_1"))))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_1/collaborations/t_1/members", 200, "{\"data\":[{\"id\":\"seat_99\",\"person\":{\"id\":\"u_kai\",\"name\":\"Kai\",\"email\":\"kai@example.com\",\"avatar_id\":\"av_k\"},\"status\":\"active\"}],\"membership\":{\"open\":true,\"limit\":20,\"count\":1}}"), "roster answered")
+  settle()
+  let roster = b.model.more.roster.get()
+  debug_assert(roster.length() == 1 && roster[0].id == "u_kai" && roster[0].name == "Kai", "roster id is user id u_kai, not seat_99")
+}
+
+test "more wire: HTML chat attachment reads 10,000,001B via ranged spans up to 10 MiB while non-HTML keeps 10,000,000B whole_of bound" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  let home = "{\"data\":[" +
+    "{\"message_id\":\"m_html\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u_1\",\"content\":[" +
+    "{\"type\":\"file\",\"file_name\":\"big.html\",\"mime_type\":\"text/html\",\"size\":10000001}," +
+    "{\"type\":\"file\",\"file_name\":\"huge.html\",\"mime_type\":\"text/html\",\"size\":10485761}," +
+    "{\"type\":\"file\",\"file_name\":\"big.png\",\"mime_type\":\"image/png\",\"size\":10000001}" +
+    "]}]}"
+  debug_assert(home_history(host, "g_1", "r_1", home), "home messages")
+  settle()
+
+  // 1. 10,000,001B HTML attachment succeeds via two ranged spans (8 MiB + remainder), exceeding FILE_READ_MAX (10,000,000).
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia("att:m_html:0"))))
+  settle()
+  let req1 = host.find("GET", "/v1/comma/groups/g_1/conversations/r_1/messages/m_html/attachments/0")
+  debug_assert(req1 is Some(_), "first HTML range requested")
+  match req1 {
+    Some(r) => {
+      let part1 = Bytes::new(8388608)
+      part1[0] = b'<'
+      host.answer_id(r.id, 206, [("content-type", "text/html; charset=utf-8"), ("content-range", "bytes 0-8388607/10000001")], part1)
+    }
+    None => ()
+  }
+  settle()
+  let req2 = host.find("GET", "/v1/comma/groups/g_1/conversations/r_1/messages/m_html/attachments/0")
+  debug_assert(req2 is Some(_), "second HTML range requested")
+  match req2 {
+    Some(r) => {
+      let part2 = Bytes::new(10000001 - 8388608)
+      part2[part2.length() - 1] = b'>'
+      host.answer_id(r.id, 206, [("content-type", "text/html; charset=utf-8"), ("content-range", "bytes 8388608-10000000/10000001")], part2)
+    }
+    None => ()
+  }
+  settle()
+  let got_html = match b.model.media_of("att:m_html:0") {
+    Some(comma_app_state::MediaState::MediaHere(bs, ty)) => bs.length() == 10000001 && bs[0] == b'<' && bs[10000000] == b'>' && ty.contains("text/html")
+    _ => false
+  }
+  debug_assert(got_html, "10,000,001B HTML attachment delivered whole via ranged read")
+  debug_assert(b.ports.core.media_span_cache_size() == (0, 0), "consumed HTML spans released from core after assembly")
+
+  // (P1-2: a host that saves whole files (no streamed downloads, as the browser's) saves the HTML read in parts from
+  // what the view holds: never asked again whole (refused too_large past FILE_READ_MAX), the preview kept)
+  let saved : Array[(String, Int)] = []
+  b.on_save(fn(n : String, data : Bytes) { saved.push((n, data.length())); Ok("/Downloads/" + n) })
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile("att:m_html:0", "big.html"))))
+  settle()
+  debug_assert(saved.length() == 1 && saved[0].0 == "big.html" && saved[0].1 == 10000001, "saved whole from the view's bytes: \{saved.length()}")
+  debug_assert(!host.has_request("GET", "/v1/comma/groups/g_1/conversations/r_1/messages/m_html/attachments/0"), "not read again")
+  let kept = match b.model.media_of("att:m_html:0") {
+    Some(comma_app_state::MediaState::MediaHere(bs, _)) => bs.length() == 10000001
+    _ => false
+  }
+  debug_assert(kept, "the preview's bytes kept, never refused too_large")
+
+  // 2. 10,485,761B HTML attachment (> 10 MiB) is rejected as too_large without hitting the wire.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia("att:m_html:1"))))
+  settle()
+  debug_assert(b.model.media_of("att:m_html:1") == Some(comma_app_state::MediaState::MediaRefused("too_large")), ">10 MiB HTML refused as too_large")
+  debug_assert(!host.has_request("GET", "/v1/comma/groups/g_1/conversations/r_1/messages/m_html/attachments/1"), ">10 MiB HTML skipped network fetch")
+
+  // 3. Non-HTML 10,000,001B attachment still uses whole_of and fails too_large (FILE_READ_MAX = 10,000,000 preserved).
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia("att:m_html:2"))))
+  settle()
+  match host.find("GET", "/v1/comma/groups/g_1/conversations/r_1/messages/m_html/attachments/2") {
+    Some(r) => host.answer_id(r.id, 206, [("content-type", "image/png"), ("content-range", "bytes 0-10000000/10000001")], Bytes::new(16))
+    None => debug_assert(false, "non-HTML attachment requested")
+  }
+  settle()
+  debug_assert(b.model.media_of("att:m_html:2") == Some(comma_app_state::MediaState::MediaRefused("too_large")), "non-HTML attachment keeps 10,000,000B whole_of bound")
+}
+
+test "more wire: multi-file ranged HTML previews keep core span cache at zero bytes after each completion" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  let mut parts = ""
+  for i in 0..<6 {
+    if i > 0 { parts = parts + "," }
+    parts = parts + "{\"type\":\"file\",\"file_name\":\"p" + i.to_string() + ".html\",\"mime_type\":\"text/html\",\"size\":10000001}"
+  }
+  let home = "{\"data\":[{\"message_id\":\"m_multi\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u_1\",\"content\":[" + parts + "]}]}"
+  debug_assert(home_history(host, "g_1", "r_1", home), "home messages")
+  settle()
+  let part1 = Bytes::new(8388608)
+  let part2 = Bytes::new(10000001 - 8388608)
+  for i in 0..<6 {
+    let key = "att:m_multi:" + i.to_string()
+    let path = "/v1/comma/groups/g_1/conversations/r_1/messages/m_multi/attachments/" + i.to_string()
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
+    settle()
+    match host.find("GET", path) {
+      Some(r) => host.answer_id(r.id, 206, [("content-type", "text/html"), ("content-range", "bytes 0-8388607/10000001")], part1)
+      None => debug_assert(false, "first chunk requested for " + key)
+    }
+    settle()
+    match host.find("GET", path) {
+      Some(r) => host.answer_id(r.id, 206, [("content-type", "text/html"), ("content-range", "bytes 8388608-10000000/10000001")], part2)
+      None => debug_assert(false, "second chunk requested for " + key)
+    }
+    settle()
+    debug_assert(b.ports.core.media_span_cache_size() == (0, 0), "span cache cleared after previewing " + key)
+  }
+  let mut bytes_held = 0
+  for i in 0..<6 {
+    match b.model.media_of("att:m_multi:" + i.to_string()) {
+      Some(comma_app_state::MediaState::MediaHere(bs, _)) => bytes_held = bytes_held + bs.length()
+      _ => ()
+    }
+  }
+  debug_assert(bytes_held <= comma_core::MEDIA_CACHE_BYTES, "retained HTML bytes bounded <= 48 MB: " + bytes_held.to_string())
+  debug_assert(b.model.media_of("att:m_multi:5") is Some(comma_app_state::MediaState::MediaHere(_, _)), "most recent HTML preview retained")
+  debug_assert(b.model.media_of("att:m_multi:0") is None, "oldest HTML preview evicted under 48 MB budget")
+}
+
+test "more wire: cold start opening a historical task names a departed member from People and reads their avatar" {
+  let (host, b, settle) = signed_in_host("{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  // Empty cache on cold start: People contacts have never been opened yet.
+  debug_assert(b.model.settings_feed.get().people is None, "People contacts start unloaded on cold start")
+  debug_assert(home_history(host, "g_1", "r_1", "{\"data\":[]}"), "home messages")
+  settle()
+  let tasks = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_hist\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"History\",\"updated_at\":1720000000}]}"
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, tasks), "tasks list:" + waiting_paths(host))
+  settle()
+  // Open historical task directly without visiting People or Settings.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_hist"))))
+  settle()
+  let msgs = "{\"data\":[{\"message_id\":\"m_old\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u_left\",\"content\":[{\"type\":\"text\",\"text\":\"Earlier note\"}]}]}"
+  debug_assert(host.answer_detail("g_1", "t_hist", msgs), "historical task messages:" + waiting_paths(host))
+  settle()
+  settle()
+
+  // The workspace's Requests page (watched while signed in) reads People's grants and targets: answered, the rest of
+  // the page empty, so it shows.
+  debug_assert(host.has_request("GET", "/v1/comma/workspaces/ws_1/task-request-grants"), "cold start fetches People grants:" + waiting_paths(host))
+  debug_assert(host.has_request("GET", "/v1/comma/task-request-targets?workspace_id=ws_1"), "cold start fetches People targets:" + waiting_paths(host))
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_1/task-request-grants", 200, "[]"), "grants answered")
+  let _ = host.respond("GET", "/v1/comma/workspaces/ws_1/task-requests?status=all", 200, "{\"data\":[]}")
+  let _ = host.respond("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1", 200, "{\"data\":[]}")
+  let _ = host.respond("GET", "/v1/comma/provider-links", 200, "{\"data\":[]}")
+  let _ = host.respond("GET", "/v1/comma/workspaces/ws_1/task-request-own", 200, "{\"mode\":\"review\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces/ws_1/swarm-requests", 200, "{\"data\":[],\"next_cursor\":null}")
+  let _ = host.respond("GET", "/v1/comma/workspaces/ws_1/cft-swarm-targets", 200, "{\"data\":[]}")
+  let _ = host.respond("GET", "/v1/comma/me/cft-personal-links", 200, "{\"links\":[]}")
+  debug_assert(host.respond("GET", "/v1/comma/task-request-targets?workspace_id=ws_1", 200, "{\"data\":[{\"grant_id\":\"gr_left\",\"workspace\":{\"id\":\"ws_left\",\"name\":\"Mina's\",\"owner\":{\"id\":\"u_left\",\"name\":\"Mina Contact\",\"email\":\"mina@example.com\",\"avatar_id\":\"av_left\"}},\"mode\":\"review\",\"daily_limit\":20,\"pending_limit\":5,\"sent_today\":0,\"pending\":0}]}"), "targets answered")
+  settle()
+
+  // Model's settings_feed.people is now populated with Mina Contact and her canonical person_avatar_key.
+  let expected_av = comma_app::person_avatar_key("u_left", "av_left")
+  let mut found_person = false
+  for p in b.model.settings_feed.get().people.unwrap_or([]) {
+    if p.id == "u_left" && p.name == "Mina Contact" && p.avatar == expected_av {
+      found_person = true
+    }
+  }
+  let mut seen_people = ""
+  for p in b.model.settings_feed.get().people.unwrap_or([]) {
+    seen_people = seen_people + " " + p.id + "/" + p.name + "/" + p.avatar
+  }
+  debug_assert(found_person, "departed member populated in settings_feed.people from cold start:" + seen_people + " waiting:" + waiting_paths(host))
+
+  // Mounting the real app view on this cold-started model renders "Mina Contact" and drives a real avatar HTTP GET.
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_app::app_root(root, b.model)
+  }, w=1280.0, h=800.0)
+  t.run_for(300.0)
+  settle()
+  let mut saw_name = false
+  for d in t.drawn() {
+    if d.words.contains("Mina Contact") {
+      saw_name = true
+    }
+  }
+  debug_assert(saw_name, "cold-start rendered chat displays departed member name Mina Contact")
+  debug_assert(host.has_request("GET", "/v1/comma/task-request-targets/gr_left/avatar/av_left?workspace_id=ws_1"), "cold-start departed member avatar fetched on wire by real chat UI:" + waiting_paths(host))
+  t.dispose()
 }

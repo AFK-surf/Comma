@@ -204,6 +204,7 @@ pub fn project_synch_list_files(
           versions: 1,
           kind: comma_app_state::FileKind::KindOther,
           body: "",
+          mime: "",
         })
       }
       prefix.push(dir_name)
@@ -225,6 +226,7 @@ pub fn project_synch_list_files(
           versions: 1,
           kind: comma_app_state::FileKind::KindOther,
           body: "",
+          mime: "",
         })
       }
       continue
@@ -248,6 +250,7 @@ pub fn project_synch_list_files(
       versions: e.versions,
       kind,
       body,
+      mime: "",
     })
     if e.origin != "" || e.root != "" {
       said.set(id, (e.origin, e.root))

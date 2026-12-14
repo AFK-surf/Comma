@@ -1,0 +1,124 @@
+// A runtime updated on a Task's own station (`clients/packages/core/src/stations/index.ts` `stations.updateRuntime`
+// and `stations.runtimeUpdateStatus`): `POST /updates` with `{id}` starts it, `GET /overview` says where it is; both
+// over the mesh (`station_ask`). The computer is named by its station id, or by its device id: a device id that is no
+// station id is looked for in the workspace's stations, else read (`GET …/devices/:device`, its `station_id`).
+//
+// What came back is kept by the key it was asked under (the Task's chat) with a count that moves with each answer, so
+// whoever asked tells one answer from the next; the polling (every 2 s, at most 150 reads, 3 failures in a row) is the
+// asker's (TaskTurnFailedCard.tsx).
+//
+// Bounds: one request per person's press or per poll the asker makes; one device read when the station is not known.
+
+import "comma_protocol"
+import "json"
+
+///|
+/// What the last answer for a key said: `serial` counts the answers; `station` the station it came from ("" none);
+/// `found` whether the runtime was in it (none: nothing is being updated, the update is over); the runtime as said;
+/// or why there is none (`error` its code, "" none, and `message`).
+#derive(Eq)
+pub struct RuntimeUpdateView {
+  pub serial : Int
+  pub station : String
+  pub found : Bool
+  pub update : comma_protocol::RuntimeUpdate
+  pub error : String
+  pub message : String
+}
+
+let runtime_update_blank : comma_protocol::RuntimeUpdate = comma_protocol::RuntimeUpdate::{ id: "", state: "idle", progress: "", percent: None, version: "", message: "" }
+
+let STATION_ID_HEX_LEN : Int = 64
+
+///|
+/// The last answer kept under `key` (nothing until its first).
+pub fn Core::runtime_update(self : Core, key : String) -> Option[RuntimeUpdateView] {
+  self.stations.runtime_updates.get(key)
+}
+
+fn station_id_hex(s : String) -> Bool {
+  if s.length() != STATION_ID_HEX_LEN {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66)) {
+      return false
+    }
+  }
+  true
+}
+
+fn Core::runtime_update_said(self : Core, key : String, station : String, found : Option[comma_protocol::RuntimeUpdate], error : String, message : String) -> Unit {
+  let serial = match self.stations.runtime_updates.get(key) {
+    Some(v) => v.serial + 1
+    None => 1
+  }
+  self.stations.runtime_updates.set(key, RuntimeUpdateView::{ serial, station, found: found.is_some(), update: found.unwrap_or(runtime_update_blank), error, message })
+  self.stations.ver = self.stations.ver + 1
+}
+
+fn Core::update_runtime(self : Core, key : String, ws : String, target : String, runtime : String, lang : String) -> Unit {
+  if key == "" || runtime == "" {
+    return
+  }
+  if ws == "" || target == "" {
+    self.runtime_update_said(key, "", None, "invalid", "station or device is required")
+    return
+  }
+  // (`#resolveStationId`: a station id as it is, a station of the workspace's list by its id, else the device read)
+  if station_id_hex(target) || self.named_station(ws, target) is Some(_) {
+    self.update_runtime_at(key, ws, target, runtime, lang)
+    return
+  }
+  let sent = match self.lease() {
+    Some(lease) => {
+      let mark = self.request_mark(lease)
+      self.api_request("GET", "/v1/comma/workspaces/" + comma_protocol::enc(ws) + "/devices/" + comma_protocol::enc(target), None, Pending::Stations(mark.gen, StationsReq::Device(key, ws, runtime, lang, mark)))
+    }
+    None => None
+  }
+  match sent {
+    Some(_) => ()
+    None => self.runtime_update_said(key, "", None, "signed_out", "")
+  }
+}
+
+fn Core::update_runtime_at(self : Core, key : String, ws : String, station : String, runtime : String, lang : String) -> Unit {
+  let body = comma_protocol::encode(comma_protocol::runtime_update_body(runtime))
+  self.station_ask(ws, station, "POST", comma_protocol::station_path_in("/updates", lang), Some(body), "", StationPurpose::RuntimeUpdate(key, runtime))
+}
+
+fn Core::on_runtime_device(self : Core, key : String, ws : String, runtime : String, lang : String, mark : RequestMark, r : HttpResult, timed_out : Bool) -> Unit {
+  self.on_product_alive(mark, r, timed_out, fn(v : json::Json) {
+    let station = match v.get("station_id") {
+      Some(json::Json::Str(s)) => s
+      _ => ""
+    }
+    if station == "" {
+      self.runtime_update_said(key, "", None, "unsupported", "That computer runs no station that can update runtimes.")
+    } else {
+      self.update_runtime_at(key, ws, station, runtime, lang)
+    }
+  }, fn(e : comma_protocol::ApiError) { self.runtime_update_said(key, "", None, e.code, e.message) })
+}
+
+fn Core::read_runtime_update(self : Core, key : String, ws : String, station : String, runtime : String, lang : String) -> Unit {
+  if key == "" || runtime == "" || ws == "" || station == "" {
+    return
+  }
+  self.station_ask(ws, station, "GET", comma_protocol::station_path_in("/overview", lang), None, "", StationPurpose::RuntimeStatus(key, runtime))
+}
+
+fn Core::runtime_update_answered(self : Core, key : String, station : String, runtime : String, overview : Bool, r : Result[json::Json, (String, String)]) -> Unit {
+  match r {
+    Ok(v) => {
+      let read = if overview { comma_protocol::decode_overview_runtime_update(v, runtime, "$") } else { comma_protocol::decode_runtime_updates(v, runtime, "$") }
+      match read {
+        Ok(found) => self.runtime_update_said(key, station, found, "", "")
+        Err(_) => self.runtime_update_said(key, station, None, "bad_response", "")
+      }
+    }
+    Err((code, message)) => self.runtime_update_said(key, station, None, code, message)
+  }
+}

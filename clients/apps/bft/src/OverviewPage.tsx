@@ -1,8 +1,7 @@
-import { Button } from "@comma/ui/components/Button";
+import { CloseButton } from "@comma/ui/components/Button";
 import {
   ChevronRightSmallIcon,
   ExclamationTriangleIcon,
-  XIcon,
 } from "@comma/ui/components/icons";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
 import { useState } from "react";
@@ -166,11 +165,8 @@ function OAuthWaitingNotice({
           {t.oauthWaitingAction}
         </a>
       </span>
-      <Button
+      <CloseButton
         aria-label={messages.common.dismiss}
-        hierarchy="tertiary-gray"
-        iconLeading={<XIcon />}
-        iconOnly
         onPress={() => {
           setDismissed(seen);
           try {
@@ -179,7 +175,7 @@ function OAuthWaitingNotice({
             // Storage is unavailable: it stays dismissed for this page.
           }
         }}
-        size="xs"
+        size="md"
       />
     </output>
   );

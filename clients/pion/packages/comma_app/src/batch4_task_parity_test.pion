@@ -1,0 +1,122 @@
+// Batch 4 of the macOS side-by-side review, as the Electron app has it: a Task together's member line
+// (MessageRow.tsx `memberChange`), its header without Share (ConversationView.tsx:3302-3319), its composer's
+// placeholder (ConversationView.tsx:3118-3128) and its message menu without Send to collaboration
+// (MessageForwarding.tsx); the Task's find without the board's arrows beside it (taskSequence.tsx); a Task's
+// follow-ups right under its newest message (ConversationView.tsx `transcriptTail`); a nested list's circle
+// (styles.css `.markdown-stream-list-unordered .markdown-stream-list-unordered`).
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn b4_said(id : String, w : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said(w)] }
+}
+
+fn b4_reply(id : String, w : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown(w)] }
+}
+
+// (Task `t-q4` holding `msgs`, open, its page laid out)
+fn b4_task(msgs : Array[comma_app_state::Message], together~ : Bool = false) -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), threads=[("t-q4", msgs)])
+  if together {
+    more_fed(m, comma_app_state::MoreFeed::Together(["t-q4"]))
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    people: Some([comma_app_state::PersonRow::{ id: "u-kai", name: "Kai Chen", email: "kai@example.com", sends: None, receives: "", blocked: false, avatar: "" }]),
+  })))
+  let t = page(m)
+  t.run_for(400.0)
+  (m, t)
+}
+
+fn b4_has_button(t : ui::Tester, label : String) -> Bool {
+  t.query(view::Role::Button, label~) is Some(_)
+}
+
+test "P1 member line: a Task together shows who left, joined or was removed, centred under the messages" {
+  let msgs = [
+    b4_reply("m-1", "Done with the draft."),
+    comma_app_state::Message::{ id: "m-2", from: "", at_ms: comma_app_state::fixture_now_ms + 60000L, parts: [comma_app_state::Part::MemberChange("left", "u-kai")] },
+    comma_app_state::Message::{ id: "m-3", from: "", at_ms: comma_app_state::fixture_now_ms + 61000L, parts: [comma_app_state::Part::MemberChange("removed", "u-nobody")] },
+  ]
+  let (_, t) = b4_task(msgs, together=true)
+  debug_assert(shows(t, "Kai Chen left the task"), "who left, by their name (old behavior: nothing): \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("people_member_unnamed") + " was removed"), "one not known: Unnamed member: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "P1 Share: never in a Task together's header, nor while a Task is still read; a Task of the account's own has it" {
+  let (m, t) = b4_task([b4_reply("m-1", "Hello")])
+  debug_assert(b4_has_button(t, msg("task_share_button")), "a Task of the account's own: Share")
+  m.act(comma_app_state::AppAction::ChatLoading(true))
+  t.run_for(300.0)
+  debug_assert(!b4_has_button(t, msg("task_share_button")), "none while it is read (old behavior: the chain link beside an empty title)")
+  t.dispose()
+  let (_, t2) = b4_task([b4_reply("m-1", "Hello")], together=true)
+  debug_assert(!b4_has_button(t2, msg("task_share_button")), "a Task together is never shared publicly (old behavior: the chain link)")
+  t2.dispose()
+}
+
+test "P1 placeholder: a Task together's composer says `Message, or @Comma to run it`; a done one the host's to reopen" {
+  let (m, t) = b4_task([b4_reply("m-1", "Hello")], together=true)
+  debug_assert(together_placeholder(m, "t-q4") == msg("people_composer_together"), "the Task together's words (old behavior: the general one): \{together_placeholder(m, "t-q4")}")
+  t.dispose()
+  let (m2, t2) = b4_task([b4_reply("m-1", "Hello")])
+  debug_assert(!m2.is_together("t-q4"), "a Task of the account's own keeps the general one")
+  t2.dispose()
+  // (the smoke Task done and together: the host's to reopen)
+  let m3 = comma_app_state::AppModel::new(tasks=[comma_app_state::TaskItem::{ id: "t-done", title: "Done one", state: comma_app_state::TaskState::Done, assignee: "", priority: 0, updated_ms: 0L, report: "" }], threads=[])
+  more_fed(m3, comma_app_state::MoreFeed::Together(["t-done"]))
+  debug_assert(together_placeholder(m3, "t-done") == msg("people_composer_done_host"), "done: the host's to reopen: \{together_placeholder(m3, "t-done")}")
+}
+
+test "P1 message menu: a Task together's message offers Reply and Copy, never Send to collaboration" {
+  let (_, t) = b4_task([b4_reply("m-1", "Hello from the Worker")], together=true)
+  ui::words_over_known([("", 8)])
+  let (wx, wy) = drawn_at(t, "Hello from the Worker")
+  t.right_click(wx + 4.0, wy + 4.0)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("chat_reply")) && shows(t, msg("common_copy")), "Reply and Copy: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("chat_forward_collaboration")), "no Send to collaboration (old behavior: it, under a rule)")
+  t.dispose()
+  let (_, t2) = b4_task([b4_reply("m-1", "Hello from the Worker")])
+  let (vx, vy) = drawn_at(t2, "Hello from the Worker")
+  t2.right_click(vx + 4.0, vy + 4.0)
+  t2.run_for(300.0)
+  debug_assert(shows(t2, msg("chat_forward_collaboration")), "a Task of the account's own still offers it")
+  t2.dispose()
+}
+
+test "P1 find: the Task's find on, its arrows are the header's only ones (no board 1 / N beside them)" {
+  let (m, t) = b4_task([b4_reply("m-1", "deploy the build")])
+  let seq = fn() { t.query(view::Role::Status, label=msg("task_sequence_position", args=[("index", "1"), ("total", "\{m.task_sequence().length()}")])) is Some(_) || shows(t, " / \{m.task_sequence().length()}") }
+  debug_assert(seq(), "the board's 1 / N before the find")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen("t-q4")))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("deploy")))
+  t.run_for(400.0)
+  debug_assert(!seq(), "the board's order hidden while the find is on (old behavior: both pairs of arrows)")
+  t.dispose()
+}
+
+test "P1 follow-ups: a Task's chips come right under its newest message, its status line kept under them" {
+  let (m, t) = b4_task([b4_said("m-0", "Ship it"), b4_reply("m-1", "The newest words")])
+  m.act(comma_app_state::AppAction::SuggestionsLoaded("t-q4", "turn-1", [comma_app_state::ChatSuggestion::{ id: "s1", label: "Verify it", prompt: "Verify it please" }]))
+  t.run_for(400.0)
+  let (_, wy) = drawn_at(t, "The newest words")
+  let (_, cy) = drawn_at(t, "Verify it")
+  debug_assert(wy > 0.0 && cy > wy, "both shown: \{wy} \{cy}")
+  // (the reply's line (20) and its bubble's foot padding, the column's gap and the chip's own padding: well under the
+  // 40 line plus a gap the status line kept between them)
+  debug_assert(cy - wy < 60.0, "the chip right under the reply (old behavior: 48 more): \{cy - wy}")
+  t.dispose()
+}
+
+test "P2 nested list: an unordered list inside an unordered item is marked with a circle, the outer with a disc" {
+  let (_, t) = b4_task([b4_reply("m-1", "Changes:\n\n- Outer item\n  - Inner item\n")])
+  debug_assert(shows(t, "Outer item") && shows(t, "Inner item"), "both items: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "•") && shows(t, "◦"), "a disc and a circle (old behavior: two discs): \{joined(drawn_words(t))}")
+  t.dispose()
+}

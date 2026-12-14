@@ -33,7 +33,15 @@ bool IsLocked() {
   CFTypeRef v = CFDictionaryGetValue(d, CFSTR("CGSSessionScreenIsLocked"));
   bool l = v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)v); CFRelease(d); return l;
 }
-bool IsSelf(pid_t pid, NSString *bid) { NSString *s = [[NSBundle mainBundle] bundleIdentifier]; return pid <= 0 || pid == getpid() || (s && bid && [bid isEqualToString:s]) || (bid && [bid hasPrefix:@"surf.comma."]); }
+bool IsNonNormalSelfWindow(pid_t pid, CGWindowID wid) {
+  if (pid <= 0 || wid == 0 || pid != getpid()) return false;
+  NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid));
+  for (NSDictionary *d in list) {
+    if ([d[(id)kCGWindowNumber] unsignedIntValue] != wid) continue;
+    return [d[(id)kCGWindowOwnerPID] intValue] == pid && [d[(id)kCGWindowLayer] intValue] != 0;
+  }
+  return false;
+}
 NSArray *Read(AXUIElementRef el, NSArray *keys, AXError *errOut = nullptr) {
   CFArrayRef values = nullptr;
   if (!el || g_locked) { if (errOut) *errOut = kAXErrorFailure; return nil; }
@@ -86,11 +94,12 @@ bool IsScrollableRole(NSString *role) {
 bool VerifySafeSubtree(AXUIElementRef root, CGRect clip, bool &prot, std::string *reasonOut = nullptr) {
   if (!root || g_locked) { prot = true; if (reasonOut) *reasonOut = g_locked ? "locked" : "ax_window_missing"; return false; }
   NSArray *geom = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXPositionAttribute, (id)kAXSizeAttribute];
-  uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 350000000ULL;
+  uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1500000000ULL;
+  std::unordered_set<std::string> visUnsupported;
   std::vector<id> stack = {(__bridge id)root};
   for (size_t visited = 0; !stack.empty();) {
     if (g_locked) { prot = true; if (reasonOut) *reasonOut = "locked"; return false; }
-    if (++visited > 4096 || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) { if (reasonOut) *reasonOut = "subtree_budget"; return false; }
+    if (++visited > 16384 || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) { if (reasonOut) *reasonOut = "subtree_budget"; return false; }
     id cur = stack.back(); stack.pop_back();
     AXUIElementRef el = Element(cur); if (!el) continue;
     AXError readErr = kAXErrorSuccess;
@@ -105,12 +114,16 @@ bool VerifySafeSubtree(AXUIElementRef root, CGRect clip, bool &prot, std::string
     }
     if (Protected(a)) { prot = true; if (reasonOut) *reasonOut = "ax_protected"; return false; }
     NSString *role = Text(a[0]);
-    if ([role isEqual:@"AXStaticText"] || [role isEqual:@"AXImage"]) continue;
+    std::string roleStr = role.UTF8String ?: "";
+    if (screen_pointer::IsAtomicLeafRole(roleStr)) continue;
     id kids = nil;
-    if (IsScrollableRole(role)) {
+    if (IsScrollableRole(role) && !visUnsupported.count(roleStr)) {
       CFTypeRef cv = nullptr; AXError ce = AXUIElementCopyAttributeValue(el, kAXVisibleChildrenAttribute, &cv);
       if (ce == kAXErrorSuccess) kids = CFBridgingRelease(cv);
-      else if (cv) CFRelease(cv);
+      else {
+        if (cv) CFRelease(cv);
+        if (ce == kAXErrorAttributeUnsupported || ce == kAXErrorNotImplemented) visUnsupported.insert(roleStr);
+      }
       if (![kids isKindOfClass:NSArray.class]) kids = nil;
     }
     if (!kids) kids = Children(el);
@@ -119,8 +132,190 @@ bool VerifySafeSubtree(AXUIElementRef root, CGRect clip, bool &prot, std::string
   }
   return true;
 }
+static_assert(kAXErrorSuccess == 0);
+static_assert(kAXErrorAttributeUnsupported == -25205);
+static_assert(kAXErrorNotImplemented == -25208);
+static_assert(kAXErrorNoValue == -25212);
+screen_pointer::AxLookupStatus FindAxWindow(AXUIElementRef app, uint32_t wid, CGRect winBounds,
+                                            id __autoreleasing *outWin, bool &axDisabled) {
+  if (outWin) *outWin = nil;
+  axDisabled = false;
+  if (!app || g_locked) return screen_pointer::AxLookupStatus::Unknown;
+  CFTypeRef rawRole = nullptr;
+  AXError roleErr = AXUIElementCopyAttributeValue(app, kAXRoleAttribute, &rawRole);
+  id roleObj = CFBridgingRelease(rawRole);
+  if (roleErr == kAXErrorAPIDisabled) { axDisabled = true; return screen_pointer::AxLookupStatus::Unknown; }
+  bool appRoleIsApplication = (roleErr == kAXErrorSuccess && [Text(roleObj) isEqual:@"AXApplication"]);
+  CFTypeRef ws = nullptr;
+  AXError err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &ws);
+  id list = CFBridgingRelease(ws);
+  if (err == kAXErrorAPIDisabled) { axDisabled = true; return screen_pointer::AxLookupStatus::Unknown; }
+  bool windowsListValid = false;
+  if (err == kAXErrorSuccess && [list isKindOfClass:NSArray.class]) {
+    windowsListValid = true;
+    NSArray *posSize = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXPositionAttribute, (id)kAXSizeAttribute];
+    for (id w in (NSArray *)list) {
+      CGWindowID axw = 0;
+      if (_AXUIElementGetWindow && _AXUIElementGetWindow(Element(w), &axw) == kAXErrorSuccess) {
+        if (axw == wid) { if (outWin) *outWin = w; return screen_pointer::AxLookupStatus::Found; }
+      } else {
+        windowsListValid = false;
+        if (CGRect wb = CGRectZero; Rect(Read(Element(w), posSize), &wb) && screen_pointer::WindowBoundsMatch(wb, winBounds)) {
+          if (outWin) *outWin = w;
+          return screen_pointer::AxLookupStatus::Found;
+        }
+      }
+    }
+  }
+  return screen_pointer::ClassifyAxWindowLookup(
+      _AXUIElementGetWindow != nullptr, appRoleIsApplication, (int32_t)err, windowsListValid, false);
+}
+id HitTestAxWindow(AXUIElementRef app, uint32_t wid, CGRect winBounds, CGPoint pt) {
+  if (!app || wid == 0 || g_locked) return nil;
+  id axWin = nil;
+  bool axDisabled = false;
+  if (FindAxWindow(app, wid, winBounds, &axWin, axDisabled) != screen_pointer::AxLookupStatus::Found || !axWin || axDisabled) {
+    return nil;
+  }
+  NSArray *geom = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXPositionAttribute, (id)kAXSizeAttribute];
+  uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 80000000ULL;
+  std::unordered_set<std::string> visUnsupported;
+  struct Entry { id el; int depth; };
+  std::vector<Entry> stack = {{axWin, 0}};
+  id best = nil;
+  int bestDepth = -1;
+  double bestArea = HUGE_VAL;
+  for (size_t visited = 0; !stack.empty();) {
+    if (g_locked) return nil;
+    if (++visited > 1024 || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) break;
+    Entry cur = stack.back();
+    stack.pop_back();
+    AXUIElementRef el = Element(cur.el);
+    if (!el) continue;
+    NSArray *a = Read(el, geom);
+    if (!a) continue;
+    CGRect nb = CGRectZero;
+    bool hasRect = Rect(a, &nb);
+    if (Protected(a)) {
+      if (!hasRect || CGRectContainsPoint(nb, pt)) return cur.el;
+      continue;
+    }
+    if (hasRect && !CGRectContainsPoint(CGRectInset(nb, -1.0, -1.0), pt)) continue;
+    if (cur.depth > 0 && hasRect && CGRectContainsPoint(nb, pt)) {
+      double area = nb.size.width * nb.size.height;
+      if (cur.depth > bestDepth || (cur.depth == bestDepth && area < bestArea)) {
+        best = cur.el;
+        bestDepth = cur.depth;
+        bestArea = area;
+      }
+    }
+    if (cur.depth >= 64) continue;
+    NSString *role = Text(a[0]);
+    std::string roleStr = role.UTF8String ?: "";
+    if (screen_pointer::IsAtomicLeafRole(roleStr)) continue;
+    id kids = nil;
+    if (IsScrollableRole(role) && !visUnsupported.count(roleStr)) {
+      CFTypeRef cv = nullptr;
+      AXError ce = AXUIElementCopyAttributeValue(el, kAXVisibleChildrenAttribute, &cv);
+      if (ce == kAXErrorSuccess) kids = CFBridgingRelease(cv);
+      else {
+        if (cv) CFRelease(cv);
+        if (ce == kAXErrorAttributeUnsupported || ce == kAXErrorNotImplemented) visUnsupported.insert(roleStr);
+      }
+      if (![kids isKindOfClass:NSArray.class]) kids = nil;
+    }
+    if (!kids) kids = Children(el);
+    if (!kids) continue;
+    NSArray *arr = (NSArray *)kids;
+    for (NSInteger i = (NSInteger)arr.count - 1; i >= 0; --i) {
+      stack.push_back({arr[(NSUInteger)i], cur.depth + 1});
+    }
+  }
+  return best;
+}
+bool VerifySafeWindowRegion(AXUIElementRef app, pid_t pid, uint32_t wid, CGRect winBounds, const std::string &bid,
+                            CGRect rect, bool &protOut, std::string *reasonOut) {
+  NSArray *guard = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXParentAttribute];
+  double ix = std::min(4.0, rect.size.width * 0.25), iy = std::min(4.0, rect.size.height * 0.25);
+  CGPoint pts[5] = {
+      {CGRectGetMidX(rect), CGRectGetMidY(rect)},
+      {CGRectGetMinX(rect) + ix, CGRectGetMinY(rect) + iy},
+      {CGRectGetMaxX(rect) - ix, CGRectGetMinY(rect) + iy},
+      {CGRectGetMinX(rect) + ix, CGRectGetMaxY(rect) - iy},
+      {CGRectGetMaxX(rect) - ix, CGRectGetMaxY(rect) - iy},
+  };
+  id axWin = nil;
+  bool sawAnyElement = false, sawAxError = false;
+  for (CGPoint pt : pts) {
+    AXUIElementRef raw = nullptr;
+    AXError e = AXUIElementCopyElementAtPosition(app, pt.x, pt.y, &raw);
+    id leaf = CFBridgingRelease(raw);
+    if (e == kAXErrorAPIDisabled) { protOut = true; if (reasonOut) *reasonOut = "ax_protected"; return false; }
+    if (e != kAXErrorSuccess || !leaf) {
+      if (e == kAXErrorSuccess || !screen_pointer::IsBenignAbsentAxError((int32_t)e)) sawAxError = true;
+      continue;
+    }
+    sawAnyElement = true;
+    if (CGWindowID axw = 0; _AXUIElementGetWindow && _AXUIElementGetWindow(Element(leaf), &axw) == kAXErrorSuccess && axw != wid) {
+      if (IsNonNormalSelfWindow(pid, axw)) continue;
+      if (reasonOut) *reasonOut = "occluded";
+      return false;
+    }
+    id cur = leaf; bool safe = false;
+    for (int depth = 0; depth < 128 && Element(cur); ++depth) {
+      NSArray *a = Read(Element(cur), guard);
+      if (!a || Protected(a)) { protOut = true; if (reasonOut) *reasonOut = "ax_protected"; return false; }
+      if ([a[0] isEqual:@"AXWindow"] && !axWin) {
+        CGWindowID wId = 0;
+        if (!_AXUIElementGetWindow || (_AXUIElementGetWindow(Element(cur), &wId) == kAXErrorSuccess && wId == wid)) axWin = cur;
+      }
+      if ([a[0] isEqual:@"AXApplication"] || ([a[0] isEqual:@"AXWindow"] && OptionalEmpty(a[2]))) { safe = true; break; }
+      cur = a[2];
+    }
+    if (!safe || g_locked) { protOut = true; if (reasonOut) *reasonOut = g_locked ? "locked" : "ax_protected"; return false; }
+  }
+  if (!axWin) {
+    bool axDisabled = false;
+    auto status = FindAxWindow(app, wid, winBounds, &axWin, axDisabled);
+    if (axDisabled) { protOut = true; if (reasonOut) *reasonOut = "ax_protected"; return false; }
+    if (status != screen_pointer::AxLookupStatus::Found || !axWin) {
+      if (screen_pointer::CanAllowUnbackedSelfDrawnRegion(sawAnyElement, sawAxError, status, g_locked, bid)) return true;
+      if (reasonOut) *reasonOut = g_locked ? "locked" : "ax_window_missing";
+      return false;
+    }
+  }
+  return VerifySafeSubtree(Element(axWin), rect, protOut, reasonOut);
+}
 std::string TruncUtf8(std::string s, size_t maxB) { if (s.size() <= maxB) return s; size_t n = maxB; while (n > 0 && (((unsigned char)s[n]) & 0xC0) == 0x80) --n; s.resize(n); return s; }
 std::string Clean(NSString *s, size_t maxB) { if (!s) return ""; std::string raw([s UTF8String] ?: ""), out; out.reserve(std::min(raw.size(), maxB)); for (unsigned char c : raw) if (c != 0) out.push_back((char)c); return TruncUtf8(std::move(out), maxB); }
+std::string ReadFocusedSelectionIfSafe(pid_t pid, uint32_t expectedWid, const std::string &bid, bool &protOut) {
+  protOut = false;
+  if (g_locked || screen_pointer::IsPasswordManagerBundle(bid)) return "";
+  AXUIElementRef app = AXUIElementCreateApplication(pid);
+  if (!app) return "";
+  AXUIElementSetMessagingTimeout(app, 0.25f);
+  CFTypeRef rawFocused = nullptr;
+  AXError err = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &rawFocused);
+  CFRelease(app);
+  id focused = CFBridgingRelease(rawFocused);
+  if (err != kAXErrorSuccess || !Element(focused)) return "";
+  CGWindowID axw = 0;
+  if (!_AXUIElementGetWindow ||
+      _AXUIElementGetWindow(Element(focused), &axw) != kAXErrorSuccess ||
+      axw != expectedWid) return "";
+  NSArray *guard = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXParentAttribute];
+  id cur = focused;
+  bool safe = false;
+  for (int depth = 0; depth < 128 && Element(cur); ++depth) {
+    NSArray *a = Read(Element(cur), guard);
+    if (!a || Protected(a)) { protOut = true; return ""; }
+    if ([a[0] isEqual:@"AXApplication"] || ([a[0] isEqual:@"AXWindow"] && OptionalEmpty(a[2]))) { safe = true; break; }
+    cur = a[2];
+  }
+  if (!safe || g_locked) { protOut = true; return ""; }
+  NSArray *selRead = Read(Element(focused), @[(id)kAXSelectedTextAttribute]);
+  return selRead ? Clean(Text(selRead[0]), 2048) : "";
+}
 // Only the serial picker thread touches these. Keep the original AX handles for restore.
 thread_local std::unordered_set<pid_t> manualAXChecked, manualAXUnsupported, enhancedAXChecked;
 thread_local std::vector<std::pair<id, CFStringRef>> manualAXEnabled;
@@ -136,7 +331,7 @@ void TryEnableAX(AXUIElementRef app, pid_t pid, const std::string &bid, CFString
     manualAXEnabled.push_back({(__bridge id)app, key});
 }
 void TryEnhancedAX(pid_t pid, const std::string &bid) {
-  if (!manualAXUnsupported.count(pid) || enhancedAXChecked.count(pid)) return;
+  if (!screen_pointer::IsEnhancedAXAllowlistedBundle(bid) || !manualAXUnsupported.count(pid) || enhancedAXChecked.count(pid)) return;
   if (AXUIElementRef app = AXUIElementCreateApplication(pid)) {
     AXUIElementSetMessagingTimeout(app, 0.25f);
     TryEnableAX(app, pid, bid, CFSTR("AXEnhancedUserInterface"), enhancedAXChecked, false);
@@ -224,9 +419,7 @@ struct Picker {
       if (h.pid <= 0 || [d[(id)kCGWindowLayer] intValue] || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)d[(id)kCGWindowBounds], &h.b) ||
           !screen_pointer::IsVisibleWindow(h.b, a)) continue;
       NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:h.pid];
-      bool selfWin = IsSelf(h.pid, app.bundleIdentifier);
-      layers.push_back({h.b, a, selfWin});
-      if (selfWin) { Hit occ; occ.b = h.b; windows.push_back(std::move(occ)); continue; }
+      layers.push_back({h.b, a, false});
       h.found = h.winOnly = true; h.wid = [d[(id)kCGWindowNumber] unsignedIntValue];
       h.bid = Clean(app.bundleIdentifier ?: @"unknown", 128);
       h.winT = Clean(d[(id)kCGWindowName], 256);
@@ -260,9 +453,29 @@ Hit DoHit(double x, double y, const Selection *selection = nullptr) {
   if (app) AXUIElementSetMessagingTimeout(app, 0.25f);
   TryEnableAX(app, win.pid, win.bid, CFSTR("AXManualAccessibility"), manualAXChecked, true);
   AXError e = app ? AXUIElementCopyElementAtPosition(app, x, y, &raw) : kAXErrorFailure;
-  if (app) CFRelease(app);
   id leaf = CFBridgingRelease(raw);
-  if (e != kAXErrorSuccess || !leaf) { if (!selection) TryEnhancedAX(win.pid, win.bid); return win; }
+  if (app && win.pid == getpid()) {
+    CGWindowID leafWid = 0;
+    bool hasAxWin = leaf && _AXUIElementGetWindow && _AXUIElementGetWindow(Element(leaf), &leafWid) == kAXErrorSuccess;
+    bool nonNormalSelf = hasAxWin && leafWid != win.wid && IsNonNormalSelfWindow(win.pid, leafWid);
+    if (screen_pointer::ShouldRetryAxHitInWindow(true, e == kAXErrorSuccess && leaf != nil, hasAxWin, leafWid, win.wid, nonNormalSelf)) {
+      id direct = HitTestAxWindow(app, win.wid, win.b, {x, y});
+      if (direct) { leaf = direct; e = kAXErrorSuccess; }
+      else if (nonNormalSelf) { leaf = nil; e = kAXErrorFailure; }
+    }
+  }
+  if (app) CFRelease(app);
+  raw = Element(leaf);
+  auto fallbackWin = [&]() -> Hit {
+    if (selection && !win.prot && !g_locked && !screen_pointer::IsPasswordManagerBundle(win.bid)) {
+      bool focusedProt = false;
+      std::string sel = ReadFocusedSelectionIfSafe(win.pid, win.wid, win.bid, focusedProt);
+      if (focusedProt) { win.prot = true; win.sel.clear(); }
+      else if (!sel.empty()) win.sel = std::move(sel);
+    }
+    return win;
+  };
+  if (e != kAXErrorSuccess || !leaf) { if (!selection) TryEnhancedAX(win.pid, win.bid); return fallbackWin(); }
   if (!selection && previous && picker.wid == win.wid && CGRectContainsPoint(picker.bounds, {x, y}) && CFEqual(raw, (__bridge CFTypeRef)previous)) {
     picker.last = previous; r.same = true; return r;
   }
@@ -303,8 +516,8 @@ Hit DoHit(double x, double y, const Selection *selection = nullptr) {
     return win;
   }
   CGWindowID axw = 0;
-  if (_AXUIElementGetWindow && (_AXUIElementGetWindow(Element(leaf), &axw) != kAXErrorSuccess || axw != win.wid)) return win;
-  if (!climb.hasBounds || [role isEqual:@"AXWindow"]) { if (!selection) TryEnhancedAX(win.pid, win.bid); return win; }
+  if (_AXUIElementGetWindow && (_AXUIElementGetWindow(Element(leaf), &axw) != kAXErrorSuccess || axw != win.wid)) return fallbackWin();
+  if (!climb.hasBounds || [role isEqual:@"AXWindow"]) { if (!selection) TryEnhancedAX(win.pid, win.bid); return fallbackWin(); }
   r.b = climb.bounds;
   if (selection && (selection->windowOnly || !selection->matches(r.b))) return {};
   r.found = true; r.pid = win.pid; r.wid = win.wid; r.bid = win.bid; r.app = win.app;
@@ -366,6 +579,22 @@ Hit DoHit(double x, double y, const Selection *selection = nullptr) {
   while (est() > 16384) { if (!r.sibs.empty()) r.sibs.pop_back(); else if (!r.val.empty()) r.val = TruncUtf8(r.val, r.val.size() / 2); else break; }
   return r;
 }
+CGImageRef CaptureSckOnce(SCContentFilter *filter, SCStreamConfiguration *cfg) API_AVAILABLE(macos(14.0)) {
+  struct ImgState { std::mutex m; bool done = false; CGImageRef img = nullptr; };
+  auto is = std::make_shared<ImgState>();
+  dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
+  [SCScreenshotManager captureImageWithFilter:filter configuration:cfg completionHandler:^(CGImageRef img, NSError *err) {
+    std::lock_guard lock(is->m);
+    if (is->done) return;
+    if (!err && img) is->img = CGImageRetain(img);
+    dispatch_semaphore_signal(capSem);
+  }];
+  bool capTimedOut = dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC))) != 0;
+  CGImageRef captured = nullptr;
+  { std::lock_guard lock(is->m); is->done = true; captured = is->img; is->img = nullptr; }
+  if (capTimedOut || g_locked) { if (captured) CGImageRelease(captured); return nullptr; }
+  return captured;
+}
 CGImageRef CaptureWithScreenCaptureKit(uint32_t wid, CGRect b) {
   if (@available(macOS 14.0, *)) {
     if (!NSClassFromString(@"SCShareableContent") || !NSClassFromString(@"SCScreenshotManager")) return nullptr;
@@ -378,7 +607,7 @@ CGImageRef CaptureWithScreenCaptureKit(uint32_t wid, CGRect b) {
       if (!err && content) for (SCWindow *w in content.windows) if (w.windowID == wid) { ws->win = w; break; }
       dispatch_semaphore_signal(sem);
     }];
-    bool timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC))) != 0;
+    bool timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC))) != 0;
     SCWindow *target = nil;
     { std::lock_guard lock(ws->m); ws->done = true; target = ws->win; ws->win = nil; }
     if (timedOut || !target || g_locked) return nullptr;
@@ -400,22 +629,42 @@ CGImageRef CaptureWithScreenCaptureKit(uint32_t wid, CGRect b) {
     cfg.width = std::max<size_t>(1, (size_t)std::llround(local.size.width * scale));
     cfg.height = std::max<size_t>(1, (size_t)std::llround(local.size.height * scale));
     cfg.showsCursor = NO;
-    struct ImgState { std::mutex m; bool done = false; CGImageRef img = nullptr; };
-    auto is = std::make_shared<ImgState>();
-    dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
-    [SCScreenshotManager captureImageWithFilter:filter configuration:cfg completionHandler:^(CGImageRef img, NSError *err) {
-      std::lock_guard lock(is->m);
-      if (is->done) return;
-      if (!err && img) is->img = CGImageRetain(img);
-      dispatch_semaphore_signal(capSem);
-    }];
-    bool capTimedOut = dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC))) != 0;
-    CGImageRef captured = nullptr;
-    { std::lock_guard lock(is->m); is->done = true; captured = is->img; is->img = nullptr; }
-    if (capTimedOut || g_locked) { if (captured) CGImageRelease(captured); return nullptr; }
-    return captured;
+    if (CGImageRef cropped = CaptureSckOnce(filter, cfg)) return cropped;
+    if (g_locked) return nullptr;
+    // Fallback: macOS 15+ initWithDesktopIndependentWindow + sourceRect may return nil; capture full window and crop.
+    SCStreamConfiguration *fullCfg = [SCStreamConfiguration new];
+    fullCfg.width = std::max<size_t>(1, (size_t)std::llround(wf.size.width * scale));
+    fullCfg.height = std::max<size_t>(1, (size_t)std::llround(wf.size.height * scale));
+    fullCfg.showsCursor = NO;
+    CGImageRef fullImg = CaptureSckOnce(filter, fullCfg);
+    if (!fullImg) return nullptr;
+    CGRect pxCrop = CGRectZero;
+    CGImageRef cropped = screen_pointer::ComputePixelCropRect(wf, b, CGImageGetWidth(fullImg), CGImageGetHeight(fullImg), &pxCrop)
+        ? CGImageCreateWithImageInRect(fullImg, pxCrop) : nullptr;
+    CGImageRelease(fullImg);
+    return cropped;
   }
   return nullptr;
+}
+CGImageRef DownsampleImage(CGImageRef src, size_t w, size_t h) {
+  CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate(nullptr, w, h, 8, 0, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+  CGColorSpaceRelease(rgb);
+  if (!ctx) return nullptr;
+  CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+  CGContextDrawImage(ctx, CGRectMake(0, 0, (double)w, (double)h), src);
+  CGImageRef out = CGBitmapContextCreateImage(ctx);
+  CGContextRelease(ctx);
+  return out;
+}
+NSMutableData *EncodePngData(CGImageRef img) {
+  NSMutableData *d = [NSMutableData data];
+  if (CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)d, CFSTR("public.png"), 1, nullptr)) {
+    CGImageDestinationAddImage(dst, img, nullptr);
+    CGImageDestinationFinalize(dst);
+    CFRelease(dst);
+  }
+  return d;
 }
 std::string CropPng(uint32_t wid, CGRect b, std::string *reasonOut = nullptr) {
   if (!wid) { if (reasonOut) *reasonOut = "crop_failed"; return ""; }
@@ -427,10 +676,20 @@ std::string CropPng(uint32_t wid, CGRect b, std::string *reasonOut = nullptr) {
     if (reasonOut) *reasonOut = g_locked ? "locked" : "crop_failed";
     return "";
   }
-  NSMutableData *d = [NSMutableData data]; if (CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)d, CFSTR("public.png"), 1, nullptr)) { CGImageDestinationAddImage(dst, img, nullptr); CGImageDestinationFinalize(dst); CFRelease(dst); }
+  constexpr size_t kMaxPngBytes = 4 * 1024 * 1024;
+  NSMutableData *d = EncodePngData(img);
+  for (int attempt = 0; d.length > kMaxPngBytes && attempt < 3 && !g_locked; ++attempt) {
+    size_t nw = 0, nh = 0;
+    if (!screen_pointer::ComputeHalfSize(CGImageGetWidth(img), CGImageGetHeight(img), &nw, &nh)) break;
+    CGImageRef scaled = DownsampleImage(img, nw, nh);
+    if (!scaled) break;
+    CGImageRelease(img);
+    img = scaled;
+    d = EncodePngData(img);
+  }
   CGImageRelease(img);
-  if (d.length > 0 && d.length <= 4 * 1024 * 1024) return std::string([[d base64EncodedStringWithOptions:0] UTF8String] ?: "");
-  if (reasonOut) *reasonOut = "crop_failed";
+  if (!g_locked && d.length > 0 && d.length <= kMaxPngBytes) return std::string([[d base64EncodedStringWithOptions:0] UTF8String] ?: "");
+  if (reasonOut) *reasonOut = g_locked ? "locked" : "crop_failed";
   return "";
 }
 bool WindowVisibleForPid(pid_t pid, uint32_t wid) {
@@ -438,6 +697,7 @@ bool WindowVisibleForPid(pid_t pid, uint32_t wid) {
   for (NSDictionary *d in list) {
     if ([d[(id)kCGWindowNumber] unsignedIntValue] != wid) continue;
     if ([d[(id)kCGWindowOwnerPID] intValue] != pid) return false;
+    if ([d[(id)kCGWindowLayer] intValue] != 0) return false;
     NSNumber *onscreen = d[(id)kCGWindowIsOnscreen];
     if (onscreen && ![onscreen boolValue]) return false;
     CGRect b = CGRectZero;
@@ -503,12 +763,12 @@ bool VerifyFocusedElementEditable(AXUIElementRef appAx, uint32_t expectedWid, CG
     errorOut = "target_not_editable";
     return false;
   }
-  if (_AXUIElementGetWindow) {
-    CGWindowID axw = 0;
-    if (_AXUIElementGetWindow(Element(focused), &axw) == kAXErrorSuccess && axw != expectedWid) {
-      errorOut = "window_changed";
-      return false;
-    }
+  CGWindowID axw = 0;
+  if (!_AXUIElementGetWindow ||
+      _AXUIElementGetWindow(Element(focused), &axw) != kAXErrorSuccess ||
+      axw != expectedWid) {
+    errorOut = "window_changed";
+    return false;
   }
   NSArray *guard = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXParentAttribute];
   id cur = focused, editableEl = nil;
@@ -587,7 +847,11 @@ void RestorePasteboardItems(NSPasteboard *pb, const std::vector<SavedPasteboardI
     [restored addObject:item];
   }
   [pb clearContents];
-  if (restored.count > 0) [pb writeObjects:restored];
+  if (restored.count > 0) {
+    NSString *marker = [[NSString alloc] initWithBytes:screen_pointer::kInternalClipboardRestoreType.data() length:screen_pointer::kInternalClipboardRestoreType.size() encoding:NSUTF8StringEncoding];
+    if (marker) [restored[0] setData:[NSData data] forType:marker];
+    [pb writeObjects:restored];
+  }
 }
 FillResult DoFillBack(pid_t pid, uint32_t wid, CGRect expectedBounds, const std::string &text) {
   if (g_locked || IsLocked()) { g_locked = true; return {false, false, "locked"}; }
@@ -596,7 +860,7 @@ FillResult DoFillBack(pid_t pid, uint32_t wid, CGRect expectedBounds, const std:
   NSRunningApplication *runningApp = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
   if (!runningApp || runningApp.isTerminated) return {false, false, "app_not_found"};
   std::string bid = Clean(runningApp.bundleIdentifier ?: @"", 128);
-  if (IsSelf(pid, runningApp.bundleIdentifier) || screen_pointer::IsPasswordManagerBundle(bid)) {
+  if (screen_pointer::IsPasswordManagerBundle(bid)) {
     return {false, false, "protected_target"};
   }
   if (!WindowVisibleForPid(pid, wid)) return {false, false, "window_changed"};
@@ -608,6 +872,7 @@ FillResult DoFillBack(pid_t pid, uint32_t wid, CGRect expectedBounds, const std:
   for (NSPasteboardItem *item in items) {
     for (NSPasteboardType type in item.types) {
       std::string t = type.UTF8String ?: "";
+      if (screen_pointer::IsInternalClipboardRestoreType(t)) continue;
       if (screen_pointer::IsSensitivePasteboardType(t)) {
         return {false, false, "clipboard_sensitive"};
       }
@@ -619,6 +884,8 @@ FillResult DoFillBack(pid_t pid, uint32_t wid, CGRect expectedBounds, const std:
   for (NSPasteboardItem *item in items) {
     SavedPasteboardItem s;
     for (NSPasteboardType type in item.types) {
+      std::string t = type.UTF8String ?: "";
+      if (screen_pointer::IsInternalClipboardRestoreType(t)) continue;
       NSData *data = [item dataForType:type];
       if (!data) continue;
       totalBytes += data.length;
@@ -642,6 +909,42 @@ FillResult DoFillBack(pid_t pid, uint32_t wid, CGRect expectedBounds, const std:
   }
   if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
     return {false, false, "app_not_frontmost"};
+  }
+  if (pid == getpid()) {
+    auto activateSelf = [wid]() -> bool {
+      for (NSWindow *w in [NSApp windows]) {
+        if ([w windowNumber] == (NSInteger)wid && [w isVisible] && ![w isMiniaturized] &&
+            [w isOnActiveSpace] && [w level] == NSNormalWindowLevel) {
+          [w makeKeyAndOrderFront:nil];
+          break;
+        }
+      }
+      NSWindow *kw = [NSApp keyWindow];
+      return kw != nil && [kw windowNumber] == (NSInteger)wid;
+    };
+    bool keyOk = false;
+    if ([NSThread isMainThread]) {
+      keyOk = activateSelf();
+    } else {
+      struct SelfFocusState {
+        std::atomic<bool> timedOut{false};
+        std::atomic<bool> keyOk{false};
+      };
+      auto state = std::make_shared<SelfFocusState>();
+      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!state->timedOut.load(std::memory_order_acquire)) {
+          state->keyOk.store(activateSelf(), std::memory_order_release);
+        }
+        dispatch_semaphore_signal(sem);
+      });
+      if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)) != 0) {
+        state->timedOut.store(true, std::memory_order_release);
+      } else {
+        keyOk = state->keyOk.load(std::memory_order_acquire);
+      }
+    }
+    if (!keyOk) return {false, false, "window_changed"};
   }
 
   AXUIElementRef appAx = AXUIElementCreateApplication(pid);
@@ -843,41 +1146,9 @@ struct Request {
       if (!app) { r.prot = true; r.abortReason = "ax_window_missing"; return; }
       AXUIElementSetMessagingTimeout(app, 0.25f);
       TryEnableAX(app, win.pid, win.bid, CFSTR("AXManualAccessibility"), manualAXChecked, true);
-      NSArray *guard = @[(id)kAXRoleAttribute, (id)kAXSubroleAttribute, (id)kAXParentAttribute];
-      double ix = std::min(4.0, clipped.size.width * 0.25), iy = std::min(4.0, clipped.size.height * 0.25);
-      CGPoint pts[5] = {{CGRectGetMidX(clipped), CGRectGetMidY(clipped)}, {CGRectGetMinX(clipped) + ix, CGRectGetMinY(clipped) + iy}, {CGRectGetMaxX(clipped) - ix, CGRectGetMinY(clipped) + iy}, {CGRectGetMinX(clipped) + ix, CGRectGetMaxY(clipped) - iy}, {CGRectGetMaxX(clipped) - ix, CGRectGetMaxY(clipped) - iy}};
-      id axWin = nil;
-      auto verifyOk = [&]() -> bool {
-        for (CGPoint pt : pts) {
-          AXUIElementRef raw = nullptr; AXError e = AXUIElementCopyElementAtPosition(app, pt.x, pt.y, &raw);
-          id leaf = CFBridgingRelease(raw);
-          if (e == kAXErrorAPIDisabled) { r.prot = true; r.abortReason = "ax_protected"; return false; }
-          if (e != kAXErrorSuccess || !leaf) continue;
-          if (CGWindowID axw = 0; _AXUIElementGetWindow && _AXUIElementGetWindow(Element(leaf), &axw) == kAXErrorSuccess && axw != win.wid) {
-            r.abortReason = "occluded"; return false;
-          }
-          id cur = leaf; bool safe = false;
-          for (int depth = 0; depth < 128 && Element(cur); ++depth) {
-            NSArray *a = Read(Element(cur), guard); if (!a || Protected(a)) { r.prot = true; r.abortReason = "ax_protected"; return false; }
-            if ([a[0] isEqual:@"AXWindow"] && !axWin) {
-              CGWindowID wId = 0;
-              if (!_AXUIElementGetWindow || (_AXUIElementGetWindow(Element(cur), &wId) == kAXErrorSuccess && wId == win.wid)) axWin = cur;
-            }
-            if ([a[0] isEqual:@"AXApplication"] || ([a[0] isEqual:@"AXWindow"] && OptionalEmpty(a[2]))) { safe = true; break; }
-            cur = a[2];
-          }
-          if (!safe || g_locked) { r.prot = true; r.abortReason = g_locked ? "locked" : "ax_protected"; return false; }
-        }
-        if (!axWin) {
-          CFTypeRef ws = nullptr;
-          if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &ws) == kAXErrorSuccess)
-            if (id list = CFBridgingRelease(ws); [list isKindOfClass:NSArray.class]) for (id w in (NSArray *)list)
-              if (CGWindowID axw = 0; _AXUIElementGetWindow && _AXUIElementGetWindow(Element(w), &axw) == kAXErrorSuccess && axw == win.wid) { axWin = w; break; }
-        }
-        if (!axWin) { r.abortReason = "ax_window_missing"; return false; }
-        return VerifySafeSubtree(Element(axWin), clipped, r.prot, &r.abortReason);
-      };
-      bool safe = verifyOk(); CFRelease(app);
+      TryEnhancedAX(win.pid, win.bid);
+      bool safe = VerifySafeWindowRegion(app, win.pid, win.wid, win.b, win.bid, clipped, r.prot, &r.abortReason);
+      CFRelease(app);
       if (!safe || IsLocked()) { if (IsLocked()) { g_locked = true; r.abortReason = "locked"; } return; }
       r = std::move(win); r.winOnly = false; r.role = "AXRegion"; r.b = clipped; r.sibs.clear();
       std::string cropReason;
@@ -895,6 +1166,23 @@ struct Request {
     r.found = r.found && !r.prot && r.winOnly == windowOnly && selection.matches(r.b);
     if (r.found && !r.winOnly && r.canCrop && !g_locked && !screen_pointer::IsPasswordManagerBundle(r.bid))
       png = CropPng(r.wid, r.b);
+    else if (r.found && r.winOnly && !r.prot && !g_locked && !screen_pointer::IsPasswordManagerBundle(r.bid)) {
+      int idx = -1;
+      for (size_t i = 0; i < picker.windows.size(); ++i)
+        if (picker.windows[i].found && picker.windows[i].pid == r.pid && picker.windows[i].wid == r.wid) { idx = (int)i; break; }
+      CGRect cropRect = CGRectZero;
+      if (idx >= 0 && screen_pointer::ClickFocusBounds({v[0], v[1]}, r.b, &cropRect) &&
+          screen_pointer::RegionOccludedBy(picker.layers.data(), picker.layers.size(), (size_t)idx, cropRect) < 0 &&
+          AXIsProcessTrusted()) {
+        if (AXUIElementRef app = AXUIElementCreateApplication(r.pid)) {
+          AXUIElementSetMessagingTimeout(app, 0.25f);
+          bool subtreeProt = false;
+          bool safe = VerifySafeWindowRegion(app, r.pid, r.wid, r.b, r.bid, cropRect, subtreeProt, nullptr);
+          CFRelease(app);
+          if (safe && !subtreeProt && !g_locked) png = CropPng(r.wid, cropRect);
+        }
+      }
+    }
     if (IsLocked()) g_locked = true;
   }
   napi_value value(napi_env env, bool stale) {

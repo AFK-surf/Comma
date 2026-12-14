@@ -1,0 +1,202 @@
+// Unit tests for `/task-panel.html` Telegram Mini App & embedded Task Panel (`task_panel.pion`).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "ui"
+import "view"
+
+struct FakeTpState {
+  fetches : Array[(Int, String, String, Array[(String, String)])]
+  mut back_shown : Bool
+  mut haptics : Int
+  mut closes : Int
+  colors : Array[String]
+  navs : Array[String]
+  externals : Array[String]
+}
+
+fn make_tp_panel(target : TaskPanelTarget, api_base~ : String = "https://salix-staging.comma.surf", init_data~ : String = "", supports_back~ : Bool = true, supports_haptic~ : Bool = true, supports_close~ : Bool = true, color_scheme~ : String = "") -> (FakeTpState, TaskPanelApp) {
+  let st = FakeTpState::{
+    fetches: [],
+    back_shown: false,
+    haptics: 0,
+    closes: 0,
+    colors: [],
+    navs: [],
+    externals: [],
+  }
+  let web_app = WebApp::new(api_base, 42L, comma_bridge::apply_settings, channel=Some(channel_for_api(api_base)), google=Some(false), page_origin="https://app.comma.surf")
+  let bridge = comma_bridge::Bridge::new(web_app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux))
+  let host = TaskPanelHost::{
+    has_telegram: init_data != "" || supports_back || supports_close,
+    init_data,
+    color_scheme,
+    supports_back,
+    supports_haptic,
+    supports_close,
+    origin: "https://app.comma.surf",
+    fetch: fn(id : Int, method : String, url : String, headers : Array[(String, String)]) {
+      st.fetches.push((id, method, url, headers))
+    },
+    back_show: fn() { st.back_shown = true },
+    back_hide: fn() { st.back_shown = false },
+    haptic_selection: fn() { st.haptics = st.haptics + 1 },
+    close: fn() { st.closes = st.closes + 1 },
+    set_colors: fn(hex : String) { st.colors.push(hex) },
+    navigate: fn(href : String) { st.navs.push(href) },
+    open_external: fn(href : String) { st.externals.push(href) },
+  }
+  let panel = TaskPanelApp::new(target, api_base, web_app, bridge, host, page_origin="https://app.comma.surf")
+  web_app.on_step(fn() {
+    bridge.sync()
+    panel.sync_from_core()
+  })
+  (st, panel)
+}
+
+test "task_panel: query parsing, WebRoute::TaskPanel, and Comma Web URL formatting" {
+  let t = parse_task_panel_query("?group_id=g_1&conversation_id=c_2&workspace_id=w_3&app_id=app_4&source=telegram")
+  debug_assert(t.group_id == "g_1" && t.conversation_id == "c_2" && t.workspace_id == "w_3" && t.app_id == "app_4" && t.source == "telegram", "parses all query params")
+  debug_assert(comma_app_state::parse_web_route("/task-panel?group_id=g1&conversation_id=c1&workspace_id=w1") == Some(comma_app_state::WebRoute::TaskPanel("g1", "c1", "w1", "")), "parses WebRoute::TaskPanel")
+  debug_assert(comma_app_state::WebRoute::TaskPanel("g1", "", "", "").open_signed_out(), "TaskPanel opens signed out")
+  debug_assert(comma_web_task_url("https://app.comma.surf", "w_3", "g_1", "c_2") == "https://app.comma.surf/#/tasks/w_3/g_1/c_2", "formats Comma Web task URL")
+}
+
+test "task_panel: Telegram auth 4 states (browser, signed_in, account_mismatch, failed) via comma_core" {
+  debug_assert(resolve_telegram_auth_outcome(false, comma_core::TelegramAuthStatus::TelegramNone) == TaskPanelAuthOutcome::TpAuthBrowser, "no initData -> browser")
+  debug_assert(resolve_telegram_auth_outcome(true, comma_core::TelegramAuthStatus::TelegramPending) == TaskPanelAuthOutcome::TpAuthPending, "pending")
+  debug_assert(resolve_telegram_auth_outcome(true, comma_core::TelegramAuthStatus::TelegramSignedIn) == TaskPanelAuthOutcome::TpAuthSignedIn, "signed_in")
+  debug_assert(resolve_telegram_auth_outcome(true, comma_core::TelegramAuthStatus::TelegramAccountMismatch) == TaskPanelAuthOutcome::TpAuthAccountMismatch, "account_mismatch")
+  debug_assert(resolve_telegram_auth_outcome(true, comma_core::TelegramAuthStatus::TelegramFailed) == TaskPanelAuthOutcome::TpAuthFailed, "failed")
+
+  // Drive comma_core directly with FakeHost for 200 (signed_in), 409 (account_mismatch), 401 (failed).
+  let h1 = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 1L))
+  h1.start()
+  h1.cmd(comma_core::CoreCmd::LoginTelegram("tg_init_ok", "g_1"))
+  debug_assert(h1.has_request("POST", "/v1/comma/auth/telegram-miniapp"), "dispatches POST /v1/comma/auth/telegram-miniapp")
+  debug_assert(h1.respond("POST", "/v1/comma/auth/telegram-miniapp", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_tg_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "200 response")
+  debug_assert(h1.core.telegram_auth_status() == comma_core::TelegramAuthStatus::TelegramSignedIn, "200 -> TelegramSignedIn")
+
+  let h2 = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 2L))
+  h2.start()
+  h2.cmd(comma_core::CoreCmd::LoginTelegram("tg_init_conflict", "g_1"))
+  debug_assert(h2.respond("POST", "/v1/comma/auth/telegram-miniapp", 409, "{\"error\":\"account_mismatch\"}"), "409 response")
+  debug_assert(h2.core.telegram_auth_status() == comma_core::TelegramAuthStatus::TelegramAccountMismatch, "409 -> TelegramAccountMismatch")
+
+  let h3 = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 3L))
+  h3.start()
+  h3.cmd(comma_core::CoreCmd::LoginTelegram("tg_init_bad", "g_1"))
+  debug_assert(h3.respond("POST", "/v1/comma/auth/telegram-miniapp", 401, "{\"error\":\"invalid_init_data\"}"), "401 response")
+  debug_assert(h3.core.telegram_auth_status() == comma_core::TelegramAuthStatus::TelegramFailed, "401 -> TelegramFailed")
+}
+
+test "task_panel: filter buckets, reply lead splitting, list/detail navigation, and Telegram chrome" {
+  debug_assert(task_panel_bucket("in_progress", "") == TaskPanelFilter::FilterInProgress, "in_progress bucket")
+  debug_assert(task_panel_bucket("needs_review", "") == TaskPanelFilter::FilterNeedsReview, "needs_review bucket")
+  debug_assert(task_panel_bucket("completed", "") == TaskPanelFilter::FilterDone, "done bucket")
+  debug_assert(task_panel_bucket("cancelled", "") == TaskPanelFilter::FilterCancelled, "cancelled bucket")
+  debug_assert(task_panel_bucket("in_progress", "active") == TaskPanelFilter::FilterLoops, "loops bucket overrides status")
+
+  let (lead, body) = split_reply_lead("**Shipped fix.** All tests passed.")
+  debug_assert(lead == Some("Shipped fix.") && body == "All tests passed.", "splits bold lead")
+
+  let target = parse_task_panel_query("?group_id=g_1&workspace_id=w_1")
+  let (st, panel) = make_tp_panel(target, color_scheme="dark")
+  panel.start()
+  debug_assert(st.colors.length() == 1 && st.colors[0] == "#141414", "dark color synced to Telegram chrome")
+  panel.on_theme_changed("light")
+  debug_assert(st.colors[st.colors.length() - 1] == "#ffffff", "themeChanged light synced")
+
+  panel.select_filter(TaskPanelFilter::FilterNeedsReview)
+  debug_assert(panel.filter.get() == TaskPanelFilter::FilterNeedsReview && st.haptics == 1, "filter triggers haptic")
+
+  panel.load_list("")
+  debug_assert(st.fetches.length() == 1 && st.fetches[0].2.contains("/v1/comma/groups/g_1/conversations?limit=20"), "fetches group tasks")
+  debug_assert(comma_protocol::header_value(st.fetches[0].3, comma_protocol::SESSION_TRANSPORT_HEADER) == Some(comma_protocol::SESSION_TRANSPORT_COOKIE), "sends x-comma-session-transport: cookie")
+  debug_assert(comma_protocol::header_value(st.fetches[0].3, "x-comma-client") == Some("web"), "sends x-comma-client: web")
+  debug_assert(tp_plain_line("**Both routes aligned.** `ok`") == "Both routes aligned. ok", "strips markdown in progress summary")
+  panel.on_http_response(st.fetches[0].0, 200, "{\"data\":[{\"id\":\"t1\",\"kind\":\"agent_task\",\"title\":\"Audit PR\",\"status\":\"needs_review\",\"updated_at\":1700000000},{\"id\":\"r1\",\"kind\":\"router\",\"title\":\"Router\",\"status\":\"in_progress\"}],\"has_more\":true,\"next_cursor\":\"cur_2\"}")
+  match panel.list_state.get() {
+    TaskPanelListState::TpListReady(items, has_more, cur, _, _) =>
+      debug_assert(items.length() == 1 && items[0].id == "t1" && has_more && cur == "cur_2", "filters to agent_task with cursor")
+    _ => debug_assert(false, "expected TpListReady")
+  }
+
+  panel.open_task("t1")
+  debug_assert(panel.screen.get() == "details" && st.back_shown, "opening task shows BackButton")
+  debug_assert(st.fetches.length() == 3, "fetches preview and messages")
+  panel.on_http_response(st.fetches[1].0, 200, "{\"id\":\"t1\",\"group_id\":\"g_1\",\"title\":\"Audit PR\",\"status\":\"needs_review\",\"updated_at\":1700000000,\"bound_worker\":{\"name\":\"Worker A\"},\"worker_sessions\":[{\"participant_id\":\"p1\",\"label\":\"Worker A\",\"state\":\"idle\",\"status\":\"Ready\",\"is_primary\":true}]}")
+  panel.on_http_response(st.fetches[2].0, 200, "{\"data\":[{\"id\":\"m1\",\"role\":\"assistant\",\"actor_role\":\"worker\",\"text\":\"**All clear.** Ready to merge.\",\"created_at\":1700000000}]}")
+  match panel.detail_state.get() {
+    TaskPanelDetailState::TpDetailReady(prev, msgs) =>
+      debug_assert(prev.title == "Audit PR" && msgs.length() == 1, "detail ready")
+    _ => debug_assert(false, "expected TpDetailReady")
+  }
+
+  panel.go_back_to_list()
+  debug_assert(panel.screen.get() == "tasks" && !st.back_shown, "going back hides BackButton")
+
+  // Fallback from failed Telegram auth to Comma sign-in
+  panel.auth_outcome.set(TaskPanelAuthOutcome::TpAuthFailed)
+  panel.fallback_to_comma_sign_in()
+  debug_assert(panel.auth_outcome.get() == TaskPanelAuthOutcome::TpAuthBrowser && panel.comma_sign_in.get() && !panel.telegram_session.get(), "fallback switches to browser sign-in")
+}
+
+test "task_panel: untrusted ?api= fails closed with zero fetch calls and MiniApp mode launches app" {
+  let target = parse_task_panel_query("?group_id=g_1&conversation_id=c_1&workspace_id=w_1")
+  let (st, evil_panel) = make_tp_panel(target, api_base="https://evil.example", init_data="tg_init")
+  evil_panel.start()
+  evil_panel.load_list("")
+  evil_panel.load_detail("c_1")
+  debug_assert(st.fetches.length() == 0, "untrusted api makes zero fetch calls")
+  debug_assert(evil_panel.auth_outcome.get() == TaskPanelAuthOutcome::TpAuthFailed, "untrusted api fails Telegram auth")
+  debug_assert(evil_panel.list_state.get() == TaskPanelListState::TpListFailed && evil_panel.detail_state.get() == TaskPanelDetailState::TpDetailFailed, "untrusted api sets failed states")
+
+  // Mini App mode dispatches SelectWorkspace + RunApp(Some(app_id)) on sign-in.
+  let mini_target = parse_task_panel_query("?group_id=g_1&workspace_id=w_mini&app_id=app_99")
+  let (_, mini_panel) = make_tp_panel(mini_target)
+  mini_panel.bridge.model.route.set(comma_app_state::Route::Home)
+  mini_panel.sync_from_core()
+  debug_assert(mini_panel.bridge.model.app_running.get() == Some("app_99"), "MiniApp mode dispatches RunApp(Some(app_99))")
+}
+
+test "task_panel: renders auth failure, reopen, tasks list, details, and MiniAppSlot cleanly" {
+  let target = parse_task_panel_query("?group_id=g_1&workspace_id=w_1")
+  let (_, panel) = make_tp_panel(target)
+  let t = ui::Tester::tree(fn(root : view::View) { render_task_panel(root, panel) }, w=420.0, h=760.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.frame()
+  debug_assert(t.drawn().length() > 0 && t.scroll_faults().length() == 0, "browser login renders cleanly")
+
+  panel.auth_outcome.set(TaskPanelAuthOutcome::TpAuthAccountMismatch)
+  t.frame()
+  debug_assert(t.drawn().length() > 0 && t.scroll_faults().length() == 0, "account_mismatch renders cleanly")
+
+  panel.auth_outcome.set(TaskPanelAuthOutcome::TpAuthFailed)
+  t.frame()
+  debug_assert(t.drawn().length() > 0 && t.scroll_faults().length() == 0, "failed screen renders cleanly")
+
+  panel.auth_outcome.set(TaskPanelAuthOutcome::TpAuthSignedIn)
+  panel.telegram_session.set(true)
+  t.frame()
+  debug_assert(t.drawn().length() > 0 && t.scroll_faults().length() == 0, "TaskPanelReopen renders cleanly")
+
+  // Mini App mode mounts WebSlot::MiniAppSlot(app_id)
+  let mini_target = parse_task_panel_query("?group_id=g_1&workspace_id=w_1&app_id=app_99")
+  let (_, mini_panel) = make_tp_panel(mini_target)
+  mini_panel.bridge.model.route.set(comma_app_state::Route::Home)
+  let mounted : Array[comma_app::WebSlot] = []
+  comma_app::set_web_views(Some(fn(_slot : view::View, what : comma_app::WebSlot) -> Bool {
+    mounted.push(what)
+    true
+  }))
+  let t2 = ui::Tester::tree(fn(root : view::View) { render_task_panel(root, mini_panel) }, w=420.0, h=760.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t2.frame()
+  comma_app::set_web_views(None)
+  debug_assert(mounted.contains(comma_app::WebSlot::MiniAppSlot("app_99")), "MiniApp mode mounts WebSlot::MiniAppSlot")
+  t.dispose()
+  t2.dispose()
+}

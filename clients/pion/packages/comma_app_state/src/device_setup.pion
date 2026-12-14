@@ -1,0 +1,75 @@
+// Settings › Devices › Add device › Comma device (AddDevice.tsx): the Bluetooth setup as the core's `deviceSetup`
+// topic says it (`DeviceSetupFeed`, given whole by `SettingsAction::DeviceSetupLoaded`), flattened for the wizard: its
+// step (`idle`, `scanning`, `pairing`, `wifi`, `setup`, `done`, `failed`, `cancelled`) and what that step shows. No
+// credential is in it. The wizard opens as `SettingsDialog::SetUpCommaDevice` and asks through
+// `SettingsCmd::DeviceSetup(kind, a, b)`: `start`, `pick` (device), `rename` (name), `join` (ssid, password),
+// `rescan`, `cancel`, `retry`.
+
+#derive(Eq)
+pub struct SetupNetworkRow {
+  pub ssid : String
+  pub secure : Bool
+}
+
+///|
+/// Whether this app can set a Comma device up, the radio's state, and the setup: the devices found (id, name) and
+/// whether the scan went quiet; the device picked (its id, name: the name the person may change), whether it is
+/// connected; the networks (None: not read yet), whether they are read again, the Wi-Fi's failure ("" none); the
+/// network joined and the phase (`joining`, `minting`, `saving`, `online`); done online or not; the failure's problem.
+#derive(Eq)
+pub struct DeviceSetupFeed {
+  pub supported : Bool
+  pub bluetooth : String
+  pub step : String
+  pub devices : Array[(String, String)]
+  pub quiet : Bool
+  pub device : String
+  pub name : String
+  pub connected : Bool
+  pub networks : Option[Array[SetupNetworkRow]]
+  pub scanning : Bool
+  pub failure : String
+  pub ssid : String
+  pub phase : String
+  pub online : Bool
+  pub problem : String
+}
+
+pub let device_setup_empty : DeviceSetupFeed = DeviceSetupFeed::{
+  supported: false,
+  bluetooth: "pending",
+  step: "idle",
+  devices: [],
+  quiet: false,
+  device: "",
+  name: "",
+  connected: false,
+  networks: None,
+  scanning: false,
+  failure: "",
+  ssid: "",
+  phase: "",
+  online: false,
+  problem: "",
+}
+
+///|
+/// A name the core takes (`validName`): not blank, at most 63 UTF-8 bytes once trimmed.
+pub fn device_setup_name_ok(name : String) -> Bool {
+  let t = name.trim()
+  t.length() > 0 && t.length() <= 63
+}
+
+///|
+/// A password the network takes (`validPassword`): a secured one's 8 to 64 UTF-16 units (as `password.length`
+/// counts them), an open one's none.
+pub fn device_setup_password_ok(secure : Bool, password : String) -> Bool {
+  let mut units = 0
+  for i in 0..<password.length() {
+    let b = password.code_unit_at(i)
+    if b < 0x80 || b >= 0xC0 {
+      units = units + (if b >= 0xF0 { 2 } else { 1 })
+    }
+  }
+  if secure { units >= 8 && units <= 64 } else { password == "" }
+}

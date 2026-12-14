@@ -4,6 +4,9 @@
 //   `settings_meeting_recovery_repaired_toast`), and pending/failed sync queue with localized upload vs post-upload
 //   archive status badges (`#6831`) and actions (Check summary, Send to current workspace, Retry, Show in Drive /
 //   Open folder, Remove).
+// - Cloud meeting bot (usePersonalMeetingSettings.tsx), a personal workspace's while the bot is turned on in Debug: the
+//   meeting it is in now with its actions, its name (a dialog), the captions' language, keeping the audio, leaving a
+//   meeting this desktop records, the calendar's autojoin, and Invite to a meeting (PersonalMeetingJoinDialog.tsx).
 
 import "comma_app_state"
 import "comma_i18n"
@@ -180,4 +183,305 @@ fn settings_meeting_category(c : view::View, f : Frame) -> Unit {
       })
     })
   })
+
+  meeting_bot_section(c, f)
 }
+
+// (usePersonalMeetingSettings.tsx `CAPTION_LANGUAGE_OPTIONS`: Auto in the page's language, each other in its own)
+fn meeting_bot_languages() -> Array[(String, String)] {
+  [
+    ("auto", msg("settings_meeting_cloud_bot_language_auto")),
+    ("cmn-Hans-CN", "简体中文"),
+    ("en-US", "English"),
+    ("ja-JP", "日本語"),
+    ("ko-KR", "한국어"),
+    ("es-ES", "Español"),
+    ("fr-FR", "Français"),
+    ("de-DE", "Deutsch"),
+  ]
+}
+
+///|
+/// The calendar autojoin modes as Settings names them (usePersonalMeetingSettings.tsx `meeting.cloud-bot.autojoin`).
+pub fn meeting_bot_autojoin_items() -> Array[(String, String)] {
+  [
+    ("off", msg("settings_meeting_cloud_bot_autojoin_off")),
+    ("all_non_solo", msg("settings_meeting_cloud_bot_autojoin_all")),
+    ("external_only", msg("settings_meeting_cloud_bot_autojoin_external")),
+    ("organized_by_me", msg("settings_meeting_cloud_bot_autojoin_host")),
+  ]
+}
+
+///|
+/// Whether Settings › Meeting shows the cloud meeting bot (usePersonalMeetings.ts `supported`): turned on in Debug, in
+/// a personal workspace, not a guest's.
+pub fn meeting_bot_shown(m : comma_app_state::AppModel) -> Bool {
+  m.pref_on("personalMeetingBotEnabled", false) && !m.workspace_team.get() && !m.more.guest_session.get() && m.user_id.get() != ""
+}
+
+// (usePersonalMeetingSettings.tsx `statusBadge`: waiting warning, in the meeting success, leaving gray, joining blue)
+fn meeting_bot_status_tone(status : String) -> comma_ui::Tone {
+  match status {
+    "waiting_room" => comma_ui::Tone::Warning
+    "in_meeting" => comma_ui::Tone::Success
+    "leaving" => comma_ui::Tone::Gray
+    _ => comma_ui::Tone::Blue
+  }
+}
+
+// (the meeting the bot is in now: the first active one)
+fn meeting_bot_active(m : comma_app_state::AppModel) -> Option[comma_app_state::PersonalMeetingBot] {
+  for b in m.personal_meeting_bots.get() {
+    if bot_status_active(b.status) {
+      return Some(b)
+    }
+  }
+  None
+}
+
+///|
+/// Settings › Meeting › Cloud meeting bot (usePersonalMeetingSettings.tsx): Invite at the title's end; the meeting it is
+/// in now, its state the badge and its actions a menu; its name (the link opens its dialog), the captions' language,
+/// keeping the audio, leaving a meeting this desktop records and the calendar's autojoin, each saved with the revision
+/// read; the controls wait while nothing is read or a change is out; a change refused is a toast.
+fn meeting_bot_section(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  // (a change refused: `toast.error(settings_meeting_cloud_bot_save_failed)`, one at a time; the name's own dialog
+  // says it there instead)
+  c.reacts(fn() { match m.settings_feed.get().failed { Some((k, code)) if k == "meeting:bot" => Some(code); _ => None } }, fn(failed : Option[String]) {
+    if failed is Some(_) && signals::untracked(fn() { m.settings_dialog.get() }) != comma_app_state::SettingsDialog::MeetingBotName {
+      m.say("", said="settings_meeting_cloud_bot_save_failed", tone=comma_app_state::NoticeTone::NoticeFailed, key="personal-meeting-settings-save")
+    }
+  }, at_start=false)
+  let _ = c.box(fn(col : view::View) -> Unit {
+    col.switch_by(fn() { (meeting_bot_shown(m), locale()) }, fn(s : view::View, k : (Bool, comma_i18n::Locale)) -> Unit {
+      if !k.0 {
+        return
+      }
+      // (what the rows read, mirrored once from the feed: each row reads these, not the whole feed)
+      let bot_now : signals::Signal[Option[comma_app_state::MeetingBotView]] = signals::signal(None)
+      let busy_now = signals::signal(false)
+      let failed_now = signals::signal(false)
+      s.reacts(fn() { let fd = m.settings_feed.get(); (fd.meeting_bot, fd.busy.contains("meeting:bot"), fd.meeting_bot_failed) }, fn(now : (Option[comma_app_state::MeetingBotView], Bool, Bool)) -> Unit {
+        if now.0 != signals::untracked(fn() { bot_now.get() }) {
+          bot_now.set(now.0)
+        }
+        if now.1 != signals::untracked(fn() { busy_now.get() }) {
+          busy_now.set(now.1)
+        }
+        if now.2 != signals::untracked(fn() { failed_now.get() }) {
+          failed_now.set(now.2)
+        }
+      })
+      let bot = fn() { bot_now.get() }
+      let disabled = fn() { bot() is None || busy_now.get() }
+      let save = fn(field : String, value : String) { act_do(m, comma_app_state::SettingsCmd::SaveMeetingBot(field, value)) }
+      section(s, msg("settings_meeting_cloud_bot_section"), fn(card : view::View) {
+        // (the meeting it is in now: its title, code or link; the state the badge, joining or leaving spinning; View Task
+        // and Leave in its menu)
+        card.switch_by(fn() { meeting_bot_active(m) }, fn(slot : view::View, active : Option[comma_app_state::PersonalMeetingBot]) -> Unit {
+          match active {
+            Some(b) => {
+              let title = if b.title != "" { b.title } else if b.meet_code != "" { b.meet_code } else if b.meet_url != "" { b.meet_url } else { msg("settings_meeting_cloud_bot_active") }
+              let mid = b.meeting_id
+              let cid = b.conversation_id
+              let leaving = b.status == "leaving"
+              row(slot, title, "", fn(x : view::View) {
+                let _ = comma_ui::badge_node(x, fn() { bot_status_label(b.status) }, tone=meeting_bot_status_tone(b.status), kind=comma_ui::BadgeKind::Status, size=comma_ui::BadgeSize::BadgeSm, dot=true)
+                let open = signals::signal(false)
+                let more = comma_ui::button_node(
+                  x,
+                  fn() { msg("settings_meeting_cloud_bot_actions") },
+                  fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) },
+                  hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                  size=comma_ui::Size::Xs,
+                  leading=ic("MoreHorizontalIcon"),
+                  icon_only=true,
+                  disabled=fn() { leaving || busy_now.get() },
+                )
+                comma_ui::menu_node(f.layer, more, open, fn() {
+                  let rows : Array[comma_ui::MenuRow] = []
+                  if cid != "" {
+                    rows.push(comma_ui::menu_item(msg("personal_meeting_bot_view_task"), fn() {
+                      let tv = signals::untracked(fn() { m.tasks_view.get() })
+                      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(tv, None, Some(cid))))
+                    }))
+                  }
+                  rows.push(comma_ui::menu_item(msg("personal_meeting_bot_leave_action"), fn() {
+                    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::LeavePersonalMeeting(mid)))
+                  }, danger=true))
+                  rows
+                }, label=msg("settings_meeting_cloud_bot_actions"), along=view::Along::End, width=comma_ui::tw(52.0))
+              }, leading=fn(g : view::View) { let _ = comma_ui::brand_logo_node(g, "GoogleMeetAppTileLogo", comma_tokens::space_2xl) })
+            }
+            None => ()
+          }
+        })
+        // (its name: the name it joins with is the control, a link-gray button with a chevron (`max-w-72`); its read
+        // failed, the row says so)
+        row_by(card, msg("settings_meeting_cloud_bot_name"), fn() {
+          if failed_now.get() { msg("settings_meeting_cloud_bot_load_failed") } else { msg("settings_meeting_cloud_bot_name_description") }
+        }, fn(x : view::View) {
+          x.switch_by(fn() { match bot() { Some(b) => Some(b.effective_name); None => None } }, fn(slot : view::View, name : Option[String]) -> Unit {
+            match name {
+              Some(n) => {
+                let link = comma_ui::button_node(slot, fn() { n }, fn() { open_dialog(m, comma_app_state::SettingsDialog::MeetingBotName) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, trailing=ic("ChevronRightSmallIcon"), disabled=disabled)
+                // (`max-w-72`, its words cut short in `max-w-64`)
+                let _ = link.max_width(view::Live::Is(Some(comma_ui::tw(72.0)))).says(view::Live::Is(Some(view::said(view::Role::Button, label=msg("settings_meeting_cloud_bot_name_edit") + ": " + n))))
+              }
+              None => ()
+            }
+          })
+        })
+        row(card, msg("settings_meeting_cloud_bot_language"), msg("settings_meeting_cloud_bot_language_description"), fn(x : view::View) {
+          let _ = choice(x, f.layer, msg("settings_meeting_cloud_bot_language"), meeting_bot_languages, fn() {
+            match bot() { Some(b) => b.language; None => "auto" }
+          }, fn(id : String) { save("caption_language", id) }, placeholder=msg("settings_meeting_cloud_bot_language_auto"), disabled~)
+        })
+        row(card, msg("settings_meeting_cloud_bot_retain_audio"), msg("settings_meeting_cloud_bot_retain_audio_description"), fn(x : view::View) {
+          model_toggle(x, fn() { match bot() { Some(b) => b.retain_audio; None => true } }, fn(on : Bool) { save("retain_audio", if on { "true" } else { "false" }) }, msg("settings_meeting_cloud_bot_retain_audio"), disabled~)
+        })
+        row(card, msg("settings_meeting_cloud_bot_prefer_local"), msg("settings_meeting_cloud_bot_prefer_local_description"), fn(x : view::View) {
+          model_toggle(x, fn() { match bot() { Some(b) => b.prefer_local; None => true } }, fn(on : Bool) { save("prefer_local_when_desktop_active", if on { "true" } else { "false" }) }, msg("settings_meeting_cloud_bot_prefer_local"), disabled~)
+        })
+        row(card, msg("settings_meeting_cloud_bot_autojoin"), msg("settings_meeting_cloud_bot_autojoin_description"), fn(x : view::View) {
+          let _ = choice(x, f.layer, msg("settings_meeting_cloud_bot_autojoin"), meeting_bot_autojoin_items, fn() {
+            match bot() { Some(b) => b.autojoin; None => "off" }
+          }, fn(id : String) { save("calendar_autojoin_mode", id) }, placeholder=msg("settings_meeting_cloud_bot_autojoin_off"), disabled~)
+        }, last=true)
+      }, note=msg("settings_meeting_cloud_bot_description"), action=fn(a : view::View) {
+        // (titleAction: Invite, `size="xs" hierarchy="secondary-gray"`)
+        let _ = comma_ui::button_node(a, fn() { msg("settings_meeting_cloud_bot_invite") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::MeetingBotJoin) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled~)
+      })
+    })
+  })
+}
+
+///|
+/// A Google Meet link or bare `abc-defg-hij` code as the canonical link (usePersonalMeetings.ts
+/// `normalizeGoogleMeetInput`), "" when it is neither.
+pub fn normalize_google_meet(raw : String) -> String {
+  let t = raw.trim(" ").to_string()
+  let is_code = fn(c : String) -> Bool {
+    if c.length() != 12 {
+      return false
+    }
+    for i in 0..<12 {
+      let u = c.code_unit_at(i)
+      let letter = (u >= 0x61 && u <= 0x7A) || (u >= 0x41 && u <= 0x5A)
+      if i == 3 || i == 8 {
+        if u != 0x2D {
+          return false
+        }
+      } else if !letter {
+        return false
+      }
+    }
+    true
+  }
+  if t == "" {
+    return ""
+  }
+  if is_code(t) {
+    return "https://meet.google.com/" + comma_app_state::ascii_lower(t)
+  }
+  let lower = comma_app_state::ascii_lower(t)
+  let rest = if lower.starts_with("https://") { t.slice(8, t.length()).to_string() } else if lower.starts_with("http://") { t.slice(7, t.length()).to_string() } else { t }
+  let host = "meet.google.com/"
+  if !comma_app_state::ascii_lower(rest).starts_with(host) {
+    return ""
+  }
+  let after = rest.slice(host.length(), rest.length()).to_string()
+  let code = if after.length() >= 12 { after.slice(0, 12).to_string() } else { after }
+  let tail = if after.length() > 12 { after.slice(12, 13).to_string() } else { "" }
+  if is_code(code) && (tail == "" || tail == "/" || tail == "?" || tail == "#") {
+    "https://meet.google.com/" + comma_app_state::ascii_lower(code)
+  } else {
+    ""
+  }
+}
+
+///|
+/// The cloud meeting bot's dialogs over Settings: its name (Save sends it trimmed, empty clears it to the default; the
+/// dialog closes once saved, a refusal said in it) and Invite to a meeting (PersonalMeetingJoinDialog.tsx: a Meet link
+/// or code and a title; Join sends the bot and closes; a local recording under way warns of recording twice).
+fn meeting_bot_dialogs(f : Frame) -> Unit {
+  let m = f.model
+  let name = ui::Field::new()
+  let saving = signals::signal(false)
+  let bot_now : signals::Signal[Option[comma_app_state::MeetingBotView]] = signals::signal(None)
+  let state_now = signals::signal((false, false))
+  let _ = f.layer.node().reacts(fn() {
+    let fd = m.settings_feed.get()
+    (fd.meeting_bot, (fd.busy.contains("meeting:bot"), match fd.failed { Some((k, _)) => k == "meeting:bot"; None => false }))
+  }, fn(now : (Option[comma_app_state::MeetingBotView], (Bool, Bool))) -> Unit {
+    if now.0 != signals::untracked(fn() { bot_now.get() }) {
+      bot_now.set(now.0)
+    }
+    if now.1 != signals::untracked(fn() { state_now.get() }) {
+      state_now.set(now.1)
+    }
+  })
+  let _ = f.layer.node().reacts(fn() { state_now.get() }, fn(st : (Bool, Bool)) {
+    if signals::untracked(fn() { saving.get() }) && !st.0 {
+      saving.set(false)
+      if !st.1 && signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::MeetingBotName {
+        open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+      }
+    }
+  }, at_start=false)
+  settings_dialog(f, is_dialog(comma_app_state::SettingsDialog::MeetingBotName), fn() { msg("settings_meeting_cloud_bot_name_dialog_title") }, fn() { msg("settings_meeting_cloud_bot_name_dialog_description") }, fn(b : view::View) {
+    // (only an unnamed bot's name is the placeholder the field falls back to; at most 60)
+    b.switch_by(fn() { bot_now.get() }, fn(slot : view::View, bv : Option[comma_app_state::MeetingBotView]) -> Unit {
+      let placeholder = match bv { Some(v) => if v.bot_name is None { v.effective_name } else { "" }; None => "" }
+      let _ = comma_ui::input_node(slot, name, placeholder~, label=msg("settings_meeting_cloud_bot_name"), max_length=60, disabled=fn() { state_now.get().0 }, invalid=fn() { state_now.get().1 && !state_now.get().0 })
+    })
+    b.show(fn() { state_now.get().1 && !state_now.get().0 && !saving.get() }, fn(e : view::View) -> Unit {
+      let _ = words_node(e, fn() { msg("settings_meeting_cloud_bot_save_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    })
+  }, fn() { msg("settings_profile_save") }, fn() {
+    saving.set(true)
+    act_do(m, comma_app_state::SettingsCmd::SaveMeetingBot("bot_name", name.text()))
+  }, on_open=fn() {
+    name.set(match signals::untracked(fn() { bot_now.get() }) { Some(v) => v.bot_name.unwrap_or(""); None => "" })
+  }, busy=fn() { state_now.get().0 })
+
+  // (Invite: the bot sent to the meeting the link names; the joined toast and its refusals are the bridge's)
+  let url = ui::Field::new()
+  let title = ui::Field::new()
+  let typed = signals::signal("")
+  let local_live = fn() {
+    match m.more.meeting.get() {
+      comma_app_state::MeetingRecorder::Recording(_, _) => true
+      _ => false
+    }
+  }
+  settings_dialog(f, is_dialog(comma_app_state::SettingsDialog::MeetingBotJoin), fn() { msg("personal_meeting_bot_join_title") }, fn() {
+    let bot_label = match bot_now.get() { Some(v) => v.effective_name; None => "Comma" }
+    msg("personal_meeting_bot_join_description", args=[("botName", bot_label)])
+  }, fn(b : view::View) {
+    let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
+    let _ = comma_ui::input_node(b, url, placeholder=msg("personal_meeting_bot_url_placeholder"), label=msg("personal_meeting_bot_url_label"), edited=fn(t : String) { typed.set(t) }, invalid=fn() { typed.get().trim(" ").to_string() != "" && normalize_google_meet(typed.get()) == "" })
+    b.show(fn() { typed.get().trim(" ").to_string() != "" && normalize_google_meet(typed.get()) == "" }, fn(e : view::View) -> Unit {
+      let _ = words_node(e, fn() { msg("personal_meeting_bot_url_invalid") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+    })
+    let _ = comma_ui::input_node(b, title, placeholder=msg("personal_meeting_bot_meeting_title_placeholder"), label=msg("personal_meeting_bot_meeting_title_label"), max_length=120)
+    b.show(local_live, fn(w : view::View) -> Unit {
+      let _ = w.row(view::Live::Is(true)).lines_up_first_line(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+      comma_ui::face(w, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_tertiary })
+      let _ = comma_ui::icon_node(w, ic("CircleInfoIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_warning_secondary })
+      let _ = words_node(w, fn() { msg("personal_meeting_bot_double_record_warning") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    })
+  }, fn() { msg("personal_meeting_bot_join_action") }, fn() {
+    let link = normalize_google_meet(url.text())
+    if link != "" {
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::JoinPersonalMeeting(link, title.text().trim(" ").to_string())))
+      open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+    }
+  }, on_open=fn() {
+    url.set("")
+    title.set("")
+    typed.set("")
+  }, disabled=fn() { normalize_google_meet(typed.get()) == "" })
+}
+

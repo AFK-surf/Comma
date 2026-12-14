@@ -676,9 +676,24 @@ defmodule Comma.Ports.CftBridge do
               {:ok, map()} | {:error, term()}
   @callback dispatch_swarm_task_request(map()) :: {:ok, map()} | {:error, term()}
   @callback lookup_swarm_task_request(map()) :: {:ok, map()} | {:error, term()}
+  @callback member_im_policy(org_id :: String.t()) ::
+              {:ok,
+               %{
+                 require_directory_email_match: boolean(),
+                 personal_im_attribution_suffix: boolean(),
+                 disabled_personal_im_capabilities: [String.t()]
+               }}
+              | {:error, term()}
   @optional_callbacks verify_swarm_task_request: 2,
                       dispatch_swarm_task_request: 1,
-                      lookup_swarm_task_request: 1
+                      lookup_swarm_task_request: 1,
+                      member_im_policy: 1
+
+  @default_member_im_policy %{
+    require_directory_email_match: false,
+    personal_im_attribution_suffix: false,
+    disabled_personal_im_capabilities: []
+  }
 
   def verify_swarm_task_request(request, purpose),
     do: dispatch(:verify_swarm_task_request, [request, purpose])
@@ -686,6 +701,31 @@ defmodule Comma.Ports.CftBridge do
   def dispatch_swarm_task_request(request), do: dispatch(:dispatch_swarm_task_request, [request])
 
   def lookup_swarm_task_request(request), do: dispatch(:lookup_swarm_task_request, [request])
+
+  def member_im_policy(org_id) when is_binary(org_id) and org_id != "" do
+    case dispatch(:member_im_policy, [org_id]) do
+      {:ok, %{} = policy} ->
+        disabled =
+          policy
+          |> Map.get(:disabled_personal_im_capabilities, [])
+          |> List.wrap()
+          |> Enum.filter(&is_binary/1)
+          |> Enum.uniq()
+          |> Enum.sort()
+
+        {:ok,
+         %{
+           require_directory_email_match: policy[:require_directory_email_match] == true,
+           personal_im_attribution_suffix: policy[:personal_im_attribution_suffix] == true,
+           disabled_personal_im_capabilities: disabled
+         }}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  def member_im_policy(_org_id), do: {:ok, @default_member_im_policy}
 
   defp dispatch(fun, args) do
     case impl() do

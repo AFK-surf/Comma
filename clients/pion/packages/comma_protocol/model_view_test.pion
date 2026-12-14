@@ -28,7 +28,7 @@ fn mv_catalog() -> ModelCatalog {
     Ok(c) => c
     Err(e) => {
       debug_assert(false, e.to_string())
-      ModelCatalog::{ models: [], names: [], vendors: [], endpoint_required: [] }
+      ModelCatalog::{ models: [], names: [], vendors: [], endpoint_required: [], sources: [] }
     }
   }
 }
@@ -48,7 +48,7 @@ fn mv_profile(id : String, source : String, models : Array[String]) -> ModelProf
     Ok(p) => p
     Err(e) => {
       debug_assert(false, e.to_string())
-      ModelProfile::{ id, name: id, source, key_hint: None, models, model_info: [], disabled: true, subscription: false, status: "", version: "", disabled_models: [], protocol: "", plan: "", observed_at: "", windows: [] }
+      ModelProfile::{ id, name: id, source, key_hint: None, models, model_info: [], disabled: true, subscription: false, status: "", version: "", disabled_models: [], protocol: "", plan: "", observed_at: "", windows: [], use_credits: false, endpoint: "", credits: None, resets: [], reset_credits: None, reset_attempt: None }
     }
   }
 }

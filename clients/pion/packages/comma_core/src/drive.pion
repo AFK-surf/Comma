@@ -13,6 +13,7 @@
 // save under way, the preview shown) reads it again.
 
 import "comma_protocol"
+import "comma_workspace"
 import "json"
 
 pub struct DriveView {
@@ -23,6 +24,12 @@ pub struct DriveView {
   pub truncated : Bool
   pub loading : Bool
   pub error : Option[String]
+}
+
+///|
+/// Whether the workspace's Drive is followed (opened by a page or the `@` menu): its read asked at least once.
+pub fn Core::drive_opened(self : Core) -> Bool {
+  self.live.drive.open
 }
 
 pub fn Core::drive(self : Core) -> DriveView {
@@ -87,7 +94,7 @@ fn Core::bump_drive(self : Core) -> Unit {
 }
 
 fn Core::hosted_space_name(self : Core, w : comma_protocol::Workspace) -> String {
-  if self.workspace_kind(w.id) == "team" {
+  if comma_workspace::is_team(self.workspace_kind(w.id)) {
     let org = self.workspace_org_name(w.id)
     if org != "" {
       org

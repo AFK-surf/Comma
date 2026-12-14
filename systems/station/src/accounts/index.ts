@@ -13,7 +13,10 @@
 //   those of runtimes some Workspace chose the local sign-in for (sources.ts): nothing of them is read, checked, asked
 //   or used otherwise.
 // - a sign-in times out after 15 minutes; a finished sign-in for a new profile is kept 15 minutes for its page.
-import { isLocalOnlyRuntime, isRuntimeKind, runtimeLabel, runtimeLoginHint } from "../agents/runtime.ts";
+import { isLocalOnlyRuntime, isRuntimeKind, runtimeCommand, runtimeLabel, runtimeLoginHint } from "../agents/runtime.ts";
+import { findCopilotSdkSync } from "../agents/copilot.ts";
+import { findCursorSdkSync } from "../agents/cursor.ts";
+import { detectCommands } from "../connector/runtime-discovery.ts";
 import type { Clock } from "effect";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
@@ -117,6 +120,8 @@ export type AccountsDeps = {
   sources?: AccountSources;
   /// The Workspace the station enrolled in (cloud.json), whose source the machine-account routes set; null: none.
   workspace?: () => string | null;
+  /// Whether a runtime's CLI/SDK is installed on this machine (isRuntimeInstalled by default).
+  runtimeInstalled?: (runtime: Runtime) => boolean;
   /// Profiles other stations share with this one (share/index.ts): how they are doing is their host's to say, and
   /// what the overview says of each profile's sharing.
   shared?: {
@@ -152,6 +157,13 @@ function serverAddress(given: string, protocol: "anthropic" | "responses"): stri
   }
   return path === "" || path === "/" ? `${clean}/v1` : clean;
 }
+/// Whether a runtime's CLI or SDK is installed on this machine.
+export function isRuntimeInstalled(runtime: Runtime, data: string, env: Env): boolean {
+  if (runtime === "cursor") return findCursorSdkSync(data, env) !== null;
+  if (runtime === "copilot") return findCopilotSdkSync(data, env) !== null;
+  return detectCommands(runtimeCommand(runtime), env).length > 0;
+}
+
 /// A copy of a profile another station shares (share/index.ts): edited, checked and signed in only there.
 export const borrowed = (p: Json): boolean => isObject(p?.share) && p.share.borrowed === true;
 
@@ -170,6 +182,7 @@ export class Accounts {
   private stops: (() => void)[] = [];
   private readonly env: Env;
   private readonly urls: Urls;
+  private readonly runtimeInstalled: (runtime: Runtime) => boolean;
   private readonly checkFn: (request: CheckRequest, lang: Lang) => Promise<ProfileCheck>;
   private readonly quotaFn: ((profile: Profile) => Promise<ProfileQuota>) | null;
   private readonly resetFn: ((profile: Profile, key: string) => Promise<Json>) | null;
@@ -182,6 +195,7 @@ export class Accounts {
     this.background = new Fibers("accounts", deps.clock);
     this.env = deps.env ?? (process.env as Env);
     this.urls = deps.urls ?? URLS;
+    this.runtimeInstalled = deps.runtimeInstalled ?? ((rt) => isRuntimeInstalled(rt, deps.data, this.env));
     this.logins = new LoginManager(deps.data, deps.loginCommands, undefined, deps.clock);
     this.sources = deps.sources ?? new AccountSources({ config: deps.config, data: deps.data, now: () => this.background.now(), managed: deps.managed });
     this.machine =
@@ -1242,19 +1256,34 @@ export class Accounts {
     if (changed !== null) this.deps.reviewUndecided?.();
   }
 
+  /// Whether a runtime's CLI/SDK is currently installed on this machine.
+  isInstalled(runtime: Runtime): boolean {
+    return this.runtimeInstalled(runtime);
+  }
+
   /// The overview's `profiles`.
-  profilesView(host: string | null = null): Json[] {
+  profilesView(host: string | null = null, options?: { installedOnly?: boolean; installed?: ReadonlySet<Runtime> }): Json[] {
     const raw = this.deps.config.raw();
     const config = hubConfig(raw, this.deps.data);
     let list = config.profiles;
-    if (host !== null && host.startsWith(INSTANCE_HOST)) {
+    const scoped = host !== null && host.startsWith(INSTANCE_HOST);
+    const installedOnly = options?.installedOnly ?? scoped;
+    const installed: ReadonlySet<Runtime> | null = installedOnly
+      ? (options?.installed ?? new Set(RUNTIMES.filter((rt) => this.runtimeInstalled(rt))))
+      : null;
+    if (scoped || installed !== null) {
+      const runtimesToCheck = installed ?? RUNTIMES;
       const allowed = new Set<string>();
-      for (const rt of RUNTIMES) {
-        for (const p of this.sources.eligible(config.profiles, rt, host)) allowed.add(p.id);
+      for (const rt of runtimesToCheck) {
+        for (const p of this.sources.eligible(config.profiles, rt, scoped ? host : null)) allowed.add(p.id);
       }
       list = config.profiles.filter((p) => allowed.has(p.id));
     }
-    return list.map((p) => {
+    const views: Json[] = [];
+    for (const p of list) {
+      const keptRuntimes = installed !== null ? p.runtimes.filter((rt) => installed.has(rt)) : p.runtimes;
+      if (installed !== null && keptRuntimes.length === 0) continue;
+      const runtime = installed !== null ? (keptRuntimes.includes(p.runtime) ? p.runtime : keptRuntimes[0]!) : p.runtime;
       const kind = accessKind(p);
       const via = profileVia(p);
       const custom: Record<string, string> = isObject(p.env) ? (p.env as Record<string, string>) : {};
@@ -1268,9 +1297,9 @@ export class Accounts {
         if (isObject(checkView.decision)) delete checkView.decision.fingerprint;
         if (check.decision && check.decision.fingerprint !== fingerprint(p)) checkView.decision = { state: "pending", detail: "Profile 已修改，等待自动检查" };
       }
-      return {
-        id: p.id, name: p.name, runtime: p.runtime, runtimes: p.runtimes,
-        email: kind === "subscription" && !isMachine(p) ? (borrowed(p) ? (typeof (p.share as Json)?.email === "string" ? (p.share as Json).email : null) : accountEmail(p.runtime, p.home)) : null,
+      views.push({
+        id: p.id, name: p.name, runtime, runtimes: keptRuntimes,
+        email: kind === "subscription" && !isMachine(p) ? (borrowed(p) ? (typeof (p.share as Json)?.email === "string" ? (p.share as Json).email : null) : accountEmail(runtime, p.home)) : null,
         // A provider's key says `env` where an older core reads it; the provider next to it tells a newer core it is not.
         access: {
           kind: kind === "api-provider" ? "env" : kind, key: mask(keyOf(p)),
@@ -1279,18 +1308,19 @@ export class Accounts {
         home: p.home, homeExists: existsSync(p.home), model: p.model ?? null, models: p.models,
         env,
         // Connects whose sessions can run on it: of its runtime, and its models have theirs.
-        usedBy: config.connects.filter((c) => p.runtimes.includes(c.bind.runtime) && serves(p, c.bind.model)).map((c) => c.id),
-        loginCommand: loginCommand(p.runtime, p.home),
+        usedBy: config.connects.filter((c) => keptRuntimes.includes(c.bind.runtime) && serves(p, c.bind.model)).map((c) => c.id),
+        loginCommand: loginCommand(runtime, p.home),
         machine: isMachine(p),
         backgroundOnMessage: p.backgroundOnMessage,
-        fast: p.runtime === "codex" && kind === "subscription" ? p.fast === true : null,
+        fast: runtime === "codex" && kind === "subscription" ? p.fast === true : null,
         check: checkView,
         login: this.logins.get(p.id),
         quota: this.quotas.get(p.id) ?? null,
         // Shared with the workspace's other stations, or another station's (absent: neither; old clients ignore it).
         share: this.deps.shared?.view(p) ?? null,
-      };
-    });
+      });
+    }
+    return views;
   }
 
   /// The overview's `logins`: sign-ins for new profiles.

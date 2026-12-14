@@ -18,7 +18,7 @@ test "drive preview: a node file shows the device its copy came from and its con
   let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), local_sync_enabled: true, node: comma_app_state::DriveNodeStatus::NodeReady }
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
   let sp = comma_app_state::DriveSpace::{ id: "s-mine", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }
-  let f = comma_app_state::DriveFile::{ id: "synch:s-mine:b.md", space: "s-mine", path: [], name: "b.md", folder: false, size: 2L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "" }
+  let f = comma_app_state::DriveFile::{ id: "synch:s-mine:b.md", space: "s-mine", path: [], name: "b.md", folder: false, size: 2L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" }
   let root = "c166f8750a82a1937f6353258d7342201454464a741288018629c3ccacbcad5b"
   m.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([sp], [f], [("synch:s-mine:b.md", "key:lin-studio", root)]))
   let t = page(m, w=1440.0, h=900.0)
@@ -36,7 +36,7 @@ test "drive preview: an open node file's Device and Contents follow the node's n
   let loc = comma_app_state::DriveLocalState::{ ..comma_app_state::fixture_drive_local(), local_sync_enabled: true, node: comma_app_state::DriveNodeStatus::NodeReady }
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveLocalUpdated(loc)))
   let sp = comma_app_state::DriveSpace::{ id: "s-mine", name: "Lin's Comma Drive", remote: false, synced: true, writable: true }
-  let f = comma_app_state::DriveFile::{ id: "synch:s-mine:b.md", space: "s-mine", path: [], name: "b.md", folder: false, size: 2L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "" }
+  let f = comma_app_state::DriveFile::{ id: "synch:s-mine:b.md", space: "s-mine", path: [], name: "b.md", folder: false, size: 2L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" }
   let old_root = "c166f8750a82a1937f6353258d7342201454464a741288018629c3ccacbcad5b"
   let new_root = "9d0e4c7b21aa5f3e8b6c0d1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d"
   m.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([sp], [f], [("synch:s-mine:b.md", "key:lin-studio", old_root)]))

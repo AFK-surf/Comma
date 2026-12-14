@@ -285,4 +285,48 @@ final class TriggerMenuModelTests: XCTestCase {
         model.tap(.mention, pane: pane)
         XCTAssertEqual(pane.draftText, "hello world\n\nA routine prompt @", "A tap goes where the field left the caret")
     }
+
+    func testInsertLineBreakContinuesAndExitsOrderedList() throws {
+        let pane = try pane(), model = TriggerMenuModel()
+        type("1. first", into: pane, model: model)
+        model.insertLineBreak(pane: pane)
+        XCTAssertEqual(pane.draftText, "1. first\n2. ")
+        model.insertLineBreak(pane: pane)
+        XCTAssertEqual(pane.draftText, "1. first\n")
+    }
+
+    func testSoftKeyboardNewlineContinuesAndExitsOrderedList() throws {
+        let pane = try pane(), model = TriggerMenuModel()
+        type("1. first", into: pane, model: model)
+        let beforeContinue = pane.draftText
+        type("1. first\n", into: pane, model: model)
+        model.textDidChange(from: beforeContinue, to: pane.draftText, pane: pane)
+        XCTAssertEqual(pane.draftText, "1. first\n2. ")
+
+        let beforeExit = pane.draftText
+        type("1. first\n2. \n", into: pane, model: model)
+        model.textDidChange(from: beforeExit, to: pane.draftText, pane: pane)
+        XCTAssertEqual(pane.draftText, "1. first\n")
+
+        // Non-final line end with caret after the inserted newline continues cleanly.
+        type("1. first\n2. second", caret: 8, into: pane, model: model)
+        let beforeNonFinal = pane.draftText
+        type("1. first\n\n2. second", caret: 9, into: pane, model: model)
+        model.textDidChange(from: beforeNonFinal, to: pane.draftText, pane: pane)
+        XCTAssertEqual(pane.draftText, "1. first\n2. \n2. second")
+
+        // Blank line after a list item does not falsely continue.
+        type("1. a\n", caret: 5, into: pane, model: model)
+        let beforeBlank = pane.draftText
+        type("1. a\n\n", caret: 6, into: pane, model: model)
+        model.textDidChange(from: beforeBlank, to: pane.draftText, pane: pane)
+        XCTAssertEqual(pane.draftText, "1. a\n\n")
+
+        // Stale selection (textBinding updated before selectionBinding) does not falsely continue on a blank line.
+        type("1. a\n", caret: 5, into: pane, model: model)
+        let beforeStale = pane.draftText
+        model.textBinding(for: pane).wrappedValue = "1. a\n\n"
+        model.textDidChange(from: beforeStale, to: pane.draftText, pane: pane)
+        XCTAssertEqual(pane.draftText, "1. a\n\n")
+    }
 }

@@ -214,7 +214,7 @@ export function installBrowserPageWebAuthnGuard(
   }
 
   // A USB security key can answer unless the credential is bound to this Mac
-  // or to a phone (transports "internal" or "hybrid").
+  // or to a phone (transports "internal", "hybrid" or its older name "cable").
   const securityKeyCanAnswer = (
     kind: "create" | "get",
     publicKey: PublicKeyOptions
@@ -248,12 +248,25 @@ export function installBrowserPageWebAuthnGuard(
       !allowed?.length ||
       allowed.some(
         (credential) =>
-          !credential.transports?.length || credential.transports.includes("hybrid")
+          !credential.transports?.length ||
+          // "cable" is the older name of "hybrid"; Chromium reads both as hybrid.
+          credential.transports.some(
+            (transport: string) => transport === "hybrid" || transport === "cable"
+          )
       )
     );
   };
 
   const toBase64Url = (source: BufferSource) => {
+    const tag = Object.prototype.toString.call(source);
+    if (
+      !ArrayBuffer.isView(source) &&
+      tag !== "[object ArrayBuffer]" &&
+      tag !== "[object SharedArrayBuffer]"
+    ) {
+      // The native call then reports the TypeError.
+      throw new TypeError("Expected a BufferSource.");
+    }
     const bytes = ArrayBuffer.isView(source)
       ? new Uint8Array(source.buffer, source.byteOffset, source.byteLength)
       : new Uint8Array(source);

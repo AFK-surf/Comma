@@ -50,7 +50,7 @@ func TestModelsAdapterUsesSDKAndBodyCredential(t *testing.T) {
 					}
 					// The provider selects the catalog by client version: an older
 					// version omits newer models.
-					if r.URL.Query().Get("client_version") != "0.177.1" {
+					if r.URL.Query().Get("client_version") != codexDiscoveryClientVersion {
 						fmt.Fprint(w, `{"models":[{"slug":"legacy-model"}]}`)
 						return
 					}
@@ -126,10 +126,10 @@ func TestClaudeDiscoveryReleaseDateUsesUTC(t *testing.T) {
 func TestCodexDiscoveryClientVersionOverride(t *testing.T) {
 	for _, tc := range []struct{ value, want string }{
 		{"1.234.5", "1.234.5"},
-		{"", "0.177.1"},
-		{"1.2.3-beta", "0.177.1"},
-		{"1.2.3&other=4", "0.177.1"},
-		{" 1.2.3", "0.177.1"},
+		{"", codexDiscoveryClientVersion},
+		{"1.2.3-beta", codexDiscoveryClientVersion},
+		{"1.2.3&other=4", codexDiscoveryClientVersion},
+		{" 1.2.3", codexDiscoveryClientVersion},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
 			t.Setenv("COMMA_CODEX_DISCOVERY_CLIENT_VERSION", tc.value)

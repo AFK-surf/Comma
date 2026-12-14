@@ -1,0 +1,61 @@
+// An agent's video in its message (MessageInlineVideo.tsx): Download pressed with the pointer through its bar asks the
+// file's download (`DownloadChatFile`), and the button says how that download stands as the bridge tells it
+// (ChatPanelMediaDownloadControl.tsx); a station's video has no Download, as its file card has none.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+test "chat video: a real press on Download asks the download, its button following it under way, saved, refused" {
+  let (m, fx, t) = task_with([agent_msg("m1", "The recording.")])
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "m1", index: 2, name: "clip.mp4", mime: "video/mp4", kind: "video", path: "", size: 0L, local: false, hosted: false },
+  ]))
+  t.run_for(300.0)
+  let key = "att:m1:2"
+  let stage = t.get(view::Role::Group, label="clip.mp4").rect
+  let over = fn() {
+    t.move_to(stage.0 + stage.2 / 2.0, stage.1 + stage.3 / 3.0)
+    t.run_shown(300.0)
+  }
+  over()
+  t.click(view::Role::Button, label="Download video")
+  t.run_for(50.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::DownloadChatFile(key, "clip.mp4")), "the press asked the download")
+  more_fed(m, comma_app_state::MoreFeed::ChatDownload(key, comma_app_state::ChatDownload::DownloadBusy))
+  t.run_for(50.0)
+  debug_assert(t.query(view::Role::Button, label="Downloading video") is Some(_), "under way at once")
+  more_fed(m, comma_app_state::MoreFeed::ChatDownload(key, comma_app_state::ChatDownload::DownloadSaved("/Downloads/clip.mp4")))
+  t.run_for(50.0)
+  debug_assert(t.query(view::Role::Button, label="Downloaded video") is Some(_), "said saved")
+  more_fed(m, comma_app_state::MoreFeed::ChatDownload(key, comma_app_state::ChatDownload::DownloadRefused("network")))
+  t.run_for(50.0)
+  let asked = fx.length()
+  over()
+  t.click(view::Role::Button, label="Download video failed. Try again")
+  t.run_for(50.0)
+  let mut again = false
+  for i in asked..<fx.length() {
+    if fx[i] == comma_app_state::Effect::More(comma_app_state::MoreCmd::DownloadChatFile(key, "clip.mp4")) {
+      again = true
+    }
+  }
+  debug_assert(again, "a press after the network's refusal tries again")
+  more_fed(m, comma_app_state::MoreFeed::ChatDownload(key, comma_app_state::ChatDownload::DownloadRefused("forbidden")))
+  t.run_for(50.0)
+  debug_assert(t.query(view::Role::Button, label="Download video failed") is Some(_), "refused for good")
+  t.dispose()
+}
+
+test "chat video: a station's video plays with no Download" {
+  let (m, _fx, t) = task_with([agent_msg("m1", "The recording.")])
+  ui::sizes_across_known([("", 8)])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "m1", index: 2, name: "clip.mp4", mime: "video/mp4", kind: "video", path: "", size: 0L, local: false, hosted: true },
+  ]))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label="clip.mp4") is Some(_), "its player")
+  debug_assert(t.query(view::Role::Button, label="Download video") is None, "no Download")
+  t.dispose()
+}

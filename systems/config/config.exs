@@ -193,7 +193,6 @@ config :salix_im,
   protected_source_ref_contracts: [
     SalixIM.TaskReplySource,
     SalixIM.MeetingActivationSourceRefs,
-    SalixIM.Triage.DelegationAuthorization,
     SalixIM.TaskRequesterRefs,
     SalixIM.TaskExecution,
     SalixIM.ChildTaskReport,
@@ -626,14 +625,13 @@ config :salix_im, inbound_whitelist_mod: Salix.Bindings.InboundWhitelist
 config :salix_im, dreaming_skill_proposals_mod: Salix.Bindings.DreamingSkillProposals
 config :salix_im, cross_swarm_asks_mod: Salix.Bindings.CrossSwarmAsks
 config :salix_agent, cross_swarm_ask_mod: Salix.Bindings.CrossSwarmAsks
-config :salix_agent, operator_probation_mod: Salix.Bindings.Operators
+config :salix_agent, operator_digest_mod: Salix.Bindings.Operators
 config :salix_agent, cxo_dreaming_mod: Salix.Bindings.CxoDreaming
 config :salix_im, cxo_dreaming_mod: Salix.Bindings.CxoDreaming
 # Group chat triage's model call and its read-only investigation Worker (SalixIM.GroupTriage).
 config :salix_im, group_triage_evaluator: SalixWeb.GroupTriageEvaluator
+config :salix_im, group_triage_intake_gate: SalixWeb.GroupTriageIntakeGate
 config :salix_im, group_triage_workers_mod: Salix.Bindings.GroupTriageWorkers
-# Stage-1 toolless intake pre-gate for ambient Slack Triage (`SalixIM.Ports.TriageIntakeGate`).
-config :salix_im, triage_intake_gate: SalixWeb.TriageIntakeGate
 # Dynamic Task title refinement once conversation content crosses the threshold
 # (SalixIM.TaskTitleRefinement), using the Task agent's analyze model.
 config :salix_im,
@@ -654,7 +652,6 @@ config :salix_im, signal_account_mod: SalixSignal.IMPort
 config :salix_signal, handler: SalixSignal.IMHandler
 
 config :salix_agent, memory_consultation_source_mod: Salix.Bindings.AgentConversations
-config :salix_agent, triage_investigation_authority_mod: SalixIM.Triage.InvestigationAuthority
 config :salix_agent, collaboration_command_mod: SalixIM.CollaborationCommand
 
 config :salix_agent, meeting_preparation_mod: SalixMeet.MeetingPreparation

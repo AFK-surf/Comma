@@ -331,22 +331,28 @@ test "proactivity scope/veto chain and sensitive text redaction" {
     anchor_vetoed(test_focus("com.google.Chrome", role=Some("AXTextArea"), fullscreen=true), env, cfg),
     "fullscreen Chrome anchor vetoed",
   )
-  debug_assert(
-    evaluate_scope(test_focus("com.tinyspeck.slackmacgap", fullscreen=true), env, cfg) == None,
-    "fullscreen Slack allowed",
-  )
-  debug_assert(
-    !anchor_vetoed(test_focus("com.tinyspeck.slackmacgap", fullscreen=true), env, cfg),
-    "fullscreen Slack anchor allowed",
-  )
-  debug_assert(
-    evaluate_scope(test_focus("com.tencent.xinWeChat", fullscreen=true), env, cfg) == None,
-    "fullscreen WeChat allowed",
-  )
-  debug_assert(
-    !anchor_vetoed(test_focus("com.tencent.xinWeChat", fullscreen=true), env, cfg),
-    "fullscreen WeChat anchor allowed",
-  )
+  for bid in [
+    "com.tinyspeck.slackmacgap",
+    "com.tencent.xinWeChat",
+    "org.telegram.desktop",
+    "com.microsoft.teams2",
+    "org.whispersystems.signal-desktop",
+    "com.tencent.qq",
+    "com.alibaba.DingTalkMac",
+    "com.apple.Notes",
+    "notion.id",
+    "md.obsidian",
+  ] {
+    debug_assert(
+      evaluate_scope(test_focus(bid, fullscreen=true), env, cfg) == None,
+      "fullscreen allowed for " + bid,
+    )
+    debug_assert(
+      !anchor_vetoed(test_focus(bid, fullscreen=true), env, cfg),
+      "fullscreen anchor allowed for " + bid,
+    )
+  }
+  debug_assert(app_category("org.telegram.desktop") == AppCategory::Chat, "official Telegram is Chat")
   // Private window markers & user window pattern
   debug_assert(evaluate_scope(test_focus("com.google.Chrome", title=Some("Docs - Incognito")), env, cfg) == Some(VetoReason::PrivateWindow), "incognito vetoed")
   debug_assert(evaluate_scope(test_focus("com.google.Chrome", title=Some("隐私浏览")), env, cfg) == Some(VetoReason::PrivateWindow), "zh private vetoed")
@@ -378,6 +384,18 @@ test "proactivity scope/veto chain and sensitive text redaction" {
     Some(VetoReason::ChromeOrTinyField),
     "a tall AXTextField at the top is not exempt",
   )
+  // Tall allowlisted AXWebArea near window top (Notes / Mail) is allowed; short (< 100pt) is still chrome.
+  for bid in ["com.apple.Notes", "com.apple.mail"] {
+    debug_assert(
+      evaluate_scope(test_focus(bid, role=Some("AXWebArea"), win_frame=Some(test_rect(0.0, 38.0, 1000.0, 800.0)), elem_frame=Some(test_rect(260.0, 90.0, 700.0, 680.0))), env, cfg) == None,
+      "tall allowlisted AXWebArea near top allowed for " + bid,
+    )
+    debug_assert(
+      evaluate_scope(test_focus(bid, role=Some("AXWebArea"), win_frame=Some(test_rect(0.0, 38.0, 1000.0, 800.0)), elem_frame=Some(test_rect(260.0, 90.0, 320.0, 48.0))), env, cfg) ==
+      Some(VetoReason::ChromeOrTinyField),
+      "short top AXWebArea still chrome for " + bid,
+    )
+  }
   // #7538 `cardPlacementFor`: inside a tall editor outside the chat apps, around its text; a tall chat composer keeps
   // the card beside it; a thread a non-allowlisted app shows and a web-area composer take it inside.
   let text_bounds = test_rect(280.0, 120.0, 400.0, 180.0)
@@ -1159,4 +1177,187 @@ test "proactivity P2-10: another account in the same workspace bumps auth_epoch 
   debug_assert(switch_fx.contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::HideProposals(true))), "the card hidden at once")
   let _ = svc.on_trigger_answer(gh_anchor, BreakpointKind::IdlePause, lin_epoch, answer, 2_200L)
   debug_assert(svc.shown_proposal_items().length() == 0, "a late answer for Lin is never shown to Kai")
+}
+
+test "proactivity shown_moment: skipped or unreceipted card allows fresh T0 re-eval, shown+closed blocks repeat" {
+  let mut now = 1_000L
+  let host = ProactivityHost::new(
+    None,
+    None,
+    supported=true,
+    now_ms=fn() { now },
+    home_directory="/Users/lin",
+    stat_probe=fn(_) { Some(HotFileStat::{ inode_key: "1:2", mtime_ms: 5L, size_bytes: 12L }) },
+  )
+  host.apply_service_effects(host.service.sync_config(ProactivityConfig::{ ..restart_cfg(), file_local_match_enabled: true, file_cloud_rank_enabled: false }))
+  host.handle_sensor_admitted(77)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  host.handle_sensor_event(SensorToMain::Clipboard(1, ["/Users/lin/Downloads/report.pdf"]), now)
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("com.tinyspeck.slackmacgap", value=Some("请看 report.pdf"))), now)
+  now = now + 500L
+  host.drain()
+  let first_id = match host.visible_card() {
+    Some(c) => c.binding.card_id
+    None => {
+      let d = host.diagnostics()
+      debug_assert(false, "first card shown: eval=" + d.last_eval_decision.unwrap_or("none") + ":" + d.last_eval_reason.unwrap_or("none") + " t0=" + d.pool_t0_count.to_string() + " eligible=" + d.last_focus_eligible.to_string())
+      ""
+    }
+  }
+  // CardHost skips (occluded) before any Shown receipt: fresh T0 within 15 s must re-evaluate and show again.
+  host.on_card_host_event(FileCardHostMessage::Skipped(first_id, "occluded"))
+  debug_assert(host.visible_card() is None, "skipped card cleared")
+  now = now + 200L
+  host.handle_sensor_event(SensorToMain::Clipboard(2, ["/Users/lin/Downloads/notes.png"]), now)
+  now = now + 500L
+  host.drain()
+  let second_id = match host.visible_card() {
+    Some(c) => c.binding.card_id
+    None => { debug_assert(false, "second card shown after skip"); "" }
+  }
+  debug_assert(second_id != first_id, "distinct card after skip")
+  // Missing receipt timeout (no_receipt): still allowed to re-evaluate on fresh T0.
+  now = now + SHOWN_RECEIPT_TIMEOUT_MS + 1L
+  host.drain()
+  debug_assert(host.visible_card() is None, "no_receipt cleared card")
+  now = now + 200L
+  host.handle_sensor_event(SensorToMain::Clipboard(3, ["/Users/lin/Downloads/chart.png"]), now)
+  now = now + 500L
+  host.drain()
+  let third_id = match host.visible_card() {
+    Some(c) => c.binding.card_id
+    None => { debug_assert(false, "third card shown after no_receipt"); "" }
+  }
+  debug_assert(third_id != second_id, "distinct card after no_receipt")
+  // Receipt arrives and card closes: same moment must NOT re-show on fresh T0.
+  host.on_card_host_event(FileCardHostMessage::Shown(third_id))
+  host.on_card_host_event(FileCardHostMessage::Closed(third_id, "timeout"))
+  debug_assert(host.visible_card() is None, "closed card cleared")
+  now = now + 200L
+  host.handle_sensor_event(SensorToMain::Clipboard(4, ["/Users/lin/Downloads/slides.png"]), now)
+  now = now + 500L
+  host.drain()
+  debug_assert(host.visible_card() is None, "shown+closed moment does not re-show")
+}
+
+test "proactivity RequestAccessibility: helper prompt via background worker with settings URL fallback" {
+  debug_assert(
+    accessibility_prompt_argv("/App/CommaComputerUseHelper.app") == [
+      "/usr/bin/open",
+      "-n",
+      "-g",
+      "/App/CommaComputerUseHelper.app",
+      "--args",
+      "--proactivity-accessibility-prompt",
+    ],
+    "exact open argv for helper prompt",
+  )
+  let opened_urls : Array[String] = []
+  let ports = PreviewWindowPorts::{ ..preview_window_ports(), open_url: fn(u : String) { opened_urls.push(u); true } }
+  let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let host = ProactivityHost::new(None, None, api_worker=Some(api_w), supported=true, now_ms=fn() { 1_000L }, preview_ports=ports)
+  // Missing helper path -> immediate fallback to Accessibility settings URL (no worker cmd queued).
+  let (empty_w, empty_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let empty_host = ProactivityHost::new(None, None, api_worker=Some(empty_w), supported=true, now_ms=fn() { 1_000L }, preview_ports=ports)
+  empty_host.request_accessibility()
+  debug_assert(opened_urls == [ACCESSIBILITY_SETTINGS_URL], "fallback opened settings URL")
+  empty_host.dispose()
+  debug_assert(empty_ctx.recv().is_none(), "no worker cmd without helper path")
+  opened_urls.clear()
+  // Missing helper path on shared host -> immediate fallback; valid helper path then dispatches cleanly to worker.
+  host.request_accessibility()
+  debug_assert(opened_urls == [ACCESSIBILITY_SETTINGS_URL], "fallback opened settings URL before helper path")
+  opened_urls.clear()
+  host.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  host.request_accessibility()
+  debug_assert(api_ctx.recv() == Some(ProactivityApiCmd::RequestAccessibility("/App/CommaComputerUseHelper.app")), "worker cmd sent")
+  debug_assert(opened_urls.length() == 0, "no immediate fallback when worker accepts")
+  api_ctx.emit(ProactivityApiEv::AccessibilityPromptDone(true))
+  host.drain()
+  debug_assert(opened_urls.length() == 0, "helper prompt succeeded: no fallback URL")
+  // Helper launch failure -> falls back to Accessibility settings URL on drain.
+  host.request_accessibility()
+  debug_assert(api_ctx.recv() == Some(ProactivityApiCmd::RequestAccessibility("/App/CommaComputerUseHelper.app")), "second worker cmd sent")
+  api_ctx.emit(ProactivityApiEv::AccessibilityPromptDone(false))
+  host.drain()
+  debug_assert(opened_urls == [ACCESSIBILITY_SETTINGS_URL], "helper prompt failed: fallback URL opened")
+  host.dispose()
+  debug_assert(api_ctx.recv().is_none(), "no extra worker cmd queued")
+}
+
+test "proactivity failed apply: terminal errors clear primary action label, transient errors keep it" {
+  let cases : Array[(String, String)] = [
+    ("source_revoked", ""),
+    ("source_closed", ""),
+    ("network", "Create Task"),
+    ("permission_unverifiable", "Create Task"),
+  ]
+  for pair in cases {
+    let err_code = pair.0
+    let expected_label = pair.1
+    let svc = ProactivityService::new(true, 1000L)
+    let _ = svc.sync_config(ProactivityConfig::{ ..default_proactivity_config(), proactivity_enabled: true, sensor_enabled: true, workspace_id: "ws-1", session_id: "sess-1", device_id: "dev-1", sole_member_personal: true, automatic_messages: true, locale: "en" })
+    let _ = svc.on_sensor_admitted(1000L)
+    let _ = svc.on_sensor_event(SensorToMain::Environment(false, true, false, true, false), 1100L)
+    let gh_focus = test_focus("com.google.Chrome", role=Some("AXTextArea"), anchor_url=Some("https://github.com/AFK-surf/Cue/pull/7519"))
+    let _ = svc.on_sensor_event(SensorToMain::Focus(gh_focus), 2000L)
+    let anchor = StrongAnchor::{ anchor_type: AnchorType::Github, key: "github:afk-surf/cue/pull/7519", document_edge: false }
+    let prop = ProposalWire::{
+      key: "t-" + err_code,
+      lane: ProposalLane::LaneT,
+      root_key: "rk-1",
+      intent_epoch: "ie-1",
+      draft_id: None,
+      draft_rev: None,
+      title: "Invoice bulk export",
+      source_kind: Some(AnchorType::Github),
+      expires_at_ms: 120_000L,
+      require_at_anchor: false,
+    }
+    let _ = svc.on_trigger_answer(
+      anchor,
+      BreakpointKind::IdlePause,
+      svc.governance.auth_epoch,
+      TriggerAnswer::{ ok: true, skipped_reason: None, lane: Some(ProposalLane::LaneT), root_key: Some("rk-1"), proposal: Some(prop) },
+      51_200L,
+    )
+    let _ = svc.on_apply_task_result(
+      "t-" + err_code,
+      None,
+      svc.governance.auth_epoch,
+      true,
+      ApplyTaskResult::Failed(err_code, false),
+      51_400L,
+    )
+    let items = svc.shown_proposal_items()
+    debug_assert(items.length() == 1, "failed item stays shown for " + err_code)
+    debug_assert(items[0].state == Some(ProposalItemState::Failed), "state is failed for " + err_code)
+    debug_assert(items[0].primary_action_label == expected_label, "primary_action_label mismatch for " + err_code + ": got " + items[0].primary_action_label)
+  }
+}
+
+test "proactivity_api_request_bytes encodes POST body, GET empty body, bearer auth and Connection: keep-alive" {
+  let origin = match comma_net::parse_origin("https://salix-staging.comma.surf") {
+    Ok(o) => o
+    Err(e) => { debug_assert(false, "origin parse: " + e); return }
+  }
+  let post_cmd = ProactivityApiCmd::FileDecide("fd-1", 1, "{\"input_text\":\"send file\"}")
+  let post_raw = match proactivity_api_request_bytes(origin, post_cmd, "test-token") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, "POST encode failed: " + e); "" }
+  }
+  debug_assert(post_raw.starts_with("POST /v1/comma/proactive/file-decide HTTP/1.1\r\n"), "POST request line")
+  debug_assert(post_raw.contains("authorization: Bearer test-token\r\n"), "POST authorization header")
+  debug_assert(post_raw.contains("connection: keep-alive\r\n"), "POST keep-alive header")
+  debug_assert(post_raw.ends_with("\r\n\r\n{\"input_text\":\"send file\"}"), "POST JSON body")
+
+  let get_cmd = ProactivityApiCmd::ListDrafts("ws-1")
+  let get_raw = match proactivity_api_request_bytes(origin, get_cmd, "test-token") {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, "GET encode failed: " + e); "" }
+  }
+  debug_assert(get_raw.starts_with("GET /v1/comma/proactive/drafts?workspace_id=ws-1 HTTP/1.1\r\n"), "GET request line")
+  debug_assert(get_raw.contains("authorization: Bearer test-token\r\n"), "GET authorization header")
+  debug_assert(get_raw.contains("connection: keep-alive\r\n"), "GET keep-alive header")
+  debug_assert(get_raw.ends_with("\r\n\r\n"), "GET has empty body")
 }

@@ -9,7 +9,8 @@
 // Making a picture fit takes up to a second: where the app has a files worker (`install_files`, the desktop's) it is done
 // there, the files on their way shown as tiles meanwhile, and what is taken goes to the composer it was let go on or
 // pasted into, whichever is open by then (`take_files`). The same thread reads the Office files previewed (comma_app
-// office_preview.pion), one thing at a time: Invar's PNG reader keeps a table of its own, so no two threads read pictures.
+// office_preview.pion) and compares the pixels of a reply's before and after pictures (comma_app image_compare.pion), one
+// thing at a time: Invar's PNG reader keeps a table of its own, so no two threads read pictures.
 //
 // What a desktop pick of files on this computer takes (`admit_pick`) follows Electron's picker
 // (`apps/electron/src/main/modules/local-files/picker.ts` `pickForChat`, `routesByLocalPath`; the draft's room:
@@ -393,21 +394,21 @@ pub fn refusal_words(refused : Array[Refusal]) -> String {
   let parts : Array[String] = []
   if large > 0 {
     let mb = if large_16mb { "16 MB" } else { "512 MB" }
-    parts.push(comma_app::en_zh(large.to_string() + " over " + mb, large.to_string() + " 个超过 " + mb))
+    parts.push(comma_app::msg("chat_attach_refused_large", args=[("count", large.to_string()), ("size", mb)]))
   }
   if many > 0 {
-    parts.push(comma_app::en_zh(many.to_string() + " past the 50 files a message takes", many.to_string() + " 个超出每条消息 50 个文件的上限"))
+    parts.push(comma_app::msg("chat_attach_refused_many", args=[("count", many.to_string())]))
   }
   if budget > 0 {
-    parts.push(comma_app::en_zh(budget.to_string() + " past the 128 MB in-memory attachment budget", budget.to_string() + " 个超出 128 MB 内存附件预算"))
+    parts.push(comma_app::msg("chat_attach_refused_budget", args=[("count", budget.to_string())]))
   }
   if incomplete > 0 {
-    parts.push(comma_app::en_zh(incomplete.to_string() + " could not be read completely; please select again", incomplete.to_string() + " 个未能完整读取，请重新选择"))
+    parts.push(comma_app::msg("chat_attach_refused_incomplete", args=[("count", incomplete.to_string())]))
   }
   if other > 0 {
-    parts.push(comma_app::en_zh(other.to_string() + " empty or a folder", other.to_string() + " 个为空或是文件夹"))
+    parts.push(comma_app::msg("chat_attach_refused_other", args=[("count", other.to_string())]))
   }
-  comma_app::en_zh("Not attached: ", "未添加：") + parts.join(comma_app::en_zh(", ", "，"))
+  comma_app::msg("chat_attach_refused", args=[("list", parts.join(comma_app::msg("onboarding_list_separator")))])
 }
 
 // ---- files taken onto a message, the pictures made to fit off the render thread ----
@@ -493,21 +494,114 @@ pub fn read_held_bounded_with(
 
 ///|
 /// What the files worker is asked: a picture made to fit (its id, name and bytes or local disk path; let go of where
-/// the last is not 0), a host-held mobile/GVFS file read & optional image fit (`ReadHeld`), or an Office file read.
+/// the last is not 0), a host-held mobile/GVFS file read & optional image fit (`ReadHeld`), an Office file read, or two
+/// pictures compared, or a folder picked for Drive read whole (`ReadFolder`: its id, its local path and its name).
 pub enum FilesCmd {
   Fit(Int, String, String, AtomicInt)
   FitPath(Int, String, String, Int64, AtomicInt)
   ReadHeld(Int, String, Int, Int64, Int64, AtomicInt)
   ReadOffice(Int, comma_app::OfficeAsk)
+  Compare(Int, comma_app::CompareAsk)
+  ReadFolder(Int, String, String)
 }
 
 ///|
 /// What it says: a picture's name and bytes ("" as they were / fall back to disk streaming), a host-held file's read
-/// result (`HeldRead`), or an Office file as read.
+/// result (`HeldRead`), an Office file as read, two pictures as compared, or a folder's files (`FolderRead`: their
+/// names under the folder's, their bytes, and how many were left out; -1 where this worker reads no disk).
 pub enum FilesEv {
   Fitted(Int, String, String)
   HeldRead(Int, String, Result[String, Option[Refusal]])
   OfficeRead(Int, comma_app::OfficeSaid)
+  Compared(Int, comma_app::CompareSaid)
+  FolderRead(Int, ImmArray[String], ImmArray[String], Int)
+}
+
+///|
+/// The most files a folder picked for Drive gives, and the most bytes in all (each file read whole into memory, as the
+/// files picker's are), and how deep its folders are walked: past them a file is left out and counted.
+pub let FOLDER_FILES_MAX : Int = 5000
+
+pub let FOLDER_BYTES_MAX : Int64 = 536870912L
+
+pub let FOLDER_DEPTH_MAX : Int = 32
+
+///|
+/// A folder's files as Drive's Upload folder takes them (DriveRoute.tsx's `webkitdirectory` input: each file named by
+/// its path from the folder, the folder's own name first, `<name>/<sub>/<file>`), walked from `root` in name order:
+/// `list` a folder's names, `kind` what is at a path itself (`file`, `dir`, `link`, `other`, "" unreadable) and its
+/// size, `read` a file's bytes at that size. A link is never followed, nothing but files and folders is read, a file
+/// that cannot be read or is past the bounds (`FOLDER_FILES_MAX`, `FOLDER_BYTES_MAX`, `FOLDER_DEPTH_MAX`) is left out
+/// and counted. Its files, and how many were left out.
+pub fn read_folder_with(
+  root : String,
+  name : String,
+  list : (String) -> Array[String],
+  kind : (String) -> (String, Int64),
+  read : (String, Int64) -> Result[Bytes, String],
+) -> (Array[(String, Bytes)], Int) {
+  let got : Array[(String, Bytes)] = []
+  let mut skipped = 0
+  let mut bytes = 0L
+  // (depth first, each folder's names in order, as a stack of (path, name under the folder, depth))
+  let todo : Array[(String, String, Int)] = [(root, name, 0)]
+  while todo.length() > 0 {
+    let (dir, rel, depth) = match todo.pop() {
+      Some(x) => x
+      None => break
+    }
+    let names = list(dir)
+    let dirs : Array[(String, String, Int)] = []
+    for n in names {
+      if n == "" || n == "." || n == ".." {
+        continue
+      }
+      let path = dir + "/" + n
+      let under = rel + "/" + n
+      let (k, size) = kind(path)
+      if k == "dir" {
+        if depth + 1 > FOLDER_DEPTH_MAX {
+          skipped = skipped + 1
+        } else {
+          dirs.push((path, under, depth + 1))
+        }
+      } else if k == "file" {
+        if got.length() >= FOLDER_FILES_MAX || size < 0L || size > FOLDER_BYTES_MAX - bytes {
+          skipped = skipped + 1
+          continue
+        }
+        match read(path, size) {
+          Ok(b) if b.length().to_int64() == size => {
+            bytes = bytes + size
+            got.push((under, b))
+          }
+          _ => skipped = skipped + 1
+        }
+      } else {
+        // (a link, a device, what cannot be read: never followed nor read)
+        skipped = skipped + 1
+      }
+    }
+    // (the first sub folder walked next: pushed last)
+    let mut i = dirs.length() - 1
+    while i >= 0 {
+      todo.push(dirs[i])
+      i = i - 1
+    }
+  }
+  (got, skipped)
+}
+
+// (a folder's files as the worker says them: names and bytes in two lists)
+fn folder_read_ev(id : Int, read : (Array[(String, Bytes)], Int)) -> FilesEv {
+  let (got, skipped) = read
+  let names : Array[String] = []
+  let datas : Array[String] = []
+  for f in got {
+    names.push(f.0)
+    datas.push(f.1.to_string())
+  }
+  FilesEv::FolderRead(id, names.to_imm(), datas.to_imm(), skipped)
 }
 
 ///|
@@ -552,6 +646,9 @@ pub fn files_step(cmd : FilesCmd, emit : (FilesEv) -> Unit) -> Unit {
       }
     }
     FilesCmd::ReadOffice(id, ask) => emit(FilesEv::OfficeRead(id, ask.read()))
+    FilesCmd::Compare(id, ask) => emit(FilesEv::Compared(id, ask.work()))
+    // (no disk here: said, never pretended)
+    FilesCmd::ReadFolder(id, _, _) => emit(FilesEv::FolderRead(id, [].to_imm(), [].to_imm(), -1))
   }
 }
 
@@ -602,9 +699,30 @@ pub fn files_step_with(read_file : (String, Int64) -> Result[Bytes, String], cmd
 /// (`fs_read_range_nofollow`) with exact size/bound validation, checks source pixel limits before decoding, and fits
 /// off the render thread so dropped/picked pictures never stall UI frames.
 pub fn files_step_io(w : World, cmd : FilesCmd, emit : (FilesEv) -> Unit) -> Unit {
-  files_step_with(fn(path : String, size : Int64) -> Result[Bytes, String] {
-    fs_read_range_nofollow(w, path, 0L, size.to_int(), size)
-  }, cmd, emit)
+  match cmd {
+    FilesCmd::ReadFolder(id, root, name) => {
+      // (each path's kind and size as lstat says them, a link itself; each file read through one handle that
+      // refuses a link and checks its size)
+      let kind = fn(path : String) -> (String, Int64) {
+        match fs_lstat(w, path) {
+          Ok(st) => {
+            let f = st.split("|")
+            (if f.length() > 0 { f[0].to_string() } else { "" }, if f.length() > 1 { f[1].to_string().to_int64().unwrap_or(-1L) } else { -1L })
+          }
+          Err(_) => ("", -1L)
+        }
+      }
+      let list = fn(path : String) -> Array[String] { fs_list_dir(w, path) }
+      let read = fn(path : String, size : Int64) -> Result[Bytes, String] {
+        if size == 0L { Ok(Bytes::new(0)) } else { fs_read_range_nofollow(w, path, 0L, size.to_int(), size) }
+      }
+      emit(folder_read_ev(id, read_folder_with(root, name, list, kind, read)))
+    }
+    _ =>
+      files_step_with(fn(path : String, size : Int64) -> Result[Bytes, String] {
+        fs_read_range_nofollow(w, path, 0L, size.to_int(), size)
+      }, cmd, emit)
+  }
 }
 
 ///|
@@ -792,6 +910,8 @@ pub struct FilesHost {
   worker : ui::Worker[FilesCmd, FilesEv]
   batches : Array[TakenBatch]
   asks : Map[Int, (comma_app::OfficeSaid) -> Unit]
+  compares : Map[Int, (comma_app::CompareSaid) -> Unit]
+  folders : Map[Int, (Array[(String, Bytes)], Int) -> Unit]
   mut next : Int
   mut fitting : Bool
   mut hook : Int
@@ -818,7 +938,7 @@ fn wants_path_fitting(name : String, size : Int64) -> Bool {
 /// The files worker `worker` (its loop `files_step` or `files_step_io`) taken for `bridge`'s app: pictures past the
 /// bounds are made to fit and Office files read on it from now on.
 pub fn install_files(bridge : comma_bridge::Bridge, worker : ui::Worker[FilesCmd, FilesEv]) -> FilesHost {
-  let h = FilesHost::{ bridge, worker, batches: [], asks: Map::new(), next: 0, fitting: false, hook: 0 }
+  let h = FilesHost::{ bridge, worker, batches: [], asks: Map::new(), compares: Map::new(), folders: Map::new(), next: 0, fitting: false, hook: 0 }
   worker.bind(fn(ev : FilesEv) { h.heard(ev) })
   h.hook = ui::on_before_frame(fn() { h.tick() })
   comma_app::on_preparing_let_go(fn(key : String) { h.let_go(key) })
@@ -831,9 +951,30 @@ pub fn install_files(bridge : comma_bridge::Bridge, worker : ui::Worker[FilesCmd
       told(comma_app::OfficeSaid::UnreadSaid(false))
     }
   }))
+  comma_app::set_compare_worker(Some(fn(ask : comma_app::CompareAsk, told : (comma_app::CompareSaid) -> Unit) {
+    h.next = h.next + 1
+    h.compares.set(h.next, told)
+    if !h.worker.send(FilesCmd::Compare(h.next, ask)) {
+      h.compares.remove(h.next)
+      told(comma_app::CompareSaid::CompareFailed)
+    }
+  }))
   files_hosts.clear()
   files_hosts.push(h)
   h
+}
+
+///|
+/// The folder at `path` (named `name`) read whole on the files worker, off the render thread (`read_folder_with`):
+/// `told` its files and how many were left out (-1 where the worker reads no disk), or false where the worker is gone.
+pub fn FilesHost::read_folder(self : FilesHost, path : String, name : String, told : (Array[(String, Bytes)], Int) -> Unit) -> Bool {
+  self.next = self.next + 1
+  self.folders.set(self.next, told)
+  if !self.worker.send(FilesCmd::ReadFolder(self.next, path, name)) {
+    self.folders.remove(self.next)
+    return false
+  }
+  true
 }
 
 ///|
@@ -848,9 +989,12 @@ pub fn FilesHost::close(self : FilesHost) -> Unit {
   }
   self.batches.clear()
   self.asks.clear()
+  self.compares.clear()
+  self.folders.clear()
   self.say()
   files_hosts.clear()
   comma_app::set_office_reader(None)
+  comma_app::set_compare_worker(None)
   ui::remove_before_frame(self.hook)
   self.worker.close()
 }
@@ -1259,6 +1403,29 @@ fn FilesHost::send_next(self : FilesHost) -> Unit {
 
 fn FilesHost::heard(self : FilesHost, ev : FilesEv) -> Unit {
   match ev {
+    FilesEv::FolderRead(id, names, datas, skipped) =>
+      match self.folders.get(id) {
+        Some(told) => {
+          self.folders.remove(id)
+          let got : Array[(String, Bytes)] = []
+          let ds = datas.to_array()
+          for i, n in names.to_array() {
+            if i < ds.length() {
+              got.push((n, ds[i].to_bytes()))
+            }
+          }
+          told(got, skipped)
+        }
+        None => ()
+      }
+    FilesEv::Compared(id, said) =>
+      match self.compares.get(id) {
+        Some(told) => {
+          self.compares.remove(id)
+          told(said)
+        }
+        None => ()
+      }
     FilesEv::OfficeRead(id, said) =>
       match self.asks.get(id) {
         Some(told) => {

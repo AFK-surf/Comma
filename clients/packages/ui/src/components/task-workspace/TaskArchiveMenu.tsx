@@ -1,13 +1,23 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Button, MenuTrigger } from "react-aria-components";
 import { useCommaMessages } from "@comma/i18n/react";
+import { Dialog } from "../dialog";
 import { suspendHoverCards } from "../hover-card/HoverCard";
-import { ArchiveIcon, ArrowUpRightIcon, MoreHorizontalIcon } from "../icons";
+import {
+  ArchiveIcon,
+  ArrowUpRightIcon,
+  CircleXIcon,
+  MoreHorizontalIcon,
+} from "../icons";
 import { Menu, MenuItem, MenuPopover } from "../menu";
 import { cx } from "../utils";
 
 export interface TaskArchiveAction {
   disabledReason?: string | undefined;
+  run: () => Promise<void>;
+}
+
+export interface TaskCloseAction {
   run: () => Promise<void>;
 }
 
@@ -56,21 +66,25 @@ const taskMoreIconOverlayClassName = "size-4";
 export function TaskArchiveMenu({
   action: taskAction,
   children,
+  closeAction,
   inline = false,
   openExternalAction,
   overlay = "corner",
 }: {
   action?: TaskArchiveAction | undefined;
   children: TaskArchiveMenuChildren;
+  closeAction?: TaskCloseAction | undefined;
   inline?: boolean;
   openExternalAction?: TaskOpenExternalAction | undefined;
   overlay?: "corner" | "task-card" | "task-list-item" | "sidebar-item" | "context-menu";
 }) {
+  const messages = useCommaMessages();
   const action = taskAction?.disabledReason ? undefined : taskAction;
-  const hasMenu = Boolean(action || openExternalAction);
+  const hasMenu = Boolean(action || closeAction || openExternalAction);
   const Wrapper = inline ? "span" : "div";
   const wrapperRef = useRef<HTMLDivElement & HTMLSpanElement>(null);
   const [open, setOpen] = useState(false);
+  const [confirmingClose, setConfirmingClose] = useState(false);
   const [pending, setPending] = useState(false);
   const placeTrigger = typeof children === "function";
   const contextMenuOnly = overlay === "context-menu" && !placeTrigger;
@@ -80,6 +94,10 @@ export function TaskArchiveMenu({
   useEffect(() => {
     if (!hasMenu) setOpen(false);
   }, [hasMenu]);
+
+  useEffect(() => {
+    if (!closeAction) setConfirmingClose(false);
+  }, [closeAction]);
 
   useEffect(() => {
     if (open) return suspendHoverCards();
@@ -94,10 +112,21 @@ export function TaskArchiveMenu({
       .finally(() => setPending(false));
   };
 
+  const handleClose = () => {
+    if (!closeAction) return;
+    setConfirmingClose(false);
+    setPending(true);
+    void closeAction
+      .run()
+      .catch(() => undefined)
+      .finally(() => setPending(false));
+  };
+
   const trigger =
     hasMenu && !contextMenuOnly ? (
       <ArchiveMenuTrigger
         canArchive={Boolean(action)}
+        canClose={Boolean(closeAction)}
         className={
           placeTrigger
             ? taskMoreButtonClusterClassName
@@ -109,6 +138,7 @@ export function TaskArchiveMenu({
           placeTrigger ? taskMoreIconClusterClassName : taskMoreIconOverlayClassName
         }
         onArchive={handleArchive}
+        onRequestClose={() => setConfirmingClose(true)}
         openExternalAction={openExternalAction}
         open={open}
         pending={pending}
@@ -143,7 +173,9 @@ export function TaskArchiveMenu({
       {contextMenuOnly && hasMenu && open ? (
         <ArchiveContextMenuPopover
           canArchive={Boolean(action)}
+          canClose={Boolean(closeAction)}
           onArchive={handleArchive}
+          onRequestClose={() => setConfirmingClose(true)}
           openExternalAction={openExternalAction}
           pending={pending}
           setOpen={setOpen}
@@ -165,24 +197,55 @@ export function TaskArchiveMenu({
           {trigger}
         </span>
       )}
+      {confirmingClose && closeAction ? (
+        <Wrapper
+          onContextMenu={(event) => event.stopPropagation()}
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          <Dialog
+            actions={[
+              {
+                hierarchy: "secondary-gray",
+                label: messages.people_cancel(),
+                onPress: () => setConfirmingClose(false),
+              },
+              {
+                hierarchy: "destructive",
+                label: messages.people_collab_close_confirm(),
+                onPress: handleClose,
+              },
+            ]}
+            description={messages.people_collab_close_description()}
+            isOpen
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) setConfirmingClose(false);
+            }}
+            title={messages.people_collab_close_title()}
+          />
+        </Wrapper>
+      ) : null}
     </Wrapper>
   );
 }
 
 function ArchiveMenuTrigger({
   canArchive,
+  canClose,
   className,
   iconClassName,
   onArchive,
+  onRequestClose,
   open,
   openExternalAction,
   pending,
   setOpen,
 }: {
   canArchive: boolean;
+  canClose: boolean;
   className?: string | undefined;
   iconClassName: string;
   onArchive: () => void;
+  onRequestClose: () => void;
   open: boolean;
   openExternalAction?: TaskOpenExternalAction | undefined;
   pending: boolean;
@@ -196,7 +259,11 @@ function ArchiveMenuTrigger({
 
   const openExternalLabel =
     openExternalAction?.label ?? messages.tasks_open_in_browser();
-  const triggerLabel = canArchive ? messages.tasks_archive() : openExternalLabel;
+  const triggerLabel = canArchive
+    ? messages.tasks_archive()
+    : canClose
+      ? messages.people_collab_close()
+      : openExternalLabel;
 
   return (
     <MenuTrigger isOpen={open} onOpenChange={setOpen}>
@@ -217,6 +284,8 @@ function ArchiveMenuTrigger({
                 openExternalAction?.run();
               } else if (key === "archive") {
                 onArchive();
+              } else if (key === "close") {
+                onRequestClose();
               }
             }}
           >
@@ -239,6 +308,17 @@ function ArchiveMenuTrigger({
                 {messages.tasks_archive()}
               </MenuItem>
             ) : null}
+            {canClose ? (
+              <MenuItem
+                id="close"
+                icon={<CircleXIcon />}
+                isDisabled={pending}
+                textValue={messages.people_collab_close()}
+                tone="destructive"
+              >
+                {messages.people_collab_close()}
+              </MenuItem>
+            ) : null}
           </Menu>
         </MenuPopover>
       ) : null}
@@ -248,14 +328,18 @@ function ArchiveMenuTrigger({
 
 function ArchiveContextMenuPopover({
   canArchive,
+  canClose,
   onArchive,
+  onRequestClose,
   openExternalAction,
   pending,
   setOpen,
   triggerRef,
 }: {
   canArchive: boolean;
+  canClose: boolean;
   onArchive: () => void;
+  onRequestClose: () => void;
   openExternalAction?: TaskOpenExternalAction | undefined;
   pending: boolean;
   setOpen: (open: boolean) => void;
@@ -264,7 +348,11 @@ function ArchiveContextMenuPopover({
   const messages = useCommaMessages();
   const openExternalLabel =
     openExternalAction?.label ?? messages.tasks_open_in_browser();
-  const triggerLabel = canArchive ? messages.tasks_archive() : openExternalLabel;
+  const triggerLabel = canArchive
+    ? messages.tasks_archive()
+    : canClose
+      ? messages.people_collab_close()
+      : openExternalLabel;
 
   return (
     <MenuPopover
@@ -281,6 +369,8 @@ function ArchiveContextMenuPopover({
             openExternalAction?.run();
           } else if (key === "archive") {
             onArchive();
+          } else if (key === "close") {
+            onRequestClose();
           }
         }}
       >
@@ -301,6 +391,17 @@ function ArchiveContextMenuPopover({
             textValue={messages.tasks_archive()}
           >
             {messages.tasks_archive()}
+          </MenuItem>
+        ) : null}
+        {canClose ? (
+          <MenuItem
+            id="close"
+            icon={<CircleXIcon />}
+            isDisabled={pending}
+            textValue={messages.people_collab_close()}
+            tone="destructive"
+          >
+            {messages.people_collab_close()}
           </MenuItem>
         ) : null}
       </Menu>

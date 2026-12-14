@@ -222,7 +222,7 @@ fi
       /saved gradle-evicted-on-save/,
     );
 
-    const variants = "gradle-build-v1-variants-";
+    const variants = "gradle-build-v2-variants-";
     const base = `${variants}base`;
     const delta = join(family, "deltas", `${base}.tar`);
     rmSync(gradle, { recursive: true });
@@ -320,29 +320,53 @@ fi
     assert.equal(existsSync(brokenBaseFile), false);
     assert.equal(existsSync(brokenDelta), false);
 
-    const release = "gradle-build-v1-release-";
-    const releaseBase = join(family, `${release}base.tar`);
-    const releaseDelta = join(family, "deltas", `${release}base.tar`);
-    await gradleJob("save", `${release}base`);
-    rmSync(gradle, { recursive: true });
-    await gradleJob("restore", `${release}next`, release);
-    writeFileSync(join(gradle, newEntry), "release output");
-    await gradleJob("save", `${release}next`);
-    assert.equal(existsSync(releaseDelta), true);
-    assert.equal(existsSync(join(family, `${release}next.tar`)), false);
+    // The release shard keeps a delta as the variants shard does.
+    for (const prefix of ["gradle-build-v2-release-"]) {
+      const prefixBase = join(family, `${prefix}base.tar`);
+      const prefixDelta = join(family, "deltas", `${prefix}base.tar`);
+      await gradleJob("save", `${prefix}base`);
+      rmSync(gradle, { recursive: true });
+      await gradleJob("restore", `${prefix}next`, prefix);
+      writeFileSync(join(gradle, newEntry), `${prefix} output`);
+      assert.match(
+        (await gradleJob("save", `${prefix}next`)).stdout,
+        new RegExp(`saved delta for ${prefix}base`),
+      );
+      assert.equal(existsSync(prefixDelta), true);
+      assert.equal(existsSync(join(family, `${prefix}next.tar`)), false);
 
-    rmSync(gradle, { recursive: true });
-    const releasePR = await gradleJob("restore", `${release}pr`, release, {
-      GITHUB_REF: "refs/pull/1/merge",
-    });
-    assert.equal(releasePR.outputs["matched-key"], `${release}base`);
-    assert.equal(readFileSync(join(gradle, newEntry), "utf8"), "release output");
+      rmSync(gradle, { recursive: true });
+      const pullRequest = await gradleJob("restore", `${prefix}pr`, prefix, {
+        GITHUB_REF: "refs/pull/1/merge",
+      });
+      assert.equal(pullRequest.outputs["matched-key"], `${prefix}base`);
+      assert.equal(readFileSync(join(gradle, newEntry), "utf8"), `${prefix} output`);
 
-    truncateSync(releaseBase, 1024 ** 3);
-    utimesSync(releaseBase, new Date(0), new Date(0));
-    await gradleJob("save", `${release}after-eviction`);
-    assert.equal(existsSync(releaseBase), false);
-    assert.equal(existsSync(releaseDelta), false);
+      truncateSync(prefixBase, 1024 ** 3);
+      utimesSync(prefixBase, new Date(0), new Date(0));
+      await gradleJob("save", `${prefix}after-eviction`);
+      assert.equal(existsSync(prefixBase), false);
+      assert.equal(existsSync(prefixDelta), false);
+    }
+
+    // A v2 save removes the v1 snapshots and deltas of its own shard only.
+    const v1 = (name) => join(family, `gradle-build-v1-${name}.tar`);
+    const v1Delta = (name) => join(family, "deltas", `gradle-build-v1-${name}.tar`);
+    for (const name of ["release-7-1", "unit-test-7-1", "lint-7-1"]) {
+      writeFileSync(v1(name), "v1 snapshot");
+    }
+    writeFileSync(v1Delta("release-7-1"), "v1 delta");
+    assert.match(
+      (await gradleJob("save", "gradle-build-v2-unit-test-8-1")).stdout,
+      /removed .*gradle-build-v1-unit-test-7-1\.tar/,
+    );
+    assert.equal(existsSync(v1("unit-test-7-1")), false);
+    assert.equal(existsSync(v1("release-7-1")), true);
+    assert.equal(existsSync(v1Delta("release-7-1")), true);
+    await gradleJob("save", "gradle-build-v2-release-8-1");
+    assert.equal(existsSync(v1("release-7-1")), false);
+    assert.equal(existsSync(v1Delta("release-7-1")), false);
+    assert.equal(existsSync(v1("lint-7-1")), true);
 
     // Without the store, nothing is restored or saved.
     rmSync(store, { recursive: true });

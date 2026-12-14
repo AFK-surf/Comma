@@ -47,19 +47,6 @@ The feature mappings below add no model transition, invariant, fault bound,
 fairness assumption, or progress claim unless they say so. Implementation
 regressions cover the behavior that the models do not prove.
 
-## Triage run fence release
-
-The [Triage contract](../../docs/bridge-for-teams/design.md) releases a run that
-node drain interrupts before transport. A draining node starts no new run. Each
-sealed generation has one fence record. `SalixIM.Triage.RunFence.release/1`
-marks an `unused` or `claimed` fence `released`. The next run replaces it at
-`fence_epoch + 1`. Every run write checks its run id and epoch in the same
-conditional write. This is the `SessionEpochFence` abstraction: a replacement
-is a higher-epoch claim, and no lower-epoch write lands after it. A released
-record also refuses writes from its own run at the same epoch. The model does
-not check this stronger refusal. Older nodes reject a released or epoch-stamped
-record as invalid, so the `LegacyStrip` window cannot remove the epoch.
-
 ## Signal account state
 
 A Signal account has one ring-placed owner. `SalixSignal.Storage.claim/2`

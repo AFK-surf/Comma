@@ -810,3 +810,31 @@ test "helpers: --smoke-test probes the package's own resources (packed_resources
     debug_assert(helper_json(h, s).get_str("status") == Some("unavailable"), h.name() + ": said unavailable")
   }
 }
+
+test "P-59 the Mac's menus: no item resets the app; each chosen, the session and this device's data stay (Reset is Settings', asked first)" {
+  let b = signed_in_bridge()
+  let (w, _ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let mut wiped = 0
+  let desk = DeskHost::new(b, w, "", script_book([], []), wipe=fn() { wiped = wiped + 1 })
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(b, windows=false)
+  let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini)
+  sh.attach(desk~)
+  let table = signals::untracked(fn() { b.model.shortcut_table() })
+  let json = menus_json(true, true, shortcuts=table, enabled=signals::untracked(fn() { app_menu_enabled(b.model) }))
+  debug_assert(!json.contains("reset"), "no reset item: \{json}")
+  // (every item chosen, and the one the old app menu had)
+  let key = "\"action\":\""
+  let mut rest = json
+  while rest.index_of(key) >= 0 {
+    rest = rest.slice(rest.index_of(key) + key.length(), rest.length()).to_string()
+    let a = rest.slice(0, rest.index_of("\"")).to_string()
+    if a != "quick_chat" {
+      sh.menu(a)
+    }
+  }
+  sh.menu("reset_app")
+  debug_assert(wiped == 0 && desk.resets == 0, "nothing wiped, no reset")
+  debug_assert(signals::untracked(fn() { b.model.route.get() }) != comma_app_state::Route::Login, "still signed in")
+  debug_assert(signals::untracked(fn() { b.model.more.reset.get() }) == comma_app_state::AppReset::Idle, "no reset asked")
+}

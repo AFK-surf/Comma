@@ -10,9 +10,15 @@
 // dropped past them; a failed transfer is run again only when asked (`drive.retryTransfer`).
 import { CoreError } from "@comma/core-kernel";
 import { Effect, Result, Semaphore } from "effect";
-import type { DriveDownloaded, DriveFile, DriveTransfer } from "../contract.ts";
+import type {
+  DriveBatchDownloaded,
+  DriveDownloaded,
+  DriveFile,
+  DriveTransfer,
+} from "../contract.ts";
 import type { DesktopPorts, LocalDriveOps, LocalDrivePorts } from "../host.ts";
 import { driveFileIdFor, driveWritePath, fullPath } from "./node-files.ts";
+import { buildZipArchive, type ZipEntryInput } from "./zip.ts";
 
 const AT_ONCE = 2;
 const MAX_ROWS = 500;
@@ -67,12 +73,69 @@ const failed = (message: string) => new CoreError("failed", message);
 const staleTransfer = () =>
   new CoreError("cancelled", "Transfer cancelled on workspace switch.");
 
+const normalizeFolder = (folderPath?: string): string =>
+  (folderPath ?? "").replace(/^\/+|\/+$/g, "");
+
+/**
+ * Plans the folder layout for a batch download relative to the folder the user
+ * is currently viewing (`baseFolderPath`):
+ * - If every selected file lives under the same single top-level folder relative
+ *   to `baseFolderPath` (e.g. selecting a folder `Family iOS Oct 2026 (2)`),
+ *   that folder itself becomes the root download directory so it is not double-nested.
+ * - Otherwise (multiple folders, or mixed folders and loose files), all items
+ *   are grouped under `rootFolderName` (or the current folder name / `"Drive"`),
+ *   preserving every nested subfolder path beneath it.
+ */
+export function planBatchDownload(
+  files: readonly DriveFile[],
+  baseFolderPath?: string,
+  rootFolderName?: string
+): { folderName: string; entries: { file: DriveFile; subDir: string }[] } {
+  const base = normalizeFolder(baseFolderPath);
+  const relDirs = files.map((file) => {
+    const dir = normalizeFolder(file.folderPath);
+    if (!base) return dir;
+    if (dir === base) return "";
+    if (dir.startsWith(`${base}/`)) return dir.slice(base.length + 1);
+    return dir;
+  });
+
+  const firstSegments = relDirs.map((dir) => (dir ? dir.split("/")[0]! : ""));
+  const singleTopFolder =
+    firstSegments.length > 0 &&
+    firstSegments[0] !== "" &&
+    firstSegments.every((seg) => seg === firstSegments[0])
+      ? firstSegments[0]!
+      : undefined;
+
+  if (singleTopFolder) {
+    return {
+      folderName: singleTopFolder,
+      entries: files.map((file, i) => {
+        const rel = relDirs[i]!;
+        const subDir =
+          rel === singleTopFolder ? "" : rel.slice(singleTopFolder.length + 1);
+        return { file, subDir };
+      }),
+    };
+  }
+
+  const baseLastSegment = base ? base.split("/").pop() : undefined;
+  const folderName = rootFolderName?.trim() || baseLastSegment || "Drive";
+  return {
+    folderName,
+    entries: files.map((file, i) => ({ file, subDir: relDirs[i]! })),
+  };
+}
+
 export class DriveTransfers {
   readonly #deps: TransferDeps;
   #permits = Semaphore.makeUnsafe(AT_ONCE);
   #rows: DriveTransfer[] = [];
   /** What each upload row imports, while it may be retried. */
   readonly #uploads = new Map<string, Upload>();
+  /** Relative folder inside Downloads for batch download rows, while they may be retried. */
+  readonly #downloadDirs = new Map<string, string>();
   #seq = 0;
   /** Monotonic epoch incremented on workspace/account switch so queued transfers never execute in the wrong domain. */
   #epoch = 0;
@@ -94,6 +157,130 @@ export class DriveTransfers {
       const groupId = this.#deps.hostedGroup();
       const id = this.#begin({ direction: "download", fileName: file.name, fileId });
       return this.#download(id, file, epoch, groupId);
+    });
+  }
+
+  /**
+   * Downloads a selection of files as a folder tree:
+   * - Desktop: allocates one unique folder in Downloads, then streams/writes
+   *   every file into its relative subdirectory beneath that folder.
+   * - Web: reads each file and packs the succeeded files into a single `.zip`
+   *   archive with the same folder tree.
+   */
+  downloadBatch(
+    fileIds: readonly string[],
+    options?: {
+      baseFolderPath?: string | undefined;
+      rootFolderName?: string | undefined;
+    }
+  ): Effect.Effect<DriveBatchDownloaded, CoreError> {
+    return Effect.gen({ self: this }, function* () {
+      const epoch = this.#epoch;
+      const groupId = this.#deps.hostedGroup();
+      const resolved: DriveFile[] = [];
+      let missing = 0;
+      for (const fileId of fileIds) {
+        const file = this.#deps.file(fileId);
+        if (file) resolved.push(file);
+        else missing += 1;
+      }
+      if (resolved.length === 0) {
+        return { saved: 0, failed: missing };
+      }
+
+      const plan = planBatchDownload(
+        resolved,
+        options?.baseFolderPath,
+        options?.rootFolderName
+      );
+      const desktop = this.#deps.desktop;
+
+      if (desktop) {
+        const allocated = yield* desktop
+          .allocateDownloadDir(plan.folderName)
+          .pipe(Effect.mapError((error) => failed(error.message)));
+        if (epoch !== this.#epoch) return yield* Effect.fail(staleTransfer());
+        if (!allocated) {
+          return yield* Effect.fail(
+            failed("The download folder could not be created.")
+          );
+        }
+        const jobs = plan.entries.map(({ file, subDir }) => {
+          const relativeDir = subDir
+            ? `${allocated.dirName}/${subDir}`
+            : allocated.dirName;
+          const id = this.#begin({
+            direction: "download",
+            fileName: file.name,
+            fileId: file.id,
+          });
+          this.#downloadDirs.set(id, relativeDir);
+          return { id, file, relativeDir };
+        });
+
+        const outcomes = yield* Effect.forEach(
+          jobs,
+          ({ id, file, relativeDir }) =>
+            Effect.result(this.#download(id, file, epoch, groupId, relativeDir)),
+          { concurrency: "unbounded" }
+        );
+        const saved = outcomes.filter(Result.isSuccess).length;
+        const failedCount = missing + (outcomes.length - saved);
+        return {
+          saved,
+          failed: failedCount,
+          ...(saved > 0
+            ? {
+                folder: {
+                  downloadRef: allocated.downloadRef,
+                  folderName: allocated.dirName,
+                },
+              }
+            : {}),
+        };
+      }
+
+      const jobs = plan.entries.map(({ file, subDir }) => {
+        const id = this.#begin({
+          direction: "download",
+          fileName: file.name,
+          fileId: file.id,
+        });
+        return { id, file, subDir };
+      });
+
+      const outcomes = yield* Effect.forEach(
+        jobs,
+        ({ id, file, subDir }) =>
+          Effect.result(this.#download(id, file, epoch, groupId)).pipe(
+            Effect.map((result) => ({ result, file, subDir }))
+          ),
+        { concurrency: "unbounded" }
+      );
+
+      const zipEntries: ZipEntryInput[] = [];
+      for (const { result, file, subDir } of outcomes) {
+        if (!Result.isSuccess(result)) continue;
+        const value = result.success;
+        if ("bytes" in value) {
+          const entryPath = subDir
+            ? `${plan.folderName}/${subDir}/${file.name}`
+            : `${plan.folderName}/${file.name}`;
+          zipEntries.push({ path: entryPath, bytes: value.bytes });
+        }
+      }
+      const saved = zipEntries.length;
+      const failedCount = missing + (outcomes.length - saved);
+      if (saved === 0) return { saved: 0, failed: failedCount };
+
+      return {
+        saved,
+        failed: failedCount,
+        archive: {
+          bytes: buildZipArchive(zipEntries),
+          fileName: `${plan.folderName}.zip`,
+        },
+      };
     });
   }
 
@@ -158,8 +345,9 @@ export class DriveTransfers {
       if (!file)
         return Effect.fail(new CoreError("not_found", "The file is not in Drive."));
       const groupId = this.#deps.hostedGroup();
+      const relativeDir = this.#downloadDirs.get(id);
       this.#update(id, { status: "in_progress" });
-      return this.#download(id, file, epoch, groupId);
+      return this.#download(id, file, epoch, groupId, relativeDir);
     });
   }
 
@@ -173,8 +361,14 @@ export class DriveTransfers {
     this.#epoch += 1;
     // Give the new workspace fresh concurrency permits immediately so slow transfers from the previous workspace cannot starve it.
     this.#permits = Semaphore.makeUnsafe(AT_ONCE);
-    if (this.#rows.length === 0 && this.#uploads.size === 0) return;
+    if (
+      this.#rows.length === 0 &&
+      this.#uploads.size === 0 &&
+      this.#downloadDirs.size === 0
+    )
+      return;
     this.#release(this.#rows.map((row) => row.id));
+    this.#downloadDirs.clear();
     this.#rows = [];
     this.#deps.changed();
   }
@@ -250,7 +444,8 @@ export class DriveTransfers {
     id: string,
     file: DriveFile,
     epoch: number,
-    groupId: string
+    groupId: string,
+    relativeDir?: string
   ): Effect.Effect<DriveDownloaded, CoreError> {
     const deps = this.#deps;
     const isStale = () => epoch !== this.#epoch;
@@ -264,6 +459,7 @@ export class DriveTransfers {
           path: fullPath(file),
           policy: file.deviceId ? `origin=${file.deviceId}` : "newest",
           fileName: file.name,
+          ...(relativeDir ? { relativeDir } : {}),
         });
         if (isStale()) return yield* Effect.fail(staleTransfer());
         if (!saved) return yield* Effect.fail(failed("The file could not be saved."));
@@ -274,15 +470,16 @@ export class DriveTransfers {
       const desktop = deps.desktop;
       if (!desktop) return { transfer: id, bytes, mediaType };
       const saved = yield* desktop
-        .saveDownload(file.name, bytes)
+        .saveDownload(file.name, bytes, relativeDir)
         .pipe(Effect.mapError((error) => failed(error.message)));
       if (isStale()) return yield* Effect.fail(staleTransfer());
       if (!saved) return yield* Effect.fail(failed("The file could not be saved."));
       return { transfer: id, saved };
     });
-    return this.#settle(id, epoch, work, (done) =>
-      "saved" in done ? { downloadRef: done.saved.downloadRef } : {}
-    );
+    return this.#settle(id, epoch, work, (done) => {
+      this.#downloadDirs.delete(id);
+      return "saved" in done ? { downloadRef: done.saved.downloadRef } : {};
+    });
   }
 
   #upload(id: string, epoch: number): Effect.Effect<void, CoreError> {
@@ -371,6 +568,7 @@ export class DriveTransfers {
   /** Main forgets the staged files of rows that will not import again. */
   #release(ids: readonly string[]): void {
     const refs = ids.flatMap((id) => {
+      this.#downloadDirs.delete(id);
       const upload = this.#uploads.get(id);
       this.#uploads.delete(id);
       return upload?.kind === "staged" ? [upload.ref] : [];

@@ -29,6 +29,9 @@ struct WorkLink {
   mut watched : Array[String]
   // Board cards whose collaborative HoverCard is currently open (subscribed to live task members).
   mut people_watched : Array[String]
+  // Hosted collaborative Tasks whose roster was already requested automatically so chat bubbles show member names/avatars even when details are collapsed.
+  roster_asked : Array[String]
+  mut memberships_asked : Bool
   // The last end told.
   mut done : Int
   // The changes of a Task's people asked for: (the core's key, what it is, task, who, what to say of it).
@@ -58,6 +61,8 @@ fn WorkLink::new() -> WorkLink {
     repos_asked: false,
     watched: [],
     people_watched: [],
+    roster_asked: [],
+    memberships_asked: false,
     done: 0,
     asked: [],
     side: "",
@@ -84,6 +89,8 @@ fn WorkLink::forget(self : WorkLink) -> Unit {
   self.repos_asked = false
   self.watched = []
   self.people_watched = []
+  self.roster_asked.clear()
+  self.memberships_asked = false
   self.asked = []
   self.side = ""
   self.side_chat = []
@@ -290,31 +297,31 @@ fn Bridge::folder_view(self : Bridge, task : String) -> Option[comma_app_state::
   Some(comma_app_state::TaskFilesView::{ task, status: if f.read { "ready" } else if f.failed { "error" } else { "" }, files, team: f.team, repos, docs, changes: f.changes, busy: f.busy })
 }
 
-fn member_row(m : comma_protocol::CollabMember, seat_no : Int, host : Bool) -> Option[comma_app_state::TaskPerson] {
+fn member_row(m : comma_protocol::CollabMember, seat_no : Int, host : Bool, group : String, task : String) -> Option[comma_app_state::TaskPerson] {
   match m.person {
-    Some(p) => return Some(comma_app_state::TaskPerson::{ id: p.id, name: p.name.unwrap_or(""), email: "", seat: "", at_sign: false, guest: false, role: m.status })
+    Some(p) => return Some(comma_app_state::TaskPerson::{ id: p.id, name: p.name.unwrap_or(""), email: "", seat: "", at_sign: false, guest: false, role: m.status, avatar: comma_app::collab_avatar_key(group, task, p.id, p.avatar_id.unwrap_or("")) })
     None => ()
   }
   let guest = m.guest_name.unwrap_or("")
   if !host {
     // (a seat the host gave someone by email: everyone sees it is there, only the host whose)
-    return Some(comma_app_state::TaskPerson::{ id: "seat-" + seat_no.to_string(), name: guest, email: "", seat: "", at_sign: guest == "", guest: guest != "", role: m.status })
+    return Some(comma_app_state::TaskPerson::{ id: "seat-" + seat_no.to_string(), name: guest, email: "", seat: "", at_sign: guest == "", guest: guest != "", role: m.status, avatar: "" })
   }
   let address = m.invited_email.unwrap_or("")
   if address == "" {
     return None
   }
-  Some(comma_app_state::TaskPerson::{ id: address, name: if guest != "" { guest } else { address }, email: if guest != "" { address } else { "" }, seat: m.id.unwrap_or(""), at_sign: guest == "", guest: guest != "", role: m.status })
+  Some(comma_app_state::TaskPerson::{ id: address, name: if guest != "" { guest } else { address }, email: if guest != "" { address } else { "" }, seat: m.id.unwrap_or(""), at_sign: guest == "", guest: guest != "", role: m.status, avatar: "" })
 }
 
 // (a Task together's people, the host first; who declined, left or was taken out is not among them)
 fn Bridge::people_of_task(self : Bridge, task : String) -> Option[comma_app_state::TaskPeople] {
   let core = self.ports.core
   let people : Array[comma_app_state::TaskPerson] = []
-  let add = fn(members : Array[comma_protocol::CollabMember], host : Bool) {
+  let add = fn(members : Array[comma_protocol::CollabMember], host : Bool, group : String) {
     for i, m in members {
       if m.status == "active" || m.status == "invited" {
-        match member_row(m, i, host) {
+        match member_row(m, i, host, group, task) {
           Some(p) => people.push(p)
           None => ()
         }
@@ -324,10 +331,10 @@ fn Bridge::people_of_task(self : Bridge, task : String) -> Option[comma_app_stat
   match core.membership_of(task) {
     Some(m) => {
       match m.host {
-        Some(h) => people.push(comma_app_state::TaskPerson::{ id: h.id, name: h.name.unwrap_or(""), email: "", seat: "", at_sign: false, guest: false, role: "host" })
+        Some(h) => people.push(comma_app_state::TaskPerson::{ id: h.id, name: h.name.unwrap_or(""), email: "", seat: "", at_sign: false, guest: false, role: "host", avatar: comma_app::collab_avatar_key(m.group, m.task, h.id, h.avatar_id.unwrap_or("")) })
         None => ()
       }
-      add(m.members, false)
+      add(m.members, false, m.group)
       return Some(comma_app_state::TaskPeople::{ task, role: "member", membership: m.id, people, open: false, limit: 0, count: 0 })
     }
     None => ()
@@ -336,12 +343,14 @@ fn Bridge::people_of_task(self : Bridge, task : String) -> Option[comma_app_stat
     return None
   }
   let (ws, _) = self.ws_group()
+  let group = self.group_of(task)
   match core.roster(ws, task) {
     Some(r) => {
       if r.members.length() > 0 {
-        people.push(comma_app_state::TaskPerson::{ id: core.user_id(), name: "", email: "", seat: "", at_sign: false, guest: false, role: "host" })
+        let own_av = core.extra().avatar_id
+        people.push(comma_app_state::TaskPerson::{ id: core.user_id(), name: "", email: "", seat: "", at_sign: false, guest: false, role: "host", avatar: if own_av == "" { "" } else { TEAM_AVATAR_KEY + ":" + own_av } })
       }
-      add(r.members, true)
+      add(r.members, true, group)
       Some(comma_app_state::TaskPeople::{ task, role: "host", membership: "", people, open: r.open, limit: r.limit.to_int(), count: r.count.to_int() })
     }
     None => None
@@ -461,14 +470,20 @@ fn Bridge::task_work_from_core(self : Bridge) -> Unit {
   for t in shown {
     working.push(self.task_working(t))
   }
-  let at = (shown, core.version_task_work(), core.version_task_edits(), core.version_chat_more() + self.tasks_ver, working)
+  // (the account's own picture, a hosted Task together's first face, is the workspace's extra: read again as it changes)
+  let at = (shown, core.version_task_work(), core.version_task_edits(), core.version_chat_more() + self.tasks_ver + core.version_extra(), working)
   if at != w.at {
     let moved = at.1 != w.at.1
     w.at = at
     let coding : Array[comma_app_state::CodingTask] = []
     let folders : Array[comma_app_state::TaskFilesView] = []
     let people : Array[comma_app_state::TaskPeople] = []
+    let (ws, _) = self.ws_group()
     for i, t in shown {
+      if core.together_role(t) == "host" && core.roster(ws, t) is None && !w.roster_asked.contains(t) {
+        w.roster_asked.push(t)
+        (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::ReadMembers(ws, t)))
+      }
       match self.coding_of(t, working[i]) {
         Some(c) => coding.push(c)
         None => ()

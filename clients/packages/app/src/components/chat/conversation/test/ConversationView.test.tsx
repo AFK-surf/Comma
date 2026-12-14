@@ -8086,6 +8086,7 @@ describe("Composer", () => {
   it.each([
     ["Computer use", "/computer", "/computer-use "],
     ["Browser use", "/browser", "/browser-use "],
+    ["New task", "/new", "/new-task "],
   ])(
     "lists the built-in %s skill as a tool with its icon",
     async (label, query, sent) => {
@@ -8100,6 +8101,7 @@ describe("Composer", () => {
         [
           expect.stringContaining("Computer use"),
           expect.stringContaining("Browser use"),
+          expect.stringContaining("New task"),
           expect.stringContaining("Weekly Summary"),
           expect.stringContaining("Code Review"),
         ]
@@ -8721,13 +8723,15 @@ const composerSkills: CommaSkill[] = [
   },
 ];
 
-const toolSkills: CommaSkill[] = ["computer-use", "browser-use"].map((skillId) => ({
-  skill_id: skillId,
-  name: skillId,
-  description: `Built-in ${skillId}`,
-  location: `/.runtime/skills/${skillId}/SKILL.md`,
-  source: "builtin",
-}));
+const toolSkills: CommaSkill[] = ["computer-use", "browser-use", "new-task"].map(
+  (skillId) => ({
+    skill_id: skillId,
+    name: skillId,
+    description: `Built-in ${skillId}`,
+    location: `/.runtime/skills/${skillId}/SKILL.md`,
+    source: "builtin",
+  })
+);
 
 function ComposerHarness({
   mentionSources,

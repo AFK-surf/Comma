@@ -97,6 +97,7 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     visibility = Map.new(disclosure["tools"], &{&1["name"], &1["prompt_visibility"]})
 
     assert visibility["plugin.request_install"] == "manual"
+    assert visibility["task.request_create"] == "manual"
 
     management =
       ~w(plugin.definitions_list plugin.definition_create plugin.definition_update plugin.definition_get plugin.refs_put plugin.enable plugin.disable plugin.projection_get)
@@ -250,5 +251,68 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
       SalixAgent.ToolPolicy.session_prompt("router", %{}, nil, :internal, router_disclosure, %{})
 
     refute router_prompt =~ "## Triage investigation protocol"
+  end
+
+  test "ordinary Routers pre-disclose core internal Task lookup tools at summary visibility while Workers keep them hidden" do
+    router_core = ~w(
+      im_api.internal.task.list
+      im_api.internal.search_conversations
+      im_api.internal.read_conversation
+    )
+
+    other_im = ~w(
+      im_api.internal.station_task.list
+      im_api.slack.post_message
+    )
+
+    im_entries =
+      Enum.map(router_core ++ other_im, fn name ->
+        %{
+          "name" => name,
+          "summary" => "Summary for #{name}.",
+          "manual" => "Manual for #{name}.",
+          "input_schema" => %{"type" => "object"}
+        }
+      end)
+
+    ctx = SalixAgent.TestSupport.with_plugin_projection(%{runtime_kind: :internal})
+
+    router_disclosure =
+      ToolDisclosure.materialize_prepared("router", :internal, ctx, im_entries, [])
+
+    router_vis = Map.new(router_disclosure["tools"], &{&1["name"], &1["prompt_visibility"]})
+
+    for name <- router_core do
+      assert router_vis[name] == "summary", name
+    end
+
+    for name <- other_im do
+      assert router_vis[name] == "hidden", name
+    end
+
+    section = ToolDisclosure.prompt_section(router_disclosure, :internal)
+
+    for name <- router_core do
+      assert section =~ name
+    end
+
+    for name <- other_im do
+      refute section =~ name
+    end
+
+    router_prompt =
+      SalixAgent.ToolPolicy.session_prompt("router", %{}, nil, :internal, router_disclosure, %{})
+
+    assert router_prompt =~ "directly from the Tasks view"
+    assert router_prompt =~ "im_api.internal.task.list"
+
+    worker_disclosure =
+      ToolDisclosure.materialize_prepared("worker", :internal, ctx, im_entries, [])
+
+    worker_vis = Map.new(worker_disclosure["tools"], &{&1["name"], &1["prompt_visibility"]})
+
+    for name <- router_core ++ other_im do
+      assert worker_vis[name] == "hidden", name
+    end
   end
 end

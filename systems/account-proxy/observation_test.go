@@ -307,6 +307,172 @@ func TestProviderFailuresRemainDistinguishableWithoutPrivateBodies(t *testing.T)
 	}
 }
 
+// A stream that ends without its terminal event after output began keeps its
+// closed class for the host and the observation log.
+func TestInterruptedStreamKeepsClosedClass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := captureObservations(t, false)
+		upstream := memoryTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, `data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}`+"\n\n")
+			fmt.Fprint(w, `data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"PRIVATE_RESPONSE"}`+"\n\n")
+		})}
+		u, _ := url.Parse("http://upstream.test")
+		ctx, _ := observeCall(context.WithValue(context.Background(), "cliproxy.roundtripper", &rewriteTransport{url: u, handler: upstream}), command{ID: "interrupted", Op: "/v1/responses"})
+		wrote := false
+		err := execute(ctx, "/v1/responses", json.RawMessage(`{"model":"gpt-5.5","input":"PRIVATE_PROMPT","stream":true}`), Credential{Provider: "codex", Credentials: map[string]any{"access_token": "PRIVATE_TOKEN"}}, func([]byte) error { wrote = true; return nil })
+		var failure *subscriptionFailure
+		if !wrote || !errors.As(err, &failure) || failure.status != 503 || failure.code != "upstream_stream_failed" || failure.class != "stream_missing_terminal" {
+			t.Fatalf("unexpected result after output %v: %v", wrote, err)
+		}
+		synctest.Wait()
+		found := false
+		for len(h.events) > 0 {
+			e := <-h.events
+			encoded, _ := json.Marshal(e.Data)
+			if strings.Contains(string(encoded), "PRIVATE_") {
+				t.Fatal("private data escaped")
+			}
+			if e.Message == "subscription_sdk_failure" {
+				found = true
+				if e.Data["failure_class"] != "stream_missing_terminal" || e.Data["http_status"] != 503 {
+					t.Fatalf("wrong observation: %v", e.Data)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("missing SDK failure classification")
+		}
+	})
+}
+
+// The host receives the closed class of a stream that failed after its data
+// frames, and no log record has a stream field.
+func TestInterruptedStreamReachesHostWithClosedClass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := captureObservations(t, false)
+		upstream := memoryTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, `data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}`+"\n\n")
+			fmt.Fprint(w, `data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"PRIVATE_RESPONSE"}`+"\n\n")
+		})}
+		u, _ := url.Parse("http://upstream.test")
+		rt := &rewriteTransport{url: u, handler: upstream}
+		input, writer := io.Pipe()
+		reader, output := io.Pipe()
+		go func() {
+			_ = run(context.Background(), input, output, func(ctx context.Context, op string, body json.RawMessage, c Credential, emit emitter) error {
+				return execute(context.WithValue(ctx, "cliproxy.roundtripper", rt), op, body, c, emit)
+			})
+			_ = output.Close()
+		}()
+		defer func() { _ = writer.Close(); _ = reader.Close() }()
+		cmd, _ := json.Marshal(map[string]any{"id": "interrupted", "type": "call", "op": "/v1/responses",
+			"body":       map[string]any{"model": "gpt-5.5", "input": "PRIVATE_PROMPT", "stream": true},
+			"credential": map[string]any{"provider": "codex", "credentials": map[string]any{"access_token": "PRIVATE_TOKEN"}}})
+		if err := writeFrame(writer, cmd); err != nil {
+			t.Fatal(err)
+		}
+		ack, _ := json.Marshal(map[string]any{"id": "interrupted", "type": "ack"})
+		data := 0
+		var got map[string]any
+		for {
+			frame, err := readFrame(reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = nil
+			_ = json.Unmarshal(frame, &got)
+			if got["type"] != "data" {
+				if strings.Contains(string(frame), "PRIVATE_") {
+					t.Fatal("provider text reached the host in the error")
+				}
+				break
+			}
+			data++
+			if err := writeFrame(writer, ack); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if data == 0 || got["type"] != "error" || got["status"] != float64(503) || got["code"] != "upstream_stream_failed" || got["failure_class"] != "stream_missing_terminal" {
+			t.Fatalf("host event after %d data frames: %v", data, got)
+		}
+		synctest.Wait()
+		for len(h.events) > 0 {
+			if e := <-h.events; e.Data["stream"] != nil {
+				t.Fatalf("%s has a stream field", e.Message)
+			}
+		}
+	})
+}
+
+// A refusal in a started stream keeps its own class, and a local emit failure
+// keeps its own result without a provider failure observation.
+func TestStartedStreamFailuresKeepTheirCause(t *testing.T) {
+	created := `data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}` + "\n\n"
+	delta := `data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"PRIVATE_RESPONSE"}` + "\n\n"
+	tooLarge := &operationError{502, "response_too_large"}
+	for _, tc := range []struct {
+		name, body string
+		emitErr    error
+		status     int
+		code       string
+		class      string
+	}{
+		{"usage_limit", created + delta + `data: {"type":"response.failed","response":{"error":{"type":"usage_limit_reached","message":"PRIVATE_RESPONSE"}}}` + "\n\n", nil, 503, "upstream_stream_failed", "usage_limit_reached"},
+		{"response_too_large", created + delta, tooLarge, 502, "response_too_large", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := captureObservations(t, false)
+				upstream := memoryTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, tc.body)
+				})}
+				u, _ := url.Parse("http://upstream.test")
+				// The worker cancels a finished call, which stops the SDK's stream reader.
+				callCtx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				ctx, _ := observeCall(context.WithValue(callCtx, "cliproxy.roundtripper", &rewriteTransport{url: u, handler: upstream}), command{ID: "started", Op: "/v1/responses"})
+				emitted := 0
+				err := execute(ctx, "/v1/responses", json.RawMessage(`{"model":"gpt-5.5","input":"PRIVATE_PROMPT","stream":true}`), Credential{Provider: "codex", Credentials: map[string]any{"access_token": "PRIVATE_TOKEN"}}, func([]byte) error {
+					if emitted++; emitted > 1 && tc.emitErr != nil {
+						return tc.emitErr
+					}
+					return nil
+				})
+				var oe *operationError
+				if !errors.As(err, &oe) || oe.status != tc.status || oe.code != tc.code {
+					t.Fatalf("unexpected result: %v", err)
+				}
+				var failure *subscriptionFailure
+				if errors.As(err, &failure) != (tc.class != "") || failure != nil && failure.class != tc.class {
+					t.Fatalf("unexpected failure class: %#v", err)
+				}
+				cancel()
+				synctest.Wait()
+				observed := false
+				for len(h.events) > 0 {
+					e := <-h.events
+					encoded, _ := json.Marshal(e.Data)
+					if strings.Contains(string(encoded), "PRIVATE_") {
+						t.Fatal("private data escaped")
+					}
+					if e.Message == "subscription_sdk_failure" {
+						observed = true
+						if e.Data["failure_class"] != tc.class {
+							t.Fatalf("wrong observation: %v", e.Data)
+						}
+					}
+				}
+				if observed != (tc.class != "") {
+					t.Fatalf("SDK failure observed: %v", observed)
+				}
+			})
+		})
+	}
+}
+
 // The host stores the class with the failed call. The provider's text stays in
 // the worker, and log records keep the GKE agent's stream field free.
 func TestRefusalReachesHostWithClosedClass(t *testing.T) {

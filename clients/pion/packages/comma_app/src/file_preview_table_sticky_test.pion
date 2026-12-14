@@ -1,0 +1,67 @@
+// A delimited table's header row is held at the top of the column that scrolls the preview (PreviewDataTable.tsx,
+// `.comma-csv-table thead th { position: sticky; top: 0 }`): scrolled down, the header stays where the column's top is
+// while the rows go up under it, its opaque ground hiding them, no words over words.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+// (where words `w` are drawn now: their top and opacity; (-1, 0) where they are not)
+fn fpts_at(t : ui::Tester, w : String) -> (Double, Double) {
+  for d in t.drawn() {
+    if d.words == w {
+      return (d.y, d.alpha)
+    }
+  }
+  (-1.0, 0.0)
+}
+
+fn fpts_csv() -> Bytes {
+  let sb = StringBuilder::new()
+  sb.write_string("Name,Score,City\n")
+  for i in 1..<81 {
+    sb.write_string("row\{i},\{i * 7},Town \{i}\n")
+  }
+  sb.to_string().to_bytes()
+}
+
+fn fpts_check(dark : Bool) -> Unit {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(dark))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fl = comma_app_state::DriveFile::{ id: "synch:comma-drive:scores.csv", space: "comma-drive", path: [], name: "scores.csv", folder: false, size: 0L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "text/csv" }
+  let scroll = view::Scroll::new()
+  let bytes = fpts_csv()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(col : view::View) -> Unit {
+      let _ = col.width(view::Live::Is(Some(480.0))).height(view::Live::Is(Some(320.0)))
+      let _ = comma_ui::scroll_area_node(col, fn(b : view::View) { csv_preview_node(b, m, fl, bytes) }, label="preview", scroll~)
+    })
+  }, w=480.0, h=320.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  let (head0, _) = fpts_at(t, "Name")
+  let (row0, _) = fpts_at(t, "row1")
+  debug_assert(head0 >= 0.0 && row0 > head0, "the header over the first row at rest (\{head0}, \{row0})")
+  debug_assert(t.words_over_now().length() == 0, "no words over words at rest: \{t.words_over_now().join(" | ")}")
+  scroll.put(200.0)
+  t.run_shown(300.0)
+  let (head1, ha) = fpts_at(t, "Name")
+  let (row1, _) = fpts_at(t, "row1")
+  let (row12, _) = fpts_at(t, "row12")
+  debug_assert((head1 - head0).abs() < 0.5, "the header held at the top scrolled down (\{head0} → \{head1})")
+  debug_assert(ha == 1.0, "the header whole while held (\{ha})")
+  debug_assert(row1 < 0.0 || row1 < row0 - 150.0, "the first row gone up under it (\{row0} → \{row1})")
+  debug_assert(row12 > head1, "later rows shown below it (\{row12})")
+  debug_assert(t.words_over_now().length() == 0, "no words over words scrolled: \{t.words_over_now().join(" | ")}")
+  t.dispose()
+}
+
+test "a CSV table's header row stays at the top as its rows scroll under it (light)" {
+  fpts_check(false)
+}
+
+test "a CSV table's header row stays at the top as its rows scroll under it (dark)" {
+  fpts_check(true)
+}

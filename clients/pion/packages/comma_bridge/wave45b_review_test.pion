@@ -1,0 +1,84 @@
+// Wave 4.5B's review over the demo core: where a message can go read empty is still told (and told again when the
+// dialog opens again), another workspace lets go of the `@` menu's Slack directory, and the Chat Sidebar's annotations
+// go as a send of their own, the composer's draft untouched. Every value made up.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+test "forward targets: a read that found none is told, the dialog not left Loading; opened again, it is told again" {
+  let r = signed_in()
+  let m = r.b.model
+  // (the demo workspace is a personal one with no Team Workspace: the core reads none, `Some([])`)
+  more(r, comma_app_state::MoreCmd::ForwardTargets("m-1"))
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.more.targets_state.get() }) == 1, "read, none: \{signals::untracked(fn() { m.more.targets_state.get() })}")
+  more(r, comma_app_state::MoreCmd::ForwardTargets("m-1"))
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.more.targets_state.get() }) == 1 && signals::untracked(fn() { m.more.targets.get() }).length() == 0, "told again: none")
+}
+
+test "slack: another workspace, or none read for this one, lets go of the `@` menu's Slack directory and its members" {
+  let r = signed_in()
+  let m = r.b.model
+  let fed = fn(f : comma_app_state::MoreFeed) { r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  let ch = [comma_app_state::SlackChannelRow::{ id: "C01", name: "general", member: true, team: "T01" }]
+  let ps = [comma_app_state::SlackPersonRow::{ id: "U01", name: "Kai Moreno", handle: "kai", team: "T01", avatar: "" }]
+  fed(comma_app_state::MoreFeed::Slack(ch, ps))
+  fed(comma_app_state::MoreFeed::SlackMembers("C01", ["U01"]))
+  fed(comma_app_state::MoreFeed::MentionDrive(false, "Drive is unavailable."))
+  r.b.act(comma_app_state::AppAction::WorkspaceSwitched)
+  debug_assert(signals::untracked(fn() { m.more.slack.get() }) == ([], []) && signals::untracked(fn() { m.more.slack_members.get() }) == ("", []) && signals::untracked(fn() { m.more.mention_drive.get() }) == (false, ""), "the model lets go of them with the workspace")
+  // (the bridge as it was told them; this workspace has no Slack read: what was given is let go and said so)
+  r.b.wire.slack = (ch, ps)
+  fed(comma_app_state::MoreFeed::Slack(ch, ps))
+  more(r, comma_app_state::MoreCmd::Mentions("home", ""))
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.more.slack.get() }) == ([], []) && r.b.wire.slack == ([], []), "none read here: let go")
+  r.b.wire.slack = (ch, ps)
+  r.b.wire.slack_channel = "C01"
+  r.b.wire.forget()
+  debug_assert(r.b.wire.slack == ([], []) && r.b.wire.slack_channel == "" && r.b.wire.slack_members == ("", []) && r.b.wire.mention_drive == (false, ""), "the bridge forgets what it gave with the account or workspace")
+}
+
+test "annotations: sent on their own, a file past 16,000 characters uploaded first, the composer's draft untouched" {
+  let r = signed_in()
+  let before = r.cmds.length()
+  more(r, comma_app_state::MoreCmd::SendInspection("home", "Please read the attached artifact annotations.", [("artifact-annotations.txt", "x".to_bytes())]))
+  let after : Array[String] = []
+  for i in before..<r.cmds.length() {
+    after.push(r.cmds[i])
+  }
+  debug_assert(after.contains("UploadGroupFileIn") || after.contains("UploadGroupFile"), "the file uploaded: \{after.join(",")}")
+  debug_assert(after.contains("SendAfterUploads") && !after.contains("SetComposer") && !after.contains("Send"), "one send held for it, the composer not written: \{after.join(",")}")
+  let n = r.cmds.length()
+  more(r, comma_app_state::MoreCmd::SendInspection("home", "Annotations of notes.txt", []))
+  let words_only : Array[String] = []
+  for i in n..<r.cmds.length() {
+    words_only.push(r.cmds[i])
+  }
+  debug_assert(words_only.contains("SendAfterUploads") && !words_only.contains("UploadGroupFile") && !words_only.contains("UploadGroupFileIn") && !words_only.contains("SetComposer") && !words_only.contains("Send"), "words alone: one send, nothing uploaded, the composer not written: \{words_only.join(",")}")
+}
+
+test "forward: a new Task's first message is the message's words as forwarded, no one mentioned in them" {
+  let msgs = [comma_app_state::Message::{ id: "a-1", from: "agent", at_ms: 0L, parts: [comma_app_state::Part::Markdown("@kai see [the brief](comma://task/abc) and /uploads/plan.pdf")] }]
+  let (words, plain) = forward_words(msgs, "a-1")
+  debug_assert(words == "＠kai see the brief and plan.pdf" && plain, "cut as forwardedText, `@` as `＠`: " + words)
+}
+
+test "forward: a Task this dialog started whose send after failed takes the message when asked again, never a second Task" {
+  let r = rp_home(demo_msg("u-1", 1, "user", "Please review the launch plan", "") + "," + demo_msg("a-1", 2, "agent", "Here is the plan.", ""))
+  r.b.wire.forward_started.push(("ws_team\u{0}u-2\u{0}a-1", "g_team", "t_team"))
+  let starts = sent(r, "StartCollaboration")
+  more(r, comma_app_state::MoreCmd::ForwardNew("ws_team", ["u-2"], "a-1", "fwd-again", true))
+  r.app.settle()
+  let mut into = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.ends_with("/forwards") {
+      into = s.req.path
+    }
+  }
+  debug_assert(sent(r, "StartCollaboration") == starts && into.contains("t_team"), "into the Task it started: " + into)
+  more(r, comma_app_state::MoreCmd::ForwardTargets("a-1"))
+  debug_assert(r.b.wire.forward_started.length() == 0, "the dialog opened again starts afresh")
+}

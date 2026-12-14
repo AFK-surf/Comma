@@ -206,9 +206,12 @@ export function AgentCard({
   state,
   testId,
   morph,
+  compact = false,
   children,
 }: {
   titleId: string;
+  /** Narrower, for a card of a few short choices rather than a question's sentences or a key's long field. */
+  compact?: boolean;
   /** What the card is waiting on, for styling and tests. */
   state?: string;
   testId?: string;
@@ -221,6 +224,7 @@ export function AgentCard({
     <section
       aria-labelledby={titleId}
       className="comma-agent-card"
+      data-compact={compact ? "" : undefined}
       data-state={state}
       data-testid={testId}
       ref={resolvedMorph?.cardRef}

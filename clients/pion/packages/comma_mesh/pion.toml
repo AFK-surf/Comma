@@ -1,13 +1,13 @@
 # This device's endpoint on the mesh: the clients' iroh (clients/packages/mesh/native, its C ABI), loaded at run time
 # from where the app carries it (native/mesh_native.c), and `comma/mesh/1` (src/wire.pion, no IO) on it to a
-# station. Outside the workspace: it has native code. Its end-to-end run is e2e/run.sh.
+# station. Its end-to-end run is e2e/run.sh.
 [package]
 name = "comma_mesh"
 version = "0.1.0"
 license = "UNLICENSED"
 
 [dependencies]
-json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
+json = { workspace = true }
 
 [link.macos]
 c_sources = ["native/mesh_native.c"]

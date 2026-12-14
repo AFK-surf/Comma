@@ -1442,6 +1442,9 @@ export const commaClientSettingsSchema = z
     meetingSmartSummary: z.boolean().default(true),
     // Plays a sound when a request from another person arrives.
     requestSound: z.boolean().default(true),
+    // `/new-task` makes the Task with the choices remembered on this device (`comma.newTaskChoice`) instead of asking
+    // on its card each time; the card asks again when a remembered choice is gone.
+    slashNewTaskRemember: z.boolean().default(false),
     openCommaShortcut: globalShortcutBindingSchema.default(defaultOpenCommaShortcut),
     pointToAskShortcut: globalShortcutBindingSchema.default(defaultPointToAskShortcut),
     // Null: the platform's own, a double tap of ⌘ (Ctrl on Windows).
@@ -1491,6 +1494,7 @@ export const commaClientSettingsPatchSchema = z
     meetingHideRecorder: z.boolean().optional(),
     meetingSmartSummary: z.boolean().optional(),
     requestSound: z.boolean().optional(),
+    slashNewTaskRemember: z.boolean().optional(),
     openCommaShortcut: globalShortcutBindingSchema.optional(),
     pointToAskShortcut: globalShortcutBindingSchema.optional(),
     quickChatShortcut: quickChatShortcutSchema.nullable().optional(),
@@ -4152,10 +4156,13 @@ const fileDownloadFileNameSchema = z
     `Expected a saved-download name no larger than ${fileDownloadMaxFileNameBytes} UTF-8 bytes.`
   );
 
+const fileDownloadRelativeDirSchema = z.string().trim().min(1).max(2048);
+
 export const filesSaveDownloadInputSchema = z
   .object({
     content: fileDownloadContentSchema,
     fileName: fileDownloadFileNameSchema,
+    relativeDir: fileDownloadRelativeDirSchema.optional(),
   })
   .strict();
 
@@ -8547,6 +8554,7 @@ export const synchronicitySaveDownloadInputSchema = z
     path: z.string().min(1),
     /** `newest` (default), `strict`, or `origin=<id>`. */
     policy: z.string().optional(),
+    relativeDir: fileDownloadRelativeDirSchema.optional(),
     space: z.string().min(1),
   })
   .strict();

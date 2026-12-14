@@ -4,6 +4,7 @@
 // Each conversation keeps a sidebar of its own (`chatSidebarHostKey`): whether it is open, its tabs, the one shown and
 // the ones pinned. `AppModel`'s signals hold the one beside the route now; the others are kept here, the latest 32.
 
+import "comma_workspace"
 import "signals"
 
 ///|
@@ -49,11 +50,13 @@ pub struct ChangesTab {
 }
 
 ///|
-/// A computer's screen (ChatSidebarScreenPage): its Device, and the Task whose sandbox it is ("" a computer's own).
+/// A computer's screen (ChatSidebarScreenPage): its Device, the Task whose sandbox it is ("" a computer's own), and
+/// which of its screens (`display`, or a device of it: `android:…`, `simulator:…`).
 #derive(Eq)
 pub struct ScreenTab {
   device : String
   task : String
+  screen : String
 }
 
 ///|
@@ -96,7 +99,7 @@ pub fn SideTab::id(self : SideTab) -> String {
     SideTab::Task(t) => "task:" + t.task
     SideTab::Drive(f) => "drive:" + f
     SideTab::App(a) => "app:" + a.app
-    SideTab::Screen(s) => "screen:" + s.device
+    SideTab::Screen(s) => "screen:" + s.device + (if s.screen == "display" { "" } else { "/" + s.screen })
     SideTab::Changes(c) => "changes:" + c.task
     SideTab::Link(l) => l.kind + ":" + l.href
     SideTab::AgentBrowser(ab) => "agent-browser:" + ab.id
@@ -201,6 +204,8 @@ pub enum SidebarAct {
   OpenChanges(String, String)
   // A still.fail chat or an email by its address; a Mini App.
   OpenLink(String)
+  // A computer's screen named in a message (`comma:screen/<device>/<screen>`, screenLinks.ts): its device, its screen.
+  OpenScreen(String, String)
   OpenApp(AppTab)
   // What the host's web view says of a web page (its tab's id): the address it is at now and its title, as a link
   // followed, a redirect or the page itself changed them.
@@ -258,10 +263,13 @@ pub struct SidebarBook {
   // the pages gone, `AppModel::browser_pages_all`)
   pages_rev : signals::Signal[Int]
   priv mut kept : Array[(String, SidebarSession)]
+  // (the hosts whose sidebar has been opened: each holds a session from then on (ChatSidebarContext.tsx `sessions`), so
+  // ⌥⌘B opens it again as it was; a host with none yet opens on a blank browser page, `toggleActive`)
+  priv mut opened : Array[String]
 }
 
 fn SidebarBook::new(host : String) -> SidebarBook {
-  SidebarBook::{ host: signals::signal(host), histories: signals::signal([]), history_at: signals::signal(""), tabs: signals::signal([]), tab_at: signals::signal(""), pinned: signals::signal([]), terminals: signals::signal([]), control: signals::signal([]), pages_rev: signals::signal(0), kept: [] }
+  SidebarBook::{ host: signals::signal(host), histories: signals::signal([]), history_at: signals::signal(""), tabs: signals::signal([]), tab_at: signals::signal(""), pinned: signals::signal([]), terminals: signals::signal([]), control: signals::signal([]), pages_rev: signals::signal(0), kept: [], opened: [] }
 }
 
 ///|
@@ -369,6 +377,11 @@ pub fn AppModel::sidebar_view(self : AppModel) -> SidebarView {
   SidebarView::{ host, items, pinned: self.sidebar.pinned.get(), panel }
 }
 
+// (whether the sidebar beside the route has been opened on its host before: it holds a session)
+fn AppModel::sidebar_has_session(self : AppModel) -> Bool {
+  self.sidebar.opened.contains(signals::untracked(fn() { self.sidebar.host.get() }))
+}
+
 fn AppModel::sidebar_now(self : AppModel) -> SidebarView {
   signals::untracked(fn() { self.sidebar_view() })
 }
@@ -398,6 +411,16 @@ fn AppModel::sidebar_read(self : AppModel) -> Array[Effect] {
 }
 
 fn AppModel::sidebar_opened(self : AppModel, open : Bool) -> Unit {
+  if open {
+    let host = signals::untracked(fn() { self.sidebar.host.get() })
+    if !self.sidebar.opened.contains(host) {
+      // (as many as the sessions kept, the oldest let go first)
+      if self.sidebar.opened.length() >= sidebar_hosts_kept {
+        let _ = self.sidebar.opened.remove(0)
+      }
+      self.sidebar.opened.push(host)
+    }
+  }
   if signals::untracked(fn() { self.right_sidebar_open.get() }) != open {
     self.right_sidebar_open.set(open)
     self.refold()
@@ -689,6 +712,12 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
         None => ("", "", "")
       }
       self.sidebar_open_tab(SideTab::Changes(ChangesTab::{ task, branch, base, repo, file, revision }))
+    }
+    SidebarAct::OpenScreen(device, screen) =>
+    if device == "" || screen == "" {
+      []
+    } else {
+      self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ device, task: "", screen }))
     }
     SidebarAct::OpenLink(href) => {
       let kind = link_tab_kind(href)
@@ -1033,7 +1062,7 @@ pub fn AppModel::browser_partition_team_now(self : AppModel) -> Bool {
   if ws_id != "" {
     for w in self.ui.workspaces.get() {
       if w.id == ws_id {
-        return w.kind == "team" || self.workspace_team.get() || self.settings_feed.get().team
+        return comma_workspace::workspace_grants(w.kind).isolated_browser || self.workspace_team.get() || self.settings_feed.get().team
       }
     }
   }
@@ -1059,7 +1088,7 @@ pub fn AppModel::browser_partition_resolved(self : AppModel) -> Option[(String, 
   if found_kind == "" {
     return None
   }
-  let is_team = found_kind == "team"
+  let is_team = comma_workspace::workspace_grants(found_kind).isolated_browser
   if !is_team && (self.workspace_team.get() || self.settings_feed.get().team) {
     return None
   }
@@ -1242,6 +1271,7 @@ fn AppModel::sidebar_pages_held(self : AppModel) -> Unit {
 // (another account or workspace: no conversation's sidebar kept, no page an Agent's)
 fn AppModel::sidebar_forget(self : AppModel) -> Unit {
   self.sidebar.kept.clear()
+  self.sidebar.opened.clear()
   self.sidebar_put(sidebar_session_new())
   self.sidebar.control.set([])
   self.sidebar.terminals.set([])

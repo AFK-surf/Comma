@@ -15,7 +15,7 @@ defmodule SalixCluster.Schedules do
       {
         "id": "...",
         "interval_minutes": 5, # or cron + timezone, or one-shot run_at
-        "receiver": "agent" | "task" | "triage_follow_up" | "meeting_publication" | "comma_recommendation",
+        "receiver": "agent" | "task" | "meeting_publication" | "comma_recommendation",
         "payload": {...},
         "created_at": unix_ms,
         "last_run": unix_ms | null
@@ -101,9 +101,6 @@ defmodule SalixCluster.Schedules do
   @receivers %{
     "agent" => __MODULE__,
     "task" => SalixCluster.TaskSchedules,
-    # `tla/salix/TriageFollowUpSchedule.tla` composes this shared one-shot
-    # ACK/delete boundary with Triage's context-authority settlement.
-    "triage_follow_up" => SalixIM.Triage.FollowUpReceiver,
     # The deterministic meeting base card (RFC PR6): the sweeper process
     # direct-posts through the idempotent participant outbox — no LLM turn.
     "meeting_publication" => Salix.Bindings.MeetingPublicationReceiver,
@@ -690,6 +687,7 @@ defmodule SalixCluster.Schedules do
       }
       |> put_creator_origin(id, payload)
       |> put_meeting_origin(id, payload, scheduled_for_ms)
+      |> put_operator_digest_origin(id, payload, scheduled_for_ms)
 
     delivery_opts =
       [source_message_id: source]
@@ -721,6 +719,24 @@ defmodule SalixCluster.Schedules do
 
         :none ->
           inbox_payload
+      end
+    else
+      inbox_payload
+    end
+  end
+
+  defp put_operator_digest_origin(%{trusted_origin: _} = inbox_payload, _id, _payload, _ms),
+    do: inbox_payload
+
+  defp put_operator_digest_origin(inbox_payload, id, payload, scheduled_for_ms) do
+    module = SystemsRuntime.get_env(:salix_agent, :operator_digest_mod)
+
+    if is_atom(module) and not is_nil(module) and
+         SystemsRuntime.Proc.ensure_loaded?(module) and
+         function_exported?(module, :seal_digest_schedule, 3) do
+      case module.seal_digest_schedule(id, payload, scheduled_for_ms) do
+        {:ok, %{} = origin} -> Map.put(inbox_payload, :trusted_origin, origin)
+        _none -> inbox_payload
       end
     else
       inbox_payload

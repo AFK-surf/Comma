@@ -9,7 +9,6 @@ defmodule SalixIM.Provider.Slack.ThreadRouteOwner do
   race regressions beside this module.
   """
 
-  alias SalixIM.ProviderConnects
   alias SalixStore.{CasRecord, Crypto, Keys, ULID}
 
   @schema "comma.slack-thread-route-owner.v4"
@@ -40,22 +39,8 @@ defmodule SalixIM.Provider.Slack.ThreadRouteOwner do
         {:ok, owner}
       else
         case winner_status(winner_scope) do
-          # The winner's own authority is gone (rotation, disable,
-          # reprovision), so the physical thread is claimable again under the
-          # current generation, subject to the owner-kind fence in `claim/3`.
-          :stale ->
-            :unbound
-
-          # The physical thread is durably held by ANOTHER scope's still
-          # current winner — a different connect, or a different generation of
-          # this one. That is a settled decision, not a storage fault: the
-          # caller must converge inert instead of retrying a route that will
-          # never become available to it.
-          :current ->
-            {:owned_elsewhere, owner}
-
-          :unavailable ->
-            :unavailable
+          :stale -> :unbound
+          :unavailable -> :unavailable
         end
       end
     else
@@ -270,16 +255,10 @@ defmodule SalixIM.Provider.Slack.ThreadRouteOwner do
 
         true ->
           case winner_status(winner_scope) do
-            :current ->
-              {:conflict, current_owner}
-
             # The physical thread's owner kind is decided exactly once. A
             # stale winner (rotation, disable, reprovision) lets the SAME
             # kind renew under the current generation, but never lets a
-            # delayed or reclassified copy flip the kind: after an identity
-            # rotation the original explicit mention is no longer
-            # recognizable, and without this fence a targeted legacy root
-            # would be re-admitted as an ambient triage effect.
+            # delayed or reclassified copy flip the kind.
             :stale ->
               if record["owner"] == owner do
                 replace_stale_winner(key, record, scope, owner, claim_identity)
@@ -367,24 +346,7 @@ defmodule SalixIM.Provider.Slack.ThreadRouteOwner do
   defp winner_status(scope) do
     case CasRecord.get(Keys.ctl_im_connect(scope["group_id"], scope["connect_id"])) do
       {:ok, _record} ->
-        case ProviderConnects.get_slack_triage_authority(
-               scope["tenant_id"],
-               scope["group_id"],
-               scope["connect_id"],
-               scope["channel_id"]
-             ) do
-          {:ok, authority} ->
-            if authority["connect_generation"] == scope["connect_generation"] and
-                 authority["workspace_id"] == scope["workspace_id"],
-               do: :current,
-               else: :stale
-
-          {:error, :slack_triage_authority_ineligible} ->
-            :stale
-
-          {:error, :slack_triage_authority_unavailable} ->
-            :unavailable
-        end
+        :stale
 
       {:error, :not_found} ->
         :stale
@@ -422,13 +384,12 @@ defmodule SalixIM.Provider.Slack.ThreadRouteOwner do
 
   defp resolve_task_claim(key, scope, claim_identity) do
     with {:ok, record} <- CasRecord.get(key),
-         {:ok, current_owner, _current_claim_identity, winner_scope, _effect} <-
+         {:ok, _current_owner, _current_claim_identity, winner_scope, _effect} <-
            validate_record(record, scope) do
       if winner_scope == scope do
         replace_current_scope_with_task(key, scope, claim_identity)
       else
         case winner_status(winner_scope) do
-          :current -> {:conflict, current_owner}
           :stale -> replace_owner(key, record, scope, "task", claim_identity)
           :unavailable -> :unavailable
         end

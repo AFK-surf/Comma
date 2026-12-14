@@ -2,6 +2,7 @@ defmodule CommaWeb.ProactiveMailTest do
   require SystemsRuntime.Proc
 
   use Comma.DataCase, async: false
+  use Oban.Testing, repo: Comma.Repo
   alias Comma.Data.{Workspace, WorkspaceMembership}
   alias CommaWeb.{ProactiveMail, ProactiveWatch}
   alias SalixStore.{Ids, Loops}
@@ -1490,6 +1491,66 @@ defmodule CommaWeb.ProactiveMailTest do
     task["conversation_id"]
   end
 
+  test "a Task made from a Task request never reaches its owner's Router, failed or escalated",
+       f do
+    worker =
+      SalixAgent.TestSupport.create_control_agent!(Ids.new_agent_id(f.ctx.group_id), %{
+        "tenant_id" => f.ctx.tenant_id,
+        "group_id" => f.ctx.group_id,
+        "role" => "worker"
+      })
+
+    {:ok, task} =
+      SalixCluster.TaskSchedules.create_task_conversation(
+        f.ctx.group_id,
+        f.ctx.agent_id,
+        worker["agent_id"],
+        %{
+          "title" => "Vendor quote",
+          "content" => "Check the vendor quote",
+          "owner_user_id" => f.user["id"],
+          "client_request_id" => "task-request-attention"
+        }
+      )
+
+    id = task["conversation_id"]
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.update_group_conversation(f.ctx.group_id, id, %{
+               "metadata" => %{
+                 "task_request" => %{"id" => "trq_attention", "sender_name" => "Lin"}
+               }
+             })
+
+    key = SalixIM.MailInteraction.key("task", id)
+    before = length(router_inputs(f))
+
+    for status <- ["failed", "escalated"] do
+      assert {:ok, _} =
+               SalixIM.Provider.call_api(
+                 f.ctx.agent_id,
+                 "internal",
+                 "internal.update_conversation",
+                 %{
+                   "connect_id" => "internal",
+                   "params" => %{"conversation_id" => id, "status" => status}
+                 }
+               )
+
+      # Its status queues no check, and a check queued anyway hands nothing over.
+      assert all_enqueued(worker: CommaWeb.ProactiveTask, args: %{"task_id" => id}) == []
+
+      assert :ok =
+               CommaWeb.ProactiveTask.perform(%Oban.Job{
+                 args: %{"group_id" => f.ctx.group_id, "task_id" => id}
+               })
+    end
+
+    {:ok, status} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
+    refute Enum.find(status["sources"], &(&1["key"] == key))
+    assert length(router_inputs(f)) == before
+  end
+
   test "an owned Task that needs its owner reaches the Router once and closes when it moves on",
        f do
     worker =
@@ -2003,7 +2064,7 @@ defmodule CommaWeb.ProactiveMailTest do
 
     {:ok, exhausted_status} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
 
-    assert %{"remaining" => 12} = exhausted_status["automatic_budget"]
+    assert %{"remaining" => 16} = exhausted_status["automatic_budget"]
     assert %{"handoff" => %{"remaining" => 0}} = exhausted_status["agent_budget"]
     assert %{"handoff" => %{"remaining" => 40}} = exhausted_status["agent_code_budget"]
 
@@ -2020,7 +2081,7 @@ defmodule CommaWeb.ProactiveMailTest do
                exhausted_now
              )
 
-    assert {:open, 12} =
+    assert {:open, 16} =
              SalixIM.MailInteraction.automatic_budget(
                exhausted_conv,
                f.user["id"],
@@ -3843,7 +3904,7 @@ defmodule CommaWeb.ProactiveMailTest do
              })
 
     {:ok, after_notify} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
-    assert after_notify["notification_budget"]["remaining"] == 5
+    assert after_notify["notification_budget"]["remaining"] == 8
 
     # Long evidence is kept bounded in Home and says it was cut.
     long = String.duplicate("evidence ", 900)
@@ -3913,8 +3974,14 @@ defmodule CommaWeb.ProactiveMailTest do
       conversation
     end
 
-    # Notifications the owner's budget recorded in its 24-hour window.
+    # Notifications recorded on the independent reserve pool in its 24-hour window.
     spent = fn ->
+      length(
+        get_in(record.(), ["metadata", "proactive", f.user["id"], "reserve_notified_at"]) || []
+      )
+    end
+
+    ordinary_spent = fn ->
       length(get_in(record.(), ["metadata", "proactive", f.user["id"], "notified_at"]) || [])
     end
 
@@ -3979,6 +4046,7 @@ defmodule CommaWeb.ProactiveMailTest do
     present.("check:notify-retry-2", "obs-2")
     assert %{"decision" => %{"decision" => "notify"}} = notify.("call_notify_3")
     assert spent.() == 2
+    assert ordinary_spent.() == 0
   end
 
   test "Home MailInteraction links preview live for Outlook and Gmail and fail closed on revoke or other links",

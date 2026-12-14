@@ -2156,6 +2156,14 @@ defmodule SalixIM.Provider.Slack.API do
     |> Map.get("user", %{})
   end
 
+  @doc "`bots.info`. Returns the `\"bot\"` map."
+  @spec bot_info(credential(), String.t()) :: map()
+  def bot_info(token, bot_id) do
+    token
+    |> post_form("bots.info", bot: bot_id)
+    |> Map.get("bot", %{})
+  end
+
   # ---- core transport ----
 
   defp post_form(token, method, fields), do: request_form(token, method, fields)

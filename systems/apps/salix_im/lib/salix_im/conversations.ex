@@ -491,6 +491,24 @@ defmodule SalixIM.Conversations do
 
   def group_triage_task?(_conversation), do: false
 
+  @doc """
+  Whether `conversation` is the Task the Workspace owner made by accepting
+  another person's Task Request (`Comma.TaskRequests`, written only by
+  `create_requested_task/3` as `metadata.task_request.id`). Its Router is its
+  delegator in name only and receives nothing of it: the Task goes into review
+  by itself once its Worker published a result, and that result goes back to
+  the requester directly (`CommaWeb.TaskRequestReceipts`); a request from an
+  organization's chat to a personal Comma keeps its draft for the owner. The
+  owner's Router is never woken for it. A Task the Router made itself
+  for a request (`source_refs.task_request_id` only) is not one: the Router
+  chat holds its context.
+  """
+  def task_request_task?(%{"metadata" => %{"task_request" => %{"id" => id}}})
+      when is_binary(id),
+      do: id != ""
+
+  def task_request_task?(_conversation), do: false
+
   # The Group's Agents search the Group's Conversations; a Task together's
   # words are its people's alone, a privacy chat's are that chat's, and a
   # cross-Swarm ask's or group triage investigation's Task reaches its Worker

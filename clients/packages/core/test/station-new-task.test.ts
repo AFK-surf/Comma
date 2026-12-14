@@ -254,4 +254,70 @@ describe("Tasks made on a station from here", () => {
       },
     ]);
   });
+
+  it("filters profiles whose runtimes are marked uninstalled in overview updates while guarding startup race", async () => {
+    const t = setup();
+    t.a.profiles = [
+      { id: "codex-only", name: "Codex", runtime: "codex" },
+      { id: "multi", name: "Multi", runtime: "codex", runtimes: ["codex", "claude"] },
+    ];
+    t.a.updates = [
+      { id: "station", installed: true },
+      { id: "codex", installed: false },
+      { id: "claude", installed: true },
+    ];
+    await t.time.pass(100);
+    expect(
+      await t.client.call("stations.profiles", { workspace: WS, station: "st_a" })
+    ).toEqual([
+      { id: "multi", name: "Multi", runtimes: ["claude"], model: null, models: [] },
+    ]);
+
+    // Startup race: station.installed === false means initial check has not run yet — do not filter.
+    t.a.updates = [
+      { id: "station", installed: false },
+      { id: "codex", installed: false },
+      { id: "claude", installed: false },
+    ];
+    expect(
+      await t.client.call("stations.profiles", { workspace: WS, station: "st_a" })
+    ).toEqual([
+      { id: "codex-only", name: "Codex", runtimes: ["codex"], model: null, models: [] },
+      {
+        id: "multi",
+        name: "Multi",
+        runtimes: ["codex", "claude"],
+        model: null,
+        models: [],
+      },
+    ]);
+
+    // Legacy overview with empty updates array keeps all profiles unfiltered.
+    t.a.updates = [];
+    expect(
+      await t.client.call("stations.profiles", { workspace: WS, station: "st_a" })
+    ).toHaveLength(2);
+
+    // Legacy overview omitting the updates field entirely (undefined) keeps all profiles unfiltered.
+    t.a.on("GET", "/overview", () => ({
+      status: 200,
+      headers: [["content-type", "application/json"]],
+      body: new TextEncoder().encode(
+        JSON.stringify({
+          profiles: [
+            { id: "codex-only", name: "Codex", runtime: "codex" },
+            {
+              id: "multi",
+              name: "Multi",
+              runtime: "codex",
+              runtimes: ["codex", "claude"],
+            },
+          ],
+        })
+      ),
+    }));
+    expect(
+      await t.client.call("stations.profiles", { workspace: WS, station: "st_a" })
+    ).toHaveLength(2);
+  });
 });

@@ -14,7 +14,7 @@ fn ts_core_spaces() -> Array[DriveSpace] {
 fn ts_core_files(n : Int) -> Array[DriveFile] {
   let out : Array[DriveFile] = []
   for i in 0..<n {
-    out.push(DriveFile::{ id: "task-" + i.to_string(), space: "comma-task-files", path: [], name: "out-" + i.to_string() + ".md", folder: false, size: 10L, modified_ms: fixture_now_ms, versions: 1, kind: FileKind::KindMarkdown, body: "" })
+    out.push(DriveFile::{ id: "task-" + i.to_string(), space: "comma-task-files", path: [], name: "out-" + i.to_string() + ".md", folder: false, size: 10L, modified_ms: fixture_now_ms, versions: 1, kind: FileKind::KindMarkdown, body: "", mime: "" })
   }
   out
 }
@@ -24,7 +24,7 @@ fn ts_node_space() -> DriveSpace {
 }
 
 fn ts_node_file() -> DriveFile {
-  DriveFile::{ id: "synch:comma-drive:notes.md", space: "comma-drive", path: [], name: "notes.md", folder: false, size: 5L, modified_ms: fixture_now_ms, versions: 1, kind: FileKind::KindMarkdown, body: "" }
+  DriveFile::{ id: "synch:comma-drive:notes.md", space: "comma-drive", path: [], name: "notes.md", folder: false, size: 5L, modified_ms: fixture_now_ms, versions: 1, kind: FileKind::KindMarkdown, body: "", mime: "" }
 }
 
 fn ts_has_file(m : AppModel, id : String) -> Bool {

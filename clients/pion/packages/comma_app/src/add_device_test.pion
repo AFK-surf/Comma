@@ -1,0 +1,218 @@
+// Add device's Comma device (add_device.pion), as AddDevice.test.tsx holds it: offered only where Bluetooth setup is
+// supported; the wizard starts as it opens and cancels as it closes; pairing's copy; a failure said with Try again;
+// pairing help and Connect; Join enabled only for a chosen network with its password, the typed name sent first.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn setup_sent(fx : Array[comma_app_state::Effect], kind : String, a~ : String = "", b~ : String = "") -> Bool {
+  sent(fx, comma_app_state::SettingsCmd::DeviceSetup(kind, a, b))
+}
+
+fn setup_wizard(s : comma_app_state::DeviceSetupFeed) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Devices)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DeviceSetupLoaded(comma_app_state::DeviceSetupFeed::{ ..s, supported: true })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::SetUpCommaDevice)))
+  t.run_for(600.0)
+  (m, t, fx)
+}
+
+let setup_wifi : comma_app_state::DeviceSetupFeed = comma_app_state::DeviceSetupFeed::{
+  ..comma_app_state::device_setup_empty,
+  step: "wifi",
+  device: "p1",
+  name: "Comma-6AD8",
+  networks: Some([comma_app_state::SetupNetworkRow::{ ssid: "Home", secure: true }, comma_app_state::SetupNetworkRow::{ ssid: "Guest Wi-Fi", secure: false }]),
+}
+
+test "Add device: offers the Comma device only where Bluetooth setup is supported; Set up opens the wizard" {
+  for supported in [false, true] {
+    set_locale(comma_i18n::Locale::En)
+    let (m, t, fx) = opened(comma_app_state::SettingsTab::Devices)
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DeviceSetupLoaded(comma_app_state::DeviceSetupFeed::{ ..comma_app_state::device_setup_empty, supported })))
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddDevice)))
+    t.run_for(600.0)
+    debug_assert(shows(t, msg("settings_devices_more_options")) == supported, "More options only where supported")
+    if supported {
+      t.tap_text(msg("settings_devices_more_options"))
+      t.run_for(300.0)
+      debug_assert(shows(t, msg("settings_devices_option_comma_title")), "the Comma device's row")
+      t.click(view::Role::Button, label=msg("devices_add_comma"))
+      t.run_for(600.0)
+      debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::SetUpCommaDevice && setup_sent(fx, "start"), "the wizard opens and starts")
+    }
+    t.dispose()
+  }
+}
+
+test "Add device: pairing copy; Cancel cancels through the core and closes" {
+  let (m, t, fx) = setup_wizard(comma_app_state::DeviceSetupFeed::{ ..comma_app_state::device_setup_empty, step: "pairing", device: "p1", name: "Comma-6AD8" })
+  debug_assert(shows(t, "Pair with Comma-6AD8"), "its title")
+  debug_assert(shows_part(t, "A device without a screen pairs on its own"), "board-neutral copy")
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(600.0)
+  debug_assert(setup_sent(fx, "cancel") && m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "cancelled and closed")
+  t.dispose()
+}
+
+test "Add device: a Bluetooth failure is said and Try again retries through the core" {
+  let (_, t, fx) = setup_wizard(comma_app_state::DeviceSetupFeed::{ ..comma_app_state::device_setup_empty, step: "failed", problem: "bluetooth" })
+  debug_assert(shows(t, msg("devices_problem_bluetooth")) && shows(t, msg("devices_add_failed_title")), "said")
+  t.click(view::Role::Button, label=msg("devices_add_try_again"))
+  t.run_for(200.0)
+  debug_assert(setup_sent(fx, "retry"), "retried")
+  t.dispose()
+}
+
+test "Add device: pairing help unfolds; Connect picks the nearby device" {
+  let (_, t, fx) = setup_wizard(comma_app_state::DeviceSetupFeed::{ ..comma_app_state::device_setup_empty, step: "scanning", devices: [("p1", "Comma-6AD8")] })
+  debug_assert(shows(t, msg("devices_add_found")) && shows(t, "Comma-6AD8") && !shows_part(t, "hold its button"), "found, help folded")
+  debug_assert(t.query(view::Role::Button, label=msg("devices_add_pairing_help"), expanded=false) is Some(_), "folded, said")
+  t.tap_text(msg("devices_add_pairing_help"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("devices_add_pairing_help"), expanded=true) is Some(_), "unfolded, said")
+  debug_assert(shows_part(t, "hold its button for 3 seconds"), "help unfolded")
+  t.click(view::Role::Button, label="Pair with Comma-6AD8")
+  t.run_for(200.0)
+  debug_assert(setup_sent(fx, "pick", a="p1"), "picked")
+  t.dispose()
+}
+
+test "Add device: Join only for a chosen network with its password; the typed name goes first" {
+  let (m, t, fx) = setup_wizard(setup_wifi)
+  debug_assert(shows(t, "Home") && shows(t, "Guest Wi-Fi"), "the networks")
+  t.click(view::Role::Button, label=msg("devices_add_wifi_join"))
+  t.run_for(200.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::SetUpCommaDevice && !setup_sent(fx, "join", a="Home", b="12345678"), "no network: nothing joined")
+  t.click(view::Role::Button, label="Home")
+  t.run_for(300.0)
+  debug_assert(!shows(t, "Guest Wi-Fi") && shows(t, msg("devices_add_wifi_change")), "the chosen one alone")
+  t.click(view::Role::TextField, label=msg("devices_add_wifi_password_description"))
+  t.type_text("1234567")
+  t.click(view::Role::Button, label=msg("devices_add_wifi_join"))
+  t.run_for(200.0)
+  debug_assert(fx.length() == 0 || !setup_sent(fx, "join", a="Home", b="1234567"), "seven characters: disabled")
+  t.type_text("8")
+  t.click(view::Role::TextField, label=msg("devices_add_name"))
+  t.type_text(" Kitchen")
+  t.click(view::Role::Button, label=msg("devices_add_wifi_join"))
+  t.run_for(200.0)
+  let mut rename = -1
+  let mut join = -1
+  for i, e in fx {
+    if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeviceSetup("rename", "Comma-6AD8 Kitchen", "")) {
+      rename = i
+    }
+    if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeviceSetup("join", "Home", "12345678")) {
+      join = i
+    }
+  }
+  debug_assert(rename >= 0 && join > rename, "renamed, then joined: " + rename.to_string() + " " + join.to_string())
+  t.dispose()
+}
+
+test "Add device: another workspace cancels the setup and starts one there, nothing typed kept" {
+  let (m, t, fx) = setup_wizard(setup_wifi)
+  // (a network chosen, its password and a name typed)
+  t.click(view::Role::Button, label="Home")
+  t.run_for(300.0)
+  t.type_text("secret-pw")
+  t.click(view::Role::TextField, label=msg("devices_add_name"))
+  t.type_text(" Kitchen")
+  t.run_for(100.0)
+  debug_assert(!shows(t, "Guest Wi-Fi"), "chosen")
+  m.ui.workspace_id.set("ws_2")
+  t.run_for(300.0)
+  debug_assert(shows(t, "Guest Wi-Fi") && t.query(view::Role::TextField, label=msg("devices_add_wifi_password_description")) is None, "the network and its password let go")
+  // (the name typed before is gone too: joining now sends no rename)
+  t.click(view::Role::Button, label="Guest Wi-Fi")
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("devices_add_wifi_join"))
+  t.run_for(100.0)
+  let mut renamed = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeviceSetup("rename", _, _)) => renamed = true
+      _ => ()
+    }
+  }
+  debug_assert(!renamed && setup_sent(fx, "join", a="Guest Wi-Fi"), "joined with no name typed")
+  let mut cancel = -1
+  let mut start = -1
+  for i, e in fx {
+    if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeviceSetup("cancel", "", "")) {
+      cancel = i
+    }
+    if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::DeviceSetup("start", "ws_2", "")) {
+      start = i
+    }
+  }
+  debug_assert(cancel >= 0 && start > cancel && m.settings_dialog.get() == comma_app_state::SettingsDialog::SetUpCommaDevice, "cancelled, then started in ws_2")
+  t.dispose()
+}
+
+test "Add device: the close button cancels; Enter tries again, and joins from the keyboard" {
+  let (m, t, fx) = setup_wizard(comma_app_state::DeviceSetupFeed::{ ..comma_app_state::device_setup_empty, step: "failed", problem: "timeout" })
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(setup_sent(fx, "retry"), "Enter: Try again")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DeviceSetupLoaded(comma_app_state::DeviceSetupFeed::{ ..setup_wifi, supported: true })))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Home")
+  t.run_for(300.0)
+  t.type_text("12345678")
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(setup_sent(fx, "join", a="Home", b="12345678"), "the password field took the focus; Enter joined")
+  t.dispose()
+  let (m2, t2, fx2) = setup_wizard(setup_wifi)
+  // (the 28px × in the panel's corner, beside the veil's own press)
+  let mut x : Option[(Double, Double, Double, Double)] = None
+  for s in t2.all(view::Role::Button, label=msg("common_close")) {
+    let (_, _, w, _) = s.rect
+    if w <= 40.0 {
+      x = Some(s.rect)
+    }
+  }
+  match x {
+    Some((x0, y0, w, h)) => t2.tap(x0 + w / 2.0, y0 + h / 2.0)
+    None => debug_assert(false, "a close button")
+  }
+  t2.run_for(600.0)
+  debug_assert(setup_sent(fx2, "cancel") && m2.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "its close button cancels")
+  t2.dispose()
+}
+
+test "Add device: a long list scrolls in a short window, its footer on screen; the last network is chosen and joined" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::settings_feed_empty)))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  let t = page(m, w=960.0, h=560.0)
+  let nets : Array[comma_app_state::SetupNetworkRow] = []
+  for i in 1..=20 {
+    nets.push(comma_app_state::SetupNetworkRow::{ ssid: "Net " + i.to_string(), secure: false })
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DeviceSetupLoaded(comma_app_state::DeviceSetupFeed::{ ..setup_wifi, supported: true, networks: Some(nets) })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::SetUpCommaDevice)))
+  t.run_for(600.0)
+  let below = fn(s : String) -> Double { match t.rect_of(s) { Some((_, y, _, h)) => y + h; None => 1.0e9 } }
+  debug_assert(below(msg("devices_add_wifi_join")) <= 560.0, "the footer on screen")
+  let (x, y) = t.find("Net 1").unwrap_or((480.0, 280.0))
+  for _ in 0..<40 {
+    t.wheel(x, y, 120.0)
+  }
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Net 20")
+  t.run_for(300.0)
+  debug_assert(below(msg("devices_add_wifi_join")) <= 560.0, "still on screen")
+  t.click(view::Role::Button, label=msg("devices_add_wifi_join"))
+  t.run_for(100.0)
+  debug_assert(setup_sent(fx, "join", a="Net 20"), "the last one joined")
+  t.dispose()
+}

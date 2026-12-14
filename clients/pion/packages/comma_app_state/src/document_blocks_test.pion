@@ -1,0 +1,85 @@
+// The block editor's document model (documentEditorModel.ts, documentColors.ts, DocumentTableControls.tsx,
+// documentRevision.ts): Markdown read into blocks and written back as the same Markdown, a block's colour as the
+// document's inline HTML, blocks turned into others, a table's rows and columns added, cleared and removed.
+
+test "Document model: every block kind read, and the document written back as it was" {
+  let md = "---\ntitle: Plan\n---\n# Launch plan\n\nWe ship **on Friday** with [notes](https://example.com).\n\n- first\n  - nested\n- second\n\n1. one\n2. two\n\n- [ ] open task\n- [x] done task\n\n> quoted line\n> second line\n\n```ts\nconst a = 1\n```\n\n---\n\n| Name | Qty |\n| --- | ---: |\n| apples | 3 |\n| pears \\| ripe | 5 |\n\n<details>raw html</details>\n"
+  let (front, blocks) = document_blocks(md)
+  debug_assert(front == "---\ntitle: Plan\n---\n", "front matter set aside: \{front}")
+  let kinds : Array[DocKind] = []
+  for b in blocks {
+    kinds.push(b.kind)
+  }
+  debug_assert(kinds[0] == DocKind::DocHeading(1) && blocks[0].text == "Launch plan", "the heading")
+  debug_assert(kinds[1] == DocKind::DocParagraph && blocks[1].text == "We ship **on Friday** with [notes](https://example.com).", "inline Markdown kept as written")
+  debug_assert(kinds[2] == DocKind::DocBullet && blocks[3].depth == 1 && blocks[3].text == "nested", "a nested item keeps its depth")
+  debug_assert(kinds[5] == DocKind::DocNumbered && kinds[6] == DocKind::DocNumbered, "numbered items")
+  debug_assert(kinds[7] == DocKind::DocTodo(false) && kinds[8] == DocKind::DocTodo(true) && blocks[8].text == "done task", "task items, checked or not")
+  debug_assert(kinds[9] == DocKind::DocQuote && blocks[9].text == "quoted line\nsecond line", "a quote's lines")
+  debug_assert(kinds[10] == DocKind::DocCode("ts") && blocks[10].text == "const a = 1", "a code block and its language")
+  debug_assert(kinds[11] == DocKind::DocDivider, "a divider")
+  debug_assert(kinds[12] == DocKind::DocTable && blocks[12].cells.length() == 3 && blocks[12].cells[2][0] == "pears | ripe" && blocks[12].aligns == ["", "right"], "a table, an escaped pipe read, its alignments")
+  debug_assert(kinds[13] == DocKind::DocRaw && blocks[13].text == "<details>raw html</details>", "HTML kept as written")
+  let back = document_markdown(front, blocks)
+  debug_assert(back == md, "written back as it was:\n\{back}")
+}
+
+test "Document model: a block's text and ground colour are the document's inline HTML, ground outside text" {
+  let (_, blocks) = document_blocks("<mark data-color=\"yellow\"><span data-color=\"red\">Hot take</span></mark>\n\n## <span data-color=\"blue\">Cool</span>\n")
+  debug_assert(blocks[0].kind == DocKind::DocParagraph && blocks[0].text == "Hot take" && blocks[0].color == "red" && blocks[0].ground == "yellow", "a coloured paragraph")
+  debug_assert(blocks[1].kind == DocKind::DocHeading(2) && blocks[1].color == "blue" && blocks[1].text == "Cool", "a coloured heading")
+  let painted = DocBlock::{ ..doc_block(DocKind::DocBullet, "item"), ground: "green" }
+  debug_assert(document_markdown("", [painted]) == "- <mark data-color=\"green\">item</mark>\n", "written back around the words")
+  debug_assert(doc_colored("x", "teal", "") == "x", "a name the palette has not is no colour")
+  let (w, c, g) = doc_color_of("<span data-color=\"teal\">x</span>")
+  debug_assert(c == "" && g == "" && w == "<span data-color=\"teal\">x</span>", "an unknown colour's HTML stays as written")
+}
+
+test "Document model: turning blocks into others, moving, removing; an empty paragraph is no paragraph" {
+  let p = DocBlock::{ ..doc_block(DocKind::DocParagraph, "words"), color: "red" }
+  let h = doc_turn_into(p, DocKind::DocHeading(2))
+  debug_assert(h.kind == DocKind::DocHeading(2) && h.text == "words" && h.color == "red", "a heading of the same words and colour")
+  let t = doc_turn_into(p, DocKind::DocTable)
+  debug_assert(t.kind == DocKind::DocTable && t.cells.length() == 3 && t.cells[0].length() == 3, "a 3 by 3 table")
+  let d = doc_turn_into(p, DocKind::DocDivider)
+  debug_assert(d.text == "" && document_markdown("", [d]) == "---\n", "a divider")
+  let blocks = [doc_block(DocKind::DocParagraph, "a"), doc_block(DocKind::DocParagraph, ""), doc_block(DocKind::DocParagraph, "b")]
+  debug_assert(document_markdown("", blocks) == "a\n\nb\n", "the empty paragraph left out")
+  let moved = doc_move(blocks, 2, -1)
+  debug_assert(moved[1].text == "b" && moved[2].text == "", "moved up one")
+  debug_assert(doc_remove([doc_block(DocKind::DocParagraph, "x")], 0).length() == 1, "never no block at all")
+  let ins = doc_insert_after(blocks, 0, doc_block(DocKind::DocQuote, "q"))
+  debug_assert(ins[1].kind == DocKind::DocQuote && ins.length() == 4, "put in after the first")
+  let list = [doc_block(DocKind::DocNumbered, "one"), doc_block(DocKind::DocNumbered, "two"), doc_block(DocKind::DocParagraph, "gap"), doc_block(DocKind::DocNumbered, "again")]
+  debug_assert(document_markdown("", list) == "1. one\n2. two\n\ngap\n\n1. again\n", "a numbered list counts from one again after a paragraph")
+}
+
+test "Document model: a table's rows and columns inserted, duplicated, cleared, aligned and removed" {
+  let t0 = DocBlock::{ ..doc_table(2, 2), cells: [["H1", "H2"], ["a", "b"]] }
+  let below = doc_table_act(t0, TableAct::RowBelow(1)).unwrap_or(doc_block(DocKind::DocRaw, "none"))
+  debug_assert(below.cells.length() == 3 && below.cells[2] == ["", ""], "a row below")
+  let above_head = doc_table_act(t0, TableAct::RowAbove(0)).unwrap_or(doc_block(DocKind::DocRaw, "none"))
+  debug_assert(above_head.cells[0] == ["H1", "H2"] && above_head.cells[1] == ["", ""], "the header stays first")
+  let dup = doc_table_act(t0, TableAct::RowDuplicate(1)).unwrap_or(doc_block(DocKind::DocRaw, "none"))
+  debug_assert(dup.cells[2] == ["a", "b"], "a row duplicated")
+  let left = doc_table_act(t0, TableAct::ColumnLeft(1)).unwrap_or(doc_block(DocKind::DocRaw, "none"))
+  debug_assert(left.cells[0] == ["H1", "", "H2"] && left.aligns.length() == 3, "a column left of the second")
+  let aligned = doc_table_act(t0, TableAct::ColumnAlign(1, "center")).unwrap_or(doc_block(DocKind::DocRaw, "none"))
+  debug_assert(document_markdown("", [aligned]) == "| H1 | H2 |\n| --- | :---: |\n| a | b |\n", "aligned centre: \{document_markdown("", [aligned])}")
+  let cleared = doc_table_act(t0, TableAct::ColumnClear(0)).unwrap_or(doc_block(DocKind::DocRaw, "none"))
+  debug_assert(cleared.cells[1] == ["", "b"] && cleared.cells[0] == ["", "H2"], "a column cleared")
+  let gone = doc_table_act(t0, TableAct::ColumnDelete(0)).unwrap_or(doc_block(DocKind::DocRaw, "none"))
+  debug_assert(gone.cells[0] == ["H2"], "a column removed")
+  debug_assert(doc_table_act(gone, TableAct::ColumnDelete(0)) is None, "its last column removed: the table goes")
+  let added = doc_table_act(doc_table_act(t0, TableAct::AddRow).unwrap_or(doc_block(DocKind::DocRaw, "none")), TableAct::AddColumn).unwrap_or(doc_block(DocKind::DocRaw, "none"))
+  debug_assert(added.cells.length() == 3 && added.cells[0].length() == 3, "a row and a column added at the ends")
+  let typed = doc_table_cell(t0, 1, 0, "x | y")
+  debug_assert(document_markdown("", [typed]).contains("| x \\| y | b |"), "a pipe in a cell written escaped")
+}
+
+test "Document model: a revision cut at line starts, the title from the file's name" {
+  let (head, ins, tail) = document_revision_span("# T\nold line\nend\n", "# T\nnew line\nend\n")
+  debug_assert(head == "# T\n" && ins == "new line\n" && tail == "end\n", "the changed line whole: \{head}|\{ins}|\{tail}")
+  debug_assert(document_file_title("plan.v2.md") == "plan.v2" && document_file_title(".env") == ".env", "the name without its extension")
+  debug_assert(document_opens_with_title("\n# Title\nx") && !document_opens_with_title("## Sub") && !document_opens_with_title("text"), "a first-level heading first")
+}

@@ -3,8 +3,10 @@
 // Open Comma and an app shortcut to none. Reset all to defaults puts back the app shortcuts alone
 // (commaAppShortcuts.tsx `isDefault`, `resetAll`): a changed Quick Chat never enables it.
 
+// (a double tap shows its modifier's one cap)
 fn sc_label(m : comma_app_state::AppModel, title : String, accel : String) -> String {
-  title + ": " + comma_app_state::accel_caps(accel, m.platform).join(" ")
+  let caps = comma_app_state::accel_caps(accel, m.platform)
+  title + ": " + (if accel.starts_with("tap:") && caps.length() > 1 { caps[0] } else { caps.join(" ") })
 }
 
 fn sc_quick(m : comma_app_state::AppModel) -> String {

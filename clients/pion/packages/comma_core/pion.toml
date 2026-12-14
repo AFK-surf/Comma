@@ -3,7 +3,8 @@ name = "comma_core"
 version = "0.1.0"
 
 [dependencies]
-comma_i18n = { path = "../comma_i18n" }
-comma_protocol = { path = "../comma_protocol" }
-json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }
-signals = { git = "https://github.com/AFK-surf/invar.git", rev = "f98dfa603deeb409d91abf9878ac17daa14cfe27", subdir = "packages/signals" }
+comma_i18n = { workspace = true }
+comma_protocol = { workspace = true }
+comma_workspace = { workspace = true }
+json = { workspace = true }
+signals = { workspace = true }

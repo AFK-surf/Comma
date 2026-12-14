@@ -1,0 +1,520 @@
+// A page of the sidebar's browser signing in with a passkey on a phone (comma_host's `BrowserPasskeys`, after the
+// Electron app's `browser-sidebar/passkeys.ts` and `hybrid/` of #7555), carried on this computer:
+//
+// - The dialog (comma_app's `browser_passkey_dialog_node`) in the chat's layer, showing the request of the tab in front
+//   while the Chat Sidebar shows its browser (ChatSidebar.tsx: `visible && browserState.active`); closing it cancels
+//   the request.
+// - The tunnel to the phone on a thread of its own (`passkey_tunnels_run`): the system's HTTP proxy first (a CONNECT,
+//   then TLS to the tunnel server inside it), directly when the proxy fails before its 200; the WebSocket's upgrade
+//   with subprotocol `fido.cable` and the tunnel server's `Origin`; binary messages each way; closed at once when the
+//   request ends.
+// - A request's outcome handed to the page's broker (`__commaPasskeys.settle`, as Electron hands it).
+// - Every request ended, none handed over, when the tab closes, the workspace changes or the account signs out.
+//
+// Invar's host gives no Bluetooth LE scan and its browser view no page's WebAuthn request yet: the scan says Bluetooth
+// is not on this computer (the dialog says so), and no request reaches the book until the view can hand one over.
+// Optional helpers are found where they are, never pretended.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_net"
+import "comma_tls"
+import "crypto"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// What the tunnels' thread is asked, each for a tab and the generation it started (`PasskeyGens`): the system's
+/// proxy for an `https:` URL; a tunnel opened (URL, Origin, proxy origin or "" directly); a binary message sent; a
+/// tunnel closed.
+pub enum PasskeyTunnelCmd {
+  LookUp(Int, Int, String)
+  Open(Int, Int, String, String, String)
+  Send(Int, Int, ImmBytes)
+  Close(Int, Int)
+}
+
+///|
+/// What it says back, for the tab and generation that asked (comma_host's `BrowserPasskeys` methods of the same names).
+pub enum PasskeyTunnelEv {
+  LookedUp(Int, Int, String)
+  ProxyFailed(Int, Int, Bool, String)
+  OpenFailed(Int, Int, String)
+  Opened(Int, Int, String)
+  Message(Int, Int, ImmBytes)
+  Text(Int, Int)
+  Broke(Int, Int, String)
+  Closed(Int, Int)
+}
+
+///|
+/// Each tab's tunnel generation: a new one for each lookup and each tunnel opened, and one past it when its tunnel is
+/// closed, so what an earlier tunnel of the tab says late (a request cancelled, another started) reaches nothing.
+pub struct PasskeyGens {
+  mut next : Int
+  now : Array[(Int, Int)]
+}
+
+///|
+pub fn PasskeyGens::new() -> PasskeyGens {
+  PasskeyGens::{ next: 0, now: [] }
+}
+
+///|
+/// A new generation for `tab`, now its own.
+pub fn PasskeyGens::start(self : PasskeyGens, tab : Int) -> Int {
+  self.next = self.next + 1
+  for i in 0..<self.now.length() {
+    if self.now[i].0 == tab {
+      self.now[i] = (tab, self.next)
+      return self.next
+    }
+  }
+  self.now.push((tab, self.next))
+  self.next
+}
+
+///|
+/// `tab`'s generation now (0 none yet).
+pub fn PasskeyGens::of(self : PasskeyGens, tab : Int) -> Int {
+  for e in self.now {
+    if e.0 == tab {
+      return e.1
+    }
+  }
+  0
+}
+
+// (one tunnel: its tab and generation, what to send, a stop, its socket's interrupt)
+struct TunnelLink {
+  tab : Int
+  gen : Int
+  out : Mutex[Array[ImmBytes]]
+  stop : AtomicInt
+  intr : comma_tls::Interrupt
+}
+
+///|
+/// A system proxy in Chromium's form (`session.resolveProxy`), for `TunnelRoute`: "DIRECT" for none, an IPv6 host in
+/// brackets.
+pub fn passkey_proxy_word(proxy : Option[comma_net::ProxyServer]) -> String {
+  match proxy {
+    Some(p) => "PROXY " + (if p.host.contains(":") && !p.host.starts_with("[") { "[" + p.host + "]" } else { p.host }) + ":" + p.port.to_string()
+    None => "DIRECT"
+  }
+}
+
+// (the proxy's answer for `url`, "" where the URL is none)
+fn proxy_answer(w : World, url : String) -> String {
+  match comma_net::parse_origin(url) {
+    Ok(o) => passkey_proxy_word(comma_net::current_proxy_settings(w).for_origin(o))
+    Err(_) => ""
+  }
+}
+
+///|
+/// The proxy a tunnel is opened through: an HTTP proxy, else Err(0, why) so the tunnel goes directly, as Electron's
+/// does for a proxy that fails before its 200. An HTTPS proxy is such a one here: it wants TLS inside TLS, which
+/// comma_tls does not do yet.
+pub fn passkey_proxy_of(proxy : String) -> Result[comma_net::Origin, (Int, String)] {
+  match comma_net::parse_origin(proxy) {
+    Ok(p) if p.scheme == "http" => Ok(p)
+    Ok(_) => Err((0, "an HTTPS proxy is not reached from here"))
+    Err(e) => Err((0, e))
+  }
+}
+
+///|
+/// Where CR LF CR LF starts in `b`, byte by byte (a head's end, with a binary frame perhaps after it); -1 none.
+pub fn passkey_head_end(b : Bytes) -> Int {
+  let mut i = 0
+  while i + 3 < b.length() {
+    if b[i].to_int() == 13 && b[i + 1].to_int() == 10 && b[i + 2].to_int() == 13 && b[i + 3].to_int() == 10 {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+// (a head read through `\r\n\r\n` from a plain socket, a byte at a time so nothing after it is taken)
+fn plain_head(w : World, fd : Int) -> Option[String] {
+  let sb = StringBuilder::new()
+  let mut n = 0
+  while n < 16384 {
+    let got = tcp_read(w, fd, 1)
+    if got.length() == 0 {
+      return None
+    }
+    sb.write_string(got)
+    n = n + got.length()
+    if sb.to_string().ends_with("\r\n\r\n") {
+      return Some(sb.to_string())
+    }
+  }
+  None
+}
+
+fn status_of(head : String) -> Int {
+  let parts = head.slice(0, if head.index_of("\r\n") >= 0 { head.index_of("\r\n") } else { head.length() }).split(" ")
+  if parts.length() >= 2 { parts[1].to_int().unwrap_or(0) } else { 0 }
+}
+
+// (the tunnel opened: its TLS connection, the bytes after the upgrade's head, the subprotocol; Err: 0 the proxy failed
+// before its 200, 1 after it, 2 the tunnel itself)
+fn tunnel_open(w : World, url : String, origin : String, proxy : String, intr : comma_tls::Interrupt) -> Result[(comma_tls::SecureConn, Bytes, String), (Int, String)] {
+  let ep = match comma_net::parse_ws_url(url) {
+    Ok(e) if e.origin.scheme == "https" => e
+    Ok(_) => return Err((2, "the tunnel is not wss:"))
+    Err(e) => return Err((2, e))
+  }
+  let host = ep.origin.host
+  let fd = if proxy == "" {
+    match comma_tls::plain_connect_timeout(w, host, ep.origin.port, 30000, intr) {
+      Ok(fd) => fd
+      Err(e) => return Err((2, e))
+    }
+  } else {
+    let p = passkey_proxy_of(proxy)?
+    let pfd = match comma_tls::plain_connect_timeout(w, p.host, p.port, 10000, intr) {
+      Ok(f) => f
+      Err(e) => return Err((0, e))
+    }
+    let _ = comma_tls::plain_set_read_timeout(pfd, 10000)
+    let _ = comma_tls::plain_set_write_timeout(pfd, 10000)
+    let authority = (if host.contains(":") { "[" + host + "]" } else { host }) + ":" + ep.origin.port.to_string()
+    let answered = if tcp_write(w, pfd, "CONNECT " + authority + " HTTP/1.1\r\nhost: " + authority + "\r\n\r\n") < 0 { None } else { plain_head(w, pfd) }
+    match answered {
+      Some(head) if status_of(head) == 200 => pfd
+      Some(head) => {
+        comma_tls::plain_close(w, pfd, intr)
+        return Err((0, "HTTP " + status_of(head).to_string()))
+      }
+      None => {
+        comma_tls::plain_close(w, pfd, intr)
+        return Err((0, if intr.fired() { "cancelled" } else { "closed before answering CONNECT" }))
+      }
+    }
+  }
+  let conn = match comma_tls::secure_over_timeout(w, fd, host, intr, 30000) {
+    Ok(c) => c
+    Err(e) => return Err((if proxy == "" { 2 } else { 1 }, e))
+  }
+  let key = comma_net::ws_random_key()
+  let req = comma_net::ws_handshake_request(ep.origin.host_header(), ep.target, key, headers=[("origin", origin)], subprotocols=["fido.cable"])
+  let fail = fn(why : String) -> Result[(comma_tls::SecureConn, Bytes, String), (Int, String)] {
+    comma_tls::secure_close(w, conn)
+    // (through the proxy, after its 200: the tunnel's failure there)
+    Err((if proxy == "" { 2 } else { 1 }, why))
+  }
+  let _ = comma_tls::secure_set_read_timeout(conn, 30000)
+  match comma_tls::secure_write(w, conn, req) {
+    Ok(_) => ()
+    Err(e) => return fail(e)
+  }
+  let mut raw = Bytes::new(0)
+  let mut at = -1
+  while at < 0 {
+    let chunk = comma_tls::secure_read(w, conn)
+    if chunk.length() == 0 {
+      return fail("closed before the WebSocket handshake")
+    }
+    raw = raw.concat(chunk)
+    at = passkey_head_end(raw)
+    if at < 0 && raw.length() > 16384 {
+      return fail("the tunnel's answer is too large")
+    }
+  }
+  let head = raw.slice(0, at).to_string()
+  if status_of(head) != 101 {
+    return fail("The tunnel answered HTTP " + status_of(head).to_string() + ".")
+  }
+  match comma_net::ws_validate_handshake(head, comma_net::ws_accept_key(key), ["fido.cable"]) {
+    Ok(proto) => {
+      let _ = comma_tls::secure_set_read_timeout(conn, 0)
+      Ok((conn, raw.slice(at + 4, raw.length()), proto))
+    }
+    Err(e) => fail(e)
+  }
+}
+
+// (one tunnel's life on its own thread: opened, then its messages both ways until it closes or is stopped)
+fn tunnel_run(w : World, link : TunnelLink, url : String, origin : String, proxy : String, ctx : ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) -> Unit {
+  let tab = link.tab
+  let gen = link.gen
+  let (conn, leftover, proto) = match tunnel_open(w, url, origin, proxy, link.intr) {
+    Ok(x) => x
+    Err((kind, why)) => {
+      if link.stop.load() == 0 {
+        ctx.emit(if kind == 0 { PasskeyTunnelEv::ProxyFailed(tab, gen, false, why) } else if kind == 1 { PasskeyTunnelEv::ProxyFailed(tab, gen, true, why) } else { PasskeyTunnelEv::OpenFailed(tab, gen, why) })
+      }
+      return
+    }
+  }
+  ctx.emit(PasskeyTunnelEv::Opened(tab, gen, proto))
+  let frames = comma_net::WsParser::new(initial=leftover, max_message_bytes=1048576)
+  let write = fn(op : Int, data : Bytes) -> Bool { comma_tls::secure_write_bytes(w, conn, comma_net::ws_encode_client_frame(op, data, comma_net::os_random(4))).is_ok() }
+  let mut live = true
+  while live {
+    if link.stop.load() != 0 {
+      let _ = write(8, comma_net::ws_close_payload(Some(1000)))
+      break
+    }
+    let out : Array[ImmBytes] = []
+    link.out.with_lock(fn(q : Array[ImmBytes]) -> Unit {
+      for m in q {
+        out.push(m)
+      }
+      q.clear()
+    })
+    for m in out {
+      if !write(2, m.to_bytes()) {
+        ctx.emit(PasskeyTunnelEv::Broke(tab, gen, "the tunnel could not be written"))
+        live = false
+        break
+      }
+    }
+    while live {
+      match frames.next_event() {
+        Ok(Some(comma_net::WsParseStep::Frame(comma_net::WsFrame::Binary(b)))) => ctx.emit(PasskeyTunnelEv::Message(tab, gen, b.to_imm()))
+        Ok(Some(comma_net::WsParseStep::Frame(comma_net::WsFrame::Text(_)))) => ctx.emit(PasskeyTunnelEv::Text(tab, gen))
+        Ok(Some(comma_net::WsParseStep::Frame(comma_net::WsFrame::Closed(_, _)))) => {
+          ctx.emit(PasskeyTunnelEv::Closed(tab, gen))
+          live = false
+        }
+        Ok(Some(comma_net::WsParseStep::Ping(p))) => {
+          let _ = write(10, p)
+        }
+        Ok(Some(_)) => ()
+        Ok(None) => break
+        Err((_, why)) => {
+          ctx.emit(PasskeyTunnelEv::Broke(tab, gen, why))
+          live = false
+        }
+      }
+    }
+    if live && comma_tls::secure_readable(conn, 20) {
+      let chunk = comma_tls::secure_read(w, conn)
+      if chunk.length() == 0 {
+        if link.stop.load() == 0 {
+          ctx.emit(PasskeyTunnelEv::Closed(tab, gen))
+        }
+        live = false
+      } else {
+        frames.feed(chunk)
+      }
+    }
+  }
+  comma_tls::secure_close(w, conn)
+}
+
+///|
+/// The tunnels' thread: runs until its `Worker` is closed, then stops every tunnel and waits for them.
+pub fn passkey_tunnels_run(w : World, ctx : ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) -> Unit {
+  let links : Mutex[Array[TunnelLink]] = Mutex::new([])
+  let find = fn(tab : Int, gen : Int) -> Option[TunnelLink] {
+    let mut found : Option[TunnelLink] = None
+    links.with_lock(fn(ls : Array[TunnelLink]) -> Unit {
+      for l in ls {
+        if l.tab == tab && (gen == 0 || l.gen == gen) && l.stop.load() == 0 {
+          found = Some(l)
+        }
+      }
+    })
+    found
+  }
+  let stop = fn(l : TunnelLink) {
+    l.stop.store(1)
+    // (a connect or a handshake under way: cut at once; an open tunnel says goodbye on its next turn)
+    l.intr.fire()
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    ctx.run_loop(fn(cmd : PasskeyTunnelCmd, emit : (PasskeyTunnelEv) -> Unit) {
+      match cmd {
+        PasskeyTunnelCmd::LookUp(tab, gen, url) => emit(PasskeyTunnelEv::LookedUp(tab, gen, proxy_answer(w, url)))
+        PasskeyTunnelCmd::Open(tab, gen, url, origin, proxy) => {
+          // (one tunnel a tab: an earlier generation's is let go)
+          match find(tab, 0) {
+            Some(old) => stop(old)
+            None => ()
+          }
+          let link = TunnelLink::{ tab, gen, out: Mutex::new([]), stop: AtomicInt::new(0), intr: comma_tls::Interrupt::new() }
+          links.with_lock(fn(ls : Array[TunnelLink]) -> Unit {
+            let live : Array[TunnelLink] = []
+            for l in ls {
+              if l.stop.load() == 0 {
+                live.push(l)
+              }
+            }
+            ls.clear()
+            for l in live {
+              ls.push(l)
+            }
+            ls.push(link)
+          })
+          spawn(s, fn() -> Unit { tunnel_run(w, link, url, origin, proxy, ctx) })
+        }
+        PasskeyTunnelCmd::Send(tab, gen, data) =>
+        match find(tab, gen) {
+          Some(l) => l.out.with_lock(fn(q : Array[ImmBytes]) -> Unit { q.push(data) })
+          None => ()
+        }
+        PasskeyTunnelCmd::Close(tab, gen) =>
+        match find(tab, gen) {
+          Some(l) => stop(l)
+          None => ()
+        }
+      }
+    })
+    links.with_lock(fn(ls : Array[TunnelLink]) -> Unit {
+      for l in ls {
+        stop(l)
+      }
+    })
+  })
+}
+
+// (a request's keys: P-256 secrets and the QR code's secret, from the system's random source)
+fn passkey_keys() -> comma_host::CableKeys {
+  let secret = fn() -> Bytes {
+    let mut k = comma_net::os_random(32)
+    while crypto::p256_public_key(k) is Err(_) {
+      k = comma_net::os_random(32)
+    }
+    k
+  }
+  comma_host::CableKeys::{ identity: secret(), qr_secret: comma_net::os_random(16), ephemeral: secret() }
+}
+
+///|
+/// `book`'s steps carried: the scan (none here: Bluetooth is said to be unsupported), each tab's tunnel commands under
+/// its generation, through `send`.
+pub fn passkey_carry(book : comma_host::BrowserPasskeys, gens : PasskeyGens, send : (PasskeyTunnelCmd) -> Unit) -> Unit {
+  for x in book.take() {
+    let (tab, step) = x
+    match step {
+      // (no Bluetooth LE scan in Invar's host: said so, the dialog warns)
+      comma_host::CableDo::Scan(true) => book.bluetooth(comma_app::BrowserPasskeyBluetooth::BluetoothUnsupported)
+      comma_host::CableDo::Scan(false) => ()
+      comma_host::CableDo::LookUpProxy(u) => send(PasskeyTunnelCmd::LookUp(tab, gens.start(tab), u))
+      comma_host::CableDo::Open(u, o, p) => send(PasskeyTunnelCmd::Open(tab, gens.start(tab), u, o, p))
+      comma_host::CableDo::Send(m) => send(PasskeyTunnelCmd::Send(tab, gens.of(tab), m.to_imm()))
+      comma_host::CableDo::Close => {
+        send(PasskeyTunnelCmd::Close(tab, gens.of(tab)))
+        // (what the closed tunnel says late reaches nothing)
+        let _ = gens.start(tab)
+      }
+    }
+  }
+}
+
+///|
+/// What the tunnels' thread said, handed to `book`; what an earlier generation of the tab says is dropped.
+pub fn passkey_deliver(book : comma_host::BrowserPasskeys, gens : PasskeyGens, ev : PasskeyTunnelEv) -> Unit {
+  let (tab, gen) = match ev {
+    PasskeyTunnelEv::LookedUp(t, g, _) => (t, g)
+    PasskeyTunnelEv::ProxyFailed(t, g, _, _) => (t, g)
+    PasskeyTunnelEv::OpenFailed(t, g, _) => (t, g)
+    PasskeyTunnelEv::Opened(t, g, _) => (t, g)
+    PasskeyTunnelEv::Message(t, g, _) => (t, g)
+    PasskeyTunnelEv::Text(t, g) => (t, g)
+    PasskeyTunnelEv::Broke(t, g, _) => (t, g)
+    PasskeyTunnelEv::Closed(t, g) => (t, g)
+  }
+  if gen != gens.of(tab) {
+    return
+  }
+  match ev {
+    PasskeyTunnelEv::LookedUp(_, _, a) => book.looked_up(tab, if a == "" { None } else { Some(a) })
+    PasskeyTunnelEv::ProxyFailed(_, _, answered, why) => book.proxy_failed(tab, answered, why)
+    PasskeyTunnelEv::OpenFailed(_, _, why) => book.open_failed(tab, why)
+    PasskeyTunnelEv::Opened(_, _, proto) => book.opened(tab, proto)
+    PasskeyTunnelEv::Message(_, _, m) => book.message(tab, m.to_bytes())
+    PasskeyTunnelEv::Text(_, _) => book.text(tab)
+    PasskeyTunnelEv::Broke(_, _, why) => book.broke(tab, why)
+    PasskeyTunnelEv::Closed(_, _) => book.closed(tab)
+  }
+}
+
+///|
+/// The browser's phone passkeys for `bridge`'s window, their tunnels on `tunnels`' thread (`passkey_tunnels_run`).
+pub fn install_browser_passkeys(bridge : comma_bridge::Bridge, tunnels : ui::Worker[PasskeyTunnelCmd, PasskeyTunnelEv]) -> comma_host::BrowserPasskeys {
+  let book = comma_host::BrowserPasskeys::new(passkey_keys)
+  let rev = signals::signal(0)
+  let gens = PasskeyGens::new()
+  let flush = fn() {
+    passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) {
+      let _ = tunnels.send(c)
+    })
+    for line in book.take_log() {
+      hostapi::log(line)
+    }
+    // (the outcome to the document that asked, as Electron's `#settle`; a page without the broker ignores it)
+    for s in book.take_settled() {
+      match browser_view_of(s.tab) {
+        Some(v) => v.view.script("globalThis.__commaPasskeys?.settle(" + comma_host::json_quote(s.document) + ", " + s.id.to_string() + ", " + comma_host::passkey_outcome_json(s.outcome) + ")")
+        None => ()
+      }
+    }
+    if book.rev() != signals::untracked(fn() { rev.get() }) {
+      rev.set(book.rev())
+    }
+  }
+  tunnels.bind(fn(ev : PasskeyTunnelEv) {
+    passkey_deliver(book, gens, ev)
+    flush()
+  })
+  let who = fn() { (bridge.signed_in(), signals::untracked(fn() { bridge.model.ui.workspace_id.get() })) }
+  let seen = signals::ref_new(who())
+  let mounted : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let _ = ui::on_before_frame(fn() {
+    book.tick(clock_monotonic_us() / 1000L)
+    // (signed out or in, or another workspace: every request ends; a closed tab's ends with it)
+    let now = who()
+    if now != seen.v {
+      seen.v = now
+      book.close_all()
+    } else {
+      let open = signals::untracked(fn() { bridge.model.browser_pages_all() })
+      for tab in book.tabs_asking() {
+        if !open.contains(tab) {
+          book.close_tab(tab)
+        }
+      }
+    }
+    flush()
+    // (a request's timeouts come due without a frame of their own: one asked for while it runs)
+    if book.busy() {
+      ui::wake_after(250.0)
+    }
+    // (the dialog in the chat's layer, the tab in front's request while the sidebar shows its browser: made again
+    // when the layer is (a sign-in again makes a new one))
+    match comma_app::chat_layer() {
+      Some(layer) => {
+        let fresh = match mounted.v {
+          Some(v) => !v.alive() || v.id() != layer.node().id()
+          None => true
+        }
+        if fresh {
+          mounted.v = Some(layer.node())
+          comma_app::browser_passkey_dialog_node(layer.node(), layer, comma_app::BrowserPasskeyPort::{
+            prompt: fn() {
+              let _ = rev.get()
+              if bridge.model.right_sidebar_open.get() && bridge.model.sidebar_tab.get() == comma_app_state::SidebarTab::Browser && browser_front[0] != 0 { book.prompt(browser_front[0]) } else { None }
+            },
+            dismiss: fn() {
+              book.dismiss(browser_front[0])
+              flush()
+            },
+          })
+        }
+      }
+      None => ()
+    }
+  })
+  book
+}

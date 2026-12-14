@@ -265,7 +265,7 @@ test "The call's and the meeting recorder's bars: as the model has them, their a
   debug_assert(fs_asked(fx, comma_app_state::MoreCmd::StopMeeting) && fs_shows(t, msg("ui_meeting_recorder_saving")), "saving")
   fs_more(m, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded("/data/recording-1.wav")))
   t.run_for(200.0)
-  t.click(view::Role::Button, label=en_zh("Show in folder", "在文件夹中显示"))
+  t.click(view::Role::Button, label=msg("file_download_show_in_folder"))
   debug_assert(fs_asked(fx, comma_app_state::MoreCmd::RevealPath("/data/recording-1.wav")), "shown in its folder, never opened as a Task")
   t.click(view::Role::Button, label=msg("ui_meeting_recorder_dismiss"))
   t.run_for(300.0)

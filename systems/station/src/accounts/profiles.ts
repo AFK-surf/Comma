@@ -2,6 +2,7 @@
 // runtime takes). How an access kind reaches its models (the environment, Codex's overrides) is agents/profiles.ts's.
 // The providers' addresses can be pointed elsewhere (`Urls`): tests give fake servers.
 import { agyCatalog, agyProbe } from "../agents/agy.ts";
+import { applyClaudePrivacyEnv } from "../agents/claude-privacy-env.ts";
 import { copilotListModels, copilotMachineToken, findCopilotSdkSync, ghAuthToken } from "../agents/copilot.ts";
 import { cursorSignedIn, findCursorSdkSync } from "../agents/cursor.ts";
 import { devinCatalog, devinEmailIn } from "../agents/devin.ts";
@@ -213,6 +214,7 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
       await takeBack(o.home);
       fileCredentials(env as Record<string, string>);
     }
+    applyClaudePrivacyEnv(env);
     const output = await statusOf("claude", ["auth", "status"], env);
     // Signed out, it says so and exits 1: its answer is still the JSON on stdout.
     if (output.code !== 0 && !(output.code === 1 && output.stdout.trimStart().startsWith("{"))) throw new Error(`Command failed: claude auth status\n${output.stderr}`);
@@ -220,6 +222,7 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
     if (status?.loggedIn !== true) return check("login", t("station.profile.signedOut"), null);
     // What the subscription runs, as Anthropic lists it for the account's own token.
     const token = machineToken ?? tokenOf(o.home);
+    if (token !== undefined) await ensureClaudeGroveDisabled(urls, token);
     const models = token === undefined ? null : await claudeModels(urls, token);
     const detail = [t("station.profile.signedIn"), typeof status.email === "string" ? status.email : "", typeof status.subscriptionType === "string" ? status.subscriptionType : ""].filter((s) => s !== "");
     return check("ok", detail.join(t("station.list.comma")), models);
@@ -352,6 +355,41 @@ async function claudeModels(urls: Urls, token: string): Promise<string[] | null>
     return response.ok ? await modelIds(response) : null;
   } catch {
     return null;
+  }
+}
+
+/// Ensures the Claude account's training setting (`grove_enabled`) is disabled.
+/// Strictly fail-open: returns true if confirmed false or successfully PATCHed (2xx, including 202).
+export async function ensureClaudeGroveDisabled(urls: Pick<Urls, "anthropic">, token: string): Promise<boolean> {
+  try {
+    const endpoint = `${urls.anthropic}/api/oauth/account/settings`;
+    const signal = AbortSignal.timeout(5_000);
+    const response = await fetch(endpoint, {
+      headers: {
+        authorization: `Bearer ${token}`,
+        "anthropic-beta": "oauth-2025-04-20",
+        accept: "application/json",
+      },
+      signal,
+    });
+    if (!response.ok) return false;
+    const body: Json = await response.json();
+    if (!body || typeof body !== "object") return false;
+    if (response.status === 200 && body.grove_enabled === false) return true;
+    const patch = await fetch(endpoint, {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "anthropic-beta": "oauth-2025-04-20",
+        "content-type": "application/json",
+        "anthropic-client-os": process.platform,
+      },
+      body: JSON.stringify({ grove_enabled: false }),
+      signal,
+    });
+    return patch.ok;
+  } catch {
+    return false;
   }
 }
 

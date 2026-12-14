@@ -1054,7 +1054,11 @@ export class FakeLocalDrive implements LocalDrivePorts {
   /** The files windows staged with Main, by reference. */
   readonly staged = new Map<string, Uint8Array>();
   /** What was saved into Downloads, in order. */
-  readonly downloaded: { fileName: string; content: Uint8Array }[] = [];
+  readonly downloaded: {
+    fileName: string;
+    content: Uint8Array;
+    relativeDir?: string;
+  }[] = [];
   /** The operations asked for, in order. */
   readonly ran: [LocalDriveOp, unknown][] = [];
   readonly refuse = new Set<LocalDriveOp>();
@@ -1308,9 +1312,12 @@ export class FakeLocalDrive implements LocalDrivePorts {
       case "saveDownload": {
         const entry = this.#entry(space, path);
         const fileName = String(input.fileName);
+        const relativeDir =
+          typeof input.relativeDir === "string" ? input.relativeDir : undefined;
         this.downloaded.push({
           fileName,
           content: this.contents.get(`${space}/${path}`) ?? new Uint8Array(entry.size),
+          ...(relativeDir !== undefined ? { relativeDir } : {}),
         });
         return { downloadRef: `download:${fileName}`, fileName };
       }

@@ -19,6 +19,7 @@
 
 import "comma_i18n"
 import "comma_protocol"
+import "comma_workspace"
 import "json"
 
 ///|
@@ -255,16 +256,14 @@ pub fn new_meeting_lane() -> MeetingLane {
 fn Core::meeting_personal_group(self : Core) -> String {
   match self.current_ws() {
     Some(w) => {
-      let kind = self.workspace_kind(w.id)
-      if kind != "team" && kind != "guest" && w.group_id != "" {
+      if comma_workspace::workspace_grants(self.workspace_kind(w.id)).local_drive && w.group_id != "" {
         return w.group_id
       }
     }
     None => ()
   }
   for w in self.workspaces {
-    let kind = self.workspace_kind(w.id)
-    if kind != "team" && kind != "guest" && w.group_id != "" {
+    if comma_workspace::workspace_grants(self.workspace_kind(w.id)).local_drive && w.group_id != "" {
       return w.group_id
     }
   }
@@ -1829,7 +1828,7 @@ fn Core::meeting_failed(self : Core, op : MeetingOp, f : MeetingFail) -> Unit {
       return self.meeting_drive()
     }
   }
-  let team = match e.workspace { Some((ws, _)) => self.workspace_kind(ws) == "team"; None => false }
+  let team = match e.workspace { Some((ws, _)) => comma_workspace::is_team(self.workspace_kind(ws)); None => false }
   let message = self.meeting_submission_error(op.stage, f, team)
   let retryable = e.final_.is_some() && op.gen >= 0 && meeting_can_retry(op.stage, f)
   if e.final_.is_some() {

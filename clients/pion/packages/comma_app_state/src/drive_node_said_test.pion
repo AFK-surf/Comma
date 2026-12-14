@@ -2,7 +2,7 @@
 // files, whole: a list that no longer has a file leaves nothing said of it, and a file listed again without it has none.
 
 fn dns_file(name : String) -> DriveFile {
-  DriveFile::{ id: "synch:s-mine:" + name, space: "s-mine", path: [], name, folder: false, size: 2L, modified_ms: fixture_now_ms, versions: 1, kind: FileKind::KindOther, body: "" }
+  DriveFile::{ id: "synch:s-mine:" + name, space: "s-mine", path: [], name, folder: false, size: 2L, modified_ms: fixture_now_ms, versions: 1, kind: FileKind::KindOther, body: "", mime: "" }
 }
 
 test "drive: what the node said of its files goes with them" {

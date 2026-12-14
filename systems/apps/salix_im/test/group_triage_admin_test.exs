@@ -180,10 +180,9 @@ defmodule SalixIM.GroupTriageAdminTest do
     base = %{tenant_id: ctx.tenant_id, group_id: ctx.group_id}
     request = Map.put(base, :connect_id, "con_slack")
 
-    assert {:ok, %{connects: [], slack_group_triage: false}} = Admin.overview(base)
-    assert {:error, :not_found} = Admin.set_source(Map.put(request, :enabled, true))
+    assert {:ok, %{connects: [%{provider: "slack", enabled: false, chats: []}]}} =
+             Admin.overview(base)
 
-    :ok = SalixStore.SlackGroupTriage.enable_tenant(ctx.tenant_id, %{})
     assert {:ok, %{enabled: true}} = Admin.set_source(Map.put(request, :enabled, true))
 
     assert {:ok, %{chats: [%{chat_id: "C0RD", chat_name: "platform"}]}} = Admin.chats(request)
@@ -203,7 +202,6 @@ defmodule SalixIM.GroupTriageAdminTest do
 
     assert {:ok,
             %{
-              slack_group_triage: true,
               connects: [
                 %{
                   provider: "slack",
@@ -288,14 +286,14 @@ defmodule SalixIM.GroupTriageAdminTest do
       )
 
     {:ok, [_]} =
-      SalixStore.GroupTriage.claim_due_batches("w1", 8, now: DateTime.add(now, 5, :second))
+      SalixStore.GroupTriage.claim_due_batches("w1", 8, now: DateTime.add(now, 9, :second))
 
     :ok =
       SalixStore.GroupTriage.complete_batch(
         batch_id,
         "w1",
         %{state: "applied", decision_kind: "reply", reply_text: "ok"},
-        now: DateTime.add(now, 6, :second)
+        now: DateTime.add(now, 10, :second)
       )
 
     # Matching active router returns its batch and stamps router_agent_id.
@@ -375,7 +373,7 @@ defmodule SalixIM.GroupTriageAdminTest do
     group_id
   end
 
-  defp serve_slack(ctx) do
+  defp serve_slack(_ctx) do
     Repo.query!("""
     DO $$
     BEGIN
@@ -396,7 +394,7 @@ defmodule SalixIM.GroupTriageAdminTest do
         else: SystemsRuntime.delete_env(:salix_im, :slack_api_base_url)
     end)
 
-    :ok = SalixStore.SlackGroupTriage.enable_tenant(ctx.tenant_id, %{})
+    :ok
   end
 
   defp triage_connect(group_id, tenant_id, connect_id, "slack") do

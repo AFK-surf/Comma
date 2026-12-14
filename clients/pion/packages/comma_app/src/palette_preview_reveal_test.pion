@@ -1,0 +1,163 @@
+// The command palette's Task preview as TaskConversationPreview.tsx and AppCommandPalette.tsx have it: before the host
+// has read the Task (asked or not yet) the skeleton, never the Task's report in its place; a search hit's Message
+// (`revealMessageId`) brought into sight instead of the foot, with Back to bottom over the thread, which takes it to
+// its foot; the palette coming and going as one group (`.comma-command-palette-modal` opacity), never an empty card.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn prv_task(id : String, title : String, report : String) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state: comma_app_state::TaskState::Done, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms, report }
+}
+
+fn prv_open(m : comma_app_state::AppModel) -> ui::Tester {
+  let t = page(m)
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK", mods="cmd"), 0.0, false))
+  t.run_for(800.0)
+  t
+}
+
+fn prv_count(t : ui::Tester, w : String) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.words == w {
+      n += 1
+    }
+  }
+  n
+}
+
+test "palette preview: a Task the host has not read shows the skeleton, never its report; read, its Messages" {
+  let m = comma_app_state::AppModel::new(tasks=[prv_task("t-r", "Quarterly numbers", "Revenue grew **12%** this quarter.")], threads=[])
+  let fx = effects_of(m)
+  let t = prv_open(m)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskPreview("t-r"))), "its conversation asked as it shows")
+  // (asked, the host not yet saying it reads: TaskConversationPreview's `loading`)
+  debug_assert(t.all(view::Role::Status, label=msg("common_loading")).length() == 1, "the skeleton while nothing is said")
+  debug_assert(ux_word_rect(t, "Revenue grew") is None, "not the Task's report in its place")
+  // (said ready, its Messages not here yet: still the skeleton)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviews([("t-r", comma_app_state::TaskPreviewState::PreviewReady("Revenue grew 12%"))]))))
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Status, label=msg("common_loading")).length() == 1 && ux_word_rect(t, "Revenue grew") is None, "ready with no Messages yet: the skeleton")
+  let said = comma_app_state::Message::{ id: "m1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("The numbers are in the sheet.")] }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PreviewThreads([("t-r", [said])]))))
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Status, label=msg("common_loading")).length() == 0 && ux_word_rect(t, "The numbers are in the sheet.") is Some(_), "its Messages")
+  t.dispose()
+}
+
+test "palette preview: what it shows for each state the host says" {
+  let one = [comma_app_state::Message::{ id: "m1", from: "Comma", at_ms: 0L, parts: [comma_app_state::Part::Markdown("x")] }]
+  debug_assert(preview_shows(None, None) == PreviewShows::Loading, "not asked yet")
+  debug_assert(preview_shows(Some(comma_app_state::TaskPreviewState::PreviewLoading), None) == PreviewShows::Loading, "reading")
+  debug_assert(preview_shows(Some(comma_app_state::TaskPreviewState::PreviewReady("x")), None) == PreviewShows::Loading, "ready, its Messages on their way")
+  debug_assert(preview_shows(Some(comma_app_state::TaskPreviewState::PreviewReady("x")), Some([])) == PreviewShows::Empty, "none: No messages")
+  debug_assert(preview_shows(Some(comma_app_state::TaskPreviewState::PreviewReady("x")), Some(one)) == PreviewShows::Thread, "its Messages")
+  debug_assert(preview_shows(Some(comma_app_state::TaskPreviewState::PreviewFailed), None) == PreviewShows::Failed, "failed: Retry")
+}
+
+test "palette preview: a search hit's Message is brought into sight, Back to bottom over it; pressed, the thread is at its foot" {
+  let m = comma_app_state::AppModel::new(tasks=[prv_task("t-pv", "Download the video", "")], threads=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PreviewThreads([("t-pv", cof_messages(40))]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviews([("t-pv", comma_app_state::TaskPreviewState::PreviewReady("Step 39"))]))))
+  let t = prv_open(m)
+  m.act(comma_app_state::AppAction::PaletteType("step 10"))
+  let hit = comma_app_state::TaskHit::{ id: "t-pv", title: "Download the video", title_marks: [], excerpt: "Step 10: the download goes on.", excerpt_marks: [(0, 7)], message: "a-10", updated_ms: comma_app_state::fixture_now_ms }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "step 10", status: "ready", hits: [hit], files: [] })))))
+  t.run_for(800.0)
+  debug_assert(t.all(view::Role::Region, label="Download the video").length() == 1, "the Task previewed")
+  match ux_word_rect(t, "Step 10: the download goes on.") {
+    Some(r) => debug_assert(r.1 >= 0.0 && r.1 + r.3 <= 900.0, "the matched Message in sight: \{r.1}")
+    None => debug_assert(false, "the matched Message in sight")
+  }
+  debug_assert(ux_word_rect(t, "Step 39: the download goes on.") is None, "not opened at its foot")
+  let back = t.all(view::Role::Button, label=msg("chat_back_to_bottom"))
+  debug_assert(back.length() == 1, "Back to bottom over the thread")
+  let (x, y, w, h) = back[0].rect
+  t.tap(x + w * 0.5, y + h * 0.5)
+  t.run_for(1200.0)
+  debug_assert(ux_word_rect(t, "Step 39: the download goes on.") is Some(_), "at its foot")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_back_to_bottom")) is None, "Back to bottom gone at the foot")
+  t.dispose()
+}
+
+test "palette: it leaves as one group, all it holds drawn whole in it until it is gone, never an empty card" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[prv_task("t-a", "Alpha", "")], threads=[])
+  let t = prv_open(m)
+  let hint = msg("search_palette_navigate_hint")
+  let open_n = prv_count(t, hint)
+  debug_assert(open_n == 1, "the footer's hint shown")
+  m.act(comma_app_state::AppAction::ClosePalette)
+  for _i in 0..<4 {
+    t.run_shown(16.0)
+    debug_assert(m.palette.get() == None, "closed in the model at once")
+    let mut whole = true
+    for d in t.drawn() {
+      if d.words == hint && d.alpha < 0.999 {
+        whole = false
+      }
+    }
+    debug_assert(prv_count(t, hint) == open_n && whole, "its words still in it, faded only with it as one")
+  }
+  t.run_shown(600.0)
+  debug_assert(prv_count(t, hint) == 0, "gone")
+  t.dispose()
+}
+
+test "palette: a hit chosen opens its Task at the hit's Message from its first frame, never at the foot first, and stays there as the find's search answers" {
+  let m = comma_app_state::AppModel::new(tasks=[prv_task("t-pv", "Download the video", "")], threads=[("t-pv", cof_messages(40))])
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  // (the palette's preview and the Task it opens show the same Message as the palette fades over the page: the dialog's
+  // own exit, which the palette's tests above hold; here where the page lands is what is asked)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0, words_over_held=false)
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::OpenPalette)
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::PaletteType("step 10"))
+  let hit = comma_app_state::TaskHit::{ id: "t-pv", title: "Download the video", title_marks: [], excerpt: "step 10", excerpt_marks: [(0, 7)], message: "a-10", updated_ms: comma_app_state::fixture_now_ms }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "step 10", status: "ready", hits: [hit], files: [] })))))
+  t.run_for(400.0)
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteHit("t-pv")))
+  let target = "Step 10: the download goes on."
+  let foot = "Step 39: the download goes on."
+  // (each frame from the one the hit is chosen in, the find's own search not answered yet: never the foot; the hit's
+  // Message at one place once the palette has gone)
+  // (old behavior: the Task opened at its foot until the find's search answered, then moved to the Message)
+  let mut at_y = -1.0
+  for i in 0..<45 {
+    t.run_shown(16.0)
+    debug_assert(ux_word_rect(t, foot) is None, "frame \{i}: never the Task's foot")
+    match ux_word_rect(t, target) {
+      Some(r) =>
+        if i >= 20 {
+          if at_y < 0.0 {
+            at_y = r.1
+          }
+          debug_assert(r.1 == at_y, "frame \{i}: the hit's Message kept at one place: \{r.1} after \{at_y}")
+        }
+      None => debug_assert(i < 1, "frame \{i}: the hit's Message in sight")
+    }
+  }
+  debug_assert(at_y >= 0.0 && at_y < 450.0, "the hit's Message near the top: \{at_y}")
+  debug_assert(pmt_lit(t, target), "the hit's Message lit")
+  // (the find's search answers, its first match another Message: stepped to the hit's, nothing moved)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-pv", query: "step 10", hits: ["a-3", "a-10"], at: 0, status: "ready" })))))
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::SearchStep("t-pv", 1))), "the core told to step to the hit's Message")
+  for i in 0..<60 {
+    t.run_shown(16.0)
+    debug_assert(ux_word_rect(t, foot) is None && ux_word_rect(t, "Step 3: the download goes on.") is None, "answered, frame \{i}: never another Message")
+    match ux_word_rect(t, target) {
+      Some(r) => debug_assert(r.1 == at_y, "answered, frame \{i}: the hit's Message not moved: \{r.1} after \{at_y}")
+      None => debug_assert(false, "answered, frame \{i}: the hit's Message in sight")
+    }
+  }
+  debug_assert(m.search_hit() == Some("a-10"), "the find's match is the hit's Message")
+  t.dispose()
+}

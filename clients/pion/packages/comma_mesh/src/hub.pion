@@ -6,7 +6,10 @@
 // says the credential expired is told to the asker (`credential_expired`), which asks again with a fresh one. A
 // request whose connection went before its stream opened is asked once more on a new connection. A stream (`stream`,
 // `stations.stream`) says its head and each piece of its body as they come, then how it ended; its time runs only
-// until its head. A socket through Salix (`carry`: Comma's client relay, opened with a single-use ticket) is said once
+// until its head. A two-way stream (`duplex`, `stations.duplex`) is a stream whose writing side stays open: what is
+// written to it (`write`) goes in order once its stream opened (what came before waits for it, and goes on the new
+// connection when the first went before the stream opened), and its writing side finishes on `close_write`;
+// `cancel` ends both sides. A socket through Salix (`carry`: Comma's client relay, opened with a single-use ticket) is said once
 // Salix registered it (`Carried`) or it failed, then once it closed (`Uncarried`), however it closed. Each socket the
 // library makes has, from then on, one wait for its close (`mesh.carried`, as `mobile-mesh.ts`'s `closed`), which is
 // what lets the library's handle go: `uncarry`, a late success and `reset` only close it, and that wait, never cancelled
@@ -76,6 +79,10 @@ struct AskState {
   mut redialed : Bool
   mut deadline : Int64
   streaming : Bool
+  // A two-way stream: what was written before its exchange began, and whether its writing side was closed then.
+  duplex : Bool
+  out : Array[Bytes]
+  mut out_closed : Bool
 }
 
 enum LinkStep {
@@ -300,15 +307,54 @@ fn MeshHub::finish(self : MeshHub, id : Int, outcome : MeshOutcome) -> Unit {
 ///|
 /// Starts request `id`.
 pub fn MeshHub::ask(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
-  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: false })
+  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: false, duplex: false, out: [], out_closed: false })
   self.route(id)
 }
 
 ///|
 /// Starts stream `id`: its head and body said as they come (`Head`, `Chunk`), then how it ended; `cancel` ends it.
 pub fn MeshHub::stream(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
-  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: true })
+  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: true, duplex: false, out: [], out_closed: false })
   self.route(id)
+}
+
+///|
+/// Starts two-way stream `id` (`stream`, its writing side kept open): `write` gives it bytes, `close_write` finishes
+/// its writing side, `cancel` ends it.
+pub fn MeshHub::duplex(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
+  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: true, duplex: true, out: [], out_closed: false })
+  self.route(id)
+}
+
+///|
+/// Writes `bytes` on two-way stream `id` after what was written before: dropped when it is not one under way, or its
+/// writing side was closed or is over.
+pub fn MeshHub::write(self : MeshHub, id : Int, bytes : Bytes) -> Unit {
+  match self.asks.get(id) {
+    Some(st) =>
+    if st.duplex {
+      match st.x {
+        Some(x) => self.asked(id, x.write(bytes))
+        None => if !st.out_closed { st.out.push(bytes) }
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+/// Finishes two-way stream `id`'s writing side once what was written went: its answer is still said as it comes.
+pub fn MeshHub::close_write(self : MeshHub, id : Int) -> Unit {
+  match self.asks.get(id) {
+    Some(st) =>
+    if st.duplex {
+      match st.x {
+        Some(x) => self.asked(id, x.close_write())
+        None => st.out_closed = true
+      }
+    }
+    None => ()
+  }
 }
 
 ///|
@@ -387,8 +433,16 @@ fn MeshHub::send(self : MeshHub, id : Int, l : Link) -> Unit {
     None => return
   }
   let a = st.ask
-  let x = Exchange::new(l.conn, MeshRequest::{ method: a.method, path: a.path, headers: a.headers }, a.body, stream=st.streaming)
+  let x = Exchange::new(l.conn, MeshRequest::{ method: a.method, path: a.path, headers: a.headers }, a.body, stream=st.streaming, duplex=st.duplex)
   st.x = Some(x)
+  // (what was written before: held by the exchange until its stream opens)
+  for b in st.out {
+    let _ = x.write(b)
+  }
+  if st.out_closed {
+    let _ = x.close_write()
+  }
+  st.out.clear()
   self.asked(id, x.begin())
   self.check(id)
 }
@@ -433,8 +487,13 @@ fn MeshHub::check(self : MeshHub, id : Int) -> Unit {
     Some(Ok(r)) => self.finish(id, MeshOutcome::Answered(r.status, r.headers, r.body))
     Some(Err(e)) =>
     if e.code == "disconnected" && x.stream < 0L && !st.redialed {
-      // The connection went before the stream opened: a new one, once.
+      // The connection went before the stream opened: a new one, once (what was written goes on it).
       st.redialed = true
+      let (unsent, closed) = x.unsent()
+      for b in unsent {
+        st.out.push(b)
+      }
+      st.out_closed = closed
       st.x = None
       self.drop_link(st.ask.link)
       self.route(id)

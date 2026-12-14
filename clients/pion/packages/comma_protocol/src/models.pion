@@ -381,6 +381,9 @@ pub struct TaskConversation {
   // Station-hosted Task metadata (`station-tasks.ts:270-276`): present only for rows from `/station-tasks`
   // whose conversation lives on a user computer Station rather than in Salix.
   pub station_host : Option[StationTaskHost]
+  // When its latest run started (`run_started_at`, Unix ms or s as the server said it): what the chat Task panel's
+  // dismissal acknowledges; none not known.
+  pub run_started_at : Option[Double]
 }
 
 // Host metadata for a Station-hosted Task (`station-tasks.ts:270-276`).
@@ -571,6 +574,7 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     pull_request,
     runs_on,
     station_host: None,
+    run_started_at: nullish_num(v, "run_started_at", path)?,
   })
 }
 
@@ -792,6 +796,7 @@ pub fn station_task_to_conversation(group_id : String, row : StationTaskRow) -> 
       model: row.model,
       rev: row.rev,
     }),
+    run_started_at: None,
   }
 }
 

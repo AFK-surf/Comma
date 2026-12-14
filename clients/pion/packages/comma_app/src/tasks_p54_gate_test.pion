@@ -1,0 +1,177 @@
+// The Tasks page's Board and List in one saved order (TaskWorkspace.tsx `sections`), a chip's long words giving way in
+// their middle so a machine's "· Offline" stays (taskChips.tsx ChipLabelText), and the New task window leaving as it
+// last was, fading as one (NewStationTaskDialog.tsx under Dialog.tsx). Made-up ids and names.
+
+import "comma_app_state"
+import "comma_tokens"
+import "ui"
+import "view"
+
+fn p54_task(id : String, title : String, back : Int64) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state: comma_app_state::TaskState::InProgress, assignee: "p-lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - back, report: "" }
+}
+
+fn p54_y(t : ui::Tester, w : String) -> Double {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.5 {
+      return d.y
+    }
+  }
+  -1.0
+}
+
+test "P-54: Board and List show a status's Tasks in the saved order, and the List reads that order itself, so switching never reorders a Task" {
+  let tasks = [p54_task("a", "Alpha", 0L), p54_task("b", "Bravo", 1000L), p54_task("c", "Charlie", 2000L)]
+  for v in [comma_app_state::TasksView::Board, comma_app_state::TasksView::List] {
+    let label = if v == comma_app_state::TasksView::Board { "Board" } else { "List" }
+    // (opened with no order read: it asks for it, and shows the newest first)
+    let m0 = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(v, None, None), tasks~)
+    let fx = effects_of(m0)
+    let t0 = page(m0)
+    t0.run_shown(300.0)
+    debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskOrder)), "\{label} reads the saved order")
+    debug_assert(p54_y(t0, "Alpha") < p54_y(t0, "Bravo") && p54_y(t0, "Bravo") < p54_y(t0, "Charlie"), "\{label}: newest first: \{p54_y(t0, "Alpha")} \{p54_y(t0, "Bravo")} \{p54_y(t0, "Charlie")}")
+    t0.dispose()
+    // (the order read: the status's Tasks in it)
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(v, None, None), tasks~)
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskOrders([("in_progress", ["c", "a", "b"])]))))
+    let t = page(m)
+    t.run_shown(300.0)
+    let (ya, yb, yc) = (p54_y(t, "Alpha"), p54_y(t, "Bravo"), p54_y(t, "Charlie"))
+    debug_assert(yc > 0.0 && yc < ya && ya < yb, "\{label}: Charlie, Alpha, Bravo as saved: \{yc} \{ya} \{yb}")
+    t.dispose()
+  }
+}
+
+test "P-54: a chip's words past twelve characters keep their last characters whole: a machine's \"· Offline\" never cut away" {
+  debug_assert(chip_label_split("Short label") == ("Short label", ""), "twelve or fewer stay whole")
+  let words = task_host_words("Lin's MacBook Pro in the third-floor meeting room", Some(false), "claude-opus-5-5-extended-thinking")
+  let (head, tail) = chip_label_split(words)
+  debug_assert(tail == " · " + msg("station_task_offline") && head + tail == words, "the end kept: [\{head}] [\{tail}]")
+}
+
+test "P-54: a long machine and model on a Board card and a List row: the chip no wider than 220, \"· Offline\" drawn whole inside it" {
+  let src = nt_source([])
+  src.machines.set((true, [NewTaskMachine::{ id: "st-1", name: "Lin's MacBook Pro in the third-floor meeting room", online: false }], []))
+  let meta = comma_app_state::TaskMeta::{ requested_by_avatar: "", host: Some(comma_app_state::TaskHost::{ station: "st-1", model: "claude-opus-5-5-extended-thinking" }), id: "a", activity: "", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }
+  let words = task_host_words("Lin's MacBook Pro in the third-floor meeting room", Some(false), "claude-opus-5-5-extended-thinking")
+  let offline = " · " + msg("station_task_offline")
+  for v in [comma_app_state::TasksView::Board, comma_app_state::TasksView::List] {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(v, None, None), tasks=[p54_task("a", "Alpha", 0L)])
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([meta]))))
+    let t = page(m)
+    t.run_shown(400.0)
+    let chip = t.get(view::Role::Text, label=words).rect
+    debug_assert(chip.2 > 0.0 && chip.2 <= 220.0, "the chip's words within max-w-[220px]: \{chip.2}")
+    let mut seen = false
+    for d in t.drawn() {
+      if d.words == offline && d.alpha > 0.5 {
+        seen = true
+        debug_assert(d.x >= chip.0 - 0.5 && d.x + d.w <= chip.0 + chip.2 + 0.5, "\"· Offline\" inside its chip: \{d.x}..\{d.x + d.w} in \{chip.0}..\{chip.0 + chip.2}")
+      }
+    }
+    debug_assert(seen, "\"· Offline\" drawn: \{joined(drawn_words(t))}")
+    t.dispose()
+  }
+  set_new_task_source(None)
+}
+
+test "P-54: List row chips sit at the compact 22px row height; the Display panel's three tiles are one width" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None), tasks=[p54_task("a", "Alpha", 0L)])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([comma_app_state::TaskMeta::{ requested_by_avatar: "", host: Some(comma_app_state::TaskHost::{ station: "st-x", model: "gpt-5" }), id: "a", activity: "", labels: [], origin: "", pull: None, repeats: None, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }]))))
+  let t = page(m)
+  t.run_shown(400.0)
+  let words = task_host_words("", None, "gpt-5")
+  let r = t.get(view::Role::Text, label=words).rect
+  let mut chip_h = -1.0
+  // (the chip's ground: the drawn edge round its words)
+  for g in t.drawn() {
+    if g.edge.0 > 0.0 && g.words == "" && g.x <= r.0 + 0.5 && g.x + g.w >= r.0 + r.2 - 0.5 && g.y <= r.1 + 0.5 && g.y + g.h >= r.1 + r.3 - 0.5 && g.h < 40.0 {
+      chip_h = g.h
+    }
+  }
+  debug_assert((chip_h - 22.0).abs() <= 0.5, "a List row's chip 22 tall (task-list.css padding-block 0): \{chip_h}")
+  t.click(view::Role::Button, label=msg("tasks_board_view"))
+  t.run_for(400.0)
+  let w0 = t.get(view::Role::Button, label=msg("tasks_board")).rect.2
+  let w1 = t.get(view::Role::Button, label=msg("tasks_list")).rect.2
+  let w2 = t.get(view::Role::Button, label=msg("tasks_feed")).rect.2
+  debug_assert((w0 - w1).abs() <= 0.5 && (w1 - w2).abs() <= 0.5, "grid-cols-3: one width: \{w0} \{w1} \{w2}")
+  t.dispose()
+}
+
+// (what the New task window draws inside its card that can be read, and how opaque)
+fn p54_dialog_words(t : ui::Tester, r : (Double, Double, Double, Double)) -> Array[(String, Double)] {
+  let out : Array[(String, Double)] = []
+  for d in t.drawn() {
+    if d.words != "" && d.alpha > 0.01 && d.x >= r.0 - 1.0 && d.y >= r.1 - 1.0 && d.x + d.w <= r.0 + r.2 + 1.0 && d.y + d.h <= r.1 + r.3 + 1.0 {
+      out.push((d.words, d.alpha))
+    }
+  }
+  out
+}
+
+test "P-54: New task closed with Escape or ×: as it leaves it keeps its machine, model, title and words, never Machine with a spinner nor another model, and its card and words fade as one" {
+  let id = "st-p54"
+  let name = "Lin's MacBook Pro"
+  for how in ["escape", "close"] {
+    let src = nt_source([])
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+    let t = page(m)
+    nt_open(m, t)
+    m.act(comma_app_state::AppAction::NewTaskRestore("station:" + id, ""))
+    m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: id, loading: false, failed: "", runs: [
+      comma_app_state::NewTaskComputerRun::{ key: "default\tsonnet", profile: "default", profile_name: "Default", runtime: "claude", model: "sonnet" },
+    ] }))
+    src.machines.set((true, [NewTaskMachine::{ id, name, online: true }], []))
+    m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([(id, true)]), true))
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Button, label=name) is Some(_), "the machine named before: \{joined(drawn_words(t))}")
+    let card = t.get(view::Role::Dialog, label=msg("station_task_new")).rect
+    let before = p54_dialog_words(t, card)
+    let kept : Array[String] = []
+    for x in before {
+      kept.push(x.0)
+    }
+    debug_assert(kept.contains(name) && kept.contains("sonnet"), "machine and model shown: \{joined(kept)}")
+    if how == "escape" {
+      t.key(ui::key_escape)
+    } else {
+      // (the window's own ×: the smaller of the two Close buttons, the other the backdrop)
+      let closes = t.all(view::Role::Button, label=msg("common_close"))
+      let mut x = closes[0]
+      for c in closes {
+        if c.rect.2 * c.rect.3 < x.rect.2 * x.rect.3 {
+          x = c
+        }
+      }
+      t.tap(x.rect.0 + x.rect.2 * 0.5, x.rect.1 + x.rect.3 * 0.5)
+    }
+    debug_assert(m.new_task.get() == None, "\{how}: closed in the model at once")
+    let mut ms = 0.0
+    while ms <= comma_tokens::ms_dialog_exit + 16.0 {
+      let now = p54_dialog_words(t, card)
+      let mut lo = 1.0
+      let mut hi = 0.0
+      for x in now {
+        debug_assert(x.0 != msg("station_task_machine"), "\{how} +\{ms}ms: never Machine (the place waiting) as it leaves")
+        debug_assert(kept.contains(x.0), "\{how} +\{ms}ms: only what it showed, nothing new: [\{x.0}] not in \{joined(kept)}")
+        if x.1 < lo { lo = x.1 }
+        if x.1 > hi { hi = x.1 }
+      }
+      debug_assert(now.length() == 0 || hi - lo <= 0.02, "\{how} +\{ms}ms: its words fade as one: \{lo}..\{hi}")
+      // (the card's ground no more opaque than its words: never an empty card left over its gone words)
+      for d in t.drawn() {
+        if d.words == "" && d.ground != 0L && (d.w - card.2).abs() <= 1.0 && (d.h - card.3).abs() <= 1.0 && now.length() > 0 {
+          debug_assert(d.alpha <= hi + 0.02, "\{how} +\{ms}ms: the card no more opaque than its words: \{d.alpha} vs \{hi}")
+        }
+      }
+      let _ = t.frames(1, ms=16.0)
+      ms = ms + 16.0
+    }
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Dialog, label=msg("station_task_new")) is None, "\{how}: gone once it has left")
+    t.dispose()
+    set_new_task_source(None)
+  }
+}

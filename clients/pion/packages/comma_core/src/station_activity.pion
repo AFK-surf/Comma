@@ -550,6 +550,7 @@ fn Core::on_mesh_head(self : Core, id : Int, status : Int, headers : Array[(Stri
   }
   let (station, attempt) = match call.purpose {
     StationPurpose::Events(s, a) => (s, a)
+    StationPurpose::Duplex(key) => return self.duplex_head(id, call, key, status, headers)
     _ => return
   }
   if status != 200 || self.followed_at(station, attempt) is None {
@@ -567,6 +568,7 @@ fn Core::on_mesh_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
     Some(call) =>
       match call.purpose {
         StationPurpose::Events(s, a) => self.followed_piece(s, a, bytes)
+        StationPurpose::Duplex(key) => self.duplex_piece(key, bytes)
         _ => ()
       }
     None => ()

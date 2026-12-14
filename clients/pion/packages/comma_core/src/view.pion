@@ -42,6 +42,12 @@ pub fn Core::guest_imports(self : Core) -> Int {
   self.guest_imports
 }
 
+///|
+/// Whether a guest's sign-up is being handed over (`BeginGuestSignUp` sent, its answer not yet in).
+pub fn Core::guest_sign_up_pending(self : Core) -> Bool {
+  self.guest_handoff_in_flight
+}
+
 pub fn Core::is_guest(self : Core) -> Bool {
   match self.snapshot.phase {
     comma_protocol::SessionPhase::SignedIn(p, _) => p.guest
